@@ -91,9 +91,8 @@
   margin: 0 0 16px;
 }
 .skills-installed h3 small {
-  font-family: var(--font-code);
-  font-size: var(--text-xs);
-  letter-spacing: var(--tracking-mono);
+  font-size: var(--text-sm);
+  font-weight: 400;
   font-variant-numeric: tabular-nums;
   color: var(--color-text-muted);
   margin-left: 8px;
@@ -154,9 +153,7 @@
   white-space: nowrap;
 }
 .skills-state {
-  font-family: var(--font-code);
   font-size: var(--text-xs);
-  letter-spacing: var(--tracking-mono);
   color: var(--color-text-muted);
   flex-shrink: 0;
 }

@@ -22,16 +22,17 @@ export interface Appearance {
   dark: ThemeConfig;
 }
 export const APPEARANCE_KEY = "latte-work.appearance.v1";
-export const TYPOGRAPHY_MIGRATION_KEY = "latte-work.appearance.editorial-v2";
+export const TYPOGRAPHY_UNIFIED_KEY =
+  "latte-work.appearance.unified-typography-v1";
 export const APPEARANCE_EVENT = "latte-work:appearance";
 export const MAX_THEME_BYTES = 32 * 1024;
 export const fonts = {
   system:
-    '"Inter Variable", -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei UI", sans-serif',
-  sans: '"Inter Variable", Arial, "PingFang SC", "Hiragino Sans GB", sans-serif',
+    '-apple-system, BlinkMacSystemFont, "SF Pro Text", "Inter Variable", "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei UI", sans-serif',
+  sans: '"Inter Variable", -apple-system, BlinkMacSystemFont, Arial, "PingFang SC", "Hiragino Sans GB", sans-serif',
   serif:
     '"Newsreader Variable", "New York", Georgia, "Songti SC", "STSong", "Noto Serif CJK SC", serif',
-  mono: '"JetBrains Mono Variable", ui-monospace, "SF Mono", "SFMono-Regular", Menlo, Consolas, "PingFang SC", "Hiragino Sans GB", monospace',
+  mono: 'ui-monospace, "SF Mono", "SFMono-Regular", "JetBrains Mono Variable", Menlo, Consolas, "PingFang SC", "Hiragino Sans GB", monospace',
 };
 export const codeFonts = {
   system: fonts.mono,
@@ -43,7 +44,7 @@ export const presets: Record<
   Record<string, Pick<ThemeConfig, "accent" | "background" | "foreground">>
 > = {
   dark: {
-    Latte: { accent: "#E5A454", background: "#121212", foreground: "#F2F2F2" },
+    Latte: { accent: "#7CA6F2", background: "#121212", foreground: "#F2F2F2" },
     Material: {
       accent: "#82AAFF",
       background: "#1E272C",
@@ -56,7 +57,7 @@ export const presets: Record<
     },
   },
   light: {
-    Latte: { accent: "#A66022", background: "#FFFFFF", foreground: "#0F0F0F" },
+    Latte: { accent: "#2B5CD9", background: "#FFFFFF", foreground: "#0F0F0F" },
     Paper: { accent: "#806044", background: "#FAF7F2", foreground: "#2C2824" },
     Mint: { accent: "#247564", background: "#F4F8F6", foreground: "#1D312B" },
   },
@@ -69,10 +70,12 @@ const LEGACY_LATTE_DEFAULTS: Record<
   dark: [
     { accent: "#F2F2F2", background: "#181818", foreground: "#F2F2F2" },
     { accent: "#E0A458", background: "#161616", foreground: "#F0F0F0" },
+    { accent: "#E5A454", background: "#121212", foreground: "#F2F2F2" },
   ],
   light: [
     { accent: "#2563EB", background: "#FFFFFF", foreground: "#181818" },
     { accent: "#A66022", background: "#FFFFFF", foreground: "#111111" },
+    { accent: "#A66022", background: "#FFFFFF", foreground: "#0F0F0F" },
   ],
 };
 
@@ -100,9 +103,9 @@ export function migrateLegacyAppearance(
     light.uiFont === "system" &&
     dark.uiFont === "system"
   ) {
-    if (light.contentFont === "inherit" && dark.contentFont === "inherit") {
-      light = { ...light, contentFont: "serif" };
-      dark = { ...dark, contentFont: "serif" };
+    if (light.contentFont === "serif" && dark.contentFont === "serif") {
+      light = { ...light, contentFont: "inherit" };
+      dark = { ...dark, contentFont: "inherit" };
     }
     if (light.uiWeight === "400" && dark.uiWeight === "400") {
       light = { ...light, uiWeight: "500" };
@@ -119,7 +122,7 @@ export function defaultTheme(kind: ThemeKind): ThemeConfig {
     contrast: 50,
     translucentSidebar: false,
     uiFont: "system",
-    contentFont: "serif",
+    contentFont: "inherit",
     codeFont: "system",
     uiWeight: "500",
     contentWeight: "400",
@@ -211,7 +214,7 @@ export function readAppearance(): { settings: Appearance; error: string } {
     if (!raw) {
       return { settings: defaultAppearance(), error: "" };
     }
-    const migrateTypography = !localStorage.getItem(TYPOGRAPHY_MIGRATION_KEY);
+    const migrateTypography = !localStorage.getItem(TYPOGRAPHY_UNIFIED_KEY);
     return {
       settings: migrateLegacyAppearance(
         parseAppearance(raw),
@@ -229,7 +232,7 @@ export function readAppearance(): { settings: Appearance; error: string } {
 export function saveAppearance(settings: Appearance): string {
   try {
     localStorage.setItem(APPEARANCE_KEY, JSON.stringify(settings));
-    localStorage.setItem(TYPOGRAPHY_MIGRATION_KEY, "1");
+    localStorage.setItem(TYPOGRAPHY_UNIFIED_KEY, "1");
     return "";
   } catch {
     return "外观已应用，但无法保存到本机。重启后可能丢失。";
@@ -438,10 +441,10 @@ export function themeTokens(theme: ThemeConfig): Record<string, string> {
 
   const surfaces = [bg, sidebarBase, surface, card, elevated, input, composer];
   const textSecondary = ensureContrast(
-    step(dark ? 0.59 : 0.59),
+    step(dark ? 0.67 : 0.63),
     surfaces,
     fg,
-    4.8,
+    5.4,
   );
   const textMuted = ensureContrast(step(dark ? 0.46 : 0.48), surfaces, fg, 3.6);
   const textFaint = ensureContrast(
@@ -463,7 +466,7 @@ export function themeTokens(theme: ThemeConfig): Record<string, string> {
   const focusRing = dark
     ? shiftLightness(bg, 0.21 * scale, 0.72)
     : shiftLightness(bg, -0.24 * scale, 0.72);
-  const composerFocusRing = mix(focusRing, accent, dark ? 0.52 : 0.45);
+  const composerFocusBorder = mix(borderStrong, focusRing, 0.35);
   const action = dark ? mix(fg, bg, 0.06) : fg;
   const actionHover = dark ? fg : mix(fg, bg, 0.14);
   const btnBg = dark ? shiftLightness(bg, 0.04 * scale, 0.72) : "#ffffff";
@@ -553,8 +556,8 @@ export function themeTokens(theme: ThemeConfig): Record<string, string> {
       ? `0 0 0 1px ${border}, inset 0 1px 0 rgba(255, 255, 255, 0.035), 0 6px 20px -6px rgba(0, 0, 0, 0.24)`
       : `0 0 0 1px ${border}, 0 6px 20px -8px rgba(0, 0, 0, 0.06)`,
     "--shadow-composer-focus": dark
-      ? `0 0 0 1px ${composerFocusRing}, 0 0 0 3.5px ${accent}22, inset 0 1px 0 rgba(255, 255, 255, 0.045), 0 10px 28px -6px rgba(0, 0, 0, 0.36)`
-      : `0 0 0 1px ${composerFocusRing}, 0 0 0 3.5px ${accent}1c, 0 10px 28px -8px rgba(0, 0, 0, 0.09)`,
+      ? `0 0 0 1px ${composerFocusBorder}, inset 0 1px 0 rgba(255, 255, 255, 0.045), 0 10px 28px -6px rgba(0, 0, 0, 0.36)`
+      : `0 0 0 1px ${composerFocusBorder}, 0 10px 28px -8px rgba(0, 0, 0, 0.08)`,
     "--shadow-dialog": dark
       ? `0 20px 48px -12px rgba(0, 0, 0, 0.5), 0 0 0 1px ${border}`
       : `0 20px 48px -12px rgba(0, 0, 0, 0.14), 0 0 0 1px ${border}`,

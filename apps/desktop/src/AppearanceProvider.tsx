@@ -12,7 +12,7 @@ import {
   readAppearance,
   resolveTheme,
   saveAppearance,
-  TYPOGRAPHY_MIGRATION_KEY,
+  TYPOGRAPHY_UNIFIED_KEY,
   type Appearance,
   type ThemeKind,
 } from "./appearance";
@@ -27,7 +27,7 @@ export function AppearanceProvider({ children }: { children: ReactNode }) {
   const [rawSettings, setSettings] = useState(initial.settings);
   let migrateTypography = false;
   try {
-    migrateTypography = !localStorage.getItem(TYPOGRAPHY_MIGRATION_KEY);
+    migrateTypography = !localStorage.getItem(TYPOGRAPHY_UNIFIED_KEY);
   } catch {
     /* Ignore restricted storage in embedded contexts. */
   }
