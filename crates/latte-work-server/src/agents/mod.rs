@@ -8,6 +8,7 @@ pub(crate) mod claude_skills;
 pub(crate) mod codex;
 pub(crate) mod codex_jobs;
 mod codex_skills;
+pub use codex_skills::CommandSkillCache;
 pub(crate) mod codex_title;
 mod opencode;
 mod titles;
@@ -405,13 +406,34 @@ pub(crate) fn traex_skill_info(
     Ok(None)
 }
 
+pub async fn cache_command_skill_paths(
+    cache: &std::sync::Arc<std::sync::Mutex<CommandSkillCache>>,
+    agent: &str,
+    project_path: &str,
+    environment: &latte_work_protocol::AgentEnvironment,
+    paths: std::collections::HashMap<String, String>,
+) {
+    let cache = cache.clone();
+    let agent = agent.to_owned();
+    let project = std::path::PathBuf::from(project_path);
+    let env = environment.clone();
+    let _ = tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        tokio::task::spawn_blocking(move || {
+            CommandSkillCache::record_blocking(&cache, &agent, &project, &env, paths);
+        }),
+    )
+    .await;
+}
+
 /// Inspect known native skill locations. This never starts an Agent or grants file access.
 pub async fn skill_info(
     agent: &str,
     project: std::path::PathBuf,
     name: String,
     environment: latte_work_protocol::AgentEnvironment,
-    native_skill_path: Option<std::path::PathBuf>,
+    session_skill_path: Option<std::path::PathBuf>,
+    command_skill_cache: Option<std::sync::Arc<std::sync::Mutex<CommandSkillCache>>>,
 ) -> Result<Option<latte_work_protocol::SkillInfo>> {
     type SkillFinder = fn(
         &std::path::Path,
@@ -438,13 +460,32 @@ pub async fn skill_info(
         std::time::Duration::from_secs(3),
         tokio::task::spawn_blocking(move || {
             let _permit = permit;
-            if let Some(skill_md) = native_skill_path
-                && codex_skills::is_valid_lookup_name(&name)
-                && skill_md.is_absolute()
-                && skill_md.file_name().and_then(|s| s.to_str()) == Some("SKILL.md")
-                && codex_skills::is_native_path_enabled(&agent_id, &environment, &skill_md, &name)
-                && let Some(dir) = skill_md.parent()
-                && let Ok(Some(found)) = claude_skills::inspect(dir, &name)
+            if let Some(skill_md) = session_skill_path
+                && let Some(found) = codex_skills::inspect_verified_native_path(
+                    &agent_id,
+                    &environment,
+                    &skill_md,
+                    &name,
+                    None,
+                )
+            {
+                return Ok(Some(found));
+            }
+            if let Some(cache) = command_skill_cache
+                && let Some((skill_md, stamp)) = CommandSkillCache::lookup_blocking(
+                    &cache,
+                    &agent_id,
+                    &project,
+                    &environment,
+                    &name,
+                )
+                && let Some(found) = codex_skills::inspect_verified_native_path(
+                    &agent_id,
+                    &environment,
+                    &skill_md,
+                    &name,
+                    stamp,
+                )
             {
                 return Ok(Some(found));
             }

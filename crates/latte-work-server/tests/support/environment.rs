@@ -1421,6 +1421,115 @@ async fn custom_agent_environment_resolves_agent_commands_and_skill_info_for_col
                 }
                 let _ = std::fs::remove_dir_all(&repo_anchored);
                 let _ = std::fs::remove_dir_all(&repo_space_title);
+
+                // P2 & P3 regressions:
+                // 1) Read-only `Skills` (opening global skills settings) must NOT evict cached
+                //    `AgentCommands` paths (tested with `"name": quoted-key`).
+                // 2) Renaming a project skill across a branch switch (from `team-check` to
+                //    `lint-check` at the same path) must revalidate and return the user copy of
+                //    `team-check` without requiring a fresh `AgentCommands` probe.
+                let repo_quoted = project_dir.path().join(".codex/skills/quoted-dir");
+                let user_quoted = instance_dir.path().join("skills/quoted-key");
+                std::fs::create_dir_all(&repo_quoted).unwrap();
+                std::fs::create_dir_all(&user_quoted).unwrap();
+                std::fs::write(
+                    repo_quoted.join("SKILL.md"),
+                    "---\n\"name\": quoted-key\ndescription: repo quoted key\n---\nbody\n",
+                )
+                .unwrap();
+                std::fs::write(
+                    user_quoted.join("SKILL.md"),
+                    "---\nname: quoted-key\ndescription: user quoted key\n---\nbody\n",
+                )
+                .unwrap();
+
+                let repo_branch_skill =
+                    project_dir.path().join(".codex/skills/shared-branch-skill");
+                let user_team_check = instance_dir.path().join("skills/team-check");
+                std::fs::create_dir_all(&repo_branch_skill).unwrap();
+                std::fs::create_dir_all(&user_team_check).unwrap();
+                std::fs::write(
+                    repo_branch_skill.join("SKILL.md"),
+                    "---\nname: team-check\ndescription: repo team-check on branch A\n---\nbody\n",
+                )
+                .unwrap();
+                std::fs::write(
+                    user_team_check.join("SKILL.md"),
+                    "---\nname: team-check\ndescription: user team-check\n---\nbody\n",
+                )
+                .unwrap();
+
+                let Response::AgentCommands { commands } = request_with_app_agent_config(
+                    &target,
+                    Request::AgentCommands {
+                        agent: "codex".into(),
+                        project_id: project.id.clone(),
+                        provider: None,
+                    },
+                    resolve,
+                )
+                .await
+                .unwrap() else {
+                    panic!("expected codex commands")
+                };
+                assert!(commands.iter().any(|c| c.name == "quoted-key"));
+                assert!(commands.iter().any(|c| c.name == "team-check"));
+
+                // Read-only `Request::Skills` must keep the cached path intact.
+                assert!(matches!(
+                    ask(&mut observer, Request::Skills { project_id: None }).await,
+                    Response::Skills { .. }
+                ));
+                let Response::SkillInfo {
+                    skill: Some(quoted_after_skills),
+                } = request_with_app_agent_config(
+                    &target,
+                    Request::SkillInfo {
+                        provider: None,
+                        session_id: cold_codex.id.clone(),
+                        name: "quoted-key".into(),
+                    },
+                    resolve,
+                )
+                .await
+                .unwrap()
+                else {
+                    panic!("expected SkillInfo(quoted-key)")
+                };
+                assert_eq!(
+                    std::path::PathBuf::from(&quoted_after_skills.directory),
+                    repo_quoted.canonicalize().unwrap()
+                );
+
+                // Simulate branch switch renaming the project skill at the same path to `lint-check`.
+                std::fs::write(
+                    repo_branch_skill.join("SKILL.md"),
+                    "---\nname: lint-check\ndescription: repo lint-check on branch B\n---\nbody\n",
+                )
+                .unwrap();
+                let Response::SkillInfo {
+                    skill: Some(team_after_switch),
+                } = request_with_app_agent_config(
+                    &target,
+                    Request::SkillInfo {
+                        provider: None,
+                        session_id: cold_codex.id.clone(),
+                        name: "team-check".into(),
+                    },
+                    resolve,
+                )
+                .await
+                .unwrap()
+                else {
+                    panic!("expected SkillInfo(team-check) after branch switch")
+                };
+                assert_eq!(
+                    std::path::PathBuf::from(&team_after_switch.directory),
+                    user_team_check.canonicalize().unwrap()
+                );
+
+                let _ = std::fs::remove_dir_all(&repo_quoted);
+                let _ = std::fs::remove_dir_all(&repo_branch_skill);
             }
             ask(
                 &mut observer,

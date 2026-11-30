@@ -79,6 +79,225 @@ fn effective_command_name<'a>(
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct FileStamp {
+    len: u64,
+    modified: Option<std::time::SystemTime>,
+    #[cfg(unix)]
+    dev: u64,
+    #[cfg(unix)]
+    ino: u64,
+}
+
+impl FileStamp {
+    fn capture(path: &Path) -> Option<Self> {
+        let meta = std::fs::metadata(path).ok()?;
+        if !meta.is_file() {
+            return None;
+        }
+        #[cfg(unix)]
+        use std::os::unix::fs::MetadataExt;
+        Some(Self {
+            len: meta.len(),
+            modified: meta.modified().ok(),
+            #[cfg(unix)]
+            dev: meta.dev(),
+            #[cfg(unix)]
+            ino: meta.ino(),
+        })
+    }
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct CommandSkillScope {
+    agent: String,
+    project_path: PathBuf,
+    environment: AgentEnvironment,
+}
+
+struct CachedSkillCatalog {
+    scope: CommandSkillScope,
+    git_head: Option<Vec<u8>>,
+    paths: std::collections::HashMap<String, (PathBuf, Option<FileStamp>)>,
+}
+
+#[derive(Default)]
+pub struct CommandSkillCache {
+    entries: VecDeque<CachedSkillCatalog>,
+}
+
+impl CommandSkillCache {
+    const CAPACITY: usize = 64;
+
+    pub(crate) fn record_blocking(
+        cache: &std::sync::Mutex<Self>,
+        agent: &str,
+        project_path: &Path,
+        environment: &AgentEnvironment,
+        raw_paths: std::collections::HashMap<String, String>,
+    ) {
+        let normalized = project_path
+            .canonicalize()
+            .unwrap_or_else(|_| project_path.to_path_buf());
+        let git_head = git_head_snapshot(&normalized);
+        let paths = raw_paths
+            .into_iter()
+            .map(|(name, raw_path)| {
+                let pb = PathBuf::from(raw_path);
+                let stamp = FileStamp::capture(&pb);
+                (name, (pb, stamp))
+            })
+            .collect();
+        let scope = CommandSkillScope {
+            agent: agent.to_owned(),
+            project_path: normalized,
+            environment: environment.clone(),
+        };
+        if let Ok(mut guard) = cache.lock() {
+            guard.entries.retain(|entry| entry.scope != scope);
+            if guard.entries.len() >= Self::CAPACITY {
+                guard.entries.pop_front();
+            }
+            guard.entries.push_back(CachedSkillCatalog {
+                scope,
+                git_head,
+                paths,
+            });
+        }
+    }
+
+    pub(crate) fn lookup_blocking(
+        cache: &std::sync::Mutex<Self>,
+        agent: &str,
+        project_path: &Path,
+        environment: &AgentEnvironment,
+        name: &str,
+    ) -> Option<(PathBuf, Option<FileStamp>)> {
+        let normalized = project_path
+            .canonicalize()
+            .unwrap_or_else(|_| project_path.to_path_buf());
+        let current_head = git_head_snapshot(&normalized);
+        let mut guard = cache.lock().ok()?;
+        let idx = guard.entries.iter().rposition(|entry| {
+            entry.scope.agent == agent
+                && entry.scope.project_path == normalized
+                && &entry.scope.environment == environment
+        })?;
+        if guard.entries[idx].git_head != current_head {
+            guard.entries.remove(idx);
+            return None;
+        }
+        guard.entries[idx].paths.get(name).cloned()
+    }
+
+    pub fn clear(&mut self) {
+        self.entries.clear();
+    }
+}
+
+fn read_bounded_bytes(path: &Path, limit: usize) -> Option<Vec<u8>> {
+    let file = std::fs::File::open(path).ok()?;
+    let meta = file.metadata().ok()?;
+    if !meta.is_file() || meta.len() > limit as u64 {
+        return None;
+    }
+    let mut buf = Vec::new();
+    file.take(limit as u64 + 1).read_to_end(&mut buf).ok()?;
+    (buf.len() <= limit).then_some(buf)
+}
+
+fn git_head_snapshot(project: &Path) -> Option<Vec<u8>> {
+    let mut dot_git_pair = None;
+    for ancestor in project.ancestors().take(32) {
+        let candidate = ancestor.join(".git");
+        if candidate.exists() {
+            dot_git_pair = Some((ancestor, candidate));
+            break;
+        }
+    }
+    let (repo_root, dot_git) = dot_git_pair?;
+    let git_dir = if dot_git.is_dir() {
+        dot_git
+    } else {
+        let raw = String::from_utf8(read_bounded_bytes(&dot_git, 4096)?).ok()?;
+        let rel = raw.trim().strip_prefix("gitdir:")?.trim();
+        let p = Path::new(rel);
+        if p.is_absolute() {
+            p.to_path_buf()
+        } else {
+            repo_root.join(p)
+        }
+    };
+    let head_bytes = read_bounded_bytes(&git_dir.join("HEAD"), 4096)?;
+    let mut snapshot = head_bytes.clone();
+    snapshot.push(b'\n');
+    if let Ok(head_str) = std::str::from_utf8(&head_bytes)
+        && let Some(ref_rel) = head_str.trim().strip_prefix("ref:").map(str::trim)
+        && !ref_rel.starts_with('/')
+        && !ref_rel
+            .split('/')
+            .any(|seg| seg.is_empty() || seg == "." || seg == "..")
+    {
+        let common_dir = read_bounded_bytes(&git_dir.join("commondir"), 4096)
+            .and_then(|b| String::from_utf8(b).ok())
+            .map(|s| {
+                let trimmed = s.trim();
+                let p = Path::new(trimmed);
+                if p.is_absolute() {
+                    p.to_path_buf()
+                } else {
+                    git_dir.join(p)
+                }
+            })
+            .unwrap_or_else(|| git_dir.clone());
+        if let Some(oid) = read_bounded_bytes(&git_dir.join(ref_rel), 256)
+            .or_else(|| read_bounded_bytes(&common_dir.join(ref_rel), 256))
+        {
+            snapshot.extend_from_slice(&oid);
+        } else if let Ok(meta) = std::fs::metadata(common_dir.join("packed-refs")) {
+            snapshot.extend_from_slice(&meta.len().to_le_bytes());
+            if let Ok(modified) = meta.modified()
+                && let Ok(dur) = modified.duration_since(std::time::UNIX_EPOCH)
+            {
+                snapshot.extend_from_slice(&dur.as_nanos().to_le_bytes());
+            }
+        }
+    }
+    Some(snapshot)
+}
+
+pub(super) fn inspect_verified_native_path(
+    agent: &str,
+    environment: &AgentEnvironment,
+    skill_md: &Path,
+    requested: &str,
+    expected_stamp: Option<FileStamp>,
+) -> Option<SkillInfo> {
+    if !is_valid_lookup_name(requested)
+        || !skill_md.is_absolute()
+        || skill_md.file_name().and_then(|s| s.to_str()) != Some("SKILL.md")
+        || !is_native_path_enabled(agent, environment, skill_md, requested)
+    {
+        return None;
+    }
+    let dir = skill_md.parent()?;
+    let canon_dir = dir.canonicalize().ok()?;
+    let canon_slug = canon_dir.file_name()?.to_str()?;
+    let (info, raw_name) = super::claude_skills::inspect_with_raw_name(&canon_dir, requested)
+        .ok()
+        .flatten()?;
+    let still_matches = match &raw_name {
+        super::claude_skills::FrontmatterField::Scalar(_)
+        | super::claude_skills::FrontmatterField::MissingOrNull => {
+            effective_command_name(&raw_name, canon_slug) == Some(requested)
+        }
+        super::claude_skills::FrontmatterField::Invalid => {
+            expected_stamp.is_some() && FileStamp::capture(skill_md) == expected_stamp
+        }
+    };
+    still_matches.then_some(info)
+}
+
 pub(super) fn is_native_path_enabled(
     agent: &str,
     environment: &AgentEnvironment,
@@ -1430,5 +1649,122 @@ mod tests {
         );
         assert_eq!(resolved_space_title.name, "space-title");
         assert_eq!(resolved_space_title.description, "user space-title copy");
+    }
+
+    #[test]
+    fn revalidates_cached_skill_paths_after_branch_switch_or_rename_and_supports_quoted_keys() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().join("home");
+        let codex_home = home.join(".codex");
+        let repo = temp.path().join("repo");
+        std::fs::create_dir_all(repo.join(".git/refs/heads")).unwrap();
+        std::fs::write(repo.join(".git/HEAD"), "ref: refs/heads/branch-a\n").unwrap();
+        std::fs::write(
+            repo.join(".git/refs/heads/branch-a"),
+            "1111111111111111111111111111111111111111\n",
+        )
+        .unwrap();
+        std::fs::write(
+            repo.join(".git/refs/heads/branch-b"),
+            "2222222222222222222222222222222222222222\n",
+        )
+        .unwrap();
+
+        let shared_repo_dir = repo.join(".codex/skills/shared-check");
+        let user_team_dir = codex_home.join("skills/team-check");
+        std::fs::create_dir_all(&shared_repo_dir).unwrap();
+        std::fs::create_dir_all(&user_team_dir).unwrap();
+        let shared_md = shared_repo_dir.join("SKILL.md");
+        std::fs::write(
+            &shared_md,
+            "---\nname: team-check\ndescription: repo team check on branch A\n---\nbody\n",
+        )
+        .unwrap();
+        std::fs::write(
+            user_team_dir.join("SKILL.md"),
+            "---\nname: team-check\ndescription: user team check\n---\nbody\n",
+        )
+        .unwrap();
+
+        let env = AgentEnvironment(BTreeMap::from([
+            ("HOME".into(), home.to_string_lossy().into_owned()),
+            (
+                "CODEX_HOME".into(),
+                codex_home.to_string_lossy().into_owned(),
+            ),
+        ]));
+
+        let cache = std::sync::Mutex::new(CommandSkillCache::default());
+        CommandSkillCache::record_blocking(
+            &cache,
+            "codex",
+            &repo,
+            &env,
+            std::collections::HashMap::from([(
+                "team-check".into(),
+                shared_md
+                    .canonicalize()
+                    .unwrap()
+                    .to_string_lossy()
+                    .into_owned(),
+            )]),
+        );
+
+        // On branch A, the cached path is valid and points to the repo copy.
+        let (cached_path, cached_stamp) =
+            CommandSkillCache::lookup_blocking(&cache, "codex", &repo, &env, "team-check")
+                .expect("cached on branch A");
+        let verified_a =
+            inspect_verified_native_path("codex", &env, &cached_path, "team-check", cached_stamp)
+                .expect("valid on branch A");
+        assert_eq!(
+            PathBuf::from(&verified_a.directory),
+            shared_repo_dir.canonicalize().unwrap()
+        );
+
+        // Case 1: Even BEFORE `.git/HEAD` changes (e.g. working-tree edit or open session path),
+        // renaming the project skill to `lint-check` rejects the stale path for `team-check`.
+        std::fs::write(
+            &shared_md,
+            "---\nname: lint-check\ndescription: repo lint check on branch B\n---\nbody\n",
+        )
+        .unwrap();
+        assert!(
+            inspect_verified_native_path("codex", &env, &cached_path, "team-check", cached_stamp)
+                .is_none()
+        );
+        let fallback_user = find(&repo, "team-check", &env).unwrap().unwrap();
+        assert_eq!(
+            PathBuf::from(&fallback_user.directory),
+            user_team_dir.canonicalize().unwrap()
+        );
+
+        // Case 2: Switching `.git/HEAD` to `branch-b` also invalidates `CommandSkillCache` directly.
+        std::fs::write(repo.join(".git/HEAD"), "ref: refs/heads/branch-b\n").unwrap();
+        assert!(
+            CommandSkillCache::lookup_blocking(&cache, "codex", &repo, &env, "team-check")
+                .is_none()
+        );
+
+        // Case 3: Quoted YAML key `"name": quoted-key` resolves project copy ahead of user copy.
+        let repo_quoted = repo.join(".codex/skills/quoted-dir");
+        let user_quoted = codex_home.join("skills/quoted-key");
+        std::fs::create_dir_all(&repo_quoted).unwrap();
+        std::fs::create_dir_all(&user_quoted).unwrap();
+        std::fs::write(
+            repo_quoted.join("SKILL.md"),
+            "---\n\"name\": quoted-key\ndescription: repo quoted key\n---\nbody\n",
+        )
+        .unwrap();
+        std::fs::write(
+            user_quoted.join("SKILL.md"),
+            "---\nname: quoted-key\ndescription: user quoted key\n---\nbody\n",
+        )
+        .unwrap();
+        let resolved_quoted = find(&repo, "quoted-key", &env).unwrap().unwrap();
+        assert_eq!(
+            PathBuf::from(&resolved_quoted.directory),
+            repo_quoted.canonicalize().unwrap()
+        );
     }
 }

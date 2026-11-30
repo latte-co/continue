@@ -98,8 +98,52 @@ fn strip_yaml_node_properties(mut raw: &str) -> Option<(NodeProps, &str)> {
     Some((props, raw.trim_start_matches([' ', '\t'])))
 }
 
-fn split_top_level_key(line: &str) -> Option<(&str, &str)> {
+fn split_top_level_key(line: &str) -> Option<(String, &str)> {
     if line.starts_with([' ', '\t']) {
+        return None;
+    }
+    if line.starts_with('"') {
+        let mut escaped = false;
+        for (idx, ch) in line.char_indices().skip(1) {
+            if escaped {
+                escaped = false;
+                continue;
+            }
+            if ch == '\\' {
+                escaped = true;
+                continue;
+            }
+            if ch == '"' {
+                let k = parse_double_quoted_yaml(&line[..=idx])?;
+                if k.is_empty() {
+                    return None;
+                }
+                let rest = line[idx + 1..].trim_start_matches([' ', '\t']);
+                let after_colon = rest.strip_prefix(':')?;
+                return (after_colon.is_empty() || after_colon.starts_with([' ', '\t']))
+                    .then_some((k, after_colon));
+            }
+        }
+        return None;
+    }
+    if line.starts_with('\'') {
+        let mut iter = line.char_indices().skip(1).peekable();
+        while let Some((idx, ch)) = iter.next() {
+            if ch == '\'' {
+                if iter.peek().is_some_and(|&(_, next_ch)| next_ch == '\'') {
+                    iter.next();
+                    continue;
+                }
+                let k = parse_single_quoted_yaml(&line[..=idx])?;
+                if k.is_empty() {
+                    return None;
+                }
+                let rest = line[idx + 1..].trim_start_matches([' ', '\t']);
+                let after_colon = rest.strip_prefix(':')?;
+                return (after_colon.is_empty() || after_colon.starts_with([' ', '\t']))
+                    .then_some((k, after_colon));
+            }
+        }
         return None;
     }
     let bytes = line.as_bytes();
@@ -109,7 +153,7 @@ fn split_top_level_key(line: &str) -> Option<(&str, &str)> {
             if k.is_empty() {
                 return None;
             }
-            return Some((k, &line[idx + 1..]));
+            return Some((k.to_owned(), &line[idx + 1..]));
         }
     }
     None
@@ -955,6 +999,20 @@ mod tests {
         assert_eq!(
             parse_field("---\nname: first\n  second # continuation\n---", "name"),
             FrontmatterField::Scalar("first second".into())
+        );
+        assert_eq!(
+            parse_field(
+                "---\n\"name\": quoted-key\n'description': 'quoted-desc'\n---",
+                "name"
+            ),
+            FrontmatterField::Scalar("quoted-key".into())
+        );
+        assert_eq!(
+            field(
+                "---\n\"name\": quoted-key\n'description': 'quoted-desc'\n---",
+                "description"
+            ),
+            "quoted-desc"
         );
         for invalid_doc in [
             "---\nname: \"unclosed # comment\n---",

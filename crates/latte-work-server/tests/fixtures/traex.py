@@ -122,7 +122,7 @@ for line in sys.stdin:
                 if ln.startswith((' ', '\t')) or ':' not in ln:
                     continue
                 k, rest = ln.split(':', 1)
-                if k.strip() != 'name':
+                if k.strip().strip('"').strip("'") != 'name':
                     continue
                 raw = rest.strip()
                 while raw.startswith('&'):

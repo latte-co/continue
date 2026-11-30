@@ -43,69 +43,7 @@ use tokio::{
 };
 use tokio_util::codec::{FramedRead, LinesCodec};
 
-#[derive(Clone, PartialEq, Eq)]
-struct CommandSkillScope {
-    agent: String,
-    project_path: PathBuf,
-    environment: latte_work_protocol::AgentEnvironment,
-}
-
-#[derive(Default)]
-struct CommandSkillCache {
-    entries: std::collections::VecDeque<(CommandSkillScope, HashMap<String, String>)>,
-}
-
-impl CommandSkillCache {
-    const CAPACITY: usize = 64;
-
-    fn normalize_project_path(path: &str) -> PathBuf {
-        Path::new(path)
-            .canonicalize()
-            .unwrap_or_else(|_| PathBuf::from(path))
-    }
-
-    fn insert(
-        &mut self,
-        agent: &str,
-        project_path: &str,
-        environment: &latte_work_protocol::AgentEnvironment,
-        paths: HashMap<String, String>,
-    ) {
-        let scope = CommandSkillScope {
-            agent: agent.to_owned(),
-            project_path: Self::normalize_project_path(project_path),
-            environment: environment.clone(),
-        };
-        self.entries.retain(|(existing, _)| existing != &scope);
-        if self.entries.len() >= Self::CAPACITY {
-            self.entries.pop_front();
-        }
-        self.entries.push_back((scope, paths));
-    }
-
-    fn get(
-        &self,
-        agent: &str,
-        project_path: &str,
-        environment: &latte_work_protocol::AgentEnvironment,
-        name: &str,
-    ) -> Option<String> {
-        let normalized = Self::normalize_project_path(project_path);
-        self.entries
-            .iter()
-            .rev()
-            .find(|(scope, _)| {
-                scope.agent == agent
-                    && scope.project_path == normalized
-                    && &scope.environment == environment
-            })
-            .and_then(|(_, paths)| paths.get(name).cloned())
-    }
-
-    fn clear(&mut self) {
-        self.entries.clear();
-    }
-}
+use agents::CommandSkillCache;
 
 #[derive(Clone)]
 struct Service {
@@ -711,10 +649,15 @@ async fn dispatch_admitted(
                 .turn_config(&agent, None, provider)?;
             let (commands, skill_paths) =
                 runtime::commands(binary, &agent, &project.path, &config).await?;
-            if let Some(paths) = skill_paths
-                && let Ok(mut cache) = s.command_skill_paths.lock()
-            {
-                cache.insert(&agent, &project.path, &config.environment, paths);
+            if let Some(paths) = skill_paths {
+                agents::cache_command_skill_paths(
+                    &s.command_skill_paths,
+                    &agent,
+                    &project.path,
+                    &config.environment,
+                    paths,
+                )
+                .await;
             }
             Response::AgentCommands { commands }
         }
@@ -1951,6 +1894,12 @@ async fn dispatch_admitted(
             if project_id.is_some() {
                 bail!("技能管理仅支持当前主机的全局技能，不支持项目级管理");
             }
+            let is_skill_mutation = matches!(
+                &action,
+                Request::SetSkillState { .. }
+                    | Request::InstallSkill { .. }
+                    | Request::ImportSkillFiles { .. }
+            );
             let manager = s.skills.clone();
             let res = s
                 .skill_worker
@@ -1987,7 +1936,8 @@ async fn dispatch_admitted(
                     }
                 })
                 .await?;
-            if matches!(res, Response::Skills { .. })
+            if is_skill_mutation
+                && matches!(res, Response::Skills { .. })
                 && let Ok(mut cache) = s.command_skill_paths.lock()
             {
                 cache.clear();
@@ -2014,28 +1964,23 @@ async fn dispatch_admitted(
                     .await
                     .unwrap_or_default(),
             };
-            let native_skill_path = if matches!(session.agent.as_str(), "codex" | "traex") {
-                match runtime::session_skill_path(&s.runs, &session_id, &name).await {
-                    Some(path) => Some(std::path::PathBuf::from(path)),
-                    None => s
-                        .command_skill_paths
-                        .lock()
-                        .ok()
-                        .and_then(|cache| {
-                            cache.get(&session.agent, &project.path, &environment, &name)
-                        })
-                        .map(std::path::PathBuf::from),
-                }
+            let is_app_server_agent = matches!(session.agent.as_str(), "codex" | "traex");
+            let session_skill_path = if is_app_server_agent {
+                runtime::session_skill_path(&s.runs, &session_id, &name)
+                    .await
+                    .map(std::path::PathBuf::from)
             } else {
                 None
             };
+            let command_skill_cache = is_app_server_agent.then(|| s.command_skill_paths.clone());
             Response::SkillInfo {
                 skill: agents::skill_info(
                     &session.agent,
                     project.path.into(),
                     name,
                     environment,
-                    native_skill_path,
+                    session_skill_path,
+                    command_skill_cache,
                 )
                 .await?,
             }
