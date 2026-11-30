@@ -106,6 +106,28 @@ describe("smartPasteTransform", () => {
     ).toBeNull();
   });
 
+  it("preserves leading slash when raw editor HTML contains only a command pill and plain arguments", () => {
+    const pillWithArgsHtml =
+      '<p><span class="composer-command-pill" data-command-name="doc-coauthoring" data-command-icon="skill"><span class="composer-command-pill-icon"><svg></svg></span><span class="composer-command-pill-label">doc-coauthoring</span></span> 整理大纲</p>';
+    expect(htmlToComposerMarkdown(pillWithArgsHtml)).toBe(
+      "/doc-coauthoring 整理大纲",
+    );
+    expect(
+      smartPasteTransform({
+        clipboardText: "doc-coauthoring 整理大纲",
+        clipboardHtml: pillWithArgsHtml,
+        hasHtmlType: true,
+        currentValue: "",
+        selectionStart: 0,
+        selectionEnd: 0,
+      }),
+    ).toBe("/doc-coauthoring 整理大纲");
+
+    const pillOnlyHtml =
+      '<p><span class="composer-command-pill" data-command-name="compact" data-command-icon="command"><span>compact</span></span></p>';
+    expect(htmlToComposerMarkdown(pillOnlyHtml)).toBe("/compact");
+  });
+
   it("converts multi-row TSV clipboard data into a GFM pipe table", () => {
     expect(tsvToMarkdownTable("指标\t数值\n延迟\t12ms\n吞吐\t1200")).toBe(
       "| 指标 | 数值 |\n| --- | --- |\n| 延迟 | 12ms |\n| 吞吐 | 1200 |",

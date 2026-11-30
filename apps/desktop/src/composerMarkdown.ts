@@ -1231,12 +1231,18 @@ export function resolveDocPosFromMarkdownOffset(
   return Math.max(0, Math.min(doc.content.size, best));
 }
 
+function extractHtmlCommandPillName(el: Element): string | null {
+  const raw = el.getAttribute("data-command-name")?.trim().replace(/^\/+/, "");
+  if (!raw || raw.length > 256 || /[\s/]/.test(raw)) return null;
+  return raw;
+}
+
 function serializeHtmlInline(node: Node): string {
   if (node.nodeType === Node.TEXT_NODE) {
     return (node.textContent ?? "").replace(/\u00A0/g, " ");
   }
   if (!(node instanceof HTMLElement)) return "";
-  const commandName = node.getAttribute("data-command-name")?.trim();
+  const commandName = extractHtmlCommandPillName(node);
   if (commandName) return `/${commandName}`;
   const tag = node.tagName.toLowerCase();
   if (tag === "br") return "\n";
@@ -1446,15 +1452,26 @@ export function htmlToComposerMarkdown(html: string): string | null {
 
   // Convert only when semantic rich HTML tags are actually present; ignore
   // syntax-colored IDE/terminal `<div><span>` wrappers.
-  const hasRichElement = Boolean(
-    body.querySelector(
-      'a[href^="http://"], a[href^="https://"], [data-command-name], table, ul, ol, pre, blockquote, h1, h2, h3, h4, h5, h6, code, strong, em, del',
-    ),
+  const hasCommandPill = Array.from(
+    body.querySelectorAll("[data-command-name]"),
+  ).some(
+    (el) =>
+      extractHtmlCommandPillName(el) !== null &&
+      !el.closest("script, style, meta, link, noscript, svg, head, pre"),
   );
+  const hasRichElement =
+    hasCommandPill ||
+    Boolean(
+      body.querySelector(
+        'a[href^="http://"], a[href^="https://"], table, ul, ol, pre, blockquote, h1, h2, h3, h4, h5, h6, code, strong, em, del',
+      ),
+    );
   if (!hasRichElement) return null;
 
   const converted = serializeHtmlBlocks(body).join("\n").trim();
-  if (!converted || !hasRichComposerMarkdown(converted)) return null;
+  if (!converted || (!hasCommandPill && !hasRichComposerMarkdown(converted))) {
+    return null;
+  }
   return converted;
 }
 

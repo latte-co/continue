@@ -2596,3 +2596,69 @@ it("preserves leading slash when copying and pasting formatted skill instruction
     expect(mocks.send).toHaveBeenCalledWith("1. /doc-coauthoring 整理大纲"),
   );
 });
+
+it("preserves leading slash when pasting raw editor HTML with only a command pill and plain arguments", async () => {
+  mocks.request.mockImplementation(async (_hostId, req) =>
+    req.method === "agent_commands"
+      ? {
+          kind: "agent_commands",
+          commands: [
+            {
+              name: "doc-coauthoring",
+              display_name: "Doc Coauthoring",
+              description: "Coauthor structured docs",
+              argument_hint: "[任务说明]",
+              kind: "skill",
+            },
+          ],
+        }
+      : { kind: "files", entries: [] },
+  );
+  mocks.send.mockResolvedValue(true);
+
+  const first = render(<Harness agent="codex" />);
+  type("/doc");
+  fireEvent.click(
+    await screen.findByRole("option", { name: /Doc Coauthoring/ }),
+  );
+  const rich = screen.getByRole("textbox", { name: "任务输入" });
+  const pmEditor = (
+    rich as unknown as {
+      editor: {
+        state: {
+          tr: { insertText: (text: string) => unknown };
+        };
+        view: { dispatch: (tr: unknown) => void };
+      };
+    }
+  ).editor;
+  act(() => {
+    pmEditor.view.dispatch(pmEditor.state.tr.insertText("整理大纲"));
+  });
+  const plainPillNodeViewHtml = rich.innerHTML;
+  expect(plainPillNodeViewHtml).toContain(
+    'data-command-name="doc-coauthoring"',
+  );
+  expect(plainPillNodeViewHtml).toContain(">doc-coauthoring</span>");
+  expect(rich.textContent).toBe("doc-coauthoring 整理大纲");
+  first.unmount();
+
+  render(<Harness agent="codex" />);
+  fireEvent.paste(screen.getByRole("textbox", { name: "任务输入" }), {
+    clipboardData: {
+      files: [],
+      types: ["text/plain", "text/html"],
+      getData: (mime: string) =>
+        mime === "text/html"
+          ? plainPillNodeViewHtml
+          : "doc-coauthoring 整理大纲",
+    },
+  });
+  await waitFor(() => {
+    expect(inputText()).toBe("/doc-coauthoring 整理大纲");
+  });
+  fireEvent.click(screen.getByText("发送"));
+  await waitFor(() =>
+    expect(mocks.send).toHaveBeenCalledWith("/doc-coauthoring 整理大纲"),
+  );
+});

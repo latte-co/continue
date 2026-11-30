@@ -25,54 +25,278 @@ pub(crate) fn read(path: &Path, limit: u64) -> Result<String> {
     }
     String::from_utf8(bytes).context("Skill 文件不是 UTF-8")
 }
-// Only display scalar frontmatter fields. Never evaluate templates, YAML tags or body commands.
-pub(crate) fn field(document: &str, key: &str) -> String {
-    let mut lines = document.trim_start_matches('\u{feff}').lines();
-    if lines.next().map(str::trim) != Some("---") {
-        return String::new();
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum FrontmatterField {
+    MissingOrNull,
+    Scalar(String),
+    Invalid,
+}
+
+#[derive(Copy, Clone, PartialEq, Eq)]
+enum ContinuationMode {
+    Block,
+    Plain,
+}
+
+fn strip_yaml_key<'a>(line: &'a str, key: &str) -> Option<&'a str> {
+    if line.starts_with([' ', '\t']) {
+        return None;
     }
-    let mut found = false;
-    let mut value = String::new();
-    for line in lines {
-        if line.trim() == "---" {
+    let rest = line.strip_prefix(key)?.trim_start_matches([' ', '\t']);
+    let after_colon = rest.strip_prefix(':')?;
+    if after_colon.is_empty() || after_colon.starts_with([' ', '\t']) {
+        Some(after_colon)
+    } else {
+        None
+    }
+}
+
+fn strip_plain_yaml_comment(raw: &str) -> &str {
+    let bytes = raw.as_bytes();
+    for (idx, &b) in bytes.iter().enumerate() {
+        if b == b'#' && (idx == 0 || matches!(bytes[idx - 1], b' ' | b'\t')) {
+            return raw[..idx].trim_end_matches([' ', '\t']);
+        }
+    }
+    raw.trim_end_matches([' ', '\t'])
+}
+
+fn is_block_scalar_header(raw: &str) -> bool {
+    let Some(first) = raw.chars().next() else {
+        return false;
+    };
+    if first != '>' && first != '|' {
+        return false;
+    }
+    let mut chars = raw[first.len_utf8()..].chars().peekable();
+    let mut saw_chomp = false;
+    let mut saw_indent = false;
+    while let Some(&ch) = chars.peek() {
+        if !saw_chomp && (ch == '+' || ch == '-') {
+            saw_chomp = true;
+            chars.next();
+        } else if !saw_indent && ch.is_ascii_digit() && ch != '0' {
+            saw_indent = true;
+            chars.next();
+        } else {
             break;
         }
-        if found {
-            if line.starts_with([' ', '\t']) || line.trim().is_empty() {
-                if !value.is_empty() {
-                    value.push(' ');
-                }
-                value.push_str(line.trim());
-                continue;
+    }
+    let rest: String = chars.collect();
+    rest.is_empty()
+        || (rest.starts_with([' ', '\t']) && rest.trim_start_matches([' ', '\t']).starts_with('#'))
+}
+
+fn parse_hex_escape(chars: &[char], idx: &mut usize, digits: usize) -> Option<char> {
+    let end = idx.checked_add(digits)?;
+    if end > chars.len() {
+        return None;
+    }
+    let hex: String = chars[*idx..end].iter().collect();
+    let code = u32::from_str_radix(&hex, 16).ok()?;
+    let decoded = char::from_u32(code)?;
+    *idx = end;
+    Some(decoded)
+}
+
+fn parse_double_quoted_yaml(raw: &str) -> Option<String> {
+    let chars: Vec<char> = raw.chars().collect();
+    if chars.first() != Some(&'"') {
+        return None;
+    }
+    let mut out = String::new();
+    let mut i = 1;
+    while i < chars.len() {
+        match chars[i] {
+            '"' => {
+                let tail: String = chars[i + 1..].iter().collect();
+                let tail = tail.trim_start_matches([' ', '\t']);
+                return if tail.is_empty() || tail.starts_with('#') {
+                    Some(out)
+                } else {
+                    None
+                };
             }
-            break;
+            '\\' => {
+                i += 1;
+                let esc = *chars.get(i)?;
+                i += 1;
+                let decoded = match esc {
+                    '"' => '"',
+                    '\\' => '\\',
+                    '/' => '/',
+                    'b' => '\u{0008}',
+                    'f' => '\u{000C}',
+                    'n' => '\n',
+                    'r' => '\r',
+                    't' => '\t',
+                    '0' => '\0',
+                    'a' => '\u{0007}',
+                    'v' => '\u{000B}',
+                    'e' => '\u{001B}',
+                    ' ' => ' ',
+                    'N' => '\u{0085}',
+                    '_' => '\u{00A0}',
+                    'L' => '\u{2028}',
+                    'P' => '\u{2029}',
+                    'x' => parse_hex_escape(&chars, &mut i, 2)?,
+                    'u' => parse_hex_escape(&chars, &mut i, 4)?,
+                    'U' => parse_hex_escape(&chars, &mut i, 8)?,
+                    other => other,
+                };
+                out.push(decoded);
+            }
+            ch => {
+                out.push(ch);
+                i += 1;
+            }
         }
-        if let Some(raw) = line.strip_prefix(&format!("{key}:")) {
-            let raw = raw.trim();
-            if [">", ">-", ">+", "|", "|-", "|+", ""].contains(&raw) {
-                found = true;
+    }
+    None
+}
+
+fn parse_single_quoted_yaml(raw: &str) -> Option<String> {
+    let chars: Vec<char> = raw.chars().collect();
+    if chars.first() != Some(&'\'') {
+        return None;
+    }
+    let mut out = String::new();
+    let mut i = 1;
+    while i < chars.len() {
+        if chars[i] == '\'' {
+            if chars.get(i + 1) == Some(&'\'') {
+                out.push('\'');
+                i += 2;
                 continue;
             }
-            value = if raw.starts_with('"') {
-                serde_json::from_str::<String>(raw).unwrap_or_default()
-            } else if raw.starts_with('\'') && raw.ends_with('\'') && raw.len() >= 2 {
-                raw[1..raw.len() - 1].replace("''", "'")
-            } else if raw.starts_with(['[', '{', '!', '&', '*']) {
-                String::new()
+            let tail: String = chars[i + 1..].iter().collect();
+            let tail = tail.trim_start_matches([' ', '\t']);
+            return if tail.is_empty() || tail.starts_with('#') {
+                Some(out)
             } else {
-                raw.into()
+                None
             };
-            break;
         }
+        out.push(chars[i]);
+        i += 1;
     }
-    value
+    None
+}
+
+fn finalize_scalar(value: String) -> FrontmatterField {
+    let trimmed = value
         .chars()
         .take(4096)
         .collect::<String>()
         .trim()
-        .to_owned()
+        .to_owned();
+    if trimmed.is_empty() {
+        FrontmatterField::MissingOrNull
+    } else {
+        FrontmatterField::Scalar(trimmed)
+    }
 }
-pub(super) fn inspect(directory: &Path, requested: &str) -> Result<Option<SkillInfo>> {
+
+// Only display scalar frontmatter fields. Never evaluate templates, YAML tags or body commands.
+pub(crate) fn parse_field(document: &str, key: &str) -> FrontmatterField {
+    let mut lines = document.trim_start_matches('\u{feff}').lines();
+    if lines.next().map(str::trim) != Some("---") {
+        return FrontmatterField::MissingOrNull;
+    }
+    let mut continuation: Option<ContinuationMode> = None;
+    let mut value = String::new();
+    for raw_line in lines {
+        let line = raw_line.trim_end_matches('\r');
+        if line.trim() == "---" {
+            break;
+        }
+        if let Some(mode) = continuation {
+            if line.starts_with([' ', '\t']) || line.trim().is_empty() {
+                let trimmed = line.trim();
+                if mode == ContinuationMode::Plain {
+                    if trimmed.is_empty() || trimmed.starts_with('#') {
+                        continue;
+                    }
+                    if trimmed == "-" || trimmed.starts_with("- ") || trimmed.starts_with("-\t") {
+                        return FrontmatterField::Invalid;
+                    }
+                    let piece = strip_plain_yaml_comment(trimmed);
+                    if !piece.is_empty() {
+                        if !value.is_empty() {
+                            value.push(' ');
+                        }
+                        value.push_str(piece);
+                    }
+                } else {
+                    if !value.is_empty() {
+                        value.push(' ');
+                    }
+                    value.push_str(trimmed);
+                }
+                continue;
+            }
+            break;
+        }
+        let trimmed_start = line.trim_start_matches([' ', '\t']);
+        if trimmed_start.is_empty() || trimmed_start.starts_with('#') {
+            continue;
+        }
+        if let Some(after_colon) = strip_yaml_key(line, key) {
+            let raw = after_colon.trim();
+            if raw.is_empty() || raw.starts_with('#') {
+                continuation = Some(ContinuationMode::Plain);
+                continue;
+            }
+            if is_block_scalar_header(raw) {
+                continuation = Some(ContinuationMode::Block);
+                continue;
+            }
+            if raw.starts_with('"') {
+                return match parse_double_quoted_yaml(raw) {
+                    Some(parsed) => finalize_scalar(parsed),
+                    None => FrontmatterField::Invalid,
+                };
+            }
+            if raw.starts_with('\'') {
+                return match parse_single_quoted_yaml(raw) {
+                    Some(parsed) => finalize_scalar(parsed),
+                    None => FrontmatterField::Invalid,
+                };
+            }
+            if raw.starts_with(['[', '{', '!', '&', '*', '>', '|']) {
+                return FrontmatterField::Invalid;
+            }
+            let plain = strip_plain_yaml_comment(raw);
+            if matches!(plain, "" | "~" | "null" | "Null" | "NULL") {
+                return FrontmatterField::MissingOrNull;
+            }
+            return finalize_scalar(plain.to_owned());
+        }
+    }
+    if let Some(mode) = continuation {
+        if mode == ContinuationMode::Plain
+            && matches!(value.as_str(), "~" | "null" | "Null" | "NULL")
+        {
+            FrontmatterField::MissingOrNull
+        } else {
+            finalize_scalar(value)
+        }
+    } else {
+        FrontmatterField::MissingOrNull
+    }
+}
+
+pub(crate) fn field(document: &str, key: &str) -> String {
+    match parse_field(document, key) {
+        FrontmatterField::Scalar(value) => value,
+        FrontmatterField::MissingOrNull | FrontmatterField::Invalid => String::new(),
+    }
+}
+
+pub(super) fn inspect_with_raw_name(
+    directory: &Path,
+    requested: &str,
+) -> Result<Option<(SkillInfo, FrontmatterField)>> {
     let directory = match directory.canonicalize() {
         Ok(path) => path,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -88,16 +312,25 @@ pub(super) fn inspect(directory: &Path, requested: &str) -> Result<Option<SkillI
         bail!("Skill 说明文件超出目录范围");
     }
     let document = read(&target, FILE_LIMIT)?;
-    let name = field(&document, "name");
-    Ok(Some(SkillInfo {
-        name: if name.is_empty() {
-            requested.into()
-        } else {
-            name
+    let raw_name = parse_field(&document, "name");
+    let name = match &raw_name {
+        FrontmatterField::Scalar(parsed) if !parsed.is_empty() => parsed.clone(),
+        FrontmatterField::Scalar(_)
+        | FrontmatterField::MissingOrNull
+        | FrontmatterField::Invalid => requested.into(),
+    };
+    Ok(Some((
+        SkillInfo {
+            name,
+            description: field(&document, "description"),
+            directory: directory.to_str().context("Skill 路径不是 UTF-8")?.into(),
         },
-        description: field(&document, "description"),
-        directory: directory.to_str().context("Skill 路径不是 UTF-8")?.into(),
-    }))
+        raw_name,
+    )))
+}
+
+pub(super) fn inspect(directory: &Path, requested: &str) -> Result<Option<SkillInfo>> {
+    Ok(inspect_with_raw_name(directory, requested)?.map(|(info, _)| info))
 }
 
 pub(crate) fn find_with_env(
@@ -459,5 +692,102 @@ mod tests {
         std::fs::remove_file(&index_path).unwrap();
         assert!(classifier.is_skill("example:review"));
         assert!(!classifier.is_skill("other:review"));
+    }
+
+    #[test]
+    fn parses_yaml_comments_quotes_nulls_and_block_headers_accurately() {
+        assert_eq!(
+            parse_field("---\nname: real-skill # trailing comment\n---", "name"),
+            FrontmatterField::Scalar("real-skill".into())
+        );
+        assert_eq!(
+            parse_field("---\nname: real-tab\t# tab comment\n---", "name"),
+            FrontmatterField::Scalar("real-tab".into())
+        );
+        assert_eq!(
+            parse_field("---\nname: c#sharp-skill # trailing comment\n---", "name"),
+            FrontmatterField::Scalar("c#sharp-skill".into())
+        );
+        assert_eq!(
+            parse_field(
+                "---\nname: \"quoted-skill\" # trailing comment\ndescription: \"desc#inside\" # comment\n---",
+                "name"
+            ),
+            FrontmatterField::Scalar("quoted-skill".into())
+        );
+        assert_eq!(
+            field(
+                "---\ndescription: \"desc#inside\" # comment\n---",
+                "description"
+            ),
+            "desc#inside"
+        );
+        assert_eq!(
+            parse_field(
+                "---\nname: 'single-skill' # trailing comment\ndescription: 'it''s # inside' # comment\n---",
+                "name"
+            ),
+            FrontmatterField::Scalar("single-skill".into())
+        );
+        assert_eq!(
+            field(
+                "---\ndescription: 'it''s # inside' # comment\n---",
+                "description"
+            ),
+            "it's # inside"
+        );
+        assert_eq!(
+            parse_field(
+                "---\nname: >-2 # header comment\n  folded-skill\ndescription: | # header comment\n  line one\n  # literal hash in block\n  line two\n---",
+                "name"
+            ),
+            FrontmatterField::Scalar("folded-skill".into())
+        );
+        assert_eq!(
+            field(
+                "---\ndescription: | # header comment\n  line one\n  # literal hash in block\n  line two\n---",
+                "description"
+            ),
+            "line one # literal hash in block line two"
+        );
+        assert_eq!(
+            parse_field(
+                "---\nname: # comment on key line\n  # full-line comment\n  multiline-plain # inline comment\n---",
+                "name"
+            ),
+            FrontmatterField::Scalar("multiline-plain".into())
+        );
+        assert_eq!(
+            parse_field("---\nname : spaced-colon # comment\n---", "name"),
+            FrontmatterField::Scalar("spaced-colon".into())
+        );
+        for null_doc in [
+            "---\nname: # empty with comment\n---",
+            "---\nname: ~ # tilde null\n---",
+            "---\nname: null # word null\n---",
+            "---\nname: \"\" # empty quotes\n---",
+        ] {
+            assert_eq!(
+                parse_field(null_doc, "name"),
+                FrontmatterField::MissingOrNull,
+                "{null_doc}"
+            );
+        }
+        assert_eq!(
+            parse_field("---\nname: \"null\" # quoted string null\n---", "name"),
+            FrontmatterField::Scalar("null".into())
+        );
+        for invalid_doc in [
+            "---\nname: \"unclosed # comment\n---",
+            "---\nname: 'unclosed # comment\n---",
+            "---\nname: [a, b]\n---",
+            "---\nname: \"extra\" trailing\n---",
+        ] {
+            assert_eq!(
+                parse_field(invalid_doc, "name"),
+                FrontmatterField::Invalid,
+                "{invalid_doc}"
+            );
+        }
     }
 }

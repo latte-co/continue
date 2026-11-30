@@ -294,8 +294,15 @@ const CommandPill = TiptapNode.create({
 
   addAttributes() {
     return {
-      name: { default: "" },
-      icon: { default: "command" },
+      name: {
+        default: "",
+        parseHTML: (element) => element.getAttribute("data-command-name") ?? "",
+      },
+      icon: {
+        default: "command",
+        parseHTML: (element) =>
+          element.getAttribute("data-command-icon") ?? "command",
+      },
       title: { default: "" },
     };
   },

@@ -41,16 +41,30 @@ fn is_skill_enabled(rules: &[SkillConfigRule], skill_md: &Path, info_name: &str)
     enabled
 }
 
-fn effective_command_name<'a>(info_name: &'a str, canonical_slug: &'a str) -> &'a str {
-    if !info_name.is_empty()
-        && info_name.len() <= 256
-        && !info_name
-            .chars()
-            .any(|c| c.is_whitespace() || c.is_control() || c == '/')
-    {
-        info_name
-    } else {
-        canonical_slug
+fn effective_command_name<'a>(
+    raw_name: &'a super::claude_skills::FrontmatterField,
+    canonical_slug: &'a str,
+) -> Option<&'a str> {
+    match raw_name {
+        super::claude_skills::FrontmatterField::Invalid => None,
+        super::claude_skills::FrontmatterField::MissingOrNull => Some(canonical_slug),
+        super::claude_skills::FrontmatterField::Scalar(name) => {
+            if name.is_empty() {
+                Some(canonical_slug)
+            } else if name.len() <= 256
+                && !name
+                    .chars()
+                    .any(|c| c.is_whitespace() || c.is_control() || c == '/')
+            {
+                Some(name.as_str())
+            } else if name.len() <= 256
+                && !name.chars().any(|c| c.is_control() || c == '/' || c == '#')
+            {
+                Some(canonical_slug)
+            } else {
+                None
+            }
+        }
     }
 }
 
@@ -67,10 +81,14 @@ fn inspect_candidate(
     let Some(canon_slug) = canon_dir.file_name().and_then(|s| s.to_str()) else {
         return Ok(None);
     };
-    let Some(info) = super::claude_skills::inspect(&canon_dir, canon_slug)? else {
+    let Some((info, raw_name)) =
+        super::claude_skills::inspect_with_raw_name(&canon_dir, canon_slug)?
+    else {
         return Ok(None);
     };
-    let command_name = effective_command_name(&info.name, canon_slug);
+    let Some(command_name) = effective_command_name(&raw_name, canon_slug) else {
+        return Ok(None);
+    };
     if command_name != requested {
         return Ok(None);
     }
@@ -1176,5 +1194,121 @@ mod tests {
                 .description,
             "repo-different-skill"
         );
+    }
+
+    #[test]
+    fn strips_yaml_comments_after_skill_name_without_opening_wrong_copy() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().join("home");
+        let codex_home = home.join(".codex");
+        let repo = temp.path().join("repo");
+        std::fs::create_dir_all(repo.join(".git")).unwrap();
+
+        let write_raw = |dir: &Path, body: &str| {
+            std::fs::create_dir_all(dir).unwrap();
+            std::fs::write(dir.join("SKILL.md"), body).unwrap();
+        };
+
+        // 1. Repo directories whose `SKILL.md` declares a DIFFERENT skill name followed by a YAML
+        //    comment (unquoted, double-quoted, single-quoted, block header, multiline plain, or
+        //    malformed quote) must NOT impersonate their directory slug and shadow the user skill.
+        write_raw(
+            &repo.join(".codex/skills/unquoted-target"),
+            "---\nname: repo-other-unquoted # inline comment\ndescription: wrong-repo-unquoted\n---\nbody\n",
+        );
+        write_raw(
+            &repo.join(".codex/skills/double-target"),
+            "---\nname: \"repo-other-double\" # inline comment\ndescription: wrong-repo-double\n---\nbody\n",
+        );
+        write_raw(
+            &repo.join(".codex/skills/single-target"),
+            "---\nname: 'repo-other-single' # inline comment\ndescription: wrong-repo-single\n---\nbody\n",
+        );
+        write_raw(
+            &repo.join(".codex/skills/block-target"),
+            "---\nname: >- # header comment\n  repo-other-block\ndescription: wrong-repo-block\n---\nbody\n",
+        );
+        write_raw(
+            &repo.join(".codex/skills/multiline-target"),
+            "---\nname: # first-line comment\n  # indented comment\n  repo-other-multiline # trailing comment\ndescription: wrong-repo-multiline\n---\nbody\n",
+        );
+        write_raw(
+            &repo.join(".codex/skills/broken-quote-target"),
+            "---\nname: \"unclosed-skill # inline comment\ndescription: wrong-repo-broken\n---\nbody\n",
+        );
+
+        for slug in [
+            "unquoted-target",
+            "double-target",
+            "single-target",
+            "block-target",
+            "multiline-target",
+            "broken-quote-target",
+        ] {
+            write_skill(
+                &codex_home.join("skills").join(slug),
+                slug,
+                &format!("user-{slug}"),
+            );
+        }
+
+        // 2. Conversely, a repo skill in a custom folder whose `name:` has a trailing YAML comment
+        //    must still resolve under its parsed command name ahead of the user copy, with clean
+        //    metadata free of `# ...`.
+        write_raw(
+            &repo.join(".codex/skills/custom-folder"),
+            "---\nname: commented-repo-skill # repo override comment\ndescription: repo-commented-desc # desc comment\n---\nbody\n",
+        );
+        write_skill(
+            &codex_home.join("skills/commented-repo-skill"),
+            "commented-repo-skill",
+            "user-commented-fallback",
+        );
+
+        // 3. `name: # comment` (null scalar) falls back to the canonical directory slug.
+        write_raw(
+            &repo.join(".codex/skills/empty-comment-slug"),
+            "---\nname: # empty name with comment\ndescription: repo-empty-comment\n---\nbody\n",
+        );
+
+        let env = AgentEnvironment(BTreeMap::from([
+            ("HOME".into(), home.to_string_lossy().into_owned()),
+            (
+                "CODEX_HOME".into(),
+                codex_home.to_string_lossy().into_owned(),
+            ),
+        ]));
+
+        for slug in [
+            "unquoted-target",
+            "double-target",
+            "single-target",
+            "block-target",
+            "multiline-target",
+            "broken-quote-target",
+        ] {
+            let resolved = find(&repo, slug, &env).unwrap().unwrap();
+            assert_eq!(resolved.description, format!("user-{slug}"), "{slug}");
+        }
+
+        for (actual_name, expected_desc) in [
+            ("repo-other-unquoted", "wrong-repo-unquoted"),
+            ("repo-other-double", "wrong-repo-double"),
+            ("repo-other-single", "wrong-repo-single"),
+            ("repo-other-block", "wrong-repo-block"),
+            ("repo-other-multiline", "wrong-repo-multiline"),
+        ] {
+            let resolved = find(&repo, actual_name, &env).unwrap().unwrap();
+            assert_eq!(resolved.name, actual_name);
+            assert_eq!(resolved.description, expected_desc);
+        }
+
+        let commented = find(&repo, "commented-repo-skill", &env).unwrap().unwrap();
+        assert_eq!(commented.name, "commented-repo-skill");
+        assert_eq!(commented.description, "repo-commented-desc");
+
+        let empty_comment = find(&repo, "empty-comment-slug", &env).unwrap().unwrap();
+        assert_eq!(empty_comment.name, "empty-comment-slug");
+        assert_eq!(empty_comment.description, "repo-empty-comment");
     }
 }
