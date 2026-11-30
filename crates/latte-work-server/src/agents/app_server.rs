@@ -769,10 +769,10 @@ impl AppServer {
             }
             "skills/list" => {
                 let (paths, commands) = self.parse_skills_list(result)?;
+                self.skills = Some(paths);
                 if self.discovering {
                     return Ok(vec![Action::Commands(commands)]);
                 }
-                self.skills = Some(paths);
                 let Some(prompt) = self.pending_skill_prompt.take() else {
                     return Ok(vec![]);
                 };
@@ -1402,6 +1402,9 @@ impl AgentAdapter for AppServer {
     }
     fn skill_path(&self, name: &str) -> Option<String> {
         self.skills.as_ref()?.get(name).cloned()
+    }
+    fn take_discovered_skill_paths(&mut self) -> Option<HashMap<String, String>> {
+        self.skills.take()
     }
     fn set_session_title(&mut self, title: Option<String>, resuming: bool, title_requested: bool) {
         self.native_named = title.is_some();

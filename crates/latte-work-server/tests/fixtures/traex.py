@@ -112,6 +112,36 @@ for line in sys.stdin:
                     disabled_paths.add(cur_path)
                 else:
                     disabled_paths.discard(cur_path)
+        def parse_skill_name(md_path, default_slug):
+            lines = md_path.read_text(encoding='utf-8').lstrip('\ufeff').splitlines()
+            if not lines or lines[0].strip() != '---':
+                return default_slug
+            for ln in lines[1:]:
+                if ln.strip() == '---':
+                    break
+                if ln.startswith((' ', '\t')) or ':' not in ln:
+                    continue
+                k, rest = ln.split(':', 1)
+                if k.strip() != 'name':
+                    continue
+                raw = rest.strip()
+                while raw.startswith('&'):
+                    parts = raw.split(None, 1)
+                    raw = parts[1].strip() if len(parts) > 1 else ''
+                if not raw or raw.startswith('#'):
+                    return default_slug
+                if raw.startswith('"') and '"' in raw[1:]:
+                    val = raw[1:raw.index('"', 1)].strip()
+                    return val or default_slug
+                if raw.startswith("'") and "'" in raw[1:]:
+                    val = raw[1:raw.index("'", 1)].strip()
+                    return val or default_slug
+                for idx, ch in enumerate(raw):
+                    if ch == '#' and (idx == 0 or raw[idx - 1] in (' ', '\t')):
+                        raw = raw[:idx].rstrip(' \t')
+                        break
+                return default_slug if raw in ('', '~', 'null', 'Null', 'NULL') else raw
+            return default_slug
         for skills_root in skill_roots:
             if skills_root.is_dir():
                 for child in sorted(skills_root.iterdir()):
@@ -119,11 +149,12 @@ for line in sys.stdin:
                     if skill_md.is_file():
                         resolved_md = str(skill_md.resolve())
                         is_enabled = resolved_md not in disabled_paths
-                        if any(s['name'] == child.name and s['enabled'] for s in skills):
+                        parsed_name = parse_skill_name(skill_md, child.name)
+                        if any(s['name'] == parsed_name and s['enabled'] for s in skills):
                             continue
                         skills.append({
-                            'name': child.name,
-                            'description': f'Discovered skill {child.name}',
+                            'name': parsed_name,
+                            'description': f'Discovered skill {parsed_name}',
                             'path': resolved_md,
                             'scope': 'user' if skills_root.parent != cwd_path else 'repo',
                             'enabled': is_enabled,

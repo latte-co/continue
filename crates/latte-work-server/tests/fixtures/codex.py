@@ -126,23 +126,80 @@ for line in sys.stdin:
         skill_roots = [cwd_path / '.codex/skills', cwd_path / '.agents/skills']
         codex_home = os.environ.get('CODEX_HOME')
         home_dir = os.environ.get('HOME')
-        if codex_home:
-            skill_roots.append(pathlib.Path(codex_home) / 'skills')
-        elif home_dir:
-            skill_roots.append(pathlib.Path(home_dir) / '.codex/skills')
+        effective_codex_home = pathlib.Path(codex_home) if codex_home else (pathlib.Path(home_dir) / '.codex' if home_dir else None)
+        if effective_codex_home:
+            skill_roots.append(effective_codex_home / 'skills')
         if home_dir:
             skill_roots.append(pathlib.Path(home_dir) / '.agents/skills')
+        disabled_paths = set()
+        if effective_codex_home and (effective_codex_home / 'config.toml').is_file():
+            cur_path, cur_enabled = None, None
+            for raw_line in (effective_codex_home / 'config.toml').read_text().splitlines():
+                stripped = raw_line.split('#', 1)[0].strip()
+                if stripped.startswith('['):
+                    if cur_path is not None and cur_enabled is not None:
+                        if not cur_enabled:
+                            disabled_paths.add(cur_path)
+                        else:
+                            disabled_paths.discard(cur_path)
+                    cur_path, cur_enabled = None, None
+                elif stripped.startswith('path') and '=' in stripped:
+                    val = stripped.split('=', 1)[1].strip().strip('"').strip("'")
+                    cur_path = str(pathlib.Path(val).resolve())
+                elif stripped.startswith('enabled') and '=' in stripped:
+                    val = stripped.split('=', 1)[1].strip()
+                    cur_enabled = (val == 'true')
+            if cur_path is not None and cur_enabled is not None:
+                if not cur_enabled:
+                    disabled_paths.add(cur_path)
+                else:
+                    disabled_paths.discard(cur_path)
+        def parse_skill_name(md_path, default_slug):
+            lines = md_path.read_text(encoding='utf-8').lstrip('\ufeff').splitlines()
+            if not lines or lines[0].strip() != '---':
+                return default_slug
+            for ln in lines[1:]:
+                if ln.strip() == '---':
+                    break
+                if ln.startswith((' ', '\t')) or ':' not in ln:
+                    continue
+                k, rest = ln.split(':', 1)
+                if k.strip() != 'name':
+                    continue
+                raw = rest.strip()
+                while raw.startswith('&'):
+                    parts = raw.split(None, 1)
+                    raw = parts[1].strip() if len(parts) > 1 else ''
+                if not raw or raw.startswith('#'):
+                    return default_slug
+                if raw.startswith('"') and '"' in raw[1:]:
+                    val = raw[1:raw.index('"', 1)].strip()
+                    return val or default_slug
+                if raw.startswith("'") and "'" in raw[1:]:
+                    val = raw[1:raw.index("'", 1)].strip()
+                    return val or default_slug
+                for idx, ch in enumerate(raw):
+                    if ch == '#' and (idx == 0 or raw[idx - 1] in (' ', '\t')):
+                        raw = raw[:idx].rstrip(' \t')
+                        break
+                return default_slug if raw in ('', '~', 'null', 'Null', 'NULL') else raw
+            return default_slug
         for skills_root in skill_roots:
             if skills_root.is_dir():
                 for child in sorted(skills_root.iterdir()):
                     skill_md = child / 'SKILL.md'
-                    if skill_md.is_file() and all(s['name'] != child.name for s in skills):
+                    if skill_md.is_file():
+                        resolved_md = str(skill_md.resolve())
+                        is_enabled = resolved_md not in disabled_paths
+                        parsed_name = parse_skill_name(skill_md, child.name)
+                        if any(s['name'] == parsed_name and s['enabled'] for s in skills):
+                            continue
                         skills.append({
-                            'name': child.name,
-                            'description': f'Discovered skill {child.name}',
-                            'path': str(skill_md.resolve()),
+                            'name': parsed_name,
+                            'description': f'Discovered skill {parsed_name}',
+                            'path': resolved_md,
                             'scope': 'user' if skills_root.parent != cwd_path else 'repo',
-                            'enabled': True,
+                            'enabled': is_enabled,
                         })
         reply(value, {'data': [{'cwd': str(cwd_path), 'skills': skills, 'errors': []}]})
     elif method == 'thread/fork' or (method == 'thread/resume' and params['threadId'].startswith('side-thread-')):

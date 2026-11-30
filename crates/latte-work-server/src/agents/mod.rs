@@ -392,7 +392,7 @@ pub(crate) fn traex_skill_info(
     if let Some(home) = home {
         roots.push(home.join(".agents/skills"));
     }
-    if !crate::skills::component(name) {
+    if !codex_skills::is_valid_lookup_name(name) {
         bail!("Skill 名称无效");
     }
     for root in &roots {
@@ -426,6 +426,7 @@ pub async fn skill_info(
         "cursor" => cursor::skill_info,
         _ => bail!("此 Agent 尚不支持 Skill 信息"),
     };
+    let agent_id = agent.to_owned();
     static READS: std::sync::OnceLock<std::sync::Arc<tokio::sync::Semaphore>> =
         std::sync::OnceLock::new();
     let permit = READS
@@ -438,9 +439,10 @@ pub async fn skill_info(
         tokio::task::spawn_blocking(move || {
             let _permit = permit;
             if let Some(skill_md) = native_skill_path
-                && crate::skills::component(&name)
+                && codex_skills::is_valid_lookup_name(&name)
                 && skill_md.is_absolute()
                 && skill_md.file_name().and_then(|s| s.to_str()) == Some("SKILL.md")
+                && codex_skills::is_native_path_enabled(&agent_id, &environment, &skill_md, &name)
                 && let Some(dir) = skill_md.parent()
                 && let Ok(Some(found)) = claude_skills::inspect(dir, &name)
             {

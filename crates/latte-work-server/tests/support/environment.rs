@@ -1105,7 +1105,7 @@ async fn custom_agent_environment_resolves_agent_commands_and_skill_info_for_col
         fake_home.path().join(".cursor/skills/dual-demo"),
         fake_home.path().join(".traex/skills/dual-demo"),
     ] {
-        write_skill(&default_skill_dir, "Dual Demo", "default home copy");
+        write_skill(&default_skill_dir, "dual-demo", "default home copy");
     }
 
     for (agent, env_key, rel_skill_dir, expected_desc) in [
@@ -1142,11 +1142,11 @@ async fn custom_agent_environment_resolves_agent_commands_and_skill_info_for_col
     ] {
         let instance_dir = tempfile::tempdir().unwrap();
         let skill_dir = instance_dir.path().join(rel_skill_dir);
-        write_skill(&skill_dir, "Configured Demo", expected_desc);
+        write_skill(&skill_dir, "configured-demo", expected_desc);
         let custom_dual_desc = format!("custom {agent} override copy");
         write_skill(
             &instance_dir.path().join("skills/dual-demo"),
-            "Dual Demo",
+            "dual-demo",
             &custom_dual_desc,
         );
 
@@ -1293,7 +1293,7 @@ async fn custom_agent_environment_resolves_agent_commands_and_skill_info_for_col
                 // Disabling a same-named project copy in Codex `config.toml` must keep
                 // `AgentCommands` and `SkillInfo` aligned on the enabled user copy.
                 let proj_dup_dir = project_dir.path().join(".codex/skills/dual-demo");
-                write_skill(&proj_dup_dir, "Dual Demo", "disabled project copy");
+                write_skill(&proj_dup_dir, "dual-demo", "disabled project copy");
                 std::fs::write(
                     instance_dir.path().join("config.toml"),
                     format!(
@@ -1333,6 +1333,94 @@ async fn custom_agent_environment_resolves_agent_commands_and_skill_info_for_col
                     "expected enabled user copy when project copy is disabled, got {disabled_check:?}"
                 );
                 let _ = std::fs::remove_dir_all(&proj_dup_dir);
+
+                // Cold-session `SkillInfo` must return the exact same directory selected by
+                // `AgentCommands` for both `&id001 anchored` (project wins) and `space-title`
+                // declaring `name: Release Tools` (user wins).
+                let repo_anchored = project_dir.path().join(".codex/skills/anchored");
+                let user_anchored = instance_dir.path().join("skills/anchored");
+                std::fs::create_dir_all(&repo_anchored).unwrap();
+                std::fs::create_dir_all(&user_anchored).unwrap();
+                std::fs::write(
+                    repo_anchored.join("SKILL.md"),
+                    "---\nname: &id001 anchored\ndescription: repo anchored\n---\nbody\n",
+                )
+                .unwrap();
+                std::fs::write(
+                    user_anchored.join("SKILL.md"),
+                    "---\nname: anchored\ndescription: user anchored\n---\nbody\n",
+                )
+                .unwrap();
+
+                let repo_space_title = project_dir.path().join(".codex/skills/space-title");
+                let user_space_title = instance_dir.path().join("skills/space-title");
+                std::fs::create_dir_all(&repo_space_title).unwrap();
+                std::fs::create_dir_all(&user_space_title).unwrap();
+                std::fs::write(
+                    repo_space_title.join("SKILL.md"),
+                    "---\nname: Release Tools\ndescription: repo release tools\n---\nbody\n",
+                )
+                .unwrap();
+                std::fs::write(
+                    user_space_title.join("SKILL.md"),
+                    "---\nname: space-title\ndescription: user space title\n---\nbody\n",
+                )
+                .unwrap();
+
+                let Response::Session {
+                    session: cold_codex,
+                } = ask(
+                    &mut observer,
+                    Request::CreateSession {
+                        project_id: project.id.clone(),
+                        agent: "codex".into(),
+                    },
+                )
+                .await
+                else {
+                    panic!("cold codex session")
+                };
+                let Response::AgentCommands { commands } = request_with_app_agent_config(
+                    &target,
+                    Request::AgentCommands {
+                        agent: "codex".into(),
+                        project_id: project.id.clone(),
+                        provider: None,
+                    },
+                    resolve,
+                )
+                .await
+                .unwrap() else {
+                    panic!("expected codex commands")
+                };
+                assert!(commands.iter().any(|c| c.name == "anchored"));
+                assert!(commands.iter().any(|c| c.name == "space-title"));
+
+                for (skill_name, expected_dir) in [
+                    ("anchored", repo_anchored.canonicalize().unwrap()),
+                    ("space-title", user_space_title.canonicalize().unwrap()),
+                ] {
+                    let Response::SkillInfo { skill: Some(info) } = request_with_app_agent_config(
+                        &target,
+                        Request::SkillInfo {
+                            provider: None,
+                            session_id: cold_codex.id.clone(),
+                            name: skill_name.into(),
+                        },
+                        resolve,
+                    )
+                    .await
+                    .unwrap() else {
+                        panic!("expected SkillInfo({skill_name})")
+                    };
+                    assert_eq!(
+                        std::path::PathBuf::from(&info.directory),
+                        expected_dir,
+                        "cold SkillInfo({skill_name}) directory mismatch"
+                    );
+                }
+                let _ = std::fs::remove_dir_all(&repo_anchored);
+                let _ = std::fs::remove_dir_all(&repo_space_title);
             }
             ask(
                 &mut observer,

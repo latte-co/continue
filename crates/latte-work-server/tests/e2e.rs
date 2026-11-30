@@ -3790,12 +3790,12 @@ async fn app_server_commands_and_skills_discover_and_execute_natively_for_codex_
     std::fs::create_dir_all(&traex_skill).unwrap();
     std::fs::write(
         codex_skill.join("SKILL.md"),
-        "---\nname: 仓库 Codex 技能\ndescription: 仓库级 Codex 技能说明\n---\n步骤\n",
+        "---\nname: repo-codex-skill\ndescription: 仓库级 Codex 技能说明\n---\n步骤\n",
     )
     .unwrap();
     std::fs::write(
         traex_skill.join("SKILL.md"),
-        "---\nname: 共享 Agent 技能\ndescription: 共享技能说明\n---\n步骤\n",
+        "---\nname: shared-agent-skill\ndescription: 共享技能说明\n---\n步骤\n",
     )
     .unwrap();
     let project_id = terminal_project(&mut client, folder.path()).await;
@@ -3854,7 +3854,7 @@ async fn app_server_commands_and_skills_discover_and_execute_natively_for_codex_
         (
             "codex",
             "repo-codex-skill",
-            "仓库 Codex 技能",
+            "repo-codex-skill",
             "fixture-codex-skill",
             "CODEX:SKILL:fixture-codex-skill:$fixture-codex-skill 检查 @README.md",
             "CODEX_REVIEW:",
@@ -3862,7 +3862,7 @@ async fn app_server_commands_and_skills_discover_and_execute_natively_for_codex_
         (
             "traex",
             "shared-agent-skill",
-            "共享 Agent 技能",
+            "shared-agent-skill",
             "fixture-traex-skill",
             "TRAE:SKILL:fixture-traex-skill:$fixture-traex-skill 检查 @README.md",
             "TRAE_REVIEW:",

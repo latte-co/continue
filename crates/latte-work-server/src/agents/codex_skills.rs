@@ -41,31 +41,86 @@ fn is_skill_enabled(rules: &[SkillConfigRule], skill_md: &Path, info_name: &str)
     enabled
 }
 
+pub(super) fn is_valid_lookup_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 256
+        && !name.starts_with('.')
+        && !name
+            .chars()
+            .any(|c| c.is_whitespace() || c.is_control() || matches!(c, '/' | '\\'))
+}
+
+fn is_valid_command_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 256
+        && name != "."
+        && name != ".."
+        && !name
+            .chars()
+            .any(|c| c.is_whitespace() || c.is_control() || matches!(c, '/' | '\\'))
+}
+
 fn effective_command_name<'a>(
     raw_name: &'a super::claude_skills::FrontmatterField,
     canonical_slug: &'a str,
 ) -> Option<&'a str> {
     match raw_name {
         super::claude_skills::FrontmatterField::Invalid => None,
-        super::claude_skills::FrontmatterField::MissingOrNull => Some(canonical_slug),
+        super::claude_skills::FrontmatterField::MissingOrNull => {
+            is_valid_command_name(canonical_slug).then_some(canonical_slug)
+        }
         super::claude_skills::FrontmatterField::Scalar(name) => {
             if name.is_empty() {
-                Some(canonical_slug)
-            } else if name.len() <= 256
-                && !name
-                    .chars()
-                    .any(|c| c.is_whitespace() || c.is_control() || c == '/')
-            {
-                Some(name.as_str())
-            } else if name.len() <= 256
-                && !name.chars().any(|c| c.is_control() || c == '/' || c == '#')
-            {
-                Some(canonical_slug)
+                is_valid_command_name(canonical_slug).then_some(canonical_slug)
             } else {
-                None
+                is_valid_command_name(name).then_some(name.as_str())
             }
         }
     }
+}
+
+pub(super) fn is_native_path_enabled(
+    agent: &str,
+    environment: &AgentEnvironment,
+    skill_md: &Path,
+    command_name: &str,
+) -> bool {
+    let Ok(canon_md) = skill_md.canonicalize() else {
+        return false;
+    };
+    let home = crate::agent_environment::configured_variable("HOME", environment)
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
+    let codex_home = crate::agent_environment::configured_variable("CODEX_HOME", environment)
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| {
+            if agent == "codex" {
+                home.as_ref().map(|h| h.join(".codex"))
+            } else {
+                None
+            }
+        });
+    let mut config_files = Vec::new();
+    if agent == "codex" {
+        config_files.push(PathBuf::from("/etc/codex/config.toml"));
+    }
+    if let Some(codex_home) = &codex_home {
+        config_files.push(codex_home.join("config.toml"));
+    }
+    if agent == "traex" {
+        if let Some(traex_home) =
+            crate::agent_environment::configured_variable("TRAEX_HOME", environment)
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from)
+        {
+            config_files.push(traex_home.join("config.toml"));
+        } else if let Some(home) = &home {
+            config_files.extend([".trae/config.toml", ".traex/config.toml"].map(|r| home.join(r)));
+        }
+    }
+    let rules = load_config_rules(&config_files, home.as_deref());
+    is_skill_enabled(&rules, &canon_md, command_name)
 }
 
 fn inspect_candidate(
@@ -117,7 +172,7 @@ pub(crate) fn find(
     name: &str,
     environment: &AgentEnvironment,
 ) -> Result<Option<SkillInfo>> {
-    if !crate::skills::component(name) {
+    if !is_valid_lookup_name(name) {
         bail!("Skill 名称无效");
     }
     let home = crate::agent_environment::configured_variable("HOME", environment)
@@ -1310,5 +1365,70 @@ mod tests {
         let empty_comment = find(&repo, "empty-comment-slug", &env).unwrap().unwrap();
         assert_eq!(empty_comment.name, "empty-comment-slug");
         assert_eq!(empty_comment.description, "repo-empty-comment");
+    }
+
+    #[test]
+    fn matches_codex_directory_selection_for_yaml_anchors_and_spaced_display_names() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().join("home");
+        let codex_home = home.join(".codex");
+        let repo = temp.path().join("repo");
+        std::fs::create_dir_all(repo.join(".git")).unwrap();
+
+        let write_raw = |dir: &Path, body: &str| {
+            std::fs::create_dir_all(dir).unwrap();
+            std::fs::write(dir.join("SKILL.md"), body).unwrap();
+        };
+
+        // 1. Project skill declares `name: &id001 anchored` while user also installs `/anchored`:
+        //    both `skills/list` and cold `find` must select the project directory.
+        let repo_anchored = repo.join(".codex/skills/anchored");
+        let user_anchored = codex_home.join("skills/anchored");
+        write_raw(
+            &repo_anchored,
+            "---\nname: &id001 anchored\ndescription: repo anchored copy\n---\nbody\n",
+        );
+        write_raw(
+            &user_anchored,
+            "---\nname: anchored\ndescription: user anchored copy\n---\nbody\n",
+        );
+
+        // 2. Project directory `space-title` declares `name: Release Tools` (contains whitespace,
+        //    so Codex does not expose it as `/space-title`), while user installs `/space-title`:
+        //    cold `find` must NOT fall back to the directory slug and must select the user directory.
+        let repo_space_title = repo.join(".codex/skills/space-title");
+        let user_space_title = codex_home.join("skills/space-title");
+        write_raw(
+            &repo_space_title,
+            "---\nname: Release Tools\ndescription: repo release tools copy\n---\nbody\n",
+        );
+        write_raw(
+            &user_space_title,
+            "---\nname: space-title\ndescription: user space-title copy\n---\nbody\n",
+        );
+
+        let env = AgentEnvironment(BTreeMap::from([
+            ("HOME".into(), home.to_string_lossy().into_owned()),
+            (
+                "CODEX_HOME".into(),
+                codex_home.to_string_lossy().into_owned(),
+            ),
+        ]));
+
+        let resolved_anchored = find(&repo, "anchored", &env).unwrap().unwrap();
+        assert_eq!(
+            PathBuf::from(&resolved_anchored.directory),
+            repo_anchored.canonicalize().unwrap()
+        );
+        assert_eq!(resolved_anchored.name, "anchored");
+        assert_eq!(resolved_anchored.description, "repo anchored copy");
+
+        let resolved_space_title = find(&repo, "space-title", &env).unwrap().unwrap();
+        assert_eq!(
+            PathBuf::from(&resolved_space_title.directory),
+            user_space_title.canonicalize().unwrap()
+        );
+        assert_eq!(resolved_space_title.name, "space-title");
+        assert_eq!(resolved_space_title.description, "user space-title copy");
     }
 }

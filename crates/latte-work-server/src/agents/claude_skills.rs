@@ -38,17 +38,81 @@ enum ContinuationMode {
     Plain,
 }
 
-fn strip_yaml_key<'a>(line: &'a str, key: &str) -> Option<&'a str> {
+#[derive(Default)]
+struct NodeProps {
+    anchor: Option<String>,
+    force_string: bool,
+    force_null: bool,
+}
+
+fn is_valid_anchor_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 128
+        && !name.chars().any(|c| {
+            c.is_whitespace() || c.is_control() || matches!(c, '[' | ']' | '{' | '}' | ',')
+        })
+}
+
+fn strip_yaml_node_properties(mut raw: &str) -> Option<(NodeProps, &str)> {
+    let mut props = NodeProps::default();
+    let mut saw_tag = false;
+    loop {
+        raw = raw.trim_start_matches([' ', '\t']);
+        if let Some(after_amp) = raw.strip_prefix('&') {
+            if props.anchor.is_some() {
+                return None;
+            }
+            let end = after_amp.find([' ', '\t']).unwrap_or(after_amp.len());
+            let anchor = &after_amp[..end];
+            if !is_valid_anchor_name(anchor) {
+                return None;
+            }
+            props.anchor = Some(anchor.to_owned());
+            raw = &after_amp[end..];
+            continue;
+        }
+        if raw.starts_with('!') {
+            if saw_tag {
+                return None;
+            }
+            let end = raw.find([' ', '\t']).unwrap_or(raw.len());
+            let tag = &raw[..end];
+            match tag {
+                "!!str" | "!<tag:yaml.org,2002:str>" => {
+                    saw_tag = true;
+                    props.force_string = true;
+                    raw = &raw[end..];
+                    continue;
+                }
+                "!!null" | "!<tag:yaml.org,2002:null>" => {
+                    saw_tag = true;
+                    props.force_null = true;
+                    raw = &raw[end..];
+                    continue;
+                }
+                _ => return None,
+            }
+        }
+        break;
+    }
+    Some((props, raw.trim_start_matches([' ', '\t'])))
+}
+
+fn split_top_level_key(line: &str) -> Option<(&str, &str)> {
     if line.starts_with([' ', '\t']) {
         return None;
     }
-    let rest = line.strip_prefix(key)?.trim_start_matches([' ', '\t']);
-    let after_colon = rest.strip_prefix(':')?;
-    if after_colon.is_empty() || after_colon.starts_with([' ', '\t']) {
-        Some(after_colon)
-    } else {
-        None
+    let bytes = line.as_bytes();
+    for (idx, &b) in bytes.iter().enumerate() {
+        if b == b':' && (idx + 1 == bytes.len() || matches!(bytes[idx + 1], b' ' | b'\t')) {
+            let k = line[..idx].trim_end_matches([' ', '\t']);
+            if k.is_empty() {
+                return None;
+            }
+            return Some((k, &line[idx + 1..]));
+        }
     }
+    None
 }
 
 fn strip_plain_yaml_comment(raw: &str) -> &str {
@@ -197,93 +261,189 @@ fn finalize_scalar(value: String) -> FrontmatterField {
     }
 }
 
-// Only display scalar frontmatter fields. Never evaluate templates, YAML tags or body commands.
-pub(crate) fn parse_field(document: &str, key: &str) -> FrontmatterField {
-    let mut lines = document.trim_start_matches('\u{feff}').lines();
-    if lines.next().map(str::trim) != Some("---") {
-        return FrontmatterField::MissingOrNull;
-    }
-    let mut continuation: Option<ContinuationMode> = None;
-    let mut value = String::new();
-    for raw_line in lines {
-        let line = raw_line.trim_end_matches('\r');
+fn consume_indented_lines<'a, I>(lines: &mut std::iter::Peekable<I>)
+where
+    I: Iterator<Item = &'a str>,
+{
+    while let Some(&next) = lines.peek() {
+        let line = next.trim_end_matches('\r');
         if line.trim() == "---" {
             break;
         }
-        if let Some(mode) = continuation {
-            if line.starts_with([' ', '\t']) || line.trim().is_empty() {
-                let trimmed = line.trim();
-                if mode == ContinuationMode::Plain {
-                    if trimmed.is_empty() || trimmed.starts_with('#') {
-                        continue;
-                    }
-                    if trimmed == "-" || trimmed.starts_with("- ") || trimmed.starts_with("-\t") {
-                        return FrontmatterField::Invalid;
-                    }
-                    let piece = strip_plain_yaml_comment(trimmed);
-                    if !piece.is_empty() {
-                        if !value.is_empty() {
-                            value.push(' ');
-                        }
-                        value.push_str(piece);
-                    }
-                } else {
+        if line.starts_with([' ', '\t']) || line.trim().is_empty() {
+            lines.next();
+        } else {
+            break;
+        }
+    }
+}
+
+fn collect_continuation_lines<'a, I>(
+    mode: ContinuationMode,
+    mut value: String,
+    lines: &mut std::iter::Peekable<I>,
+) -> Result<String, ()>
+where
+    I: Iterator<Item = &'a str>,
+{
+    while let Some(&next) = lines.peek() {
+        let line = next.trim_end_matches('\r');
+        if line.trim() == "---" {
+            break;
+        }
+        if line.starts_with([' ', '\t']) || line.trim().is_empty() {
+            lines.next();
+            let trimmed = line.trim();
+            if mode == ContinuationMode::Plain {
+                if trimmed.is_empty() || trimmed.starts_with('#') {
+                    continue;
+                }
+                if value.is_empty()
+                    && (trimmed == "-" || trimmed.starts_with("- ") || trimmed.starts_with("-\t"))
+                {
+                    consume_indented_lines(lines);
+                    return Err(());
+                }
+                let piece = strip_plain_yaml_comment(trimmed);
+                if !piece.is_empty() {
                     if !value.is_empty() {
                         value.push(' ');
                     }
-                    value.push_str(trimmed);
+                    value.push_str(piece);
                 }
-                continue;
+            } else {
+                if !value.is_empty() {
+                    value.push(' ');
+                }
+                value.push_str(trimmed);
             }
+            continue;
+        }
+        break;
+    }
+    Ok(value)
+}
+
+fn parse_entry_value<'a, I>(
+    after_colon: &str,
+    lines: &mut std::iter::Peekable<I>,
+    anchors: &std::collections::HashMap<String, FrontmatterField>,
+) -> (Option<String>, FrontmatterField)
+where
+    I: Iterator<Item = &'a str>,
+{
+    let raw = after_colon.trim();
+    if raw.starts_with('*') {
+        let cleaned = strip_plain_yaml_comment(raw);
+        let alias = &cleaned[1..];
+        consume_indented_lines(lines);
+        let resolved = if is_valid_anchor_name(alias) {
+            anchors
+                .get(alias)
+                .cloned()
+                .unwrap_or(FrontmatterField::Invalid)
+        } else {
+            FrontmatterField::Invalid
+        };
+        return (None, resolved);
+    }
+
+    let Some((props, rest)) = strip_yaml_node_properties(raw) else {
+        consume_indented_lines(lines);
+        return (None, FrontmatterField::Invalid);
+    };
+    if props.force_null {
+        consume_indented_lines(lines);
+        let cleaned = strip_plain_yaml_comment(rest);
+        let field = if matches!(cleaned, "" | "~" | "null" | "Null" | "NULL") {
+            FrontmatterField::MissingOrNull
+        } else {
+            FrontmatterField::Invalid
+        };
+        return (props.anchor, field);
+    }
+    if rest.is_empty() || rest.starts_with('#') {
+        let Ok(collected) =
+            collect_continuation_lines(ContinuationMode::Plain, String::new(), lines)
+        else {
+            return (props.anchor, FrontmatterField::Invalid);
+        };
+        let field = if !props.force_string
+            && matches!(collected.as_str(), "" | "~" | "null" | "Null" | "NULL")
+        {
+            FrontmatterField::MissingOrNull
+        } else {
+            finalize_scalar(collected)
+        };
+        return (props.anchor, field);
+    }
+    if is_block_scalar_header(rest) {
+        let Ok(collected) =
+            collect_continuation_lines(ContinuationMode::Block, String::new(), lines)
+        else {
+            return (props.anchor, FrontmatterField::Invalid);
+        };
+        return (props.anchor, finalize_scalar(collected));
+    }
+    if rest.starts_with('"') {
+        consume_indented_lines(lines);
+        let field =
+            parse_double_quoted_yaml(rest).map_or(FrontmatterField::Invalid, finalize_scalar);
+        return (props.anchor, field);
+    }
+    if rest.starts_with('\'') {
+        consume_indented_lines(lines);
+        let field =
+            parse_single_quoted_yaml(rest).map_or(FrontmatterField::Invalid, finalize_scalar);
+        return (props.anchor, field);
+    }
+    if rest.starts_with(['[', '{', '!', '&', '*', '>', '|']) {
+        consume_indented_lines(lines);
+        return (props.anchor, FrontmatterField::Invalid);
+    }
+    let initial = strip_plain_yaml_comment(rest).to_owned();
+    let Ok(collected) = collect_continuation_lines(ContinuationMode::Plain, initial, lines) else {
+        return (props.anchor, FrontmatterField::Invalid);
+    };
+    let field = if !props.force_string
+        && matches!(collected.as_str(), "" | "~" | "null" | "Null" | "NULL")
+    {
+        FrontmatterField::MissingOrNull
+    } else {
+        finalize_scalar(collected)
+    };
+    (props.anchor, field)
+}
+
+// Only display scalar frontmatter fields. Never evaluate templates, YAML tags or body commands.
+pub(crate) fn parse_field(document: &str, key: &str) -> FrontmatterField {
+    let mut lines = document.trim_start_matches('\u{feff}').lines().peekable();
+    if lines.next().map(str::trim) != Some("---") {
+        return FrontmatterField::MissingOrNull;
+    }
+    let mut anchors = std::collections::HashMap::new();
+    while let Some(raw_line) = lines.next() {
+        let line = raw_line.trim_end_matches('\r');
+        if line.trim() == "---" {
             break;
         }
         let trimmed_start = line.trim_start_matches([' ', '\t']);
         if trimmed_start.is_empty() || trimmed_start.starts_with('#') {
             continue;
         }
-        if let Some(after_colon) = strip_yaml_key(line, key) {
-            let raw = after_colon.trim();
-            if raw.is_empty() || raw.starts_with('#') {
-                continuation = Some(ContinuationMode::Plain);
-                continue;
+        if let Some((entry_key, after_colon)) = split_top_level_key(line) {
+            let (anchor, parsed) = parse_entry_value(after_colon, &mut lines, &anchors);
+            if entry_key == key {
+                return parsed;
             }
-            if is_block_scalar_header(raw) {
-                continuation = Some(ContinuationMode::Block);
-                continue;
+            if let Some(anchor_name) = anchor
+                && anchors.len() < 64
+            {
+                anchors.insert(anchor_name, parsed);
             }
-            if raw.starts_with('"') {
-                return match parse_double_quoted_yaml(raw) {
-                    Some(parsed) => finalize_scalar(parsed),
-                    None => FrontmatterField::Invalid,
-                };
-            }
-            if raw.starts_with('\'') {
-                return match parse_single_quoted_yaml(raw) {
-                    Some(parsed) => finalize_scalar(parsed),
-                    None => FrontmatterField::Invalid,
-                };
-            }
-            if raw.starts_with(['[', '{', '!', '&', '*', '>', '|']) {
-                return FrontmatterField::Invalid;
-            }
-            let plain = strip_plain_yaml_comment(raw);
-            if matches!(plain, "" | "~" | "null" | "Null" | "NULL") {
-                return FrontmatterField::MissingOrNull;
-            }
-            return finalize_scalar(plain.to_owned());
         }
     }
-    if let Some(mode) = continuation {
-        if mode == ContinuationMode::Plain
-            && matches!(value.as_str(), "~" | "null" | "Null" | "NULL")
-        {
-            FrontmatterField::MissingOrNull
-        } else {
-            finalize_scalar(value)
-        }
-    } else {
-        FrontmatterField::MissingOrNull
-    }
+    FrontmatterField::MissingOrNull
 }
 
 pub(crate) fn field(document: &str, key: &str) -> String {
@@ -777,11 +937,31 @@ mod tests {
             parse_field("---\nname: \"null\" # quoted string null\n---", "name"),
             FrontmatterField::Scalar("null".into())
         );
+        assert_eq!(
+            parse_field("---\nname: &id001 anchored\n---", "name"),
+            FrontmatterField::Scalar("anchored".into())
+        );
+        assert_eq!(
+            parse_field(
+                "---\ndefault_name: &id001 aliased-skill\nname: *id001 # alias comment\n---",
+                "name"
+            ),
+            FrontmatterField::Scalar("aliased-skill".into())
+        );
+        assert_eq!(
+            parse_field("---\nname: &id001 !!str tagged-anchored\n---", "name"),
+            FrontmatterField::Scalar("tagged-anchored".into())
+        );
+        assert_eq!(
+            parse_field("---\nname: first\n  second # continuation\n---", "name"),
+            FrontmatterField::Scalar("first second".into())
+        );
         for invalid_doc in [
             "---\nname: \"unclosed # comment\n---",
             "---\nname: 'unclosed # comment\n---",
             "---\nname: [a, b]\n---",
             "---\nname: \"extra\" trailing\n---",
+            "---\nname: *missing_anchor\n---",
         ] {
             assert_eq!(
                 parse_field(invalid_doc, "name"),

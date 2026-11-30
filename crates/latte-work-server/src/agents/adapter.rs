@@ -172,6 +172,10 @@ pub trait AgentAdapter: Send {
     fn skill_path(&self, _name: &str) -> Option<String> {
         None
     }
+    /// Native `SKILL.md` paths collected during `DiscoverCommands`, if reported by the Agent.
+    fn take_discovered_skill_paths(&mut self) -> Option<std::collections::HashMap<String, String>> {
+        None
+    }
     /// Optional blocking classification of discovered slash commands off the Tokio worker.
     fn finish_command_discovery(
         &mut self,

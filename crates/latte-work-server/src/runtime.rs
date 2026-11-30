@@ -3506,12 +3506,15 @@ pub async fn commands(
     agent: &str,
     path: &str,
     config: &LaunchConfig,
-) -> Result<Vec<latte_work_protocol::AgentSlashCommand>> {
+) -> Result<(
+    Vec<latte_work_protocol::AgentSlashCommand>,
+    Option<HashMap<String, String>>,
+)> {
     if agent == "opencode" {
-        return agents::opencode_commands(binary, path, config).await;
+        return Ok((agents::opencode_commands(binary, path, config).await?, None));
     }
     if agent == "cursor" {
-        return agents::cursor_commands(binary, path, config).await;
+        return Ok((agents::cursor_commands(binary, path, config).await?, None));
     }
     let mut adapter = agents::create(agent)?;
     let start = adapter.advance(Input::DiscoverCommands)?;
@@ -3559,16 +3562,18 @@ pub async fn commands(
     let _ = killpg(Pid::from_raw(pid), Signal::SIGKILL);
     let _ = group.child.wait().await;
     let commands = result.context("读取 Agent 命令超时，请重试")??;
+    let skill_paths = adapter.take_discovered_skill_paths();
     let fallback = commands.clone();
-    match tokio::time::timeout(
+    let classified = match tokio::time::timeout(
         Duration::from_secs(3),
         tokio::task::spawn_blocking(move || adapter.finish_command_discovery(commands)),
     )
     .await
     {
-        Ok(Ok(classified)) => Ok(classified),
-        _ => Ok(fallback),
-    }
+        Ok(Ok(classified)) => classified,
+        _ => fallback,
+    };
+    Ok((classified, skill_paths))
 }
 
 #[cfg(test)]

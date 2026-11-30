@@ -43,6 +43,70 @@ use tokio::{
 };
 use tokio_util::codec::{FramedRead, LinesCodec};
 
+#[derive(Clone, PartialEq, Eq)]
+struct CommandSkillScope {
+    agent: String,
+    project_path: PathBuf,
+    environment: latte_work_protocol::AgentEnvironment,
+}
+
+#[derive(Default)]
+struct CommandSkillCache {
+    entries: std::collections::VecDeque<(CommandSkillScope, HashMap<String, String>)>,
+}
+
+impl CommandSkillCache {
+    const CAPACITY: usize = 64;
+
+    fn normalize_project_path(path: &str) -> PathBuf {
+        Path::new(path)
+            .canonicalize()
+            .unwrap_or_else(|_| PathBuf::from(path))
+    }
+
+    fn insert(
+        &mut self,
+        agent: &str,
+        project_path: &str,
+        environment: &latte_work_protocol::AgentEnvironment,
+        paths: HashMap<String, String>,
+    ) {
+        let scope = CommandSkillScope {
+            agent: agent.to_owned(),
+            project_path: Self::normalize_project_path(project_path),
+            environment: environment.clone(),
+        };
+        self.entries.retain(|(existing, _)| existing != &scope);
+        if self.entries.len() >= Self::CAPACITY {
+            self.entries.pop_front();
+        }
+        self.entries.push_back((scope, paths));
+    }
+
+    fn get(
+        &self,
+        agent: &str,
+        project_path: &str,
+        environment: &latte_work_protocol::AgentEnvironment,
+        name: &str,
+    ) -> Option<String> {
+        let normalized = Self::normalize_project_path(project_path);
+        self.entries
+            .iter()
+            .rev()
+            .find(|(scope, _)| {
+                scope.agent == agent
+                    && scope.project_path == normalized
+                    && &scope.environment == environment
+            })
+            .and_then(|(_, paths)| paths.get(name).cloned())
+    }
+
+    fn clear(&mut self) {
+        self.entries.clear();
+    }
+}
+
 #[derive(Clone)]
 struct Service {
     attachments: Arc<Mutex<attachments::Attachments>>,
@@ -53,6 +117,7 @@ struct Service {
     database: Database,
     runs: Runs,
     title_refresh: Arc<Mutex<runtime::TitleRefreshCache>>,
+    command_skill_paths: Arc<Mutex<CommandSkillCache>>,
     command_probes: Arc<tokio::sync::Semaphore>,
     file_admission: Arc<tokio::sync::RwLock<()>>,
     agents: Vec<(String, AgentInfo)>,
@@ -265,6 +330,7 @@ async fn serve(dir: &Path) -> Result<()> {
         database,
         runs: Arc::new(Mutex::new(HashMap::new())),
         title_refresh: Arc::new(Mutex::new(runtime::TitleRefreshCache::default())),
+        command_skill_paths: Arc::new(Mutex::new(CommandSkillCache::default())),
         command_probes: Arc::new(tokio::sync::Semaphore::new(2)),
         file_admission: Arc::new(tokio::sync::RwLock::new(())),
         agents,
@@ -643,9 +709,14 @@ async fn dispatch_admitted(
                 .lock()
                 .map_err(|_| anyhow::anyhow!("Provider 配置锁异常"))?
                 .turn_config(&agent, None, provider)?;
-            Response::AgentCommands {
-                commands: runtime::commands(binary, &agent, &project.path, &config).await?,
+            let (commands, skill_paths) =
+                runtime::commands(binary, &agent, &project.path, &config).await?;
+            if let Some(paths) = skill_paths
+                && let Ok(mut cache) = s.command_skill_paths.lock()
+            {
+                cache.insert(&agent, &project.path, &config.environment, paths);
             }
+            Response::AgentCommands { commands }
         }
         Request::Models {
             agent,
@@ -1881,7 +1952,8 @@ async fn dispatch_admitted(
                 bail!("技能管理仅支持当前主机的全局技能，不支持项目级管理");
             }
             let manager = s.skills.clone();
-            s.skill_worker
+            let res = s
+                .skill_worker
                 .run(move |budget| {
                     let manager = manager.with_budget(budget);
                     match action {
@@ -1914,7 +1986,13 @@ async fn dispatch_admitted(
                         }
                     }
                 })
-                .await?
+                .await?;
+            if matches!(res, Response::Skills { .. })
+                && let Ok(mut cache) = s.command_skill_paths.lock()
+            {
+                cache.clear();
+            }
+            res
         }
         Request::SkillInfo {
             provider,
@@ -1937,9 +2015,17 @@ async fn dispatch_admitted(
                     .unwrap_or_default(),
             };
             let native_skill_path = if matches!(session.agent.as_str(), "codex" | "traex") {
-                runtime::session_skill_path(&s.runs, &session_id, &name)
-                    .await
-                    .map(std::path::PathBuf::from)
+                match runtime::session_skill_path(&s.runs, &session_id, &name).await {
+                    Some(path) => Some(std::path::PathBuf::from(path)),
+                    None => s
+                        .command_skill_paths
+                        .lock()
+                        .ok()
+                        .and_then(|cache| {
+                            cache.get(&session.agent, &project.path, &environment, &name)
+                        })
+                        .map(std::path::PathBuf::from),
+                }
             } else {
                 None
             };
@@ -2418,6 +2504,7 @@ mod send_admission_tests {
             )),
             runs: Arc::default(),
             title_refresh: Arc::default(),
+            command_skill_paths: Arc::default(),
             command_probes: Arc::new(tokio::sync::Semaphore::new(2)),
             file_admission: Arc::new(tokio::sync::RwLock::new(())),
             agents: vec![(
@@ -3061,6 +3148,7 @@ mod skill_admission_tests {
             )),
             runs: Arc::new(Mutex::new(HashMap::new())),
             title_refresh: Arc::new(Mutex::new(runtime::TitleRefreshCache::default())),
+            command_skill_paths: Arc::new(Mutex::new(CommandSkillCache::default())),
             command_probes: Arc::new(tokio::sync::Semaphore::new(2)),
             file_admission: Arc::new(tokio::sync::RwLock::new(())),
             agents: vec![(
@@ -3123,6 +3211,7 @@ mod skill_admission_tests {
             )),
             runs: Arc::new(Mutex::new(HashMap::new())),
             title_refresh: Arc::new(Mutex::new(runtime::TitleRefreshCache::default())),
+            command_skill_paths: Arc::new(Mutex::new(CommandSkillCache::default())),
             command_probes: Arc::new(tokio::sync::Semaphore::new(2)),
             file_admission: Arc::new(tokio::sync::RwLock::new(())),
             agents: vec![(
