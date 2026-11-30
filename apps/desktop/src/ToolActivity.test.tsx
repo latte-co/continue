@@ -14,6 +14,7 @@ import type { ContentEncoding } from "./protocol";
 const streamEventContent = vi.fn();
 vi.mock("./eventContent", () => ({
   streamEventContent: (...args: unknown[]) => streamEventContent(...args),
+  parseFullJsonContent: (content: string) => JSON.parse(content),
   reassembleFullContent: (encoding: ContentEncoding, content: string) =>
     encoding === "text"
       ? content
