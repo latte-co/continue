@@ -133,8 +133,9 @@ for line in sys.stdin:
             skill_roots.append(pathlib.Path(home_dir) / '.agents/skills')
         disabled_paths = set()
         enabled_plugins = {}
+        trusted_projects = {}
         if effective_codex_home and (effective_codex_home / 'config.toml').is_file():
-            cur_path, cur_enabled, cur_plugin = None, None, None
+            cur_path, cur_enabled, cur_plugin, cur_project = None, None, None, None
             for raw_line in (effective_codex_home / 'config.toml').read_text().splitlines():
                 stripped = raw_line.split('#', 1)[0].strip()
                 if stripped.startswith('['):
@@ -143,13 +144,19 @@ for line in sys.stdin:
                             disabled_paths.add(cur_path)
                         else:
                             disabled_paths.discard(cur_path)
-                    cur_path, cur_enabled, cur_plugin = None, None, None
+                    cur_path, cur_enabled, cur_plugin, cur_project = None, None, None, None
                     header = stripped.strip('[]').strip()
                     if header.startswith('plugins.'):
                         cur_plugin = header[len('plugins.'):].strip().strip('"').strip("'")
+                    elif header.startswith('projects.'):
+                        raw_proj = header[len('projects.'):].strip().strip('"').strip("'")
+                        cur_project = str(pathlib.Path(raw_proj).resolve())
                 elif cur_plugin is not None and stripped.startswith('enabled') and '=' in stripped:
                     val = stripped.split('=', 1)[1].strip()
                     enabled_plugins[cur_plugin] = (val == 'true')
+                elif cur_project is not None and stripped.startswith('trust_level') and '=' in stripped:
+                    val = stripped.split('=', 1)[1].strip().strip('"').strip("'")
+                    trusted_projects[cur_project] = (val == 'trusted')
                 elif stripped.startswith('path') and '=' in stripped:
                     val = stripped.split('=', 1)[1].strip().strip('"').strip("'")
                     cur_path = str(pathlib.Path(val).resolve())
@@ -161,6 +168,17 @@ for line in sys.stdin:
                     disabled_paths.add(cur_path)
                 else:
                     disabled_paths.discard(cur_path)
+        resolved_cwd = str(cwd_path.resolve())
+        if trusted_projects.get(resolved_cwd) and (cwd_path / '.codex/config.toml').is_file():
+            cur_plugin = None
+            for raw_line in (cwd_path / '.codex/config.toml').read_text().splitlines():
+                stripped = raw_line.split('#', 1)[0].strip()
+                if stripped.startswith('['):
+                    header = stripped.strip('[]').strip()
+                    cur_plugin = header[len('plugins.'):].strip().strip('"').strip("'") if header.startswith('plugins.') else None
+                elif cur_plugin is not None and stripped.startswith('enabled') and '=' in stripped:
+                    val = stripped.split('=', 1)[1].strip()
+                    enabled_plugins[cur_plugin] = (val == 'true')
         def parse_skill_name(md_path, default_slug):
             lines = md_path.read_text(encoding='utf-8').lstrip('\ufeff').splitlines()
             if not lines or lines[0].strip() != '---':

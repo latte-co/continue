@@ -1534,30 +1534,72 @@ async fn custom_agent_environment_resolves_agent_commands_and_skill_info_for_col
             if matches!(agent, "codex" | "traex") {
                 // Plugin-provided skills (`<plugin>:<skill>`) whose `SKILL.md` declares only
                 // the unprefixed `name: format-doc` must resolve both BEFORE and AFTER
-                // refreshing `AgentCommands`.
-                let plugin_root = instance_dir
-                    .path()
-                    .join("plugins/cache/local-mp/doc-tools/0.1.0");
-                let plugin_format_dir = plugin_root.join("skills/format-doc");
-                std::fs::create_dir_all(plugin_root.join(".codex-plugin")).unwrap();
-                std::fs::write(
-                    plugin_root.join(".codex-plugin/plugin.json"),
-                    r#"{"name":"doc-tools","version":"0.1.0","skills":"./skills/"}"#,
-                )
-                .unwrap();
-                write_skill(&plugin_format_dir, "format-doc", "Format doc via plugin");
-                if agent == "codex" {
+                // refreshing `AgentCommands`, while honoring:
+                // - Codex project-trust `[plugins]` overrides (global off + trusted project on,
+                //   and global on + trusted project off)
+                // - TraeX multi-marketplace enablement (`@local` disabled, `@team-market` enabled)
+                let (plugin_format_dir, expected_desc) = if agent == "traex" {
+                    for (mp_name, desc) in [
+                        ("local", "Disabled local plugin copy"),
+                        ("team-market", "Format doc via team-market plugin"),
+                    ] {
+                        let root = instance_dir
+                            .path()
+                            .join("plugins/cache")
+                            .join(mp_name)
+                            .join("doc-tools/0.1.0");
+                        std::fs::create_dir_all(root.join(".codex-plugin")).unwrap();
+                        std::fs::write(
+                            root.join(".codex-plugin/plugin.json"),
+                            r#"{"name":"doc-tools","version":"0.1.0","skills":"./skills/"}"#,
+                        )
+                        .unwrap();
+                        write_skill(&root.join("skills/format-doc"), "format-doc", desc);
+                    }
+                    std::fs::write(
+                        instance_dir.path().join("traecli.toml"),
+                        "[plugins.\"doc-tools@local\"]\nenabled = false\n[plugins.\"doc-tools@team-market\"]\nenabled = true\n",
+                    )
+                    .unwrap();
+                    (
+                        instance_dir
+                            .path()
+                            .join("plugins/cache/team-market/doc-tools/0.1.0/skills/format-doc"),
+                        "Format doc via team-market plugin",
+                    )
+                } else {
+                    let plugin_root = instance_dir
+                        .path()
+                        .join("plugins/cache/local-mp/doc-tools/0.1.0");
+                    let dir = plugin_root.join("skills/format-doc");
+                    std::fs::create_dir_all(plugin_root.join(".codex-plugin")).unwrap();
+                    std::fs::write(
+                        plugin_root.join(".codex-plugin/plugin.json"),
+                        r#"{"name":"doc-tools","version":"0.1.0","skills":"./skills/"}"#,
+                    )
+                    .unwrap();
+                    write_skill(&dir, "format-doc", "Format doc via plugin");
                     let existing_cfg =
                         std::fs::read_to_string(instance_dir.path().join("config.toml"))
                             .unwrap_or_default();
+                    let canon_proj = project_dir.path().canonicalize().unwrap();
+                    // Global disabled, trusted project explicitly enables `doc-tools@local-mp`:
                     std::fs::write(
                         instance_dir.path().join("config.toml"),
                         format!(
-                            "{existing_cfg}\n[plugins.\"doc-tools@local-mp\"]\nenabled = true\n"
+                            "{existing_cfg}\n[plugins.\"doc-tools@local-mp\"]\nenabled = false\n[projects.\"{}\"]\ntrust_level = \"trusted\"\n",
+                            canon_proj.display()
                         ),
                     )
                     .unwrap();
-                }
+                    std::fs::create_dir_all(project_dir.path().join(".codex")).unwrap();
+                    std::fs::write(
+                        project_dir.path().join(".codex/config.toml"),
+                        "[plugins.\"doc-tools@local-mp\"]\nenabled = true\n",
+                    )
+                    .unwrap();
+                    (dir, "Format doc via plugin")
+                };
 
                 let Response::Session {
                     session: plugin_session,
@@ -1591,7 +1633,7 @@ async fn custom_agent_environment_resolves_agent_commands_and_skill_info_for_col
                     panic!("expected cold SkillInfo(doc-tools:format-doc) for {agent}")
                 };
                 assert_eq!(cold_plugin_info.name, "format-doc");
-                assert_eq!(cold_plugin_info.description, "Format doc via plugin");
+                assert_eq!(cold_plugin_info.description, expected_desc);
                 assert_eq!(
                     std::path::PathBuf::from(&cold_plugin_info.directory),
                     plugin_format_dir.canonicalize().unwrap()
@@ -1634,6 +1676,7 @@ async fn custom_agent_environment_resolves_agent_commands_and_skill_info_for_col
                     panic!("expected cached SkillInfo(doc-tools:format-doc) for {agent}")
                 };
                 assert_eq!(cached_plugin_info.name, "format-doc");
+                assert_eq!(cached_plugin_info.description, expected_desc);
                 assert_eq!(
                     std::path::PathBuf::from(&cached_plugin_info.directory),
                     plugin_format_dir.canonicalize().unwrap()
@@ -1658,6 +1701,67 @@ async fn custom_agent_environment_resolves_agent_commands_and_skill_info_for_col
                     std::path::PathBuf::from(&open_plugin_info.directory),
                     plugin_format_dir.canonicalize().unwrap()
                 );
+
+                if agent == "codex" {
+                    // Flip to global enabled + trusted project disabled: both `AgentCommands`
+                    // and `SkillInfo` must now treat the plugin skill as disabled (`None`).
+                    let canon_proj = project_dir.path().canonicalize().unwrap();
+                    std::fs::write(
+                        instance_dir.path().join("config.toml"),
+                        format!(
+                            "[plugins.\"doc-tools@local-mp\"]\nenabled = true\n[projects.\"{}\"]\ntrust_level = \"trusted\"\n",
+                            canon_proj.display()
+                        ),
+                    )
+                    .unwrap();
+                    std::fs::write(
+                        project_dir.path().join(".codex/config.toml"),
+                        "[plugins.\"doc-tools@local-mp\"]\nenabled = false\n",
+                    )
+                    .unwrap();
+                    let Response::SkillInfo {
+                        skill: disabled_by_proj,
+                    } = request_with_app_agent_config(
+                        &target,
+                        Request::SkillInfo {
+                            provider: None,
+                            session_id: plugin_session.id.clone(),
+                            name: "doc-tools:format-doc".into(),
+                        },
+                        resolve,
+                    )
+                    .await
+                    .unwrap()
+                    else {
+                        panic!("expected SkillInfo response")
+                    };
+                    assert!(
+                        disabled_by_proj.is_none(),
+                        "trusted project disabling plugin must return None, got {disabled_by_proj:?}"
+                    );
+                    let Response::AgentCommands {
+                        commands: after_proj_disable,
+                    } = request_with_app_agent_config(
+                        &target,
+                        Request::AgentCommands {
+                            agent: "codex".into(),
+                            project_id: project.id.clone(),
+                            provider: None,
+                        },
+                        resolve,
+                    )
+                    .await
+                    .unwrap()
+                    else {
+                        panic!("expected codex commands")
+                    };
+                    assert!(
+                        !after_proj_disable
+                            .iter()
+                            .any(|c| c.name == "doc-tools:format-doc")
+                    );
+                    let _ = std::fs::remove_file(project_dir.path().join(".codex/config.toml"));
+                }
             }
             ask(
                 &mut observer,

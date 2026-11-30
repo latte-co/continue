@@ -354,16 +354,7 @@ pub(crate) fn traex_skill_info(
     let codex_home = crate::agent_environment::configured_variable("CODEX_HOME", environment)
         .filter(|v| !v.is_empty())
         .map(std::path::PathBuf::from);
-    let mut config_files = Vec::new();
-    if let Some(codex_home) = &codex_home {
-        config_files.push(codex_home.join("config.toml"));
-    }
-    if let Some(traex_home) = &traex_home {
-        config_files.push(traex_home.join("config.toml"));
-    } else if let Some(home) = &home {
-        config_files.extend([".trae/config.toml", ".traex/config.toml"].map(|r| home.join(r)));
-    }
-    let rules = codex_skills::load_config_rules(&config_files, home.as_deref());
+    let state = codex_skills::load_effective_config_state("traex", project, environment);
     let mut repo_roots = Vec::new();
     for parent in project.ancestors().take(32) {
         repo_roots
@@ -374,7 +365,7 @@ pub(crate) fn traex_skill_info(
     }
     for root in &repo_roots {
         if let Some(found) =
-            codex_skills::find_enabled_in_roots(&[(root.clone(), false)], name, &rules)?
+            codex_skills::find_enabled_in_roots(&[(root.clone(), false)], name, &state.rules)?
         {
             return Ok(Some(found));
         }
@@ -393,7 +384,7 @@ pub(crate) fn traex_skill_info(
             if can_check_index && let Some(found) = claude_skills::find_in(project, dir, name)? {
                 return Ok(Some(found));
             }
-            if let Some(found) = codex_skills::find_traex_plugin_in_home(dir, name, &rules)? {
+            if let Some(found) = codex_skills::find_traex_plugin_in_home(dir, name, &state)? {
                 return Ok(Some(found));
             }
         }
@@ -412,7 +403,7 @@ pub(crate) fn traex_skill_info(
     }
     for root in &user_roots {
         if let Some(found) =
-            codex_skills::find_enabled_in_roots(&[(root.clone(), false)], name, &rules)?
+            codex_skills::find_enabled_in_roots(&[(root.clone(), false)], name, &state.rules)?
         {
             return Ok(Some(found));
         }
@@ -477,6 +468,7 @@ pub async fn skill_info(
             if let Some(entry) = session_skill_path
                 && let Some(found) = codex_skills::inspect_verified_native_path(
                     &agent_id,
+                    &project,
                     &environment,
                     &entry,
                     &name,
@@ -495,6 +487,7 @@ pub async fn skill_info(
                 )
                 && let Some(found) = codex_skills::inspect_verified_native_path(
                     &agent_id,
+                    &project,
                     &environment,
                     &cached.entry,
                     &name,

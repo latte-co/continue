@@ -360,6 +360,7 @@ fn resolve_native_plugin_namespace(
 
 pub(super) fn inspect_verified_native_path(
     agent: &str,
+    project: &Path,
     environment: &AgentEnvironment,
     entry: &NativeSkillEntry,
     requested: &str,
@@ -371,6 +372,7 @@ pub(super) fn inspect_verified_native_path(
         || skill_md.file_name().and_then(|s| s.to_str()) != Some("SKILL.md")
         || !is_native_path_enabled(
             agent,
+            project,
             environment,
             skill_md,
             entry.plugin_id.as_deref(),
@@ -407,8 +409,89 @@ pub(super) fn inspect_verified_native_path(
     still_matches.then_some(info)
 }
 
+fn infer_cached_plugin_id(canon_md: &Path, homes: &[PathBuf]) -> Option<(PathBuf, String)> {
+    for home_dir in homes {
+        let Ok(canon_cache) = home_dir.join("plugins/cache").canonicalize() else {
+            continue;
+        };
+        let Ok(rel) = canon_md.strip_prefix(&canon_cache) else {
+            continue;
+        };
+        let mut comps = rel.components();
+        let (
+            Some(std::path::Component::Normal(mp_os)),
+            Some(std::path::Component::Normal(plugin_os)),
+        ) = (comps.next(), comps.next())
+        else {
+            continue;
+        };
+        let (Some(mp_name), Some(plugin_name)) = (mp_os.to_str(), plugin_os.to_str()) else {
+            continue;
+        };
+        if safe_plugin_component(mp_name) && safe_plugin_component(plugin_name) {
+            return Some((home_dir.clone(), format!("{plugin_name}@{mp_name}")));
+        }
+    }
+    None
+}
+
+fn is_traex_installed_by_default(
+    traex_home: &Path,
+    plugin_id: &str,
+    marketplaces: &HashMap<String, Option<PathBuf>>,
+) -> bool {
+    let Some((plugin_ns, mp_name)) = plugin_id.split_once('@') else {
+        return false;
+    };
+    if !safe_plugin_component(plugin_ns) || !safe_plugin_component(mp_name) {
+        return false;
+    }
+    let mut manifest_paths = Vec::with_capacity(2);
+    if let Some(Some(src_dir)) = marketplaces.get(mp_name) {
+        manifest_paths.push(src_dir.join(".agents/plugins/marketplace.json"));
+    }
+    manifest_paths.push(
+        traex_home
+            .join(".tmp/marketplaces")
+            .join(mp_name)
+            .join(".agents/plugins/marketplace.json"),
+    );
+    for manifest_path in manifest_paths {
+        let Some(bytes) = read_bounded_bytes(&manifest_path, CONFIG_FILE_LIMIT as usize) else {
+            continue;
+        };
+        let Ok(val) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
+            continue;
+        };
+        let Some(entries) = val["plugins"].as_array() else {
+            continue;
+        };
+        for item in entries.iter().take(DIR_ENTRY_LIMIT) {
+            if item["name"].as_str() == Some(plugin_ns) {
+                return item["policy"]["installation"].as_str() == Some("INSTALLED_BY_DEFAULT");
+            }
+        }
+    }
+    false
+}
+
+pub(super) fn is_traex_plugin_enabled_in_dir(
+    traex_home: &Path,
+    plugin_id: &str,
+    state: &ConfigState,
+) -> bool {
+    if let Some(&enabled) = state.plugins.get(plugin_id) {
+        return enabled;
+    }
+    if !state.has_plugin_or_marketplace_config {
+        return true;
+    }
+    is_traex_installed_by_default(traex_home, plugin_id, &state.marketplaces)
+}
+
 pub(super) fn is_native_path_enabled(
     agent: &str,
+    project: &Path,
     environment: &AgentEnvironment,
     skill_md: &Path,
     plugin_id: Option<&str>,
@@ -417,43 +500,50 @@ pub(super) fn is_native_path_enabled(
     let Ok(canon_md) = skill_md.canonicalize() else {
         return false;
     };
+    let state = load_effective_config_state(agent, project, environment);
     let home = crate::agent_environment::configured_variable("HOME", environment)
         .filter(|v| !v.is_empty())
         .map(PathBuf::from);
-    let codex_home = crate::agent_environment::configured_variable("CODEX_HOME", environment)
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
-        .or_else(|| {
-            if agent == "codex" {
-                home.as_ref().map(|h| h.join(".codex"))
-            } else {
-                None
-            }
-        });
-    let mut config_files = Vec::new();
     if agent == "codex" {
-        config_files.push(PathBuf::from("/etc/codex/config.toml"));
-    }
-    if let Some(codex_home) = &codex_home {
-        config_files.push(codex_home.join("config.toml"));
-    }
-    if agent == "traex" {
-        if let Some(traex_home) =
+        let codex_homes: Vec<PathBuf> =
+            crate::agent_environment::configured_variable("CODEX_HOME", environment)
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from)
+                .or_else(|| home.as_ref().map(|h| h.join(".codex")))
+                .into_iter()
+                .collect();
+        if let Some((_, inferred_pid)) = infer_cached_plugin_id(&canon_md, &codex_homes) {
+            let pid = plugin_id.unwrap_or(inferred_pid.as_str());
+            if state.plugins.get(pid) != Some(&true) {
+                return false;
+            }
+        } else if let Some(pid) = plugin_id
+            && state.plugins.get(pid) == Some(&false)
+        {
+            return false;
+        }
+    } else if agent == "traex" {
+        let traex_dirs: Vec<PathBuf> = if let Some(th) =
             crate::agent_environment::configured_variable("TRAEX_HOME", environment)
                 .filter(|v| !v.is_empty())
                 .map(PathBuf::from)
         {
-            config_files.push(traex_home.join("config.toml"));
-        } else if let Some(home) = &home {
-            config_files.extend([".trae/config.toml", ".traex/config.toml"].map(|r| home.join(r)));
+            vec![th]
+        } else if let Some(h) = &home {
+            vec![h.join(".trae"), h.join(".traex")]
+        } else {
+            Vec::new()
+        };
+        if let Some((traex_dir, inferred_pid)) = infer_cached_plugin_id(&canon_md, &traex_dirs) {
+            let pid = plugin_id.unwrap_or(inferred_pid.as_str());
+            if !is_traex_plugin_enabled_in_dir(&traex_dir, pid, &state) {
+                return false;
+            }
+        } else if let Some(pid) = plugin_id
+            && state.plugins.get(pid) == Some(&false)
+        {
+            return false;
         }
-    }
-    let state = load_config_state(&config_files, home.as_deref());
-    if agent == "codex"
-        && let Some(pid) = plugin_id
-        && state.plugins.get(pid) == Some(&false)
-    {
-        return false;
     }
     is_skill_enabled(&state.rules, &canon_md, command_name)
 }
@@ -681,7 +771,7 @@ fn collect_codex_plugin_candidates(
 pub(crate) fn find_traex_plugin_in_home(
     traex_home: &Path,
     requested: &str,
-    rules: &[SkillConfigRule],
+    state: &ConfigState,
 ) -> Result<Option<SkillInfo>> {
     let Some((plugin_ns, skill_part)) = requested.split_once(':') else {
         return Ok(None);
@@ -709,6 +799,10 @@ pub(crate) fn find_traex_plugin_in_home(
         if !safe_plugin_component(&mp_name) || !mp_entry.path().is_dir() {
             continue;
         }
+        let plugin_id = format!("{plugin_ns}@{mp_name}");
+        if !is_traex_plugin_enabled_in_dir(traex_home, &plugin_id, state) {
+            continue;
+        }
         let plugin_cache_dir = mp_entry.path().join(plugin_ns);
         let Some(version_dir) = select_cached_plugin_version(&plugin_cache_dir, true) else {
             continue;
@@ -723,7 +817,7 @@ pub(crate) fn find_traex_plugin_in_home(
     }
     candidates.sort_by(|a, b| a.skill_md.cmp(&b.skill_md));
     for candidate in candidates {
-        if is_skill_enabled(rules, &candidate.skill_md, &candidate.command_name) {
+        if is_skill_enabled(&state.rules, &candidate.skill_md, &candidate.command_name) {
             return Ok(Some(candidate.info));
         }
     }
@@ -746,11 +840,7 @@ pub(crate) fn find(
         .map(PathBuf::from)
         .or_else(|| home.as_ref().map(|h| h.join(".codex")));
 
-    let mut config_files = vec![PathBuf::from("/etc/codex/config.toml")];
-    if let Some(codex_home) = &codex_home {
-        config_files.push(codex_home.join("config.toml"));
-    }
-    let state = load_config_state(&config_files, home.as_deref());
+    let state = load_effective_config_state("codex", project, environment);
 
     let mut repo_roots = Vec::new();
     for parent in project.ancestors().take(32) {
@@ -812,54 +902,260 @@ pub(super) fn find_enabled_in_roots(
 }
 
 #[derive(Default)]
-struct ConfigState {
-    rules: Vec<SkillConfigRule>,
-    plugins: HashMap<String, bool>,
+pub(crate) struct ConfigState {
+    pub(crate) rules: Vec<SkillConfigRule>,
+    pub(crate) plugins: HashMap<String, bool>,
+    pub(crate) marketplaces: HashMap<String, Option<PathBuf>>,
+    pub(crate) has_plugin_or_marketplace_config: bool,
 }
 
-fn load_config_state(config_files: &[PathBuf], home: Option<&Path>) -> ConfigState {
-    let mut state = ConfigState::default();
-    for path in config_files {
-        let Ok(canonical) = path.canonicalize() else {
-            continue;
+fn expand_home_path(raw: &str, home: Option<&Path>) -> Option<PathBuf> {
+    if raw.is_empty() {
+        return None;
+    }
+    Some(if raw == "~" {
+        home.map(Path::to_path_buf)
+            .unwrap_or_else(|| PathBuf::from(raw))
+    } else if let Some(rest) = raw.strip_prefix("~/") {
+        home.map(|h| h.join(rest))
+            .unwrap_or_else(|| PathBuf::from(raw))
+    } else {
+        PathBuf::from(raw)
+    })
+}
+
+fn read_toml_file(path: &Path) -> Option<String> {
+    let canonical = path.canonicalize().ok()?;
+    let file = std::fs::File::open(&canonical).ok()?;
+    let meta = file.metadata().ok()?;
+    if !meta.is_file() || meta.len() > CONFIG_FILE_LIMIT {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    if file
+        .take(CONFIG_FILE_LIMIT + 1)
+        .read_to_end(&mut bytes)
+        .is_err()
+        || bytes.len() as u64 > CONFIG_FILE_LIMIT
+    {
+        return None;
+    }
+    String::from_utf8(bytes).ok()
+}
+
+fn git_repo_trust_roots(git_root: &Path) -> Vec<PathBuf> {
+    let mut roots = vec![git_root.to_path_buf()];
+    if let Ok(canon) = git_root.canonicalize()
+        && canon != git_root
+    {
+        roots.push(canon);
+    }
+    let dot_git = git_root.join(".git");
+    if dot_git.is_file()
+        && let Some(raw) =
+            read_bounded_bytes(&dot_git, 4096).and_then(|b| String::from_utf8(b).ok())
+        && let Some(rel) = raw.trim().strip_prefix("gitdir:").map(str::trim)
+    {
+        let p = Path::new(rel);
+        let git_dir = if p.is_absolute() {
+            p.to_path_buf()
+        } else {
+            git_root.join(p)
         };
-        let Ok(file) = std::fs::File::open(&canonical) else {
-            continue;
-        };
-        let Ok(meta) = file.metadata() else {
-            continue;
-        };
-        if !meta.is_file() || meta.len() > CONFIG_FILE_LIMIT {
-            continue;
-        }
-        let mut bytes = Vec::new();
-        if file
-            .take(CONFIG_FILE_LIMIT + 1)
-            .read_to_end(&mut bytes)
-            .is_err()
-            || bytes.len() as u64 > CONFIG_FILE_LIMIT
+        let common_dir = read_bounded_bytes(&git_dir.join("commondir"), 4096)
+            .and_then(|b| String::from_utf8(b).ok())
+            .map(|s| {
+                let trimmed = s.trim();
+                let cp = Path::new(trimmed);
+                if cp.is_absolute() {
+                    cp.to_path_buf()
+                } else {
+                    git_dir.join(cp)
+                }
+            })
+            .unwrap_or(git_dir);
+        let resolved_common = common_dir.canonicalize().unwrap_or(common_dir);
+        if resolved_common.file_name().and_then(|s| s.to_str()) == Some(".git")
+            && let Some(main_repo) = resolved_common.parent()
         {
-            continue;
-        }
-        let Ok(text) = String::from_utf8(bytes) else {
-            continue;
-        };
-        let (rules, plugins) = parse_codex_config_toml(&text, home);
-        state.rules.extend(rules);
-        for (plugin_id, enabled) in plugins {
-            if state.plugins.len() < DIR_ENTRY_LIMIT || state.plugins.contains_key(&plugin_id) {
-                state.plugins.insert(plugin_id, enabled);
+            roots.push(main_repo.to_path_buf());
+            if let Ok(canon_main) = main_repo.canonicalize()
+                && canon_main != main_repo
+            {
+                roots.push(canon_main);
             }
         }
     }
-    state
+    roots
 }
 
-pub(super) fn load_config_rules(
-    config_files: &[PathBuf],
+fn lookup_project_trust(project_trust: &HashMap<PathBuf, bool>, dir: &Path) -> Option<bool> {
+    if let Ok(canon) = dir.canonicalize()
+        && let Some(&trusted) = project_trust.get(&canon)
+    {
+        return Some(trusted);
+    }
+    project_trust.get(dir).copied()
+}
+
+fn merge_plugins_and_marketplaces(
+    state: &mut ConfigState,
+    layer: ParsedConfigLayer,
     home: Option<&Path>,
-) -> Vec<SkillConfigRule> {
-    load_config_state(config_files, home).rules
+) {
+    if !layer.plugins.is_empty() || !layer.marketplaces.is_empty() {
+        state.has_plugin_or_marketplace_config = true;
+    }
+    for (plugin_id, enabled) in layer.plugins {
+        if state.plugins.len() < DIR_ENTRY_LIMIT || state.plugins.contains_key(&plugin_id) {
+            state.plugins.insert(plugin_id, enabled);
+        }
+    }
+    for (mp_name, raw_source) in layer.marketplaces {
+        if state.marketplaces.len() < DIR_ENTRY_LIMIT || state.marketplaces.contains_key(&mp_name) {
+            let source_path = raw_source.and_then(|s| normalize_rule_path(&s, home));
+            match state.marketplaces.get_mut(&mp_name) {
+                Some(existing) => {
+                    if source_path.is_some() {
+                        *existing = source_path;
+                    }
+                }
+                None => {
+                    state.marketplaces.insert(mp_name, source_path);
+                }
+            }
+        }
+    }
+}
+
+pub(crate) fn load_effective_config_state(
+    agent: &str,
+    project: &Path,
+    environment: &AgentEnvironment,
+) -> ConfigState {
+    let home = crate::agent_environment::configured_variable("HOME", environment)
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
+    let codex_home = crate::agent_environment::configured_variable("CODEX_HOME", environment)
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| {
+            if agent == "codex" {
+                home.as_ref().map(|h| h.join(".codex"))
+            } else {
+                None
+            }
+        });
+
+    let mut state = ConfigState::default();
+    let mut base_files = Vec::new();
+    if agent == "codex" {
+        base_files.push(PathBuf::from("/etc/codex/config.toml"));
+        if let Some(codex_home) = &codex_home {
+            base_files.push(codex_home.join("config.toml"));
+        }
+    } else if agent == "traex" {
+        base_files.push(PathBuf::from("/etc/trae/traecli.toml"));
+        base_files.push(PathBuf::from("/etc/trae/config.toml"));
+        if let Some(codex_home) = &codex_home
+            && let Some(text) = read_toml_file(&codex_home.join("config.toml"))
+        {
+            state
+                .rules
+                .extend(parse_codex_config_toml(&text, home.as_deref()).rules);
+        }
+        if let Some(traex_home) =
+            crate::agent_environment::configured_variable("TRAEX_HOME", environment)
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from)
+        {
+            base_files.push(traex_home.join("traecli.toml"));
+            base_files.push(traex_home.join("config.toml"));
+        } else if let Some(home) = &home {
+            for rel in [
+                ".trae/traecli.toml",
+                ".trae/config.toml",
+                ".traex/traecli.toml",
+                ".traex/config.toml",
+            ] {
+                base_files.push(home.join(rel));
+            }
+        }
+    }
+
+    let mut project_trust: HashMap<PathBuf, bool> = HashMap::new();
+    for path in &base_files {
+        let Some(text) = read_toml_file(path) else {
+            continue;
+        };
+        let mut layer = parse_codex_config_toml(&text, home.as_deref());
+        state.rules.extend(std::mem::take(&mut layer.rules));
+        for (raw_proj, is_trusted) in std::mem::take(&mut layer.projects) {
+            let Some(expanded) = expand_home_path(&raw_proj, home.as_deref()) else {
+                continue;
+            };
+            if project_trust.len() < DIR_ENTRY_LIMIT * 2 || project_trust.contains_key(&expanded) {
+                if let Ok(canon) = expanded.canonicalize() {
+                    project_trust.insert(canon, is_trusted);
+                }
+                project_trust.insert(expanded, is_trusted);
+            }
+        }
+        merge_plugins_and_marketplaces(&mut state, layer, home.as_deref());
+    }
+
+    let mut chain = Vec::new();
+    let mut found_git_root = None;
+    for ancestor in project.ancestors().take(32) {
+        chain.push(ancestor.to_path_buf());
+        if ancestor.join(".git").exists() {
+            found_git_root = Some(ancestor.to_path_buf());
+            break;
+        }
+    }
+    if found_git_root.is_none() {
+        chain.truncate(1);
+    }
+    chain.reverse();
+
+    let repo_is_trusted = found_git_root.as_deref().is_some_and(|git_root| {
+        git_repo_trust_roots(git_root)
+            .iter()
+            .any(|root| project_trust.get(root) == Some(&true))
+    });
+
+    for dir in chain {
+        let dir_trusted = match lookup_project_trust(&project_trust, &dir) {
+            Some(explicit) => explicit,
+            None => repo_is_trusted,
+        };
+        if !dir_trusted {
+            continue;
+        }
+        let proj_files: Vec<PathBuf> = if agent == "codex" {
+            vec![dir.join(".codex/config.toml")]
+        } else if agent == "traex" {
+            vec![
+                dir.join(".trae/traecli.toml"),
+                dir.join(".trae/config.toml"),
+                dir.join(".traex/traecli.toml"),
+                dir.join(".traex/config.toml"),
+            ]
+        } else {
+            Vec::new()
+        };
+        for path in proj_files {
+            let Some(text) = read_toml_file(&path) else {
+                continue;
+            };
+            let layer = parse_codex_config_toml(&text, home.as_deref());
+            // Project layers override `[plugins]` / `[marketplaces]` when trusted,
+            // but never grant self-trust or alter global `[[skills.config]]` rules.
+            merge_plugins_and_marketplaces(&mut state, layer, home.as_deref());
+        }
+    }
+
+    state
 }
 
 fn collect_scope_candidates(roots: &[(PathBuf, bool)], requested: &str) -> Result<Vec<Candidate>> {
@@ -1335,6 +1631,14 @@ fn extract_inline_rules(val: TomlVal, home: Option<&Path>, rules: &mut Vec<Skill
     }
 }
 
+#[derive(Default)]
+struct ParsedConfigLayer {
+    rules: Vec<SkillConfigRule>,
+    plugins: Vec<(String, bool)>,
+    projects: Vec<(String, bool)>,
+    marketplaces: Vec<(String, Option<String>)>,
+}
+
 fn extract_inline_plugins(val: TomlVal, plugins: &mut Vec<(String, bool)>) {
     let TomlVal::Table(entries) = val else {
         return;
@@ -1358,16 +1662,60 @@ fn extract_inline_plugins(val: TomlVal, plugins: &mut Vec<(String, bool)>) {
     }
 }
 
-fn parse_codex_config_toml(
-    input: &str,
-    home: Option<&Path>,
-) -> (Vec<SkillConfigRule>, Vec<(String, bool)>) {
+fn extract_inline_projects(val: TomlVal, projects: &mut Vec<(String, bool)>) {
+    let TomlVal::Table(entries) = val else {
+        return;
+    };
+    for (key, v) in entries {
+        match (key.as_slice(), v) {
+            ([proj_path, field], TomlVal::Str(level)) if field == "trust_level" => {
+                projects.push((proj_path.clone(), level == "trusted"));
+            }
+            ([proj_path], TomlVal::Table(sub_entries)) => {
+                for (sub_k, sub_v) in sub_entries {
+                    if let ([field], TomlVal::Str(level)) = (sub_k.as_slice(), sub_v)
+                        && field == "trust_level"
+                    {
+                        projects.push((proj_path.clone(), level == "trusted"));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn extract_inline_marketplaces(val: TomlVal, marketplaces: &mut Vec<(String, Option<String>)>) {
+    let TomlVal::Table(entries) = val else {
+        return;
+    };
+    for (key, v) in entries {
+        match (key.as_slice(), v) {
+            ([mp_name, field], TomlVal::Str(source)) if field == "source" => {
+                marketplaces.push((mp_name.clone(), Some(source)));
+            }
+            ([mp_name], TomlVal::Table(sub_entries)) => {
+                let mut found_src = None;
+                for (sub_k, sub_v) in sub_entries {
+                    if let ([field], TomlVal::Str(source)) = (sub_k.as_slice(), sub_v)
+                        && field == "source"
+                    {
+                        found_src = Some(source);
+                    }
+                }
+                marketplaces.push((mp_name.clone(), found_src));
+            }
+            _ => {}
+        }
+    }
+}
+
+fn parse_codex_config_toml(input: &str, home: Option<&Path>) -> ParsedConfigLayer {
     let tokens = tokenize_toml(input);
     let mut pos = 0;
     let mut current_table: Vec<String> = Vec::new();
     let mut active_rule: Option<RawRule> = None;
-    let mut rules = Vec::new();
-    let mut plugins = Vec::new();
+    let mut out = ParsedConfigLayer::default();
 
     while pos < tokens.len() {
         skip_newlines(&tokens, &mut pos);
@@ -1397,10 +1745,12 @@ fn parse_codex_config_toml(
                     && let Some(prev) = active_rule.take()
                     && let Some(rule) = prev.finish(home)
                 {
-                    rules.push(rule);
+                    out.rules.push(rule);
                 }
                 if is_array && segs.as_slice() == ["skills", "config"] {
                     active_rule = Some(RawRule::default());
+                } else if !is_array && segs.len() == 2 && segs[0] == "marketplaces" {
+                    out.marketplaces.push((segs[1].clone(), None));
                 }
                 current_table = segs;
             }
@@ -1438,57 +1788,141 @@ fn parse_codex_config_toml(
             if let ([k], TomlVal::Bool(enabled)) = (key.as_slice(), val)
                 && k == "enabled"
             {
-                plugins.push((current_table[1].clone(), enabled));
+                out.plugins.push((current_table[1].clone(), enabled));
             }
         } else if current_table.as_slice() == ["plugins"] {
             match (key.as_slice(), val) {
                 ([plugin_id, field], TomlVal::Bool(enabled)) if field == "enabled" => {
-                    plugins.push((plugin_id.clone(), enabled));
+                    out.plugins.push((plugin_id.clone(), enabled));
                 }
                 ([plugin_id], TomlVal::Table(entries)) => {
                     for (sub_k, sub_v) in entries {
                         if let ([field], TomlVal::Bool(enabled)) = (sub_k.as_slice(), sub_v)
                             && field == "enabled"
                         {
-                            plugins.push((plugin_id.clone(), enabled));
+                            out.plugins.push((plugin_id.clone(), enabled));
                         }
                     }
+                }
+                _ => {}
+            }
+        } else if current_table.len() == 2 && current_table[0] == "projects" {
+            if let ([k], TomlVal::Str(level)) = (key.as_slice(), val)
+                && k == "trust_level"
+            {
+                out.projects
+                    .push((current_table[1].clone(), level == "trusted"));
+            }
+        } else if current_table.as_slice() == ["projects"] {
+            match (key.as_slice(), val) {
+                ([proj_path, field], TomlVal::Str(level)) if field == "trust_level" => {
+                    out.projects.push((proj_path.clone(), level == "trusted"));
+                }
+                ([proj_path], TomlVal::Table(entries)) => {
+                    for (sub_k, sub_v) in entries {
+                        if let ([field], TomlVal::Str(level)) = (sub_k.as_slice(), sub_v)
+                            && field == "trust_level"
+                        {
+                            out.projects.push((proj_path.clone(), level == "trusted"));
+                        }
+                    }
+                }
+                _ => {}
+            }
+        } else if current_table.len() == 2 && current_table[0] == "marketplaces" {
+            if let ([k], TomlVal::Str(source)) = (key.as_slice(), val)
+                && k == "source"
+            {
+                out.marketplaces
+                    .push((current_table[1].clone(), Some(source)));
+            }
+        } else if current_table.as_slice() == ["marketplaces"] {
+            match (key.as_slice(), val) {
+                ([mp_name, field], TomlVal::Str(source)) if field == "source" => {
+                    out.marketplaces.push((mp_name.clone(), Some(source)));
+                }
+                ([mp_name], TomlVal::Table(entries)) => {
+                    let mut found_src = None;
+                    for (sub_k, sub_v) in entries {
+                        if let ([field], TomlVal::Str(source)) = (sub_k.as_slice(), sub_v)
+                            && field == "source"
+                        {
+                            found_src = Some(source);
+                        }
+                    }
+                    out.marketplaces.push((mp_name.clone(), found_src));
                 }
                 _ => {}
             }
         } else if current_table.is_empty() {
             match (key.as_slice(), val) {
                 ([a, b], array_val) if a == "skills" && b == "config" => {
-                    extract_inline_rules(array_val, home, &mut rules);
+                    extract_inline_rules(array_val, home, &mut out.rules);
                 }
                 ([a], TomlVal::Table(entries)) if a == "skills" => {
                     for (sub_k, sub_v) in entries {
                         if sub_k.as_slice() == ["config"] {
-                            extract_inline_rules(sub_v, home, &mut rules);
+                            extract_inline_rules(sub_v, home, &mut out.rules);
                         }
                     }
                 }
                 ([a, plugin_id, field], TomlVal::Bool(enabled))
                     if a == "plugins" && field == "enabled" =>
                 {
-                    plugins.push((plugin_id.clone(), enabled));
+                    out.plugins.push((plugin_id.clone(), enabled));
                 }
                 ([a, plugin_id], TomlVal::Table(entries)) if a == "plugins" => {
                     for (sub_k, sub_v) in entries {
                         if let ([field], TomlVal::Bool(enabled)) = (sub_k.as_slice(), sub_v)
                             && field == "enabled"
                         {
-                            plugins.push((plugin_id.clone(), enabled));
+                            out.plugins.push((plugin_id.clone(), enabled));
                         }
                     }
                 }
                 ([a], table_val) if a == "plugins" => {
-                    extract_inline_plugins(table_val, &mut plugins);
+                    extract_inline_plugins(table_val, &mut out.plugins);
+                }
+                ([a, proj_path, field], TomlVal::Str(level))
+                    if a == "projects" && field == "trust_level" =>
+                {
+                    out.projects.push((proj_path.clone(), level == "trusted"));
+                }
+                ([a, proj_path], TomlVal::Table(entries)) if a == "projects" => {
+                    for (sub_k, sub_v) in entries {
+                        if let ([field], TomlVal::Str(level)) = (sub_k.as_slice(), sub_v)
+                            && field == "trust_level"
+                        {
+                            out.projects.push((proj_path.clone(), level == "trusted"));
+                        }
+                    }
+                }
+                ([a], table_val) if a == "projects" => {
+                    extract_inline_projects(table_val, &mut out.projects);
+                }
+                ([a, mp_name, field], TomlVal::Str(source))
+                    if a == "marketplaces" && field == "source" =>
+                {
+                    out.marketplaces.push((mp_name.clone(), Some(source)));
+                }
+                ([a, mp_name], TomlVal::Table(entries)) if a == "marketplaces" => {
+                    let mut found_src = None;
+                    for (sub_k, sub_v) in entries {
+                        if let ([field], TomlVal::Str(source)) = (sub_k.as_slice(), sub_v)
+                            && field == "source"
+                        {
+                            found_src = Some(source);
+                        }
+                    }
+                    out.marketplaces.push((mp_name.clone(), found_src));
+                }
+                ([a], table_val) if a == "marketplaces" => {
+                    extract_inline_marketplaces(table_val, &mut out.marketplaces);
                 }
                 _ => {}
             }
         } else if current_table.as_slice() == ["skills"] && key.as_slice() == ["config"] {
-            extract_inline_rules(val, home, &mut rules);
+            extract_inline_rules(val, home, &mut out.rules);
         }
 
         while pos < tokens.len() && tokens[pos] != Token::Newline {
@@ -1499,9 +1933,9 @@ fn parse_codex_config_toml(
     if let Some(prev) = active_rule.take()
         && let Some(rule) = prev.finish(home)
     {
-        rules.push(rule);
+        out.rules.push(rule);
     }
-    (rules, plugins)
+    out
 }
 
 #[cfg(test)]
@@ -2170,9 +2604,15 @@ mod tests {
         // On branch A, the cached path is valid and points to the repo copy.
         let cached = CommandSkillCache::lookup_blocking(&cache, "codex", &repo, &env, "team-check")
             .expect("cached on branch A");
-        let verified_a =
-            inspect_verified_native_path("codex", &env, &cached.entry, "team-check", cached.stamp)
-                .expect("valid on branch A");
+        let verified_a = inspect_verified_native_path(
+            "codex",
+            &repo,
+            &env,
+            &cached.entry,
+            "team-check",
+            cached.stamp,
+        )
+        .expect("valid on branch A");
         assert_eq!(
             PathBuf::from(&verified_a.directory),
             shared_repo_dir.canonicalize().unwrap()
@@ -2186,8 +2626,15 @@ mod tests {
         )
         .unwrap();
         assert!(
-            inspect_verified_native_path("codex", &env, &cached.entry, "team-check", cached.stamp,)
-                .is_none()
+            inspect_verified_native_path(
+                "codex",
+                &repo,
+                &env,
+                &cached.entry,
+                "team-check",
+                cached.stamp,
+            )
+            .is_none()
         );
         let fallback_user = find(&repo, "team-check", &env).unwrap().unwrap();
         assert_eq!(
@@ -2313,6 +2760,7 @@ mod tests {
         assert_eq!(PathBuf::from(&cold_large.directory), large_dir);
         let verified_large = inspect_verified_native_path(
             "codex",
+            &repo,
             &env,
             &NativeSkillEntry {
                 path: large_dir.join("SKILL.md").to_string_lossy().into_owned(),
@@ -2353,6 +2801,7 @@ mod tests {
         .expect("cached plugin entry");
         let verified = inspect_verified_native_path(
             "codex",
+            &repo,
             &env,
             &cached.entry,
             "doc-tools:format-doc",
@@ -2393,6 +2842,7 @@ mod tests {
         };
         let traex_verified = inspect_verified_native_path(
             "traex",
+            &repo,
             &env,
             &traex_entry,
             "ai-contribution:check-hook",
@@ -2400,9 +2850,13 @@ mod tests {
         )
         .expect("traex plugin without pluginId must validate via manifest");
         assert_eq!(traex_verified.description, "traex 0.3.1");
-        let traex_cold = find_traex_plugin_in_home(&traex_home, "ai-contribution:check-hook", &[])
-            .unwrap()
-            .expect("traex cold plugin lookup");
+        let traex_cold = find_traex_plugin_in_home(
+            &traex_home,
+            "ai-contribution:check-hook",
+            &ConfigState::default(),
+        )
+        .unwrap()
+        .expect("traex cold plugin lookup");
         assert_eq!(traex_cold.description, "traex 0.3.1");
 
         // 4) Repo skill inside a plugin's own Git repository is NOT treated as plugin-namespaced.
@@ -2424,12 +2878,13 @@ mod tests {
             scope: Some("repo".into()),
         };
         assert!(
-            inspect_verified_native_path("codex", &env, &repo_helper_entry, "helper", None)
+            inspect_verified_native_path("codex", &repo, &env, &repo_helper_entry, "helper", None)
                 .is_some()
         );
         assert!(
             inspect_verified_native_path(
                 "codex",
+                &repo,
                 &env,
                 &repo_helper_entry,
                 "repo-plugin:helper",
@@ -2447,6 +2902,7 @@ mod tests {
         assert!(
             inspect_verified_native_path(
                 "codex",
+                &repo,
                 &env,
                 &format_entry,
                 "doc-tools:format-doc",
@@ -2465,12 +2921,259 @@ mod tests {
         assert!(
             inspect_verified_native_path(
                 "codex",
+                &repo,
                 &env,
                 &format_entry,
                 "doc-tools:format-doc",
                 cached.stamp,
             )
             .is_none()
+        );
+    }
+
+    #[test]
+    fn honors_codex_project_trust_plugin_overrides_and_traex_marketplace_enablement() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().join("home");
+        let codex_home = home.join(".codex");
+        let traex_home = home.join(".trae");
+        let repo = temp.path().join("repo");
+        let sub = repo.join("packages/sub");
+        std::fs::create_dir_all(repo.join(".git/worktrees/wt")).unwrap();
+        std::fs::write(repo.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+        std::fs::create_dir_all(&sub).unwrap();
+
+        // Linked Git worktree whose `.git` file points back to `repo/.git` via `commondir`.
+        let worktree = temp.path().join("wt");
+        std::fs::create_dir_all(worktree.join(".codex")).unwrap();
+        std::fs::write(repo.join(".git/worktrees/wt/commondir"), "../..\n").unwrap();
+        std::fs::write(
+            worktree.join(".git"),
+            format!("gitdir: {}\n", repo.join(".git/worktrees/wt").display()),
+        )
+        .unwrap();
+
+        let plugin_root = codex_home.join("plugins/cache/local-mp/doc-tools/0.1.0");
+        std::fs::create_dir_all(plugin_root.join(".codex-plugin")).unwrap();
+        std::fs::write(
+            plugin_root.join(".codex-plugin/plugin.json"),
+            r#"{"name":"doc-tools","version":"0.1.0","skills":"./skills/"}"#,
+        )
+        .unwrap();
+        write_skill(
+            &plugin_root.join("skills/format-doc"),
+            "format-doc",
+            "Codex plugin format doc",
+        );
+        let canon_format_dir = plugin_root
+            .join("skills/format-doc")
+            .canonicalize()
+            .unwrap();
+        let format_entry = NativeSkillEntry {
+            path: canon_format_dir
+                .join("SKILL.md")
+                .to_string_lossy()
+                .into_owned(),
+            plugin_id: Some("doc-tools@local-mp".into()),
+            scope: Some("user".into()),
+        };
+
+        let env = AgentEnvironment(BTreeMap::from([
+            ("HOME".into(), home.to_string_lossy().into_owned()),
+            (
+                "CODEX_HOME".into(),
+                codex_home.to_string_lossy().into_owned(),
+            ),
+            (
+                "TRAEX_HOME".into(),
+                traex_home.to_string_lossy().into_owned(),
+            ),
+        ]));
+
+        // --- Part 1: Codex global disabled + project enabled ---
+        std::fs::create_dir_all(repo.join(".codex")).unwrap();
+        std::fs::write(
+            codex_home.join("config.toml"),
+            "[plugins.\"doc-tools@local-mp\"]\nenabled = false\n",
+        )
+        .unwrap();
+        // Self-trust inside `.codex/config.toml` must be ignored when repo is untrusted!
+        let canon_repo = repo.canonicalize().unwrap();
+        std::fs::write(
+            repo.join(".codex/config.toml"),
+            format!(
+                "[projects.\"{}\"]\ntrust_level = \"trusted\"\n[plugins.\"doc-tools@local-mp\"]\nenabled = true\n",
+                canon_repo.display()
+            ),
+        )
+        .unwrap();
+        assert!(find(&repo, "doc-tools:format-doc", &env).unwrap().is_none());
+        assert!(
+            inspect_verified_native_path(
+                "codex",
+                &repo,
+                &env,
+                &format_entry,
+                "doc-tools:format-doc",
+                None
+            )
+            .is_none()
+        );
+
+        // Once user `config.toml` marks `repo` trusted, both `repo`, `sub`, and linked `worktree`
+        // honor `.codex/config.toml` enabling the plugin!
+        std::fs::write(
+            codex_home.join("config.toml"),
+            format!(
+                "[plugins.\"doc-tools@local-mp\"]\nenabled = false\n[projects.\"{}\"]\ntrust_level = \"trusted\"\n",
+                canon_repo.display()
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            worktree.join(".codex/config.toml"),
+            "[plugins.\"doc-tools@local-mp\"]\nenabled = true\n",
+        )
+        .unwrap();
+        for target_dir in [&repo, &sub, &worktree] {
+            let cold = find(target_dir, "doc-tools:format-doc", &env)
+                .unwrap()
+                .expect("trusted project must enable plugin on cold lookup");
+            assert_eq!(PathBuf::from(&cold.directory), canon_format_dir);
+            let verified = inspect_verified_native_path(
+                "codex",
+                target_dir,
+                &env,
+                &format_entry,
+                "doc-tools:format-doc",
+                None,
+            )
+            .expect("trusted project must enable plugin on cached lookup");
+            assert_eq!(PathBuf::from(&verified.directory), canon_format_dir);
+        }
+
+        // --- Part 2: Codex global enabled + trusted project disabled (vs untrusted) ---
+        std::fs::write(
+            repo.join(".codex/config.toml"),
+            "[plugins.\"doc-tools@local-mp\"]\nenabled = false\n",
+        )
+        .unwrap();
+        std::fs::write(
+            codex_home.join("config.toml"),
+            format!(
+                "[plugins.\"doc-tools@local-mp\"]\nenabled = true\n[projects.\"{}\"]\ntrust_level = \"trusted\"\n",
+                canon_repo.display()
+            ),
+        )
+        .unwrap();
+        assert!(find(&repo, "doc-tools:format-doc", &env).unwrap().is_none());
+        assert!(
+            inspect_verified_native_path(
+                "codex",
+                &repo,
+                &env,
+                &format_entry,
+                "doc-tools:format-doc",
+                None
+            )
+            .is_none()
+        );
+
+        // If the project is untrusted, its `enabled = false` is ignored and global `enabled = true` wins.
+        std::fs::write(
+            codex_home.join("config.toml"),
+            format!(
+                "[plugins.\"doc-tools@local-mp\"]\nenabled = true\n[projects.\"{}\"]\ntrust_level = \"untrusted\"\n",
+                canon_repo.display()
+            ),
+        )
+        .unwrap();
+        assert!(find(&repo, "doc-tools:format-doc", &env).unwrap().is_some());
+        assert!(
+            inspect_verified_native_path(
+                "codex",
+                &repo,
+                &env,
+                &format_entry,
+                "doc-tools:format-doc",
+                None
+            )
+            .is_some()
+        );
+
+        // --- Part 3: TraeX dual-marketplace (`@local` disabled, `@team-market` enabled) ---
+        for (mp_name, desc) in [
+            ("local", "disabled local copy"),
+            ("team-market", "enabled team copy"),
+        ] {
+            let root = traex_home
+                .join("plugins/cache")
+                .join(mp_name)
+                .join("doc-tools/0.1.0");
+            std::fs::create_dir_all(root.join(".codex-plugin")).unwrap();
+            std::fs::write(
+                root.join(".codex-plugin/plugin.json"),
+                r#"{"name":"doc-tools","version":"0.1.0","skills":"./skills/"}"#,
+            )
+            .unwrap();
+            write_skill(&root.join("skills/format-doc"), "format-doc", desc);
+        }
+        std::fs::write(
+            traex_home.join("traecli.toml"),
+            "[plugins.\"doc-tools@local\"]\nenabled = false\n[plugins.\"doc-tools@team-market\"]\nenabled = true\n",
+        )
+        .unwrap();
+        let traex_state = load_effective_config_state("traex", &repo, &env);
+        let traex_cold =
+            find_traex_plugin_in_home(&traex_home, "doc-tools:format-doc", &traex_state)
+                .unwrap()
+                .expect("traex cold lookup must select enabled team-market copy");
+        let expected_team_dir = traex_home
+            .join("plugins/cache/team-market/doc-tools/0.1.0/skills/format-doc")
+            .canonicalize()
+            .unwrap();
+        assert_eq!(traex_cold.description, "enabled team copy");
+        assert_eq!(PathBuf::from(&traex_cold.directory), expected_team_dir);
+
+        let local_traex_entry = NativeSkillEntry {
+            path: traex_home
+                .join("plugins/cache/local/doc-tools/0.1.0/skills/format-doc/SKILL.md")
+                .canonicalize()
+                .unwrap()
+                .to_string_lossy()
+                .into_owned(),
+            plugin_id: None,
+            scope: Some("user".into()),
+        };
+        let team_traex_entry = NativeSkillEntry {
+            path: expected_team_dir
+                .join("SKILL.md")
+                .to_string_lossy()
+                .into_owned(),
+            plugin_id: None,
+            scope: Some("user".into()),
+        };
+        assert!(
+            inspect_verified_native_path(
+                "traex",
+                &repo,
+                &env,
+                &local_traex_entry,
+                "doc-tools:format-doc",
+                None
+            )
+            .is_none()
+        );
+        assert!(
+            inspect_verified_native_path(
+                "traex",
+                &repo,
+                &env,
+                &team_traex_entry,
+                "doc-tools:format-doc",
+                None
+            )
+            .is_some()
         );
     }
 }
