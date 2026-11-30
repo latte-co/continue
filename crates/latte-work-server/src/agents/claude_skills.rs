@@ -501,6 +501,14 @@ pub(super) fn inspect_with_raw_name(
     directory: &Path,
     requested: &str,
 ) -> Result<Option<(SkillInfo, FrontmatterField)>> {
+    inspect_with_raw_name_limit(directory, requested, FILE_LIMIT)
+}
+
+pub(super) fn inspect_with_raw_name_limit(
+    directory: &Path,
+    requested: &str,
+    limit: u64,
+) -> Result<Option<(SkillInfo, FrontmatterField)>> {
     let directory = match directory.canonicalize() {
         Ok(path) => path,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -515,7 +523,7 @@ pub(super) fn inspect_with_raw_name(
     if !target.starts_with(&directory) {
         bail!("Skill 说明文件超出目录范围");
     }
-    let document = read(&target, FILE_LIMIT)?;
+    let document = read(&target, limit)?;
     let raw_name = parse_field(&document, "name");
     let name = match &raw_name {
         FrontmatterField::Scalar(parsed) if !parsed.is_empty() => parsed.clone(),

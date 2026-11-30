@@ -8,7 +8,7 @@ pub(crate) mod claude_skills;
 pub(crate) mod codex;
 pub(crate) mod codex_jobs;
 mod codex_skills;
-pub use codex_skills::CommandSkillCache;
+pub use codex_skills::{CommandSkillCache, NativeSkillEntry};
 pub(crate) mod codex_title;
 mod opencode;
 mod titles;
@@ -342,6 +342,9 @@ pub(crate) fn traex_skill_info(
     name: &str,
     environment: &latte_work_protocol::AgentEnvironment,
 ) -> Result<Option<latte_work_protocol::SkillInfo>> {
+    if !codex_skills::is_valid_lookup_name(name) {
+        bail!("Skill 名称无效");
+    }
     let home = crate::agent_environment::configured_variable("HOME", environment)
         .filter(|v| !v.is_empty())
         .map(std::path::PathBuf::from);
@@ -351,20 +354,6 @@ pub(crate) fn traex_skill_info(
     let codex_home = crate::agent_environment::configured_variable("CODEX_HOME", environment)
         .filter(|v| !v.is_empty())
         .map(std::path::PathBuf::from);
-    if name.contains(':') {
-        if let Some(traex_home) = &traex_home {
-            return claude_skills::find_in(project, traex_home, name);
-        }
-        let Some(home) = home else {
-            return Ok(None);
-        };
-        for dir in [".trae", ".traex"] {
-            if let Some(found) = claude_skills::find_in(project, &home.join(dir), name)? {
-                return Ok(Some(found));
-            }
-        }
-        return Ok(None);
-    }
     let mut config_files = Vec::new();
     if let Some(codex_home) = &codex_home {
         config_files.push(codex_home.join("config.toml"));
@@ -375,28 +364,53 @@ pub(crate) fn traex_skill_info(
         config_files.extend([".trae/config.toml", ".traex/config.toml"].map(|r| home.join(r)));
     }
     let rules = codex_skills::load_config_rules(&config_files, home.as_deref());
-    let mut roots = Vec::new();
+    let mut repo_roots = Vec::new();
     for parent in project.ancestors().take(32) {
-        roots.extend([".trae/skills", ".traex/skills", ".agents/skills"].map(|r| parent.join(r)));
+        repo_roots
+            .extend([".trae/skills", ".traex/skills", ".agents/skills"].map(|r| parent.join(r)));
         if parent.join(".git").exists() {
             break;
         }
     }
+    for root in &repo_roots {
+        if let Some(found) =
+            codex_skills::find_enabled_in_roots(&[(root.clone(), false)], name, &rules)?
+        {
+            return Ok(Some(found));
+        }
+    }
+    if name.contains(':') {
+        let parts: Vec<_> = name.split(':').collect();
+        let can_check_index = parts.len() == 2 && parts.iter().all(|p| crate::skills::component(p));
+        let traex_dirs: Vec<std::path::PathBuf> = if let Some(th) = &traex_home {
+            vec![th.clone()]
+        } else if let Some(h) = &home {
+            vec![h.join(".trae"), h.join(".traex")]
+        } else {
+            Vec::new()
+        };
+        for dir in &traex_dirs {
+            if can_check_index && let Some(found) = claude_skills::find_in(project, dir, name)? {
+                return Ok(Some(found));
+            }
+            if let Some(found) = codex_skills::find_traex_plugin_in_home(dir, name, &rules)? {
+                return Ok(Some(found));
+            }
+        }
+    }
+    let mut user_roots = Vec::new();
     if let Some(traex_home) = traex_home {
-        roots.push(traex_home.join("skills"));
+        user_roots.push(traex_home.join("skills"));
     } else if let Some(home) = &home {
-        roots.extend([".trae/skills", ".traex/skills"].map(|r| home.join(r)));
+        user_roots.extend([".trae/skills", ".traex/skills"].map(|r| home.join(r)));
     }
     if let Some(codex_home) = codex_home {
-        roots.push(codex_home.join("skills"));
+        user_roots.push(codex_home.join("skills"));
     }
     if let Some(home) = home {
-        roots.push(home.join(".agents/skills"));
+        user_roots.push(home.join(".agents/skills"));
     }
-    if !codex_skills::is_valid_lookup_name(name) {
-        bail!("Skill 名称无效");
-    }
-    for root in &roots {
+    for root in &user_roots {
         if let Some(found) =
             codex_skills::find_enabled_in_roots(&[(root.clone(), false)], name, &rules)?
         {
@@ -411,7 +425,7 @@ pub async fn cache_command_skill_paths(
     agent: &str,
     project_path: &str,
     environment: &latte_work_protocol::AgentEnvironment,
-    paths: std::collections::HashMap<String, String>,
+    paths: std::collections::HashMap<String, NativeSkillEntry>,
 ) {
     let cache = cache.clone();
     let agent = agent.to_owned();
@@ -432,7 +446,7 @@ pub async fn skill_info(
     project: std::path::PathBuf,
     name: String,
     environment: latte_work_protocol::AgentEnvironment,
-    session_skill_path: Option<std::path::PathBuf>,
+    session_skill_path: Option<NativeSkillEntry>,
     command_skill_cache: Option<std::sync::Arc<std::sync::Mutex<CommandSkillCache>>>,
 ) -> Result<Option<latte_work_protocol::SkillInfo>> {
     type SkillFinder = fn(
@@ -460,11 +474,11 @@ pub async fn skill_info(
         std::time::Duration::from_secs(3),
         tokio::task::spawn_blocking(move || {
             let _permit = permit;
-            if let Some(skill_md) = session_skill_path
+            if let Some(entry) = session_skill_path
                 && let Some(found) = codex_skills::inspect_verified_native_path(
                     &agent_id,
                     &environment,
-                    &skill_md,
+                    &entry,
                     &name,
                     None,
                 )
@@ -472,7 +486,7 @@ pub async fn skill_info(
                 return Ok(Some(found));
             }
             if let Some(cache) = command_skill_cache
-                && let Some((skill_md, stamp)) = CommandSkillCache::lookup_blocking(
+                && let Some(cached) = CommandSkillCache::lookup_blocking(
                     &cache,
                     &agent_id,
                     &project,
@@ -482,9 +496,9 @@ pub async fn skill_info(
                 && let Some(found) = codex_skills::inspect_verified_native_path(
                     &agent_id,
                     &environment,
-                    &skill_md,
+                    &cached.entry,
                     &name,
-                    stamp,
+                    cached.stamp,
                 )
             {
                 return Ok(Some(found));

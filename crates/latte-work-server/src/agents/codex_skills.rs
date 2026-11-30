@@ -2,12 +2,14 @@
 use anyhow::{Result, bail};
 use latte_work_protocol::{AgentEnvironment, SkillInfo};
 use std::{
-    collections::{HashSet, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     io::Read,
     path::{Path, PathBuf},
 };
 
 const CONFIG_FILE_LIMIT: u64 = 256 * 1024;
+const SKILL_FILE_LIMIT: u64 = 256 * 1024;
+const PLUGIN_MANIFEST_LIMIT: usize = 64 * 1024;
 const DIR_SCAN_CEILING: usize = 4096;
 const DIR_ENTRY_LIMIT: usize = 512;
 const WALK_DIR_LIMIT: usize = 2048;
@@ -108,6 +110,19 @@ impl FileStamp {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NativeSkillEntry {
+    pub path: String,
+    pub plugin_id: Option<String>,
+    pub scope: Option<String>,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct CachedSkillPath {
+    pub(crate) entry: NativeSkillEntry,
+    pub(crate) stamp: Option<FileStamp>,
+}
+
 #[derive(Clone, PartialEq, Eq)]
 struct CommandSkillScope {
     agent: String,
@@ -118,7 +133,7 @@ struct CommandSkillScope {
 struct CachedSkillCatalog {
     scope: CommandSkillScope,
     git_head: Option<Vec<u8>>,
-    paths: std::collections::HashMap<String, (PathBuf, Option<FileStamp>)>,
+    paths: HashMap<String, CachedSkillPath>,
 }
 
 #[derive(Default)]
@@ -134,7 +149,7 @@ impl CommandSkillCache {
         agent: &str,
         project_path: &Path,
         environment: &AgentEnvironment,
-        raw_paths: std::collections::HashMap<String, String>,
+        raw_paths: HashMap<String, NativeSkillEntry>,
     ) {
         let normalized = project_path
             .canonicalize()
@@ -142,10 +157,9 @@ impl CommandSkillCache {
         let git_head = git_head_snapshot(&normalized);
         let paths = raw_paths
             .into_iter()
-            .map(|(name, raw_path)| {
-                let pb = PathBuf::from(raw_path);
-                let stamp = FileStamp::capture(&pb);
-                (name, (pb, stamp))
+            .map(|(name, entry)| {
+                let stamp = FileStamp::capture(Path::new(&entry.path));
+                (name, CachedSkillPath { entry, stamp })
             })
             .collect();
         let scope = CommandSkillScope {
@@ -172,7 +186,7 @@ impl CommandSkillCache {
         project_path: &Path,
         environment: &AgentEnvironment,
         name: &str,
-    ) -> Option<(PathBuf, Option<FileStamp>)> {
+    ) -> Option<CachedSkillPath> {
         let normalized = project_path
             .canonicalize()
             .unwrap_or_else(|_| project_path.to_path_buf());
@@ -266,30 +280,125 @@ fn git_head_snapshot(project: &Path) -> Option<Vec<u8>> {
     Some(snapshot)
 }
 
+struct PluginManifest {
+    name: Option<String>,
+    skills_rel: Option<String>,
+}
+
+fn read_plugin_manifest_in_dir(dir: &Path) -> Option<PluginManifest> {
+    for rel in [
+        ".codex-plugin/plugin.json",
+        ".trae-plugin/plugin.json",
+        ".claude-plugin/plugin.json",
+    ] {
+        let manifest_path = dir.join(rel);
+        let Some(bytes) = read_bounded_bytes(&manifest_path, PLUGIN_MANIFEST_LIMIT) else {
+            continue;
+        };
+        let Ok(val) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
+            continue;
+        };
+        let name = val["name"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| is_valid_command_name(s))
+            .map(str::to_owned);
+        let skills_rel = val["skills"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && s.len() <= 512 && !s.chars().any(char::is_control))
+            .map(str::to_owned);
+        return Some(PluginManifest { name, skills_rel });
+    }
+    None
+}
+
+fn find_ancestor_plugin_manifest(canon_skill_dir: &Path) -> Option<String> {
+    for ancestor in canon_skill_dir.ancestors().take(8) {
+        if matches!(
+            ancestor.file_name().and_then(|s| s.to_str()),
+            Some(".git" | ".codex" | ".agents" | ".trae" | ".traex" | ".claude")
+        ) {
+            break;
+        }
+        if let Some(manifest) = read_plugin_manifest_in_dir(ancestor)
+            && let Some(name) = manifest.name
+        {
+            return Some(name);
+        }
+        if ancestor.join(".git").exists() {
+            break;
+        }
+    }
+    None
+}
+
+fn resolve_native_plugin_namespace(
+    canon_dir: &Path,
+    plugin_id: Option<&str>,
+    scope: Option<&str>,
+) -> std::result::Result<Option<String>, ()> {
+    if let Some(pid) = plugin_id {
+        let id_ns = pid
+            .split('@')
+            .next()
+            .map(str::trim)
+            .filter(|s| is_valid_command_name(s))
+            .ok_or(())?;
+        if let Some(manifest_ns) = find_ancestor_plugin_manifest(canon_dir)
+            && manifest_ns != id_ns
+        {
+            return Err(());
+        }
+        return Ok(Some(id_ns.to_owned()));
+    }
+    if matches!(scope, Some("repo" | "system")) {
+        return Ok(None);
+    }
+    Ok(find_ancestor_plugin_manifest(canon_dir))
+}
+
 pub(super) fn inspect_verified_native_path(
     agent: &str,
     environment: &AgentEnvironment,
-    skill_md: &Path,
+    entry: &NativeSkillEntry,
     requested: &str,
     expected_stamp: Option<FileStamp>,
 ) -> Option<SkillInfo> {
+    let skill_md = Path::new(&entry.path);
     if !is_valid_lookup_name(requested)
         || !skill_md.is_absolute()
         || skill_md.file_name().and_then(|s| s.to_str()) != Some("SKILL.md")
-        || !is_native_path_enabled(agent, environment, skill_md, requested)
+        || !is_native_path_enabled(
+            agent,
+            environment,
+            skill_md,
+            entry.plugin_id.as_deref(),
+            requested,
+        )
     {
         return None;
     }
     let dir = skill_md.parent()?;
     let canon_dir = dir.canonicalize().ok()?;
     let canon_slug = canon_dir.file_name()?.to_str()?;
-    let (info, raw_name) = super::claude_skills::inspect_with_raw_name(&canon_dir, requested)
-        .ok()
-        .flatten()?;
+    let plugin_ns = resolve_native_plugin_namespace(
+        &canon_dir,
+        entry.plugin_id.as_deref(),
+        entry.scope.as_deref(),
+    )
+    .ok()?;
+    let (info, raw_name) =
+        super::claude_skills::inspect_with_raw_name_limit(&canon_dir, requested, SKILL_FILE_LIMIT)
+            .ok()
+            .flatten()?;
     let still_matches = match &raw_name {
         super::claude_skills::FrontmatterField::Scalar(_)
         | super::claude_skills::FrontmatterField::MissingOrNull => {
-            effective_command_name(&raw_name, canon_slug) == Some(requested)
+            effective_command_name(&raw_name, canon_slug).is_some_and(|base| match &plugin_ns {
+                Some(ns) => format!("{ns}:{base}") == requested,
+                None => base == requested,
+            })
         }
         super::claude_skills::FrontmatterField::Invalid => {
             expected_stamp.is_some() && FileStamp::capture(skill_md) == expected_stamp
@@ -302,6 +411,7 @@ pub(super) fn is_native_path_enabled(
     agent: &str,
     environment: &AgentEnvironment,
     skill_md: &Path,
+    plugin_id: Option<&str>,
     command_name: &str,
 ) -> bool {
     let Ok(canon_md) = skill_md.canonicalize() else {
@@ -338,13 +448,20 @@ pub(super) fn is_native_path_enabled(
             config_files.extend([".trae/config.toml", ".traex/config.toml"].map(|r| home.join(r)));
         }
     }
-    let rules = load_config_rules(&config_files, home.as_deref());
-    is_skill_enabled(&rules, &canon_md, command_name)
+    let state = load_config_state(&config_files, home.as_deref());
+    if agent == "codex"
+        && let Some(pid) = plugin_id
+        && state.plugins.get(pid) == Some(&false)
+    {
+        return false;
+    }
+    is_skill_enabled(&state.rules, &canon_md, command_name)
 }
 
 fn inspect_candidate(
     dir_path: &Path,
     requested: &str,
+    fallback_display_name: &str,
     seen_skill_md: &mut HashSet<PathBuf>,
 ) -> Result<Option<Candidate>> {
     let canon_dir = match dir_path.canonicalize() {
@@ -355,8 +472,11 @@ fn inspect_candidate(
     let Some(canon_slug) = canon_dir.file_name().and_then(|s| s.to_str()) else {
         return Ok(None);
     };
-    let Some((info, raw_name)) =
-        super::claude_skills::inspect_with_raw_name(&canon_dir, canon_slug)?
+    let Some((info, raw_name)) = super::claude_skills::inspect_with_raw_name_limit(
+        &canon_dir,
+        fallback_display_name,
+        SKILL_FILE_LIMIT,
+    )?
     else {
         return Ok(None);
     };
@@ -386,6 +506,230 @@ struct Candidate {
     info: SkillInfo,
 }
 
+fn safe_plugin_component(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 128
+        && s != "."
+        && s != ".."
+        && !s.starts_with('.')
+        && !s.chars().any(|c| c.is_control() || matches!(c, '/' | '\\'))
+}
+
+fn cached_version_sort_key(name: &str) -> (u8, u64, u64, u64, bool, &str) {
+    if name == "local" {
+        return (2, 0, 0, 0, true, name);
+    }
+    let trimmed = name
+        .strip_prefix('v')
+        .or_else(|| name.strip_prefix('V'))
+        .unwrap_or(name);
+    let (core, suffix) = match trimmed.find(['-', '+']) {
+        Some(idx) => (&trimmed[..idx], &trimmed[idx..]),
+        None => (trimmed, ""),
+    };
+    let mut parts = core.split('.');
+    if let (Some(maj_s), Some(min_s), Some(pat_s), None) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+        && let (Ok(maj), Ok(min), Ok(pat)) = (
+            maj_s.parse::<u64>(),
+            min_s.parse::<u64>(),
+            pat_s.parse::<u64>(),
+        )
+    {
+        let is_stable = !suffix.starts_with('-');
+        return (1, maj, min, pat, is_stable, name);
+    }
+    (0, 0, 0, 0, false, name)
+}
+
+fn select_cached_plugin_version(plugin_dir: &Path, check_active_file: bool) -> Option<PathBuf> {
+    if check_active_file
+        && let Some(bytes) = read_bounded_bytes(&plugin_dir.join(".active-version"), 256)
+        && let Ok(raw) = String::from_utf8(bytes)
+    {
+        let active = raw.trim();
+        if safe_plugin_component(active) {
+            let candidate = plugin_dir.join(active);
+            if candidate.is_dir() {
+                return Some(candidate);
+            }
+        }
+    }
+    let listing = std::fs::read_dir(plugin_dir).ok()?;
+    let mut best_name: Option<String> = None;
+    for entry in listing.take(DIR_SCAN_CEILING).filter_map(Result::ok) {
+        let Some(entry_name) = entry.file_name().to_str().map(str::to_owned) else {
+            continue;
+        };
+        if !safe_plugin_component(&entry_name) || !entry.path().is_dir() {
+            continue;
+        }
+        let replace = match &best_name {
+            None => true,
+            Some(cur) => cached_version_sort_key(&entry_name) > cached_version_sort_key(cur),
+        };
+        if replace {
+            best_name = Some(entry_name);
+        }
+    }
+    best_name.map(|ver| plugin_dir.join(ver))
+}
+
+fn collect_plugin_root_candidates(
+    version_dir: &Path,
+    plugin_ns: &str,
+    skill_part: &str,
+    full_requested: &str,
+    seen_skill_md: &mut HashSet<PathBuf>,
+) -> Result<Vec<Candidate>> {
+    let canon_root = match version_dir.canonicalize() {
+        Ok(path) => path,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(e.into()),
+    };
+    let manifest = read_plugin_manifest_in_dir(&canon_root);
+    if let Some(m) = &manifest
+        && let Some(manifest_name) = &m.name
+        && manifest_name != plugin_ns
+    {
+        return Ok(Vec::new());
+    }
+    let skills_dir = match manifest.and_then(|m| m.skills_rel) {
+        Some(rel) => {
+            let trimmed = rel.trim_start_matches("./").trim_end_matches('/');
+            let joined = if trimmed.is_empty() || trimmed == "." {
+                canon_root.clone()
+            } else {
+                canon_root.join(trimmed)
+            };
+            let Ok(canon_skills) = joined.canonicalize() else {
+                return Ok(Vec::new());
+            };
+            if !canon_skills.starts_with(&canon_root) {
+                return Ok(Vec::new());
+            }
+            canon_skills
+        }
+        None => canon_root.join("skills"),
+    };
+    let mut found = Vec::new();
+    if skills_dir == canon_root
+        && let Some(mut root_cand) =
+            inspect_candidate(&canon_root, skill_part, full_requested, seen_skill_md)?
+    {
+        root_cand.command_name = full_requested.to_owned();
+        found.push(root_cand);
+    }
+    for mut cand in collect_scope_candidates_with_fallback(
+        &[(skills_dir, false)],
+        skill_part,
+        full_requested,
+        seen_skill_md,
+    )? {
+        cand.command_name = full_requested.to_owned();
+        found.push(cand);
+    }
+    Ok(found)
+}
+
+fn collect_codex_plugin_candidates(
+    codex_home: &Path,
+    requested: &str,
+    plugins: &HashMap<String, bool>,
+) -> Result<Vec<Candidate>> {
+    let Some((plugin_ns, skill_part)) = requested.split_once(':') else {
+        return Ok(Vec::new());
+    };
+    if !is_valid_command_name(plugin_ns) || !is_valid_command_name(skill_part) {
+        return Ok(Vec::new());
+    }
+    let mut plugin_ids: Vec<&str> = plugins
+        .iter()
+        .filter_map(|(id, enabled)| (*enabled).then_some(id.as_str()))
+        .collect();
+    plugin_ids.sort_unstable();
+    plugin_ids.truncate(DIR_ENTRY_LIMIT);
+
+    let cache_base = codex_home.join("plugins/cache");
+    let mut seen_skill_md = HashSet::new();
+    let mut out = Vec::new();
+    for plugin_id in plugin_ids {
+        let Some((id_plugin, marketplace)) = plugin_id.split_once('@') else {
+            continue;
+        };
+        if id_plugin != plugin_ns
+            || !safe_plugin_component(id_plugin)
+            || !safe_plugin_component(marketplace)
+        {
+            continue;
+        }
+        let plugin_cache_dir = cache_base.join(marketplace).join(id_plugin);
+        let Some(version_dir) = select_cached_plugin_version(&plugin_cache_dir, false) else {
+            continue;
+        };
+        out.extend(collect_plugin_root_candidates(
+            &version_dir,
+            plugin_ns,
+            skill_part,
+            requested,
+            &mut seen_skill_md,
+        )?);
+    }
+    Ok(out)
+}
+
+pub(crate) fn find_traex_plugin_in_home(
+    traex_home: &Path,
+    requested: &str,
+    rules: &[SkillConfigRule],
+) -> Result<Option<SkillInfo>> {
+    let Some((plugin_ns, skill_part)) = requested.split_once(':') else {
+        return Ok(None);
+    };
+    if !safe_plugin_component(plugin_ns) || !is_valid_command_name(skill_part) {
+        return Ok(None);
+    }
+    let cache_base = traex_home.join("plugins/cache");
+    let Ok(listing) = std::fs::read_dir(&cache_base) else {
+        return Ok(None);
+    };
+    let mut marketplaces: Vec<_> = listing
+        .take(DIR_SCAN_CEILING)
+        .filter_map(Result::ok)
+        .collect();
+    marketplaces.sort_by_key(std::fs::DirEntry::file_name);
+    marketplaces.truncate(64);
+
+    let mut seen_skill_md = HashSet::new();
+    let mut candidates = Vec::new();
+    for mp_entry in marketplaces {
+        let Some(mp_name) = mp_entry.file_name().to_str().map(str::to_owned) else {
+            continue;
+        };
+        if !safe_plugin_component(&mp_name) || !mp_entry.path().is_dir() {
+            continue;
+        }
+        let plugin_cache_dir = mp_entry.path().join(plugin_ns);
+        let Some(version_dir) = select_cached_plugin_version(&plugin_cache_dir, true) else {
+            continue;
+        };
+        candidates.extend(collect_plugin_root_candidates(
+            &version_dir,
+            plugin_ns,
+            skill_part,
+            requested,
+            &mut seen_skill_md,
+        )?);
+    }
+    candidates.sort_by(|a, b| a.skill_md.cmp(&b.skill_md));
+    for candidate in candidates {
+        if is_skill_enabled(rules, &candidate.skill_md, &candidate.command_name) {
+            return Ok(Some(candidate.info));
+        }
+    }
+    Ok(None)
+}
+
 pub(crate) fn find(
     project: &Path,
     name: &str,
@@ -406,7 +750,7 @@ pub(crate) fn find(
     if let Some(codex_home) = &codex_home {
         config_files.push(codex_home.join("config.toml"));
     }
-    let rules = load_config_rules(&config_files, home.as_deref());
+    let state = load_config_state(&config_files, home.as_deref());
 
     let mut repo_roots = Vec::new();
     for parent in project.ancestors().take(32) {
@@ -416,6 +760,9 @@ pub(crate) fn find(
             break;
         }
     }
+    if let Some(info) = find_enabled_in_roots(&repo_roots, name, &state.rules)? {
+        return Ok(Some(info));
+    }
 
     let mut user_roots = Vec::new();
     if let Some(codex_home) = &codex_home {
@@ -424,16 +771,27 @@ pub(crate) fn find(
     if let Some(home) = &home {
         user_roots.push((home.join(".agents/skills"), false));
     }
+    let mut user_candidates = collect_scope_candidates(&user_roots, name)?;
+    if let Some(codex_home) = &codex_home {
+        user_candidates.extend(collect_codex_plugin_candidates(
+            codex_home,
+            name,
+            &state.plugins,
+        )?);
+    }
+    user_candidates.sort_by(|a, b| a.skill_md.cmp(&b.skill_md));
+    for candidate in user_candidates {
+        if is_skill_enabled(&state.rules, &candidate.skill_md, &candidate.command_name) {
+            return Ok(Some(candidate.info));
+        }
+    }
 
     let mut system_roots = Vec::new();
     if let Some(codex_home) = &codex_home {
         system_roots.push((codex_home.join("skills/.system"), false));
     }
-
-    for scope_roots in [&repo_roots, &user_roots, &system_roots] {
-        if let Some(info) = find_enabled_in_roots(scope_roots, name, &rules)? {
-            return Ok(Some(info));
-        }
+    if let Some(info) = find_enabled_in_roots(&system_roots, name, &state.rules)? {
+        return Ok(Some(info));
     }
     Ok(None)
 }
@@ -453,11 +811,14 @@ pub(super) fn find_enabled_in_roots(
     Ok(None)
 }
 
-pub(super) fn load_config_rules(
-    config_files: &[PathBuf],
-    home: Option<&Path>,
-) -> Vec<SkillConfigRule> {
-    let mut rules = Vec::new();
+#[derive(Default)]
+struct ConfigState {
+    rules: Vec<SkillConfigRule>,
+    plugins: HashMap<String, bool>,
+}
+
+fn load_config_state(config_files: &[PathBuf], home: Option<&Path>) -> ConfigState {
+    let mut state = ConfigState::default();
     for path in config_files {
         let Ok(canonical) = path.canonicalize() else {
             continue;
@@ -483,19 +844,45 @@ pub(super) fn load_config_rules(
         let Ok(text) = String::from_utf8(bytes) else {
             continue;
         };
-        rules.extend(parse_skills_config_toml(&text, home));
+        let (rules, plugins) = parse_codex_config_toml(&text, home);
+        state.rules.extend(rules);
+        for (plugin_id, enabled) in plugins {
+            if state.plugins.len() < DIR_ENTRY_LIMIT || state.plugins.contains_key(&plugin_id) {
+                state.plugins.insert(plugin_id, enabled);
+            }
+        }
     }
-    rules
+    state
+}
+
+pub(super) fn load_config_rules(
+    config_files: &[PathBuf],
+    home: Option<&Path>,
+) -> Vec<SkillConfigRule> {
+    load_config_state(config_files, home).rules
 }
 
 fn collect_scope_candidates(roots: &[(PathBuf, bool)], requested: &str) -> Result<Vec<Candidate>> {
     let mut seen_skill_md = HashSet::new();
+    collect_scope_candidates_with_fallback(roots, requested, requested, &mut seen_skill_md)
+}
+
+fn collect_scope_candidates_with_fallback(
+    roots: &[(PathBuf, bool)],
+    requested: &str,
+    fallback_display_name: &str,
+    seen_skill_md: &mut HashSet<PathBuf>,
+) -> Result<Vec<Candidate>> {
     let mut out = Vec::new();
 
     for (root, skip_system) in roots {
         if !(*skip_system && requested == ".system")
-            && let Some(candidate) =
-                inspect_candidate(&root.join(requested), requested, &mut seen_skill_md)?
+            && let Some(candidate) = inspect_candidate(
+                &root.join(requested),
+                requested,
+                fallback_display_name,
+                seen_skill_md,
+            )?
         {
             out.push(candidate);
         }
@@ -531,7 +918,7 @@ fn collect_scope_candidates(roots: &[(PathBuf, bool)], requested: &str) -> Resul
                 }
                 let entry_path = entry.path();
                 if let Ok(Some(candidate)) =
-                    inspect_candidate(&entry_path, requested, &mut seen_skill_md)
+                    inspect_candidate(&entry_path, requested, fallback_display_name, seen_skill_md)
                 {
                     out.push(candidate);
                 }
@@ -948,12 +1335,39 @@ fn extract_inline_rules(val: TomlVal, home: Option<&Path>, rules: &mut Vec<Skill
     }
 }
 
-pub(super) fn parse_skills_config_toml(input: &str, home: Option<&Path>) -> Vec<SkillConfigRule> {
+fn extract_inline_plugins(val: TomlVal, plugins: &mut Vec<(String, bool)>) {
+    let TomlVal::Table(entries) = val else {
+        return;
+    };
+    for (key, v) in entries {
+        match (key.as_slice(), v) {
+            ([plugin_id, field], TomlVal::Bool(enabled)) if field == "enabled" => {
+                plugins.push((plugin_id.clone(), enabled));
+            }
+            ([plugin_id], TomlVal::Table(sub_entries)) => {
+                for (sub_k, sub_v) in sub_entries {
+                    if let ([field], TomlVal::Bool(enabled)) = (sub_k.as_slice(), sub_v)
+                        && field == "enabled"
+                    {
+                        plugins.push((plugin_id.clone(), enabled));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn parse_codex_config_toml(
+    input: &str,
+    home: Option<&Path>,
+) -> (Vec<SkillConfigRule>, Vec<(String, bool)>) {
     let tokens = tokenize_toml(input);
     let mut pos = 0;
     let mut current_table: Vec<String> = Vec::new();
     let mut active_rule: Option<RawRule> = None;
     let mut rules = Vec::new();
+    let mut plugins = Vec::new();
 
     while pos < tokens.len() {
         skip_newlines(&tokens, &mut pos);
@@ -1020,6 +1434,28 @@ pub(super) fn parse_skills_config_toml(input: &str, home: Option<&Path>) -> Vec<
                     _ => {}
                 }
             }
+        } else if current_table.len() == 2 && current_table[0] == "plugins" {
+            if let ([k], TomlVal::Bool(enabled)) = (key.as_slice(), val)
+                && k == "enabled"
+            {
+                plugins.push((current_table[1].clone(), enabled));
+            }
+        } else if current_table.as_slice() == ["plugins"] {
+            match (key.as_slice(), val) {
+                ([plugin_id, field], TomlVal::Bool(enabled)) if field == "enabled" => {
+                    plugins.push((plugin_id.clone(), enabled));
+                }
+                ([plugin_id], TomlVal::Table(entries)) => {
+                    for (sub_k, sub_v) in entries {
+                        if let ([field], TomlVal::Bool(enabled)) = (sub_k.as_slice(), sub_v)
+                            && field == "enabled"
+                        {
+                            plugins.push((plugin_id.clone(), enabled));
+                        }
+                    }
+                }
+                _ => {}
+            }
         } else if current_table.is_empty() {
             match (key.as_slice(), val) {
                 ([a, b], array_val) if a == "skills" && b == "config" => {
@@ -1031,6 +1467,23 @@ pub(super) fn parse_skills_config_toml(input: &str, home: Option<&Path>) -> Vec<
                             extract_inline_rules(sub_v, home, &mut rules);
                         }
                     }
+                }
+                ([a, plugin_id, field], TomlVal::Bool(enabled))
+                    if a == "plugins" && field == "enabled" =>
+                {
+                    plugins.push((plugin_id.clone(), enabled));
+                }
+                ([a, plugin_id], TomlVal::Table(entries)) if a == "plugins" => {
+                    for (sub_k, sub_v) in entries {
+                        if let ([field], TomlVal::Bool(enabled)) = (sub_k.as_slice(), sub_v)
+                            && field == "enabled"
+                        {
+                            plugins.push((plugin_id.clone(), enabled));
+                        }
+                    }
+                }
+                ([a], table_val) if a == "plugins" => {
+                    extract_inline_plugins(table_val, &mut plugins);
                 }
                 _ => {}
             }
@@ -1048,7 +1501,7 @@ pub(super) fn parse_skills_config_toml(input: &str, home: Option<&Path>) -> Vec<
     {
         rules.push(rule);
     }
-    rules
+    (rules, plugins)
 }
 
 #[cfg(test)]
@@ -1700,22 +2153,25 @@ mod tests {
             "codex",
             &repo,
             &env,
-            std::collections::HashMap::from([(
+            HashMap::from([(
                 "team-check".into(),
-                shared_md
-                    .canonicalize()
-                    .unwrap()
-                    .to_string_lossy()
-                    .into_owned(),
+                NativeSkillEntry {
+                    path: shared_md
+                        .canonicalize()
+                        .unwrap()
+                        .to_string_lossy()
+                        .into_owned(),
+                    plugin_id: None,
+                    scope: Some("repo".into()),
+                },
             )]),
         );
 
         // On branch A, the cached path is valid and points to the repo copy.
-        let (cached_path, cached_stamp) =
-            CommandSkillCache::lookup_blocking(&cache, "codex", &repo, &env, "team-check")
-                .expect("cached on branch A");
+        let cached = CommandSkillCache::lookup_blocking(&cache, "codex", &repo, &env, "team-check")
+            .expect("cached on branch A");
         let verified_a =
-            inspect_verified_native_path("codex", &env, &cached_path, "team-check", cached_stamp)
+            inspect_verified_native_path("codex", &env, &cached.entry, "team-check", cached.stamp)
                 .expect("valid on branch A");
         assert_eq!(
             PathBuf::from(&verified_a.directory),
@@ -1730,7 +2186,7 @@ mod tests {
         )
         .unwrap();
         assert!(
-            inspect_verified_native_path("codex", &env, &cached_path, "team-check", cached_stamp)
+            inspect_verified_native_path("codex", &env, &cached.entry, "team-check", cached.stamp,)
                 .is_none()
         );
         let fallback_user = find(&repo, "team-check", &env).unwrap().unwrap();
@@ -1765,6 +2221,256 @@ mod tests {
         assert_eq!(
             PathBuf::from(&resolved_quoted.directory),
             repo_quoted.canonicalize().unwrap()
+        );
+    }
+
+    #[test]
+    fn preserves_plugin_namespace_for_cached_and_cold_codex_and_traex_skills() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().join("home");
+        let codex_home = home.join(".codex");
+        let traex_home = home.join(".trae");
+        let repo = temp.path().join("repo");
+        std::fs::create_dir_all(repo.join(".git")).unwrap();
+        std::fs::write(repo.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+
+        // Install two versions of `doc-tools@local-mp` so cold lookup also verifies semver selection.
+        for (ver, desc_suffix) in [("0.1.0", "old"), ("0.2.0", "active")] {
+            let root = codex_home
+                .join("plugins/cache/local-mp/doc-tools")
+                .join(ver);
+            std::fs::create_dir_all(root.join(".codex-plugin")).unwrap();
+            std::fs::write(
+                root.join(".codex-plugin/plugin.json"),
+                format!(r#"{{"name":"doc-tools","version":"{ver}","skills":"./skills/"}}"#),
+            )
+            .unwrap();
+            write_skill(
+                &root.join("skills/format-doc"),
+                "format-doc",
+                &format!("Format doc {desc_suffix}"),
+            );
+            write_skill(
+                &root.join("skills/spreadsheets"),
+                "\"Spreadsheets\"",
+                &format!("Spreadsheets {desc_suffix}"),
+            );
+            std::fs::create_dir_all(root.join("skills/large-guide")).unwrap();
+            std::fs::write(
+                root.join("skills/large-guide/SKILL.md"),
+                format!(
+                    "---\nname: large-guide\ndescription: Large {desc_suffix}\n---\n{}\n",
+                    "x".repeat(72 * 1024)
+                ),
+            )
+            .unwrap();
+        }
+        std::fs::write(
+            codex_home.join("config.toml"),
+            "[plugins.\"doc-tools@local-mp\"]\nenabled = true\n",
+        )
+        .unwrap();
+
+        let env = AgentEnvironment(BTreeMap::from([
+            ("HOME".into(), home.to_string_lossy().into_owned()),
+            (
+                "CODEX_HOME".into(),
+                codex_home.to_string_lossy().into_owned(),
+            ),
+            (
+                "TRAEX_HOME".into(),
+                traex_home.to_string_lossy().into_owned(),
+            ),
+        ]));
+
+        let active_plugin_root = codex_home
+            .join("plugins/cache/local-mp/doc-tools/0.2.0")
+            .canonicalize()
+            .unwrap();
+        let format_doc_dir = active_plugin_root.join("skills/format-doc");
+        let spreadsheets_dir = active_plugin_root.join("skills/spreadsheets");
+
+        // 1) Cold lookup BEFORE `AgentCommands` resolves both `doc-tools:format-doc` and
+        //    mixed-case `doc-tools:Spreadsheets` from the active `0.2.0` plugin directory.
+        let cold_format = find(&repo, "doc-tools:format-doc", &env)
+            .unwrap()
+            .expect("cold plugin lookup");
+        assert_eq!(cold_format.name, "format-doc");
+        assert_eq!(cold_format.description, "Format doc active");
+        assert_eq!(PathBuf::from(&cold_format.directory), format_doc_dir);
+
+        let cold_sheets = find(&repo, "doc-tools:Spreadsheets", &env)
+            .unwrap()
+            .expect("cold mixed-case plugin lookup");
+        assert_eq!(cold_sheets.name, "Spreadsheets");
+        assert_eq!(PathBuf::from(&cold_sheets.directory), spreadsheets_dir);
+
+        let large_dir = active_plugin_root.join("skills/large-guide");
+        let cold_large = find(&repo, "doc-tools:large-guide", &env)
+            .unwrap()
+            .expect("cold >64 KiB plugin SKILL.md lookup");
+        assert_eq!(cold_large.description, "Large active");
+        assert_eq!(PathBuf::from(&cold_large.directory), large_dir);
+        let verified_large = inspect_verified_native_path(
+            "codex",
+            &env,
+            &NativeSkillEntry {
+                path: large_dir.join("SKILL.md").to_string_lossy().into_owned(),
+                plugin_id: Some("doc-tools@local-mp".into()),
+                scope: Some("user".into()),
+            },
+            "doc-tools:large-guide",
+            None,
+        )
+        .expect("verified >64 KiB plugin SKILL.md lookup");
+        assert_eq!(PathBuf::from(&verified_large.directory), large_dir);
+
+        // 2) Cached / open-session verification preserves the `doc-tools:` namespace when
+        //    `SKILL.md` declares `name: format-doc`.
+        let cache = std::sync::Mutex::new(CommandSkillCache::default());
+        let format_entry = NativeSkillEntry {
+            path: format_doc_dir
+                .join("SKILL.md")
+                .to_string_lossy()
+                .into_owned(),
+            plugin_id: Some("doc-tools@local-mp".into()),
+            scope: Some("user".into()),
+        };
+        CommandSkillCache::record_blocking(
+            &cache,
+            "codex",
+            &repo,
+            &env,
+            HashMap::from([("doc-tools:format-doc".into(), format_entry.clone())]),
+        );
+        let cached = CommandSkillCache::lookup_blocking(
+            &cache,
+            "codex",
+            &repo,
+            &env,
+            "doc-tools:format-doc",
+        )
+        .expect("cached plugin entry");
+        let verified = inspect_verified_native_path(
+            "codex",
+            &env,
+            &cached.entry,
+            "doc-tools:format-doc",
+            cached.stamp,
+        )
+        .expect("plugin namespace must validate against unprefixed SKILL.md name");
+        assert_eq!(verified.name, "format-doc");
+        assert_eq!(PathBuf::from(&verified.directory), format_doc_dir);
+
+        // 3) Traex plugin skill where `skills/list` omits `pluginId` (`None`) still validates via
+        //    `.codex-plugin/plugin.json` and resolves on cold lookup via `.active-version`.
+        let traex_plugin_base = traex_home.join("plugins/cache/traex-mp/ai-contribution");
+        let traex_v1 = traex_plugin_base.join("0.3.1");
+        let traex_v2 = traex_plugin_base.join("0.9.0");
+        for (dir, ver) in [(&traex_v1, "0.3.1"), (&traex_v2, "0.9.0")] {
+            std::fs::create_dir_all(dir.join(".codex-plugin")).unwrap();
+            std::fs::write(
+                dir.join(".codex-plugin/plugin.json"),
+                format!(r#"{{"name":"ai-contribution","version":"{ver}"}}"#),
+            )
+            .unwrap();
+            write_skill(
+                &dir.join("skills/check-hook"),
+                "check-hook",
+                &format!("traex {ver}"),
+            );
+        }
+        std::fs::write(traex_plugin_base.join(".active-version"), "0.3.1\n").unwrap();
+        let traex_entry = NativeSkillEntry {
+            path: traex_v1
+                .join("skills/check-hook/SKILL.md")
+                .canonicalize()
+                .unwrap()
+                .to_string_lossy()
+                .into_owned(),
+            plugin_id: None,
+            scope: Some("user".into()),
+        };
+        let traex_verified = inspect_verified_native_path(
+            "traex",
+            &env,
+            &traex_entry,
+            "ai-contribution:check-hook",
+            None,
+        )
+        .expect("traex plugin without pluginId must validate via manifest");
+        assert_eq!(traex_verified.description, "traex 0.3.1");
+        let traex_cold = find_traex_plugin_in_home(&traex_home, "ai-contribution:check-hook", &[])
+            .unwrap()
+            .expect("traex cold plugin lookup");
+        assert_eq!(traex_cold.description, "traex 0.3.1");
+
+        // 4) Repo skill inside a plugin's own Git repository is NOT treated as plugin-namespaced.
+        std::fs::create_dir_all(repo.join(".codex-plugin")).unwrap();
+        std::fs::write(
+            repo.join(".codex-plugin/plugin.json"),
+            r#"{"name":"repo-plugin","version":"0.1.0"}"#,
+        )
+        .unwrap();
+        let repo_helper_md =
+            write_skill(&repo.join(".codex/skills/helper"), "helper", "repo helper");
+        let repo_helper_entry = NativeSkillEntry {
+            path: repo_helper_md
+                .canonicalize()
+                .unwrap()
+                .to_string_lossy()
+                .into_owned(),
+            plugin_id: None,
+            scope: Some("repo".into()),
+        };
+        assert!(
+            inspect_verified_native_path("codex", &env, &repo_helper_entry, "helper", None)
+                .is_some()
+        );
+        assert!(
+            inspect_verified_native_path(
+                "codex",
+                &env,
+                &repo_helper_entry,
+                "repo-plugin:helper",
+                None
+            )
+            .is_none()
+        );
+
+        // 5) Disabling the plugin in `config.toml` or renaming `SKILL.md` rejects the cached path.
+        std::fs::write(
+            codex_home.join("config.toml"),
+            "[plugins.\"doc-tools@local-mp\"]\nenabled = false\n",
+        )
+        .unwrap();
+        assert!(
+            inspect_verified_native_path(
+                "codex",
+                &env,
+                &format_entry,
+                "doc-tools:format-doc",
+                cached.stamp,
+            )
+            .is_none()
+        );
+        assert!(find(&repo, "doc-tools:format-doc", &env).unwrap().is_none());
+
+        std::fs::write(
+            codex_home.join("config.toml"),
+            "[plugins.\"doc-tools@local-mp\"]\nenabled = true\n",
+        )
+        .unwrap();
+        write_skill(&format_doc_dir, "lint-doc", "renamed plugin skill");
+        assert!(
+            inspect_verified_native_path(
+                "codex",
+                &env,
+                &format_entry,
+                "doc-tools:format-doc",
+                cached.stamp,
+            )
+            .is_none()
         );
     }
 }

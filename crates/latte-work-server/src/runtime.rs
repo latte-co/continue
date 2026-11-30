@@ -200,7 +200,7 @@ pub enum Control {
     },
     SkillPath {
         name: String,
-        reply: oneshot::Sender<Option<String>>,
+        reply: oneshot::Sender<Option<agents::NativeSkillEntry>>,
     },
     Queue {
         action: QueueAction,
@@ -567,7 +567,11 @@ pub async fn session_agent_cwd(runs: &Runs, session_id: &str) -> Option<String> 
         .ok()?
 }
 
-pub async fn session_skill_path(runs: &Runs, session_id: &str, name: &str) -> Option<String> {
+pub async fn session_skill_path(
+    runs: &Runs,
+    session_id: &str,
+    name: &str,
+) -> Option<agents::NativeSkillEntry> {
     let control = runs.lock().ok()?.get(session_id)?.control.clone();
     let (reply, receive) = oneshot::channel();
     control
@@ -3508,7 +3512,7 @@ pub async fn commands(
     config: &LaunchConfig,
 ) -> Result<(
     Vec<latte_work_protocol::AgentSlashCommand>,
-    Option<HashMap<String, String>>,
+    Option<HashMap<String, agents::NativeSkillEntry>>,
 )> {
     if agent == "opencode" {
         return Ok((agents::opencode_commands(binary, path, config).await?, None));

@@ -1531,6 +1531,134 @@ async fn custom_agent_environment_resolves_agent_commands_and_skill_info_for_col
                 let _ = std::fs::remove_dir_all(&repo_quoted);
                 let _ = std::fs::remove_dir_all(&repo_branch_skill);
             }
+            if matches!(agent, "codex" | "traex") {
+                // Plugin-provided skills (`<plugin>:<skill>`) whose `SKILL.md` declares only
+                // the unprefixed `name: format-doc` must resolve both BEFORE and AFTER
+                // refreshing `AgentCommands`.
+                let plugin_root = instance_dir
+                    .path()
+                    .join("plugins/cache/local-mp/doc-tools/0.1.0");
+                let plugin_format_dir = plugin_root.join("skills/format-doc");
+                std::fs::create_dir_all(plugin_root.join(".codex-plugin")).unwrap();
+                std::fs::write(
+                    plugin_root.join(".codex-plugin/plugin.json"),
+                    r#"{"name":"doc-tools","version":"0.1.0","skills":"./skills/"}"#,
+                )
+                .unwrap();
+                write_skill(&plugin_format_dir, "format-doc", "Format doc via plugin");
+                if agent == "codex" {
+                    let existing_cfg =
+                        std::fs::read_to_string(instance_dir.path().join("config.toml"))
+                            .unwrap_or_default();
+                    std::fs::write(
+                        instance_dir.path().join("config.toml"),
+                        format!(
+                            "{existing_cfg}\n[plugins.\"doc-tools@local-mp\"]\nenabled = true\n"
+                        ),
+                    )
+                    .unwrap();
+                }
+
+                let Response::Session {
+                    session: plugin_session,
+                } = ask(
+                    &mut observer,
+                    Request::CreateSession {
+                        project_id: project.id.clone(),
+                        agent: agent.into(),
+                    },
+                )
+                .await
+                else {
+                    panic!("plugin {agent} session")
+                };
+
+                // Cold lookup BEFORE `AgentCommands` caches `skills/list`:
+                let Response::SkillInfo {
+                    skill: Some(cold_plugin_info),
+                } = request_with_app_agent_config(
+                    &target,
+                    Request::SkillInfo {
+                        provider: None,
+                        session_id: plugin_session.id.clone(),
+                        name: "doc-tools:format-doc".into(),
+                    },
+                    resolve,
+                )
+                .await
+                .unwrap()
+                else {
+                    panic!("expected cold SkillInfo(doc-tools:format-doc) for {agent}")
+                };
+                assert_eq!(cold_plugin_info.name, "format-doc");
+                assert_eq!(cold_plugin_info.description, "Format doc via plugin");
+                assert_eq!(
+                    std::path::PathBuf::from(&cold_plugin_info.directory),
+                    plugin_format_dir.canonicalize().unwrap()
+                );
+
+                // Refresh `AgentCommands` so `CommandSkillCache` records the plugin path:
+                let Response::AgentCommands { commands } = request_with_app_agent_config(
+                    &target,
+                    Request::AgentCommands {
+                        agent: agent.into(),
+                        project_id: project.id.clone(),
+                        provider: None,
+                    },
+                    resolve,
+                )
+                .await
+                .unwrap() else {
+                    panic!("expected {agent} commands with plugin skill")
+                };
+                assert!(
+                    commands.iter().any(|c| c.name == "doc-tools:format-doc"),
+                    "expected doc-tools:format-doc in {agent} commands: {commands:?}"
+                );
+
+                // Lookup AFTER `AgentCommands` (validating cached `SKILL.md` path):
+                let Response::SkillInfo {
+                    skill: Some(cached_plugin_info),
+                } = request_with_app_agent_config(
+                    &target,
+                    Request::SkillInfo {
+                        provider: None,
+                        session_id: plugin_session.id.clone(),
+                        name: "doc-tools:format-doc".into(),
+                    },
+                    resolve,
+                )
+                .await
+                .unwrap()
+                else {
+                    panic!("expected cached SkillInfo(doc-tools:format-doc) for {agent}")
+                };
+                assert_eq!(cached_plugin_info.name, "format-doc");
+                assert_eq!(
+                    std::path::PathBuf::from(&cached_plugin_info.directory),
+                    plugin_format_dir.canonicalize().unwrap()
+                );
+
+                // Open-session lookup with `provider: None`:
+                let Response::SkillInfo {
+                    skill: Some(open_plugin_info),
+                } = ask(
+                    &mut observer,
+                    Request::SkillInfo {
+                        provider: None,
+                        session_id: session.id.clone(),
+                        name: "doc-tools:format-doc".into(),
+                    },
+                )
+                .await
+                else {
+                    panic!("expected open-session SkillInfo(doc-tools:format-doc) for {agent}")
+                };
+                assert_eq!(
+                    std::path::PathBuf::from(&open_plugin_info.directory),
+                    plugin_format_dir.canonicalize().unwrap()
+                );
+            }
             ask(
                 &mut observer,
                 Request::CloseAgentSession {

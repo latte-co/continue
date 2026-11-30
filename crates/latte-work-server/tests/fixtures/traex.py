@@ -159,6 +159,37 @@ for line in sys.stdin:
                             'scope': 'user' if skills_root.parent != cwd_path else 'repo',
                             'enabled': is_enabled,
                         })
+        effective_traex_home = pathlib.Path(traex_home) if traex_home else (pathlib.Path(home_dir) / '.trae' if home_dir else None)
+        if effective_traex_home and (effective_traex_home / 'plugins/cache').is_dir():
+            for mp_dir in sorted((effective_traex_home / 'plugins/cache').iterdir()):
+                if not mp_dir.is_dir() or mp_dir.name.startswith('.'):
+                    continue
+                for plugin_dir in sorted(mp_dir.iterdir()):
+                    if not plugin_dir.is_dir() or plugin_dir.name.startswith('.'):
+                        continue
+                    ver_dirs = sorted(d for d in plugin_dir.iterdir() if d.is_dir() and not d.name.startswith('.'))
+                    if not ver_dirs:
+                        continue
+                    active_dir = ver_dirs[-1]
+                    manifest_file = active_dir / '.codex-plugin/plugin.json'
+                    ns = json.loads(manifest_file.read_text()).get('name', plugin_dir.name) if manifest_file.is_file() else plugin_dir.name
+                    p_skills = active_dir / 'skills'
+                    if p_skills.is_dir():
+                        for child in sorted(p_skills.iterdir()):
+                            skill_md = child / 'SKILL.md'
+                            if skill_md.is_file():
+                                resolved_md = str(skill_md.resolve())
+                                is_enabled = resolved_md not in disabled_paths
+                                full_name = f'{ns}:{parse_skill_name(skill_md, child.name)}'
+                                if any(s['name'] == full_name and s['enabled'] for s in skills):
+                                    continue
+                                skills.append({
+                                    'name': full_name,
+                                    'description': f'Discovered traex plugin skill {full_name}',
+                                    'path': resolved_md,
+                                    'scope': 'user',
+                                    'enabled': is_enabled,
+                                })
         reply(value, {'data': [{'cwd': str(cwd_path), 'skills': skills, 'errors': []}]})
     elif method == 'model/list':
         reply(value, {'data': [{'id': 'seed-test', 'displayName': 'Seed Test', 'isDefault': True, 'supportedReasoningEfforts': [{'reasoningEffort': 'high'}]},

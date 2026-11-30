@@ -1966,9 +1966,7 @@ async fn dispatch_admitted(
             };
             let is_app_server_agent = matches!(session.agent.as_str(), "codex" | "traex");
             let session_skill_path = if is_app_server_agent {
-                runtime::session_skill_path(&s.runs, &session_id, &name)
-                    .await
-                    .map(std::path::PathBuf::from)
+                runtime::session_skill_path(&s.runs, &session_id, &name).await
             } else {
                 None
             };

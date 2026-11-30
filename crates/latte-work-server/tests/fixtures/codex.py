@@ -132,8 +132,9 @@ for line in sys.stdin:
         if home_dir:
             skill_roots.append(pathlib.Path(home_dir) / '.agents/skills')
         disabled_paths = set()
+        enabled_plugins = {}
         if effective_codex_home and (effective_codex_home / 'config.toml').is_file():
-            cur_path, cur_enabled = None, None
+            cur_path, cur_enabled, cur_plugin = None, None, None
             for raw_line in (effective_codex_home / 'config.toml').read_text().splitlines():
                 stripped = raw_line.split('#', 1)[0].strip()
                 if stripped.startswith('['):
@@ -142,7 +143,13 @@ for line in sys.stdin:
                             disabled_paths.add(cur_path)
                         else:
                             disabled_paths.discard(cur_path)
-                    cur_path, cur_enabled = None, None
+                    cur_path, cur_enabled, cur_plugin = None, None, None
+                    header = stripped.strip('[]').strip()
+                    if header.startswith('plugins.'):
+                        cur_plugin = header[len('plugins.'):].strip().strip('"').strip("'")
+                elif cur_plugin is not None and stripped.startswith('enabled') and '=' in stripped:
+                    val = stripped.split('=', 1)[1].strip()
+                    enabled_plugins[cur_plugin] = (val == 'true')
                 elif stripped.startswith('path') and '=' in stripped:
                     val = stripped.split('=', 1)[1].strip().strip('"').strip("'")
                     cur_path = str(pathlib.Path(val).resolve())
@@ -201,6 +208,38 @@ for line in sys.stdin:
                             'scope': 'user' if skills_root.parent != cwd_path else 'repo',
                             'enabled': is_enabled,
                         })
+        if effective_codex_home:
+            for plugin_id, is_plugin_enabled in sorted(enabled_plugins.items()):
+                if not is_plugin_enabled or '@' not in plugin_id:
+                    continue
+                plugin_name, marketplace = plugin_id.split('@', 1)
+                plugin_dir = effective_codex_home / 'plugins/cache' / marketplace / plugin_name
+                if not plugin_dir.is_dir():
+                    continue
+                ver_dirs = sorted(d for d in plugin_dir.iterdir() if d.is_dir() and not d.name.startswith('.'))
+                if not ver_dirs:
+                    continue
+                active_dir = ver_dirs[-1]
+                manifest_file = active_dir / '.codex-plugin/plugin.json'
+                ns = json.loads(manifest_file.read_text()).get('name', plugin_name) if manifest_file.is_file() else plugin_name
+                p_skills = active_dir / 'skills'
+                if p_skills.is_dir():
+                    for child in sorted(p_skills.iterdir()):
+                        skill_md = child / 'SKILL.md'
+                        if skill_md.is_file():
+                            resolved_md = str(skill_md.resolve())
+                            is_enabled = resolved_md not in disabled_paths
+                            full_name = f'{ns}:{parse_skill_name(skill_md, child.name)}'
+                            if any(s['name'] == full_name and s['enabled'] for s in skills):
+                                continue
+                            skills.append({
+                                'name': full_name,
+                                'pluginId': plugin_id,
+                                'description': f'Discovered plugin skill {full_name}',
+                                'path': resolved_md,
+                                'scope': 'user',
+                                'enabled': is_enabled,
+                            })
         reply(value, {'data': [{'cwd': str(cwd_path), 'skills': skills, 'errors': []}]})
     elif method == 'thread/fork' or (method == 'thread/resume' and params['threadId'].startswith('side-thread-')):
         if 'sandbox' in params:

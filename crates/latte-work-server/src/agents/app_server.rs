@@ -53,7 +53,7 @@ pub struct AppServer {
     generating_title: bool,
     pending_prompt: Option<String>,
     pending_skill_prompt: Option<String>,
-    skills: Option<HashMap<String, String>>,
+    skills: Option<HashMap<String, super::NativeSkillEntry>>,
     skill_notices: HashSet<String>,
     compacting: bool,
     platform_instructions: String,
@@ -148,7 +148,10 @@ impl AppServer {
     fn parse_skills_list(
         &self,
         result: &Value,
-    ) -> Result<(HashMap<String, String>, Vec<AgentSlashCommand>)> {
+    ) -> Result<(
+        HashMap<String, super::NativeSkillEntry>,
+        Vec<AgentSlashCommand>,
+    )> {
         let buckets = result["data"].as_array().context("Agent 未返回技能目录")?;
         if buckets.len() > 64 {
             bail!("Agent 技能目录分组超出限制");
@@ -198,9 +201,23 @@ impl AppServer {
                 }) else {
                     continue;
                 };
+                let plugin_id = skill["pluginId"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty() && s.len() <= 256 && !s.chars().any(char::is_control))
+                    .map(str::to_owned);
+                let scope = skill["scope"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty() && s.len() <= 64 && !s.chars().any(char::is_control))
+                    .map(str::to_owned);
                 paths
                     .entry(name.to_owned())
-                    .or_insert_with(|| path.to_owned());
+                    .or_insert_with(|| super::NativeSkillEntry {
+                        path: path.to_owned(),
+                        plugin_id,
+                        scope,
+                    });
                 if !seen.insert(name.to_owned()) {
                     continue;
                 }
@@ -292,11 +309,11 @@ impl AppServer {
             if matches!(name, "compact" | "review") {
                 bail!("请在独立轮次运行 /{name} 命令，消息保留在队列");
             }
-            let Some(path) = self.skills.as_ref().and_then(|skills| skills.get(name)) else {
+            let Some(entry) = self.skills.as_ref().and_then(|skills| skills.get(name)) else {
                 bail!("请在当前轮结束后调用 /{name}，消息保留在队列");
             };
             json!([
-                {"type": "skill", "name": name, "path": path},
+                {"type": "skill", "name": name, "path": entry.path},
                 {"type": "text", "text": skill_prompt_text(name, body)}
             ])
         } else {
@@ -366,7 +383,7 @@ impl AppServer {
                 .skills
                 .as_ref()
                 .and_then(|skills| skills.get(name))
-                .cloned()
+                .map(|entry| entry.path.clone())
             {
                 self.reset_turn_state(Some(prompt));
                 let params = self.turn_params(json!([
@@ -795,7 +812,7 @@ impl AppServer {
                     .skills
                     .as_ref()
                     .and_then(|skills| skills.get(name))
-                    .cloned()
+                    .map(|entry| entry.path.clone())
                 else {
                     self.phase = Phase::Ready;
                     self.title_context = None;
@@ -1400,10 +1417,10 @@ impl AgentAdapter for AppServer {
     fn knows_subagent(&self, _: &str) -> bool {
         false
     }
-    fn skill_path(&self, name: &str) -> Option<String> {
+    fn skill_path(&self, name: &str) -> Option<super::NativeSkillEntry> {
         self.skills.as_ref()?.get(name).cloned()
     }
-    fn take_discovered_skill_paths(&mut self) -> Option<HashMap<String, String>> {
+    fn take_discovered_skill_paths(&mut self) -> Option<HashMap<String, super::NativeSkillEntry>> {
         self.skills.take()
     }
     fn set_session_title(&mut self, title: Option<String>, resuming: bool, title_requested: bool) {
