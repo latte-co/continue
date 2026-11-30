@@ -3005,6 +3005,7 @@ button.recent-notice {
   color: var(--color-text-muted);
 }
 .activity-well-path {
+  flex: 1 1 auto;
   min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -3013,6 +3014,11 @@ button.recent-notice {
   color: var(--color-text-secondary);
 }
 .activity-well-meta {
+  flex-shrink: 0;
+  max-width: 45%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
   font-family: var(--font-ui);
   font-size: var(--text-xs);
   font-variant-numeric: tabular-nums;

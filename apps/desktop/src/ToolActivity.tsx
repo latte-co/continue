@@ -696,9 +696,15 @@ export function ToolDetailBody({
         {(primaryTarget || meta) && (
           <div className="activity-well-header">
             {primaryTarget && (
-              <span className="activity-well-path">{primaryTarget}</span>
+              <span className="activity-well-path" title={primaryTarget}>
+                {primaryTarget}
+              </span>
             )}
-            {meta && <span className="activity-well-meta">{meta}</span>}
+            {meta && (
+              <span className="activity-well-meta" title={meta}>
+                {meta}
+              </span>
+            )}
           </div>
         )}
         {!inputOnly && (
