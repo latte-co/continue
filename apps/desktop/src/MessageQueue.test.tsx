@@ -953,3 +953,116 @@ it.each([false, true])(
     expect(screen.queryByText(/队列操作结果待确认/)).toBeNull();
   },
 );
+
+it.each([
+  { label: "with session latestEventSeq", latestEventSeq: 50 },
+  { label: "without latestEventSeq", latestEventSeq: undefined },
+])(
+  "does not clear a retry timeout alert when earlier history backfills a stale receipt ($label)",
+  async ({ latestEventSeq }) => {
+    let rejectDispatch!: (cause: Error) => void;
+    let entries: QueuedMessage[] = [{ ...entry, revision: 4 }];
+    mocks.request.mockImplementation(async (_, command) => {
+      if (command.method === "dispatch_queued_message") {
+        return new Promise((_, reject) => {
+          rejectDispatch = reject;
+        });
+      }
+      return {
+        kind: "message_queue",
+        entries,
+        paused: true,
+        reason: "消息未被 Agent 接收，已退回队列：steering rejected",
+      };
+    });
+    const view = render(
+      <MessageQueue
+        {...props}
+        onEdit={vi.fn()}
+        dispatchedReceipts={new Map()}
+        latestEventSeq={latestEventSeq}
+      />,
+    );
+    fireEvent.click(
+      await screen.findByRole("button", {
+        name: "发送排队消息：Original message",
+      }),
+    );
+    await act(async () =>
+      rejectDispatch(new Error("队列操作结果待确认，请刷新后核对")),
+    );
+    const alert = await screen.findByRole("alert");
+    expect(alert.textContent).toContain("队列操作结果待确认，请刷新后核对");
+
+    const pollsBeforeBackfill = mocks.request.mock.calls.filter(
+      ([, cmd]) => cmd.method === "message_queue",
+    ).length;
+
+    // Backfill an older history page containing seq=10 from an earlier attempt
+    // while revision=4 is still pending in the queue.
+    view.rerender(
+      <MessageQueue
+        {...props}
+        onEdit={vi.fn()}
+        dispatchedReceipts={new Map([["q", { forwardedSeq: 10 }]])}
+        latestEventSeq={latestEventSeq}
+      />,
+    );
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(screen.getByRole("alert").textContent).toContain(
+      "队列操作结果待确认，请刷新后核对",
+    );
+    expect(screen.getByText("Original message")).toBeTruthy();
+    const pollsAfterBackfill = mocks.request.mock.calls.filter(
+      ([, cmd]) => cmd.method === "message_queue",
+    ).length;
+    if (latestEventSeq !== undefined) {
+      // Session watermark rejects seq=10 immediately without extra polling.
+      expect(pollsAfterBackfill).toBe(pollsBeforeBackfill);
+      // Even if the entry leaves the queue later, seq=10 still cannot match >50.
+      entries = [];
+      view.rerender(
+        <MessageQueue
+          {...props}
+          onEdit={vi.fn()}
+          revision="later-poll"
+          dispatchedReceipts={new Map([["q", { forwardedSeq: 10 }]])}
+          latestEventSeq={latestEventSeq}
+        />,
+      );
+      await waitFor(() =>
+        expect(screen.queryByText("Original message")).toBeNull(),
+      );
+      expect(screen.getByRole("alert").textContent).toContain(
+        "队列操作结果待确认，请刷新后核对",
+      );
+    } else {
+      // Without a session watermark, verify queue state once without looping.
+      expect(pollsAfterBackfill).toBeLessThanOrEqual(pollsBeforeBackfill + 1);
+    }
+
+    // Status popover still reports the timeout issue.
+    const statusButton = screen.getByRole("button", { name: "状态提示（1）" });
+    fireEvent.click(statusButton);
+    expect(screen.getAllByText(/队列操作结果待确认/).length).toBeGreaterThan(1);
+    fireEvent.click(statusButton);
+
+    // A genuinely newer receipt after the queue leaves revision=4 clears both.
+    const confirmedSeq = (latestEventSeq ?? 10) + 5;
+    entries = [{ ...entry, revision: 5 }];
+    view.rerender(
+      <MessageQueue
+        {...props}
+        onEdit={vi.fn()}
+        dispatchedReceipts={new Map([["q", { forwardedSeq: confirmedSeq }]])}
+        latestEventSeq={latestEventSeq !== undefined ? confirmedSeq : undefined}
+      />,
+    );
+    await waitFor(() => expect(screen.queryByRole("alert")).toBeNull());
+    fireEvent.click(screen.getByRole("button", { name: "状态提示" }));
+    expect(screen.queryByText(/队列操作结果待确认/)).toBeNull();
+  },
+);

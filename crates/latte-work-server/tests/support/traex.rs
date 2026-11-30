@@ -1825,3 +1825,271 @@ async fn traex_stop_and_send_preserves_deferred_steer_rejection_and_pause_in_bot
         }
     }
 }
+
+#[tokio::test]
+async fn traex_stop_and_send_after_natural_completion_waits_for_pending_steer_reply() {
+    for mode in ["complete-then-reject-steer", "complete-then-accept-steer"] {
+        let host = Host::start().await;
+        let root = tempfile::tempdir().unwrap();
+        let mut client = host.client().await;
+        let id = session(&mut client, root.path()).await;
+        send(&mut client, &id, "head", "wait").await;
+        until_text(&mut client, &id, "WAITING").await;
+
+        send(&mut client, &id, "steered", mode).await;
+        send(&mut client, &id, "selected", "selected-after-complete").await;
+        send(&mut client, &id, "other", "other-ordinary-queued").await;
+
+        let steer_entry = pending_entry(&mut client, &id, "steered", 0).await;
+        assert!(matches!(
+            ask(
+                &mut client,
+                Request::DispatchQueuedMessage {
+                    session_id: id.clone(),
+                    request_id: steer_entry.request_id.clone(),
+                    revision: steer_entry.revision,
+                    interrupt: false,
+                    provider: Some(TurnProvider::Cli),
+                }
+            )
+            .await,
+            Response::MessageQueue { .. }
+        ));
+        // Turn 1 finishes naturally while the turn/steer RPC reply is still in flight.
+        until(&mut client, &id, Status::Completed).await;
+
+        let selected = pending_entry(&mut client, &id, "selected", 0).await;
+        let mut dispatch_client = host.client().await;
+        let dispatch_session = id.clone();
+        let dispatch_task = tokio::spawn(async move {
+            ask(
+                &mut dispatch_client,
+                Request::DispatchQueuedMessage {
+                    session_id: dispatch_session,
+                    request_id: selected.request_id,
+                    revision: selected.revision,
+                    interrupt: true,
+                    provider: Some(TurnProvider::Cli),
+                },
+            )
+            .await
+        });
+
+        // Give the actor a moment to process DispatchQueuedMessage; it must keep
+        // the existing Traex process alive and wait for the pending steer reply.
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        assert!(!dispatch_task.is_finished(), "mode={mode}");
+        assert_eq!(
+            std::fs::read_to_string(root.path().join("traex-opens"))
+                .unwrap()
+                .lines()
+                .count(),
+            1,
+            "mode={mode}: must not restart Traex while awaiting steer reply"
+        );
+        assert_eq!(
+            std::fs::read_to_string(root.path().join("traex-inputs"))
+                .unwrap()
+                .lines()
+                .count(),
+            1,
+            "mode={mode}: must not start selected turn before steer reply settles"
+        );
+
+        std::fs::write(root.path().join("traex-release-steer"), "go").unwrap();
+        let response = dispatch_task.await.unwrap();
+        let rejected = mode == "complete-then-reject-steer";
+        let Response::MessageQueue {
+            entries,
+            paused,
+            reason,
+        } = response
+        else {
+            panic!("expected MessageQueue response, got {response:?}");
+        };
+        assert_eq!(paused, rejected, "mode={mode}");
+        if rejected {
+            assert!(
+                reason
+                    .as_deref()
+                    .is_some_and(|r| r.contains("消息未被 Agent 接收，已退回队列")),
+                "mode={mode}, reason={reason:?}"
+            );
+            assert_eq!(
+                entries
+                    .iter()
+                    .map(|e| (e.request_id.as_str(), e.revision))
+                    .collect::<Vec<_>>(),
+                vec![("steered", 1), ("other", 0)],
+                "mode={mode}"
+            );
+        }
+
+        until_text(&mut client, &id, "TRAE:selected-after-complete").await;
+        let (_, events) = until(&mut client, &id, Status::Completed).await;
+        let database =
+            rusqlite::Connection::open(host.directory.path().join("state.sqlite")).unwrap();
+        let steer_status: String = database
+            .query_row(
+                "SELECT status FROM message_queue WHERE request_id='steered'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(root.path().join("traex-opens"))
+                .unwrap()
+                .lines()
+                .count(),
+            1,
+            "mode={mode}: Traex process must never have been restarted"
+        );
+        if rejected {
+            assert_eq!(steer_status, "pending", "mode={mode}");
+            tokio::time::sleep(Duration::from_millis(150)).await;
+            let Response::MessageQueue {
+                entries,
+                paused,
+                reason,
+            } = ask(
+                &mut client,
+                Request::MessageQueue {
+                    session_id: id.clone(),
+                },
+            )
+            .await
+            else {
+                panic!("queue")
+            };
+            assert!(paused, "mode={mode}");
+            assert!(
+                reason
+                    .as_deref()
+                    .is_some_and(|r| r.contains("消息未被 Agent 接收，已退回队列")),
+                "mode={mode}, reason={reason:?}"
+            );
+            assert_eq!(
+                entries
+                    .iter()
+                    .map(|e| (e.request_id.as_str(), e.revision))
+                    .collect::<Vec<_>>(),
+                vec![("steered", 1), ("other", 0)],
+                "mode={mode}"
+            );
+            let inputs: Vec<serde_json::Value> =
+                std::fs::read_to_string(root.path().join("traex-inputs"))
+                    .unwrap()
+                    .lines()
+                    .map(|line| serde_json::from_str(line).unwrap())
+                    .collect();
+            assert_eq!(inputs.len(), 2, "mode={mode}: {inputs:?}");
+            assert_eq!(inputs[0]["pid"], inputs[1]["pid"], "mode={mode}");
+            assert!(
+                !events
+                    .iter()
+                    .any(|e| matches!(&e.event, EventKind::Notice { text } if text.contains("不会自动重发"))),
+                "mode={mode}: rejected steer must not become uncertain"
+            );
+        } else {
+            assert_eq!(steer_status, "dispatched", "mode={mode}");
+            until_text(&mut client, &id, "TRAE:other-ordinary-queued").await;
+            until(&mut client, &id, Status::Completed).await;
+            let inputs: Vec<serde_json::Value> =
+                std::fs::read_to_string(root.path().join("traex-inputs"))
+                    .unwrap()
+                    .lines()
+                    .map(|line| serde_json::from_str(line).unwrap())
+                    .collect();
+            assert_eq!(inputs.len(), 3, "mode={mode}: {inputs:?}");
+            assert_eq!(inputs[0]["pid"], inputs[1]["pid"], "mode={mode}");
+            assert_eq!(inputs[0]["pid"], inputs[2]["pid"], "mode={mode}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn traex_stop_after_natural_completion_preserves_pending_steer_rejection() {
+    let host = Host::start().await;
+    let root = tempfile::tempdir().unwrap();
+    let mut client = host.client().await;
+    let id = session(&mut client, root.path()).await;
+    send(&mut client, &id, "head", "wait").await;
+    until_text(&mut client, &id, "WAITING").await;
+
+    send(&mut client, &id, "steered", "complete-then-reject-steer").await;
+    send(&mut client, &id, "other", "other-ordinary-queued").await;
+
+    let steer_entry = pending_entry(&mut client, &id, "steered", 0).await;
+    assert!(matches!(
+        ask(
+            &mut client,
+            Request::DispatchQueuedMessage {
+                session_id: id.clone(),
+                request_id: steer_entry.request_id.clone(),
+                revision: steer_entry.revision,
+                interrupt: false,
+                provider: Some(TurnProvider::Cli),
+            }
+        )
+        .await,
+        Response::MessageQueue { .. }
+    ));
+    until(&mut client, &id, Status::Completed).await;
+
+    assert!(matches!(
+        ask(
+            &mut client,
+            Request::Cancel {
+                session_id: id.clone()
+            }
+        )
+        .await,
+        Response::Ok
+    ));
+    assert_eq!(
+        std::fs::read_to_string(root.path().join("traex-opens"))
+            .unwrap()
+            .lines()
+            .count(),
+        1
+    );
+    std::fs::write(root.path().join("traex-release-steer"), "go").unwrap();
+
+    let returned = pending_entry(&mut client, &id, "steered", 1).await;
+    assert_eq!(returned.revision, 1);
+    let Response::MessageQueue {
+        entries,
+        paused,
+        reason,
+    } = ask(
+        &mut client,
+        Request::MessageQueue {
+            session_id: id.clone(),
+        },
+    )
+    .await
+    else {
+        panic!("queue")
+    };
+    assert!(paused);
+    assert!(
+        reason
+            .as_deref()
+            .is_some_and(|r| r.contains("消息未被 Agent 接收，已退回队列")),
+        "reason={reason:?}"
+    );
+    assert_eq!(
+        entries
+            .iter()
+            .map(|e| (e.request_id.as_str(), e.revision))
+            .collect::<Vec<_>>(),
+        vec![("steered", 1), ("other", 0)]
+    );
+    assert_eq!(
+        std::fs::read_to_string(root.path().join("traex-inputs"))
+            .unwrap()
+            .lines()
+            .count(),
+        1
+    );
+}

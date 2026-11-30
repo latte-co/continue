@@ -53,24 +53,56 @@ export interface DispatchedReceipt {
 
 interface ReceiptBaseline {
   interrupt: boolean;
-  sinceUserSeq: number;
-  sinceForwardedSeq: number;
+  revision: number;
+  sinceSeq: number;
 }
 
-function hasNewerReceipt(
+function highestObservedSeq(
+  latestEventSeq: number | undefined,
+  receipts: ReadonlyMap<string, DispatchedReceipt> | undefined,
+): number {
+  let maxSeq =
+    latestEventSeq !== undefined && Number.isFinite(latestEventSeq)
+      ? latestEventSeq
+      : -Infinity;
+  if (receipts) {
+    for (const receipt of receipts.values()) {
+      if (receipt.userSeq !== undefined && receipt.userSeq > maxSeq)
+        maxSeq = receipt.userSeq;
+      if (receipt.forwardedSeq !== undefined && receipt.forwardedSeq > maxSeq)
+        maxSeq = receipt.forwardedSeq;
+    }
+  }
+  return maxSeq;
+}
+
+function matchingReceiptSeq(
   receipts: ReadonlyMap<string, DispatchedReceipt> | undefined,
   requestId: string,
   baseline: ReceiptBaseline,
-): boolean {
+): number | null {
   const current = receipts?.get(requestId);
-  if (!current) return false;
-  if ((current.userSeq ?? -Infinity) > baseline.sinceUserSeq) return true;
+  if (!current) return null;
+  let matched = -Infinity;
+  if (current.userSeq !== undefined && current.userSeq > baseline.sinceSeq)
+    matched = Math.max(matched, current.userSeq);
   if (
     !baseline.interrupt &&
-    (current.forwardedSeq ?? -Infinity) > baseline.sinceForwardedSeq
+    current.forwardedSeq !== undefined &&
+    current.forwardedSeq > baseline.sinceSeq
   )
-    return true;
-  return false;
+    matched = Math.max(matched, current.forwardedSeq);
+  return Number.isFinite(matched) ? matched : null;
+}
+
+function sameRevisionStillQueued(
+  entries: readonly QueuedMessage[],
+  requestId: string,
+  revision: number,
+): boolean {
+  return entries.some(
+    (entry) => entry.request_id === requestId && entry.revision === revision,
+  );
 }
 
 export function MessageQueue({
@@ -84,6 +116,7 @@ export function MessageQueue({
   editingBlocked = false,
   onEditPending,
   dispatchedReceipts,
+  latestEventSeq,
   captureQueuedPredictionRetirement,
 }: {
   hostId: string;
@@ -96,6 +129,7 @@ export function MessageQueue({
   editingBlocked?: boolean;
   onEditPending?: (pending: boolean) => void;
   dispatchedReceipts?: ReadonlyMap<string, DispatchedReceipt>;
+  latestEventSeq?: number;
   captureQueuedPredictionRetirement?: (requestId: string) => () => void;
 }) {
   const scope = JSON.stringify([hostId, sessionId]);
@@ -134,8 +168,17 @@ export function MessageQueue({
     id: string;
     baseline: ReceiptBaseline;
   } | null>(null);
-  const latestReceipts = useRef(dispatchedReceipts);
-  latestReceipts.current = dispatchedReceipts;
+  const reloadedReceiptKey = useRef<string | null>(null);
+  const observedEventSeq = highestObservedSeq(
+    latestEventSeq,
+    dispatchedReceipts,
+  );
+  const sessionMaxEventSeq = useRef({ scope, seq: observedEventSeq });
+  if (sessionMaxEventSeq.current.scope !== scope) {
+    sessionMaxEventSeq.current = { scope, seq: observedEventSeq };
+  } else if (observedEventSeq > sessionMaxEventSeq.current.seq) {
+    sessionMaxEventSeq.current.seq = observedEventSeq;
+  }
   const [recover, setRecover] =
     useState<Extract<Request, { method: "take_queued_message" }>>();
   const drag = useRef<
@@ -169,6 +212,7 @@ export function MessageQueue({
     setBusy(false);
     acting.current = null;
     errorDispatch.current = null;
+    reloadedReceiptKey.current = null;
     setFeedback(undefined);
     setError("");
     setCollapsed(false);
@@ -200,27 +244,48 @@ export function MessageQueue({
     0,
   );
   useEffect(() => {
-    if (
-      errorDispatch.current &&
-      hasNewerReceipt(
-        dispatchedReceipts,
+    const confirmReceipt = (
+      id: string,
+      baseline: ReceiptBaseline,
+    ): "confirmed" | "needs_reload" | "none" => {
+      const matchedSeq = matchingReceiptSeq(dispatchedReceipts, id, baseline);
+      if (matchedSeq === null) return "none";
+      if (!sameRevisionStillQueued(state.data.entries, id, baseline.revision))
+        return "confirmed";
+      const key = `${id}:${baseline.revision}:${matchedSeq}`;
+      if (reloadedReceiptKey.current !== key) {
+        reloadedReceiptKey.current = key;
+        return "needs_reload";
+      }
+      return "none";
+    };
+    let shouldReload = false;
+    if (errorDispatch.current) {
+      const result = confirmReceipt(
         errorDispatch.current.id,
         errorDispatch.current.baseline,
-      )
-    ) {
-      errorDispatch.current = null;
-      setError("");
+      );
+      if (result === "confirmed") {
+        errorDispatch.current = null;
+        setError("");
+      } else if (result === "needs_reload") {
+        shouldReload = true;
+      }
     }
-    if (!feedback) return;
-    if (
-      feedback.baseline &&
-      hasNewerReceipt(dispatchedReceipts, feedback.id, feedback.baseline)
-    ) {
-      setFeedback(undefined);
-      if (state.data.entries.some((entry) => entry.request_id === feedback.id))
-        setReload((v) => v + 1);
+    if (feedback?.baseline) {
+      const result = confirmReceipt(feedback.id, feedback.baseline);
+      if (result === "confirmed") {
+        setFeedback(undefined);
+        if (shouldReload) setReload((v) => v + 1);
+        return;
+      }
+      if (result === "needs_reload") shouldReload = true;
+    }
+    if (shouldReload) {
+      setReload((v) => v + 1);
       return;
     }
+    if (!feedback) return;
     if (
       feedback.kind === "success" &&
       state.data.entries.some(
@@ -266,16 +331,13 @@ export function MessageQueue({
     acting.current = version;
     if (taking) onEditPending?.(true);
     setBusy(true);
+    reloadedReceiptKey.current = null;
     const dispatchBaseline: ReceiptBaseline | undefined =
       command.method === "dispatch_queued_message"
         ? {
             interrupt: !!command.interrupt,
-            sinceUserSeq:
-              latestReceipts.current?.get(command.request_id)?.userSeq ??
-              -Infinity,
-            sinceForwardedSeq:
-              latestReceipts.current?.get(command.request_id)?.forwardedSeq ??
-              -Infinity,
+            revision: command.revision,
+            sinceSeq: sessionMaxEventSeq.current.seq,
           }
         : undefined;
     if (command.method === "dispatch_queued_message")

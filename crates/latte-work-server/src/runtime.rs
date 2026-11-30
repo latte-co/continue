@@ -88,6 +88,9 @@ impl ForwardedInputs {
     fn deadline(&self) -> Option<tokio::time::Instant> {
         self.0.values().copied().min()
     }
+    fn all_awaited(&self, mut is_awaited: impl FnMut(&str) -> bool) -> bool {
+        self.0.keys().all(|id| is_awaited(id))
+    }
     fn drain_unawaited(&mut self, mut is_awaited: impl FnMut(&str) -> bool) -> Vec<String> {
         let settled: Vec<String> = self
             .0
@@ -2674,7 +2677,10 @@ async fn actor(
                     }
                     let must_reset_for_forwarded = !forwarded.is_empty()
                         && process.as_ref().is_none_or(|p| {
-                            !p.turn_active || p.adapter.interrupt_requires_process_reset()
+                            p.adapter.interrupt_requires_process_reset()
+                                || (!p.turn_active
+                                    && !forwarded
+                                        .all_awaited(|id| p.adapter.awaits_forwarded_reply(id)))
                         });
                     if must_reset_for_forwarded {
                         let background_pending = process
@@ -2759,6 +2765,14 @@ async fn actor(
                             }
                         }
                     } else {
+                        if !forwarded.is_empty() {
+                            let _ = db(&database, |d| {
+                                if !d.queue_state(&session.id)?.0 {
+                                    d.pause_queue(&session.id, Some("当前执行已停止，队列已暂停"))?;
+                                }
+                                Ok(())
+                            });
+                        }
                         let _ = reply.send(Ok(()));
                         Ok(())
                     }
@@ -2855,7 +2869,11 @@ async fn actor(
                             let must_reset_for_forwarded = interrupt
                                 && !forwarded.is_empty()
                                 && process.as_ref().is_none_or(|p| {
-                                    !p.turn_active || p.adapter.interrupt_requires_process_reset()
+                                    p.adapter.interrupt_requires_process_reset()
+                                        || (!p.turn_active
+                                            && !forwarded.all_awaited(|id| {
+                                                p.adapter.awaits_forwarded_reply(id)
+                                            }))
                                 });
                             if must_reset_for_forwarded {
                                 let background_pending = process
@@ -3277,6 +3295,7 @@ async fn actor(
             let status = db(&database, |d| Ok(d.session(&session.id)?.status))?;
             if immediate.is_some()
                 && !status.active()
+                && forwarded.is_empty()
                 && process.as_ref().is_none_or(Process::can_start_turn)
             {
                 let pending = immediate.take().expect("checked immediate");
@@ -4343,6 +4362,19 @@ mod tests {
         );
         inputs.clear();
         assert_eq!(inputs.deadline(), None);
+    }
+    #[tokio::test(start_paused = true)]
+    async fn forwarded_inputs_distinguish_all_awaited_from_unawaited() {
+        let mut inputs = ForwardedInputs::default();
+        inputs.insert("awaited".into());
+        inputs.insert("settled".into());
+        assert!(!inputs.all_awaited(|id| id == "awaited"));
+        let unawaited = inputs.drain_unawaited(|id| id == "awaited");
+        assert_eq!(unawaited, vec!["settled".to_owned()]);
+        assert!(inputs.all_awaited(|id| id == "awaited"));
+        assert!(!inputs.is_empty());
+        inputs.remove("awaited");
+        assert!(inputs.is_empty());
     }
     #[tokio::test]
     async fn archive_waits_for_close_confirmation_and_preserves_metadata_on_failure() {

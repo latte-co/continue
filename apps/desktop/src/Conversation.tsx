@@ -326,13 +326,15 @@ export function Conversation({
     (liveSessionState === "opening" || liveSessionState === "restoring");
   const [away, setAway] = useState(false);
   const turns = useMemo(() => turnTranscript(events), [events]);
-  const dispatchedReceipts = useMemo(() => {
+  const { dispatchedReceipts, latestEventSeq } = useMemo(() => {
     const receipts = new Map<
       string,
       { userSeq?: number; forwardedSeq?: number }
     >();
+    let latestSeq = -Infinity;
     for (const item of events) {
       if (session && item.session_id !== session.id) continue;
+      if (item.seq > latestSeq) latestSeq = item.seq;
       if (item.event.kind === "user") {
         const previous = receipts.get(item.event.request_id);
         receipts.set(item.event.request_id, {
@@ -347,7 +349,7 @@ export function Conversation({
         });
       }
     }
-    return receipts;
+    return { dispatchedReceipts: receipts, latestEventSeq: latestSeq };
   }, [events, session]);
   const turnEntries = useMemo(() => turnNavigationEntries(turns), [turns]);
   const showTurnNavigation =
@@ -1327,6 +1329,7 @@ export function Conversation({
           running={!!active}
           editingBlocked={sending}
           dispatchedReceipts={dispatchedReceipts}
+          latestEventSeq={latestEventSeq}
           captureQueuedPredictionRetirement={captureQueuedPredictionRetirement}
           onEditPending={(pending) =>
             setQueueEdits((previous) => {
