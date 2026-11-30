@@ -2653,13 +2653,17 @@ async fn actor(
                     Ok(())
                 }
                 Some(Control::Interrupt { reply }) => async {
-                    if let Some(pending) = immediate.take() {
-                        let _ = db(&database, |d| {
+                    let pause_result = if immediate.is_some() {
+                        db(&database, |d| {
                             if !d.queue_state(&session.id)?.0 {
                                 d.pause_queue(&session.id, Some("当前执行已停止，队列已暂停"))?;
                             }
                             Ok(())
-                        });
+                        })
+                    } else {
+                        Ok(())
+                    };
+                    if let Some(pending) = immediate.take() {
                         let _ = pending
                             .reply
                             .send(Err("发送已取消，消息保留在队列".into()));
@@ -2765,15 +2769,22 @@ async fn actor(
                             }
                         }
                     } else {
-                        if !forwarded.is_empty() {
-                            let _ = db(&database, |d| {
-                                if !d.queue_state(&session.id)?.0 {
-                                    d.pause_queue(&session.id, Some("当前执行已停止，队列已暂停"))?;
-                                }
-                                Ok(())
-                            });
-                        }
-                        let _ = reply.send(Ok(()));
+                        let result = if !forwarded.is_empty() {
+                            pause_result.and_then(|()| {
+                                db(&database, |d| {
+                                    if !d.queue_state(&session.id)?.0 {
+                                        d.pause_queue(
+                                            &session.id,
+                                            Some("当前执行已停止，队列已暂停"),
+                                        )?;
+                                    }
+                                    Ok(())
+                                })
+                            })
+                        } else {
+                            pause_result
+                        };
+                        let _ = reply.send(result.map_err(|e| e.to_string()));
                         Ok(())
                     }
                 }

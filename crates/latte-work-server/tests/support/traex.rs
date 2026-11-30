@@ -2093,3 +2093,147 @@ async fn traex_stop_after_natural_completion_preserves_pending_steer_rejection()
         1
     );
 }
+
+#[tokio::test]
+async fn traex_stop_after_natural_completion_reports_pause_write_failure_and_keeps_process() {
+    let host = Host::start().await;
+    let root = tempfile::tempdir().unwrap();
+    let mut client = host.client().await;
+    let id = session(&mut client, root.path()).await;
+    send(&mut client, &id, "head", "wait").await;
+    until_text(&mut client, &id, "WAITING").await;
+
+    send(&mut client, &id, "steered", "complete-then-accept-steer").await;
+    send(&mut client, &id, "other", "other-ordinary-queued").await;
+
+    let steer_entry = pending_entry(&mut client, &id, "steered", 0).await;
+    assert!(matches!(
+        ask(
+            &mut client,
+            Request::DispatchQueuedMessage {
+                session_id: id.clone(),
+                request_id: steer_entry.request_id.clone(),
+                revision: steer_entry.revision,
+                interrupt: false,
+                provider: Some(TurnProvider::Cli),
+            }
+        )
+        .await,
+        Response::MessageQueue { .. }
+    ));
+    until(&mut client, &id, Status::Completed).await;
+
+    // Hold SQLite's write lock so pausing the queue fails; Stop must not falsely
+    // confirm Ok and must keep the live Traex process awaiting the steer reply.
+    let db_path = host.directory.path().join("state.sqlite");
+    let locker = rusqlite::Connection::open(&db_path).unwrap();
+    locker.execute_batch("BEGIN IMMEDIATE;").unwrap();
+    let failed_stop = ask(
+        &mut client,
+        Request::Cancel {
+            session_id: id.clone(),
+        },
+    )
+    .await;
+    assert!(
+        matches!(failed_stop, Response::Error { .. }),
+        "expected Stop to fail when queue pause write fails, got {failed_stop:?}"
+    );
+    locker.execute_batch("ROLLBACK;").unwrap();
+    drop(locker);
+
+    assert_eq!(
+        std::fs::read_to_string(root.path().join("traex-opens"))
+            .unwrap()
+            .lines()
+            .count(),
+        1,
+        "failed queue pause write must not kill or restart the Traex process"
+    );
+    let Response::MessageQueue { paused, .. } = ask(
+        &mut client,
+        Request::MessageQueue {
+            session_id: id.clone(),
+        },
+    )
+    .await
+    else {
+        panic!("queue")
+    };
+    assert!(!paused);
+
+    // Retrying Stop after the write lock clears durably pauses the queue, so
+    // accepting the late steer does not auto-run the remaining queued message.
+    assert!(matches!(
+        ask(
+            &mut client,
+            Request::Cancel {
+                session_id: id.clone()
+            }
+        )
+        .await,
+        Response::Ok
+    ));
+    std::fs::write(root.path().join("traex-release-steer"), "go").unwrap();
+
+    let database = rusqlite::Connection::open(&db_path).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let status: String = database
+            .query_row(
+                "SELECT status FROM message_queue WHERE request_id='steered'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        if status == "dispatched" {
+            break;
+        }
+        assert!(Instant::now() < deadline, "steer status stayed {status}");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    let Response::MessageQueue {
+        entries,
+        paused,
+        reason,
+    } = ask(
+        &mut client,
+        Request::MessageQueue {
+            session_id: id.clone(),
+        },
+    )
+    .await
+    else {
+        panic!("queue")
+    };
+    assert!(paused);
+    assert!(
+        reason
+            .as_deref()
+            .is_some_and(|r| r.contains("当前执行已停止，队列已暂停")),
+        "reason={reason:?}"
+    );
+    assert_eq!(
+        entries
+            .iter()
+            .map(|e| (e.request_id.as_str(), e.revision))
+            .collect::<Vec<_>>(),
+        vec![("other", 0)]
+    );
+    assert_eq!(
+        std::fs::read_to_string(root.path().join("traex-inputs"))
+            .unwrap()
+            .lines()
+            .count(),
+        1
+    );
+    assert_eq!(
+        std::fs::read_to_string(root.path().join("traex-opens"))
+            .unwrap()
+            .lines()
+            .count(),
+        1
+    );
+}
