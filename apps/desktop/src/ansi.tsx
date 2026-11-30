@@ -1,13 +1,14 @@
 import type { ReactNode } from "react";
+import type { JsonValue } from "./protocol";
 
 // Matches C0 control chars except \t (0x09), \n (0x0A), and \r (0x0D), plus DEL (0x7F).
 // eslint-disable-next-line no-control-regex
 const CONTROL_CHAR_TEST = /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/;
 
-// Matches OSC sequences, CSI sequences, 2-byte ESC sequences, or stray control chars.
+// Matches OSC sequences (including truncated trailing OSC), CSI sequences, 2-byte ESC sequences, or stray control chars.
 const ANSI_TOKEN_PATTERN =
   // eslint-disable-next-line no-control-regex
-  /\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b\[([0-?]*[ -/]*[@-~])|\x1b[@-Z\\-_]|[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/g;
+  /\x1b\][^\x07\x1b]*(?:\x07|\x1b\\|$)|\x1b\[([0-?]*[ -/]*[@-~])|\x1b[@-Z\\-_]|[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/g;
 
 type AnsiColor =
   "muted" | "red" | "green" | "yellow" | "blue" | "magenta" | "cyan" | "white";
@@ -18,6 +19,11 @@ interface AnsiStyle {
   italic: boolean;
   underline: boolean;
   fg: AnsiColor | null;
+}
+
+interface AnsiSegment {
+  text: string;
+  className: string;
 }
 
 const EMPTY_STYLE: AnsiStyle = {
@@ -102,35 +108,19 @@ function applySgrCodes(current: AnsiStyle, rawParams: string): AnsiStyle {
   return next;
 }
 
-/** Strip all ANSI escape sequences and non-printable C0 control bytes (such as 0x1B ESC). */
-export function stripAnsi(text: string): string {
-  if (!CONTROL_CHAR_TEST.test(text)) return text;
-  return text.replace(ANSI_TOKEN_PATTERN, "");
-}
-
-/**
- * Safely convert terminal SGR ANSI sequences into semantic spans while stripping
- * non-SGR control codes so raw 0x1B bytes never render as missing-glyph tofu boxes.
- */
-export function renderAnsiText(text: string): ReactNode {
-  if (!CONTROL_CHAR_TEST.test(text)) return text;
-
-  const nodes: ReactNode[] = [];
+function parseAnsiSegments(text: string): AnsiSegment[] {
+  const segments: AnsiSegment[] = [];
   let style: AnsiStyle = { ...EMPTY_STYLE };
   let lastIndex = 0;
-  let key = 0;
 
-  const pushSegment = (segment: string) => {
-    if (!segment) return;
-    const cls = styleClasses(style);
-    if (!cls) {
-      nodes.push(segment);
+  const pushSegment = (chunk: string) => {
+    if (!chunk) return;
+    const className = styleClasses(style);
+    const prev = segments.at(-1);
+    if (prev && prev.className === className) {
+      prev.text += chunk;
     } else {
-      nodes.push(
-        <span key={key++} className={cls}>
-          {segment}
-        </span>,
-      );
+      segments.push({ text: chunk, className });
     }
   };
 
@@ -154,7 +144,148 @@ export function renderAnsiText(text: string): ReactNode {
     pushSegment(text.slice(lastIndex));
   }
 
-  if (nodes.length === 0) return "";
-  if (nodes.length === 1 && typeof nodes[0] === "string") return nodes[0];
-  return nodes;
+  return segments;
+}
+
+function jsonContainsControlChars(value: JsonValue): boolean {
+  if (typeof value === "string") return CONTROL_CHAR_TEST.test(value);
+  if (Array.isArray(value)) return value.some(jsonContainsControlChars);
+  if (value !== null && typeof value === "object") {
+    return Object.entries(value).some(
+      ([k, v]) =>
+        v !== undefined &&
+        (CONTROL_CHAR_TEST.test(k) || jsonContainsControlChars(v)),
+    );
+  }
+  return false;
+}
+
+/** Strip all ANSI escape sequences and non-printable C0 control bytes (such as 0x1B ESC). */
+export function stripAnsi(text: string): string {
+  if (!CONTROL_CHAR_TEST.test(text)) return text;
+  return text.replace(ANSI_TOKEN_PATTERN, "");
+}
+
+/**
+ * Safely convert terminal SGR ANSI sequences into semantic spans while stripping
+ * non-SGR control codes so raw 0x1B bytes never render as missing-glyph tofu boxes.
+ */
+export function renderAnsiText(text: string): ReactNode {
+  if (!CONTROL_CHAR_TEST.test(text)) return text;
+  const segments = parseAnsiSegments(text);
+  if (segments.length === 0) return "";
+  if (segments.length === 1 && !segments[0].className) return segments[0].text;
+  return segments.map((seg, idx) =>
+    seg.className ? (
+      <span key={idx} className={seg.className}>
+        {seg.text}
+      </span>
+    ) : (
+      seg.text
+    ),
+  );
+}
+
+/**
+ * Pretty-print a structured `JsonValue` (matching `JSON.stringify(value, null, 2)`)
+ * while converting raw ANSI / C0 control sequences inside JSON strings BEFORE
+ * serialization so `\x1b` never leaks onto screen as literal `\u001b[...` escapes.
+ */
+export function renderAnsiJson(value: JsonValue): ReactNode {
+  if (!jsonContainsControlChars(value)) {
+    return JSON.stringify(value, null, 2);
+  }
+
+  const out: ReactNode[] = [];
+  let key = 0;
+
+  const pushPlain = (str: string) => {
+    if (!str) return;
+    if (out.length > 0 && typeof out[out.length - 1] === "string") {
+      out[out.length - 1] = (out[out.length - 1] as string) + str;
+    } else {
+      out.push(str);
+    }
+  };
+
+  const emitJsonString = (raw: string) => {
+    pushPlain('"');
+    if (!CONTROL_CHAR_TEST.test(raw)) {
+      pushPlain(JSON.stringify(raw).slice(1, -1));
+    } else {
+      for (const seg of parseAnsiSegments(raw)) {
+        const escaped = JSON.stringify(seg.text).slice(1, -1);
+        if (!escaped) continue;
+        if (seg.className) {
+          out.push(
+            <span key={key++} className={seg.className}>
+              {escaped}
+            </span>,
+          );
+        } else {
+          pushPlain(escaped);
+        }
+      }
+    }
+    pushPlain('"');
+  };
+
+  const emitValue = (val: JsonValue, depth: number) => {
+    if (val === null || typeof val === "boolean") {
+      pushPlain(String(val));
+      return;
+    }
+    if (typeof val === "number") {
+      pushPlain(Number.isFinite(val) ? String(val) : "null");
+      return;
+    }
+    if (typeof val === "string") {
+      emitJsonString(val);
+      return;
+    }
+    if (Array.isArray(val)) {
+      if (val.length === 0) {
+        pushPlain("[]");
+        return;
+      }
+      pushPlain("[\n");
+      for (let i = 0; i < val.length; i++) {
+        pushPlain("  ".repeat(depth + 1));
+        emitValue(val[i] ?? null, depth + 1);
+        if (i < val.length - 1) pushPlain(",");
+        pushPlain("\n");
+      }
+      pushPlain(`${"  ".repeat(depth)}]`);
+      return;
+    }
+    const entries = Object.entries(val).filter(
+      (entry): entry is [string, JsonValue] => entry[1] !== undefined,
+    );
+    if (entries.length === 0) {
+      pushPlain("{}");
+      return;
+    }
+    pushPlain("{\n");
+    for (let i = 0; i < entries.length; i++) {
+      const [k, v] = entries[i];
+      pushPlain("  ".repeat(depth + 1));
+      emitJsonString(k);
+      pushPlain(": ");
+      emitValue(v, depth + 1);
+      if (i < entries.length - 1) pushPlain(",");
+      pushPlain("\n");
+    }
+    pushPlain(`${"  ".repeat(depth)}}`);
+  };
+
+  emitValue(value, 0);
+  if (out.length === 1 && typeof out[0] === "string") return out[0];
+  return out;
+}
+
+/** Render either plain-text or structured JSON tool output with ANSI SGR handling. */
+export function renderAnsiOutput(value: JsonValue): ReactNode {
+  return typeof value === "string"
+    ? renderAnsiText(value)
+    : renderAnsiJson(value);
 }

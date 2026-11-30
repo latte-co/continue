@@ -336,16 +336,17 @@ To keep every page visually calm, dense, and cohesive:
       `Latte` preset while preserving custom palettes, contrast, vibrancy, and
       font preferences.
   - **4-Step Editorial Luminosity Ladder**: Interpolates in OKLab/OKLCH while
-    preserving dramatic figure-ground contrast (`> 8:1` contrast drop between
-    primary and secondary ink) across all seven surface planes (`canvas`,
-    `sidebar`, `surface`, `card`, `elevated`, `input`, `composer`):
+    preserving clear figure-ground contrast (`> 6.5:1` contrast drop between
+    primary and secondary ink) and WCAG AA `>= 4.5:1` legibility for all
+    primary, secondary, and muted UI text across all seven surface planes
+    (`canvas`, `sidebar`, `surface`, `card`, `elevated`, `input`, `composer`):
     1. `--color-text`: High-polarity primary ink (`#F2F2F2` `16.7:1` dark /
        `#0F0F0F` `19.2:1` light).
-    2. `--color-text-secondary`: Calm reading support (`>= 5.4:1` across all
-       surfaces; `#A3A3A3` `~7.8:1` dark / `#5C5C5C` `~6.7:1` light).
+    2. `--color-text-secondary`: Calm reading support (`>= 6.2:1` across all
+       surfaces; `#B5B5B5` `~9.7:1` dark / `#4E4E4E` `~8.3:1` light).
     3. `--color-text-muted`: Quiet metadata, timestamps, step counts, and
-       placeholders (`>= 3.6:1` across all surfaces; `#757575` `~4.1:1` dark /
-       `#808080` `~4.0:1` light) so timestamps and telemetry never compete with
+       placeholders (`>= 4.65:1` across all surfaces; `#878787` `~5.4:1` dark /
+       `#6E6E6E` `~5.1:1` light), meeting WCAG AA `>= 4.5:1` without crowding
        headings or code.
     4. `--color-text-faint`: Non-textual decorative chrome (`$` prompt sigils,
        `/` separators, resting chevrons, diff line-number gutters; `>= 2.55:1`).

@@ -1,7 +1,12 @@
 // @vitest-environment jsdom
 import { render } from "@testing-library/react";
 import { describe, expect, it } from "vitest";
-import { renderAnsiText, stripAnsi } from "./ansi";
+import {
+  renderAnsiJson,
+  renderAnsiOutput,
+  renderAnsiText,
+  stripAnsi,
+} from "./ansi";
 
 describe("ansi terminal sanitizer and SGR renderer", () => {
   it("returns plain strings untouched without extra wrapper nodes", () => {
@@ -36,5 +41,29 @@ describe("ansi terminal sanitizer and SGR renderer", () => {
     expect(stripAnsi(noisy)).toBe("Warn: ok");
     const { container } = render(<pre>{renderAnsiText(noisy)}</pre>);
     expect(container.textContent).toBe("Warn: ok");
+  });
+
+  it("renders ANSI sequences inside structured JSON outputs without leaking \\u001b escapes while preserving literal \\\\u001b text", () => {
+    const structured = {
+      stdout: '\x1b[32;1mInfo:\x1b[0m line1\n"quoted"',
+      items: ["\x1b[31mError:\x1b[0m failed", "plain"],
+      literalEscape: "\\u001b[31m",
+      code: 255,
+    };
+    const { container } = render(<pre>{renderAnsiOutput(structured)}</pre>);
+    const text = container.textContent ?? "";
+    expect(text).not.toContain("\x1b");
+    expect(text).toContain('"stdout": "Info: line1\\n\\"quoted\\""');
+    expect(text).toContain('"Error: failed"');
+    // A literal "\\u001b[31m" string (not an ESC byte) remains serialized as JSON "\\\\u001b[31m".
+    expect(text).toContain('"literalEscape": "\\\\u001b[31m"');
+    expect(
+      container.querySelector(".ansi-bold.ansi-fg-green")?.textContent,
+    ).toBe("Info:");
+    expect(container.querySelector(".ansi-fg-red")?.textContent).toBe("Error:");
+
+    // Plain JSON without control characters fast-paths to identical JSON.stringify output.
+    const plainObj = { ok: true, count: 2 };
+    expect(renderAnsiJson(plainObj)).toBe(JSON.stringify(plainObj, null, 2));
   });
 });

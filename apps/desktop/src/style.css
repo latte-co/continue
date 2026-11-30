@@ -112,7 +112,7 @@ button svg {
   background: var(--color-shell);
 }
 .sidebar {
-  font-weight: var(--weight-ui);
+  font-weight: max(450, var(--weight-ui));
   backdrop-filter: blur(28px) saturate(150%);
   -webkit-backdrop-filter: blur(28px) saturate(150%);
   container-type: inline-size;
@@ -357,7 +357,7 @@ button svg {
   width: 100%;
   color: color-mix(in srgb, var(--color-text) 88%, var(--color-sidebar));
   font-size: var(--text-lg);
-  font-weight: 500;
+  font-weight: inherit;
   letter-spacing: -0.01em;
 }
 .new-task > svg {
@@ -399,7 +399,7 @@ button svg {
   color: var(--color-text-secondary);
   font-family: var(--font-ui);
   font-size: var(--text-lg);
-  font-weight: 500;
+  font-weight: inherit;
   letter-spacing: -0.005em;
 }
 .section-toggle {
@@ -511,12 +511,12 @@ button.recent-notice {
   color: var(--color-text-secondary);
   text-align: left;
   font-size: 13.5px;
-  font-weight: 500;
+  font-weight: inherit;
   letter-spacing: -0.008em;
 }
 .project-heading.selected .project-row {
   color: var(--color-text);
-  font-weight: 500;
+  font-weight: max(500, var(--weight-ui));
 }
 .project-heading .project-row:not(:disabled):hover {
   background: transparent;
@@ -640,7 +640,7 @@ button.recent-notice {
   gap: 7px;
   color: var(--color-text-secondary);
   font-size: var(--text-md);
-  font-weight: 500;
+  font-weight: inherit;
 }
 /* 2-Axis alignment: child session titles start at 31px flush under project-name (7 + 16 + 8). */
 .session-list .session-row {
@@ -722,7 +722,7 @@ button.recent-notice {
 .session-row.active {
   background: var(--color-row-selected);
   color: var(--color-text);
-  font-weight: 500;
+  font-weight: max(500, var(--weight-ui));
 }
 .session-row.active::before {
   content: "";
@@ -2561,6 +2561,11 @@ button.recent-notice {
 }
 .markdown strong {
   font-weight: var(--weight-content-emphasis);
+}
+.markdown :is(em, i),
+.composer-rich-input :is(em, i),
+.ansi-italic {
+  font-synthesis: style;
 }
 .markdown > :first-child {
   margin-top: 0;

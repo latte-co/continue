@@ -343,7 +343,7 @@
   position: relative;
   background: var(--color-row-selected);
   color: var(--color-text);
-  font-weight: 500;
+  font-weight: max(500, var(--weight-ui));
 }
 .sidebar-skills[aria-current="page"]::before {
   content: "";

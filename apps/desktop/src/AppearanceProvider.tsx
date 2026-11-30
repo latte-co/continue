@@ -8,11 +8,9 @@ import {
 } from "react";
 import {
   applyAppearance,
-  migrateLegacyAppearance,
   readAppearance,
   resolveTheme,
   saveAppearance,
-  TYPOGRAPHY_UNIFIED_KEY,
   type Appearance,
   type ThemeKind,
 } from "./appearance";
@@ -24,14 +22,7 @@ const AppearanceContext = createContext<{
 } | null>(null);
 export function AppearanceProvider({ children }: { children: ReactNode }) {
   const [initial] = useState(readAppearance);
-  const [rawSettings, setSettings] = useState(initial.settings);
-  let migrateTypography = false;
-  try {
-    migrateTypography = !localStorage.getItem(TYPOGRAPHY_UNIFIED_KEY);
-  } catch {
-    /* Ignore restricted storage in embedded contexts. */
-  }
-  const settings = migrateLegacyAppearance(rawSettings, migrateTypography);
+  const [settings, setSettings] = useState(initial.settings);
   const [error, setError] = useState(initial.error);
   const [systemDark, setSystemDark] = useState(
     () => window.matchMedia("(prefers-color-scheme: dark)").matches,

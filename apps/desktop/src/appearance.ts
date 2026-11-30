@@ -22,8 +22,8 @@ export interface Appearance {
   dark: ThemeConfig;
 }
 export const APPEARANCE_KEY = "latte-work.appearance.v1";
-export const TYPOGRAPHY_UNIFIED_KEY =
-  "latte-work.appearance.unified-typography-v1";
+export const APPEARANCE_MIGRATED_KEY = "latte-work.appearance.migrated-v1";
+const INTERIM_EDITORIAL_SERIF_KEY = "latte-work.appearance.editorial-v2";
 export const APPEARANCE_EVENT = "latte-work:appearance";
 export const MAX_THEME_BYTES = 32 * 1024;
 export const fonts = {
@@ -94,16 +94,16 @@ function migrateLegacyDefaultTheme(
 
 export function migrateLegacyAppearance(
   settings: Appearance,
-  migrateTypography = false,
+  hadInterimEditorialSerif = false,
 ): Appearance {
   let light = migrateLegacyDefaultTheme("light", settings.light);
   let dark = migrateLegacyDefaultTheme("dark", settings.dark);
-  if (
-    migrateTypography &&
-    light.uiFont === "system" &&
-    dark.uiFont === "system"
-  ) {
-    if (light.contentFont === "serif" && dark.contentFont === "serif") {
+  if (light.uiFont === "system" && dark.uiFont === "system") {
+    if (
+      hadInterimEditorialSerif &&
+      light.contentFont === "serif" &&
+      dark.contentFont === "serif"
+    ) {
       light = { ...light, contentFont: "inherit" };
       dark = { ...dark, contentFont: "inherit" };
     }
@@ -214,12 +214,14 @@ export function readAppearance(): { settings: Appearance; error: string } {
     if (!raw) {
       return { settings: defaultAppearance(), error: "" };
     }
-    const migrateTypography = !localStorage.getItem(TYPOGRAPHY_UNIFIED_KEY);
+    const parsed = parseAppearance(raw);
+    if (localStorage.getItem(APPEARANCE_MIGRATED_KEY)) {
+      return { settings: parsed, error: "" };
+    }
+    const hadInterimEditorialSerif =
+      localStorage.getItem(INTERIM_EDITORIAL_SERIF_KEY) === "1";
     return {
-      settings: migrateLegacyAppearance(
-        parseAppearance(raw),
-        migrateTypography,
-      ),
+      settings: migrateLegacyAppearance(parsed, hadInterimEditorialSerif),
       error: "",
     };
   } catch {
@@ -232,7 +234,8 @@ export function readAppearance(): { settings: Appearance; error: string } {
 export function saveAppearance(settings: Appearance): string {
   try {
     localStorage.setItem(APPEARANCE_KEY, JSON.stringify(settings));
-    localStorage.setItem(TYPOGRAPHY_UNIFIED_KEY, "1");
+    localStorage.setItem(APPEARANCE_MIGRATED_KEY, "1");
+    localStorage.removeItem(INTERIM_EDITORIAL_SERIF_KEY);
     return "";
   } catch {
     return "外观已应用，但无法保存到本机。重启后可能丢失。";
@@ -343,7 +346,7 @@ export function contrastRatio(a: string, b: string): number {
   return (l[0] + 0.05) / (l[1] + 0.05);
 }
 
-/** Worst-case reading contrast across canvas, sidebar, cards, inputs, and elevated overlays. */
+/** Worst-case text-to-surface contrast across canvas, sidebar, cards, inputs, and elevated overlays. */
 export function minimumThemeContrast(theme: ThemeConfig): number {
   const tokens = themeTokens(theme);
   const surfaces = [
@@ -355,17 +358,16 @@ export function minimumThemeContrast(theme: ThemeConfig): number {
     tokens["--color-input"],
     tokens["--color-composer"],
   ];
-  const readingTexts = [
+  const texts = [
     tokens["--color-text"],
     tokens["--color-text-secondary"],
+    tokens["--color-text-muted"],
   ];
-  const mutedText = tokens["--color-text-muted"];
   let worst = Number.POSITIVE_INFINITY;
-  for (const surface of surfaces) {
-    for (const text of readingTexts) {
+  for (const text of texts) {
+    for (const surface of surfaces) {
       worst = Math.min(worst, contrastRatio(text, surface));
     }
-    worst = Math.min(worst, contrastRatio(mutedText, surface) * (4.5 / 3.5));
   }
   return worst;
 }
@@ -441,12 +443,17 @@ export function themeTokens(theme: ThemeConfig): Record<string, string> {
 
   const surfaces = [bg, sidebarBase, surface, card, elevated, input, composer];
   const textSecondary = ensureContrast(
-    step(dark ? 0.67 : 0.63),
+    step(dark ? 0.72 : 0.68),
     surfaces,
     fg,
-    5.4,
+    6.2,
   );
-  const textMuted = ensureContrast(step(dark ? 0.46 : 0.48), surfaces, fg, 3.6);
+  const textMuted = ensureContrast(
+    step(dark ? 0.56 : 0.56),
+    surfaces,
+    fg,
+    4.65,
+  );
   const textFaint = ensureContrast(
     step(dark ? 0.36 : 0.36),
     surfaces,

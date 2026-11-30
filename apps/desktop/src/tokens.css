@@ -76,10 +76,10 @@
   --color-input: #0f0f0f;
   --color-composer: #191919;
   --color-text: #f2f2f2;
-  --color-text-secondary: #a3a3a3;
-  --color-text-muted: #757575;
+  --color-text-secondary: #b5b5b5;
+  --color-text-muted: #878787;
   --color-text-faint: #606060;
-  --color-placeholder: #757575;
+  --color-placeholder: #878787;
   --color-border-subtle: #1f1f1f;
   --color-border: #272727;
   --color-border-strong: #303030;
@@ -102,7 +102,7 @@
   --color-btn-elevated-hover: #272727;
   --color-btn-rim: #ffffff12;
   --color-disabled-bg: #1c1c1c;
-  --color-disabled-text: #757575;
+  --color-disabled-text: #878787;
   --color-stop: #343434;
   --color-stop-hover: #444444;
   --color-on-stop: #f2f2f2;

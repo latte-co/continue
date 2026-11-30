@@ -219,11 +219,12 @@ it("uses user fonts across UI, content and code", () => {
   expect(css.getPropertyValue("--font-code")).toContain("Menlo");
 });
 
-it("migrates untouched legacy Latte palettes and unifies default typography while preserving user customizations", () => {
-  const legacy = defaultAppearance();
-  legacy.mode = "dark";
-  legacy.dark = {
-    ...legacy.dark,
+it("migrates untouched legacy Latte palettes while preserving explicit serif choices and imported themes", async () => {
+  // Baseline 0271acf user who explicitly selected contentFont: "serif" must NEVER have their serif preference wiped on upgrade.
+  const baselineUserSerif = defaultAppearance();
+  baselineUserSerif.mode = "dark";
+  baselineUserSerif.dark = {
+    ...baselineUserSerif.dark,
     accent: "#F2F2F2",
     background: "#181818",
     foreground: "#F2F2F2",
@@ -231,8 +232,8 @@ it("migrates untouched legacy Latte palettes and unifies default typography whil
     uiWeight: "400",
     translucentSidebar: true,
   };
-  legacy.light = {
-    ...legacy.light,
+  baselineUserSerif.light = {
+    ...baselineUserSerif.light,
     accent: "#2563EB",
     background: "#FFFFFF",
     foreground: "#181818",
@@ -240,34 +241,45 @@ it("migrates untouched legacy Latte palettes and unifies default typography whil
     uiWeight: "400",
     contrast: 75,
   };
-  localStorage.setItem(APPEARANCE_KEY, JSON.stringify(legacy));
+  localStorage.setItem(APPEARANCE_KEY, JSON.stringify(baselineUserSerif));
 
   const migrated = readAppearance().settings;
   expect(migrated.mode).toBe("dark");
   expect(migrated.dark).toEqual({
-    ...legacy.dark,
+    ...baselineUserSerif.dark,
     ...presets.dark.Latte,
-    contentFont: "inherit",
+    contentFont: "serif",
     uiWeight: "500",
   });
   expect(migrated.light).toEqual({
-    ...legacy.light,
+    ...baselineUserSerif.light,
     ...presets.light.Latte,
-    contentFont: "inherit",
+    contentFont: "serif",
     uiWeight: "500",
   });
-  expect(themeTokens(migrated.dark)["--font-ui"]).toContain("-apple-system");
-  expect(themeTokens(migrated.dark)["--font-ui"]).toContain("Inter Variable");
-  expect(themeTokens(migrated.dark)["--font-content"]).toBe(
-    themeTokens(migrated.dark)["--font-ui"],
+
+  // Interim editorial-v2 dev sessions reset default serif back to inherit once.
+  localStorage.setItem("latte-work.appearance.editorial-v2", "1");
+  const fromInterim = readAppearance().settings;
+  expect(fromInterim.dark.contentFont).toBe("inherit");
+  expect(fromInterim.light.contentFont).toBe("inherit");
+  expect(themeTokens(fromInterim.dark)["--font-ui"]).toContain("-apple-system");
+  expect(themeTokens(fromInterim.dark)["--font-ui"]).toContain(
+    "Inter Variable",
   );
-  expect(themeTokens(migrated.dark)["--font-code"]).toContain("ui-monospace");
-  expect(themeTokens(migrated.dark)["--font-code"]).toContain(
+  expect(themeTokens(fromInterim.dark)["--font-content"]).toBe(
+    themeTokens(fromInterim.dark)["--font-ui"],
+  );
+  expect(themeTokens(fromInterim.dark)["--font-code"]).toContain(
+    "ui-monospace",
+  );
+  expect(themeTokens(fromInterim.dark)["--font-code"]).toContain(
     "JetBrains Mono Variable",
   );
-  expect(themeTokens(migrated.dark)["--font-code"]).toContain("PingFang SC");
+  expect(themeTokens(fromInterim.dark)["--font-code"]).toContain("PingFang SC");
 
   // Previous interim amber Latte defaults also migrate cleanly to Glacier Slate Blue.
+  localStorage.removeItem("latte-work.appearance.editorial-v2");
   const interim = defaultAppearance();
   interim.dark = {
     ...interim.dark,
@@ -288,14 +300,53 @@ it("migrates untouched legacy Latte palettes and unifies default typography whil
     themeTokens(defaultAppearance().dark)["--shadow-composer-focus"],
   ).not.toContain("#7CA6F2");
 
-  // Explicit user font choices (including explicitly opting into serif) and custom colors stay untouched after saveAppearance.
-  const custom = defaultAppearance();
-  custom.dark.background = "#181818";
-  custom.dark.accent = "#FF6B6B";
-  custom.dark.contentFont = "serif";
-  custom.light.contentFont = "serif";
-  saveAppearance(custom);
-  expect(readAppearance().settings).toEqual(custom);
+  // Manually importing a theme JSON (even containing legacy Latte colors or uiWeight "400") must NOT be re-migrated.
+  localStorage.clear();
+  const view = render(
+    <AppearanceProvider>
+      <AppearanceSettings />
+    </AppearanceProvider>,
+  );
+  const importedLegacy = {
+    version: 1 as const,
+    mode: "dark" as const,
+    dark: {
+      ...defaultAppearance().dark,
+      accent: "#F2F2F2",
+      background: "#181818",
+      foreground: "#F2F2F2",
+      contentFont: "serif" as const,
+      uiWeight: "400" as const,
+    },
+    light: {
+      ...defaultAppearance().light,
+      accent: "#2563EB",
+      background: "#FFFFFF",
+      foreground: "#181818",
+      uiWeight: "400" as const,
+    },
+  };
+  const input = screen.getByLabelText("导入主题 JSON 文件");
+  await act(async () =>
+    fireEvent.change(input, {
+      target: {
+        files: [
+          { size: 512, text: async () => JSON.stringify(importedLegacy) },
+        ],
+      },
+    }),
+  );
+  expect(
+    document.documentElement.style.getPropertyValue("--color-canvas"),
+  ).toBe("#181818");
+  expect(
+    document.documentElement.style.getPropertyValue("--color-primary"),
+  ).toBe("#F2F2F2");
+  expect(document.documentElement.style.getPropertyValue("--weight-ui")).toBe(
+    "400",
+  );
+  expect(readAppearance().settings).toEqual(importedLegacy);
+  view.unmount();
 });
 
 it("keeps default text and actions readable with clear editorial hierarchy across every surface in both modes", () => {
@@ -318,10 +369,10 @@ it("keeps default text and actions readable with clear editorial hierarchy acros
     const rMuted = contrastRatio(tokens["--color-text-muted"], canvas);
     const rFaint = contrastRatio(tokens["--color-text-faint"], canvas);
 
-    // Editorial luminosity separation: secondary and muted step down decisively instead of crowding primary ink.
-    expect(rPrimary - rSecondary).toBeGreaterThan(8);
-    expect(rSecondary - rMuted).toBeGreaterThan(2);
-    expect(rMuted).toBeLessThanOrEqual(4.6);
+    // Editorial luminosity separation: secondary and muted step down decisively while clearing WCAG AA >= 4.5:1.
+    expect(rPrimary - rSecondary).toBeGreaterThan(6.5);
+    expect(rSecondary - rMuted).toBeGreaterThan(2.5);
+    expect(rMuted).toBeGreaterThanOrEqual(4.8);
     expect(rFaint).toBeLessThan(rMuted);
 
     for (const surface of [
@@ -339,12 +390,12 @@ it("keeps default text and actions readable with clear editorial hierarchy acros
       for (const text of ["text", "text-secondary"]) {
         expect(
           contrastRatio(tokens[`--color-${text}`], background),
-        ).toBeGreaterThanOrEqual(5.4);
+        ).toBeGreaterThanOrEqual(6);
       }
       for (const text of ["text-muted", "placeholder"]) {
         expect(
           contrastRatio(tokens[`--color-${text}`], background),
-        ).toBeGreaterThanOrEqual(3.6);
+        ).toBeGreaterThanOrEqual(4.5);
       }
       expect(
         contrastRatio(tokens["--color-text-faint"], background),
