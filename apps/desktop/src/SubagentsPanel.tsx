@@ -13,6 +13,7 @@ import { WorkingStatus } from "./WorkingStatus";
 import type { Subagent, SubagentStatus } from "./protocol";
 import type { SubagentsState } from "./useSubagents";
 import { useSubagentTranscript } from "./useSubagentTranscript";
+import { subagentTranscriptCache } from "./subagentTranscriptCache";
 import { SubagentTranscript } from "./SubagentTranscript";
 import { subagentExecutionStatus } from "./executionStatus";
 import { useStatusIssues } from "./statusNotices";
@@ -127,18 +128,40 @@ export function SubagentsPanel({
     !!selected && ["running", "paused"].includes(selected.status),
     selected?.updated_at,
     state.connectionVersion,
+    state.serverId,
   );
   const root = useRef<HTMLDivElement>(null);
   const readingScope = JSON.stringify([hostId, sessionId, taskId]);
-  const position = useRef({ scope: readingScope, top: 0, follow: true });
+  const savedPosition =
+    sessionId && taskId
+      ? subagentTranscriptCache.getReadingPosition(hostId, sessionId, taskId)
+      : undefined;
+  const position = useRef({
+    scope: readingScope,
+    top: savedPosition?.top ?? 0,
+    follow: savedPosition?.follow ?? true,
+  });
   const previousRoot = useRef<HTMLDivElement | null>(null);
   const wasActive = useRef(false);
-  const [away, setAway] = useState(false);
+  const [away, setAway] = useState(!(savedPosition?.follow ?? true));
   useLayoutEffect(() => {
-    if (position.current.scope !== readingScope)
-      position.current = { scope: readingScope, top: 0, follow: true };
+    if (position.current.scope !== readingScope) {
+      const restored =
+        sessionId && taskId
+          ? subagentTranscriptCache.getReadingPosition(
+              hostId,
+              sessionId,
+              taskId,
+            )
+          : undefined;
+      position.current = {
+        scope: readingScope,
+        top: restored?.top ?? 0,
+        follow: restored?.follow ?? true,
+      };
+    }
     setAway(!position.current.follow);
-  }, [readingScope]);
+  }, [hostId, sessionId, taskId, readingScope]);
   useLayoutEffect(() => {
     const el = root.current;
     if (!active) {
@@ -191,12 +214,22 @@ export function SubagentsPanel({
             onScroll={(e) => {
               const el = e.currentTarget;
               if (!active || !el.clientHeight) return;
+              const follow =
+                el.scrollHeight - el.clientHeight - el.scrollTop < 90;
               position.current = {
                 scope: readingScope,
                 top: el.scrollTop,
-                follow: el.scrollHeight - el.clientHeight - el.scrollTop < 90,
+                follow,
               };
-              setAway(!position.current.follow);
+              if (sessionId && taskId) {
+                subagentTranscriptCache.setReadingPosition(
+                  hostId,
+                  sessionId,
+                  taskId,
+                  { top: el.scrollTop, follow },
+                );
+              }
+              setAway(!follow);
             }}
           >
             <div className="messages">
@@ -204,6 +237,8 @@ export function SubagentsPanel({
                 {sessionId ? (
                   <SubagentTranscript
                     key={readingScope}
+                    hostId={hostId}
+                    sessionId={sessionId}
                     task={selected}
                     events={transcript.events}
                     prompt={transcript.prompt}
@@ -244,6 +279,14 @@ export function SubagentsPanel({
             title="回到最新"
             onClick={() => {
               position.current.follow = true;
+              if (sessionId && taskId) {
+                subagentTranscriptCache.setReadingPosition(
+                  hostId,
+                  sessionId,
+                  taskId,
+                  { top: position.current.top, follow: true },
+                );
+              }
               setAway(false);
               root.current?.scrollTo({ top: root.current.scrollHeight });
             }}

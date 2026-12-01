@@ -15,6 +15,7 @@ import { ToolRow, ToolGroup } from "./ToolActivity";
 import { ToolImages } from "./ToolImages";
 import { ProcessDisclosure, ProcessSummary } from "./TurnTranscript";
 import type { Event, Subagent } from "./protocol";
+import { subagentTranscriptCache } from "./subagentTranscriptCache";
 
 function renderItem(item: ActivityItem, projectPath?: string) {
   if (item.type === "tool_images") return <ToolImages images={item.images} />;
@@ -40,6 +41,8 @@ function renderItem(item: ActivityItem, projectPath?: string) {
 }
 
 export function SubagentTranscript({
+  hostId,
+  sessionId,
   task,
   events,
   elapsed,
@@ -48,6 +51,8 @@ export function SubagentTranscript({
   prompt,
   projectPath,
 }: {
+  hostId?: string;
+  sessionId?: string;
   task: Subagent;
   events: Event[];
   elapsed: string;
@@ -56,7 +61,11 @@ export function SubagentTranscript({
   prompt?: string | null;
   projectPath?: string;
 }) {
-  const processMemory = useRef(new Map<string, boolean>());
+  const localProcessMemory = useRef(new Map<string, boolean>());
+  const processMemory =
+    hostId && sessionId
+      ? subagentTranscriptCache.getProcessMemory(hostId, sessionId, task.id)
+      : localProcessMemory.current;
   const allItems = activityTranscript(events);
   const instruction =
     prompt || allItems.find((item) => item.type === "user")?.text;
@@ -112,7 +121,7 @@ export function SubagentTranscript({
           <ProcessDisclosure
             key={`${task.id}:process:${segment.items[0].key}`}
             identity={`${task.id}:${segment.items[0].key}`}
-            memory={processMemory.current}
+            memory={processMemory}
           >
             <ProcessSummary
               label={

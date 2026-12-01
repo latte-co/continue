@@ -8,8 +8,15 @@ import {
 } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
 import { formatSubagentDuration, SubagentsPanel } from "./SubagentsPanel";
+import {
+  clearAllSubagentTranscriptCache,
+  clearSubagentSessionCache,
+} from "./subagentTranscriptCache";
 import type { Subagent } from "./protocol";
-afterEach(cleanup);
+afterEach(() => {
+  cleanup();
+  clearAllSubagentTranscriptCache();
+});
 vi.mock("./api", () => ({
   request: vi.fn(async () => ({
     kind: "subagent_history",
@@ -297,4 +304,58 @@ it("formats subagent elapsed duration into compact higher units without zero-uni
       .getByRole("button", { name: /long-eval/ })
       .querySelector(".subagent-age")?.textContent,
   ).toBe("2h34m16s");
+});
+
+it("restores subagent reading scroll position across tab close/reopen and clears it when the parent session closes", async () => {
+  const state = {
+    tasks: [task("child", "running")],
+    loading: false,
+    error: "",
+    truncated: false,
+  };
+  const first = render(
+    <SubagentsPanel
+      state={state}
+      taskId="child"
+      hostId="local"
+      sessionId="s-scroll"
+      active
+    />,
+  );
+  await act(async () => {});
+  const scroll1 = document.querySelector(
+    ".subagent-conversation .conversation-scroll",
+  ) as HTMLDivElement;
+  Object.defineProperties(scroll1, {
+    clientHeight: { value: 300, configurable: true },
+    scrollHeight: { value: 1500, configurable: true },
+    scrollTop: { value: 240, writable: true, configurable: true },
+  });
+  fireEvent.scroll(scroll1);
+  expect(screen.getByRole("button", { name: "回到最新" })).toBeTruthy();
+  first.unmount();
+
+  const second = render(
+    <SubagentsPanel
+      state={state}
+      taskId="child"
+      hostId="local"
+      sessionId="s-scroll"
+      active
+    />,
+  );
+  expect(screen.getByRole("button", { name: "回到最新" })).toBeTruthy();
+  second.unmount();
+
+  clearSubagentSessionCache("local", "s-scroll");
+  render(
+    <SubagentsPanel
+      state={state}
+      taskId="child"
+      hostId="local"
+      sessionId="s-scroll"
+      active
+    />,
+  );
+  expect(screen.queryByRole("button", { name: "回到最新" })).toBeNull();
 });

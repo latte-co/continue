@@ -458,7 +458,10 @@ var(--color-border)`) `.activity-well` containers:
     section (labeled `错误输出` when `status === "failed"`).
 - **Diff Well (`.activity-well--diff`)**: Header with `file_path` + tabular
   `<DiffStat>` (`+add -del` or `差异已简化` warning badge) above `.activity-diff-lines`
-  with `38px` tabular line-number gutter and `2.5px` emerald/coral left bars.
+  with GitHub-style dual `38px + 38px` old/new tabular line-number gutters
+  (`--color-diff-add-gutter-bg` / `--color-diff-del-gutter-bg`), a `22px`
+  non-selectable `+` / `-` sign column, `2.5px` emerald/coral left bars, and
+  distinct green/crimson row fills + `<CodeSyntax>` lexical highlighting.
 - **Code / Search Well (`.activity-well--code`)**: Header with target path/pattern
   + `行范围` metadata above bounded monospace output.
 - **Approval Alignment Contract**: Resolved `<ApprovalCard presentation="record">`

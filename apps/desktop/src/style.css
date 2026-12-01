@@ -3111,41 +3111,95 @@ button.recent-notice {
   border-top: 1px solid var(--color-border-subtle);
 }
 .activity-diff-lines {
-  padding: 4px 0;
+  padding: 0;
   font: 12px/1.6 var(--font-code);
   font-variant-ligatures: none;
 }
 .activity-diff-line {
   display: grid;
-  grid-template-columns: 38px minmax(0, 1fr);
-  gap: 8px;
-  padding-right: 12px;
+  grid-template-columns: 38px 38px 22px minmax(0, 1fr);
+  align-items: stretch;
   border-left: 2.5px solid transparent;
+  color: var(--color-text-secondary);
 }
 .activity-diff-line.is-add {
-  border-left-color: var(--color-success);
-  background: color-mix(in srgb, var(--color-success) 10%, transparent);
+  border-left-color: var(--color-diff-add-sign);
+  background: var(--color-diff-add-bg);
   color: var(--color-text);
 }
 .activity-diff-line.is-del {
-  border-left-color: var(--color-danger);
-  background: color-mix(in srgb, var(--color-danger) 10%, transparent);
-  color: var(--color-text-secondary);
+  border-left-color: var(--color-diff-del-sign);
+  background: var(--color-diff-del-bg);
+  color: var(--color-text);
 }
 .activity-diff-gutter {
+  padding: 1px 6px 1px 4px;
   text-align: right;
-  padding-right: 2px;
   color: var(--color-text-faint, var(--color-text-muted));
+  background: color-mix(in srgb, var(--color-text) 2.5%, transparent);
   font-variant-numeric: tabular-nums;
   user-select: none;
 }
+.activity-diff-gutter--old {
+  border-right: 1px solid
+    color-mix(in srgb, var(--color-border-subtle) 55%, transparent);
+}
+.activity-diff-gutter--new {
+  border-right: 1px solid var(--color-border-subtle);
+}
+.activity-diff-line.is-add .activity-diff-gutter {
+  background: var(--color-diff-add-gutter-bg);
+  color: var(--color-diff-add-gutter-fg);
+}
+.activity-diff-line.is-del .activity-diff-gutter {
+  background: var(--color-diff-del-gutter-bg);
+  color: var(--color-diff-del-gutter-fg);
+}
+.activity-diff-sign {
+  padding: 1px 0;
+  text-align: center;
+  font-weight: 600;
+  user-select: none;
+  color: var(--color-text-faint, var(--color-text-muted));
+}
+.activity-diff-line.is-add .activity-diff-sign {
+  color: var(--color-diff-add-sign);
+}
+.activity-diff-line.is-del .activity-diff-sign {
+  color: var(--color-diff-del-sign);
+}
 .activity-diff-code {
+  padding: 1px 12px 1px 2px;
   white-space: pre-wrap;
   overflow-wrap: anywhere;
+  tab-size: 2;
 }
-.activity-diff-sep,
+.activity-diff-sep {
+  display: grid;
+  grid-template-columns: 76px minmax(0, 1fr);
+  align-items: center;
+  border-left: 2.5px solid transparent;
+  border-top: 1px solid var(--color-border-subtle);
+  border-bottom: 1px solid var(--color-border-subtle);
+  background: var(--color-diff-hunk-bg);
+  color: var(--color-text-muted);
+  font-size: var(--text-xs);
+}
+.activity-diff-sep-gutter {
+  padding: 2px 6px;
+  text-align: center;
+  background: var(--color-diff-hunk-gutter-bg);
+  border-right: 1px solid var(--color-border-subtle);
+  user-select: none;
+}
+.activity-diff-sep-code {
+  padding: 2px 12px 2px 8px;
+  font-family: var(--font-code);
+  user-select: none;
+}
 .activity-diff-more {
-  padding: 3px 12px;
+  padding: 4px 12px;
+  border-top: 1px solid var(--color-border-subtle);
   color: var(--color-text-muted);
   font-size: var(--text-xs);
 }
@@ -6007,7 +6061,8 @@ button.task-info-row:not(:disabled):hover,
   background: var(--color-hover);
 }
 .task-info .overview-change-stats {
-  margin: 0 var(--space-2) var(--space-2);
+  margin: 0;
+  padding: 2px var(--space-2) var(--space-2);
 }
 .task-info-section .subagents-panel {
   height: auto;
@@ -6149,13 +6204,26 @@ button.task-info-row:not(:disabled):hover,
 }
 .overview-change-stats {
   display: flex;
+  align-items: center;
   justify-content: space-between;
-  padding: 0 var(--space-3) var(--space-2);
+  gap: var(--space-3);
+  padding: 2px var(--space-2) var(--space-1);
   font-size: 12px;
   color: var(--color-text-muted);
 }
-.overview-change-stats .change-totals {
+.overview-change-stats > .ui-diff-stat,
+.overview-change-stats > .change-totals {
+  flex-shrink: 0;
   margin-left: 0;
+  white-space: nowrap;
+}
+.overview-change-stats > small {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  text-align: right;
+  font-size: inherit;
 }
 .task-change-back {
   display: inline-flex;
@@ -6727,32 +6795,51 @@ button.task-info-row:not(:disabled):hover,
 }
 .review-unified-row.added,
 .review-diff-cell.added {
-  background: color-mix(in srgb, var(--color-success) 12%, transparent);
-  box-shadow: inset 3px 0
-    color-mix(in srgb, var(--color-success) 65%, transparent);
+  background: var(--color-diff-add-bg);
+  box-shadow: inset 2.5px 0 var(--color-diff-add-sign);
+}
+.review-unified-row.added > span,
+.review-diff-cell.added > span {
+  background: var(--color-diff-add-gutter-bg);
+  color: var(--color-diff-add-gutter-fg);
 }
 .review-unified-row.removed,
 .review-diff-cell.removed {
-  background: color-mix(in srgb, var(--color-danger) 12%, transparent);
-  box-shadow: inset 3px 0
-    color-mix(in srgb, var(--color-danger) 65%, transparent);
+  background: var(--color-diff-del-bg);
+  box-shadow: inset 2.5px 0 var(--color-diff-del-sign);
+}
+.review-unified-row.removed > span,
+.review-diff-cell.removed > span {
+  background: var(--color-diff-del-gutter-bg);
+  color: var(--color-diff-del-gutter-fg);
 }
 .review-diff code {
   color: var(--color-text-secondary);
 }
-.review-diff .syntax-keyword {
+.review-unified-row.added code,
+.review-diff-cell.added code,
+.review-unified-row.removed code,
+.review-diff-cell.removed code {
+  color: var(--color-text);
+}
+.review-diff .syntax-keyword,
+.activity-diff-lines .syntax-keyword {
   color: var(--color-code-keyword, #cda4d7);
 }
-.review-diff .syntax-string {
+.review-diff .syntax-string,
+.activity-diff-lines .syntax-string {
   color: var(--color-code-string, #c4c998);
 }
-.review-diff .syntax-number {
+.review-diff .syntax-number,
+.activity-diff-lines .syntax-number {
   color: var(--color-code-number, #a7c6be);
 }
-.review-diff .syntax-type {
+.review-diff .syntax-type,
+.activity-diff-lines .syntax-type {
   color: var(--color-code-type, #dfbc85);
 }
-.review-diff .syntax-comment {
+.review-diff .syntax-comment,
+.activity-diff-lines .syntax-comment {
   color: var(--color-text-muted);
 }
 .review-unified-row.hunk {

@@ -113,6 +113,16 @@
   --color-success: #55c88a;
   --color-warning: #e8b658;
   --color-danger: #f08888;
+  --color-diff-add-bg: #2ea0432e;
+  --color-diff-add-gutter-bg: #2ea04352;
+  --color-diff-add-gutter-fg: #b4f1c2cc;
+  --color-diff-add-sign: #3fb950;
+  --color-diff-del-bg: #f851492b;
+  --color-diff-del-gutter-bg: #f8514952;
+  --color-diff-del-gutter-fg: #ffbebacc;
+  --color-diff-del-sign: #ff7b72;
+  --color-diff-hunk-bg: #388bfd1f;
+  --color-diff-hunk-gutter-bg: #388bfd38;
   --color-danger-surface: #dc35453d;
   --color-danger-surface-hover: #dc354557;
   --color-danger-border: #f0586075;

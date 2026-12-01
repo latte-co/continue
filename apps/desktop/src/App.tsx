@@ -111,6 +111,7 @@ export default function App() {
             tab.kind === "subagent" ||
             tab.kind === "taskInfo"),
       ),
+    workbench.serverId,
   );
   const lastTurn = latestTurnChanges(events);
   const lastTurnVersion = lastTurn

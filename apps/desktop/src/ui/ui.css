@@ -1791,11 +1791,13 @@
 .ui-diff-stat {
   display: inline-flex;
   align-items: center;
+  flex-shrink: 0;
   gap: 5px;
   font-family: var(--font-code);
   font-size: var(--text-xs);
   letter-spacing: var(--tracking-mono);
   font-variant-numeric: tabular-nums;
+  white-space: nowrap;
 }
 .ui-diff-stat-add {
   color: var(--color-success);

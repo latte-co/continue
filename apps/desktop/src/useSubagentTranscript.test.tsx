@@ -2,11 +2,20 @@
 import { act, cleanup, renderHook } from "@testing-library/react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { useSubagentTranscript } from "./useSubagentTranscript";
+import {
+  clearAllSubagentTranscriptCache,
+  clearSubagentSessionCache,
+  SubagentTranscriptCache,
+} from "./subagentTranscriptCache";
 const mocks = vi.hoisted(() => ({ request: vi.fn() }));
 vi.mock("./api", () => ({ request: mocks.request, message: String }));
-beforeEach(() => mocks.request.mockReset());
+beforeEach(() => {
+  mocks.request.mockReset();
+  clearAllSubagentTranscriptCache();
+});
 afterEach(() => {
   cleanup();
+  clearAllSubagentTranscriptCache();
   vi.useRealTimers();
 });
 const reply = (text: string) => ({
@@ -244,4 +253,209 @@ it("rejects a repeated pagination cursor instead of making an infinite request l
   await act(async () => {});
   expect(mocks.request).toHaveBeenCalledTimes(2);
   expect(hook.result.current.error).toContain("分页未前进");
+});
+
+it("serves cached running subagent transcripts immediately on reopen and resumes incrementally until parent session closes", async () => {
+  mocks.request.mockResolvedValueOnce({
+    kind: "subagent_history",
+    events: [
+      {
+        seq: 1,
+        session_id: "s",
+        at: 1,
+        event: { kind: "text", text: "part-1" },
+      },
+    ],
+    prompt: "Original prompt",
+    incomplete: false,
+    has_more: false,
+    source_has_more: false,
+    source: "stream",
+    after: 1,
+  });
+  const first = renderHook(() =>
+    useSubagentTranscript("local", "s", "fc-084", true, true, 10, 0, "srv-1"),
+  );
+  await act(async () => {});
+  expect(first.result.current.events).toHaveLength(1);
+  expect(first.result.current.prompt).toBe("Original prompt");
+  first.unmount();
+
+  let resolveSecond!: (value: unknown) => void;
+  mocks.request.mockImplementationOnce(
+    () =>
+      new Promise((resolve) => {
+        resolveSecond = resolve;
+      }),
+  );
+
+  // Reopening the tab renders cached content on frame 0 and queries after: 1 incrementally.
+  const reopened = renderHook(() =>
+    useSubagentTranscript("local", "s", "fc-084", true, true, 20, 0, "srv-1"),
+  );
+  expect(reopened.result.current.events).toHaveLength(1);
+  expect(reopened.result.current.events[0].event).toEqual({
+    kind: "text",
+    text: "part-1",
+  });
+  expect(reopened.result.current.prompt).toBe("Original prompt");
+  expect(mocks.request).toHaveBeenLastCalledWith("local", {
+    method: "subagent_history",
+    session_id: "s",
+    task_id: "fc-084",
+    after: 1,
+    source: "stream",
+  });
+
+  await act(async () =>
+    resolveSecond({
+      kind: "subagent_history",
+      events: [
+        {
+          seq: 2,
+          session_id: "s",
+          at: 2,
+          event: { kind: "text", text: "part-2" },
+        },
+      ],
+      prompt: "Original prompt",
+      incomplete: false,
+      has_more: false,
+      source_has_more: false,
+      source: "stream",
+      after: 2,
+    }),
+  );
+  expect(reopened.result.current.events).toHaveLength(2);
+  reopened.unmount();
+
+  // Closing the owning main session clears only that session's subagent cache.
+  clearSubagentSessionCache("local", "other-session");
+  mocks.request.mockResolvedValueOnce({
+    kind: "subagent_history",
+    events: [],
+    prompt: "Original prompt",
+    incomplete: false,
+    has_more: false,
+    source_has_more: false,
+    source: "stream",
+    after: 2,
+  });
+  const stillCached = renderHook(() =>
+    useSubagentTranscript("local", "s", "fc-084", true, true, 20, 0, "srv-1"),
+  );
+  expect(stillCached.result.current.events).toHaveLength(2);
+  await act(async () => {});
+  stillCached.unmount();
+
+  clearSubagentSessionCache("local", "s");
+  mocks.request.mockResolvedValueOnce(reply("reloaded-from-start"));
+  const afterParentClose = renderHook(() =>
+    useSubagentTranscript("local", "s", "fc-084", true, true, 20, 0, "srv-1"),
+  );
+  expect(afterParentClose.result.current.events).toHaveLength(0);
+  expect(mocks.request).toHaveBeenLastCalledWith("local", {
+    method: "subagent_history",
+    session_id: "s",
+    task_id: "fc-084",
+    after: null,
+    source: null,
+  });
+  await act(async () => {});
+  expect(afterParentClose.result.current.events[0].event).toEqual({
+    kind: "text",
+    text: "reloaded-from-start",
+  });
+});
+
+it("reopens settled completed subagent tabs from memory without redundant network reads and invalidates on server restart", async () => {
+  mocks.request.mockResolvedValueOnce({
+    ...reply("done-summary"),
+    prompt: "Check repo",
+  });
+  const first = renderHook(() =>
+    useSubagentTranscript("local", "s", "done-1", true, false, 100, 0, "srv-1"),
+  );
+  await act(async () => {});
+  expect(mocks.request).toHaveBeenCalledTimes(1);
+  first.unmount();
+
+  mocks.request.mockClear();
+  const second = renderHook(() =>
+    useSubagentTranscript("local", "s", "done-1", true, false, 100, 0, "srv-1"),
+  );
+  expect(second.result.current.events[0].event).toEqual({
+    kind: "text",
+    text: "done-summary",
+  });
+  expect(second.result.current.prompt).toBe("Check repo");
+  expect(second.result.current.loading).toBe(false);
+  await act(async () => {});
+  expect(mocks.request).not.toHaveBeenCalled();
+
+  // Daemon restart (serverId change) drops stale cache and refetches from after: null.
+  mocks.request.mockResolvedValueOnce(reply("new-server-data"));
+  const afterRestart = renderHook(() =>
+    useSubagentTranscript("local", "s", "done-1", true, false, 100, 1, "srv-2"),
+  );
+  await act(async () => {});
+  expect(mocks.request).toHaveBeenCalledWith("local", {
+    method: "subagent_history",
+    session_id: "s",
+    task_id: "done-1",
+    after: null,
+    source: null,
+  });
+  expect(afterRestart.result.current.events[0].event).toEqual({
+    kind: "text",
+    text: "new-server-data",
+  });
+});
+
+it("bounds SubagentTranscriptCache entries by LRU count and byte budget", () => {
+  const cache = new SubagentTranscriptCache(2, 4096);
+  const makePage = (text: string) => ({
+    events: [
+      {
+        seq: 1,
+        session_id: "s",
+        at: 1,
+        event: { kind: "text" as const, text },
+      },
+    ],
+    prompt: null,
+    incomplete: false,
+    has_more: false,
+    source_has_more: false,
+    source: "stream",
+    after: 1,
+  });
+  cache.applyPage({
+    hostId: "local",
+    sessionId: "s",
+    taskId: "t1",
+    connectionVersion: 0,
+    response: makePage("one"),
+    settledCompleted: true,
+  });
+  cache.applyPage({
+    hostId: "local",
+    sessionId: "s",
+    taskId: "t2",
+    connectionVersion: 0,
+    response: makePage("two"),
+    settledCompleted: true,
+  });
+  expect(cache.get("local", "s", "t1")).toBeDefined();
+  cache.applyPage({
+    hostId: "local",
+    sessionId: "s",
+    taskId: "t3",
+    connectionVersion: 0,
+    response: makePage("three"),
+    settledCompleted: true,
+  });
+  expect(cache.get("local", "s", "t2")).toBeUndefined();
+  expect(cache.get("local", "s", "t1")).toBeDefined();
+  expect(cache.get("local", "s", "t3")).toBeDefined();
 });

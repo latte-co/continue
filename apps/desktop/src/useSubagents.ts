@@ -6,6 +6,7 @@ const empty = { tasks: [] as Subagent[], truncated: false };
 
 export interface SubagentsState {
   connectionVersion?: number;
+  serverId?: string;
   tasks: Subagent[];
   loading: boolean;
   error: string;
@@ -19,6 +20,7 @@ export function useSubagents(
   events: Event[],
   connectionVersion = 0,
   visible = false,
+  serverId?: string,
 ): SubagentsState {
   const [reloadVersion, setReloadVersion] = useState(0);
   const reload = () => setReloadVersion((value) => value + 1);
@@ -52,6 +54,7 @@ export function useSubagents(
   return {
     ...state,
     connectionVersion,
+    serverId,
     reload,
     tasks:
       connected && snapshot.confirmed
