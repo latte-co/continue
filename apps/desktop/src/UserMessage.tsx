@@ -1,5 +1,9 @@
 import { ImageGalleryBoundary } from "./ImageGallery";
-import { CopyButton } from "./MessageContent";
+import {
+  CopyButton,
+  UserMessageMarkdown,
+  hasUserMessageMarkdown,
+} from "./MessageContent";
 import { MessageTimestamp } from "./MessageTimestamp";
 import { useMemo } from "react";
 import { FileText, Folder } from "lucide-react";
@@ -28,6 +32,10 @@ export function UserMessage({
   active?: boolean;
 }) {
   const content = useMemo(() => userMessageContent(text), [text]);
+  const renderRich = useMemo(
+    () => hasUserMessageMarkdown(content.text),
+    [content.text],
+  );
   return (
     <ImageGalleryBoundary>
       <div className="user-message-group">
@@ -64,7 +72,14 @@ export function UserMessage({
             )}
           </div>
         )}
-        {content.text && <div className="user-message">{content.text}</div>}
+        {content.text &&
+          (renderRich ? (
+            <div className="user-message markdown user-message-markdown">
+              <UserMessageMarkdown text={content.text} />
+            </div>
+          ) : (
+            <div className="user-message">{content.text}</div>
+          ))}
         <div className="user-message-meta">
           <MessageTimestamp at={at} label="发送时间" />
           <CopyButton text={text} label="复制消息" iconOnly />

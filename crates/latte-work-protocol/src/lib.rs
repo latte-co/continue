@@ -808,6 +808,9 @@ pub enum Request {
     },
     Subagents {
         session_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        offset: Option<usize>,
     },
     SubagentTranscript {
         session_id: String,
@@ -1279,6 +1282,9 @@ pub enum Response {
     Subagents {
         tasks: Vec<Subagent>,
         truncated: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        next_offset: Option<usize>,
     },
     SubagentTranscript {
         events: Vec<Event>,

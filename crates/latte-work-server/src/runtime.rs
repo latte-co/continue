@@ -375,8 +375,7 @@ pub(crate) async fn submit_reserved(
         agents::cursor::validate_prompt(&turn.text)
             .map_err(|error| reject_send(&admission, &turn.request_id, error.to_string()))?;
     }
-    reconcile_close_for_continuation(&database, &runs, &session.id)?;
-    let control = control_for(database.clone(), runs, binary, session, path)?;
+    let control = control_for(database.clone(), runs, binary, session, path, true)?;
     let (reply, receive) = oneshot::channel();
     if let Err(error) = control.try_send(Control::Send {
         turn,
@@ -415,13 +414,11 @@ pub async fn queue_action(
         } => Duration::from_secs(20),
         _ => Duration::from_secs(10),
     };
-    if matches!(
+    let allow_continuation = matches!(
         &action,
         QueueAction::Dispatch { .. } | QueueAction::Resume { .. }
-    ) {
-        reconcile_close_for_continuation(&database, &runs, &session.id)?;
-    }
-    let control = control_for(database, runs, binary, session, path)?;
+    );
+    let control = control_for(database, runs, binary, session, path, allow_continuation)?;
     let (reply, receive) = oneshot::channel();
     control
         .try_send(Control::Queue { action, reply })
@@ -779,11 +776,11 @@ pub async fn refresh_titles(
     Ok(())
 }
 
-fn reconcile_close_for_continuation(
+fn can_continue_past_unconfirmed_close(
     database: &Database,
     runs: &Runs,
     session_id: &str,
-) -> Result<()> {
+) -> Result<bool> {
     let has_live_actor = runs
         .lock()
         .map_err(|_| anyhow::anyhow!("执行状态锁异常"))?
@@ -793,21 +790,14 @@ fn reconcile_close_for_continuation(
         || !agents::codex_jobs::registry()
             .scope_confirmed(&agents::codex_jobs::JobScope::session(session_id))
     {
-        return Ok(());
+        return Ok(false);
     }
     db(database, |s| {
         let current = s.session(session_id)?;
         let parent_archived = s
             .side_parent(session_id)?
             .is_some_and(|(parent, _)| s.session(&parent).is_ok_and(|p| p.archived));
-        if !current.archived
-            && !parent_archived
-            && !current.status.active()
-            && s.unconfirmed_agent_close(session_id)?.is_some()
-        {
-            s.clear_unconfirmed_agent_close(session_id)?;
-        }
-        Ok(())
+        Ok(!current.archived && !parent_archived && !current.status.active())
     })
 }
 
@@ -817,19 +807,24 @@ fn control_for(
     binary: String,
     session: Session,
     path: String,
+    allow_continuation: bool,
 ) -> Result<mpsc::Sender<Control>> {
-    if db(&database, |s| {
-        if let Some(reason) = s.unconfirmed_agent_close(&session.id)? {
-            bail!(reason);
-        }
+    let unconfirmed_reason = db(&database, |s| {
         if let Some((parent, _)) = s.side_parent(&session.id)?
             && s.session(&parent)?.archived
         {
             bail!("请先取消主会话归档，再继续侧边聊天");
         }
-        Ok(s.session(&session.id)?.archived)
-    })? {
-        bail!("请先取消归档再打开 Agent 会话或发送消息");
+        if s.session(&session.id)?.archived {
+            bail!("请先取消归档再打开 Agent 会话或发送消息");
+        }
+        s.unconfirmed_agent_close(&session.id)
+    })?;
+    if let Some(reason) = unconfirmed_reason
+        && !(allow_continuation
+            && can_continue_past_unconfirmed_close(&database, &runs, &session.id)?)
+    {
+        bail!(reason);
     }
     let mut map = runs.lock().map_err(|_| anyhow::anyhow!("执行状态锁异常"))?;
     if let Some(run) = map.get(&session.id) {
@@ -870,7 +865,7 @@ pub async fn open(
     path: String,
     config: LaunchConfig,
 ) -> Result<()> {
-    let control = control_for(database, runs, binary, session, path)?;
+    let control = control_for(database, runs, binary, session, path, false)?;
     let (reply, receive) = oneshot::channel();
     control
         .try_send(Control::Open { config, reply })
@@ -900,8 +895,20 @@ pub async fn archive(
         }
         for child in children {
             close(database, runs, &child, true).await?;
+            db(database, |s| {
+                if let Some(reason) = s.unconfirmed_background_write(&child)? {
+                    bail!(reason);
+                }
+                Ok(())
+            })?;
         }
         close(database, runs, id, false).await?;
+        db(database, |s| {
+            if let Some(reason) = s.unconfirmed_background_write(id)? {
+                bail!(reason);
+            }
+            Ok(())
+        })?;
     }
     db(database, |s| s.archive_session(id, archived))
 }
@@ -1357,6 +1364,7 @@ struct Process {
     /// into its recorded directory while `path` stays at the project root.
     agent_cwd: String,
     turn_active: bool,
+    turn_ever_started: bool,
     active_request_id: Option<String>,
     /// The main turn can settle while a child still needs input.
     settled_turn: Option<Outcome>,
@@ -1630,6 +1638,7 @@ impl Process {
             path: path.into(),
             agent_cwd: agent_cwd.into(),
             turn_active: false,
+            turn_ever_started: false,
             active_request_id: None,
             settled_turn: None,
             background_at_start: false,
@@ -1875,9 +1884,13 @@ impl Process {
             if !self.turn_active {
                 self.cancel_prediction().await;
             }
+            let unconfirmed_bg = db(database, |s| {
+                Ok(s.unconfirmed_background_write(id)?.is_some())
+            })?;
             self.turn_active = true;
+            self.turn_ever_started = true;
             self.settled_turn = None;
-            self.background_at_start = self.adapter.has_background_work();
+            self.background_at_start = self.adapter.has_background_work() || unconfirmed_bg;
             self.turn_deadline = tokio::time::Instant::now() + TURN_LIMIT;
         }
         if actions.iter().any(|a| matches!(a, Action::Interrupted))
@@ -2120,8 +2133,8 @@ impl Process {
     async fn close_confirmed(&mut self, database: &Database, id: &str) -> Result<()> {
         // Even a prepared/retired PerTurn actor can own detached auxiliary jobs.
         self.begin_close(database, id)?;
-        let confirmed = self.close_transport(true, true).await;
-        finish_native_close(database, id, confirmed)
+        let (group_confirmed, drain_confirmed) = self.close_transport(true, true).await;
+        finish_native_close(database, id, group_confirmed && drain_confirmed)
     }
     async fn close_after_stop_or_failure(
         &mut self,
@@ -2130,8 +2143,18 @@ impl Process {
         try_graceful_end: bool,
     ) -> Result<()> {
         self.begin_close(database, id)?;
-        let confirmed = self.close_transport(false, try_graceful_end).await;
-        finish_native_close(database, id, confirmed)
+        let (group_confirmed, drain_confirmed) =
+            self.close_transport(false, try_graceful_end).await;
+        if !group_confirmed {
+            bail!(CLOSE_PENDING);
+        }
+        if drain_confirmed {
+            db(database, |s| s.clear_unconfirmed_agent_close(id))
+        } else {
+            db(database, |s| {
+                s.promote_unconfirmed_close_to_background_write(id)
+            })
+        }
     }
     async fn retire_per_turn(&mut self, database: &Database, id: &str) -> Result<()> {
         self.begin_close(database, id)?;
@@ -2150,7 +2173,7 @@ impl Process {
         &mut self,
         require_native_drain: bool,
         try_graceful_end: bool,
-    ) -> bool {
+    ) -> (bool, bool) {
         let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
         self.cancel_prediction().await;
         self.cancel_title().await;
@@ -2170,12 +2193,17 @@ impl Process {
                 .await
         };
         let Some(transport) = &mut self.transport else {
-            return tokio::time::timeout_at(deadline, auxiliary)
+            let aux_confirmed = tokio::time::timeout_at(deadline, auxiliary)
                 .await
                 .unwrap_or(false);
+            return (aux_confirmed, aux_confirmed);
         };
+        let needs_drain_evidence = self.adapter.requires_close_drain()
+            && (require_native_drain
+                || self.turn_ever_started
+                || self.adapter.has_background_work());
         let requires_drain = require_native_drain && self.adapter.requires_close_drain();
-        let background_confirmed = if requires_drain {
+        let drain_confirmed = if requires_drain {
             matches!(
                 tokio::time::timeout(
                     Duration::from_secs(3),
@@ -2184,7 +2212,16 @@ impl Process {
                 .await,
                 Ok(Ok(true))
             )
-        } else {
+        } else if try_graceful_end && needs_drain_evidence {
+            matches!(
+                tokio::time::timeout(
+                    Duration::from_millis(1200),
+                    transport.drain_native_close(self.adapter.as_mut()),
+                )
+                .await,
+                Ok(Ok(true))
+            )
+        } else if !needs_drain_evidence {
             if try_graceful_end
                 && let Ok(Some(bytes)) = self.adapter.close_request()
                 && let Some(input) = transport.input.as_mut()
@@ -2205,13 +2242,15 @@ impl Process {
                 .await;
             }
             true
+        } else {
+            false
         };
         let adapter = self.adapter.as_mut();
         let per_turn = adapter.transport_lifetime() == agents::TransportLifetime::PerTurn;
         let confirmed = transport
             .terminate_with_auxiliary(
                 per_turn || !require_native_drain,
-                requires_drain && background_confirmed,
+                requires_drain && drain_confirmed,
                 move |status| adapter.close_exit_confirmed(status),
                 deadline,
                 auxiliary,
@@ -2221,7 +2260,7 @@ impl Process {
             self.transport = None;
             self.adapter.transport_closed();
         }
-        confirmed && background_confirmed
+        (confirmed, drain_confirmed)
     }
 }
 async fn close_group(
@@ -2302,6 +2341,10 @@ async fn finish_turn(
     interrupted: bool,
     background_pending: bool,
 ) -> Result<()> {
+    let background_pending = background_pending
+        || db(database, |s| {
+            Ok(s.unconfirmed_background_write(id)?.is_some())
+        })?;
     if let Some((request_id, before)) = db(database, |s| s.pending_turn(id))? {
         let after = crate::task_changes::Snapshot::capture_stored(
             std::path::Path::new(path),
@@ -2436,8 +2479,9 @@ async fn accept_turn(
         }
         closed?;
     }
+    let promote_close = process.is_none();
     let Some(source_user_seq) = db(database, |s| {
-        s.begin_with_source(
+        let seq = s.begin_with_source(
             &session.id,
             &turn.request_id,
             &turn.text,
@@ -2445,7 +2489,11 @@ async fn accept_turn(
             config.effort,
             turn.fingerprint.as_deref(),
             config.permission_mode.as_deref(),
-        )
+        )?;
+        if seq.is_some() && promote_close {
+            s.promote_unconfirmed_close_to_background_write(&session.id)?;
+        }
+        Ok(seq)
     })?
     else {
         return Ok(false);
@@ -2507,6 +2555,7 @@ async fn accept_turn(
         }
         let p = process.as_mut().context("Agent process missing")?;
         p.turn_active = true;
+        p.turn_ever_started = true;
         p.active_request_id = Some(turn.request_id.clone());
         if !turn.text.trim_start().starts_with('/')
             && db(database, |s| Ok(s.side_parent(&session.id)?.is_none()))?
@@ -2518,8 +2567,11 @@ async fn accept_turn(
                 p.config.redactor(),
             );
         }
+        let unconfirmed_bg = db(database, |s| {
+            Ok(s.unconfirmed_background_write(&session.id)?.is_some())
+        })?;
         p.settled_turn = None;
-        p.background_at_start = p.adapter.has_background_work();
+        p.background_at_start = p.adapter.has_background_work() || unconfirmed_bg;
         p.turn_deadline = tokio::time::Instant::now() + TURN_LIMIT;
         let notice = if let Some(provider) = &p.config.provider {
             Some(format!(
@@ -2630,7 +2682,14 @@ async fn receive_turn(
             ));
         }
         if busy || !queued.is_empty() {
-            if let Err(error) = db(database, |d| d.enqueue(&session.id, &turn)) {
+            let promote_close = process.is_none();
+            if let Err(error) = db(database, |d| {
+                d.enqueue(&session.id, &turn)?;
+                if promote_close {
+                    d.promote_unconfirmed_close_to_background_write(&session.id)?;
+                }
+                Ok(())
+            }) {
                 return Err(
                     if error.is::<crate::message_queue::QueueCapacityExceeded>() {
                         reject_send(admission, &turn.request_id, error.to_string())
@@ -2990,8 +3049,12 @@ async fn actor(
                             if !p.host_prepared() || p.stopping || p.interrupt_ack_pending { bail!("Agent 正在准备或停止，请稍后重试"); }
                             if p.turn_active && !same_config(&p.config,&config) { bail!("立即发送需沿用当前 Agent 的执行配置，请编辑后重新发送"); }
                         }
+                        let promote_close = process.is_none();
                         db(&database, |d| {
                             let (entry,fingerprint) = d.queued(&session.id)?.into_iter().find(|(e,_)|e.request_id==request_id && e.revision==revision).context("消息已开始执行、移除或更新，请刷新队列")?;
+                            if promote_close {
+                                d.promote_unconfirmed_close_to_background_write(&session.id)?;
+                            }
                             Ok(SendTurn { request_id: entry.request_id, text: entry.text, model: entry.model, fingerprint, config })
                         })
                     })();
@@ -3081,6 +3144,9 @@ async fn actor(
                             QueueAction::Resume {configs} => {
                                 let entries=d.queued(&session.id)?;
                                 if entries.len()!=configs.len() || entries.iter().any(|(e,_)|!configs.contains_key(&e.request_id)) {bail!("队列已变化，请刷新后继续");}
+                                if !entries.is_empty() && process.is_none() {
+                                    d.promote_unconfirmed_close_to_background_write(&session.id)?;
+                                }
                                 queued_configs=configs;d.pause_queue(&session.id,None)?;
                             }
                         }
@@ -3342,10 +3408,14 @@ async fn actor(
             {
                 eprintln!("cannot freeze failed turn: {error}");
             }
+            let mut recovery = recovery;
             let close_pending = db(&database, |s| s.unconfirmed_agent_close(&session.id))
                 .is_ok_and(|pending| pending.is_some());
+            let background_write_pending =
+                db(&database, |s| s.unconfirmed_background_write(&session.id))
+                    .is_ok_and(|pending| pending.is_some());
             if was_stopping && !close_pending {
-                if let Err(e) = db(&database, |s| {
+                match db(&database, |s| {
                     s.end_subagents(&session.id, latte_work_protocol::SubagentStatus::Unknown)?;
                     s.state(
                         &session.id,
@@ -3353,10 +3423,18 @@ async fn actor(
                         Some("已停止；已执行的文件改动不会撤销。".into()),
                     )
                 }) {
-                    eprintln!("cannot persist stopped state: {e}");
-                }
-                if let Some(reply) = stop_reply.take() {
-                    let _ = reply.send(Ok(()));
+                    Ok(()) => {
+                        if let Some(reply) = stop_reply.take() {
+                            let _ = reply.send(Ok(()));
+                        }
+                    }
+                    Err(e) => {
+                        eprintln!("cannot persist stopped state: {e}");
+                        recovery = None;
+                        if let Some(reply) = stop_reply.take() {
+                            let _ = reply.send(Err(format!("停止状态保存失败：{e}")));
+                        }
+                    }
                 }
             } else {
                 if let Some(reply) = stop_reply.take() {
@@ -3377,6 +3455,7 @@ async fn actor(
             }
             if let Some(config) = recovery
                 && !close_pending
+                && !background_write_pending
             {
                 let restore = async {
                     let current = db(&database, |s| s.session(&session.id))?;
@@ -3403,11 +3482,13 @@ async fn actor(
         if db(&database, |s| s.unconfirmed_agent_close(&session.id))
             .is_ok_and(|pending| pending.is_some())
         {
-            let _ = db(&database, |s| {
-                s.pause_queue(&session.id, Some(CLOSE_PENDING))?;
-                s.end_subagents(&session.id, latte_work_protocol::SubagentStatus::Unknown)?;
-                s.state(&session.id, Status::Unknown, Some(CLOSE_PENDING.into()))
-            });
+            if process.is_some() || previous_status.as_ref().is_some_and(Status::active) {
+                let _ = db(&database, |s| {
+                    s.pause_queue(&session.id, Some(CLOSE_PENDING))?;
+                    s.end_subagents(&session.id, latte_work_protocol::SubagentStatus::Unknown)?;
+                    s.state(&session.id, Status::Unknown, Some(CLOSE_PENDING.into()))
+                });
+            }
             for reply in opening.drain(..) {
                 let _ = reply.send(Err(CLOSE_PENDING.into()));
             }
@@ -4626,7 +4707,8 @@ mod tests {
                 runs.clone(),
                 "must-not-launch".into(),
                 session,
-                dir.path().to_string_lossy().into_owned()
+                dir.path().to_string_lossy().into_owned(),
+                false,
             )
             .is_err()
         );

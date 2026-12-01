@@ -1618,7 +1618,6 @@ export function useWorkbench() {
                 s.id === target.id
                   ? {
                       ...s,
-                      agent_close_pending: undefined,
                       ...(admission.kind === "accepted" && !admission.duplicate
                         ? { status: "running", model, effort, permission_mode }
                         : {}),
@@ -1638,7 +1637,6 @@ export function useWorkbench() {
           s.id === target.id
             ? {
                 ...s,
-                agent_close_pending: undefined,
                 ...(admission.kind === "accepted" && !admission.duplicate
                   ? { status: "running", model, effort, permission_mode }
                   : {}),

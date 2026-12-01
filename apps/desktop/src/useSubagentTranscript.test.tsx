@@ -5,6 +5,7 @@ import { useSubagentTranscript } from "./useSubagentTranscript";
 import {
   clearAllSubagentTranscriptCache,
   clearSubagentSessionCache,
+  subagentTranscriptCache,
   SubagentTranscriptCache,
 } from "./subagentTranscriptCache";
 const mocks = vi.hoisted(() => ({ request: vi.fn() }));
@@ -458,4 +459,67 @@ it("bounds SubagentTranscriptCache entries by LRU count and byte budget", () => 
   expect(cache.get("local", "s", "t2")).toBeUndefined();
   expect(cache.get("local", "s", "t1")).toBeDefined();
   expect(cache.get("local", "s", "t3")).toBeDefined();
+});
+
+it("retains an independent pagination cursor across 160 pages exceeding cache budget without resetting after to null", async () => {
+  subagentTranscriptCache.setMaxSizeForTests(4096);
+  const totalPages = 160;
+  const seenCursors: Array<number | null> = [];
+  mocks.request.mockImplementation(
+    async (_host: string, payload: { after: number | null }) => {
+      seenCursors.push(payload.after);
+      const nextSeq = (payload.after ?? 0) + 1;
+      return {
+        kind: "subagent_history",
+        source: "native",
+        after: nextSeq,
+        events: [
+          {
+            seq: nextSeq,
+            session_id: "s",
+            at: nextSeq,
+            event: {
+              kind: "text",
+              text: `page-${nextSeq}-${"x".repeat(120)}`,
+            },
+          },
+        ],
+        has_more: nextSeq < totalPages,
+        source_has_more: false,
+        incomplete: false,
+      };
+    },
+  );
+
+  const hook = renderHook(() =>
+    useSubagentTranscript(
+      "local",
+      "s",
+      "huge-subagent",
+      true,
+      false,
+      1,
+      0,
+      "srv-1",
+    ),
+  );
+
+  for (let i = 0; i < totalPages + 2; i++) {
+    await act(async () => {});
+    if (
+      !hook.result.current.readingMore &&
+      hook.result.current.page >= totalPages
+    ) {
+      break;
+    }
+  }
+
+  expect(seenCursors).toHaveLength(totalPages);
+  expect(seenCursors[0]).toBeNull();
+  for (let idx = 1; idx < totalPages; idx++) {
+    expect(seenCursors[idx]).toBe(idx);
+  }
+  expect(hook.result.current.readingMore).toBe(false);
+  expect(hook.result.current.truncatedEvents).toBeGreaterThan(0);
+  expect(hook.result.current.events.at(-1)?.seq).toBe(totalPages);
 });

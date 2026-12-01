@@ -8,6 +8,8 @@ import {
 } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
 import { formatSubagentDuration, SubagentsPanel } from "./SubagentsPanel";
+import { StatusCenter } from "./StatusCenter";
+import { request } from "./api";
 import {
   clearAllSubagentTranscriptCache,
   clearSubagentSessionCache,
@@ -358,4 +360,60 @@ it("restores subagent reading scroll position across tab close/reopen and clears
     />,
   );
   expect(screen.queryByRole("button", { name: "回到最新" })).toBeNull();
+});
+
+it("keeps a manually dismissed subagent read error dismissed across 650ms live polling cycles", async () => {
+  vi.useFakeTimers();
+  const mockRequest = vi.mocked(request);
+  mockRequest.mockRejectedValue(new Error("read failed"));
+  try {
+    const state = {
+      tasks: [task("running-child", "running")],
+      loading: false,
+      error: "",
+      truncated: false,
+    };
+    render(
+      <>
+        <StatusCenter />
+        <SubagentsPanel
+          state={state}
+          taskId="running-child"
+          hostId="local"
+          sessionId="s-poll"
+          active
+        />
+      </>,
+    );
+    await act(async () => {});
+    expect(screen.getByRole("button", { name: "状态提示（1）" })).toBeTruthy();
+
+    fireEvent.click(screen.getByRole("button", { name: "状态提示（1）" }));
+    fireEvent.click(
+      screen.getByRole("button", {
+        name: "清除 running-child 的过程无法读取",
+      }),
+    );
+    expect(screen.getByRole("button", { name: "状态提示" })).toBeTruthy();
+
+    const callsBeforePoll = mockRequest.mock.calls.length;
+    for (let cycle = 0; cycle < 3; cycle++) {
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(700);
+      });
+      expect(screen.getByRole("button", { name: "状态提示" })).toBeTruthy();
+    }
+    expect(mockRequest.mock.calls.length).toBeGreaterThan(callsBeforePoll);
+  } finally {
+    mockRequest.mockImplementation(async () => ({
+      kind: "subagent_history",
+      events: [],
+      incomplete: false,
+      has_more: false,
+      source_has_more: false,
+      source: "stream",
+      after: null,
+    }));
+    vi.useRealTimers();
+  }
 });

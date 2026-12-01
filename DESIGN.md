@@ -554,6 +554,9 @@ var(--color-border)`) `.activity-well` containers:
     - **Inline `@` Reference Chips (`.composer-inline-reference`)**: Atomic
       file/directory/image chips interleaved seamlessly with prose and Markdown
       blocks.
+- **Sent User Message Lightweight Markdown (`UserMessage` + `UserMessageMarkdown`)**:
+  - Plain-text prompts render directly inside `.user-message` without extra DOM wrappers; prompts containing Markdown links, bare `http(s)` URLs, inline/fenced code, emphasis, lists, blockquotes, or GFM tables render via `.user-message-markdown` while preserving single-newline (`\n`) soft breaks and exact raw-text copy via `CopyButton`.
+  - Web links (`[label](https://...)` and bare `https://...` autolinks, including URLs adjacent to Chinese fullwidth punctuation) render as interactive `<WebLink className="user-message-link">` pills (`Globe` icon + single-line `text-overflow: ellipsis` `.user-message-link-label` matching `.composer-link-pill` + full URL tooltip and right-click `LinkMenu`).
 - **Ultra-Compact `28px` `@` Reference & `/` Command Menus (`.composer-menu`)**:
   - **High-Density Chrome-Free List**: `10px` elevated popover (`padding: 4px`,
     `gap: 1px`, zero horizontal row dividers, zero redundant top title bar or
@@ -571,3 +574,26 @@ var(--color-border)`) `.activity-well` containers:
     - `Enter`: Immediately selects and attaches the highlighted file, directory
       chip, or slash command.
     - `Escape`: Dismisses the menu while preserving typed text.
+
+### Interactive Diagram Whiteboard (`DiagramWhiteboard`, `asciiDiagram`, `mermaidDiagram`)
+
+- **Dual-Engine Diagram Recognition in `MessageContent`**:
+  - **2D Box-Drawing Architecture Diagrams (`ascii`)**: Automatically detects
+    closed Unicode/ASCII 2D boxes and multi-line connector-arrow topologies in
+    unlabeled/`text`/`ascii` code blocks (while leaving directory `tree` outputs,
+    Markdown pipe tables, and typed source code as plain `<CodeBlock>`), mapping
+    East Asian wide code points to 2 columns and normalizing CJK width-drifted
+    right borders into rounded vector cards, double-line buses, arrowheads, and
+    `[Node]` chips.
+  - **Lazy Theme-Synced `mermaid` Diagrams**: Splits `mermaid` into an on-demand
+    async chunk, enforces `securityLevel: "strict"` + pure SVG `<text>`
+    (`htmlLabels: false`) + DOM SVG sanitization, and re-renders live on
+    `latte-work:appearance` theme switches.
+- **Shadow-Isolated Dot-Grid Canvas & Fullscreen Lightbox**:
+  - Mounts rendered SVGs inside an open `ShadowRoot` while keeping `<pre hidden>`
+    in the light DOM so CSS `<style>` rules stay isolated and `annotations.ts`
+    character-offset prose ranges remain 100% invariant across `画板 | 源码`
+    toggles, zooming, panning, and async Mermaid streaming.
+  - Supports pointer drag-to-pan, cursor-anchored `Cmd/Ctrl + Wheel` (or trackpad
+    pinch) zoom, floating `- / % / + / 适应视图 / 全屏预览` HUD controls, and a
+    focus-trapped fullscreen `<Modal>` preview.

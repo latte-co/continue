@@ -28,10 +28,12 @@ import {
   Eye,
   FileText,
   FolderOpen,
+  Globe,
   Save,
 } from "lucide-react";
 import { invoke } from "@tauri-apps/api/core";
 import { message } from "./api";
+import { hasRichComposerMarkdown } from "./composerMarkdown";
 import {
   classifyInlineCode,
   classifyLinkHref,
@@ -40,6 +42,7 @@ import {
 } from "./inlineReferences";
 import { InlineRefMenu, type InlineRefMenuItem } from "./InlineRefMenu";
 import { InlineRefTooltip } from "./InlineRefTooltip";
+import { DiagramWhiteboard, detectDiagramKind } from "./DiagramWhiteboard";
 import { MarkdownImage, markdownImageTarget } from "./MessageImage";
 import { MessageActionsContext, type MessageActions } from "./messageActions";
 import type { SourceData } from "./sourceLoader";
@@ -80,10 +83,22 @@ function CodeBlock({ children }: { children?: ReactNode }) {
   const props = code?.props as
     { className?: string; children?: ReactNode } | undefined;
   const raw = codeText(props?.children).replace(/\n$/, "");
+  const language = props?.className?.replace("language-", "");
+  const diagramKind = detectDiagramKind(raw, language);
+  if (diagramKind) {
+    return (
+      <DiagramWhiteboard
+        kind={diagramKind}
+        raw={raw}
+        codeClassName={props?.className}
+        copyAction={<CopyButton label="复制代码" text={raw} />}
+      />
+    );
+  }
   return (
     <div className="code-block">
       <div className="code-block-heading">
-        <span>{props?.className?.replace("language-", "") || "代码"}</span>
+        <span>{language || "代码"}</span>
         <CopyButton label="复制代码" text={raw} />
       </div>
       <pre>
@@ -423,6 +438,22 @@ function InlineCodeRef({ children }: { children?: ReactNode }) {
     </code>
   );
 }
+function containsLocalMarkdownImage(
+  element: NonNullable<ExtraProps["node"]>,
+): boolean {
+  return (
+    (element.tagName === "img" &&
+      markdownImageTarget(
+        typeof element.properties.src === "string"
+          ? element.properties.src
+          : undefined,
+      ).kind === "local") ||
+    element.children.some(
+      (child) => child.type === "element" && containsLocalMarkdownImage(child),
+    )
+  );
+}
+
 /**
  * Markdown link targets: http(s) keep browser semantics; local path targets
  * open in the workspace file tab and carry the same context menu as reference
@@ -440,17 +471,7 @@ function MarkdownLink({
   const [point, setPoint] = useState<{ x: number; y: number } | null>(null);
   // A local image is itself an interactive preview. Keep it outside the
   // destination control (including images nested in emphasis/strong markup).
-  const containsImage = (element: NonNullable<ExtraProps["node"]>): boolean =>
-    (element.tagName === "img" &&
-      markdownImageTarget(
-        typeof element.properties.src === "string"
-          ? element.properties.src
-          : undefined,
-      ).kind === "local") ||
-    element.children.some(
-      (child) => child.type === "element" && containsImage(child),
-    );
-  if (node && containsImage(node))
+  if (node && containsLocalMarkdownImage(node))
     return (
       <span className="markdown-linked-image">
         {children}
@@ -492,6 +513,41 @@ function MarkdownLink({
     </>
   );
 }
+
+function UserMarkdownLink(
+  props: {
+    href?: string;
+    children?: ReactNode;
+  } & ExtraProps,
+) {
+  const { href, children, node } = props;
+  if (href && webLink(href) && !(node && containsLocalMarkdownImage(node))) {
+    return (
+      <WebLink href={href} className="user-message-link">
+        <Globe size={13.5} aria-hidden="true" />
+        <span className="user-message-link-label">{children}</span>
+      </WebLink>
+    );
+  }
+  return <MarkdownLink {...props} />;
+}
+
+function UserCodeBlock({ children }: { children?: ReactNode }) {
+  const code = Children.toArray(children).find(isValidElement);
+  const props = code?.props as
+    { className?: string; children?: ReactNode } | undefined;
+  const raw = codeText(props?.children).replace(/\n$/, "");
+  const language = props?.className?.replace("language-", "");
+  return (
+    <pre
+      className="user-message-codeblock"
+      data-language={language || undefined}
+    >
+      <code className={props?.className}>{raw}</code>
+    </pre>
+  );
+}
+
 /**
  * The default transform blanks file:// targets before custom components run,
  * which would make the local-path branch unreachable. Pass them through for
@@ -505,7 +561,186 @@ function preserveLocalTargets(url: string): string {
 interface MdastNode {
   type: string;
   value?: string;
+  url?: string;
   children?: MdastNode[];
+  position?: {
+    start?: { offset?: number };
+    end?: { offset?: number };
+  };
+}
+
+const BARE_URL_STOP_RE =
+  /[\s<>"'`\u3000-\u303f\uff01-\uff0f\uff1a-\uff20\uff3b-\uff40\uff5b-\uff65\u2014\u2018-\u201f\u2026]/;
+const BARE_URL_SCAN_RE =
+  /https?:\/\/[^\s<>"'`\u3000-\u303f\uff01-\uff0f\uff1a-\uff20\uff3b-\uff40\uff5b-\uff65\u2014\u2018-\u201f\u2026]+/gi;
+const USER_BARE_URL_TEST_RE = /https?:\/\/[^\s<>]+/i;
+const USER_ANY_MD_LINK_RE = /\[([^\]\n]+)\]\(([^)\s]+)\)/;
+const USER_UNDERSCORE_BOLD_RE = /__([^\n_]+)__/;
+const USER_UNDERSCORE_ITALIC_RE =
+  /(?:^|[^\w_])_([^\s_][^_\n]*?[^\s_]|[^\s_])_(?!_)/;
+
+export function hasUserMessageMarkdown(text: string): boolean {
+  if (!text) return false;
+  if (hasRichComposerMarkdown(text)) return true;
+  if (USER_BARE_URL_TEST_RE.test(text)) return true;
+  if (USER_ANY_MD_LINK_RE.test(text)) return true;
+  if (USER_UNDERSCORE_BOLD_RE.test(text)) return true;
+  if (USER_UNDERSCORE_ITALIC_RE.test(text)) return true;
+  return false;
+}
+
+function countChar(text: string, target: string): number {
+  let count = 0;
+  for (let i = 0; i < text.length; i++) {
+    if (text[i] === target) count++;
+  }
+  return count;
+}
+
+function trimBareWebUrl(candidate: string): string {
+  const stopMatch = BARE_URL_STOP_RE.exec(candidate);
+  let trimmed = stopMatch ? candidate.slice(0, stopMatch.index) : candidate;
+  while (trimmed.length > 0) {
+    const last = trimmed[trimmed.length - 1];
+    if (last && ".,:;!?".includes(last)) {
+      trimmed = trimmed.slice(0, -1);
+      continue;
+    }
+    if (last === ")" && countChar(trimmed, ")") > countChar(trimmed, "(")) {
+      trimmed = trimmed.slice(0, -1);
+      continue;
+    }
+    if (last === "]" && countChar(trimmed, "]") > countChar(trimmed, "[")) {
+      trimmed = trimmed.slice(0, -1);
+      continue;
+    }
+    break;
+  }
+  return trimmed;
+}
+
+function splitSoftBreaks(value: string): MdastNode[] {
+  if (!value.includes("\n")) return [{ type: "text", value }];
+  const parts = value.split("\n");
+  const nodes: MdastNode[] = [];
+  for (let i = 0; i < parts.length; i++) {
+    if (i > 0) nodes.push({ type: "break" });
+    if (parts[i].length > 0) nodes.push({ type: "text", value: parts[i] });
+  }
+  return nodes;
+}
+
+function splitBareUrlsAndBreaks(value: string): MdastNode[] {
+  BARE_URL_SCAN_RE.lastIndex = 0;
+  let match = BARE_URL_SCAN_RE.exec(value);
+  if (!match) return splitSoftBreaks(value);
+  const nodes: MdastNode[] = [];
+  let cursor = 0;
+  while (match) {
+    const start = match.index;
+    const cleanUrl = trimBareWebUrl(match[0]);
+    if (cleanUrl && webLink(cleanUrl)) {
+      if (start > cursor) {
+        nodes.push(...splitSoftBreaks(value.slice(cursor, start)));
+      }
+      nodes.push({
+        type: "link",
+        url: cleanUrl,
+        children: [{ type: "text", value: cleanUrl }],
+      });
+      cursor = start + cleanUrl.length;
+      BARE_URL_SCAN_RE.lastIndex = cursor;
+    }
+    match = BARE_URL_SCAN_RE.exec(value);
+  }
+  if (cursor < value.length) {
+    nodes.push(...splitSoftBreaks(value.slice(cursor)));
+  }
+  return nodes.length > 0 ? nodes : splitSoftBreaks(value);
+}
+
+function normalizeUserLinksAndBreaks(
+  node: MdastNode,
+  sourceText: string,
+  insideLink = false,
+) {
+  if (!Array.isArray(node.children)) return;
+  for (let i = 0; i < node.children.length; i++) {
+    const child = node.children[i];
+    if (!insideLink && child.type === "link" && child.children?.length === 1) {
+      const startOffset = child.position?.start?.offset;
+      const firstChar =
+        typeof startOffset === "number" ? sourceText[startOffset] : undefined;
+      const labelNode = child.children[0];
+      if (
+        firstChar !== "[" &&
+        firstChar !== "<" &&
+        labelNode.type === "text" &&
+        typeof labelNode.value === "string" &&
+        /^https?:\/\//i.test(labelNode.value)
+      ) {
+        const rawDisplay = labelNode.value;
+        const cleanUrl = trimBareWebUrl(rawDisplay);
+        if (cleanUrl.length < rawDisplay.length) {
+          const remainder = rawDisplay.slice(cleanUrl.length);
+          const trailingNodes = splitBareUrlsAndBreaks(remainder);
+          if (cleanUrl && webLink(cleanUrl)) {
+            const cleanedLink: MdastNode = {
+              type: "link",
+              url: cleanUrl,
+              children: [{ type: "text", value: cleanUrl }],
+            };
+            node.children.splice(i, 1, cleanedLink, ...trailingNodes);
+            i += trailingNodes.length;
+          } else {
+            const fallbackNodes = splitSoftBreaks(rawDisplay);
+            node.children.splice(i, 1, ...fallbackNodes);
+            i += fallbackNodes.length - 1;
+          }
+          continue;
+        }
+      }
+    }
+    if (
+      !insideLink &&
+      child.type === "text" &&
+      typeof child.value === "string"
+    ) {
+      const replaced = splitBareUrlsAndBreaks(child.value);
+      if (
+        replaced.length !== 1 ||
+        replaced[0].type !== "text" ||
+        replaced[0].value !== child.value
+      ) {
+        node.children.splice(i, 1, ...replaced);
+        i += replaced.length - 1;
+      }
+      continue;
+    }
+    if (
+      insideLink &&
+      child.type === "text" &&
+      typeof child.value === "string"
+    ) {
+      if (child.value.includes("\n")) {
+        const replaced = splitSoftBreaks(child.value);
+        node.children.splice(i, 1, ...replaced);
+        i += replaced.length - 1;
+      }
+      continue;
+    }
+    normalizeUserLinksAndBreaks(
+      child,
+      sourceText,
+      insideLink || child.type === "link",
+    );
+  }
+}
+
+function createRemarkUserLinksAndBreaks(sourceText: string) {
+  return () => (tree: MdastNode) => {
+    normalizeUserLinksAndBreaks(tree, sourceText);
+  };
 }
 
 const BR_TAG_ONLY_RE = /^(?:<br\s*\/?>\s*)+$/i;
@@ -789,6 +1024,30 @@ export function MessageContent({ text }: { text: string }) {
         {text}
       </ReactMarkdown>
     </ImageGalleryBoundary>
+  );
+}
+
+export function UserMessageMarkdown({ text }: { text: string }) {
+  return (
+    <ReactMarkdown
+      remarkPlugins={[
+        remarkGfm,
+        remarkBreakTags,
+        createRemarkUserLinksAndBreaks(text),
+      ]}
+      urlTransform={preserveLocalTargets}
+      components={{
+        pre: UserCodeBlock,
+        a: UserMarkdownLink,
+        code: InlineCodeRef,
+        img: MarkdownImage,
+        table: MarkdownTable,
+        th: MarkdownTableHeaderCell,
+        td: MarkdownTableCell,
+      }}
+    >
+      {text}
+    </ReactMarkdown>
   );
 }
 export function MessageActionsProvider({

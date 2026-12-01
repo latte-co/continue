@@ -183,6 +183,7 @@ export function SubagentsPanel({
             title: `${selected.title} 的过程无法读取`,
             error: transcript.error,
             pending: transcript.loading,
+            retryToken: transcript.retryCount,
             action: { label: "重试", run: transcript.reload },
           },
         ]
@@ -246,6 +247,7 @@ export function SubagentsPanel({
                     elapsed={age(selected)}
                     incomplete={transcript.incomplete}
                     readingMore={transcript.readingMore}
+                    truncatedEvents={transcript.truncatedEvents}
                   />
                 ) : selected.summary ? (
                   <article className="markdown subagent-result">
@@ -394,7 +396,9 @@ export function SubagentsPanel({
           ),
       )}
       {state.truncated && (
-        <p className="subagent-empty">仅显示最近 128 项，运行中任务优先。</p>
+        <p className="subagent-empty">
+          远端服务仅返回部分子智能体记录，运行中任务优先。
+        </p>
       )}
     </div>
   );

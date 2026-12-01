@@ -134,3 +134,51 @@ it("queues event refreshes behind a slow snapshot, and fences old connection sna
   expect(hook.result.current.tasks).toEqual([task]);
   expect(mocks.request).toHaveBeenCalledTimes(2);
 });
+
+it("aggregates all subagent pages beyond 128 items via next_offset without sending offset on the first page", async () => {
+  const page1 = Array.from({ length: 512 }, (_, i) => ({
+    ...task,
+    id: `child-${i}`,
+    native_id: `child-${i}`,
+    status: i < 5 ? ("running" as const) : ("completed" as const),
+  }));
+  const page2 = [
+    // Duplicate boundary item updated to completed must keep its original rank and update status
+    { ...page1[511], summary: "updated" },
+    ...Array.from({ length: 88 }, (_, i) => ({
+      ...task,
+      id: `child-${512 + i}`,
+      native_id: `child-${512 + i}`,
+      status: "completed" as const,
+    })),
+  ];
+  mocks.request
+    .mockResolvedValueOnce({
+      kind: "subagents",
+      tasks: page1,
+      truncated: false,
+      next_offset: 512,
+    })
+    .mockResolvedValueOnce({
+      kind: "subagents",
+      tasks: page2,
+      truncated: false,
+      next_offset: null,
+    });
+
+  const hook = renderHook(() => useSubagents("local", "s-600", true, []));
+  await act(async () => {});
+
+  expect(mocks.request).toHaveBeenNthCalledWith(1, "local", {
+    method: "subagents",
+    session_id: "s-600",
+  });
+  expect(mocks.request).toHaveBeenNthCalledWith(2, "local", {
+    method: "subagents",
+    session_id: "s-600",
+    offset: 512,
+  });
+  expect(hook.result.current.tasks).toHaveLength(600);
+  expect(hook.result.current.truncated).toBe(false);
+  expect(hook.result.current.tasks[511].summary).toBe("updated");
+});

@@ -1971,9 +1971,10 @@ async fn durable_unknown_main_close_blocks_undo_quit_and_replacement_until_confi
     );
     assert_eq!(std::fs::read_to_string(&file).unwrap(), "before\n");
 
-    // Direct user continuation reconciles an inactive pending-close marker without
-    // requiring manual menu confirmation before sending the next message.
-    // Restore the fixture's prior-turn marker removed by UndoTurnChanges above.
+    // Direct user continuation is admitted without requiring prior manual close
+    // confirmation, while atomically promoting the unconfirmed close token into
+    // durable unconfirmed_background_writes so Undo and Quit stay fenced until
+    // explicitly confirmed.
     std::fs::write(root.path().join("codex-inputs"), "").unwrap();
     db.execute(
         "INSERT INTO unconfirmed_agent_closes(session_id,reason,close_id) VALUES (?1,'close unconfirmed','close-token-2')",
@@ -1984,11 +1985,53 @@ async fn durable_unknown_main_close_blocks_undo_quit_and_replacement_until_confi
         send(&mut client, &main.id, "continue-directly", "hello").await,
         Response::Accepted { duplicate: false }
     ));
+    client
+        .claim_resources("app".into(), vec![resource.clone()])
+        .await
+        .unwrap();
     wait(&mut client, &main.id, Status::Completed).await;
     assert!(matches!(
         ask(&mut client, Request::Session { session_id: main.id.clone() }).await,
+        Response::Session { session }
+            if session.agent_close_pending.as_deref() == Some("close-token-2")
+    ));
+    assert!(
+        client
+            .close_owned_resources(
+                client.server_id().to_owned(),
+                "app".into(),
+                vec![resource.clone()]
+            )
+            .await
+            .is_err(),
+        "Quit must stay fenced until unconfirmed background work is confirmed"
+    );
+    assert!(matches!(
+        ask(
+            &mut client,
+            Request::UndoTurnChanges {
+                session_id: main.id.clone(),
+                request_id: "continue-directly".into()
+            }
+        )
+        .await,
+        Response::Error { .. }
+    ));
+    assert!(matches!(
+        ask(
+            &mut client,
+            Request::ConfirmAgentClosed {
+                session_id: main.id.clone(),
+                close_id: "close-token-2".into()
+            }
+        )
+        .await,
         Response::Session { session } if session.agent_close_pending.is_none()
     ));
+    client
+        .close_owned_resources(client.server_id().to_owned(), "app".into(), vec![resource])
+        .await
+        .unwrap();
 }
 
 async fn check_detached_side_writes(completed: bool, restart_server: bool) {

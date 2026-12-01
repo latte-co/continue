@@ -6,6 +6,7 @@ export interface StatusNotice {
   title: string;
   detail: string;
   pending?: boolean;
+  retryToken?: number | string;
   action?: { label: string; run: () => void | Promise<unknown> };
 }
 
@@ -15,6 +16,7 @@ export interface StatusIssue {
   error: string;
   level?: StatusNotice["level"];
   pending?: boolean;
+  retryToken?: number | string;
   action?: StatusNotice["action"];
 }
 /** A retry retains the previous failure until it actually succeeds. */
@@ -23,6 +25,15 @@ export function useStatusIssues(issues: StatusIssue[]) {
   const next = new Map<string, StatusNotice>();
   for (const issue of issues) {
     const old = previous.current.get(issue.id);
+    const wrappedAction = issue.action
+      ? {
+          label: issue.action.label,
+          run: () => {
+            markStatusNoticeRetried(issue.id);
+            return issue.action!.run();
+          },
+        }
+      : undefined;
     if (issue.error)
       next.set(issue.id, {
         id: issue.id,
@@ -30,10 +41,16 @@ export function useStatusIssues(issues: StatusIssue[]) {
         detail: issue.error,
         level: issue.level ?? "error",
         pending: issue.pending,
-        action: issue.action,
+        retryToken: issue.retryToken,
+        action: wrappedAction,
       });
     else if (issue.pending && old)
-      next.set(issue.id, { ...old, pending: true, action: issue.action });
+      next.set(issue.id, {
+        ...old,
+        pending: true,
+        retryToken: issue.retryToken ?? old.retryToken,
+        action: wrappedAction,
+      });
   }
   useEffect(() => {
     previous.current = next;
@@ -43,8 +60,8 @@ export function useStatusIssues(issues: StatusIssue[]) {
 
 interface DismissedRecord {
   signature: string;
-  observedIdleAfterDismiss: boolean;
-  sawPendingRetry: boolean;
+  retryToken: number | string | undefined;
+  manualRetryPending: boolean;
 }
 
 const sources = new Map<symbol, StatusNotice[]>();
@@ -75,14 +92,12 @@ function publish() {
       dismissed.delete(id);
       continue;
     }
-    if (!current.pending) {
-      if (record.sawPendingRetry) {
-        dismissed.delete(id);
-      } else {
-        record.observedIdleAfterDismiss = true;
-      }
-    } else if (record.observedIdleAfterDismiss) {
-      record.sawPendingRetry = true;
+    if (current.retryToken !== record.retryToken) {
+      record.retryToken = current.retryToken;
+      record.manualRetryPending = true;
+    }
+    if (record.manualRetryPending && !current.pending) {
+      dismissed.delete(id);
     }
   }
   const visible = [...unique.values()].filter(
@@ -97,13 +112,20 @@ function publish() {
   listeners.forEach((listener) => listener());
 }
 
+export function markStatusNoticeRetried(id: string) {
+  const record = dismissed.get(id);
+  if (!record) return;
+  record.manualRetryPending = true;
+  publish();
+}
+
 export function dismissStatusNotice(id: string) {
   const target = activeUniqueNotices().get(id);
   if (!target) return;
   dismissed.set(id, {
     signature: dismissalSignature(target),
-    observedIdleAfterDismiss: !target.pending,
-    sawPendingRetry: false,
+    retryToken: target.retryToken,
+    manualRetryPending: false,
   });
   publish();
 }
@@ -114,8 +136,8 @@ export function clearAllStatusNotices() {
   for (const [id, notice] of unique) {
     dismissed.set(id, {
       signature: dismissalSignature(notice),
-      observedIdleAfterDismiss: !notice.pending,
-      sawPendingRetry: false,
+      retryToken: notice.retryToken,
+      manualRetryPending: false,
     });
   }
   publish();
@@ -149,10 +171,12 @@ export function useStatusNotices(notices: StatusNotice[]) {
         action: notice.action
           ? {
               label: notice.action.label,
-              run: () =>
-                latest.current
+              run: () => {
+                markStatusNoticeRetried(notice.id);
+                return latest.current
                   .find((value) => value.id === notice.id)
-                  ?.action?.run(),
+                  ?.action?.run();
+              },
             }
           : undefined,
       })),

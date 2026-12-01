@@ -1181,12 +1181,28 @@ async fn dispatch_admitted(
             session_id,
             close_id,
         } => {
-            if s.runs
-                .lock()
-                .map_err(|_| anyhow::anyhow!("执行状态锁异常"))?
-                .contains_key(&session_id)
-            {
-                bail!("原生会话仍由 Server 管理，请先关闭后再确认");
+            let managed = {
+                let runs = s
+                    .runs
+                    .lock()
+                    .map_err(|_| anyhow::anyhow!("执行状态锁异常"))?;
+                runs.get(&session_id).map(|run| {
+                    run.session_open.load(std::sync::atomic::Ordering::SeqCst)
+                        || !run.safe_to_close.load(std::sync::atomic::Ordering::SeqCst)
+                })
+            };
+            if let Some(open_or_busy) = managed {
+                if open_or_busy {
+                    bail!("原生会话仍由 Server 管理，请先关闭后再确认");
+                }
+                runtime::close(&s.database, &s.runs, &session_id, true).await?;
+                if s.runs
+                    .lock()
+                    .map_err(|_| anyhow::anyhow!("执行状态锁异常"))?
+                    .contains_key(&session_id)
+                {
+                    bail!("原生会话仍由 Server 管理，请先关闭后再确认");
+                }
             }
             Response::Session {
                 session: db(&s.database, |d| {
@@ -1532,10 +1548,14 @@ async fn dispatch_admitted(
                 composer_prediction,
             })
         })?,
-        Request::Subagents { session_id } => db(&s.database, |d| {
+        Request::Subagents { session_id, offset } => db(&s.database, |d| {
             d.session(&session_id)?;
-            let (tasks, truncated) = d.subagents(&session_id)?;
-            Ok(Response::Subagents { tasks, truncated })
+            let (tasks, next_offset) = d.subagents_page(&session_id, offset.unwrap_or(0))?;
+            Ok(Response::Subagents {
+                tasks,
+                truncated: false,
+                next_offset,
+            })
         })?,
         Request::SubagentHistory {
             provider,

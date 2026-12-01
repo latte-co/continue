@@ -1,7 +1,10 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { message, request } from "./api";
 import {
+  accumulateSubagentPage,
+  cloneAccumulatorState,
   subagentTranscriptCache,
+  type SubagentAccumulatorState,
   type SubagentTranscriptSnapshot,
 } from "./subagentTranscriptCache";
 import { LIVE_POLL_MS, usePollingSnapshot } from "./usePollingSnapshot";
@@ -28,7 +31,8 @@ export function useSubagentTranscript(
   serverId?: string,
 ) {
   const scope = JSON.stringify([hostId, sessionId, taskId]);
-  const [reloadVersion, setReloadVersion] = useState(0);
+  const [autoPageTick, setAutoPageTick] = useState(0);
+  const [manualRetryCount, setManualRetryCount] = useState(0);
   const latest = useRef({ running, revision, serverId, connectionVersion });
   latest.current = { running, revision, serverId, connectionVersion };
 
@@ -36,13 +40,40 @@ export function useSubagentTranscript(
     sessionId && taskId
       ? subagentTranscriptCache.get(hostId, sessionId, taskId, serverId)
       : undefined;
+
+  // Independent per-reader cursor & accumulator so shared-cache eviction or
+  // >64 MiB single-transcript overflow never resets `after` back to `null`.
+  const localSessionRef = useRef<{
+    scope: string;
+    serverId?: string;
+    state?: SubagentAccumulatorState;
+  }>({ scope: "" });
+
+  const normalizedServerId = serverId || undefined;
+  if (
+    localSessionRef.current.scope !== scope ||
+    (normalizedServerId &&
+      localSessionRef.current.serverId &&
+      localSessionRef.current.serverId !== normalizedServerId)
+  ) {
+    localSessionRef.current = {
+      scope,
+      serverId: normalizedServerId ?? cached?.serverId,
+      state: cached ? cloneAccumulatorState(cached) : undefined,
+    };
+  } else if (!localSessionRef.current.state && cached) {
+    localSessionRef.current.state = cloneAccumulatorState(cached);
+    localSessionRef.current.serverId = normalizedServerId ?? cached.serverId;
+  }
+
   const enabled = active && !!sessionId && !!taskId;
   const alreadySettled =
     !running &&
     !!cached?.settledCompleted &&
     cached.settledRevision === revision &&
     cached.connectionVersion === connectionVersion &&
-    reloadVersion === 0;
+    autoPageTick === 0 &&
+    manualRetryCount === 0;
   const shouldFetch = enabled && !alreadySettled;
 
   // Fence stale in-flight reads across scope, visibility, and connection changes.
@@ -79,17 +110,39 @@ export function useSubagentTranscript(
     const token = readerState.current.token;
     const startedWhileStopped = !latest.current.running;
     const startedRevision = latest.current.revision;
-    const startedServerId = latest.current.serverId;
+    const startedServerId = latest.current.serverId || undefined;
     const startedConnectionVersion = latest.current.connectionVersion;
     try {
-      const existing = subagentTranscriptCache.get(
-        hostId,
-        sessionId!,
-        taskId!,
-        startedServerId,
-      );
-      const after = existing?.after ?? null;
-      const source = existing?.source ?? null;
+      let currentState =
+        localSessionRef.current.scope === scope &&
+        (!startedServerId ||
+          !localSessionRef.current.serverId ||
+          localSessionRef.current.serverId === startedServerId)
+          ? localSessionRef.current.state
+          : undefined;
+
+      if (!currentState) {
+        const fromCache = subagentTranscriptCache.get(
+          hostId,
+          sessionId!,
+          taskId!,
+          startedServerId,
+        );
+        if (fromCache) {
+          currentState = cloneAccumulatorState(fromCache);
+        }
+      } else {
+        // Trigger server-id host invalidation side effect if daemon restarted
+        subagentTranscriptCache.get(
+          hostId,
+          sessionId!,
+          taskId!,
+          startedServerId,
+        );
+      }
+
+      const after = currentState?.after ?? null;
+      const source = currentState?.source ?? null;
       const response = await request(hostId, {
         method: "subagent_history",
         session_id: sessionId!,
@@ -105,12 +158,14 @@ export function useSubagentTranscript(
         activeReaderTokens.get(scope) !== token
       ) {
         return (
+          localSessionRef.current.state?.snapshot ??
           subagentTranscriptCache.get(
             hostId,
             sessionId!,
             taskId!,
             latest.current.serverId,
-          )?.snapshot ?? empty
+          )?.snapshot ??
+          empty
         );
       }
       if (
@@ -125,16 +180,27 @@ export function useSubagentTranscript(
         !latest.current.running &&
         !readingMore &&
         !response.incomplete;
-      return subagentTranscriptCache.applyPage({
+      const nextState = accumulateSubagentPage(
+        currentState,
+        response,
+        subagentTranscriptCache.getMaxSize(),
+        startedServerId,
+      );
+      localSessionRef.current = {
+        scope,
+        serverId: nextState.serverId,
+        state: nextState,
+      };
+      subagentTranscriptCache.putState({
         hostId,
         sessionId: sessionId!,
         taskId: taskId!,
-        serverId: startedServerId,
         connectionVersion: startedConnectionVersion,
-        response,
+        state: nextState,
         settledCompleted,
         settledRevision: startedRevision,
       });
+      return nextState.snapshot;
     } catch (cause) {
       if (message(cause).includes("unknown variant `subagent_history`"))
         throw new Error("此 Server 不支持完整子智能体记录，请更新 Server");
@@ -142,32 +208,37 @@ export function useSubagentTranscript(
     }
   }, [hostId, sessionId, taskId, scope]);
 
-  const initial = cached?.snapshot ?? empty;
+  const initial =
+    localSessionRef.current.state?.snapshot ?? cached?.snapshot ?? empty;
   const state = usePollingSnapshot(
     scope,
     shouldFetch,
     read,
     initial,
-    JSON.stringify([revision, running, reloadVersion]),
+    JSON.stringify([revision, running, autoPageTick, manualRetryCount]),
     running ? LIVE_POLL_MS : 0,
     connectionVersion,
   );
+  const localSnapshot = localSessionRef.current.state?.snapshot;
+  const bestCached =
+    localSnapshot && (!cached || localSnapshot.page >= cached.snapshot.page)
+      ? localSnapshot
+      : cached?.snapshot;
   const data =
-    cached && cached.snapshot.page >= state.data.page
-      ? cached.snapshot
-      : state.data;
+    bestCached && bestCached.page >= state.data.page ? bestCached : state.data;
 
   // Continue bounded pages while visible, including after task completion.
   // The snapshot hook serializes refreshes and fences unmounted/old connections.
   useEffect(() => {
     if (enabled && data.readingMore && !state.error)
-      setReloadVersion((v) => v + 1);
+      setAutoPageTick((v) => v + 1);
   }, [enabled, data.page, data.readingMore, state.error]);
 
   return {
     ...data,
     loading: state.loading,
     error: state.error,
-    reload: () => setReloadVersion((v) => v + 1),
+    retryCount: manualRetryCount,
+    reload: () => setManualRetryCount((v) => v + 1),
   };
 }

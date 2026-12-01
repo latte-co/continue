@@ -455,12 +455,17 @@ drain of task lifecycle events through EOF. This includes task starts that had
 not reached the actor when the close began. By contrast, abnormal turn
 interruptions (CLI crash, unexpected EOF, protocol error) and explicit turn Stop
 or Stop-timeout resets reap the owned OS process group and registered auxiliary
-jobs without marking `agent_close_pending`, settling as `Failed` or `Stopped` so
-the conversation can be resumed directly. Even when an inactive session retains
-`agent_close_pending` from an earlier unconfirmed close (with no live actor or
-auxiliary owner), explicitly sending or dispatching a user message reconciles
-that marker and activates the session, while passive open, Undo, Archive and Quit
-remain fenced until confirmed or reactivated.
+jobs, settling as `Failed` or `Stopped` so the conversation can be resumed
+directly; whenever a turn had started on a drain-requiring adapter and native
+task drain was not confirmed, the host records durable
+`unconfirmed_background_writes` (`agent_close_pending`) so subsequent turn
+snapshots mark `background_pending` and Undo, Archive, project-path moves and
+Quit remain fenced until the user verifies and confirms closure. Likewise, when
+an inactive session retains `unconfirmed_agent_closes` from an earlier
+unconfirmed close (with no live actor or auxiliary owner), durable message
+admission (and never a rejected pre-admission attempt) atomically promotes that
+record into `unconfirmed_background_writes` while passive open, Undo, Archive
+and Quit stay fenced until confirmed.
 The host still reaps the Agent process group within a deadline. An App
 reclaim fences stale closes from an earlier App instance. New requests are blocked
 while quitting; admitted requests cannot send new work after claiming a resource
@@ -821,8 +826,8 @@ suite, which `make test-native` runs inside the CI gate.
 
 The additive `subagent` event and `subagents` request use the same local/SSH protocol.
 The server persists a latest child-task projection atomically with each event so a
-bounded history window cannot hide a still-running child. Snapshots return up to
-128 recent records, with live tasks first and an explicit truncation flag.
+bounded history window cannot hide a still-running child. Snapshots stream all child
+records in frame-bounded pages (`offset` / `next_offset`), with live tasks first.
 Only the Claude adapter interprets native Agent/Task calls, task_started,
 task_progress, task_notification and task_updated patches. Tool-use IDs merge
 foreground calls with native task IDs; background launch acknowledgements do not

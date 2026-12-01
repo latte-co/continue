@@ -158,6 +158,7 @@ impl Store {
         CREATE TABLE IF NOT EXISTS hidden_projects(project_id TEXT PRIMARY KEY REFERENCES projects(id));
         CREATE TABLE IF NOT EXISTS sessions(id TEXT PRIMARY KEY, project_id TEXT NOT NULL REFERENCES projects(id), data TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS unconfirmed_agent_closes(session_id TEXT PRIMARY KEY REFERENCES sessions(id), reason TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS unconfirmed_background_writes(session_id TEXT PRIMARY KEY REFERENCES sessions(id), reason TEXT NOT NULL, close_id TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS side_chats(parent_id TEXT NOT NULL REFERENCES sessions(id), session_id TEXT PRIMARY KEY REFERENCES sessions(id), parent_native_id TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS side_launch_writes(id TEXT PRIMARY KEY, session_id TEXT NOT NULL REFERENCES sessions(id), start_seq INTEGER NOT NULL, verified_end INTEGER);
         CREATE INDEX IF NOT EXISTS side_launch_writes_session ON side_launch_writes(session_id);
@@ -265,7 +266,14 @@ impl Store {
         }
         // Also assign IDs to records created after rolling back to an old Server.
         migration.execute("UPDATE unconfirmed_agent_closes SET close_id=lower(hex(randomblob(16))) WHERE close_id IS NULL", [])?;
-        migration.execute_batch("CREATE INDEX IF NOT EXISTS requests_session_provider ON requests(session_id,provider_fingerprint);")?;
+        migration.execute_batch(
+            "CREATE TABLE IF NOT EXISTS unconfirmed_background_writes(
+                session_id TEXT PRIMARY KEY REFERENCES sessions(id),
+                reason TEXT NOT NULL,
+                close_id TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS requests_session_provider ON requests(session_id,provider_fingerprint);",
+        )?;
         migration.commit()?;
         crate::message_queue::initialize(&db)?;
         let snapshot_dir = crate::snapshot_storage::prepare(&path.with_extension("snapshots"))?;
@@ -540,6 +548,9 @@ impl Store {
                     bail!("项目中还有运行中的任务，请等待完成或停止后再修改目录");
                 }
                 if let Some(reason) = self.unconfirmed_agent_close(&session.id)? {
+                    bail!("{reason}");
+                }
+                if let Some(reason) = self.unconfirmed_background_write(&session.id)? {
                     bail!("{reason}");
                 }
                 if self.pending_side_write(&session.id)?.is_some() {
@@ -1107,11 +1118,52 @@ impl Store {
         )?;
         Ok(())
     }
+    #[cfg(test)]
     pub fn subagents(&self, id: &str) -> Result<(Vec<Subagent>, bool)> {
-        let mut tasks = self.db.prepare("SELECT data FROM subagents WHERE session_id=?1 ORDER BY active DESC,at DESC,id LIMIT 129")?.query_map([id], |row| row.get::<_, String>(0))?.map(|row| Ok(serde_json::from_str(&row?)?)).collect::<Result<Vec<Subagent>>>()?;
-        let truncated = tasks.len() > 128;
-        tasks.truncate(128);
-        Ok((tasks, truncated))
+        let mut all = Vec::new();
+        let mut offset = 0usize;
+        loop {
+            let (page, next) = self.subagents_page(id, offset)?;
+            all.extend(page);
+            match next {
+                Some(next_offset) if next_offset > offset => offset = next_offset,
+                _ => break,
+            }
+        }
+        Ok((all, false))
+    }
+    pub fn subagents_page(
+        &self,
+        id: &str,
+        offset: usize,
+    ) -> Result<(Vec<Subagent>, Option<usize>)> {
+        const PAGE_LIMIT: usize = 512;
+        const PAGE_WIRE_BUDGET: usize = latte_work_protocol::MAX_FRAME / 2;
+        let mut stmt = self.db.prepare_cached(
+            "SELECT data FROM subagents WHERE session_id=?1 ORDER BY active DESC,at DESC,id LIMIT ?2 OFFSET ?3",
+        )?;
+        let limit = i64::try_from(PAGE_LIMIT + 1).unwrap_or(513);
+        let sql_offset = i64::try_from(offset).unwrap_or(i64::MAX);
+        let rows = stmt.query_map(params![id, limit, sql_offset], |row| {
+            row.get::<_, String>(0)
+        })?;
+        let mut tasks = Vec::new();
+        let mut wire_bytes = 0usize;
+        let mut has_more = false;
+        for row in rows {
+            let raw = row?;
+            let item_bytes = raw.len().saturating_add(2);
+            if tasks.len() >= PAGE_LIMIT
+                || (!tasks.is_empty() && wire_bytes.saturating_add(item_bytes) > PAGE_WIRE_BUDGET)
+            {
+                has_more = true;
+                break;
+            }
+            wire_bytes = wire_bytes.saturating_add(item_bytes);
+            tasks.push(serde_json::from_str::<Subagent>(&raw)?);
+        }
+        let next_offset = has_more.then(|| offset.saturating_add(tasks.len()));
+        Ok((tasks, next_offset))
     }
     pub fn end_subagents(&self, id: &str, status: SubagentStatus) -> Result<()> {
         let tasks = self
@@ -1234,9 +1286,9 @@ impl Store {
         Ok(serde_json::from_str(&data)?)
     }
     pub fn child_native_ids(&self, session_id: &str) -> Result<std::collections::HashSet<String>> {
-        let mut query = self.db.prepare(
-            "SELECT native_id FROM subagents WHERE session_id=?1 ORDER BY at DESC LIMIT 512",
-        )?;
+        let mut query = self
+            .db
+            .prepare("SELECT native_id FROM subagents WHERE session_id=?1 ORDER BY at DESC")?;
         Ok(query
             .query_map([session_id], |row| row.get(0))?
             .collect::<rusqlite::Result<_>>()?)
@@ -1928,14 +1980,25 @@ impl Store {
             None
         };
         session.side_write_pending = self.pending_side_write(&session.id)?;
-        session.agent_close_pending = self
+        session.agent_close_pending = match self
             .db
             .query_row(
                 "SELECT close_id FROM unconfirmed_agent_closes WHERE session_id=?1",
                 [&session.id],
                 |row| row.get(0),
             )
-            .optional()?;
+            .optional()?
+        {
+            Some(close_id) => Some(close_id),
+            None => self
+                .db
+                .query_row(
+                    "SELECT close_id FROM unconfirmed_background_writes WHERE session_id=?1",
+                    [&session.id],
+                    |row| row.get(0),
+                )
+                .optional()?,
+        };
         Ok(())
     }
     pub fn unconfirmed_agent_close(&self, id: &str) -> Result<Option<String>> {
@@ -1948,11 +2011,46 @@ impl Store {
             )
             .optional()?)
     }
+    pub fn unconfirmed_background_write(&self, id: &str) -> Result<Option<String>> {
+        Ok(self
+            .db
+            .query_row(
+                "SELECT reason FROM unconfirmed_background_writes WHERE session_id=?1",
+                [id],
+                |row| row.get(0),
+            )
+            .optional()?)
+    }
+    pub fn promote_unconfirmed_close_to_background_write(&self, id: &str) -> Result<()> {
+        let existing: Option<(String, Option<String>)> = self
+            .db
+            .query_row(
+                "SELECT reason, close_id FROM unconfirmed_agent_closes WHERE session_id=?1",
+                [id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+        if let Some((reason, close_id)) = existing {
+            let token = close_id.unwrap_or_else(|| Uuid::new_v4().to_string());
+            self.db.execute(
+                "INSERT OR IGNORE INTO unconfirmed_background_writes(session_id,reason,close_id) VALUES (?1,?2,?3)",
+                params![id, reason, token],
+            )?;
+            self.db.execute(
+                "DELETE FROM unconfirmed_agent_closes WHERE session_id=?1",
+                [id],
+            )?;
+        }
+        Ok(())
+    }
     pub fn check_no_unconfirmed_closes(&self) -> Result<()> {
         let pending: Option<String> = self
             .db
             .query_row(
-                "SELECT session_id FROM unconfirmed_agent_closes LIMIT 1",
+                "SELECT session_id FROM unconfirmed_agent_closes
+                 UNION ALL
+                 SELECT session_id FROM unconfirmed_background_writes
+                 LIMIT 1",
                 [],
                 |row| row.get(0),
             )
@@ -1981,15 +2079,21 @@ impl Store {
         if session.status.active() {
             bail!("会话仍在执行，无法确认关闭");
         }
-        if self.db.execute(
+        let removed_close = self.db.execute(
             "DELETE FROM unconfirmed_agent_closes WHERE session_id=?1 AND close_id=?2",
             params![id, close_id],
-        )? != 1
-            && self.unconfirmed_agent_close(id)?.is_some()
+        )?;
+        let removed_bg = self.db.execute(
+            "DELETE FROM unconfirmed_background_writes WHERE session_id=?1 AND close_id=?2",
+            params![id, close_id],
+        )?;
+        if removed_close + removed_bg == 0
+            && (self.unconfirmed_agent_close(id)?.is_some()
+                || self.unconfirmed_background_write(id)?.is_some())
         {
             bail!("关闭记录已变化，请重新核对");
         }
-        Ok(session)
+        self.session(id)
     }
     pub fn mark_side_write_not_started(&self, request_id: &str) -> Result<()> {
         self.db.execute(
@@ -4612,7 +4716,7 @@ mod tests {
                 .as_deref(),
             Some("review:code-reviewer")
         );
-        for n in 0..130 {
+        for n in 0..600 {
             store
                 .event(
                     &session.id,
@@ -4623,16 +4727,28 @@ mod tests {
                             tool_use_id: None,
                             title: None,
                             status: Some(SubagentStatus::Completed),
-                            summary: None,
+                            summary: Some("x".repeat(1024)),
                             last_tool: None,
                         },
                     },
                 )
                 .unwrap();
         }
+        let (first_page, next_offset) = store.subagents_page(&session.id, 0).unwrap();
+        assert_eq!(first_page.len(), 512);
+        assert_eq!(next_offset, Some(512));
+        let page_response = latte_work_protocol::Response::Subagents {
+            tasks: first_page,
+            truncated: false,
+            next_offset,
+        };
+        assert!(serde_json::to_vec(&page_response).unwrap().len() < latte_work_protocol::MAX_FRAME);
+        let (second_page, end_offset) = store.subagents_page(&session.id, 512).unwrap();
+        assert_eq!(second_page.len(), 89);
+        assert_eq!(end_offset, None);
         let (tasks, truncated) = store.subagents(&session.id).unwrap();
-        assert_eq!(tasks.len(), 128);
-        assert!(truncated);
+        assert_eq!(tasks.len(), 601);
+        assert!(!truncated);
     }
 
     #[test]

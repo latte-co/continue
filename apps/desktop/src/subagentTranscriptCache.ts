@@ -6,6 +6,7 @@ export interface SubagentTranscriptSnapshot {
   incomplete: boolean;
   readingMore: boolean;
   page: number;
+  truncatedEvents?: number;
 }
 
 export interface SubagentReadingPosition {
@@ -13,10 +14,7 @@ export interface SubagentReadingPosition {
   follow: boolean;
 }
 
-export interface CachedSubagentTranscript {
-  hostId: string;
-  sessionId: string;
-  taskId: string;
+export interface SubagentAccumulatorState {
   serverId?: string;
   eventsBySeq: Map<number, Event>;
   eventSizes: Map<number, number>;
@@ -24,7 +22,14 @@ export interface CachedSubagentTranscript {
   size: number;
   after: number | null;
   source: string | null;
+  truncatedEvents: number;
   snapshot: SubagentTranscriptSnapshot;
+}
+
+export interface CachedSubagentTranscript extends SubagentAccumulatorState {
+  hostId: string;
+  sessionId: string;
+  taskId: string;
   settledCompleted: boolean;
   settledRevision?: number;
   connectionVersion: number;
@@ -37,8 +42,8 @@ interface SessionSubagentUiState {
   processMemory: Map<string, Map<string, boolean>>;
 }
 
-const DEFAULT_MAX_ENTRIES = 64;
-const DEFAULT_MAX_BYTES = 64 * 1024 * 1024;
+export const DEFAULT_MAX_SUBAGENT_CACHE_ENTRIES = 64;
+export const DEFAULT_MAX_SUBAGENT_CACHE_BYTES = 64 * 1024 * 1024;
 const MAX_UI_SESSIONS = 32;
 
 function entryKey(hostId: string, sessionId: string, taskId: string) {
@@ -49,15 +54,129 @@ function sessionKey(hostId: string, sessionId: string) {
   return JSON.stringify([hostId, sessionId]);
 }
 
+export function cloneAccumulatorState(
+  state: SubagentAccumulatorState,
+): SubagentAccumulatorState {
+  return {
+    serverId: state.serverId,
+    eventsBySeq: new Map(state.eventsBySeq),
+    eventSizes: new Map(state.eventSizes),
+    eventsBytes: state.eventsBytes,
+    size: state.size,
+    after: state.after,
+    source: state.source,
+    truncatedEvents: state.truncatedEvents,
+    snapshot: state.snapshot,
+  };
+}
+
+export function accumulateSubagentPage(
+  previous: SubagentAccumulatorState | undefined,
+  response: {
+    events: Event[];
+    prompt?: string | null;
+    incomplete: boolean;
+    has_more: boolean;
+    source_has_more: boolean;
+    source: string;
+    after: number | null;
+  },
+  maxDisplayBytes: number,
+  serverId?: string,
+): SubagentAccumulatorState {
+  const sameSource = previous?.source === response.source;
+  const eventsBySeq =
+    previous && sameSource
+      ? new Map(previous.eventsBySeq)
+      : new Map<number, Event>();
+  const eventSizes =
+    previous && sameSource
+      ? new Map(previous.eventSizes)
+      : new Map<number, number>();
+  let eventsBytes = previous && sameSource ? previous.eventsBytes : 0;
+  let truncatedEvents = previous && sameSource ? previous.truncatedEvents : 0;
+  let mutated = !previous || !sameSource;
+
+  for (const event of response.events) {
+    const nextBytes = JSON.stringify(event).length * 2;
+    eventsBytes += nextBytes - (eventSizes.get(event.seq) ?? 0);
+    eventsBySeq.set(event.seq, event);
+    eventSizes.set(event.seq, nextBytes);
+    mutated = true;
+  }
+
+  const prompt = response.prompt ?? null;
+  const promptBytes = prompt ? prompt.length * 2 : 0;
+  let events =
+    mutated || !previous
+      ? [...eventsBySeq.values()].sort((a, b) => a.seq - b.seq)
+      : previous.snapshot.events;
+
+  if (events.length > 1 && eventsBytes + promptBytes > maxDisplayBytes) {
+    events = [...events];
+    let trimIndex = 0;
+    while (
+      events.length - trimIndex > 1 &&
+      eventsBytes + promptBytes > maxDisplayBytes
+    ) {
+      const dropped = events[trimIndex++];
+      const droppedBytes = eventSizes.get(dropped.seq) ?? 0;
+      eventsBytes = Math.max(0, eventsBytes - droppedBytes);
+      eventsBySeq.delete(dropped.seq);
+      eventSizes.delete(dropped.seq);
+      truncatedEvents += 1;
+    }
+    if (trimIndex > 0) {
+      events = events.slice(trimIndex);
+    }
+  }
+
+  const readingMore = response.has_more || response.source_has_more;
+  const snapshot: SubagentTranscriptSnapshot = {
+    events,
+    prompt,
+    incomplete: response.incomplete,
+    readingMore,
+    page: (previous?.snapshot.page ?? 0) + 1,
+    ...(truncatedEvents > 0 ? { truncatedEvents } : {}),
+  };
+  const size = eventsBytes + promptBytes;
+
+  return {
+    serverId: serverId ?? previous?.serverId,
+    eventsBySeq,
+    eventSizes,
+    eventsBytes,
+    size,
+    after: response.after,
+    source: response.source,
+    truncatedEvents,
+    snapshot,
+  };
+}
+
 export class SubagentTranscriptCache {
   private entries = new Map<string, CachedSubagentTranscript>();
   private uiStates = new Map<string, SessionSubagentUiState>();
   private totalSize = 0;
 
   constructor(
-    private maxEntries = DEFAULT_MAX_ENTRIES,
-    private maxSize = DEFAULT_MAX_BYTES,
+    private maxEntries = DEFAULT_MAX_SUBAGENT_CACHE_ENTRIES,
+    private maxSize = DEFAULT_MAX_SUBAGENT_CACHE_BYTES,
   ) {}
+
+  getMaxSize(): number {
+    return this.maxSize;
+  }
+
+  setMaxSizeForTests(bytes: number) {
+    this.maxSize = bytes;
+    while (this.entries.size > 0 && this.totalSize > this.maxSize) {
+      const oldest = this.entries.keys().next().value!;
+      this.totalSize -= this.entries.get(oldest)!.size;
+      this.entries.delete(oldest);
+    }
+  }
 
   get(
     hostId: string,
@@ -82,6 +201,52 @@ export class SubagentTranscriptCache {
     return entry;
   }
 
+  putState(params: {
+    hostId: string;
+    sessionId: string;
+    taskId: string;
+    connectionVersion: number;
+    state: SubagentAccumulatorState;
+    settledCompleted: boolean;
+    settledRevision?: number;
+  }) {
+    const {
+      hostId,
+      sessionId,
+      taskId,
+      connectionVersion,
+      state,
+      settledCompleted,
+      settledRevision,
+    } = params;
+    const key = entryKey(hostId, sessionId, taskId);
+    const previous = this.entries.get(key);
+    if (previous) {
+      this.totalSize -= previous.size;
+      this.entries.delete(key);
+    }
+    if (state.size <= this.maxSize && this.maxEntries > 0) {
+      this.entries.set(key, {
+        ...cloneAccumulatorState(state),
+        hostId,
+        sessionId,
+        taskId,
+        settledCompleted,
+        settledRevision: settledCompleted ? settledRevision : undefined,
+        connectionVersion,
+      });
+      this.totalSize += state.size;
+      while (
+        this.entries.size > this.maxEntries ||
+        this.totalSize > this.maxSize
+      ) {
+        const oldest = this.entries.keys().next().value!;
+        this.totalSize -= this.entries.get(oldest)!.size;
+        this.entries.delete(oldest);
+      }
+    }
+  }
+
   applyPage(params: {
     hostId: string;
     sessionId: string;
@@ -100,81 +265,29 @@ export class SubagentTranscriptCache {
     settledCompleted: boolean;
     settledRevision?: number;
   }): SubagentTranscriptSnapshot {
-    const {
-      hostId,
-      sessionId,
-      taskId,
-      connectionVersion,
-      response,
-      settledCompleted,
-      settledRevision,
-    } = params;
     const currentServerId = params.serverId || undefined;
-    const previous = this.get(hostId, sessionId, taskId, currentServerId);
-    const key = entryKey(hostId, sessionId, taskId);
-    const sameSource = previous?.source === response.source;
-    const eventsBySeq =
-      previous && sameSource ? previous.eventsBySeq : new Map<number, Event>();
-    const eventSizes =
-      previous && sameSource ? previous.eventSizes : new Map<number, number>();
-    let eventsBytes = previous && sameSource ? previous.eventsBytes : 0;
-    let mutated = !previous || !sameSource;
-
-    for (const event of response.events) {
-      const nextBytes = JSON.stringify(event).length * 2;
-      eventsBytes += nextBytes - (eventSizes.get(event.seq) ?? 0);
-      eventsBySeq.set(event.seq, event);
-      eventSizes.set(event.seq, nextBytes);
-      mutated = true;
-    }
-
-    const events =
-      mutated || !previous
-        ? [...eventsBySeq.values()].sort((a, b) => a.seq - b.seq)
-        : previous.snapshot.events;
-    const prompt = response.prompt ?? null;
-    const readingMore = response.has_more || response.source_has_more;
-    const snapshot: SubagentTranscriptSnapshot = {
-      events,
-      prompt,
-      incomplete: response.incomplete,
-      readingMore,
-      page: (previous?.snapshot.page ?? 0) + 1,
-    };
-    const size = eventsBytes + (prompt ? prompt.length * 2 : 0);
-
-    this.totalSize -= previous?.size ?? 0;
-    this.entries.delete(key);
-
-    if (size <= this.maxSize) {
-      this.entries.set(key, {
-        hostId,
-        sessionId,
-        taskId,
-        serverId: currentServerId ?? previous?.serverId,
-        eventsBySeq,
-        eventSizes,
-        eventsBytes,
-        size,
-        after: response.after,
-        source: response.source,
-        snapshot,
-        settledCompleted,
-        settledRevision: settledCompleted ? settledRevision : undefined,
-        connectionVersion,
-      });
-      this.totalSize += size;
-      while (
-        this.entries.size > this.maxEntries ||
-        this.totalSize > this.maxSize
-      ) {
-        const oldest = this.entries.keys().next().value!;
-        this.totalSize -= this.entries.get(oldest)!.size;
-        this.entries.delete(oldest);
-      }
-    }
-
-    return snapshot;
+    const previous = this.get(
+      params.hostId,
+      params.sessionId,
+      params.taskId,
+      currentServerId,
+    );
+    const nextState = accumulateSubagentPage(
+      previous,
+      params.response,
+      this.maxSize,
+      currentServerId,
+    );
+    this.putState({
+      hostId: params.hostId,
+      sessionId: params.sessionId,
+      taskId: params.taskId,
+      connectionVersion: params.connectionVersion,
+      state: nextState,
+      settledCompleted: params.settledCompleted,
+      settledRevision: params.settledRevision,
+    });
+    return nextState.snapshot;
   }
 
   private ensureUiState(
@@ -280,6 +393,7 @@ export class SubagentTranscriptCache {
     this.entries.clear();
     this.uiStates.clear();
     this.totalSize = 0;
+    this.maxSize = DEFAULT_MAX_SUBAGENT_CACHE_BYTES;
   }
 }
 

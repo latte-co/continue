@@ -192,6 +192,7 @@ it("supports dismissing a single notice and clearing all notices while resurfaci
     id: "issue:c",
     title: "Report 未能打开",
     error: "文件不存在",
+    retryToken: 0,
   };
   const view = render(
     <>
@@ -264,12 +265,14 @@ it("supports dismissing a single notice and clearing all notices while resurfaci
   expect(screen.getByRole("button", { name: "状态提示（1）" })).toBeTruthy();
   expect(panel.getByText(noticeB.title)).toBeTruthy();
 
-  // A fresh user-initiated retry on dismissed issueC (pending: true -> false with same error) resurfaces issueC.
+  // Background automatic polling (pending: false -> true -> false without retryToken change) keeps issueC dismissed.
   view.rerender(
     <>
       <StatusCenter />
       <Source notices={[updatedA, noticeB]} />
-      <Issues issues={[{ ...issueC, error: "", pending: true }]} />
+      <Issues
+        issues={[{ ...issueC, error: "", pending: true, retryToken: 0 }]}
+      />
     </>,
   );
   expect(screen.getByRole("button", { name: "状态提示（1）" })).toBeTruthy();
@@ -277,7 +280,28 @@ it("supports dismissing a single notice and clearing all notices while resurfaci
     <>
       <StatusCenter />
       <Source notices={[updatedA, noticeB]} />
-      <Issues issues={[{ ...issueC, pending: false }]} />
+      <Issues issues={[{ ...issueC, pending: false, retryToken: 0 }]} />
+    </>,
+  );
+  expect(screen.getByRole("button", { name: "状态提示（1）" })).toBeTruthy();
+  expect(panel.queryByText(issueC.title)).toBeNull();
+
+  // An explicit user-initiated retry (retryToken increments 0 -> 1) that settles with the same error resurfaces issueC.
+  view.rerender(
+    <>
+      <StatusCenter />
+      <Source notices={[updatedA, noticeB]} />
+      <Issues
+        issues={[{ ...issueC, error: "", pending: true, retryToken: 1 }]}
+      />
+    </>,
+  );
+  expect(screen.getByRole("button", { name: "状态提示（1）" })).toBeTruthy();
+  view.rerender(
+    <>
+      <StatusCenter />
+      <Source notices={[updatedA, noticeB]} />
+      <Issues issues={[{ ...issueC, pending: false, retryToken: 1 }]} />
     </>,
   );
   expect(screen.getByRole("button", { name: "状态提示（2）" })).toBeTruthy();

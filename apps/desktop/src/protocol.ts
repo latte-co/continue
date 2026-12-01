@@ -594,7 +594,7 @@ export type Request =
   | { method: "history"; session_id: string; before: number | null }
   | { method: "poll"; session_id: string; after: number }
   | { method: "event_content"; session_id: string; seq: number; offset: number }
-  | { method: "subagents"; session_id: string }
+  | { method: "subagents"; session_id: string; offset?: number }
   | { method: "subagent_transcript"; session_id: string; task_id: string }
   | {
       method: "subagent_history";
@@ -780,7 +780,12 @@ export type Response =
        */
       chunk: ImagePreviewChunk | null;
     }
-  | { kind: "subagents"; tasks: Array<Subagent>; truncated: boolean }
+  | {
+      kind: "subagents";
+      tasks: Array<Subagent>;
+      truncated: boolean;
+      next_offset?: number;
+    }
   | { kind: "subagent_transcript"; events: Array<Event>; truncated: boolean }
   | {
       kind: "subagent_history";

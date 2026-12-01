@@ -29,13 +29,34 @@ export function useSubagents(
     .filter((e) => e.session_id === sessionId && e.event.kind === "subagent")
     .at(-1)?.seq;
   const read = useCallback(async () => {
-    const response = await request(hostId, {
-      method: "subagents",
-      session_id: sessionId!,
-    });
-    if (response.kind !== "subagents")
-      throw new Error("此 Server 不支持子智能体列表，请更新 Server");
-    return { tasks: response.tasks, truncated: response.truncated };
+    const byId = new Map<string, Subagent>();
+    let offset: number | undefined;
+    let truncated = false;
+    for (;;) {
+      const response = await request(
+        hostId,
+        offset === undefined
+          ? { method: "subagents", session_id: sessionId! }
+          : { method: "subagents", session_id: sessionId!, offset },
+      );
+      if (response.kind !== "subagents")
+        throw new Error("此 Server 不支持子智能体列表，请更新 Server");
+      for (const item of response.tasks) {
+        byId.set(item.id, item);
+      }
+      truncated = truncated || response.truncated;
+      const nextOffset = response.next_offset;
+      if (
+        nextOffset === null ||
+        nextOffset === undefined ||
+        nextOffset <= (offset ?? 0) ||
+        response.tasks.length === 0
+      ) {
+        break;
+      }
+      offset = nextOffset;
+    }
+    return { tasks: [...byId.values()], truncated };
   }, [hostId, sessionId]);
   const snapshot = usePollingSnapshot(
     scope,

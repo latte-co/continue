@@ -144,11 +144,11 @@ export function selectedAnnotation(
     !root.contains(range.endContainer)
   )
     return null;
-  // Copy headings, image controls and menus are UI, not reply text.
+  // Copy headings, diagram whiteboards, image controls and menus are UI, not reply text.
   if (
     Array.from(
       root.querySelectorAll(
-        ".code-block-heading, .copy-action, img, [role=dialog], [aria-hidden=true]",
+        ".code-block-heading, .copy-action, .diagram-board-stage, .diagram-fallback-banner, img, [role=dialog], [aria-hidden=true]",
       ),
     ).some((node) => range.intersectsNode(node))
   )

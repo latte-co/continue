@@ -48,6 +48,7 @@ export function SubagentTranscript({
   elapsed,
   incomplete = false,
   readingMore = false,
+  truncatedEvents = 0,
   prompt,
   projectPath,
 }: {
@@ -58,6 +59,7 @@ export function SubagentTranscript({
   elapsed: string;
   incomplete?: boolean;
   readingMore?: boolean;
+  truncatedEvents?: number;
   prompt?: string | null;
   projectPath?: string;
 }) {
@@ -115,6 +117,11 @@ export function SubagentTranscript({
             <MessageContent text={instruction} />
           </div>
         </details>
+      )}
+      {truncatedEvents > 0 && (
+        <p className="subagent-empty">
+          记录超出内存展示上限，已省略最早的 {truncatedEvents} 条事件。
+        </p>
       )}
       {segments.map((segment) =>
         segment.process ? (
