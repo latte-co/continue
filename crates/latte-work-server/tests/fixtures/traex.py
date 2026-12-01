@@ -162,16 +162,16 @@ for line in sys.stdin:
         effective_traex_home = pathlib.Path(traex_home) if traex_home else (pathlib.Path(home_dir) / '.trae' if home_dir else None)
         traex_plugins = {}
         if effective_traex_home:
-            for cfg_name in ('traecli.toml', 'config.toml'):
-                cfg_file = effective_traex_home / cfg_name
-                if not cfg_file.is_file():
-                    continue
+            cfg_file = effective_traex_home / 'traecli.toml'
+            if cfg_file.is_file():
                 cur_plugin = None
                 for raw_line in cfg_file.read_text().splitlines():
                     stripped = raw_line.split('#', 1)[0].strip()
                     if stripped.startswith('['):
                         header = stripped.strip('[]').strip()
                         cur_plugin = header[len('plugins.'):].strip().strip('"').strip("'") if header.startswith('plugins.') else None
+                        if cur_plugin is not None:
+                            traex_plugins.setdefault(cur_plugin, True)
                     elif cur_plugin is not None and stripped.startswith('enabled') and '=' in stripped:
                         traex_plugins[cur_plugin] = (stripped.split('=', 1)[1].strip() == 'true')
         if effective_traex_home and (effective_traex_home / 'plugins/cache').is_dir():

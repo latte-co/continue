@@ -1561,6 +1561,13 @@ async fn custom_agent_environment_resolves_agent_commands_and_skill_info_for_col
                         "[plugins.\"doc-tools@local\"]\nenabled = false\n[plugins.\"doc-tools@team-market\"]\nenabled = true\n",
                     )
                     .unwrap();
+                    // Coexisting legacy `config.toml` with opposite plugin toggles must NOT
+                    // override `traecli.toml`.
+                    std::fs::write(
+                        instance_dir.path().join("config.toml"),
+                        "[plugins.\"doc-tools@local\"]\nenabled = true\n[plugins.\"doc-tools@team-market\"]\nenabled = false\n",
+                    )
+                    .unwrap();
                     (
                         instance_dir
                             .path()
@@ -1761,6 +1768,75 @@ async fn custom_agent_environment_resolves_agent_commands_and_skill_info_for_col
                             .any(|c| c.name == "doc-tools:format-doc")
                     );
                     let _ = std::fs::remove_file(project_dir.path().join(".codex/config.toml"));
+
+                    // A `[plugins."doc-tools@local-mp"]` table that omits `enabled` defaults to
+                    // `enabled = true` both before and after refreshing `AgentCommands`.
+                    std::fs::write(
+                        instance_dir.path().join("config.toml"),
+                        "[plugins.\"doc-tools@local-mp\"]\n",
+                    )
+                    .unwrap();
+                    let Response::SkillInfo {
+                        skill: Some(default_enabled_cold),
+                    } = request_with_app_agent_config(
+                        &target,
+                        Request::SkillInfo {
+                            provider: None,
+                            session_id: plugin_session.id.clone(),
+                            name: "doc-tools:format-doc".into(),
+                        },
+                        resolve,
+                    )
+                    .await
+                    .unwrap()
+                    else {
+                        panic!("expected cold SkillInfo when plugin table omits enabled")
+                    };
+                    assert_eq!(
+                        std::path::PathBuf::from(&default_enabled_cold.directory),
+                        plugin_format_dir.canonicalize().unwrap()
+                    );
+                    let Response::AgentCommands {
+                        commands: default_enabled_cmds,
+                    } = request_with_app_agent_config(
+                        &target,
+                        Request::AgentCommands {
+                            agent: "codex".into(),
+                            project_id: project.id.clone(),
+                            provider: None,
+                        },
+                        resolve,
+                    )
+                    .await
+                    .unwrap()
+                    else {
+                        panic!("expected codex commands")
+                    };
+                    assert!(
+                        default_enabled_cmds
+                            .iter()
+                            .any(|c| c.name == "doc-tools:format-doc")
+                    );
+                    let Response::SkillInfo {
+                        skill: Some(default_enabled_cached),
+                    } = request_with_app_agent_config(
+                        &target,
+                        Request::SkillInfo {
+                            provider: None,
+                            session_id: plugin_session.id.clone(),
+                            name: "doc-tools:format-doc".into(),
+                        },
+                        resolve,
+                    )
+                    .await
+                    .unwrap()
+                    else {
+                        panic!("expected cached SkillInfo when plugin table omits enabled")
+                    };
+                    assert_eq!(
+                        std::path::PathBuf::from(&default_enabled_cached.directory),
+                        plugin_format_dir.canonicalize().unwrap()
+                    );
                 }
             }
             ask(

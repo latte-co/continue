@@ -348,9 +348,6 @@ pub(crate) fn traex_skill_info(
     let home = crate::agent_environment::configured_variable("HOME", environment)
         .filter(|v| !v.is_empty())
         .map(std::path::PathBuf::from);
-    let traex_home = crate::agent_environment::configured_variable("TRAEX_HOME", environment)
-        .filter(|v| !v.is_empty())
-        .map(std::path::PathBuf::from);
     let codex_home = crate::agent_environment::configured_variable("CODEX_HOME", environment)
         .filter(|v| !v.is_empty())
         .map(std::path::PathBuf::from);
@@ -373,13 +370,7 @@ pub(crate) fn traex_skill_info(
     if name.contains(':') {
         let parts: Vec<_> = name.split(':').collect();
         let can_check_index = parts.len() == 2 && parts.iter().all(|p| crate::skills::component(p));
-        let traex_dirs: Vec<std::path::PathBuf> = if let Some(th) = &traex_home {
-            vec![th.clone()]
-        } else if let Some(h) = &home {
-            vec![h.join(".trae"), h.join(".traex")]
-        } else {
-            Vec::new()
-        };
+        let traex_dirs = codex_skills::traex_home_dirs(environment, home.as_deref());
         for dir in &traex_dirs {
             if can_check_index && let Some(found) = claude_skills::find_in(project, dir, name)? {
                 return Ok(Some(found));
@@ -390,10 +381,8 @@ pub(crate) fn traex_skill_info(
         }
     }
     let mut user_roots = Vec::new();
-    if let Some(traex_home) = traex_home {
-        user_roots.push(traex_home.join("skills"));
-    } else if let Some(home) = &home {
-        user_roots.extend([".trae/skills", ".traex/skills"].map(|r| home.join(r)));
+    for dir in codex_skills::traex_home_dirs(environment, home.as_deref()) {
+        user_roots.push(dir.join("skills"));
     }
     if let Some(codex_home) = codex_home {
         user_roots.push(codex_home.join("skills"));

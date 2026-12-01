@@ -489,6 +489,22 @@ pub(super) fn is_traex_plugin_enabled_in_dir(
     is_traex_installed_by_default(traex_home, plugin_id, &state.marketplaces)
 }
 
+pub(crate) fn traex_home_dirs(environment: &AgentEnvironment, home: Option<&Path>) -> Vec<PathBuf> {
+    if let Some(th) = crate::agent_environment::configured_variable("TRAE_HOME", environment)
+        .filter(|v| !v.is_empty())
+        .or_else(|| {
+            crate::agent_environment::configured_variable("TRAEX_HOME", environment)
+                .filter(|v| !v.is_empty())
+        })
+    {
+        vec![PathBuf::from(th)]
+    } else if let Some(h) = home {
+        vec![h.join(".trae"), h.join(".traex")]
+    } else {
+        Vec::new()
+    }
+}
+
 pub(super) fn is_native_path_enabled(
     agent: &str,
     project: &Path,
@@ -523,17 +539,7 @@ pub(super) fn is_native_path_enabled(
             return false;
         }
     } else if agent == "traex" {
-        let traex_dirs: Vec<PathBuf> = if let Some(th) =
-            crate::agent_environment::configured_variable("TRAEX_HOME", environment)
-                .filter(|v| !v.is_empty())
-                .map(PathBuf::from)
-        {
-            vec![th]
-        } else if let Some(h) = &home {
-            vec![h.join(".trae"), h.join(".traex")]
-        } else {
-            Vec::new()
-        };
+        let traex_dirs = traex_home_dirs(environment, home.as_deref());
         if let Some((traex_dir, inferred_pid)) = infer_cached_plugin_id(&canon_md, &traex_dirs) {
             let pid = plugin_id.unwrap_or(inferred_pid.as_str());
             if !is_traex_plugin_enabled_in_dir(&traex_dir, pid, &state) {
@@ -1003,12 +1009,19 @@ fn merge_plugins_and_marketplaces(
     layer: ParsedConfigLayer,
     home: Option<&Path>,
 ) {
-    if !layer.plugins.is_empty() || !layer.marketplaces.is_empty() {
+    if layer.saw_plugins_section || !layer.plugins.is_empty() || !layer.marketplaces.is_empty() {
         state.has_plugin_or_marketplace_config = true;
     }
-    for (plugin_id, enabled) in layer.plugins {
+    for (plugin_id, explicit_enabled) in layer.plugins {
         if state.plugins.len() < DIR_ENTRY_LIMIT || state.plugins.contains_key(&plugin_id) {
-            state.plugins.insert(plugin_id, enabled);
+            match explicit_enabled {
+                Some(enabled) => {
+                    state.plugins.insert(plugin_id, enabled);
+                }
+                None => {
+                    state.plugins.entry(plugin_id).or_insert(true);
+                }
+            }
         }
     }
     for (mp_name, raw_source) in layer.marketplaces {
@@ -1049,6 +1062,7 @@ pub(crate) fn load_effective_config_state(
 
     let mut state = ConfigState::default();
     let mut base_files = Vec::new();
+    let mut legacy_rule_files = Vec::new();
     if agent == "codex" {
         base_files.push(PathBuf::from("/etc/codex/config.toml"));
         if let Some(codex_home) = &codex_home {
@@ -1056,30 +1070,45 @@ pub(crate) fn load_effective_config_state(
         }
     } else if agent == "traex" {
         base_files.push(PathBuf::from("/etc/trae/traecli.toml"));
-        base_files.push(PathBuf::from("/etc/trae/config.toml"));
-        if let Some(codex_home) = &codex_home
-            && let Some(text) = read_toml_file(&codex_home.join("config.toml"))
+        if let Some(codex_home) = &codex_home {
+            legacy_rule_files.push(codex_home.join("config.toml"));
+        }
+        if let Some(th) = crate::agent_environment::configured_variable("TRAE_HOME", environment)
+            .filter(|v| !v.is_empty())
+            .or_else(|| {
+                crate::agent_environment::configured_variable("TRAEX_HOME", environment)
+                    .filter(|v| !v.is_empty())
+            })
+            .map(PathBuf::from)
         {
+            let primary = th.join("traecli.toml");
+            if !primary.is_file() {
+                legacy_rule_files.push(th.join("config.toml"));
+            }
+            base_files.push(primary);
+        } else if let Some(home) = &home {
+            let dot_trae = home.join(".trae");
+            let primary = dot_trae.join("traecli.toml");
+            if primary.is_file() || dot_trae.is_dir() {
+                if !primary.is_file() {
+                    legacy_rule_files.push(dot_trae.join("config.toml"));
+                }
+                base_files.push(primary);
+            } else {
+                let fallback = home.join(".traex/traecli.toml");
+                if !fallback.is_file() {
+                    legacy_rule_files.push(home.join(".traex/config.toml"));
+                }
+                base_files.push(fallback);
+            }
+        }
+    }
+
+    for path in &legacy_rule_files {
+        if let Some(text) = read_toml_file(path) {
             state
                 .rules
                 .extend(parse_codex_config_toml(&text, home.as_deref()).rules);
-        }
-        if let Some(traex_home) =
-            crate::agent_environment::configured_variable("TRAEX_HOME", environment)
-                .filter(|v| !v.is_empty())
-                .map(PathBuf::from)
-        {
-            base_files.push(traex_home.join("traecli.toml"));
-            base_files.push(traex_home.join("config.toml"));
-        } else if let Some(home) = &home {
-            for rel in [
-                ".trae/traecli.toml",
-                ".trae/config.toml",
-                ".traex/traecli.toml",
-                ".traex/config.toml",
-            ] {
-                base_files.push(home.join(rel));
-            }
         }
     }
 
@@ -1135,12 +1164,12 @@ pub(crate) fn load_effective_config_state(
         let proj_files: Vec<PathBuf> = if agent == "codex" {
             vec![dir.join(".codex/config.toml")]
         } else if agent == "traex" {
-            vec![
-                dir.join(".trae/traecli.toml"),
-                dir.join(".trae/config.toml"),
-                dir.join(".traex/traecli.toml"),
-                dir.join(".traex/config.toml"),
-            ]
+            let dot_trae = dir.join(".trae");
+            if dot_trae.is_dir() {
+                vec![dot_trae.join("traecli.toml")]
+            } else {
+                vec![dir.join(".traex/traecli.toml")]
+            }
         } else {
             Vec::new()
         };
@@ -1634,28 +1663,33 @@ fn extract_inline_rules(val: TomlVal, home: Option<&Path>, rules: &mut Vec<Skill
 #[derive(Default)]
 struct ParsedConfigLayer {
     rules: Vec<SkillConfigRule>,
-    plugins: Vec<(String, bool)>,
+    plugins: Vec<(String, Option<bool>)>,
+    saw_plugins_section: bool,
     projects: Vec<(String, bool)>,
     marketplaces: Vec<(String, Option<String>)>,
 }
 
-fn extract_inline_plugins(val: TomlVal, plugins: &mut Vec<(String, bool)>) {
+fn extract_inline_plugins(val: TomlVal, plugins: &mut Vec<(String, Option<bool>)>) {
     let TomlVal::Table(entries) = val else {
         return;
     };
     for (key, v) in entries {
         match (key.as_slice(), v) {
             ([plugin_id, field], TomlVal::Bool(enabled)) if field == "enabled" => {
-                plugins.push((plugin_id.clone(), enabled));
+                plugins.push((plugin_id.clone(), Some(enabled)));
             }
             ([plugin_id], TomlVal::Table(sub_entries)) => {
+                plugins.push((plugin_id.clone(), None));
                 for (sub_k, sub_v) in sub_entries {
                     if let ([field], TomlVal::Bool(enabled)) = (sub_k.as_slice(), sub_v)
                         && field == "enabled"
                     {
-                        plugins.push((plugin_id.clone(), enabled));
+                        plugins.push((plugin_id.clone(), Some(enabled)));
                     }
                 }
+            }
+            ([plugin_id, _, ..], _) => {
+                plugins.push((plugin_id.clone(), None));
             }
             _ => {}
         }
@@ -1749,6 +1783,11 @@ fn parse_codex_config_toml(input: &str, home: Option<&Path>) -> ParsedConfigLaye
                 }
                 if is_array && segs.as_slice() == ["skills", "config"] {
                     active_rule = Some(RawRule::default());
+                } else if !is_array && segs.as_slice() == ["plugins"] {
+                    out.saw_plugins_section = true;
+                } else if !is_array && segs.len() >= 2 && segs[0] == "plugins" {
+                    out.saw_plugins_section = true;
+                    out.plugins.push((segs[1].clone(), None));
                 } else if !is_array && segs.len() == 2 && segs[0] == "marketplaces" {
                     out.marketplaces.push((segs[1].clone(), None));
                 }
@@ -1788,21 +1827,25 @@ fn parse_codex_config_toml(input: &str, home: Option<&Path>) -> ParsedConfigLaye
             if let ([k], TomlVal::Bool(enabled)) = (key.as_slice(), val)
                 && k == "enabled"
             {
-                out.plugins.push((current_table[1].clone(), enabled));
+                out.plugins.push((current_table[1].clone(), Some(enabled)));
             }
         } else if current_table.as_slice() == ["plugins"] {
             match (key.as_slice(), val) {
                 ([plugin_id, field], TomlVal::Bool(enabled)) if field == "enabled" => {
-                    out.plugins.push((plugin_id.clone(), enabled));
+                    out.plugins.push((plugin_id.clone(), Some(enabled)));
                 }
                 ([plugin_id], TomlVal::Table(entries)) => {
+                    out.plugins.push((plugin_id.clone(), None));
                     for (sub_k, sub_v) in entries {
                         if let ([field], TomlVal::Bool(enabled)) = (sub_k.as_slice(), sub_v)
                             && field == "enabled"
                         {
-                            out.plugins.push((plugin_id.clone(), enabled));
+                            out.plugins.push((plugin_id.clone(), Some(enabled)));
                         }
                     }
+                }
+                ([plugin_id, _, ..], _) => {
+                    out.plugins.push((plugin_id.clone(), None));
                 }
                 _ => {}
             }
@@ -1869,18 +1912,26 @@ fn parse_codex_config_toml(input: &str, home: Option<&Path>) -> ParsedConfigLaye
                 ([a, plugin_id, field], TomlVal::Bool(enabled))
                     if a == "plugins" && field == "enabled" =>
                 {
-                    out.plugins.push((plugin_id.clone(), enabled));
+                    out.saw_plugins_section = true;
+                    out.plugins.push((plugin_id.clone(), Some(enabled)));
                 }
                 ([a, plugin_id], TomlVal::Table(entries)) if a == "plugins" => {
+                    out.saw_plugins_section = true;
+                    out.plugins.push((plugin_id.clone(), None));
                     for (sub_k, sub_v) in entries {
                         if let ([field], TomlVal::Bool(enabled)) = (sub_k.as_slice(), sub_v)
                             && field == "enabled"
                         {
-                            out.plugins.push((plugin_id.clone(), enabled));
+                            out.plugins.push((plugin_id.clone(), Some(enabled)));
                         }
                     }
                 }
+                ([a, plugin_id, _, ..], _) if a == "plugins" => {
+                    out.saw_plugins_section = true;
+                    out.plugins.push((plugin_id.clone(), None));
+                }
                 ([a], table_val) if a == "plugins" => {
+                    out.saw_plugins_section = true;
                     extract_inline_plugins(table_val, &mut out.plugins);
                 }
                 ([a, proj_path, field], TomlVal::Str(level))
@@ -3172,6 +3223,212 @@ mod tests {
                 &team_traex_entry,
                 "doc-tools:format-doc",
                 None
+            )
+            .is_some()
+        );
+    }
+
+    #[test]
+    fn plugin_table_defaults_to_enabled_and_traex_ignores_conflicting_config_toml() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().join("home");
+        let codex_home = home.join(".codex");
+        let traex_home = home.join(".trae");
+        let repo = temp.path().join("repo");
+        std::fs::create_dir_all(repo.join(".git")).unwrap();
+        std::fs::write(repo.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+        std::fs::create_dir_all(repo.join(".codex")).unwrap();
+
+        let plugin_root = codex_home.join("plugins/cache/review-local/doc-tools/0.1.0");
+        std::fs::create_dir_all(plugin_root.join(".codex-plugin")).unwrap();
+        std::fs::write(
+            plugin_root.join(".codex-plugin/plugin.json"),
+            r#"{"name":"doc-tools","version":"0.1.0","skills":"./skills/"}"#,
+        )
+        .unwrap();
+        write_skill(
+            &plugin_root.join("skills/format-doc"),
+            "format-doc",
+            "Default-enabled plugin skill",
+        );
+        let canon_format_dir = plugin_root
+            .join("skills/format-doc")
+            .canonicalize()
+            .unwrap();
+        let format_entry = NativeSkillEntry {
+            path: canon_format_dir
+                .join("SKILL.md")
+                .to_string_lossy()
+                .into_owned(),
+            plugin_id: Some("doc-tools@review-local".into()),
+            scope: Some("user".into()),
+        };
+
+        let env = AgentEnvironment(BTreeMap::from([
+            ("HOME".into(), home.to_string_lossy().into_owned()),
+            (
+                "CODEX_HOME".into(),
+                codex_home.to_string_lossy().into_owned(),
+            ),
+            (
+                "TRAEX_HOME".into(),
+                traex_home.to_string_lossy().into_owned(),
+            ),
+        ]));
+
+        // 1) Empty `[plugins]` table (no plugin entry) keeps plugin disabled (`None`).
+        std::fs::write(codex_home.join("config.toml"), "[plugins]\n").unwrap();
+        assert!(find(&repo, "doc-tools:format-doc", &env).unwrap().is_none());
+        assert!(
+            inspect_verified_native_path(
+                "codex",
+                &repo,
+                &env,
+                &format_entry,
+                "doc-tools:format-doc",
+                None,
+            )
+            .is_none()
+        );
+
+        // 2) `[plugins."doc-tools@review-local"]` (and inline equivalents) without `enabled`
+        //    defaults to enabled = true on both cold and cached lookups.
+        for cfg in [
+            "[plugins.\"doc-tools@review-local\"]\n",
+            "[plugins.\"doc-tools@review-local\".mcp]\nfoo = \"bar\"\n",
+            "[plugins]\n\"doc-tools@review-local\" = {}\n",
+            "plugins = { \"doc-tools@review-local\" = {} }\n",
+        ] {
+            std::fs::write(codex_home.join("config.toml"), cfg).unwrap();
+            let cold = find(&repo, "doc-tools:format-doc", &env)
+                .unwrap()
+                .unwrap_or_else(|| panic!("expected cold match for {cfg:?}"));
+            assert_eq!(PathBuf::from(&cold.directory), canon_format_dir);
+            let verified = inspect_verified_native_path(
+                "codex",
+                &repo,
+                &env,
+                &format_entry,
+                "doc-tools:format-doc",
+                None,
+            )
+            .unwrap_or_else(|| panic!("expected verified match for {cfg:?}"));
+            assert_eq!(PathBuf::from(&verified.directory), canon_format_dir);
+        }
+
+        // 3) User explicit `enabled = false` is NOT overridden by an empty `[plugins."id"]` table
+        //    in a trusted project layer, matching Codex TOML table-merge semantics.
+        let canon_repo = repo.canonicalize().unwrap();
+        std::fs::write(
+            codex_home.join("config.toml"),
+            format!(
+                "[plugins.\"doc-tools@review-local\"]\nenabled = false\n[projects.\"{}\"]\ntrust_level = \"trusted\"\n",
+                canon_repo.display()
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            repo.join(".codex/config.toml"),
+            "[plugins.\"doc-tools@review-local\"]\n",
+        )
+        .unwrap();
+        assert!(find(&repo, "doc-tools:format-doc", &env).unwrap().is_none());
+        assert!(
+            inspect_verified_native_path(
+                "codex",
+                &repo,
+                &env,
+                &format_entry,
+                "doc-tools:format-doc",
+                None,
+            )
+            .is_none()
+        );
+
+        // 4) TraeX coexisting `traecli.toml` and `config.toml` with opposite plugin toggles:
+        //    `traecli.toml` is authoritative and `config.toml` never overrides plugin selection.
+        for (mp_name, desc) in [
+            ("local", "wrong local copy from config.toml"),
+            (
+                "team-market",
+                "authoritative team-market copy from traecli.toml",
+            ),
+        ] {
+            let root = traex_home
+                .join("plugins/cache")
+                .join(mp_name)
+                .join("doc-tools/0.1.0");
+            std::fs::create_dir_all(root.join(".codex-plugin")).unwrap();
+            std::fs::write(
+                root.join(".codex-plugin/plugin.json"),
+                r#"{"name":"doc-tools","version":"0.1.0","skills":"./skills/"}"#,
+            )
+            .unwrap();
+            write_skill(&root.join("skills/format-doc"), "format-doc", desc);
+        }
+        std::fs::write(
+            traex_home.join("traecli.toml"),
+            "[plugins.\"doc-tools@local\"]\nenabled = false\n[plugins.\"doc-tools@team-market\"]\nenabled = true\n",
+        )
+        .unwrap();
+        std::fs::write(
+            traex_home.join("config.toml"),
+            "[plugins.\"doc-tools@local\"]\nenabled = true\n[plugins.\"doc-tools@team-market\"]\nenabled = false\n",
+        )
+        .unwrap();
+
+        let traex_state = load_effective_config_state("traex", &repo, &env);
+        let traex_cold =
+            find_traex_plugin_in_home(&traex_home, "doc-tools:format-doc", &traex_state)
+                .unwrap()
+                .expect("traex cold lookup must use traecli.toml");
+        let expected_team_dir = traex_home
+            .join("plugins/cache/team-market/doc-tools/0.1.0/skills/format-doc")
+            .canonicalize()
+            .unwrap();
+        assert_eq!(
+            traex_cold.description,
+            "authoritative team-market copy from traecli.toml"
+        );
+        assert_eq!(PathBuf::from(&traex_cold.directory), expected_team_dir);
+
+        let local_traex_entry = NativeSkillEntry {
+            path: traex_home
+                .join("plugins/cache/local/doc-tools/0.1.0/skills/format-doc/SKILL.md")
+                .canonicalize()
+                .unwrap()
+                .to_string_lossy()
+                .into_owned(),
+            plugin_id: None,
+            scope: Some("user".into()),
+        };
+        let team_traex_entry = NativeSkillEntry {
+            path: expected_team_dir
+                .join("SKILL.md")
+                .to_string_lossy()
+                .into_owned(),
+            plugin_id: None,
+            scope: Some("user".into()),
+        };
+        assert!(
+            inspect_verified_native_path(
+                "traex",
+                &repo,
+                &env,
+                &local_traex_entry,
+                "doc-tools:format-doc",
+                None,
+            )
+            .is_none()
+        );
+        assert!(
+            inspect_verified_native_path(
+                "traex",
+                &repo,
+                &env,
+                &team_traex_entry,
+                "doc-tools:format-doc",
+                None,
             )
             .is_some()
         );

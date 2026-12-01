@@ -148,6 +148,7 @@ for line in sys.stdin:
                     header = stripped.strip('[]').strip()
                     if header.startswith('plugins.'):
                         cur_plugin = header[len('plugins.'):].strip().strip('"').strip("'")
+                        enabled_plugins.setdefault(cur_plugin, True)
                     elif header.startswith('projects.'):
                         raw_proj = header[len('projects.'):].strip().strip('"').strip("'")
                         cur_project = str(pathlib.Path(raw_proj).resolve())
@@ -176,6 +177,8 @@ for line in sys.stdin:
                 if stripped.startswith('['):
                     header = stripped.strip('[]').strip()
                     cur_plugin = header[len('plugins.'):].strip().strip('"').strip("'") if header.startswith('plugins.') else None
+                    if cur_plugin is not None:
+                        enabled_plugins.setdefault(cur_plugin, True)
                 elif cur_plugin is not None and stripped.startswith('enabled') and '=' in stripped:
                     val = stripped.split('=', 1)[1].strip()
                     enabled_plugins[cur_plugin] = (val == 'true')
