@@ -446,14 +446,21 @@ handoff reuses a source file and preserves its other hosts, so a fresh quit
 record can be written while recovery is in progress, including beyond the first page. A reachable
 local daemon's durable unknown-close state retains the quit journal while allowing
 the connection to open for manual verification; transport failures remain errors.
-Before reaping Claude, the host sends the native `end_session` request to stop
-new work and let the CLI clean up its background tasks. Close confirmation
-requires the matching acknowledgement, expected exit (code `0`, or code `1`
-after an observed error/interrupted parent `result`, matching Claude CLI `-p`
-teardown), and a full drain of task lifecycle events through EOF. This includes
-task starts that had not reached the actor when the close began. A crash before
-the acknowledgement or an unexpected exit leaves the close pending even when
-the process has exited and the observed task set is empty.
+Before reaping Claude on an explicit session close, archive or Quit, the host
+sends the native `end_session` request to stop new work and let the CLI clean up
+its background tasks. Explicit close confirmation requires the matching
+acknowledgement, expected exit (code `0`, or code `1` after an observed
+error/interrupted parent `result`, matching Claude CLI `-p` teardown), and a full
+drain of task lifecycle events through EOF. This includes task starts that had
+not reached the actor when the close began. By contrast, abnormal turn
+interruptions (CLI crash, unexpected EOF, protocol error) and explicit turn Stop
+or Stop-timeout resets reap the owned OS process group and registered auxiliary
+jobs without marking `agent_close_pending`, settling as `Failed` or `Stopped` so
+the conversation can be resumed directly. Even when an inactive session retains
+`agent_close_pending` from an earlier unconfirmed close (with no live actor or
+auxiliary owner), explicitly sending or dispatching a user message reconciles
+that marker and activates the session, while passive open, Undo, Archive and Quit
+remain fenced until confirmed or reactivated.
 The host still reaps the Agent process group within a deadline. An App
 reclaim fences stale closes from an earlier App instance. New requests are blocked
 while quitting; admitted requests cannot send new work after claiming a resource

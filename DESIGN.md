@@ -350,16 +350,16 @@ To keep every page visually calm, dense, and cohesive:
        headings or code.
     4. `--color-text-faint`: Non-textual decorative chrome (`$` prompt sigils,
        `/` separators, resting chevrons, diff line-number gutters; `>= 2.55:1`).
-  - **Surgical Point Anchors & Calm Neutral Composer Focus**: `--color-primary` is
-    reserved for quiet semantic anchors — Markdown hyperlinks, Composer
-    `caret-color`, active sidebar session/nav capsule (`2.5px × 14px`), selected
-    project folder icon, `TurnNavigator` `aria-current="location"` bar,
-    `BrandLogo` working pupil glint, and the Welcome empty-state ambient
-    spotlight. Because `Composer` stays focused throughout most sessions,
-    `:focus-within` (`--shadow-composer-focus`) steps cleanly along the neutral
-    graphite border ramp (`1px` crisp neutral hairline + subtle elevation, zero
-    colored outer glow) so focused input never collides visually with elevated
-    permission warnings (`--color-warning`).
+  - **Surgical Point Anchors & Dual-Layer Composer Focus Halo**: `--color-primary` is
+    reserved for high-signal semantic anchors — Markdown hyperlinks, Composer
+    `:focus-within` dual-layer halo (`--shadow-composer-focus`: `1px` accent-mixed
+    ring + `3.5px` low-alpha `--color-brand-soft` outer glow) + `caret-color`,
+    active sidebar session/nav capsule (`2.5px × 14px`), selected project folder
+    icon, `TurnNavigator` `aria-current="location"` bar, `BrandLogo` working
+    pupil glint, and the Welcome empty-state ambient spotlight. Because default
+    Glacier Slate Blue (`#7CA6F2` / `#2B5CD9`) is decoupled from warning amber
+    (`--color-warning` `#E8B658`), the focused Composer remains unmistakable
+    without colliding with elevated permission warnings.
   - **Light-Mode White-on-White & Ink Polarity**: In light themes, `StageIsland`,
     `Card`, `CardList`, `Disclosure`, `Composer`, and form controls
     (`--color-control-bg`) remain crisp canvas white (`#FFFFFF` in default light)

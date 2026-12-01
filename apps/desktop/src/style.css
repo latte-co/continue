@@ -4129,22 +4129,44 @@ button.recent-notice {
 .status-center-popover li + li {
   border-top: 1px solid var(--color-border-subtle);
 }
-.status-center-title {
+.status-center-header-actions {
   display: flex;
   align-items: center;
+  gap: var(--space-1);
+}
+.status-center-clear-all {
+  color: var(--color-text-muted);
+}
+.status-center-clear-all:hover:not(:disabled) {
+  color: var(--color-text);
+}
+.status-center-title {
+  display: flex;
+  align-items: flex-start;
   gap: var(--space-2);
   overflow-wrap: anywhere;
 }
-.status-center-title svg {
+.status-center-title > svg {
   flex-shrink: 0;
+  margin-top: 2px;
 }
-.status-center-popover li[data-level="error"] svg {
+.status-center-title > strong {
+  flex: 1;
+  min-width: 0;
+  line-height: 1.4;
+}
+.status-center-dismiss {
+  flex-shrink: 0;
+  margin: -3px -4px -3px 0;
+  color: var(--color-text-muted);
+}
+.status-center-popover li[data-level="error"] .status-center-title > svg {
   color: var(--color-danger);
 }
-.status-center-popover li[data-level="warning"] svg {
+.status-center-popover li[data-level="warning"] .status-center-title > svg {
   color: var(--color-warning);
 }
-.status-center-popover li[data-level="success"] svg {
+.status-center-popover li[data-level="success"] .status-center-title > svg {
   color: var(--color-success);
 }
 .status-center-popover li p {

@@ -594,7 +594,14 @@ async fn denies_permissions_and_bounds_paths_and_failures() {
         ));
         let pid = agent_pid(project.path());
         send(&mut c, &id, text, text).await;
-        wait(&mut c, &id, Status::Unknown).await;
+        let events = wait(&mut c, &id, Status::Failed).await;
+        assert!(events.iter().any(|e| matches!(
+            e.event,
+            EventKind::State {
+                status: Status::Failed,
+                ..
+            }
+        )));
         assert_gone(pid).await;
         let Response::Session { session } = ask(
             &mut c,
@@ -606,13 +613,7 @@ async fn denies_permissions_and_bounds_paths_and_failures() {
         else {
             panic!("session");
         };
-        let close_id = session
-            .agent_close_pending
-            .expect("native close evidence is missing");
-        assert!(
-            matches!(ask(&mut c, Request::ConfirmAgentClosed { session_id: id.clone(), close_id }).await,
-            Response::Session { session } if session.agent_close_pending.is_none())
-        );
+        assert_eq!(session.agent_close_pending, None);
     }
 }
 #[tokio::test]
@@ -3539,18 +3540,11 @@ async fn quit_drains_late_task_starts_and_preserves_unconfirmed_shutdown() {
 }
 
 #[tokio::test]
-async fn claude_crash_before_task_started_leaves_detached_process_and_fences_reopen() {
-    use latte_work_protocol::lifecycle::Resource;
+async fn claude_crash_reaps_owned_group_preserves_failure_and_allows_direct_continuation() {
     let host = Host::start().await;
     let project = tempfile::tempdir().unwrap();
     let mut client = host.client().await;
     let id = session(&mut client, project.path()).await;
-    let server_id = client.server_id().to_owned();
-    let resources = vec![Resource::AgentSession(id.clone())];
-    client
-        .claim_resources("app".into(), resources.clone())
-        .await
-        .unwrap();
     send(
         &mut client,
         &id,
@@ -3558,7 +3552,7 @@ async fn claude_crash_before_task_started_leaves_detached_process_and_fences_reo
         "background-detached-crash",
     )
     .await;
-    wait(&mut client, &id, Status::Unknown).await;
+    wait(&mut client, &id, Status::Failed).await;
     let pid = Pid::from_raw(
         std::fs::read_to_string(project.path().join("crashed-background-pid"))
             .unwrap()
@@ -3580,42 +3574,40 @@ async fn claude_crash_before_task_started_leaves_detached_process_and_fences_reo
     else {
         panic!("session");
     };
-    let close_id = session
-        .agent_close_pending
-        .expect("crash has no closing receipt");
-    assert!(matches!(ask(&mut client, Request::OpenAgentSession {
-        session_id: id.clone(), provider: None,
-    }).await, Response::Error { message, .. } if message.contains("待确认")));
-    assert!(
-        client
-            .close_owned_resources(server_id, "app".into(), resources)
-            .await
-            .is_err()
-    );
-    assert!(process_is_running(pid));
-
-    // Only the test owns this PID. Model the user's explicit verification
-    // before releasing the durable fence.
-    kill(pid, Signal::SIGTERM).unwrap();
-    let deadline = Instant::now() + Duration::from_secs(3);
-    while process_is_running(pid) {
-        assert!(Instant::now() < deadline);
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-    assert!(matches!(ask(&mut client, Request::ConfirmAgentClosed {
-        session_id: id.clone(), close_id,
-    }).await, Response::Session { session } if session.agent_close_pending.is_none()));
+    assert_eq!(session.agent_close_pending, None);
+    // An interrupted turn still cannot be blindly undone, while continuing the
+    // conversation works directly without manual close confirmation.
+    assert!(matches!(
+        ask(
+            &mut client,
+            Request::UndoTurnChanges {
+                session_id: id.clone(),
+                request_id: "crash-with-detached-shell".into(),
+            }
+        )
+        .await,
+        Response::Error { .. }
+    ));
     assert!(matches!(
         ask(
             &mut client,
             Request::OpenAgentSession {
-                session_id: id,
+                session_id: id.clone(),
                 provider: None,
             }
         )
         .await,
         Response::Ok
     ));
+    send(&mut client, &id, "resume-after-crash", "hello").await;
+    wait(&mut client, &id, Status::Completed).await;
+
+    kill(pid, Signal::SIGTERM).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while process_is_running(pid) {
+        assert!(Instant::now() < deadline);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
 }
 
 #[tokio::test]
@@ -9092,10 +9084,52 @@ async fn claude_close_accepts_exit_one_only_after_interrupted_turn_not_healthy_t
         Response::Error { .. }
     ));
     assert!(matches!(
-        ask(&mut c, Request::Session { session_id: id }).await,
+        ask(&mut c, Request::Session { session_id: id.clone() }).await,
         Response::Session { session }
             if session.agent_session_open == Some(false) && session.agent_close_pending.is_some()
     ));
+    // Sending a new user message directly reactivates the session without manual close confirmation.
+    send(&mut c, &id, "resume-after-unconfirmed-close", "hello").await;
+    wait(&mut c, &id, Status::Completed).await;
+    assert!(matches!(
+        ask(&mut c, Request::Session { session_id: id }).await,
+        Response::Session { session }
+            if session.agent_session_open == Some(true) && session.agent_close_pending.is_none()
+    ));
+    // Stopping a turn whose reset exits non-zero without a result frame never sets close_pending.
+    let id = session(&mut c, root.path()).await;
+    queue_send(&mut c, &id, "head", "native-queue-head").await;
+    native_queue_ready(&mut c, &id).await;
+    queue_send(&mut c, &id, "buffered", "native-message-buffered").await;
+    assert!(matches!(
+        dispatch_queue(&mut c, &id, "buffered", false).await,
+        Response::MessageQueue { .. }
+    ));
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !std::fs::read_to_string(root.path().join("native-inputs"))
+        .unwrap_or_default()
+        .contains("native-message-buffered")
+    {
+        assert!(Instant::now() < deadline, "buffered input not read");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(matches!(
+        ask(
+            &mut c,
+            Request::Cancel {
+                session_id: id.clone(),
+            }
+        )
+        .await,
+        Response::Ok
+    ));
+    wait(&mut c, &id, Status::Stopped).await;
+    assert!(matches!(
+        ask(&mut c, Request::Session { session_id: id.clone() }).await,
+        Response::Session { session } if session.agent_close_pending.is_none()
+    ));
+    send(&mut c, &id, "after-stop-exit-one", "hello").await;
+    wait(&mut c, &id, Status::Completed).await;
 
     // 3. Turn 1 interrupted with error result, then Turn 2 starts on the same
     // process and closes with exit 1 without emitting a Turn 2 error result:
@@ -9157,9 +9191,16 @@ async fn claude_close_accepts_exit_one_only_after_interrupted_turn_not_healthy_t
         Response::Error { .. }
     ));
     assert!(matches!(
-        ask(&mut c, Request::Session { session_id: id }).await,
+        ask(&mut c, Request::Session { session_id: id.clone() }).await,
         Response::Session { session }
             if session.agent_session_open == Some(false) && session.agent_close_pending.is_some()
+    ));
+    send(&mut c, &id, "resume-turn-3", "hello").await;
+    wait(&mut c, &id, Status::Completed).await;
+    assert!(matches!(
+        ask(&mut c, Request::Session { session_id: id }).await,
+        Response::Session { session }
+            if session.agent_session_open == Some(true) && session.agent_close_pending.is_none()
     ));
 }
 

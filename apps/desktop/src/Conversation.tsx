@@ -655,8 +655,6 @@ export function Conversation({
       !modelReady ||
       liveSessionState === "opening" ||
       liveSessionState === "restoring" ||
-      liveSessionState === "error" ||
-      liveSessionState === "unknown" ||
       session?.archived
     )
       return false;
@@ -746,6 +744,7 @@ export function Conversation({
       error:
         session &&
         connected &&
+        !session.agent_close_pending &&
         liveSessionState &&
         ["error", "unknown"].includes(liveSessionState)
           ? agentSessionError || agentSessionLabels[liveSessionState]
@@ -1061,12 +1060,9 @@ export function Conversation({
                                 !queueEditing &&
                                 !preparingHistory &&
                                 !session?.archived &&
-                                ![
-                                  "opening",
-                                  "restoring",
-                                  "error",
-                                  "unknown",
-                                ].includes(liveSessionState ?? "");
+                                !["opening", "restoring"].includes(
+                                  liveSessionState ?? "",
+                                );
                               let recoveryAction:
                                 TurnErrorRecoveryAction | undefined;
                               if (canAct) {
@@ -1566,8 +1562,6 @@ export function Conversation({
                         !modelReady ||
                         liveSessionState === "opening" ||
                         liveSessionState === "restoring" ||
-                        liveSessionState === "error" ||
-                        liveSessionState === "unknown" ||
                         !hasContent ||
                         !projectName ||
                         !connected ||

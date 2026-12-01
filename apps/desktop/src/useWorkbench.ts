@@ -1584,19 +1584,49 @@ export function useWorkbench() {
           : undefined,
       );
       if (pendingSend.current?.id === id) pendingSend.current = undefined;
+      const sessionKey = agentSessionKey(hostId, target.id);
+      setAgentSessionTransitions((old) => {
+        if (old[sessionKey]?.phase !== "error") return old;
+        const next = { ...old };
+        delete next[sessionKey];
+        return next;
+      });
+      setPinCache((old) =>
+        old[hostId]
+          ? {
+              ...old,
+              [hostId]: old[hostId].map((s) =>
+                s.id === target.id
+                  ? {
+                      ...s,
+                      agent_close_pending: undefined,
+                      ...(admission.kind === "accepted" && !admission.duplicate
+                        ? { status: "running", model, effort, permission_mode }
+                        : {}),
+                    }
+                  : s,
+              ),
+            }
+          : old,
+      );
       if (
         selection.current.hostId !== hostId ||
         selection.current.projectId !== projectId
       )
         return true;
-      if (admission.kind === "accepted" && !admission.duplicate)
-        setSessions((previous) =>
-          previous.map((s) =>
-            s.id === target.id
-              ? { ...s, status: "running", model, effort, permission_mode }
-              : s,
-          ),
-        );
+      setSessions((previous) =>
+        previous.map((s) =>
+          s.id === target.id
+            ? {
+                ...s,
+                agent_close_pending: undefined,
+                ...(admission.kind === "accepted" && !admission.duplicate
+                  ? { status: "running", model, effort, permission_mode }
+                  : {}),
+              }
+            : s,
+        ),
+      );
       setError("");
       return true;
     } catch (e) {

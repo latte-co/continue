@@ -41,24 +41,84 @@ export function useStatusIssues(issues: StatusIssue[]) {
   useStatusNotices([...next.values()]);
 }
 
+interface DismissedRecord {
+  signature: string;
+  observedIdleAfterDismiss: boolean;
+  sawPendingRetry: boolean;
+}
+
 const sources = new Map<symbol, StatusNotice[]>();
+const dismissed = new Map<string, DismissedRecord>();
 const listeners = new Set<() => void>();
 const priority = { error: 0, warning: 1, info: 2, success: 3 };
 let snapshot: { notices: StatusNotice[]; total: number } = {
   notices: [],
   total: 0,
 };
-function publish() {
+
+function dismissalSignature(notice: StatusNotice) {
+  return JSON.stringify([notice.level, notice.title, notice.detail]);
+}
+
+function activeUniqueNotices(): Map<string, StatusNotice> {
   const unique = new Map<string, StatusNotice>();
   for (const notices of sources.values())
     for (const notice of notices) unique.set(notice.id, notice);
+  return unique;
+}
+
+function publish() {
+  const unique = activeUniqueNotices();
+  for (const [id, record] of dismissed) {
+    const current = unique.get(id);
+    if (!current || dismissalSignature(current) !== record.signature) {
+      dismissed.delete(id);
+      continue;
+    }
+    if (!current.pending) {
+      if (record.sawPendingRetry) {
+        dismissed.delete(id);
+      } else {
+        record.observedIdleAfterDismiss = true;
+      }
+    } else if (record.observedIdleAfterDismiss) {
+      record.sawPendingRetry = true;
+    }
+  }
+  const visible = [...unique.values()].filter(
+    (notice) => !dismissed.has(notice.id),
+  );
   snapshot = {
-    notices: [...unique.values()]
+    notices: visible
       .sort((a, b) => priority[a.level] - priority[b.level])
       .slice(0, 100),
-    total: unique.size,
+    total: visible.length,
   };
   listeners.forEach((listener) => listener());
+}
+
+export function dismissStatusNotice(id: string) {
+  const target = activeUniqueNotices().get(id);
+  if (!target) return;
+  dismissed.set(id, {
+    signature: dismissalSignature(target),
+    observedIdleAfterDismiss: !target.pending,
+    sawPendingRetry: false,
+  });
+  publish();
+}
+
+export function clearAllStatusNotices() {
+  const unique = activeUniqueNotices();
+  if (unique.size === 0) return;
+  for (const [id, notice] of unique) {
+    dismissed.set(id, {
+      signature: dismissalSignature(notice),
+      observedIdleAfterDismiss: !notice.pending,
+      sawPendingRetry: false,
+    });
+  }
+  publish();
 }
 function subscribe(listener: () => void) {
   listeners.add(listener);

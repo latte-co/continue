@@ -146,6 +146,9 @@ it("edits, persists, restores and resets only the selected palette", () => {
   expect(
     document.documentElement.style.getPropertyValue("--color-primary"),
   ).toBe("#FF0000");
+  expect(
+    document.documentElement.style.getPropertyValue("--shadow-composer-focus"),
+  ).toContain("0 0 0 3.5px #FF000022");
   fireEvent.click(screen.getByRole("switch", { name: "半透明侧边栏" }));
   expect(
     document.documentElement.style.getPropertyValue("--color-sidebar"),
@@ -298,7 +301,10 @@ it("migrates untouched legacy Latte palettes while preserving explicit serif cho
   expect(readAppearance().settings.light.accent).toBe("#2B5CD9");
   expect(
     themeTokens(defaultAppearance().dark)["--shadow-composer-focus"],
-  ).not.toContain("#7CA6F2");
+  ).toContain("0 0 0 3.5px #7CA6F222");
+  expect(
+    themeTokens(defaultAppearance().light)["--shadow-composer-focus"],
+  ).toContain("0 0 0 3.5px #2B5CD91c");
 
   // Manually importing a theme JSON (even containing legacy Latte colors or uiWeight "400") must NOT be re-migrated.
   localStorage.clear();

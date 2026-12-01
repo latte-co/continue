@@ -1952,10 +1952,6 @@ async fn durable_unknown_main_close_blocks_undo_quit_and_replacement_until_confi
             .await,
             Response::Error { .. }
         ));
-        assert!(matches!(
-            send(&mut client, &main.id, "replacement", "hello").await,
-            Response::Error { .. }
-        ));
         assert_eq!(std::fs::read_to_string(&file).unwrap(), "main edit\n");
     }
     assert!(matches!(
@@ -1973,7 +1969,26 @@ async fn durable_unknown_main_close_blocks_undo_quit_and_replacement_until_confi
         matches!(ask(&mut client, Request::UndoTurnChanges { session_id: main.id.clone(), request_id: "edit".into() }).await,
         Response::TurnChanges { changes } if changes.undo == TurnUndoStatus::Reverted)
     );
-    assert_eq!(std::fs::read_to_string(file).unwrap(), "before\n");
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "before\n");
+
+    // Direct user continuation reconciles an inactive pending-close marker without
+    // requiring manual menu confirmation before sending the next message.
+    // Restore the fixture's prior-turn marker removed by UndoTurnChanges above.
+    std::fs::write(root.path().join("codex-inputs"), "").unwrap();
+    db.execute(
+        "INSERT INTO unconfirmed_agent_closes(session_id,reason,close_id) VALUES (?1,'close unconfirmed','close-token-2')",
+        [&main.id],
+    )
+    .unwrap();
+    assert!(matches!(
+        send(&mut client, &main.id, "continue-directly", "hello").await,
+        Response::Accepted { duplicate: false }
+    ));
+    wait(&mut client, &main.id, Status::Completed).await;
+    assert!(matches!(
+        ask(&mut client, Request::Session { session_id: main.id.clone() }).await,
+        Response::Session { session } if session.agent_close_pending.is_none()
+    ));
 }
 
 async fn check_detached_side_writes(completed: bool, restart_server: bool) {
