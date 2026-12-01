@@ -14,7 +14,9 @@ finish with project-owned ad-hoc signing and strict bundle verification. The CLI
 
 `make test-unit` runs Rust crate-local and frontend reducer tests.
 `make test-e2e` runs the final server binary through its real socket bridge with
-a deterministic Claude CLI fixture. `make test-doc` runs Rust documentation
+a deterministic Claude CLI fixture (when running inside an OpenCode ACP session whose
+inherited `OPENCODE_CONFIG_CONTENT` points at a live socket plugin, isolate the gate
+with `env -u OPENCODE_CONFIG_CONTENT make ci`). `make test-doc` runs Rust documentation
 tests. On macOS, `make test-native` compiles and runs the standalone WebKit
 site-data boundary and localhost favicon transport harnesses. They use a disposable
 cookie store and loopback HTTP fixture, without browsing, login state or model calls.
