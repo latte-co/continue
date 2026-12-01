@@ -5,6 +5,7 @@ import {
   Children,
   createContext,
   isValidElement,
+  memo,
   useCallback,
   useContext,
   useEffect,
@@ -1005,27 +1006,34 @@ function MarkdownTableCell({
   );
 }
 
-export function MessageContent({ text }: { text: string }) {
+const ASSISTANT_REMARK_PLUGINS = [remarkGfm, remarkBreakTags];
+const ASSISTANT_MARKDOWN_COMPONENTS = {
+  pre: CodeBlock,
+  a: MarkdownLink,
+  code: InlineCodeRef,
+  img: MarkdownImage,
+  table: MarkdownTable,
+  th: MarkdownTableHeaderCell,
+  td: MarkdownTableCell,
+};
+
+export const MessageContent = memo(function MessageContent({
+  text,
+}: {
+  text: string;
+}) {
   return (
     <ImageGalleryBoundary>
       <ReactMarkdown
-        remarkPlugins={[remarkGfm, remarkBreakTags]}
+        remarkPlugins={ASSISTANT_REMARK_PLUGINS}
         urlTransform={preserveLocalTargets}
-        components={{
-          pre: CodeBlock,
-          a: MarkdownLink,
-          code: InlineCodeRef,
-          img: MarkdownImage,
-          table: MarkdownTable,
-          th: MarkdownTableHeaderCell,
-          td: MarkdownTableCell,
-        }}
+        components={ASSISTANT_MARKDOWN_COMPONENTS}
       >
         {text}
       </ReactMarkdown>
     </ImageGalleryBoundary>
   );
-}
+});
 
 export function UserMessageMarkdown({ text }: { text: string }) {
   return (

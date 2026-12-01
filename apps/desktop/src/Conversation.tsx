@@ -478,6 +478,8 @@ export function Conversation({
       height: el.scrollHeight,
     };
   }, [events, positionScope, positions]);
+  const liveTurnRef = useRef(Boolean(active || sendingInCurrentScope));
+  liveTurnRef.current = Boolean(active || sendingInCurrentScope);
   useLayoutEffect(() => {
     const el = scroller.current;
     if (!el) return;
@@ -486,7 +488,29 @@ export function Conversation({
     };
     scrollToLatest();
     if (typeof ResizeObserver === "undefined") return;
-    const observer = new ResizeObserver(scrollToLatest);
+    let prevScrollHeight = el.scrollHeight;
+    let prevClientHeight = el.clientHeight;
+    const observer = new ResizeObserver(() => {
+      const nextScrollHeight = el.scrollHeight;
+      const nextClientHeight = el.clientHeight;
+      const contentChanged = nextScrollHeight !== prevScrollHeight;
+      const viewportChanged = nextClientHeight !== prevClientHeight;
+      prevScrollHeight = nextScrollHeight;
+      prevClientHeight = nextClientHeight;
+      if (!follow.current) return;
+      // When only the scroll viewport resized while idle (e.g. Composer grew/shrank
+      // from adding or removing an annotation/quote chip), keep scrollTop anchored
+      // so the message being read or annotated does not jump.
+      if (
+        !contentChanged &&
+        viewportChanged &&
+        prevClientHeight > 0 &&
+        !liveTurnRef.current
+      ) {
+        return;
+      }
+      el.scrollTo({ top: nextScrollHeight });
+    });
     observer.observe(el);
     const content = el.querySelector(".messages, .welcome");
     if (content) observer.observe(content);

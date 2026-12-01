@@ -2,9 +2,6 @@
   position: relative;
   isolation: isolate;
 }
-.annotated-message[data-annotations="true"] {
-  padding-right: 24px;
-}
 .annotation-body {
   position: relative;
   z-index: 0;

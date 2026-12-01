@@ -188,8 +188,10 @@ export function Composer(props: Props) {
   const dragDepth = useRef(0);
   const [retryFiles, setRetryFiles] = useState<File[]>([]);
   useEffect(() => {
-    if (props.focusRequest && !props.hidden)
-      (inlineInput.current ?? input.current)?.focus();
+    if (props.focusRequest && !props.hidden) {
+      if (inlineInput.current) inlineInput.current.focus();
+      else input.current?.focus({ preventScroll: true });
+    }
   }, [props.focusRequest, props.hidden]);
   // The conceal remount drops focus; restore it when the submission resolves
   // unless the user has already moved focus elsewhere.
@@ -202,8 +204,10 @@ export function Composer(props: Props) {
       !concealSubmitted &&
       !hidden &&
       document.activeElement === document.body
-    )
-      (inlineInput.current ?? input.current)?.focus();
+    ) {
+      if (inlineInput.current) inlineInput.current.focus();
+      else input.current?.focus({ preventScroll: true });
+    }
   }, [concealSubmitted, hidden]);
   const composing = useRef(false);
   const [imeActive, setImeActive] = useState(false);

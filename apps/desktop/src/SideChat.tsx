@@ -693,6 +693,8 @@ function SideChatPane({
     key,
   ]);
 
+  const busyRef = useRef(busy);
+  busyRef.current = busy;
   useLayoutEffect(() => {
     const el = scroll.current;
     if (!active) {
@@ -713,8 +715,25 @@ function SideChatPane({
       restoredPosition.current = true;
     }
     if (typeof ResizeObserver === "undefined") return;
+    let prevScrollHeight = el.scrollHeight;
+    let prevClientHeight = el.clientHeight;
     const observer = new ResizeObserver(() => {
-      if (follow.current) el.scrollTop = el.scrollHeight;
+      const nextScrollHeight = el.scrollHeight;
+      const nextClientHeight = el.clientHeight;
+      const contentChanged = nextScrollHeight !== prevScrollHeight;
+      const viewportChanged = nextClientHeight !== prevClientHeight;
+      prevScrollHeight = nextScrollHeight;
+      prevClientHeight = nextClientHeight;
+      if (!follow.current) return;
+      if (
+        !contentChanged &&
+        viewportChanged &&
+        prevClientHeight > 0 &&
+        !busyRef.current
+      ) {
+        return;
+      }
+      el.scrollTop = nextScrollHeight;
     });
     observer.observe(el);
     const content = el.querySelector(".side-chat-messages");
