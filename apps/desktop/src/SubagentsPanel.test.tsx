@@ -7,7 +7,7 @@ import {
   screen,
 } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
-import { SubagentsPanel } from "./SubagentsPanel";
+import { formatSubagentDuration, SubagentsPanel } from "./SubagentsPanel";
 import type { Subagent } from "./protocol";
 afterEach(cleanup);
 vi.mock("./api", () => ({
@@ -244,4 +244,57 @@ it("defaults completed children to collapsed, keeps active and uncertain tasks v
       .getByRole("button", { name: "完成 · 1" })
       .getAttribute("aria-expanded"),
   ).toBe("false");
+});
+
+it("formats subagent elapsed duration into compact higher units without zero-unit clutter", () => {
+  expect(formatSubagentDuration(-500)).toBe("0s");
+  expect(formatSubagentDuration(0)).toBe("0s");
+  expect(formatSubagentDuration(45_900)).toBe("45s");
+  expect(formatSubagentDuration(120_000)).toBe("2m");
+  expect(formatSubagentDuration(130_000)).toBe("2m10s");
+  expect(formatSubagentDuration(3_195_000)).toBe("53m15s");
+  expect(formatSubagentDuration(3_600_000)).toBe("1h");
+  expect(formatSubagentDuration(3_660_000)).toBe("1h1m");
+  expect(formatSubagentDuration(9_256_000)).toBe("2h34m16s");
+  expect(formatSubagentDuration(86_400_000)).toBe("1d");
+
+  const state = {
+    tasks: [
+      {
+        ...task("exact-two-min", "completed"),
+        started_at: 1_000,
+        updated_at: 121_000,
+      },
+      {
+        ...task("two-min-ten-sec", "failed"),
+        started_at: 1_000,
+        updated_at: 131_000,
+      },
+      {
+        ...task("long-eval", "stopped"),
+        started_at: 1_000,
+        updated_at: 9_257_000,
+      },
+    ],
+    loading: false,
+    error: "",
+    truncated: false,
+  };
+  render(<SubagentsPanel state={state} />);
+  fireEvent.click(screen.getByRole("button", { name: "完成 · 1" }));
+  expect(
+    screen
+      .getByRole("button", { name: /exact-two-min/ })
+      .querySelector(".subagent-age")?.textContent,
+  ).toBe("2m");
+  expect(
+    screen
+      .getByRole("button", { name: /two-min-ten-sec/ })
+      .querySelector(".subagent-age")?.textContent,
+  ).toBe("2m10s");
+  expect(
+    screen
+      .getByRole("button", { name: /long-eval/ })
+      .querySelector(".subagent-age")?.textContent,
+  ).toBe("2h34m16s");
 });

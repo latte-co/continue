@@ -63,6 +63,24 @@ export const subagentLabels: Record<SubagentStatus, string> = {
   stopped: "已停止",
   unknown: "状态待确认",
 };
+export function formatSubagentDuration(milliseconds: number): string {
+  if (!Number.isFinite(milliseconds)) return "";
+  const totalSeconds = Math.max(0, Math.floor(milliseconds / 1000));
+  if (totalSeconds < 60) return `${totalSeconds}s`;
+  const days = Math.floor(totalSeconds / 86400);
+  const hours = Math.floor((totalSeconds % 86400) / 3600);
+  const minutes = Math.floor((totalSeconds % 3600) / 60);
+  const seconds = totalSeconds % 60;
+  return [
+    days > 0 ? `${days}d` : "",
+    hours > 0 ? `${hours}h` : "",
+    minutes > 0 ? `${minutes}m` : "",
+    seconds > 0 ? `${seconds}s` : "",
+  ]
+    .filter(Boolean)
+    .join("");
+}
+
 export function subagentCounts(tasks: Subagent[]) {
   return {
     active: tasks.filter(
@@ -152,7 +170,7 @@ export function SubagentsPanel({
     const end = ["running", "paused"].includes(task.status)
       ? now
       : task.updated_at;
-    return `${Math.max(0, Math.floor((end - task.started_at) / 1000))}s`;
+    return formatSubagentDuration(end - task.started_at);
   };
   if (selected) {
     const working = subagentExecutionStatus(

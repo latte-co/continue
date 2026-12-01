@@ -5641,6 +5641,7 @@ button.danger-soft:not(:disabled):hover {
 .subagent-age {
   font-size: var(--text-xs);
   font-variant-numeric: tabular-nums;
+  white-space: nowrap;
 }
 .subagent-metadata {
   display: flex;
