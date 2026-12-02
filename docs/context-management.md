@@ -77,7 +77,7 @@ ctx://global/<connector_id>/<resource_kind>/<external_id>[#<section_or_msg>]
 
 ### 3.3 Dedicated SQLite Schema (`context.db`)
 
-To keep indexing and sync off the single-connection write lock of `store.rs`, context tables live in a dedicated WAL database (`busy_timeout = 5000`), offloading redacted bodies `> 16 KiB` into `snapshot_storage`:
+To keep indexing and sync off the single-connection write lock of `state.sqlite` (`store.rs`), context tables live in a dedicated WAL database (`busy_timeout = 5000`), offloading redacted bodies `> 16 KiB` into `snapshot_storage`:
 
 - `context_items`: `uri PRIMARY KEY`, `scope_kind` (`global | repo | project | task`), `scope_id`, `kind` (`project_doc` boosted over `session_turn`), `title_breadcrumb`, `summary`, `symbols_and_paths`, `related_uris_json`, `trust_tier`, `staleness_anchor` (`content_hash`/`revision` or Git `HEAD`), `snapshot_hash`, `source_updated_at`, `ingested_at`.
 - `project_doc_manifests`: `(project_id, rel_path, mtime_ns, byte_len, content_hash, PRIMARY KEY(project_id, rel_path))` for millisecond `stat` short-circuiting and branch-isolated worktree views over deduplicated chunks.
@@ -85,7 +85,7 @@ To keep indexing and sync off the single-connection write lock of `store.rs`, co
 - `context_vectors` (local `global_context.db` only): `(uri, chunk_seq, model_id, content_hash, embedding_blob)`, reusing vectors across unchanged `content_hash` values.
 - `task_context_state`: Keyed by `session_id` (`goal`, `constraints_json`, `plan_items_json`, `open_loops_json`, `pinned_uris_json`, `active_files_json`), paired with `native_session_contexts` digests so persistent processes never receive duplicate context blocks.
 - `connector_cursors`: `(connector_id, subscription_id, cursor_blob, last_sync_at, last_error)`, advancing atomically inside the same transaction as item + FTS commits.
-- `project_links`: Stores authorized peer edges `(project_id, peer_host_id, peer_project_id)` and `linked_global_scopes` filters so company chats/emails never bleed into unrelated or open-source projects.
+- `project_links`: Stores authorized peer edges `(project_id, path_fingerprint, peer_host_id, peer_project_id, peer_path_fingerprint)` and `linked_global_scopes` filters so company chats/emails never bleed into unrelated or open-source projects. Because editing a project's directory (`store.rs` `UPDATE projects SET name=?1, path=?2 WHERE id=?3`) preserves `project_id`, every peer link and active session `@` grant binds to the SHA-256 `path_fingerprint` of the canonicalized `project.path`; changing either project's directory invalidates existing links and grants until the user explicitly re-authorizes the new path.
 
 ---
 
@@ -184,12 +184,15 @@ Projects can designate internal subdirectories (such as `docs/`, `specs/`, `adr/
      [project_docs]
      dirs = ["docs", "skills"]
      include = ["*.md", "*.mdx", "*.txt", "*.openapi.yaml", "*.proto"]
-     exclude = ["docs/validation/**", "docs/ux-refinement/**"]
+     exclude = ["docs/archive/**", "docs/drafts/**"]
+     respect_gitignore = true
      ```
    - **Host-local project override**: Configurable in Continue's project settings inside `context.db` for external repositories where committing `.latte/context.toml` is undesirable.
 2. **Scoped Watcher + Debounce + `stat` Reconciliation**: Registers OS watchers (macOS `FSEvents` / Linux `inotify`) strictly on declared doc subdirectories rather than the entire source tree (avoiding Linux `inotify` handle exhaustion), coalesces editor atomic saves and `git switch / pull / rebase` bursts within a `300–500 ms` debounce window, and performs millisecond `(rel_path, mtime_ns, byte_len)` checks on open/search/restart so NFS/network mounts without watcher events stay consistent.
 3. **Heading AST Slices & Dual Local/Cross-Host Resolution**: Splits Markdown along `H1 > H2 > H3` headings with `[rel_path > breadcrumb]` prefixes and exact line spans. Same-host `latte-context search` returns both the `ctx://` URI and `rel_path:start-end` line numbers; cross-host queries read slices transparently over the §6 duplex channel.
-4. **Path Containment & Resource Caps**: Enforces canonical containment inside `project.path` (rejecting `..` traversal and skipping symlinks via `symlink_metadata`), ignores `.git`, `node_modules`, `target`, `dist`, and binaries, and caps per-file size (`≤ 1 MiB`) and watched file count (`≤ 2,000` files/project).
+4. **`.gitignore` Semantics, Path Containment, & Resource Caps**:
+   - **Deterministic `.gitignore` evaluation**: In Git repositories and linked worktrees (`respect_gitignore = true` by default), traversal evaluates worktree-scoped `.gitignore` files and `.git/info/exclude` from the worktree root down to each declared `dirs` subtree (deliberately ignoring the host user's global `~/.config/git/ignore` so indexed document sets remain reproducible across machines) before applying `include` and `exclude` globs (`exclude` always wins over `include`). Non-Git project directories skip `.gitignore` evaluation and apply `include`/`exclude` directly.
+   - **Hard denylist & bounds**: Regardless of configuration, traversal enforces canonical containment inside `project.path` (rejecting `..` traversal and skipping symlinks via `symlink_metadata`), unconditionally skips `.git`, `node_modules`, `target`, `dist`, and binary files (NUL-byte header check), and caps per-file size (`≤ 1 MiB`) and watched file count (`≤ 2,000` files/project).
 
 ---
 
@@ -224,8 +227,8 @@ Currently, `latte-work-client` runs a half-duplex lockstep loop over `ssh -T <ho
 
 ### 6.2 Transport Safety & Head-of-Line Protections
 
-- **Read-Only Reverse Type Contract**: `ReverseRequest` enumerates only `ListAuthorizedPeers`, `ContextSearch`, and `ContextRead` — physically excluding command execution, PTY writes, arbitrary path reads, or credential export.
-- **Hub-Enforced Secondary ACL**: The local Hub independently verifies `project_links` or active session `@` grants on every `rev_req`, rejecting unlinked and `hidden_projects` so shared Devboxes can never probe private local repositories.
+- **Read-Only Reverse Type Contract**: `ReverseRequest` enumerates only `ListAuthorizedPeers`, `ContextSearch`, `ContextRead`, and `ContextResolve` — physically excluding command execution, PTY writes, arbitrary filesystem path reads, or credential export. `ContextResolve` accepts a bounded URL/URI (`≤ 2 KiB`), matches it strictly against `[[match_urls]]` of connectors authorized in the requesting project's `linked_global_scopes` (never acting as a general HTTP proxy), caches the redacted `ContextUnit` in `global_context.db`, and returns the redacted summary plus `ctx://` URI so remote SSH sessions can run `latte-context resolve "<url>"` identically to local sessions.
+- **Hub- & Target-Enforced Path-Bound ACL**: On every `rev_req` (and peer forward query), both the local Desktop Hub and the target host verify `(project_id, path_fingerprint)` and `(peer_project_id, peer_path_fingerprint)` against the live canonical `projects.path`, rejecting unlinked projects, `hidden_projects`, and any link whose source or target directory has changed since authorization (`authorization_invalidated_path_changed`) so shared Devboxes can never probe private local repositories or retain stale grants across project directory edits.
 - **Priority Queues & Bounded In-Flight Quota**: High-priority control frames (`Interrupt`, approvals) bypass data frames; reverse queries are capped at `4` concurrent in-flight requests per host, `8s` timeout, and `256 KiB` max response frame.
 
 ### 6.3 Offline & Disconnect Caching
@@ -258,7 +261,7 @@ latte-context resolve "<url>"
 
 ### 7.2 Zero-Popup Execution & Minimal Admission Pointers
 
-1. **Scoped Socket Token & Auto-Allow**: When spawning supervised Agents, `latte-continue-server` injects `LATTE_CONTEXT_SOCKET` plus a short-lived `(session_id, project_id)` capability token and pre-authorizes the read-only `latte-context` command prefix in private launch settings (e.g., Claude temporary `_settings` allowlists) so context reads never trigger interactive Bash approval popups.
+1. **Read-Only Subcommand Allowlist & Capability Separation**: When spawning supervised Agents, `latte-continue-server` injects `LATTE_CONTEXT_SOCKET` plus a short-lived `(session_id, project_id, path_fingerprint, perm="read")` capability token and pre-authorizes **only the five explicit read-only subcommands** (`latte-context task`, `latte-context peers`, `latte-context search`, `latte-context read`, `latte-context resolve`) in private launch settings (e.g., Claude temporary `_settings` allowlists) — **never** a broad `latte-context *` prefix that would cover write-capable `latte-context hook`. In addition, the server's socket handler enforces `perm == "read"` on session tokens and rejects any `hook` or mutation frame sent using an agent's read token (`hook` ingestion uses a separate hook-scoped socket endpoint/token injected only into host-configured lifecycle hooks).
 2. **Built-in Platform Skill**: Extends `skills/latte-work-context/SKILL.md` with concise guidance on when to invoke `latte-context` and how to drill down progressively.
 3. **Admission-Time URI Pointer Manifest**: Following `sources.rs`, prompts never inline full documents; only newly attached `@` mounts/URLs or post-interruption resumes append a ~100-byte `[Mounted Context URI + Title]` trailer fixed atomically inside the `Send` admission transaction (bound to `request_id`, respecting Cursor's `< 128 KiB` limit, and collapsed into clean UI pills).
 
@@ -285,13 +288,13 @@ latte-context resolve "<url>"
 
 1. **Phase 1: Project/Task Core, Watched Internal Docs, & `latte-context` CLI**
    - Implement dedicated host `context.db` (FTS5), `task_context_state`, and `project_doc_manifests`.
-   - Wire both endogenous pipelines: (a) project watched-doc indexing, scoped watcher, and `stat` reconciliation (`.latte/context.toml`); (b) async `store.db` turn settlement and `turn_changes` indexing.
-   - Ship `latte-context` (`task / search / read`), Fail-Open `hook` ingestion, and adapter launch auto-allow injection; cover symlink-escape rejection, branch-switch refresh, truncation, ACL denial, and hook-timeout Fail-Open in UT and final-binary E2E suites.
+   - Wire both endogenous pipelines: (a) project watched-doc indexing, scoped watcher, and `stat` reconciliation (`.latte/context.toml`); (b) async `state.sqlite` (`store.rs`) turn settlement and `turn_changes` indexing.
+   - Ship `latte-context` (`task / peers / search / read / resolve`), Fail-Open `hook` ingestion, and narrow read-only subcommand allowlists; cover worktree `.gitignore` / `.git/info/exclude` filtering, symlink-escape rejection, branch-switch refresh, truncation, ACL denial, `latte-context hook` exclusion from auto-allowlists + read-token rejection, and hook-timeout Fail-Open in UT and final-binary E2E suites.
 2. **Phase 2: Out-of-Tree Connector Engine & Local Global Tier**
    - Implement `connector.toml` validation, `command / stdio / mcp` sandboxed runtimes, transactional cursors, and `connector list/doctor/test` subcommands.
    - Ship `global_context.db` (FTS5 + optional vector RRF) and external reference connectors (`merlin`, `lark-doc`, `lark-group`, `lark-mail`) with denoising and Split-Flow auth handoff.
 3. **Phase 3: Single-Pipe Full-Duplex SSH Federation**
-   - Upgrade `latte-work-protocol` and `latte-work-client` with `Hello` `duplex_context` negotiation and `rev_req / rev_res` multiplexing.
-   - Implement `project_links` Hub ACLs, staged mount snapshots, peer catalog mirroring, and provenance envelopes, verified over loopback `sshd` E2E tests including disconnect degradation.
+   - Upgrade `latte-work-protocol` and `latte-work-client` with `Hello` `duplex_context` negotiation and `rev_req / rev_res` multiplexing (`ListAuthorizedPeers`, `ContextSearch`, `ContextRead`, `ContextResolve`).
+   - Implement path-fingerprint-bound `project_links` Hub/target ACLs, staged mount snapshots, peer catalog mirroring, and provenance envelopes; verify over loopback `sshd` E2E tests including remote `latte-context resolve`, disconnect degradation, and mandatory grant invalidation + re-authorization after editing a source or target project's directory.
 4. **Phase 4: Desktop Workbench Integration**
    - Compose `DESIGN.md` `ui/` primitives for Composer `@` cross-project/global mounting, pasted-URL unfurl chips, watched-directory settings, right-pane TCB/mount inspection, and connector Split-Flow authorization modals.

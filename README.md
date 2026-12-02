@@ -1,15 +1,15 @@
 # Continue
 
-> Orchestrate coding agents across local and SSH machines — review per-turn diffs, branch side chats, and close your laptop without stopping remote work.
+> Orchestrate coding agents across local and SSH machines — review per-turn diffs, branch side chats, and sleep your laptop or drop Wi-Fi without stopping remote work.
 
 Continue is a desktop workbench (**Tauri 2 · React · Rust**) paired with a standalone, GUI-free host daemon (`latte-continue-server`). Instead of reimplementing agent loops behind a wrapper API, it supervises your installed **Claude Code**, **Codex**, **Traex**, **OpenCode 2.x**, and **Cursor Agent** CLIs over their native protocols with durable SQLite event history.
 
 ## Why Continue
 
-- **Detachable Local & SSH Execution** — Local projects and remote Linux/macOS machines speak the exact same line-framed protocol. Remote hosts need only OpenSSH and a single `latte-continue-server` binary with zero public TCP ports; closing the desktop app or losing Wi-Fi never interrupts running turns or host PTY shells.
+- **Detachable Local & SSH Execution** — Local projects and remote Linux/macOS machines speak the exact same line-framed protocol. Remote hosts need only OpenSSH and a single `latte-continue-server` binary with zero public TCP ports. Closing the macOS window (`⌘W`) hides the UI, and laptop sleep or Wi-Fi drops leave running host turns and PTY shells intact — whereas explicitly quitting the app (`⌘Q`) sends close requests to clean up the local and remote sessions and terminals owned by Continue.
 - **Native Agents, Uncompromised** — Drive multiple concurrent sessions across five native CLIs. Queue follow-up prompts while a turn is busy, highlight assistant text to attach inline annotations, inspect live subagents (`/agents`), or fork a **Side Chat** (`/side`, `/btw`) from the current context without polluting the main transcript.
 - **Turn-Scoped Code Review** — Every admitted turn captures a pre-request worktree baseline (even in non-Git directories) for per-turn diff inspection and latest-turn undo, alongside read-only Git review across single repositories, initialized submodules, nested repositories, and linked worktrees.
-- **Centralized Models, Host-Isolated Skills** — Maintain Anthropic and OpenAI-compatible Providers and per-agent `ENV` overrides once on the desktop; each turn receives an ephemeral launch snapshot without writing long-lived credentials to remote disks. Manage and import global agent skills independently per host.
+- **Centralized Models, Host-Isolated Skills** — Maintain Anthropic and OpenAI-compatible Providers and per-agent `ENV` overrides once on the desktop; each turn receives an isolated launch snapshot without writing credentials to remote Provider catalogs or SQLite logs (Claude Code App Provider runs use an owner-only temporary settings file cleaned up on normal exit). Manage and import global agent skills independently per host.
 
 ## Architecture
 
@@ -66,7 +66,7 @@ The desktop's OpenSSH `connect` bridge starts the remote daemon on demand. See [
 - **No Silent Prompt Replay** — Requests are persisted with an idempotent ID and configuration digest before spawning. Transport drops never auto-replay prompts.
 - **Explicit Crash Semantics** — If a host daemon crashes or restarts mid-turn, affected sessions transition to `Unknown` rather than inferring `Completed`, requiring explicit reconciliation before continuing.
 - **Single-Use Scoped Approvals** — Native permission requests map to fresh, single-use IDs bound to the exact tool input. Continue surfaces CLI permission prompts without bypassing configured CLI rules; register only projects you trust.
-- **Zero Persistent Remote Secrets** — SSH passwords live strictly in desktop process memory for the current run, and App Provider credentials travel only in per-turn memory/temporary launch settings — never in `hosts.json`, remote Provider catalogs, or SQLite event logs.
+- **Scoped Credential Delivery** — SSH passwords live strictly in desktop process memory for the current run. App Provider secrets are never written to `hosts.json`, remote Provider catalogs, request ledgers, or SQLite event logs: Codex, Traex, and OpenCode receive secrets in dedicated child environment variables, while Claude Code uses an owner-only temporary settings file on the execution host that is removed on normal exit (an abrupt `SIGKILL` of the daemon can leave that temporary file behind).
 
 *Scope note (`v0.1`)*: Continue validates the desktop app on macOS and the headless host server on macOS and Linux. Built-in code editing, automatic remote server binary deployment, desktop auto-update, Apple Developer ID notarization, and Windows runtime support are outside `v0.1`.
 
