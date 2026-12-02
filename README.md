@@ -13,14 +13,7 @@ Continue is a desktop workbench (**Tauri 2 · React · Rust**) paired with a sta
 
 ## Architecture
 
-```text
-Continue Desktop (macOS · Tauri 2 + React, presentation only)
-  ├── Local Unix Socket ──► latte-continue-server (Local Host)
-  └── OpenSSH Pipe      ──► latte-continue-server (Remote Linux / macOS Host)
-                              ├── SQLite WAL (projects, event log, queues, turn baselines)
-                              ├── Agent Supervisors (claude · codex · traex · opencode · cursor)
-                              └── Persistent PTY Shells & Read-Only Git / File Inspector
-```
+![Continue System Architecture](docs/assets/continue-architecture.png)
 
 The React frontend never spawns processes or executes shell commands. Every host user runs at most one lock-guarded `latte-continue-server` instance (`~/.latte/continue/data`), which owns process-group supervision, request deduplication, worktree snapshots, and incremental history replay.
 

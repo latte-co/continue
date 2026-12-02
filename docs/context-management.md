@@ -30,39 +30,7 @@ Connector (out-of-tree ingestion & domain denoising)
 
 ## 2. System Architecture & Crate Ownership
 
-```text
-┌───────────────────────────────────────────────────────────────────────────────────┐
-│                    Local Desktop & Global Tier (~/.latte/continue)                │
-│                                                                                   │
-│  [Out-of-Tree Connectors/*] ──► [Global Context Engine]                           │
-│   • merlin (command template)    • global_context.db (SQLite FTS5 + optional RRF) │
-│   • lark / group / email (stdio) • allowlisted ENV, sync cursors & redaction      │
-│   • 3rd-party read-only (mcp)    • peer_catalog_cache (lightweight remote mirror) │
-└──────────────────────────────────────────┬────────────────────────────────────────┘
-                                           │
-                      Local Unix Socket    │     Single OpenSSH Pipe (frame-multiplexed duplex)
-                     (connect-local)       ▼     Forward req/res + Read-only reverse rev_req/rev_res
-┌───────────────────────────────────────────────────────────────────────────────────┐
-│             Target Execution Host (Local or Remote SSH `latte-continue-server`)   │
-│                                                                                   │
-│  [Live Perception T0]      [Async Consolidation T-1]   [Project Watched Docs]     │
-│   • Managed: Adapter stream • Turn settlement + diffs   • Scoped subdir watcher   │
-│   • Hooks & bare terminals: • Archive summary cards     • mtime/size stat check   │
-│     `latte-context hook`    • External .claude/.codex   • Heading AST + line spans│
-│             │                          │                           │              │
-│             └──────────────────────────┼───────────────────────────┘              │
-│                                        ▼                                          │
-│  [context.db (dedicated pool, isolated from store.db write lock) + snapshot_store]│
-│   • task_context_state (Source 3: per-session Task Control Block + staged mounts) │
-│   • project_context_fts (Source 1 + Project Docs: pure Rust SQLite FTS5)          │
-│                                           │                                       │
-│                                           ▼                                       │
-│  [Delivery & Consumption Surface]                                                 │
-│   • Upgraded built-in skill: `platform:latte-work-context`                        │
-│   • Auto-allowed read-only CLI: `latte-context` (task|peers|search|read|resolve)  │
-│   • Admission-time pointer manifest: ~100B URI hints only on new mounts / resume  │
-└───────────────────────────────────────────────────────────────────────────────────┘
-```
+![Context Management & Pluggable Connector Architecture](assets/context-management-architecture.png)
 
 Responsibilities across workspace members:
 
