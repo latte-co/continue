@@ -65,7 +65,10 @@ export function annotationPrompt(text: string, entries: Annotation[]) {
   if (!entries.length) return text;
   const error = annotationError(entries);
   if (error) throw new Error(error);
-  return `${text.trim() || "请逐条回应以下注释。"}${annotationMarker}${JSON.stringify({ version: 1, annotations: entries })}`;
+  const cleaned = text.trim()
+    ? text.replace(/^[ \t\r]+|[ \t\r]+$/g, "")
+    : "请逐条回应以下注释。";
+  return `${cleaned}${annotationMarker}${JSON.stringify({ version: 1, annotations: entries })}`;
 }
 
 /** Only collapse a complete, bounded, versioned manifest. Preserve unknown prose. */
@@ -103,7 +106,22 @@ export function annotationMessage(text: string): {
 
 export function userMessageContent(text: string) {
   const content = referenceMessage(text);
-  return { ...content, ...annotationMessage(content.text) };
+  const annotated = annotationMessage(content.text);
+  const references =
+    annotated.annotations.length > 0
+      ? content.references.map((entry) =>
+          entry.inlineOffset !== undefined
+            ? {
+                ...entry,
+                inlineOffset: Math.min(
+                  entry.inlineOffset,
+                  annotated.text.length,
+                ),
+              }
+            : entry,
+        )
+      : content.references;
+  return { ...content, ...annotated, references };
 }
 
 export function annotationRange(

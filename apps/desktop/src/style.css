@@ -2037,6 +2037,29 @@ button.recent-notice {
   color: var(--color-text);
   outline: none;
 }
+.user-inline-reference {
+  padding: 1px var(--space-2);
+  vertical-align: -1px;
+  user-select: text;
+}
+button.user-inline-reference {
+  gap: var(--space-1);
+  border-radius: var(--radius-control);
+  background: color-mix(in srgb, var(--color-text) 5%, transparent);
+  font-family: var(--font-ui);
+  font-size: var(--text-xs);
+  line-height: 1.5;
+  cursor: pointer;
+}
+button.user-inline-reference:hover {
+  background: var(--color-hover);
+  color: var(--accent);
+}
+button.user-inline-reference:focus-visible {
+  outline: none;
+  background: var(--color-focus-background);
+  box-shadow: var(--focus-ring-inset);
+}
 .composer-editor {
   position: relative;
 }

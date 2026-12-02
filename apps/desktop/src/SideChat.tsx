@@ -904,20 +904,40 @@ function SideChatPane({
         .map((line) => `> ${line}`)
         .join("\n"),
     );
-    const sendText =
-      formattedQuotes.length && leadingSlashCommand(prompt)
-        ? (() => {
-            const parsed = referenceMessage(prompt);
+    const sendText = formattedQuotes.length
+      ? (() => {
+          const parsed = referenceMessage(prompt);
+          if (leadingSlashCommand(prompt)) {
+            const leading = parsed.text.length - parsed.text.trimStart().length;
+            const trimmed = parsed.text.trim();
             return referencePrompt(
-              [parsed.text.trim(), ...formattedQuotes]
-                .filter(Boolean)
-                .join("\n\n"),
-              parsed.references,
+              [trimmed, ...formattedQuotes].filter(Boolean).join("\n\n"),
+              parsed.references.map((ref) =>
+                ref.inlineOffset !== undefined
+                  ? {
+                      ...ref,
+                      inlineOffset: Math.max(
+                        0,
+                        Math.min(trimmed.length, ref.inlineOffset - leading),
+                      ),
+                    }
+                  : ref,
+              ),
             );
-          })()
-        : [...formattedQuotes, prompt || "请结合主会话解释引用的文本。"].join(
-            "\n\n",
+          }
+          const quoteBlock = formattedQuotes.join("\n\n");
+          const body = parsed.text || "请结合主会话解释引用的文本。";
+          const prefixLen = quoteBlock ? quoteBlock.length + 2 : 0;
+          return referencePrompt(
+            [quoteBlock, body].filter(Boolean).join("\n\n"),
+            parsed.references.map((ref) =>
+              ref.inlineOffset !== undefined
+                ? { ...ref, inlineOffset: ref.inlineOffset + prefixLen }
+                : ref,
+            ),
           );
+        })()
+      : prompt || "请结合主会话解释引用的文本。";
     const send: Send =
       old && drafts.isCurrent(key, old.draft)
         ? old.request

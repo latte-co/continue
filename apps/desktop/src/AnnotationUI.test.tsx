@@ -887,3 +887,47 @@ it("shows and updates the selection action menu on fast mouse release outside th
   fireEvent.click(screen.getByRole("menuitem", { name: "在侧边聊天中提问" }));
   expect(sideChat).toHaveBeenLastCalledWith("划词测试段落");
 });
+
+it("anchors compact 5px-radius token-styled superscript keycap markers at the highlight corner without raw royal-blue fills", () => {
+  const sample = "原有 5 个未提交测试改动保持不变";
+  const quote = "未提交测试改动";
+  const start = sample.indexOf(quote);
+  const view = render(
+    <AnnotatedMessage
+      text={sample}
+      message={2}
+      entries={[
+        {
+          id: "m1",
+          quote,
+          comment: "核对这项",
+          source: { message: 2, start, end: start + quote.length },
+        },
+      ]}
+      enabled
+      onSave={() => null}
+      onRemove={vi.fn()}
+    />,
+  );
+  const group = view.container.querySelector(".annotation-mark-group");
+  const highlight = view.container.querySelector(
+    ".annotation-highlight",
+  ) as HTMLElement;
+  const marker = view.container.querySelector(
+    "button.annotation-marker",
+  ) as HTMLElement;
+  expect(group).toBeTruthy();
+  expect(highlight).toBeTruthy();
+  expect(marker).toBeTruthy();
+
+  const style = window.getComputedStyle(marker);
+  expect(style.height).toBe("16px");
+  expect(style.borderRadius).toBe("var(--radius-badge)");
+  expect(style.backgroundColor).not.toBe("#2f6fed");
+  expect(style.backgroundColor).not.toBe("rgb(47, 111, 237)");
+
+  // Corner superscript sits 9px above the highlight's top edge rather than 18px into the previous line.
+  expect(parseFloat(marker.style.top)).toBe(
+    parseFloat(highlight.style.top) - 9,
+  );
+});

@@ -2102,7 +2102,10 @@ it("takes a queued message into the composer, retains existing draft, annotation
         "Existing draft\n\nQueued instruction",
         restoredAnnotations,
       ),
-      [old, added],
+      [
+        { ...old, inlineOffset: 34 },
+        { ...added, inlineOffset: 34 },
+      ],
     ),
     null,
     null,
@@ -2123,6 +2126,7 @@ it("retains draft and restored references when taking a queued message with an a
     name: "queued.rs",
     path: "src/queued.rs",
     directory: false,
+    inlineOffset: 7,
   };
   const queuedExternalRef = {
     name: "input.pdf",
@@ -2192,7 +2196,11 @@ it("retains draft and restored references when taking a queued message with an a
         "Existing draft\n\nQueued instruction",
         restoredAnnotations,
       ),
-      [old, queuedProjectRef, queuedExternalRef],
+      [
+        { ...old, inlineOffset: 34 },
+        { ...queuedProjectRef, inlineOffset: 23 },
+        { ...queuedExternalRef, inlineOffset: 34 },
+      ],
     ),
     null,
     null,

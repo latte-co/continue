@@ -1195,6 +1195,7 @@ export function Composer(props: Props) {
         }
       }
       const baseText = props.skillCreator ? skillCreatorPrompt(value) : value;
+      const skillPrefixLen = baseText.length - value.length;
       const formattedQuotes =
         !sideChat && props.quotes?.length
           ? props.quotes.map((quote) =>
@@ -1204,12 +1205,15 @@ export function Composer(props: Props) {
                 .join("\n"),
             )
           : [];
+      const trimmedBase = baseText.trim();
+      const baseLeading = baseText.length - baseText.trimStart().length;
+      const quoteBlock = formattedQuotes.join("\n\n");
       const quotedText = formattedQuotes.length
         ? isSkill
-          ? [baseText.trim(), ...formattedQuotes].filter(Boolean).join("\n\n")
+          ? [trimmedBase, ...formattedQuotes].filter(Boolean).join("\n\n")
           : [
-              ...formattedQuotes,
-              baseText.trim() ||
+              quoteBlock,
+              trimmedBase ||
                 (props.annotations?.length || attached.length
                   ? ""
                   : "请结合以上侧边聊天内容继续。"),
@@ -1217,9 +1221,35 @@ export function Composer(props: Props) {
               .filter(Boolean)
               .join("\n\n")
         : baseText;
+      const positionedReferences = attached.map((entry) => {
+        if (entry.attachmentKind) {
+          return entry;
+        }
+        const rawInlineOffset = entry.inlineOffset ?? value.length;
+        if (!formattedQuotes.length) {
+          return {
+            ...entry,
+            inlineOffset: rawInlineOffset + skillPrefixLen,
+          };
+        }
+        const offsetInTrimmedBase = Math.max(
+          0,
+          Math.min(
+            trimmedBase.length,
+            rawInlineOffset + skillPrefixLen - baseLeading,
+          ),
+        );
+        const quotePrefixLen = isSkill
+          ? 0
+          : quoteBlock.length + (quoteBlock && trimmedBase ? 2 : 0);
+        return {
+          ...entry,
+          inlineOffset: quotePrefixLen + offsetInTrimmedBase,
+        };
+      });
       const prompt = referencePrompt(
         annotationPrompt(quotedText, props.annotations ?? []),
-        attached,
+        positionedReferences,
       );
       if (
         (props.annotations?.length || (!sideChat && props.quotes?.length)) &&

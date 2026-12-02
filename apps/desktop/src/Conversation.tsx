@@ -1379,11 +1379,25 @@ export function Conversation({
               agentId,
               projectPath,
             );
+            const restoredOffsetDelta = current.text
+              ? restored.text
+                ? current.text.length + 2
+                : current.text.length
+              : 0;
             const combined = [
               ...existing,
-              ...restored.references.filter(
-                (item) => !existing.some((old) => old.path === item.path),
-              ),
+              ...restored.references
+                .filter(
+                  (item) => !existing.some((old) => old.path === item.path),
+                )
+                .map((item) =>
+                  item.inlineOffset === undefined
+                    ? item
+                    : {
+                        ...item,
+                        inlineOffset: item.inlineOffset + restoredOffsetDelta,
+                      },
+                ),
             ];
             const combinedAnnotations = [
               ...(current.annotations ?? []),

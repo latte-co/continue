@@ -8,8 +8,9 @@ import {
 } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
 import { LinkHandling } from "./LinkHandling";
+import { MessageActionsProvider } from "./MessageContent";
 import { UserMessage } from "./UserMessage";
-import { legacyReferenceMarker } from "./referenceMessage";
+import { legacyReferenceMarker, referencePrompt } from "./referenceMessage";
 import { readWorkspace } from "./workspaceState";
 const mocks = vi.hoisted(() => ({ copyText: vi.fn(), load: vi.fn() }));
 vi.mock("./clipboard", () => ({ copyText: mocks.copyText }));
@@ -165,4 +166,88 @@ it("renders bare URLs adjacent to Chinese punctuation and lightweight Markdown w
   );
   expect(codeBlock?.dataset.language).toBe("ts");
   expect(codeBlock?.textContent).toBe("const x = 1;");
+});
+
+it("renders @ file and directory references inline inside the user message bubble while keeping uploaded images in attachments", async () => {
+  const openFile = vi.fn();
+  const prefix = "\n现在需要对 gemini genai stream 协议的实现与 ";
+  const suffix = " 做一轮真实的测试。";
+  const prompt = referencePrompt(`${prefix}${suffix}`, [
+    {
+      name: "game-policy-bench",
+      path: "game-policy-bench",
+      directory: true,
+      inlineOffset: 0,
+    },
+    {
+      name: "app.ts",
+      path: "src/app.ts",
+      directory: false,
+      inlineOffset: prefix.length,
+    },
+  ]);
+
+  const view = render(
+    <MessageActionsProvider value={{ openFile }}>
+      <UserMessage text={prompt} at={Date.now()} />
+    </MessageActionsProvider>,
+  );
+
+  expect(view.container.querySelector(".user-message-attachments")).toBeNull();
+  const bubble = view.container.querySelector(".user-message")!;
+  const chips = bubble.querySelectorAll<HTMLElement>(".user-inline-reference");
+  expect(chips).toHaveLength(2);
+  expect(chips[0].textContent).toBe("引用game-policy-bench");
+  expect(chips[1].textContent).toBe("引用app.ts");
+  expect(bubble.querySelectorAll("br")).toHaveLength(1);
+  expect(bubble.textContent).toBe(
+    "引用game-policy-bench\n现在需要对 gemini genai stream 协议的实现与 引用app.ts 做一轮真实的测试。",
+  );
+
+  fireEvent.click(chips[1]);
+  expect(openFile).toHaveBeenCalledWith("src/app.ts");
+  cleanup();
+
+  URL.createObjectURL = vi.fn(() => "blob:shot");
+  URL.revokeObjectURL = vi.fn();
+  mocks.load.mockResolvedValue({
+    bytes: new Uint8Array([137, 80, 78, 71]),
+    mime: "image/png",
+    size: 4,
+    truncated: false,
+  });
+  const mixedPrompt = referencePrompt("请对比  和截图", [
+    {
+      name: "shot.png",
+      path: "/host/cache/shot.png",
+      directory: false,
+      attachmentKind: "image",
+      mimeType: "image/png",
+    },
+    {
+      name: "config.ts",
+      path: "src/config.ts",
+      directory: false,
+      inlineOffset: 4,
+    },
+  ]);
+  const mixedView = render(
+    <UserMessage
+      text={mixedPrompt}
+      at={Date.now()}
+      hostId="local"
+      projectId="p"
+      sessionId="s"
+      connected
+    />,
+  );
+  await screen.findByRole("img", { name: "shot.png" });
+  expect(
+    mixedView.container.querySelector(".user-message-attachments"),
+  ).toBeTruthy();
+  expect(
+    mixedView.container
+      .querySelector(".user-message")
+      ?.querySelectorAll(".user-inline-reference"),
+  ).toHaveLength(1);
 });

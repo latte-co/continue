@@ -447,7 +447,7 @@ export function AnnotationSummary({
               const isEditing = editingId === entry.id && !!onSave;
               return (
                 <li key={entry.id}>
-                  <span className="annotation-index">{index + 1}.</span>
+                  <span className="annotation-index">{index + 1}</span>
                   <div className="annotation-copy">
                     <span>所选文本：</span>
                     <blockquote>{entry.quote}</blockquote>
@@ -879,7 +879,7 @@ export function AnnotatedMessage({
               ? origin.bottom
               : Infinity,
       };
-      const maxLeft = Math.max(0, container.clientWidth - 24);
+      const maxLeft = Math.max(0, container.clientWidth - 18);
       const occupied: { left: number; top: number }[] = [];
       const buildMark = (
         entry: Annotation,
@@ -911,17 +911,17 @@ export function AnnotatedMessage({
         const anchorRect = rects.at(-1)!;
         const markerLeft = Math.max(
           0,
-          Math.min(anchorRect.left + anchorRect.width - 6, maxLeft),
+          Math.min(anchorRect.left + anchorRect.width - 5, maxLeft),
         );
-        let markerTop = anchorRect.top - 18;
+        let markerTop = anchorRect.top - 9;
         while (
           occupied.some(
             (pos) =>
-              Math.abs(pos.left - markerLeft) < 26 &&
-              Math.abs(pos.top - markerTop) < 26,
+              Math.abs(pos.left - markerLeft) < 18 &&
+              Math.abs(pos.top - markerTop) < 18,
           )
         )
-          markerTop += 26;
+          markerTop += 18;
         occupied.push({ left: markerLeft, top: markerTop });
         return [
           {
@@ -1159,14 +1159,7 @@ export function AnnotatedMessage({
         <div className="annotation-marks">
           {marks.map(
             ({ entry, number, rects, markerLeft, markerTop, pending }) => (
-              <div key={entry.id}>
-                {rects.map((rect, index) => (
-                  <span
-                    key={index}
-                    className="annotation-highlight"
-                    style={rect}
-                  />
-                ))}
+              <div key={entry.id} className="annotation-mark-group">
                 {pending ? (
                   <span
                     className="annotation-marker annotation-marker-pending"
@@ -1194,6 +1187,13 @@ export function AnnotatedMessage({
                     {number}
                   </button>
                 )}
+                {rects.map((rect, index) => (
+                  <span
+                    key={index}
+                    className="annotation-highlight"
+                    style={rect}
+                  />
+                ))}
               </div>
             ),
           )}
@@ -1210,7 +1210,7 @@ export function AnnotatedMessage({
           <AnnotationEditor
             entry={selection.entry}
             anchor={selection.anchor}
-            gap={pendingEntry ? 28 : 8}
+            gap={pendingEntry ? 18 : 8}
             onSave={(entry) => {
               const error = onSave(entry);
               if (!error) clearSelection();

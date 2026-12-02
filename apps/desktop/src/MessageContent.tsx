@@ -14,6 +14,7 @@ import {
   useState,
   type ComponentPropsWithoutRef,
   type CSSProperties,
+  type MouseEvent as ReactMouseEvent,
   type ReactNode,
 } from "react";
 import ReactMarkdown, {
@@ -28,6 +29,7 @@ import {
   ExternalLink,
   Eye,
   FileText,
+  Folder,
   FolderOpen,
   Globe,
   Save,
@@ -35,6 +37,7 @@ import {
 import { invoke } from "@tauri-apps/api/core";
 import { message } from "./api";
 import { hasRichComposerMarkdown } from "./composerMarkdown";
+import type { ComposerReference } from "./pasteAttachments";
 import {
   classifyInlineCode,
   classifyLinkHref,
@@ -549,6 +552,88 @@ function UserCodeBlock({ children }: { children?: ReactNode }) {
   );
 }
 
+export function UserInlineReferenceChip({
+  reference,
+}: {
+  reference: ComposerReference;
+}) {
+  const actions = useContext(MessageActionsContext);
+  const [point, setPoint] = useState<{ x: number; y: number } | null>(null);
+  const isExternal =
+    reference.path.startsWith("/") || reference.path.startsWith("~/");
+  const normalizedPath =
+    reference.directory && !reference.path.endsWith("/")
+      ? `${reference.path}/`
+      : reference.path;
+  const pathRef: PathReference = {
+    kind: isExternal ? "externalPath" : "projectPath",
+    path: normalizedPath,
+  };
+  const hasMenuActions =
+    actions.openFile !== undefined || actions.localHost !== undefined;
+  const canOpenOnClick = reference.directory
+    ? isExternal && Boolean(actions.localHost)
+    : pathRef.kind === "projectPath"
+      ? Boolean(actions.openFile)
+      : hasMenuActions;
+  const report = actions.reportError ?? (() => undefined);
+  const menuItems = hasMenuActions
+    ? inlineRefMenuItems(pathRef, actions, report).filter(
+        (item) => !reference.directory || item.key !== "open" || canOpenOnClick,
+      )
+    : [];
+  const openMenu =
+    menuItems.length > 0
+      ? (event: ReactMouseEvent<HTMLElement>) => {
+          event.preventDefault();
+          setPoint({ x: event.clientX, y: event.clientY });
+        }
+      : undefined;
+  const content = (
+    <>
+      <small>引用</small>
+      {reference.directory ? (
+        <Folder size={13.5} aria-hidden="true" />
+      ) : (
+        <FileText size={13.5} aria-hidden="true" />
+      )}
+      <span className="composer-inline-reference-name">{reference.name}</span>
+    </>
+  );
+
+  return (
+    <>
+      {canOpenOnClick ? (
+        <button
+          type="button"
+          className="composer-inline-reference user-inline-reference"
+          title={reference.path}
+          onClick={() => openInlineReference(pathRef, actions, report)}
+          onContextMenu={openMenu}
+        >
+          {content}
+        </button>
+      ) : (
+        <span
+          className="composer-inline-reference user-inline-reference"
+          title={reference.path}
+          onContextMenu={openMenu}
+        >
+          {content}
+        </span>
+      )}
+      {point && menuItems.length > 0 && (
+        <InlineRefMenu
+          point={point}
+          label={`文件操作：${reference.name}`}
+          items={menuItems}
+          close={() => setPoint(null)}
+        />
+      )}
+    </>
+  );
+}
+
 /**
  * The default transform blanks file:// targets before custom components run,
  * which would make the local-path branch unreachable. Pass them through for
@@ -564,10 +649,44 @@ interface MdastNode {
   value?: string;
   url?: string;
   children?: MdastNode[];
+  data?: {
+    hName?: string;
+    hProperties?: Record<string, string>;
+  };
   position?: {
     start?: { offset?: number };
     end?: { offset?: number };
   };
+}
+
+const USER_REF_OPEN = "\uE000";
+const USER_REF_CLOSE = "\uE001";
+const USER_REF_SENTINEL_RE = /\uE000(\d+)\uE001/g;
+
+function injectUserReferenceSentinels(
+  text: string,
+  references: readonly ComposerReference[],
+): string {
+  if (!references.length) return text;
+  const safeText = text.replace(/[\uE000\uE001]/g, "\uFFFD");
+  const sorted = references
+    .map((entry, index) => ({
+      index,
+      offset: Math.max(
+        0,
+        Math.min(safeText.length, entry.inlineOffset ?? safeText.length),
+      ),
+    }))
+    .sort((a, b) => a.offset - b.offset || a.index - b.index);
+  let out = "";
+  let cursor = 0;
+  for (const item of sorted) {
+    out += safeText.slice(cursor, item.offset);
+    out += `${USER_REF_OPEN}${item.index}${USER_REF_CLOSE}`;
+    cursor = item.offset;
+  }
+  out += safeText.slice(cursor);
+  return out;
 }
 
 const BARE_URL_STOP_RE =
@@ -631,9 +750,35 @@ function splitSoftBreaks(value: string): MdastNode[] {
   return nodes;
 }
 
-function splitBareUrlsAndBreaks(value: string): MdastNode[] {
-  BARE_URL_SCAN_RE.lastIndex = 0;
-  let match = BARE_URL_SCAN_RE.exec(value);
+function splitTextAndSentinels(value: string): MdastNode[] {
+  if (!value.includes(USER_REF_OPEN)) return splitSoftBreaks(value);
+  const matches = Array.from(value.matchAll(USER_REF_SENTINEL_RE));
+  if (!matches.length) return splitSoftBreaks(value);
+  const nodes: MdastNode[] = [];
+  let cursor = 0;
+  for (const match of matches) {
+    const index = match.index ?? 0;
+    if (index > cursor) {
+      nodes.push(...splitSoftBreaks(value.slice(cursor, index)));
+    }
+    nodes.push({
+      type: "userInlineRef",
+      data: {
+        hName: "span",
+        hProperties: { "data-user-inline-ref": match[1] },
+      },
+    });
+    cursor = index + match[0].length;
+  }
+  if (cursor < value.length) {
+    nodes.push(...splitSoftBreaks(value.slice(cursor)));
+  }
+  return nodes;
+}
+
+function scanBareUrlsAndBreaks(value: string): MdastNode[] {
+  const scanRe = new RegExp(BARE_URL_SCAN_RE.source, "gi");
+  let match = scanRe.exec(value);
   if (!match) return splitSoftBreaks(value);
   const nodes: MdastNode[] = [];
   let cursor = 0;
@@ -650,9 +795,9 @@ function splitBareUrlsAndBreaks(value: string): MdastNode[] {
         children: [{ type: "text", value: cleanUrl }],
       });
       cursor = start + cleanUrl.length;
-      BARE_URL_SCAN_RE.lastIndex = cursor;
+      scanRe.lastIndex = cursor;
     }
-    match = BARE_URL_SCAN_RE.exec(value);
+    match = scanRe.exec(value);
   }
   if (cursor < value.length) {
     nodes.push(...splitSoftBreaks(value.slice(cursor)));
@@ -660,14 +805,54 @@ function splitBareUrlsAndBreaks(value: string): MdastNode[] {
   return nodes.length > 0 ? nodes : splitSoftBreaks(value);
 }
 
+function splitBareUrlsAndBreaks(value: string): MdastNode[] {
+  // Split around inline-reference sentinels first so a sentinel adjacent to a bare URL
+  // (`https://example.com\uE0000\uE001`) never gets absorbed into the URL!
+  if (!value.includes(USER_REF_OPEN)) return scanBareUrlsAndBreaks(value);
+  const matches = Array.from(value.matchAll(USER_REF_SENTINEL_RE));
+  if (!matches.length) return scanBareUrlsAndBreaks(value);
+  const out: MdastNode[] = [];
+  let cursor = 0;
+  for (const match of matches) {
+    const index = match.index ?? 0;
+    if (index > cursor) {
+      out.push(...scanBareUrlsAndBreaks(value.slice(cursor, index)));
+    }
+    out.push({
+      type: "userInlineRef",
+      data: {
+        hName: "span",
+        hProperties: { "data-user-inline-ref": match[1] },
+      },
+    });
+    cursor = index + match[0].length;
+  }
+  if (cursor < value.length) {
+    out.push(...scanBareUrlsAndBreaks(value.slice(cursor)));
+  }
+  return out;
+}
+
 function normalizeUserLinksAndBreaks(
   node: MdastNode,
   sourceText: string,
+  references: readonly ComposerReference[],
   insideLink = false,
 ) {
   if (!Array.isArray(node.children)) return;
   for (let i = 0; i < node.children.length; i++) {
     const child = node.children[i];
+    if (
+      (child.type === "code" || child.type === "inlineCode") &&
+      typeof child.value === "string" &&
+      child.value.includes(USER_REF_OPEN)
+    ) {
+      child.value = child.value.replace(
+        USER_REF_SENTINEL_RE,
+        (_, idx: string) => `@${references[Number(idx)]?.name ?? ""}`,
+      );
+      continue;
+    }
     if (!insideLink && child.type === "link" && child.children?.length === 1) {
       const startOffset = child.position?.start?.offset;
       const firstChar =
@@ -680,8 +865,11 @@ function normalizeUserLinksAndBreaks(
         typeof labelNode.value === "string" &&
         /^https?:\/\//i.test(labelNode.value)
       ) {
+        const sentinelIdx = labelNode.value.indexOf(USER_REF_OPEN);
         const rawDisplay = labelNode.value;
-        const cleanUrl = trimBareWebUrl(rawDisplay);
+        const beforeSentinel =
+          sentinelIdx >= 0 ? rawDisplay.slice(0, sentinelIdx) : rawDisplay;
+        const cleanUrl = trimBareWebUrl(beforeSentinel);
         if (cleanUrl.length < rawDisplay.length) {
           const remainder = rawDisplay.slice(cleanUrl.length);
           const trailingNodes = splitBareUrlsAndBreaks(remainder);
@@ -694,7 +882,7 @@ function normalizeUserLinksAndBreaks(
             node.children.splice(i, 1, cleanedLink, ...trailingNodes);
             i += trailingNodes.length;
           } else {
-            const fallbackNodes = splitSoftBreaks(rawDisplay);
+            const fallbackNodes = splitTextAndSentinels(rawDisplay);
             node.children.splice(i, 1, ...fallbackNodes);
             i += fallbackNodes.length - 1;
           }
@@ -723,24 +911,36 @@ function normalizeUserLinksAndBreaks(
       child.type === "text" &&
       typeof child.value === "string"
     ) {
-      if (child.value.includes("\n")) {
-        const replaced = splitSoftBreaks(child.value);
+      const normalized = child.value.includes(USER_REF_OPEN)
+        ? child.value.replace(
+            USER_REF_SENTINEL_RE,
+            (_, idx: string) => `@${references[Number(idx)]?.name ?? ""}`,
+          )
+        : child.value;
+      if (normalized.includes("\n")) {
+        const replaced = splitSoftBreaks(normalized);
         node.children.splice(i, 1, ...replaced);
         i += replaced.length - 1;
+      } else if (normalized !== child.value) {
+        child.value = normalized;
       }
       continue;
     }
     normalizeUserLinksAndBreaks(
       child,
       sourceText,
+      references,
       insideLink || child.type === "link",
     );
   }
 }
 
-function createRemarkUserLinksAndBreaks(sourceText: string) {
+function createRemarkUserLinksAndBreaks(
+  sourceText: string,
+  references: readonly ComposerReference[],
+) {
   return () => (tree: MdastNode) => {
-    normalizeUserLinksAndBreaks(tree, sourceText);
+    normalizeUserLinksAndBreaks(tree, sourceText, references);
   };
 }
 
@@ -1035,13 +1235,27 @@ export const MessageContent = memo(function MessageContent({
   );
 });
 
-export function UserMessageMarkdown({ text }: { text: string }) {
+const EMPTY_INLINE_REFS: readonly ComposerReference[] = [];
+
+export function UserMessageMarkdown({
+  text,
+  inlineReferences = EMPTY_INLINE_REFS,
+  renderInlineReference,
+}: {
+  text: string;
+  inlineReferences?: readonly ComposerReference[];
+  renderInlineReference?: (
+    reference: ComposerReference,
+    index: number,
+  ) => ReactNode;
+}) {
+  const source = injectUserReferenceSentinels(text, inlineReferences);
   return (
     <ReactMarkdown
       remarkPlugins={[
         remarkGfm,
         remarkBreakTags,
-        createRemarkUserLinksAndBreaks(text),
+        createRemarkUserLinksAndBreaks(source, inlineReferences),
       ]}
       urlTransform={preserveLocalTargets}
       components={{
@@ -1052,9 +1266,26 @@ export function UserMessageMarkdown({ text }: { text: string }) {
         table: MarkdownTable,
         th: MarkdownTableHeaderCell,
         td: MarkdownTableCell,
+        span: ({ node: _node, children, ...props }) => {
+          const refIdx = (props as Record<string, unknown>)[
+            "data-user-inline-ref"
+          ];
+          if (typeof refIdx === "string" || typeof refIdx === "number") {
+            const index = Number(refIdx);
+            const reference = inlineReferences[index];
+            if (reference) {
+              return renderInlineReference ? (
+                renderInlineReference(reference, index)
+              ) : (
+                <UserInlineReferenceChip reference={reference} />
+              );
+            }
+          }
+          return <span {...props}>{children}</span>;
+        },
       }}
     >
-      {text}
+      {source}
     </ReactMarkdown>
   );
 }

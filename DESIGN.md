@@ -146,7 +146,7 @@ import {
 | `--radius-island` | `12px` | `StageIsland`, `.sidebar-preview`, `Composer`, user message bubble |
 | `--radius-card` / `--radius-track` | `10px` | `Card`, `CardList`, `DataTable`, `EmptyState`, `ApprovalCard`, `Popover`, `.composer-menu`, `Segmented` track |
 | `--radius-control` | `8px` | **All** buttons, icon buttons, inputs, `SearchInput`, `Select`, `NoticeBanner`, `NavRow`, `MenuRow`, `FloatingPill`, `.activity-well`, workspace tabs, segmented thumbs |
-| `--radius-badge` | `5px` | `<Kbd>`, `<Badge>`, inline `<code>`, `.composer-link-pill`, tool status tags |
+| `--radius-badge` | `5px` | `<Kbd>`, `<Badge>`, inline `<code>`, `.composer-link-pill`, `.annotation-marker`, `.annotation-index`, tool status tags |
 | `--radius-pill` | `999px` | Reserved strictly for `Switch` tracks, status dots, and circular swatches |
 
 Do not introduce arbitrary intermediate radii (`3px`, `18px`, `20px`, `24px`, or
@@ -555,7 +555,8 @@ var(--color-border)`) `.activity-well` containers:
       file/directory/image chips interleaved seamlessly with prose and Markdown
       blocks.
 - **Sent User Message Lightweight Markdown (`UserMessage` + `UserMessageMarkdown`)**:
-  - Plain-text prompts render directly inside `.user-message` without extra DOM wrappers; prompts containing Markdown links, bare `http(s)` URLs, inline/fenced code, emphasis, lists, blockquotes, or GFM tables render via `.user-message-markdown` while preserving single-newline (`\n`) soft breaks and exact raw-text copy via `CopyButton`.
+  - Plain-text prompts render directly inside `.user-message` without extra DOM wrappers; prompts containing `@` inline file/directory references, Markdown links, bare `http(s)` URLs, inline/fenced code, emphasis, lists, blockquotes, or GFM tables render via `.user-message-markdown` while preserving single-newline (`\n`) soft breaks and exact raw-text copy via `CopyButton`.
+  - Inline `@` file and directory references persist their character `offset` inside the reference manifest and render in-place inside `.user-message` via `.composer-inline-reference.user-inline-reference` (matching Composer's inline reference chip, with click-to-open and right-click file actions when available), while uploaded/pasted external attachments continue rendering in `.user-message-attachments`.
   - Web links (`[label](https://...)` and bare `https://...` autolinks, including URLs adjacent to Chinese fullwidth punctuation) render as interactive `<WebLink className="user-message-link">` pills (`Globe` icon + single-line `text-overflow: ellipsis` `.user-message-link-label` matching `.composer-link-pill` + full URL tooltip and right-click `LinkMenu`).
 - **Ultra-Compact `28px` `@` Reference & `/` Command Menus (`.composer-menu`)**:
   - **High-Density Chrome-Free List**: `10px` elevated popover (`padding: 4px`,
