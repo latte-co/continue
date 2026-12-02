@@ -156,7 +156,7 @@ it("aggregates all subagent pages beyond 128 items via next_offset without sendi
     .mockResolvedValueOnce({
       kind: "subagents",
       tasks: page1,
-      truncated: false,
+      truncated: true,
       next_offset: 512,
     })
     .mockResolvedValueOnce({
@@ -179,6 +179,28 @@ it("aggregates all subagent pages beyond 128 items via next_offset without sendi
     offset: 512,
   });
   expect(hook.result.current.tasks).toHaveLength(600);
+  // Per-page `truncated: true` on page 1 clears once the final page (`truncated: false`) arrives.
   expect(hook.result.current.truncated).toBe(false);
   expect(hook.result.current.tasks[511].summary).toBe("updated");
+});
+
+it("preserves truncated=true for legacy single-page servers without next_offset and sorts active/updated tasks first", async () => {
+  mocks.request.mockResolvedValueOnce({
+    kind: "subagents",
+    tasks: [
+      { ...task, id: "older-done", status: "completed", updated_at: 10 },
+      { ...task, id: "newer-done", status: "completed", updated_at: 20 },
+      { ...task, id: "late-running", status: "running", updated_at: 5 },
+    ],
+    truncated: true,
+  });
+  const hook = renderHook(() => useSubagents("local", "s-legacy", true, []));
+  await act(async () => {});
+
+  expect(hook.result.current.truncated).toBe(true);
+  expect(hook.result.current.tasks.map((t) => t.id)).toEqual([
+    "late-running",
+    "newer-done",
+    "older-done",
+  ]);
 });

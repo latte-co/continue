@@ -458,14 +458,18 @@ or Stop-timeout resets reap the owned OS process group and registered auxiliary
 jobs, settling as `Failed` or `Stopped` so the conversation can be resumed
 directly; whenever a turn had started on a drain-requiring adapter and native
 task drain was not confirmed, the host records durable
-`unconfirmed_background_writes` (`agent_close_pending`) so subsequent turn
-snapshots mark `background_pending` and Undo, Archive, project-path moves and
-Quit remain fenced until the user verifies and confirms closure. Likewise, when
-an inactive session retains `unconfirmed_agent_closes` from an earlier
-unconfirmed close (with no live actor or auxiliary owner), durable message
-admission (and never a rejected pre-admission attempt) atomically promotes that
-record into `unconfirmed_background_writes` while passive open, Undo, Archive
-and Quit stay fenced until confirmed.
+`unconfirmed_background_writes` (`agent_close_pending`, rotating to a fresh
+confirmation token on every new unconfirmed exit so stale dialogs cannot clear
+newer exits) together with an event-sequence interval in
+`unconfirmed_write_windows` so any overlapping turn snapshot on any session
+marks `background_pending` (persisting the undo fence even after closure is
+later confirmed) while Undo, Archive, project-path moves and Quit remain fenced
+until the user verifies and confirms closure. Likewise, when an inactive
+session retains `unconfirmed_agent_closes` from an earlier unconfirmed close
+(with no live actor or auxiliary owner), durable message admission or queue
+admission (and never a rejected pre-admission attempt) promotes that record
+into `unconfirmed_background_writes` inside the same SQLite transaction while
+passive open, Undo, Archive and Quit stay fenced until confirmed.
 The host still reaps the Agent process group within a deadline. An App
 reclaim fences stale closes from an earlier App instance. New requests are blocked
 while quitting; admitted requests cannot send new work after claiming a resource
@@ -827,7 +831,9 @@ suite, which `make test-native` runs inside the CI gate.
 The additive `subagent` event and `subagents` request use the same local/SSH protocol.
 The server persists a latest child-task projection atomically with each event so a
 bounded history window cannot hide a still-running child. Snapshots stream all child
-records in frame-bounded pages (`offset` / `next_offset`), with live tasks first.
+records in frame-bounded `rowid`-keyset pages (`offset` / `next_offset`) with
+per-page `truncated` flags for single-page client compatibility, while the client
+aggregates all pages and sorts active and newest tasks first.
 Only the Claude adapter interprets native Agent/Task calls, task_started,
 task_progress, task_notification and task_updated patches. Tool-use IDs merge
 foreground calls with native task IDs; background launch acknowledgements do not

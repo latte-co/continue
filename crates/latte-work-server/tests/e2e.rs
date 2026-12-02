@@ -3882,6 +3882,377 @@ async fn cancel_timeout_propagates_stopped_persistence_failure() {
 }
 
 #[tokio::test]
+async fn sibling_session_turn_overlapping_unconfirmed_exit_stays_undo_fenced_after_confirmation() {
+    let host = Host::start().await;
+    let project = tempfile::tempdir().unwrap();
+    let mut client = host.client().await;
+    let Response::Project { project: proj } = ask(
+        &mut client,
+        Request::AddProject {
+            path: project.path().to_string_lossy().into_owned(),
+            name: None,
+        },
+    )
+    .await
+    else {
+        panic!("project");
+    };
+    let Response::Session { session: session_a } = ask(
+        &mut client,
+        Request::CreateSession {
+            project_id: proj.id.clone(),
+            agent: "claude".into(),
+        },
+    )
+    .await
+    else {
+        panic!("session A");
+    };
+    let Response::Session { session: session_b } = ask(
+        &mut client,
+        Request::CreateSession {
+            project_id: proj.id,
+            agent: "claude".into(),
+        },
+    )
+    .await
+    else {
+        panic!("session B");
+    };
+
+    // Session B starts first and pauses waiting for tool approval.
+    send(&mut client, &session_b.id, "b-overlap-turn", "approve").await;
+    let b_events = wait(&mut client, &session_b.id, Status::Waiting).await;
+    let approval_id = b_events
+        .iter()
+        .find_map(|e| match &e.event {
+            EventKind::Approval { request_id, .. } => Some(request_id.clone()),
+            _ => None,
+        })
+        .expect("approval request id");
+
+    // Session A crashes leaving an unconfirmed detached background writer.
+    send(
+        &mut client,
+        &session_a.id,
+        "a-crash-turn",
+        "background-detached-crash",
+    )
+    .await;
+    wait(&mut client, &session_a.id, Status::Failed).await;
+    let detached_pid = Pid::from_raw(
+        std::fs::read_to_string(project.path().join("crashed-background-pid"))
+            .unwrap()
+            .parse()
+            .unwrap(),
+    );
+
+    // Simulate external/detached file creation while A's background writes are unconfirmed.
+    let parallel_note = project.path().join("parallel-note.txt");
+    std::fs::write(&parallel_note, "from unconfirmed background window\n").unwrap();
+
+    // Approve B so B finishes and freezes its turn snapshot while A is unconfirmed.
+    assert!(matches!(
+        ask(
+            &mut client,
+            Request::Approve {
+                session_id: session_b.id.clone(),
+                request_id: approval_id,
+                allow: true,
+            }
+        )
+        .await,
+        Response::Ok
+    ));
+    wait(&mut client, &session_b.id, Status::Completed).await;
+
+    let Response::LastTurnChanges {
+        changes: Some(b_changes),
+    } = ask(
+        &mut client,
+        Request::LastTurnChanges {
+            session_id: session_b.id.clone(),
+            offset: None,
+            path: None,
+        },
+    )
+    .await
+    else {
+        panic!("B turn changes");
+    };
+    assert!(
+        b_changes.background_pending,
+        "sibling session turn overlapping A's unconfirmed exit must persist background_pending=true"
+    );
+
+    // Reap A's detached child and confirm A closed.
+    let _ = kill(detached_pid, Signal::SIGTERM);
+    assert_gone(detached_pid.as_raw()).await;
+    let Response::Session { session: a_state } = ask(
+        &mut client,
+        Request::Session {
+            session_id: session_a.id.clone(),
+        },
+    )
+    .await
+    else {
+        panic!("session A state");
+    };
+    let close_a = a_state.agent_close_pending.expect("A close_id");
+    assert!(matches!(
+        ask(
+            &mut client,
+            Request::ConfirmAgentClosed {
+                session_id: session_a.id.clone(),
+                close_id: close_a,
+            }
+        )
+        .await,
+        Response::Session { session } if session.agent_close_pending.is_none()
+    ));
+
+    // Even after A is confirmed, reverting B's overlapping turn must stay blocked and keep parallel-note.txt!
+    assert!(matches!(
+        ask(
+            &mut client,
+            Request::UndoTurnChanges {
+                session_id: session_b.id.clone(),
+                request_id: "b-overlap-turn".into(),
+            }
+        )
+        .await,
+        Response::Error { .. }
+    ));
+    assert!(
+        parallel_note.exists(),
+        "parallel-note.txt must never be deleted by reverting B's overlapping turn"
+    );
+}
+
+#[tokio::test]
+async fn consecutive_unconfirmed_exits_rotate_close_id_and_reject_stale_confirmation() {
+    let host = Host::start().await;
+    let project = tempfile::tempdir().unwrap();
+    let mut client = host.client().await;
+    let id = session(&mut client, project.path()).await;
+
+    send(&mut client, &id, "crash-1", "background-detached-crash").await;
+    wait(&mut client, &id, Status::Failed).await;
+    let pid_1 = Pid::from_raw(
+        std::fs::read_to_string(project.path().join("crashed-background-pid"))
+            .unwrap()
+            .parse()
+            .unwrap(),
+    );
+    let _ = kill(pid_1, Signal::SIGTERM);
+    assert_gone(pid_1.as_raw()).await;
+
+    let Response::Session { session: s1 } = ask(
+        &mut client,
+        Request::Session {
+            session_id: id.clone(),
+        },
+    )
+    .await
+    else {
+        panic!("s1");
+    };
+    let close_1 = s1.agent_close_pending.expect("first close_id");
+
+    // Second abnormal exit on the same session without confirming the first.
+    send(&mut client, &id, "crash-2", "background-detached-crash").await;
+    wait(&mut client, &id, Status::Failed).await;
+    let pid_2 = Pid::from_raw(
+        std::fs::read_to_string(project.path().join("crashed-background-pid"))
+            .unwrap()
+            .parse()
+            .unwrap(),
+    );
+    let _ = kill(pid_2, Signal::SIGTERM);
+    assert_gone(pid_2.as_raw()).await;
+
+    let Response::Session { session: s2 } = ask(
+        &mut client,
+        Request::Session {
+            session_id: id.clone(),
+        },
+    )
+    .await
+    else {
+        panic!("s2");
+    };
+    let close_2 = s2.agent_close_pending.expect("second close_id");
+    assert_ne!(
+        close_1, close_2,
+        "second unconfirmed exit must rotate close_id"
+    );
+
+    // Confirming with the stale first close_id must fail and keep close_2 pending.
+    assert!(matches!(
+        ask(
+            &mut client,
+            Request::ConfirmAgentClosed {
+                session_id: id.clone(),
+                close_id: close_1,
+            }
+        )
+        .await,
+        Response::Error { .. }
+    ));
+    let Response::Session {
+        session: still_pending,
+    } = ask(
+        &mut client,
+        Request::Session {
+            session_id: id.clone(),
+        },
+    )
+    .await
+    else {
+        panic!("still_pending");
+    };
+    assert_eq!(
+        still_pending.agent_close_pending.as_deref(),
+        Some(close_2.as_str())
+    );
+
+    assert!(matches!(
+        ask(
+            &mut client,
+            Request::ConfirmAgentClosed {
+                session_id: id.clone(),
+                close_id: close_2,
+            }
+        )
+        .await,
+        Response::Session { session } if session.agent_close_pending.is_none()
+    ));
+}
+
+#[tokio::test]
+async fn failed_close_promotion_rolls_back_admission_and_allows_clean_retry_across_send_and_queue()
+{
+    let host = Host::start().await;
+    let project = tempfile::tempdir().unwrap();
+    let mut client = host.client().await;
+    let id = session(&mut client, project.path()).await;
+
+    let db = rusqlite::Connection::open(host.directory.path().join("state.sqlite")).unwrap();
+    db.execute(
+        "INSERT INTO unconfirmed_agent_closes(session_id,reason,close_id) VALUES (?1,'close unconfirmed','atomic-close-token')",
+        [&id],
+    )
+    .unwrap();
+    db.execute_batch(
+        "CREATE TRIGGER fail_bg_promotion
+         BEFORE INSERT ON unconfirmed_background_writes
+         BEGIN
+             SELECT RAISE(ABORT, 'bg promotion failed');
+         END;",
+    )
+    .unwrap();
+
+    // Direct Send fails during close promotion -> request & Running status must NOT commit.
+    let failed_send = send(&mut client, &id, "atomic-req-1", "hello").await;
+    assert!(
+        matches!(&failed_send, Response::Error { message, .. } if message.contains("bg promotion failed")),
+        "expected atomic rollback error, got: {failed_send:?}"
+    );
+    let Response::Session {
+        session: rolled_back,
+    } = ask(
+        &mut client,
+        Request::Session {
+            session_id: id.clone(),
+        },
+    )
+    .await
+    else {
+        panic!("rolled_back");
+    };
+    assert!(!rolled_back.status.active());
+    assert_eq!(
+        rolled_back.agent_close_pending.as_deref(),
+        Some("atomic-close-token")
+    );
+
+    // Remove fault and retry with the exact same request_id -> must launch Agent and complete!
+    db.execute_batch("DROP TRIGGER fail_bg_promotion;").unwrap();
+    let retry_send = send(&mut client, &id, "atomic-req-1", "hello").await;
+    assert!(
+        matches!(retry_send, Response::Accepted { duplicate: false }),
+        "retrying after rolled-back admission must be accepted as fresh, got: {retry_send:?}"
+    );
+    wait(&mut client, &id, Status::Completed).await;
+
+    // Also verify Subagents per-page `truncated` flag for 513 items via wire protocol.
+    for n in 0..513 {
+        db.execute(
+            "INSERT INTO subagents(session_id,id,native_id,tool_use_id,active,at,data) VALUES (?1,?2,?2,NULL,0,?3,?4)",
+            rusqlite::params![
+                &id,
+                format!("wire-sub-{n}"),
+                n as f64,
+                serde_json::to_string(&latte_work_protocol::Subagent {
+                    id: format!("wire-sub-{n}"),
+                    native_id: format!("wire-sub-{n}"),
+                    tool_use_id: None,
+                    title: format!("Task {n}"),
+                    agent_type: None,
+                    status: latte_work_protocol::SubagentStatus::Completed,
+                    summary: None,
+                    last_tool: None,
+                    started_at: Some(1.0),
+                    updated_at: n as f64,
+                })
+                .unwrap()
+            ],
+        )
+        .unwrap();
+    }
+    let Response::Subagents {
+        tasks: p1,
+        truncated: t1,
+        next_offset: next1,
+    } = ask(
+        &mut client,
+        Request::Subagents {
+            session_id: id.clone(),
+            offset: None,
+        },
+    )
+    .await
+    else {
+        panic!("subagents page 1");
+    };
+    assert_eq!(p1.len(), 512);
+    assert!(
+        t1,
+        "first page of 513 must set truncated=true for legacy single-page clients"
+    );
+    assert!(next1.is_some());
+
+    let Response::Subagents {
+        tasks: p2,
+        truncated: t2,
+        next_offset: next2,
+    } = ask(
+        &mut client,
+        Request::Subagents {
+            session_id: id,
+            offset: next1,
+        },
+    )
+    .await
+    else {
+        panic!("subagents page 2");
+    };
+    assert_eq!(p2.len(), 1);
+    assert!(!t2, "final page must clear truncated=false");
+    assert!(next2.is_none());
+}
+
+#[tokio::test]
 async fn upgrade_racing_send_either_preserves_task_or_rejects_before_launch() {
     use serde_json::json;
     let host = Host::start().await;

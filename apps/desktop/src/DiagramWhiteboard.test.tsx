@@ -13,6 +13,7 @@ import { annotationRange, type Annotation } from "./annotations";
 import { isAsciiDiagram, renderAsciiDiagramSvg } from "./asciiDiagram";
 import {
   __setMermaidLoaderForTests,
+  renderMermaidSvg,
   sanitizeSvgMarkup,
 } from "./mermaidDiagram";
 import { MessageContent } from "./MessageContent";
@@ -105,6 +106,69 @@ describe("mermaidDiagram sanitizer", () => {
     expect(clean.svg).toContain('href="#node-shape"');
     expect(clean.svg).toContain("Safe Node");
   });
+
+  it("renders visible SVG text labels without foreignObject across flowchart, class, state, and requirement diagrams using real Mermaid", async () => {
+    // jsdom lacks SVGElement.getBBox; polyfill deterministic text/shape metrics so real Mermaid 12.4 lays out SVG <text> nodes.
+    const svgProto = SVGElement.prototype as SVGElement & {
+      getBBox?: () => { x: number; y: number; width: number; height: number };
+      getComputedTextLength?: () => number;
+    };
+    const origGetBBox = svgProto.getBBox;
+    const origTextLen = svgProto.getComputedTextLength;
+    svgProto.getBBox = function (this: SVGElement) {
+      const len = (this.textContent ?? "").length;
+      return { x: 0, y: 0, width: Math.max(40, len * 8), height: 20 };
+    };
+    svgProto.getComputedTextLength = function (this: SVGElement) {
+      return Math.max(24, (this.textContent ?? "").length * 8);
+    };
+
+    try {
+      const cases: Array<{ name: string; source: string; labels: string[] }> = [
+        {
+          name: "flowchart",
+          source: "flowchart LR\n  Desktop --> Service",
+          labels: ["Desktop", "Service"],
+        },
+        {
+          name: "classDiagram",
+          source: "classDiagram\n  class OrderService {\n    +submit()\n  }",
+          labels: ["OrderService"],
+        },
+        {
+          name: "stateDiagram-v2",
+          source:
+            "stateDiagram-v2\n  [*] --> ActiveState\n  ActiveState --> [*]",
+          labels: ["ActiveState"],
+        },
+        {
+          name: "requirementDiagram",
+          source:
+            "requirementDiagram\n  requirement SafetyGate {\n    id: 1\n    text: Verify close\n    risk: high\n    verifymethod: test\n  }",
+          labels: ["SafetyGate"],
+        },
+      ];
+
+      for (const item of cases) {
+        const rendered = await renderMermaidSvg(item.source);
+        expect(rendered.svg).not.toContain("foreignObject");
+        const doc = new DOMParser().parseFromString(
+          rendered.svg,
+          "image/svg+xml",
+        );
+        const visibleText = doc.documentElement.textContent ?? "";
+        for (const label of item.labels) {
+          expect(
+            visibleText,
+            `${item.name} must retain node label "${label}" after SVG sanitization`,
+          ).toContain(label);
+        }
+      }
+    } finally {
+      svgProto.getBBox = origGetBBox;
+      svgProto.getComputedTextLength = origTextLen;
+    }
+  }, 20000);
 });
 
 describe("DiagramWhiteboard in MessageContent", () => {

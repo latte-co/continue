@@ -272,6 +272,18 @@ impl Store {
                 reason TEXT NOT NULL,
                 close_id TEXT NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS unconfirmed_write_windows(
+                close_id TEXT PRIMARY KEY,
+                session_id TEXT NOT NULL REFERENCES sessions(id),
+                start_seq INTEGER NOT NULL,
+                verified_end INTEGER
+            );
+            CREATE INDEX IF NOT EXISTS unconfirmed_write_windows_session
+                ON unconfirmed_write_windows(session_id, verified_end);
+            INSERT OR IGNORE INTO unconfirmed_write_windows(close_id, session_id, start_seq, verified_end)
+                SELECT close_id, session_id, 0, NULL FROM unconfirmed_agent_closes WHERE close_id IS NOT NULL;
+            INSERT OR IGNORE INTO unconfirmed_write_windows(close_id, session_id, start_seq, verified_end)
+                SELECT close_id, session_id, 0, NULL FROM unconfirmed_background_writes;
             CREATE INDEX IF NOT EXISTS requests_session_provider ON requests(session_id,provider_fingerprint);",
         )?;
         migration.commit()?;
@@ -1140,18 +1152,19 @@ impl Store {
         const PAGE_LIMIT: usize = 512;
         const PAGE_WIRE_BUDGET: usize = latte_work_protocol::MAX_FRAME / 2;
         let mut stmt = self.db.prepare_cached(
-            "SELECT data FROM subagents WHERE session_id=?1 ORDER BY active DESC,at DESC,id LIMIT ?2 OFFSET ?3",
+            "SELECT rowid, data FROM subagents WHERE session_id=?1 AND rowid>?2 ORDER BY rowid ASC LIMIT ?3",
         )?;
         let limit = i64::try_from(PAGE_LIMIT + 1).unwrap_or(513);
-        let sql_offset = i64::try_from(offset).unwrap_or(i64::MAX);
-        let rows = stmt.query_map(params![id, limit, sql_offset], |row| {
-            row.get::<_, String>(0)
+        let after_rowid = i64::try_from(offset).unwrap_or(i64::MAX);
+        let rows = stmt.query_map(params![id, after_rowid, limit], |row| {
+            Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
         })?;
         let mut tasks = Vec::new();
         let mut wire_bytes = 0usize;
+        let mut last_rowid = after_rowid;
         let mut has_more = false;
         for row in rows {
-            let raw = row?;
+            let (rowid, raw) = row?;
             let item_bytes = raw.len().saturating_add(2);
             if tasks.len() >= PAGE_LIMIT
                 || (!tasks.is_empty() && wire_bytes.saturating_add(item_bytes) > PAGE_WIRE_BUDGET)
@@ -1160,9 +1173,14 @@ impl Store {
                 break;
             }
             wire_bytes = wire_bytes.saturating_add(item_bytes);
+            last_rowid = rowid;
             tasks.push(serde_json::from_str::<Subagent>(&raw)?);
         }
-        let next_offset = has_more.then(|| offset.saturating_add(tasks.len()));
+        let next_offset = if has_more {
+            Some(usize::try_from(last_rowid).unwrap_or(usize::MAX))
+        } else {
+            None
+        };
         Ok((tasks, next_offset))
     }
     pub fn end_subagents(&self, id: &str, status: SubagentStatus) -> Result<()> {
@@ -2021,9 +2039,11 @@ impl Store {
             )
             .optional()?)
     }
-    pub fn promote_unconfirmed_close_to_background_write(&self, id: &str) -> Result<()> {
-        let existing: Option<(String, Option<String>)> = self
-            .db
+    pub(crate) fn promote_unconfirmed_close_in_tx(
+        tx: &rusqlite::Transaction<'_>,
+        id: &str,
+    ) -> Result<()> {
+        let existing: Option<(String, Option<String>)> = tx
             .query_row(
                 "SELECT reason, close_id FROM unconfirmed_agent_closes WHERE session_id=?1",
                 [id],
@@ -2031,17 +2051,93 @@ impl Store {
             )
             .optional()?;
         if let Some((reason, close_id)) = existing {
-            let token = close_id.unwrap_or_else(|| Uuid::new_v4().to_string());
-            self.db.execute(
-                "INSERT OR IGNORE INTO unconfirmed_background_writes(session_id,reason,close_id) VALUES (?1,?2,?3)",
+            let token = close_id
+                .filter(|value| !value.is_empty())
+                .unwrap_or_else(|| Uuid::new_v4().to_string());
+            tx.execute(
+                "INSERT INTO unconfirmed_background_writes(session_id,reason,close_id) VALUES (?1,?2,?3)
+                 ON CONFLICT(session_id) DO UPDATE SET reason=excluded.reason,close_id=excluded.close_id",
                 params![id, reason, token],
             )?;
-            self.db.execute(
+            tx.execute(
+                "INSERT OR IGNORE INTO unconfirmed_write_windows(close_id,session_id,start_seq,verified_end)
+                 VALUES (?1,?2,COALESCE((SELECT MAX(seq) FROM events),0),NULL)",
+                params![token, id],
+            )?;
+            tx.execute(
                 "DELETE FROM unconfirmed_agent_closes WHERE session_id=?1",
                 [id],
             )?;
         }
         Ok(())
+    }
+    pub fn promote_unconfirmed_close_to_background_write(&self, id: &str) -> Result<()> {
+        let tx = self.db.unchecked_transaction()?;
+        Self::promote_unconfirmed_close_in_tx(&tx, id)?;
+        tx.commit()?;
+        Ok(())
+    }
+    pub fn has_any_unconfirmed_activity(&self) -> Result<bool> {
+        Ok(self.db.query_row(
+            "SELECT EXISTS(
+                SELECT 1 FROM unconfirmed_agent_closes
+                UNION ALL
+                SELECT 1 FROM unconfirmed_background_writes
+            )",
+            [],
+            |row| row.get(0),
+        )?)
+    }
+    pub fn turn_overlaps_unconfirmed_writes(
+        &self,
+        session_id: &str,
+        request_id: &str,
+    ) -> Result<bool> {
+        if self.has_any_unconfirmed_activity()? {
+            return Ok(true);
+        }
+        Ok(self.db.query_row(
+            "WITH turn_bounds AS (
+                SELECT
+                    COALESCE((SELECT MIN(seq) FROM events WHERE session_id=?1
+                        AND json_extract(data,'$.kind') IN ('user','queued_message_sent')
+                        AND json_extract(data,'$.request_id')=?2), 0) AS start_seq,
+                    COALESCE((SELECT MAX(seq) FROM events), 0) AS current_seq
+            )
+            SELECT EXISTS(
+                SELECT 1 FROM unconfirmed_write_windows w CROSS JOIN turn_bounds t
+                WHERE w.verified_end IS NULL
+                   OR (w.start_seq <= t.current_seq AND w.verified_end >= t.start_seq)
+            )",
+            params![session_id, request_id],
+            |row| row.get(0),
+        )?)
+    }
+    pub fn overlapping_unconfirmed_write(
+        &self,
+        session_id: &str,
+        request_id: &str,
+    ) -> Result<Option<String>> {
+        Ok(self
+            .db
+            .query_row(
+                "WITH main_turn AS (
+                    SELECT
+                        COALESCE((SELECT MIN(seq) FROM events WHERE session_id=?1
+                            AND json_extract(data,'$.kind') IN ('user','queued_message_sent')
+                            AND json_extract(data,'$.request_id')=?2), 0) AS start_seq,
+                        (SELECT MIN(seq) FROM events WHERE session_id=?1
+                            AND json_extract(data,'$.kind')='turn_changes'
+                            AND json_extract(data,'$.changes.request_id')=?2) AS end_seq
+                )
+                SELECT w.session_id FROM unconfirmed_write_windows w CROSS JOIN main_turn t
+                WHERE w.verified_end IS NULL
+                   OR ((t.end_seq IS NULL OR w.start_seq < t.end_seq) AND w.verified_end >= t.start_seq)
+                LIMIT 1",
+                params![session_id, request_id],
+                |row| row.get(0),
+            )
+            .optional()?)
     }
     pub fn check_no_unconfirmed_closes(&self) -> Result<()> {
         let pending: Option<String> = self
@@ -2061,17 +2157,42 @@ impl Store {
         Ok(())
     }
     pub fn record_unconfirmed_agent_close(&self, id: &str, reason: &str) -> Result<()> {
-        self.db.execute(
-            "INSERT OR IGNORE INTO unconfirmed_agent_closes(session_id,reason,close_id) VALUES (?1,?2,?3)",
-            params![id, reason, Uuid::new_v4().to_string()],
+        let close_id = Uuid::new_v4().to_string();
+        let tx = self.db.unchecked_transaction()?;
+        tx.execute(
+            "INSERT INTO unconfirmed_agent_closes(session_id,reason,close_id) VALUES (?1,?2,?3)
+             ON CONFLICT(session_id) DO UPDATE SET reason=excluded.reason,close_id=excluded.close_id",
+            params![id, reason, close_id],
         )?;
+        tx.execute(
+            "INSERT INTO unconfirmed_write_windows(close_id,session_id,start_seq,verified_end)
+             VALUES (?1,?2,COALESCE((SELECT MAX(seq) FROM events),0),NULL)",
+            params![close_id, id],
+        )?;
+        tx.commit()?;
         Ok(())
     }
     pub fn clear_unconfirmed_agent_close(&self, id: &str) -> Result<()> {
-        self.db.execute(
+        let tx = self.db.unchecked_transaction()?;
+        let close_id: Option<String> = tx
+            .query_row(
+                "SELECT close_id FROM unconfirmed_agent_closes WHERE session_id=?1",
+                [id],
+                |row| row.get::<_, Option<String>>(0),
+            )
+            .optional()?
+            .flatten();
+        tx.execute(
             "DELETE FROM unconfirmed_agent_closes WHERE session_id=?1",
             [id],
         )?;
+        if let Some(close_id) = close_id {
+            tx.execute(
+                "DELETE FROM unconfirmed_write_windows WHERE close_id=?1 AND verified_end IS NULL",
+                [close_id],
+            )?;
+        }
+        tx.commit()?;
         Ok(())
     }
     pub fn confirm_agent_closed(&self, id: &str, close_id: &str) -> Result<Session> {
@@ -2079,20 +2200,45 @@ impl Store {
         if session.status.active() {
             bail!("会话仍在执行，无法确认关闭");
         }
-        let removed_close = self.db.execute(
-            "DELETE FROM unconfirmed_agent_closes WHERE session_id=?1 AND close_id=?2",
-            params![id, close_id],
-        )?;
-        let removed_bg = self.db.execute(
-            "DELETE FROM unconfirmed_background_writes WHERE session_id=?1 AND close_id=?2",
-            params![id, close_id],
-        )?;
-        if removed_close + removed_bg == 0
-            && (self.unconfirmed_agent_close(id)?.is_some()
-                || self.unconfirmed_background_write(id)?.is_some())
+        let tx = self.db.unchecked_transaction()?;
+        let current_close_id: Option<String> = match tx
+            .query_row(
+                "SELECT close_id FROM unconfirmed_agent_closes WHERE session_id=?1",
+                [id],
+                |row| row.get::<_, Option<String>>(0),
+            )
+            .optional()?
+            .flatten()
         {
-            bail!("关闭记录已变化，请重新核对");
+            Some(token) => Some(token),
+            None => tx
+                .query_row(
+                    "SELECT close_id FROM unconfirmed_background_writes WHERE session_id=?1",
+                    [id],
+                    |row| row.get(0),
+                )
+                .optional()?,
+        };
+        if let Some(expected) = current_close_id {
+            if expected != close_id {
+                bail!("关闭记录已变化，请重新核对");
+            }
+            tx.execute(
+                "DELETE FROM unconfirmed_agent_closes WHERE session_id=?1",
+                [id],
+            )?;
+            tx.execute(
+                "DELETE FROM unconfirmed_background_writes WHERE session_id=?1",
+                [id],
+            )?;
+            tx.execute(
+                "UPDATE unconfirmed_write_windows
+                 SET verified_end=COALESCE((SELECT MAX(seq) FROM events),0)
+                 WHERE session_id=?1 AND verified_end IS NULL",
+                [id],
+            )?;
         }
+        tx.commit()?;
         self.session(id)
     }
     pub fn mark_side_write_not_started(&self, request_id: &str) -> Result<()> {
@@ -2425,6 +2571,7 @@ impl Store {
             .is_some())
     }
     /// Capture the source User row at durable admission, without scanning history.
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub fn begin_with_source(
         &mut self,
@@ -2435,6 +2582,29 @@ impl Store {
         effort: Option<Effort>,
         provider_fingerprint: Option<&str>,
         permission_mode: Option<&str>,
+    ) -> Result<Option<f64>> {
+        self.begin_with_source_and_promote(
+            id,
+            request_id,
+            text,
+            model,
+            effort,
+            provider_fingerprint,
+            permission_mode,
+            false,
+        )
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub fn begin_with_source_and_promote(
+        &mut self,
+        id: &str,
+        request_id: &str,
+        text: &str,
+        model: Option<&str>,
+        effort: Option<Effort>,
+        provider_fingerprint: Option<&str>,
+        permission_mode: Option<&str>,
+        promote_unconfirmed_close: bool,
     ) -> Result<Option<f64>> {
         if self.already_accepted(
             id,
@@ -2506,6 +2676,9 @@ impl Store {
             )?;
         }
         tx.execute("UPDATE message_queue SET status='dispatched' WHERE request_id=?1 AND session_id=?2 AND status IN ('pending','forwarded')", params![request_id,id])?;
+        if promote_unconfirmed_close {
+            Self::promote_unconfirmed_close_in_tx(&tx, id)?;
+        }
         tx.commit()?;
         Ok(source_user_seq)
     }
@@ -4736,16 +4909,41 @@ mod tests {
         }
         let (first_page, next_offset) = store.subagents_page(&session.id, 0).unwrap();
         assert_eq!(first_page.len(), 512);
-        assert_eq!(next_offset, Some(512));
+        let cursor = next_offset.expect("more than 512 subagents must return a rowid cursor");
+        assert!(cursor > 0);
         let page_response = latte_work_protocol::Response::Subagents {
-            tasks: first_page,
-            truncated: false,
+            tasks: first_page.clone(),
+            truncated: next_offset.is_some(),
             next_offset,
         };
         assert!(serde_json::to_vec(&page_response).unwrap().len() < latte_work_protocol::MAX_FRAME);
-        let (second_page, end_offset) = store.subagents_page(&session.id, 512).unwrap();
+        // Mutating the tail item to Running between pages must not cause it to be skipped.
+        store
+            .event(
+                &session.id,
+                EventKind::Subagent {
+                    update: SubagentUpdate {
+                        agent_type: None,
+                        id: "child-599".into(),
+                        tool_use_id: None,
+                        title: Some("promoted".into()),
+                        status: Some(SubagentStatus::Running),
+                        summary: None,
+                        last_tool: None,
+                    },
+                },
+            )
+            .unwrap();
+        let (second_page, end_offset) = store.subagents_page(&session.id, cursor).unwrap();
         assert_eq!(second_page.len(), 89);
         assert_eq!(end_offset, None);
+        let unique_ids: std::collections::HashSet<_> = first_page
+            .iter()
+            .chain(second_page.iter())
+            .map(|item| item.id.as_str())
+            .collect();
+        assert_eq!(unique_ids.len(), 601);
+        assert!(unique_ids.contains("child-599"));
         let (tasks, truncated) = store.subagents(&session.id).unwrap();
         assert_eq!(tasks.len(), 601);
         assert!(!truncated);

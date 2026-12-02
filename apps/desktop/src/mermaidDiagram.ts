@@ -201,6 +201,7 @@ export function renderMermaidSvg(
       startOnLoad: false,
       securityLevel: "strict",
       suppressErrorRendering: true,
+      htmlLabels: false,
       theme: "base",
       fontFamily: palette.fontFamily,
       flowchart: {

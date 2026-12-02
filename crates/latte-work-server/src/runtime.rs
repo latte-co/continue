@@ -1884,9 +1884,7 @@ impl Process {
             if !self.turn_active {
                 self.cancel_prediction().await;
             }
-            let unconfirmed_bg = db(database, |s| {
-                Ok(s.unconfirmed_background_write(id)?.is_some())
-            })?;
+            let unconfirmed_bg = db(database, |s| s.has_any_unconfirmed_activity())?;
             self.turn_active = true;
             self.turn_ever_started = true;
             self.settled_turn = None;
@@ -2341,11 +2339,11 @@ async fn finish_turn(
     interrupted: bool,
     background_pending: bool,
 ) -> Result<()> {
-    let background_pending = background_pending
-        || db(database, |s| {
-            Ok(s.unconfirmed_background_write(id)?.is_some())
-        })?;
     if let Some((request_id, before)) = db(database, |s| s.pending_turn(id))? {
+        let background_pending = background_pending
+            || db(database, |s| {
+                s.turn_overlaps_unconfirmed_writes(id, &request_id)
+            })?;
         let after = crate::task_changes::Snapshot::capture_stored(
             std::path::Path::new(path),
             &db(database, |s| Ok(s.snapshot_dir.clone()))?,
@@ -2481,7 +2479,7 @@ async fn accept_turn(
     }
     let promote_close = process.is_none();
     let Some(source_user_seq) = db(database, |s| {
-        let seq = s.begin_with_source(
+        s.begin_with_source_and_promote(
             &session.id,
             &turn.request_id,
             &turn.text,
@@ -2489,11 +2487,8 @@ async fn accept_turn(
             config.effort,
             turn.fingerprint.as_deref(),
             config.permission_mode.as_deref(),
-        )?;
-        if seq.is_some() && promote_close {
-            s.promote_unconfirmed_close_to_background_write(&session.id)?;
-        }
-        Ok(seq)
+            promote_close,
+        )
     })?
     else {
         return Ok(false);
@@ -2567,9 +2562,7 @@ async fn accept_turn(
                 p.config.redactor(),
             );
         }
-        let unconfirmed_bg = db(database, |s| {
-            Ok(s.unconfirmed_background_write(&session.id)?.is_some())
-        })?;
+        let unconfirmed_bg = db(database, |s| s.has_any_unconfirmed_activity())?;
         p.settled_turn = None;
         p.background_at_start = p.adapter.has_background_work() || unconfirmed_bg;
         p.turn_deadline = tokio::time::Instant::now() + TURN_LIMIT;
@@ -2684,11 +2677,7 @@ async fn receive_turn(
         if busy || !queued.is_empty() {
             let promote_close = process.is_none();
             if let Err(error) = db(database, |d| {
-                d.enqueue(&session.id, &turn)?;
-                if promote_close {
-                    d.promote_unconfirmed_close_to_background_write(&session.id)?;
-                }
-                Ok(())
+                d.enqueue_and_promote(&session.id, &turn, promote_close)
             }) {
                 return Err(
                     if error.is::<crate::message_queue::QueueCapacityExceeded>() {
@@ -3049,12 +3038,8 @@ async fn actor(
                             if !p.host_prepared() || p.stopping || p.interrupt_ack_pending { bail!("Agent 正在准备或停止，请稍后重试"); }
                             if p.turn_active && !same_config(&p.config,&config) { bail!("立即发送需沿用当前 Agent 的执行配置，请编辑后重新发送"); }
                         }
-                        let promote_close = process.is_none();
                         db(&database, |d| {
                             let (entry,fingerprint) = d.queued(&session.id)?.into_iter().find(|(e,_)|e.request_id==request_id && e.revision==revision).context("消息已开始执行、移除或更新，请刷新队列")?;
-                            if promote_close {
-                                d.promote_unconfirmed_close_to_background_write(&session.id)?;
-                            }
                             Ok(SendTurn { request_id: entry.request_id, text: entry.text, model: entry.model, fingerprint, config })
                         })
                     })();
@@ -3144,10 +3129,8 @@ async fn actor(
                             QueueAction::Resume {configs} => {
                                 let entries=d.queued(&session.id)?;
                                 if entries.len()!=configs.len() || entries.iter().any(|(e,_)|!configs.contains_key(&e.request_id)) {bail!("队列已变化，请刷新后继续");}
-                                if !entries.is_empty() && process.is_none() {
-                                    d.promote_unconfirmed_close_to_background_write(&session.id)?;
-                                }
-                                queued_configs=configs;d.pause_queue(&session.id,None)?;
+                                d.resume_queue(&session.id, !entries.is_empty() && process.is_none())?;
+                                queued_configs=configs;
                             }
                         }
                         d.queue_snapshot(&session.id)
@@ -3479,8 +3462,9 @@ async fn actor(
                 }
             }
         }
-        if db(&database, |s| s.unconfirmed_agent_close(&session.id))
-            .is_ok_and(|pending| pending.is_some())
+        if immediate.is_none()
+            && db(&database, |s| s.unconfirmed_agent_close(&session.id))
+                .is_ok_and(|pending| pending.is_some())
         {
             if process.is_some() || previous_status.as_ref().is_some_and(Status::active) {
                 let _ = db(&database, |s| {

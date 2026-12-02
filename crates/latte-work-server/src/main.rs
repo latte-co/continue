@@ -1551,9 +1551,10 @@ async fn dispatch_admitted(
         Request::Subagents { session_id, offset } => db(&s.database, |d| {
             d.session(&session_id)?;
             let (tasks, next_offset) = d.subagents_page(&session_id, offset.unwrap_or(0))?;
+            let truncated = next_offset.is_some();
             Ok(Response::Subagents {
                 tasks,
-                truncated: false,
+                truncated,
                 next_offset,
             })
         })?,
@@ -2078,6 +2079,13 @@ async fn dispatch_admitted(
                 };
                 bail!(
                     "具备写权限的侧边聊天（{side_id}）{reason}，无法安全撤销。请核对侧边聊天记录，并按本轮差异手动调整文件。"
+                );
+            }
+            if let Some(other_id) = db(&s.database, |d| {
+                d.overlapping_unconfirmed_write(&session_id, &request_id)
+            })? {
+                bail!(
+                    "会话（{other_id}）在本轮执行期间存在待确认的后台写入状态，无法安全撤销；请查看工作区并按本轮差异手动调整文件。"
                 );
             }
             let session = db(&s.database, |d| d.session(&session_id))?;

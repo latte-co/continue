@@ -44,7 +44,7 @@ export function useSubagents(
       for (const item of response.tasks) {
         byId.set(item.id, item);
       }
-      truncated = truncated || response.truncated;
+      truncated = response.truncated;
       const nextOffset = response.next_offset;
       if (
         nextOffset === null ||
@@ -56,7 +56,12 @@ export function useSubagents(
       }
       offset = nextOffset;
     }
-    return { tasks: [...byId.values()], truncated };
+    const isActive = (item: Subagent) =>
+      item.status === "running" || item.status === "paused" ? 1 : 0;
+    const tasks = [...byId.values()].sort(
+      (a, b) => isActive(b) - isActive(a) || b.updated_at - a.updated_at,
+    );
+    return { tasks, truncated };
   }, [hostId, sessionId]);
   const snapshot = usePollingSnapshot(
     scope,
