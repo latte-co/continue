@@ -11,6 +11,8 @@ import { PermissionPicker } from "./PermissionPicker";
 import { message, request, ServerRequestError } from "./api";
 import { DraftStore, useDraft, type Draft } from "./drafts";
 import { AnnotatedMessage, AnnotationSummary } from "./AnnotationUI";
+import { MessageActionsProvider } from "./MessageContent";
+import { useSessionMessageActions } from "./useSessionMessageActions";
 import { annotationError, type Annotation } from "./annotations";
 import { QuestionCard } from "./QuestionCard";
 import { settledSideChatTitle } from "./SideChatHistory";
@@ -264,12 +266,14 @@ export async function closeSideChat(
 
 type SideChatComponentProps = {
   parent: Session;
+  parentEvents?: readonly Event[];
   sideId: string;
   workspaceId: string;
   isDraft?: boolean;
   hostId: string;
   serverId?: string;
   projectPath?: string;
+  openFile?: (path: string) => void;
   drafts: DraftStore;
   active: boolean;
   connected: boolean;
@@ -286,12 +290,14 @@ export function SideChat(props: SideChatComponentProps) {
 
 function SideChatPane({
   parent,
+  parentEvents,
   sideId,
   workspaceId,
   isDraft = false,
   hostId,
   serverId,
   projectPath,
+  openFile,
   drafts,
   active,
   connected,
@@ -336,6 +342,15 @@ function SideChatPane({
   eventsRef.current = effectiveEvents;
   const [readError, setReadError] = useState("");
   const [error, setError] = useState("");
+  const messageActions = useSessionMessageActions({
+    hostId,
+    projectId: openFile ? parent.project_id : undefined,
+    projectRoot: projectPath,
+    events: effectiveEvents,
+    parentEvents,
+    openFile,
+    reportError: setError,
+  });
   const [confirming, setConfirming] = useState<string>();
   const writeConfirmVersion = useSideWriteConfirmationVersion(hostId, sideId);
   const writeConfirmRequested = writeConfirmVersion > 0;
@@ -997,116 +1012,121 @@ function SideChatPane({
               !effectiveEvents.length &&
               enabled &&
               !readError && <WorkingStatus label="正在读取记录…" animated />}
-            <TurnTranscript key={key} events={effectiveEvents}>
-              {(item) => {
-                if (item.type === "user")
-                  return (
-                    <UserMessage
-                      text={item.text}
-                      at={item.at}
-                      hostId={hostId}
-                      projectId={parent.project_id}
-                      projectPath={projectPath}
-                      sessionId={effectiveSession?.id}
-                      connected={connected}
-                      active={active}
-                    />
-                  );
-                if (item.type === "assistant")
-                  return (
-                    <AnnotatedMessage
-                      key={`${key}:${item.key}`}
-                      text={item.text}
-                      message={item.key}
-                      entries={annotations}
-                      enabled={active && !busy && !parent.archived}
-                      onSave={saveAnnotation}
-                      onRemove={removeAnnotation}
-                      addToMainChat={
-                        !parent.archived ? addToMainChat : undefined
-                      }
-                    />
-                  );
-                if (item.type === "tool")
-                  return (
-                    <ToolRow
-                      tool={item}
-                      projectPath={projectPath}
-                      loadContext={
-                        effectiveSession
-                          ? { hostId, sessionId: effectiveSession.id }
-                          : undefined
-                      }
-                    />
-                  );
-                if (item.type === "tools")
-                  return (
-                    <ToolGroup
-                      tools={item.tools}
-                      unrecovered={item.unrecovered}
-                      projectPath={projectPath}
-                      loadContext={
-                        effectiveSession
-                          ? { hostId, sessionId: effectiveSession.id }
-                          : undefined
-                      }
-                    />
-                  );
-                if (item.type === "tool_images")
-                  return <ToolImages images={item.images} active={enabled} />;
-                if (item.type !== "event") return null;
-                const v = item.value;
-                if (v.kind === "notice")
-                  return <p className="notice">{v.text}</p>;
-                if (v.kind === "state" && v.status === "failed" && v.message)
-                  return <TurnErrorRow message={v.message} />;
-                if (v.kind === "state" && (v.message || v.status === "unknown"))
-                  return (
-                    <p className="notice">
-                      {v.message || "侧边聊天状态待确认"}
-                    </p>
-                  );
-                if (v.kind === "approval" && effectiveSession)
-                  return (
-                    <ApprovalCard
-                      request={v}
-                      resolved={item.resolved}
-                      decision={item.decision}
-                      tool={item.approvalTool}
-                      projectPath={projectPath}
-                      loadContext={{ hostId, sessionId: effectiveSession.id }}
-                      disabled={disabled || !running}
-                      busy={busy}
-                      onDecision={(allow) =>
-                        void perform({
-                          method: "approve",
-                          session_id: effectiveSession.id,
-                          request_id: v.request_id,
-                          allow,
-                        })
-                      }
-                    />
-                  );
-                if (v.kind === "question" && effectiveSession)
-                  return (
-                    <QuestionCard
-                      request={v}
-                      resolved={item.resolved}
-                      answers={item.answers}
-                      disabled={disabled || !running}
-                      onAnswer={(answers) =>
-                        void perform({
-                          method: "answer_question",
-                          session_id: effectiveSession.id,
-                          request_id: v.request_id,
-                          answers,
-                        })
-                      }
-                    />
-                  );
-                return null;
-              }}
-            </TurnTranscript>
+            <MessageActionsProvider value={openFile ? messageActions : {}}>
+              <TurnTranscript key={key} events={effectiveEvents}>
+                {(item) => {
+                  if (item.type === "user")
+                    return (
+                      <UserMessage
+                        text={item.text}
+                        at={item.at}
+                        hostId={hostId}
+                        projectId={parent.project_id}
+                        projectPath={projectPath}
+                        sessionId={effectiveSession?.id}
+                        connected={connected}
+                        active={active}
+                      />
+                    );
+                  if (item.type === "assistant")
+                    return (
+                      <AnnotatedMessage
+                        key={`${key}:${item.key}`}
+                        text={item.text}
+                        message={item.key}
+                        entries={annotations}
+                        enabled={active && !busy && !parent.archived}
+                        onSave={saveAnnotation}
+                        onRemove={removeAnnotation}
+                        addToMainChat={
+                          !parent.archived ? addToMainChat : undefined
+                        }
+                      />
+                    );
+                  if (item.type === "tool")
+                    return (
+                      <ToolRow
+                        tool={item}
+                        projectPath={projectPath}
+                        loadContext={
+                          effectiveSession
+                            ? { hostId, sessionId: effectiveSession.id }
+                            : undefined
+                        }
+                      />
+                    );
+                  if (item.type === "tools")
+                    return (
+                      <ToolGroup
+                        tools={item.tools}
+                        unrecovered={item.unrecovered}
+                        projectPath={projectPath}
+                        loadContext={
+                          effectiveSession
+                            ? { hostId, sessionId: effectiveSession.id }
+                            : undefined
+                        }
+                      />
+                    );
+                  if (item.type === "tool_images")
+                    return <ToolImages images={item.images} active={enabled} />;
+                  if (item.type !== "event") return null;
+                  const v = item.value;
+                  if (v.kind === "notice")
+                    return <p className="notice">{v.text}</p>;
+                  if (v.kind === "state" && v.status === "failed" && v.message)
+                    return <TurnErrorRow message={v.message} />;
+                  if (
+                    v.kind === "state" &&
+                    (v.message || v.status === "unknown")
+                  )
+                    return (
+                      <p className="notice">
+                        {v.message || "侧边聊天状态待确认"}
+                      </p>
+                    );
+                  if (v.kind === "approval" && effectiveSession)
+                    return (
+                      <ApprovalCard
+                        request={v}
+                        resolved={item.resolved}
+                        decision={item.decision}
+                        tool={item.approvalTool}
+                        projectPath={projectPath}
+                        loadContext={{ hostId, sessionId: effectiveSession.id }}
+                        disabled={disabled || !running}
+                        busy={busy}
+                        onDecision={(allow) =>
+                          void perform({
+                            method: "approve",
+                            session_id: effectiveSession.id,
+                            request_id: v.request_id,
+                            allow,
+                          })
+                        }
+                      />
+                    );
+                  if (v.kind === "question" && effectiveSession)
+                    return (
+                      <QuestionCard
+                        request={v}
+                        resolved={item.resolved}
+                        answers={item.answers}
+                        disabled={disabled || !running}
+                        onAnswer={(answers) =>
+                          void perform({
+                            method: "answer_question",
+                            session_id: effectiveSession.id,
+                            request_id: v.request_id,
+                            answers,
+                          })
+                        }
+                      />
+                    );
+                  return null;
+                }}
+              </TurnTranscript>
+            </MessageActionsProvider>
             {status && (
               <WorkingStatus label={status} animated={enabled && running} />
             )}

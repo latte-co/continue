@@ -544,10 +544,14 @@ var(--color-border)`) `.activity-well` containers:
       render as compact atomic inline pills with a `Globe` icon + label (`🌐 文档`).
     - **Inline Command & Skill Pills (`.composer-command-pill`)**: Completed
       slash commands and skills (`/doc-coauthoring`, `/compact`, `/agents`,
-      `/model`, `/effort`, `/side`) render as borderless sky-blue atomic inline
-      tokens (`14px` semantic command/skill SVG icon + bare command/skill `name`
-      without leading `/`), while serializing losslessly back to `/name` on
-      submit or copy.
+      `/model`, `/effort`, `/side`) render as sky-blue atomic inline tokens
+      (`14px` semantic command/skill SVG icon with `align-self: center` +
+      baseline-aligned bare command/skill `name` using `overflow: clip` and an
+      inset `1px` selection ring so adjacent CJK/Latin text shares an exact
+      baseline without top-border clipping), reveal a `350ms`-delayed hover
+      card displaying the command/skill badge, title, description, argument
+      hint, and resolved skill directory when available, and serialize
+      losslessly back to `/name` on submit or copy.
     - **GFM Tables & Code Blocks**: Live bordered Markdown tables (`th` in
       `--color-well`) and fenced `.composer-md-codeblock` blocks displaying their
       `data-language` label in the top-left header strip.
@@ -593,8 +597,8 @@ var(--color-border)`) `.activity-well` containers:
 - **Shadow-Isolated Dot-Grid Canvas & Fullscreen Lightbox**:
   - Mounts rendered SVGs inside an open `ShadowRoot` while keeping `<pre hidden>`
     in the light DOM so CSS `<style>` rules stay isolated and `annotations.ts`
-    character-offset prose ranges remain 100% invariant across `画板 | 源码`
+    character-offset prose ranges remain 100% invariant across board/source
     toggles, zooming, panning, and async Mermaid streaming.
   - Supports pointer drag-to-pan, cursor-anchored `Cmd/Ctrl + Wheel` (or trackpad
-    pinch) zoom, floating `- / % / + / 适应视图 / 全屏预览` HUD controls, and a
+    pinch) zoom, floating zoom, fit-to-view, and fullscreen HUD controls, and a
     focus-trapped fullscreen `<Modal>` preview.

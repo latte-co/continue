@@ -23,8 +23,7 @@ import { activityTranscript } from "./activity";
 import { ComposerAction } from "./ComposerAction";
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { MessageActionsProvider } from "./MessageContent";
-import { createExternalImageLoader } from "./externalImageLoader";
-import { loadSource } from "./sourceLoader";
+import { useSessionMessageActions } from "./useSessionMessageActions";
 import { DraftStore, useDraft, type Draft } from "./drafts";
 import { useStatusIssues } from "./statusNotices";
 import { ArrowUp, ArrowDown, Bot, Quote, X } from "lucide-react";
@@ -360,6 +359,14 @@ export function Conversation({
     (turnEntries.length > 1 || (hasEarlierHistory && turnEntries.length > 0));
   const [stopping, setStopping] = useState(false);
   const [inlineRefError, setInlineRefError] = useState("");
+  const messageActions = useSessionMessageActions({
+    hostId,
+    projectId,
+    projectRoot: project?.path,
+    events,
+    openFile,
+    reportError: setInlineRefError,
+  });
   const stopGeneration = useRef(0);
   const active = session && ["running", "waiting"].includes(session.status);
   const pendingQuestions = useMemo(
@@ -911,28 +918,7 @@ export function Conversation({
                 scope={historyScope}
                 active={!settingsOpen && !preparingHistory}
               >
-                <MessageActionsProvider
-                  value={{
-                    openFile,
-                    localHost: hostId === "local",
-                    projectRoot: project?.path,
-                    readProjectFile: projectId
-                      ? (path, valid = () => true) =>
-                          loadSource(
-                            hostId,
-                            projectId,
-                            undefined,
-                            path,
-                            valid,
-                            true,
-                          )
-                      : undefined,
-                    loadExternalImage: projectId
-                      ? createExternalImageLoader(hostId, projectId)
-                      : undefined,
-                    reportError: setInlineRefError,
-                  }}
-                >
+                <MessageActionsProvider value={messageActions}>
                   <TurnTranscript
                     key={JSON.stringify([hostId, session?.id])}
                     events={events}

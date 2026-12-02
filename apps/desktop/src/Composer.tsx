@@ -1,5 +1,6 @@
 import { ImageGallery } from "./ImageGallery";
 import {
+  useCallback,
   useEffect,
   useLayoutEffect,
   useId,
@@ -25,7 +26,7 @@ import {
 } from "lucide-react";
 import { chooseReferencePath, message, request } from "./api";
 import { useModelConfigVersion } from "./modelConfigVersion";
-import type { AgentSlashCommand, FileEntry } from "./protocol";
+import type { AgentSlashCommand, FileEntry, SkillInfo } from "./protocol";
 import type { ModelPickerHandle } from "./ModelPicker";
 import {
   commandTitle,
@@ -375,6 +376,34 @@ export function Composer(props: Props) {
   const referenceOperation = useRef(0);
   const configVersion = useModelConfigVersion(hostId, agent);
   const catalogScope = `${scope}:${configVersion}`;
+  const skillInfoCache = useRef(new Map<string, Promise<SkillInfo | null>>());
+  const loadSkillInfo = useCallback(
+    async (name: string): Promise<SkillInfo | null> => {
+      if (!connected || !sessionId || hidden) return null;
+      const cacheKey = `${catalogScope}:${sessionId}:${name}`;
+      const existing = skillInfoCache.current.get(cacheKey);
+      if (existing) return existing;
+      const work = request(hostId, {
+        method: "skill_info",
+        session_id: sessionId,
+        name,
+      })
+        .then((response) =>
+          response.kind === "skill_info" ? response.skill : null,
+        )
+        .catch(() => {
+          skillInfoCache.current.delete(cacheKey);
+          return null;
+        });
+      skillInfoCache.current.set(cacheKey, work);
+      if (skillInfoCache.current.size > 64) {
+        const oldest = skillInfoCache.current.keys().next().value;
+        if (oldest !== undefined) skillInfoCache.current.delete(oldest);
+      }
+      return work;
+    },
+    [catalogScope, connected, hidden, hostId, sessionId],
+  );
   const currentContext = useRef("");
   const commandContext = `${catalogScope}:${sessionId}:${disabled}:${sending}:${hidden}:${connected}`;
   currentContext.current = commandContext;
@@ -1905,6 +1934,7 @@ export function Composer(props: Props) {
                   onOpen={close}
                 />
               )}
+              loadSkillInfo={loadSkillInfo}
             />
           ) : (
             <InlineReferenceInput

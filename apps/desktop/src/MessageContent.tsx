@@ -48,7 +48,12 @@ import { InlineRefMenu, type InlineRefMenuItem } from "./InlineRefMenu";
 import { InlineRefTooltip } from "./InlineRefTooltip";
 import { DiagramWhiteboard, detectDiagramKind } from "./DiagramWhiteboard";
 import { MarkdownImage, markdownImageTarget } from "./MessageImage";
-import { MessageActionsContext, type MessageActions } from "./messageActions";
+import {
+  MessageActionsContext,
+  MessageTurnContext,
+  type MessageActions,
+} from "./messageActions";
+import type { PathReference } from "./sessionPathResolver";
 import type { SourceData } from "./sourceLoader";
 import { webLink } from "./browserLinks";
 
@@ -157,10 +162,6 @@ async function saveAs(
     report(message(e));
   }
 }
-type PathReference = Extract<
-  InlineReference,
-  { kind: "projectPath" | "externalPath" }
->;
 /** An absolute path inside the current project, as the file tab's relative form. */
 function projectRelative(
   root: string | undefined,
@@ -198,12 +199,118 @@ function openInlineReference(
     report(message(e)),
   );
 }
+
+type RunWithResolved = (fn: (resolved: PathReference) => void) => void;
+
+function useResolvedInlineReference(
+  rawReference: InlineReference,
+  actions: MessageActions,
+): {
+  resolvedReference: InlineReference;
+  triggerResolve: () => void;
+  runWithResolved: RunWithResolved;
+} {
+  const turnKey = useContext(MessageTurnContext);
+  const mountedRef = useRef(true);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
+  const isPath =
+    rawReference.kind === "projectPath" || rawReference.kind === "externalPath";
+  const scopeKey = isPath
+    ? `${actions.projectRoot ?? ""}\0${turnKey ?? ""}\0${rawReference.kind}\0${rawReference.path}\0${rawReference.line ?? ""}`
+    : "";
+
+  const [asyncResolved, setAsyncResolved] = useState<{
+    scopeKey: string;
+    ref: PathReference;
+  } | null>(null);
+
+  const syncPathRef: PathReference | null = isPath
+    ? rawReference.kind === "projectPath" && actions.resolveReferenceSync
+      ? actions.resolveReferenceSync(rawReference, turnKey)
+      : rawReference
+    : null;
+
+  const effectivePathRef: PathReference | null = isPath
+    ? asyncResolved && asyncResolved.scopeKey === scopeKey
+      ? asyncResolved.ref
+      : syncPathRef
+    : null;
+
+  const triggerResolve = useCallback(() => {
+    if (rawReference.kind !== "projectPath" || !actions.resolveReference) {
+      return;
+    }
+    const result = actions.resolveReference(rawReference, turnKey);
+    if (result instanceof Promise) {
+      void result.then((resolved) => {
+        if (!mountedRef.current) return;
+        setAsyncResolved((prev) =>
+          prev?.scopeKey === scopeKey &&
+          prev.ref.kind === resolved.kind &&
+          prev.ref.path === resolved.path &&
+          prev.ref.line === resolved.line
+            ? prev
+            : { scopeKey, ref: resolved },
+        );
+      });
+    } else {
+      setAsyncResolved((prev) =>
+        prev?.scopeKey === scopeKey &&
+        prev.ref.kind === result.kind &&
+        prev.ref.path === result.path &&
+        prev.ref.line === result.line
+          ? prev
+          : { scopeKey, ref: result },
+      );
+    }
+  }, [actions, rawReference, scopeKey, turnKey]);
+
+  const runWithResolved: RunWithResolved = useCallback(
+    (fn) => {
+      if (rawReference.kind !== "projectPath") {
+        if (rawReference.kind === "externalPath") fn(rawReference);
+        return;
+      }
+      if (!actions.resolveReference) {
+        fn(effectivePathRef ?? rawReference);
+        return;
+      }
+      const result = actions.resolveReference(rawReference, turnKey);
+      if (result instanceof Promise) {
+        void result.then((resolved) => {
+          if (mountedRef.current) {
+            setAsyncResolved({ scopeKey, ref: resolved });
+          }
+          fn(resolved);
+        });
+      } else {
+        fn(result);
+      }
+    },
+    [actions, effectivePathRef, rawReference, scopeKey, turnKey],
+  );
+
+  return {
+    resolvedReference: effectivePathRef ?? rawReference,
+    triggerResolve,
+    runWithResolved,
+  };
+}
+
 /** Context-menu actions shared by reference chips and markdown file links. */
 function inlineRefMenuItems(
   reference: PathReference,
   actions: MessageActions,
   report: (text: string) => void,
+  runWithResolved?: RunWithResolved,
 ): InlineRefMenuItem[] {
+  const runAction: RunWithResolved = runWithResolved ?? ((fn) => fn(reference));
   const directory = reference.path.endsWith("/");
   const file = !directory;
   const items: InlineRefMenuItem[] = [];
@@ -220,26 +327,29 @@ function inlineRefMenuItems(
       key: "open",
       icon: directory ? <FolderOpen size={16} /> : <FileText size={16} />,
       label: "打开文件",
-      run: () => openInlineReference(reference, actions, report),
+      run: () =>
+        runAction((resolved) => openInlineReference(resolved, actions, report)),
     });
   if (actions.localHost) {
     // Without a project root the resolved editor target would be the bare
     // relative path and always fail, so hide the item instead.
     const resolvable =
       reference.kind === "externalPath" || actions.projectRoot !== undefined;
-    const target =
-      reference.kind === "projectPath"
-        ? absolutePath(actions.projectRoot, reference.path)
-        : reference.path;
     if (resolvable)
       items.push({
         key: "vscode",
         icon: <Code2 size={16} />,
         label: "在 VS Code 中打开",
         run: () =>
-          void invoke("open_in_vscode", { path: target }).catch((e) =>
-            report(message(e)),
-          ),
+          runAction((resolved) => {
+            const target =
+              resolved.kind === "projectPath"
+                ? absolutePath(actions.projectRoot, resolved.path)
+                : resolved.path;
+            void invoke("open_in_vscode", { path: target }).catch((e) =>
+              report(message(e)),
+            );
+          }),
       });
   }
   const canSaveAs =
@@ -255,13 +365,15 @@ function inlineRefMenuItems(
         icon: <Save size={16} />,
         label: "另存为...",
         run: () =>
-          void saveAs(
-            actions,
-            reference.kind,
-            reference.path,
-            baseName(reference.path),
-            report,
-          ),
+          runAction((resolved) => {
+            void saveAs(
+              actions,
+              resolved.kind,
+              resolved.path,
+              baseName(resolved.path),
+              report,
+            );
+          }),
       },
     );
   }
@@ -269,7 +381,10 @@ function inlineRefMenuItems(
     key: "copy-path",
     icon: <Copy size={16} />,
     label: "复制路径",
-    run: () => void copyText(reference.path).catch((e) => report(message(e))),
+    run: () =>
+      runAction((resolved) => {
+        void copyText(resolved.path).catch((e) => report(message(e)));
+      }),
   });
   if (
     file &&
@@ -281,15 +396,16 @@ function inlineRefMenuItems(
       key: "copy-content",
       icon: <FileText size={16} />,
       label: "复制文件内容",
-      run: () => {
-        if (reference.kind === "projectPath") {
-          void copyProjectContent(actions, reference.path, report);
-          return;
-        }
-        void invoke<string>("read_local_text", { path: reference.path })
-          .then((text) => copyText(text))
-          .catch((e) => report(message(e)));
-      },
+      run: () =>
+        runAction((resolved) => {
+          if (resolved.kind === "projectPath") {
+            void copyProjectContent(actions, resolved.path, report);
+            return;
+          }
+          void invoke<string>("read_local_text", { path: resolved.path })
+            .then((text) => copyText(text))
+            .catch((e) => report(message(e)));
+        }),
     });
   }
   if (reference.kind === "externalPath" && actions.localHost) {
@@ -300,9 +416,11 @@ function inlineRefMenuItems(
         icon: <Eye size={16} />,
         label: "在访达中显示",
         run: () =>
-          void invoke("reveal_path", { path: reference.path }).catch((e) =>
-            report(message(e)),
-          ),
+          runAction((resolved) => {
+            void invoke("reveal_path", { path: resolved.path }).catch((e) =>
+              report(message(e)),
+            );
+          }),
       },
     );
   }
@@ -311,7 +429,12 @@ function inlineRefMenuItems(
 function InlineCodeRef({ children }: { children?: ReactNode }) {
   const actions = useContext(MessageActionsContext);
   const raw = codeText(children);
-  const reference = classifyInlineCode(raw);
+  const rawReference = classifyInlineCode(raw);
+  const {
+    resolvedReference: reference,
+    triggerResolve,
+    runWithResolved,
+  } = useResolvedInlineReference(rawReference, actions);
   const [point, setPoint] = useState<{ x: number; y: number } | null>(null);
   // Same hover contract as the sidebar hover cards: 350ms delay, dismissed by
   // leaving, scrolling, resizing, Escape, and any menu or click. `pending`
@@ -328,6 +451,7 @@ function InlineCodeRef({ children }: { children?: ReactNode }) {
   }
   function scheduleHover(target: HTMLButtonElement) {
     if (point) return;
+    triggerResolve();
     if (hoverTimer.current !== null) clearTimeout(hoverTimer.current);
     hoverTimer.current = setTimeout(() => {
       hoverTimer.current = null;
@@ -383,9 +507,12 @@ function InlineCodeRef({ children }: { children?: ReactNode }) {
       ? "打开文件，右键查看更多操作"
       : "点击复制路径，右键查看更多操作"
     : "在工作区中打开，右键查看更多操作";
-  const open = () => openInlineReference(reference, actions, report);
+  const open = () =>
+    runWithResolved((resolved) =>
+      openInlineReference(resolved, actions, report),
+    );
   // Codex-style hover: reveal the full path (resolved against the project
-  // root when known) plus a muted hint matching the available actions.
+  // root or active session `cd` directory when known) plus a muted hint.
   const tipPath =
     reference.kind === "projectPath" && actions.projectRoot
       ? absolutePath(actions.projectRoot, reference.path)
@@ -399,7 +526,7 @@ function InlineCodeRef({ children }: { children?: ReactNode }) {
       : actions.localHost
         ? "左键打开 · 右键更多操作"
         : "点击复制路径 · 右键更多操作";
-  const items = inlineRefMenuItems(reference, actions, report);
+  const items = inlineRefMenuItems(reference, actions, report, runWithResolved);
   return (
     <code className="inline-code-ref">
       <button
@@ -417,6 +544,7 @@ function InlineCodeRef({ children }: { children?: ReactNode }) {
         onContextMenu={(event) => {
           event.preventDefault();
           cancelHover();
+          triggerResolve();
           setPoint({ x: event.clientX, y: event.clientY });
         }}
       >
@@ -473,6 +601,15 @@ function MarkdownLink({
 } & ExtraProps) {
   const actions = useContext(MessageActionsContext);
   const [point, setPoint] = useState<{ x: number; y: number } | null>(null);
+  const rawReference =
+    href && !webLink(href)
+      ? classifyLinkHref(href)
+      : ({ kind: "text" } as const);
+  const {
+    resolvedReference: reference,
+    triggerResolve,
+    runWithResolved,
+  } = useResolvedInlineReference(rawReference, actions);
   // A local image is itself an interactive preview. Keep it outside the
   // destination control (including images nested in emphasis/strong markup).
   if (node && containsLocalMarkdownImage(node))
@@ -483,7 +620,6 @@ function MarkdownLink({
       </span>
     );
   if (href && webLink(href)) return <WebLink href={href}>{children}</WebLink>;
-  const reference = href ? classifyLinkHref(href) : ({ kind: "text" } as const);
   const provided =
     actions.openFile !== undefined || actions.localHost !== undefined;
   const inert = <span className="markdown-link-inert">{children}</span>;
@@ -498,9 +634,16 @@ function MarkdownLink({
         type="button"
         className="markdown-file-link"
         title={reference.path}
-        onClick={() => openInlineReference(reference, actions, report)}
+        onMouseEnter={triggerResolve}
+        onFocus={triggerResolve}
+        onClick={() =>
+          runWithResolved((resolved) =>
+            openInlineReference(resolved, actions, report),
+          )
+        }
         onContextMenu={(event) => {
           event.preventDefault();
+          triggerResolve();
           setPoint({ x: event.clientX, y: event.clientY });
         }}
       >
@@ -510,7 +653,12 @@ function MarkdownLink({
         <InlineRefMenu
           point={point}
           label={`文件操作：${baseName(reference.path)}`}
-          items={inlineRefMenuItems(reference, actions, report)}
+          items={inlineRefMenuItems(
+            reference,
+            actions,
+            report,
+            runWithResolved,
+          )}
           close={() => setPoint(null)}
         />
       )}

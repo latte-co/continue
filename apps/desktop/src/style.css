@@ -1723,6 +1723,7 @@ button.recent-notice {
 .composer-inline-input {
   min-height: 1.5em;
   max-height: 200px;
+  padding-block: 1px;
   overflow-y: auto;
   outline: none;
   caret-color: var(--color-primary);
@@ -1904,14 +1905,14 @@ button.recent-notice {
 }
 .composer-link-pill {
   display: inline-flex;
-  align-items: center;
+  align-items: baseline;
   gap: 3px;
   margin: 0 1px;
-  padding: 0 4px;
+  padding: 1px 5px;
   border-radius: var(--radius-badge);
   color: var(--accent);
   font-weight: 500;
-  line-height: 1.45;
+  line-height: 1.35;
   vertical-align: baseline;
   cursor: pointer;
   user-select: none;
@@ -1922,47 +1923,16 @@ button.recent-notice {
 }
 .composer-link-pill.is-selected {
   background: var(--color-focus-background);
-  outline: 1px solid var(--accent);
+  box-shadow: inset 0 0 0 1px var(--accent);
 }
 .composer-link-pill > svg {
   flex: none;
+  align-self: center;
   opacity: 0.9;
 }
 .composer-link-pill-label {
   max-width: 260px;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-.composer-command-pill {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  margin: 0 1px;
-  padding: 0 4px;
-  border-radius: var(--radius-badge);
-  color: color-mix(in oklab, var(--color-unread) 86%, var(--color-text));
-  font-weight: 500;
-  line-height: 1.45;
-  vertical-align: baseline;
-  cursor: pointer;
-  user-select: none;
-  transition: background-color var(--duration-fast) ease;
-}
-.composer-command-pill:hover {
-  background: var(--color-hover);
-}
-.composer-command-pill.is-selected {
-  background: var(--color-focus-background);
-  outline: 1px solid var(--color-unread);
-}
-.composer-command-pill > svg {
-  flex: none;
-  opacity: 0.92;
-}
-.composer-command-pill-label {
-  max-width: 280px;
-  overflow: hidden;
+  overflow: clip;
   text-overflow: ellipsis;
   white-space: nowrap;
 }

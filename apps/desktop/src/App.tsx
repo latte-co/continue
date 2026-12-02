@@ -43,6 +43,19 @@ export default function App() {
   const skillsOpen = workbench.modal === "skills";
   const [skillsBusy, setSkillsBusy] = useState(false);
   const [mainComposerFocus, setMainComposerFocus] = useState(0);
+  const openProjectFile = useCallback(
+    (path: string) =>
+      path.endsWith("/")
+        ? openWorkspaceResource(workbench.workspaceId, "files", {
+            path: path.replace(/\/+$/, ""),
+            file: "",
+          })
+        : openWorkspaceResource(workbench.workspaceId, "files", {
+            file: path,
+            markdownPreview: isMarkdownFile(path),
+          }),
+    [workbench.workspaceId],
+  );
   const drafts = useRef(new DraftStore()).current;
   const historyScope = JSON.stringify([
     workbench.hostId,
@@ -413,12 +426,7 @@ export default function App() {
                     path,
                   );
               }}
-              openFile={(path) =>
-                openWorkspaceResource(workbench.workspaceId, "files", {
-                  file: path,
-                  markdownPreview: isMarkdownFile(path),
-                })
-              }
+              openFile={openProjectFile}
               openModelSettings={() => {
                 workbench.setSettingsReturnToProject(false);
                 workbench.setSettingsTab("providers");
@@ -529,6 +537,8 @@ export default function App() {
           />
           <Workspace
             sessionId={session?.id}
+            parentEvents={events}
+            openFile={openProjectFile}
             canOpenSideChat={canOpenSide}
             closeSideChat={
               session
@@ -548,12 +558,14 @@ export default function App() {
                     <SideChat
                       key={JSON.stringify([hostId, session.id, tab.id])}
                       parent={session}
+                      parentEvents={events}
                       sideId={sideChatId(tab.id)!}
                       workspaceId={workbench.workspaceId}
                       isDraft={tab.draft}
                       hostId={hostId}
                       serverId={workbench.serverId}
                       projectPath={project?.path}
+                      openFile={openProjectFile}
                       drafts={drafts}
                       active={active && !workbench.modal && !dialogOpen}
                       connected={connected}

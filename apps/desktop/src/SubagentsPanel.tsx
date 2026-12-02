@@ -8,9 +8,10 @@ import {
   type ReactNode,
 } from "react";
 import { ArrowDown, Bot, ChevronRight } from "lucide-react";
-import { MessageContent } from "./MessageContent";
+import { MessageActionsProvider, MessageContent } from "./MessageContent";
 import { WorkingStatus } from "./WorkingStatus";
-import type { Subagent, SubagentStatus } from "./protocol";
+import type { Event, Subagent, SubagentStatus } from "./protocol";
+import { useSessionMessageActions } from "./useSessionMessageActions";
 import type { SubagentsState } from "./useSubagents";
 import { useSubagentTranscript } from "./useSubagentTranscript";
 import { subagentTranscriptCache } from "./subagentTranscriptCache";
@@ -99,7 +100,10 @@ export function SubagentsPanel({
   taskId,
   hostId = "",
   sessionId,
+  projectId,
   projectPath,
+  parentEvents,
+  openFile,
   active = false,
   connected = true,
 }: {
@@ -108,7 +112,10 @@ export function SubagentsPanel({
   taskId?: string;
   hostId?: string;
   sessionId?: string;
+  projectId?: string;
   projectPath?: string;
+  parentEvents?: readonly Event[];
+  openFile?: (path: string) => void;
   active?: boolean;
   connected?: boolean;
 }) {
@@ -175,6 +182,16 @@ export function SubagentsPanel({
     wasActive.current = true;
     previousRoot.current = el;
   }, [transcript.events, selected?.id, active, selected?.status, readingScope]);
+  const [inlineRefError, setInlineRefError] = useState("");
+  const messageActions = useSessionMessageActions({
+    hostId,
+    projectId: openFile ? projectId : undefined,
+    projectRoot: projectPath,
+    events: transcript.events,
+    parentEvents,
+    openFile,
+    reportError: setInlineRefError,
+  });
   useStatusIssues(
     active && selected
       ? [
@@ -185,6 +202,12 @@ export function SubagentsPanel({
             pending: transcript.loading,
             retryToken: transcript.retryCount,
             action: { label: "重试", run: transcript.reload },
+          },
+          {
+            id: `subagent-inline-ref:${hostId}:${sessionId}:${taskId}`,
+            title: "无法打开引用的文件",
+            error: inlineRefError,
+            action: { label: "知道了", run: () => setInlineRefError("") },
           },
         ]
       : [],
@@ -235,27 +258,29 @@ export function SubagentsPanel({
           >
             <div className="messages">
               <ImageGallery scope={readingScope} active={active}>
-                {sessionId ? (
-                  <SubagentTranscript
-                    key={readingScope}
-                    hostId={hostId}
-                    sessionId={sessionId}
-                    task={selected}
-                    events={transcript.events}
-                    prompt={transcript.prompt}
-                    projectPath={projectPath}
-                    elapsed={age(selected)}
-                    incomplete={transcript.incomplete}
-                    readingMore={transcript.readingMore}
-                    truncatedEvents={transcript.truncatedEvents}
-                  />
-                ) : selected.summary ? (
-                  <article className="markdown subagent-result">
-                    <MessageContent text={selected.summary} />
-                  </article>
-                ) : !working ? (
-                  <p className="subagent-empty">尚未上报结果</p>
-                ) : null}
+                <MessageActionsProvider value={openFile ? messageActions : {}}>
+                  {sessionId ? (
+                    <SubagentTranscript
+                      key={readingScope}
+                      hostId={hostId}
+                      sessionId={sessionId}
+                      task={selected}
+                      events={transcript.events}
+                      prompt={transcript.prompt}
+                      projectPath={projectPath}
+                      elapsed={age(selected)}
+                      incomplete={transcript.incomplete}
+                      readingMore={transcript.readingMore}
+                      truncatedEvents={transcript.truncatedEvents}
+                    />
+                  ) : selected.summary ? (
+                    <article className="markdown subagent-result">
+                      <MessageContent text={selected.summary} />
+                    </article>
+                  ) : !working ? (
+                    <p className="subagent-empty">尚未上报结果</p>
+                  ) : null}
+                </MessageActionsProvider>
               </ImageGallery>
               {!selected.summary &&
                 ["failed", "stopped"].includes(selected.status) && (

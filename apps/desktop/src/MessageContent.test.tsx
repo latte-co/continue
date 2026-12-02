@@ -8,7 +8,13 @@ import {
 } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { MessageActionsProvider, MessageContent } from "./MessageContent";
+import type { Event } from "./protocol";
+import {
+  buildSessionPathIndex,
+  createSessionPathResolver,
+} from "./sessionPathResolver";
 import type { SourceData } from "./sourceLoader";
+import { TurnTranscript } from "./TurnTranscript";
 const mocks = vi.hoisted(() => ({
   invoke: vi.fn(),
   load: vi.fn(),
@@ -646,5 +652,145 @@ describe("MessageContent GFM tables and inline <br> formatting", () => {
     // CJK columns receive compact dense-mode floors (`6rem`).
     expect(cells[0].style.minWidth).toBe("6rem");
     expect(cells[2].style.minWidth).toBe("6rem");
+  });
+});
+
+describe("MessageContent session cd relative path resolution", () => {
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it("resolves hover tooltip, click, context menu, and markdown links against session cd subdirectories", async () => {
+    vi.useFakeTimers();
+    const openFile = vi.fn();
+    const readProjectFile = vi.fn().mockResolvedValue(textData);
+    const events: Event[] = [
+      {
+        seq: 1,
+        session_id: "sess",
+        at: 1000,
+        event: { kind: "user", request_id: "r1", text: "精简文档" },
+      },
+      {
+        seq: 2,
+        session_id: "sess",
+        at: 2000,
+        event: {
+          kind: "tool",
+          id: "t1",
+          name: "Bash",
+          input: { command: "cd game-policy-bench && ls" },
+        },
+      },
+      {
+        seq: 3,
+        session_id: "sess",
+        at: 3000,
+        event: {
+          kind: "tool_result",
+          id: "t1",
+          content: "SHARE.md\n",
+          is_error: false,
+        },
+      },
+      {
+        seq: 4,
+        session_id: "sess",
+        at: 4000,
+        event: {
+          kind: "text",
+          text: "现在 `SHARE.md` 只保留核心结论，详见 [总结](SHARE.md)。",
+        },
+      },
+      {
+        seq: 5,
+        session_id: "sess",
+        at: 5000,
+        event: { kind: "state", status: "completed", message: null },
+      },
+    ];
+    const index = buildSessionPathIndex(events, "/data00/projects/evaluation");
+    const resolver = createSessionPathResolver({
+      index,
+      probeDir: async (dir) => {
+        if (dir === "") {
+          return {
+            missing: false,
+            truncated: false,
+            entries: new Map([["game-policy-bench", "dir"]]),
+          };
+        }
+        if (dir === "game-policy-bench") {
+          return {
+            missing: false,
+            truncated: false,
+            entries: new Map([["SHARE.md", "file"]]),
+          };
+        }
+        return { missing: true, truncated: false, entries: new Map() };
+      },
+    });
+
+    render(
+      <MessageActionsProvider
+        value={{
+          openFile,
+          localHost: true,
+          projectRoot: "/data00/projects/evaluation",
+          readProjectFile,
+          resolveReferenceSync: resolver.resolveSync,
+          resolveReference: resolver.resolve,
+        }}
+      >
+        <TurnTranscript events={events}>
+          {(item) =>
+            item.type === "assistant" ? (
+              <MessageContent text={item.text} />
+            ) : null
+          }
+        </TurnTranscript>
+      </MessageActionsProvider>,
+    );
+
+    const chip = screen.getByRole("button", {
+      name: "在工作区中打开，右键查看更多操作",
+    });
+    fireEvent.mouseOver(chip);
+    await act(async () => {
+      await Promise.resolve();
+      vi.advanceTimersByTime(350);
+    });
+    const tooltip = screen.getByRole("tooltip");
+    expect(tooltip.textContent).toContain(
+      "/data00/projects/evaluation/game-policy-bench/SHARE.md",
+    );
+
+    fireEvent.click(chip);
+    expect(openFile).toHaveBeenCalledWith("game-policy-bench/SHARE.md");
+
+    fireEvent.contextMenu(chip);
+    fireEvent.click(
+      screen.getByRole("menuitem", { name: "在 VS Code 中打开" }),
+    );
+    expect(mocks.invoke).toHaveBeenCalledWith("open_in_vscode", {
+      path: "/data00/projects/evaluation/game-policy-bench/SHARE.md",
+    });
+
+    fireEvent.contextMenu(chip);
+    fireEvent.click(screen.getByRole("menuitem", { name: "复制路径" }));
+    expect(mocks.write).toHaveBeenCalledWith("game-policy-bench/SHARE.md");
+
+    fireEvent.contextMenu(chip);
+    fireEvent.click(screen.getByRole("menuitem", { name: "复制文件内容" }));
+    vi.useRealTimers();
+    await vi.waitFor(() =>
+      expect(readProjectFile).toHaveBeenCalledWith(
+        "game-policy-bench/SHARE.md",
+      ),
+    );
+
+    const mdLink = screen.getByRole("button", { name: "总结" });
+    fireEvent.click(mdLink);
+    expect(openFile).toHaveBeenLastCalledWith("game-policy-bench/SHARE.md");
   });
 });
