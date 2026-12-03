@@ -413,7 +413,15 @@ export function useWorkbench() {
     null,
   );
   const [settingsTab, setSettingsTab] = useState<
-    "agents" | "providers" | "ssh" | "appearance" | "archived" | "browser"
+    | "agents"
+    | "providers"
+    | "skills"
+    | "browser"
+    | "ssh"
+    | "archived"
+    | "appearance"
+    | "shortcuts"
+    | "about"
   >("agents");
   const foregroundPage = useRef(modal);
   foregroundPage.current = modal;
@@ -1492,6 +1500,17 @@ export function useWorkbench() {
     const key = (event: KeyboardEvent) => {
       if (event.target instanceof Element && event.target.closest(".xterm"))
         return;
+      if (
+        (event.metaKey || event.ctrlKey) &&
+        event.key === "," &&
+        (!modal || modal === "skills") &&
+        !document.querySelector('[role="dialog"]')
+      ) {
+        event.preventDefault();
+        setSettingsReturnToProject(false);
+        setModal("settings");
+        return;
+      }
       if (
         (event.metaKey || event.ctrlKey) &&
         event.key.toLowerCase() === "n" &&

@@ -178,7 +178,7 @@ export default function App() {
       title: `${agent.name} 暂不可用`,
       detail: agent.detail,
       action: {
-        label: "连接与 Agent 设置",
+        label: "智能体设置",
         run: () => {
           workbench.setSettingsTab("agents");
           workbench.setModal("settings");
@@ -700,7 +700,27 @@ export default function App() {
         </StageIsland>
         <HostDialogs state={workbench} />
       </div>
-      <SettingsPage state={workbench} active={workbench.modal === "settings"} />
+      <SettingsPage
+        state={workbench}
+        active={workbench.modal === "settings"}
+        onCreateSkill={(targetHostId) => {
+          if (!workbench.hosts.some((target) => target.id === targetHostId)) {
+            setError("技能所在主机已移除");
+            return;
+          }
+          workbench.setModal(null);
+          const target =
+            workbench.projects.find(
+              (p) => p.hostId === targetHostId && p.id === workbench.projectId,
+            ) ?? workbench.projects.find((p) => p.hostId === targetHostId);
+          void workbench
+            .createSession(target, targetHostId)
+            .then(() => {
+              drafts.update("new-task", { skillCreator: true });
+            })
+            .catch((cause) => setError(message(cause)));
+        }}
+      />
       {workbench.standaloneSideChat && (
         <SideChatRecoveryDialog
           key={`${workbench.standaloneSideChat.hostId}:${workbench.standaloneSideChat.sideId}`}

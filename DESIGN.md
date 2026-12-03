@@ -283,16 +283,21 @@ To keep every page visually calm, dense, and cohesive:
 
 1. **Modal Settings Shell & Zero Modal-on-Modal (`SettingsPage` + `SettingsPane`)**:
    - `SettingsPage` renders as a centered two-column `14px` modal
-     (`width: min(920px, 100vw - 48px)`, `height: min(640px, 100dvh - 64px)`,
-     `208px` `NavRow` category rail + `SettingsPane` content column) over the
-     inert workbench (`Modal.tsx` focus/inert stack).
-   - Categories: `连接与 Agent`, `SSH 连接`, `模型`, `浏览器`, `外观`, `已归档的聊天`.
+     (`width: min(940px, 100vw - 48px)`, `height: min(660px, 100dvh - 64px)`,
+     `216px` grouped `NavRow` category rail with a top `SearchInput size="sm"`
+     filter + `SettingsPane` content column) over the inert workbench
+     (`Modal.tsx` focus/inert stack, opened via the Sidebar Settings action or `CmdOrCtrl+,`).
+   - Grouped categories:
+     - **AI Capabilities**: `agents`, `providers`, `skills`
+     - **General**: `browser`, `ssh`, `archived`
+     - **Interface**: `appearance`, `shortcuts`
+     - **About**: `about`
    - **Never stack a child form `<Dialog>` atop `SettingsPage`** (except transient
-     system/SSH password prompts). Entity-list pages (`SSHSettings`,
-     `ProviderSettings`) start on a collapsed `<CardList>` summary view and
-     transition in-place into a **Drill-down Subview** (`52px` sticky breadcrumb
-     header `‹ SSH 连接 / 编辑 Devbox` + scrollable `.settings-subview-form` +
-     `54px` sticky footer `[取消] [保存]`).
+     system/SSH password prompts and skill detail/import dialogs). Entity-list
+     pages (`SSHSettings`, `ProviderSettings`, `AgentSettings`) start on a collapsed
+     `<CardList>` summary view and transition in-place into a **Drill-down Subview**
+     (`52px` sticky breadcrumb header `< Parent / Edit Item` + scrollable
+     `.settings-subview-form` + `54px` sticky Save/Cancel footer).
    - `AgentSettings` renders each detected CLI agent as a compact `<ItemRow>` with
      an inline row-tail Provider `<Select size="sm">` and a collapsible `ENV`
      drawer button (`环境变量` / `ENV · N`) inside the same `<CardList>`.
