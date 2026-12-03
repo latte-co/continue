@@ -145,9 +145,10 @@
     0 6px 20px -6px rgba(0, 0, 0, 0.24);
   --shadow-composer-focus:
     0 0 0 1px
-      color-mix(in srgb, var(--color-focus-ring) 48%, var(--color-primary)),
-    0 0 0 3.5px var(--color-brand-soft),
-    inset 0 1px 0 rgba(255, 255, 255, 0.045),
+      color-mix(in srgb, var(--color-focus-ring) 66%, var(--color-primary)),
+    0 0 0 1.5px color-mix(in srgb, var(--color-primary) 7%, transparent),
+    0 0 8px 0 color-mix(in srgb, var(--color-primary) 8%, transparent),
+    inset 0 1px 0 rgba(255, 255, 255, 0.05),
     0 10px 28px -6px rgba(0, 0, 0, 0.36);
   --shadow-dialog:
     0 20px 48px -12px rgba(0, 0, 0, 0.5), 0 0 0 1px var(--color-border);

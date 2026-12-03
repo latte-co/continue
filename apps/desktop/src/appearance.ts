@@ -473,7 +473,7 @@ export function themeTokens(theme: ThemeConfig): Record<string, string> {
   const focusRing = dark
     ? shiftLightness(bg, 0.21 * scale, 0.72)
     : shiftLightness(bg, -0.24 * scale, 0.72);
-  const composerFocusRing = mix(focusRing, accent, dark ? 0.52 : 0.45);
+  const composerFocusRing = mix(focusRing, accent, dark ? 0.34 : 0.32);
   const action = dark ? mix(fg, bg, 0.06) : fg;
   const actionHover = dark ? fg : mix(fg, bg, 0.14);
   const btnBg = dark ? shiftLightness(bg, 0.04 * scale, 0.72) : "#ffffff";
@@ -573,8 +573,8 @@ export function themeTokens(theme: ThemeConfig): Record<string, string> {
       ? `0 0 0 1px ${border}, inset 0 1px 0 rgba(255, 255, 255, 0.035), 0 6px 20px -6px rgba(0, 0, 0, 0.24)`
       : `0 0 0 1px ${border}, 0 6px 20px -8px rgba(0, 0, 0, 0.06)`,
     "--shadow-composer-focus": dark
-      ? `0 0 0 1px ${composerFocusRing}, 0 0 0 3.5px ${accent}22, inset 0 1px 0 rgba(255, 255, 255, 0.045), 0 10px 28px -6px rgba(0, 0, 0, 0.36)`
-      : `0 0 0 1px ${composerFocusRing}, 0 0 0 3.5px ${accent}1c, 0 10px 28px -8px rgba(0, 0, 0, 0.09)`,
+      ? `0 0 0 1px ${composerFocusRing}, 0 0 0 1.5px ${accent}12, 0 0 8px 0 ${accent}14, inset 0 1px 0 rgba(255, 255, 255, 0.05), 0 10px 28px -6px rgba(0, 0, 0, 0.36)`
+      : `0 0 0 1px ${composerFocusRing}, 0 0 0 1.5px ${accent}10, 0 0 8px 0 ${accent}0e, 0 10px 28px -8px rgba(0, 0, 0, 0.09)`,
     "--shadow-dialog": dark
       ? `0 20px 48px -12px rgba(0, 0, 0, 0.5), 0 0 0 1px ${border}`
       : `0 20px 48px -12px rgba(0, 0, 0, 0.14), 0 0 0 1px ${border}`,

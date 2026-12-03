@@ -355,10 +355,11 @@ To keep every page visually calm, dense, and cohesive:
        headings or code.
     4. `--color-text-faint`: Non-textual decorative chrome (`$` prompt sigils,
        `/` separators, resting chevrons, diff line-number gutters; `>= 2.55:1`).
-  - **Surgical Point Anchors & Dual-Layer Composer Focus Halo**: `--color-primary` is
+  - **Surgical Point Anchors & Soft Composer Focus Halo**: `--color-primary` is
     reserved for high-signal semantic anchors — Markdown hyperlinks, Composer
-    `:focus-within` dual-layer halo (`--shadow-composer-focus`: `1px` accent-mixed
-    ring + `3.5px` low-alpha `--color-brand-soft` outer glow) + `caret-color`,
+    `:focus-within` soft halo (`--shadow-composer-focus`: `1px` `32%–34%`
+    accent-mixed ring + `1.5px` ultra-low-alpha whisper ring + `8px` diffused
+    optical bloom) + `caret-color`,
     active sidebar session/nav capsule (`2.5px × 14px`), selected project folder
     icon, `TurnNavigator` `aria-current="location"` bar, `BrandLogo` working
     pupil glint, and the Welcome empty-state ambient spotlight. Because default
