@@ -1551,8 +1551,8 @@ async fn dispatch_admitted(
         Request::Subagents { session_id, offset } => db(&s.database, |d| {
             d.session(&session_id)?;
             let page_offset = offset.unwrap_or(0);
-            let (tasks, next_offset) = d.subagents_page(&session_id, page_offset)?;
-            let background_tasks = (page_offset == 0)
+            let (tasks, next_offset, reset) = d.subagents_page(&session_id, page_offset)?;
+            let background_tasks = (page_offset == 0 || reset)
                 .then(|| d.active_background_tasks(&session_id))
                 .transpose()?;
             let truncated = next_offset.is_some();
@@ -1560,6 +1560,7 @@ async fn dispatch_admitted(
                 tasks,
                 truncated,
                 next_offset,
+                reset: reset.then_some(true),
                 background_tasks,
             })
         })?,

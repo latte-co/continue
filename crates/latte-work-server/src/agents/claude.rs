@@ -286,6 +286,7 @@ pub struct Claude {
     tasks: HashSet<String>,
     agent_tasks: HashMap<String, Option<String>>,
     background_tasks: HashMap<String, Option<String>>,
+    settled_tasks: HashSet<String>,
     background_tools: HashMap<String, (String, Option<String>, bool)>,
     stop_tools: HashMap<String, String>,
     foreground_agents: HashSet<String>,
@@ -451,7 +452,7 @@ impl AgentAdapter for Claude {
         true
     }
     fn background_close_complete(&self) -> bool {
-        self.tasks.is_empty()
+        self.tasks.is_empty() && self.background_tasks.is_empty()
     }
     fn close_exit_confirmed(&self, status: std::process::ExitStatus) -> bool {
         status.success() || (self.last_result_error && status.code() == Some(1))
@@ -483,6 +484,21 @@ impl AgentAdapter for Claude {
             )
         {
             self.decode(message)?;
+        } else if message["type"] == "user"
+            && message["parent_tool_use_id"]
+                .as_str()
+                .is_none_or(str::is_empty)
+        {
+            let _ = self.settle_user_task_notifications(&message);
+            if let Some(blocks) = message["message"]["content"].as_array() {
+                for block in blocks {
+                    if block["type"] == "tool_result"
+                        && let Some(id) = block["tool_use_id"].as_str()
+                    {
+                        let _ = self.observe_tool_result_background(&message, block, id)?;
+                    }
+                }
+            }
         }
         Ok(())
     }
@@ -523,8 +539,7 @@ impl AgentAdapter for Claude {
     }
     fn can_reconfigure(&self) -> bool {
         self.can_start_turn()
-            && self.tasks.is_empty()
-            && self.foreground_agents.is_empty()
+            && !self.has_background_work()
             && (self.session_state.as_deref() == Some("idle")
                 || (self.session_state.is_none() && !self.delegated))
     }
@@ -854,6 +869,156 @@ fn parse_questions(input: &Value) -> Result<Vec<latte_work_protocol::UserQuestio
         .collect()
 }
 impl Claude {
+    fn record_settled_task(&mut self, id: &str, tool_use_id: Option<&str>) {
+        if self.settled_tasks.len() >= 512 {
+            self.settled_tasks.clear();
+        }
+        self.settled_tasks.insert(id.to_owned());
+        if let Some(tool_id) = tool_use_id
+            && self.settled_tasks.len() < 512
+        {
+            self.settled_tasks.insert(format!("tool:{tool_id}"));
+        }
+    }
+    fn settle_user_task_notifications(&mut self, m: &Value) -> Vec<Action> {
+        let mut output = Vec::new();
+        for ParsedTaskNotification {
+            task_id,
+            tool_use_id: xml_tool,
+            status,
+            summary,
+        } in parse_task_notifications(&m["message"]["content"])
+        {
+            let terminal = matches!(
+                status,
+                Some(SubagentStatus::Completed | SubagentStatus::Failed | SubagentStatus::Stopped)
+            );
+            if let Some(existing_tool) = self.agent_tasks.get(&task_id).cloned() {
+                let merged_tool = existing_tool.or(xml_tool);
+                if terminal {
+                    self.record_settled_task(&task_id, merged_tool.as_deref());
+                }
+                output.push(Action::Event(EventKind::Subagent {
+                    update: SubagentUpdate {
+                        id: task_id.clone(),
+                        tool_use_id: merged_tool,
+                        title: None,
+                        agent_type: None,
+                        status,
+                        summary,
+                        last_tool: None,
+                    },
+                }));
+            } else {
+                let known_tool = self
+                    .background_tasks
+                    .get(&task_id)
+                    .cloned()
+                    .flatten()
+                    .or(xml_tool);
+                let matched_by_tool = known_tool.as_deref().is_some_and(|tool_id| {
+                    self.background_tasks
+                        .values()
+                        .any(|v| v.as_deref() == Some(tool_id))
+                });
+                if self.background_tasks.contains_key(&task_id) || matched_by_tool {
+                    output.push(Action::BackgroundTask(BackgroundTaskUpdate {
+                        id: task_id.clone(),
+                        tool_use_id: known_tool.clone(),
+                        title: None,
+                        command: None,
+                        status,
+                        summary,
+                    }));
+                }
+                if terminal {
+                    self.record_settled_task(&task_id, known_tool.as_deref());
+                    if let Some(ref tool_id) = known_tool {
+                        self.background_tasks
+                            .retain(|_, v| v.as_deref() != Some(tool_id.as_str()));
+                    }
+                }
+            }
+            if terminal {
+                self.tasks.remove(&task_id);
+                self.background_tasks.remove(&task_id);
+            }
+        }
+        output
+    }
+    fn observe_tool_result_background(
+        &mut self,
+        m: &Value,
+        block: &Value,
+        id: &str,
+    ) -> Result<Vec<Action>> {
+        let mut output = Vec::new();
+        if let Some((tool_title, tool_cmd, explicit_bg)) = self.background_tools.remove(id) {
+            let bg_id = extract_background_task_id(&m["toolUseResult"], &block["content"]);
+            if block["is_error"] != true && (bg_id.is_some() || explicit_bg) {
+                let task_id = bg_id.unwrap_or_else(|| format!("tool:{id}"));
+                let already_settled = self.settled_tasks.contains(&task_id)
+                    || self.settled_tasks.contains(&format!("tool:{id}"));
+                if !already_settled {
+                    if self.background_tasks.len() >= 256
+                        && !self.background_tasks.contains_key(&task_id)
+                    {
+                        bail!("Claude 后台任务数量超出限制");
+                    }
+                    self.background_tasks
+                        .insert(task_id.clone(), Some(id.into()));
+                    output.push(Action::BackgroundTask(BackgroundTaskUpdate {
+                        id: task_id,
+                        tool_use_id: Some(id.into()),
+                        title: (!tool_title.is_empty()).then_some(tool_title),
+                        command: tool_cmd,
+                        status: Some(SubagentStatus::Running),
+                        summary: None,
+                    }));
+                }
+            }
+        }
+        if let Some(stop_target) = self.stop_tools.remove(id) {
+            let text = extract_content_text(&block["content"]);
+            let settled = if block["is_error"] != true {
+                Some(SubagentStatus::Stopped)
+            } else if text.contains("not running (status: completed)") {
+                Some(SubagentStatus::Completed)
+            } else if text.contains("not running (status: failed)") {
+                Some(SubagentStatus::Failed)
+            } else if text.contains("not running (status: stopped)")
+                || text.contains("not running (status: killed)")
+            {
+                Some(SubagentStatus::Stopped)
+            } else {
+                None
+            };
+            if let Some(status) = settled {
+                self.tasks.remove(&stop_target);
+                let mut tool_ref = self.background_tasks.remove(&stop_target).flatten();
+                if tool_ref.is_none()
+                    && let Some(removed) = self
+                        .background_tasks
+                        .remove(&format!("tool:{stop_target}"))
+                        .flatten()
+                {
+                    tool_ref = Some(removed);
+                }
+                self.record_settled_task(&stop_target, tool_ref.as_deref());
+                if !self.agent_tasks.contains_key(&stop_target) {
+                    output.push(Action::BackgroundTask(BackgroundTaskUpdate {
+                        id: stop_target,
+                        tool_use_id: tool_ref,
+                        title: None,
+                        command: None,
+                        status: Some(status),
+                        summary: None,
+                    }));
+                }
+            }
+        }
+        Ok(output)
+    }
     fn remember_skill_command(&mut self, prompt: &str) {
         if self.requested_skill_commands.len() < 64
             && let Some(name) = prompt
@@ -1379,15 +1544,15 @@ impl Claude {
                     self.agent_tasks.insert(id.into(), tool.clone());
                     output.push(subagent_action(id, tool, &m, Some(SubagentStatus::Running)));
                 } else {
-                    if self.background_tasks.len() >= 256
-                        && !self.background_tasks.contains_key(id)
-                        && let Some(old) = self
-                            .background_tasks
-                            .keys()
-                            .find(|key| !self.tasks.contains(*key))
-                            .cloned()
+                    self.settled_tasks.remove(id);
+                    if let Some(ref tool_id) = tool {
+                        self.settled_tasks.remove(&format!("tool:{tool_id}"));
+                        self.background_tasks
+                            .retain(|k, v| k == id || v.as_deref() != Some(tool_id.as_str()));
+                    }
+                    if self.background_tasks.len() >= 256 && !self.background_tasks.contains_key(id)
                     {
-                        self.background_tasks.remove(&old);
+                        bail!("Claude 后台任务数量超出限制");
                     }
                     let (tool_title, tool_cmd) = tool
                         .as_deref()
@@ -1398,17 +1563,15 @@ impl Claude {
                         .or_else(|| bounded_field(&m, "title", 512))
                         .or_else(|| (!tool_title.is_empty()).then_some(tool_title));
                     let command = bounded_field(&m, "command", 512).or(tool_cmd);
-                    if self.background_tasks.len() < 256 || self.background_tasks.contains_key(id) {
-                        self.background_tasks.insert(id.into(), tool.clone());
-                        output.push(Action::BackgroundTask(BackgroundTaskUpdate {
-                            id: id.into(),
-                            tool_use_id: tool,
-                            title,
-                            command,
-                            status: Some(SubagentStatus::Running),
-                            summary: None,
-                        }));
-                    }
+                    self.background_tasks.insert(id.into(), tool.clone());
+                    output.push(Action::BackgroundTask(BackgroundTaskUpdate {
+                        id: id.into(),
+                        tool_use_id: tool,
+                        title,
+                        command,
+                        status: Some(SubagentStatus::Running),
+                        summary: None,
+                    }));
                 }
             }
             "system"
@@ -1477,8 +1640,14 @@ impl Claude {
                     Some("completed" | "failed" | "stopped" | "killed")
                 ) {
                     self.tasks.remove(id);
-                    self.background_tasks.remove(id);
-                    if let Some(tool_id) = m["tool_use_id"].as_str() {
+                    let known_tool = self
+                        .background_tasks
+                        .remove(id)
+                        .flatten()
+                        .or_else(|| self.agent_tasks.get(id).cloned().flatten());
+                    let effective_tool = m["tool_use_id"].as_str().or(known_tool.as_deref());
+                    self.record_settled_task(id, effective_tool);
+                    if let Some(tool_id) = effective_tool {
                         self.background_tasks
                             .retain(|_, v| v.as_deref() != Some(tool_id));
                     }
@@ -1735,70 +1904,14 @@ impl Claude {
                 if let Some(event) = self.skill_load(&m) {
                     output.push(Action::Event(event));
                 }
-                if m["parent_tool_use_id"].is_null() {
-                    for ParsedTaskNotification {
-                        task_id,
-                        tool_use_id: xml_tool,
-                        status,
-                        summary,
-                    } in parse_task_notifications(&m["message"]["content"])
-                    {
-                        let terminal = matches!(
-                            status,
-                            Some(
-                                SubagentStatus::Completed
-                                    | SubagentStatus::Failed
-                                    | SubagentStatus::Stopped
-                            )
-                        );
-                        if let Some(existing_tool) = self.agent_tasks.get(&task_id).cloned() {
-                            output.push(Action::Event(EventKind::Subagent {
-                                update: SubagentUpdate {
-                                    id: task_id.clone(),
-                                    tool_use_id: existing_tool.or(xml_tool),
-                                    title: None,
-                                    agent_type: None,
-                                    status,
-                                    summary,
-                                    last_tool: None,
-                                },
-                            }));
-                        } else {
-                            let known_tool = self
-                                .background_tasks
-                                .get(&task_id)
-                                .cloned()
-                                .flatten()
-                                .or(xml_tool);
-                            let matched_by_tool = known_tool.as_deref().is_some_and(|tool_id| {
-                                self.background_tasks
-                                    .values()
-                                    .any(|v| v.as_deref() == Some(tool_id))
-                            });
-                            if self.background_tasks.contains_key(&task_id) || matched_by_tool {
-                                output.push(Action::BackgroundTask(BackgroundTaskUpdate {
-                                    id: task_id.clone(),
-                                    tool_use_id: known_tool.clone(),
-                                    title: None,
-                                    command: None,
-                                    status,
-                                    summary,
-                                }));
-                            }
-                            if terminal && let Some(ref tool_id) = known_tool {
-                                self.background_tasks
-                                    .retain(|_, v| v.as_deref() != Some(tool_id.as_str()));
-                            }
-                        }
-                        if terminal {
-                            self.tasks.remove(&task_id);
-                            self.background_tasks.remove(&task_id);
-                        }
-                    }
+                if m["parent_tool_use_id"].as_str().is_none_or(str::is_empty) {
+                    output.extend(self.settle_user_task_notifications(&m));
                 }
                 if let Some(blocks) = m["message"]["content"].as_array() {
                     for block in blocks {
-                        if block["type"] == "tool_result" && m["parent_tool_use_id"].is_null() {
+                        if block["type"] == "tool_result"
+                            && m["parent_tool_use_id"].as_str().is_none_or(str::is_empty)
+                        {
                             if let Some(id) = block["tool_use_id"].as_str() {
                                 if self.foreground_agents.remove(id) {
                                     let summary = match &block["content"] {
@@ -1816,78 +1929,7 @@ impl Claude {
                                         }),
                                     ));
                                 }
-                                if let Some((tool_title, tool_cmd, explicit_bg)) =
-                                    self.background_tools.remove(id)
-                                {
-                                    let bg_id = extract_background_task_id(
-                                        &m["toolUseResult"],
-                                        &block["content"],
-                                    );
-                                    if block["is_error"] != true && (bg_id.is_some() || explicit_bg)
-                                    {
-                                        let task_id = bg_id.unwrap_or_else(|| format!("tool:{id}"));
-                                        if self.background_tasks.len() >= 256
-                                            && !self.background_tasks.contains_key(&task_id)
-                                            && let Some(old) = self
-                                                .background_tasks
-                                                .keys()
-                                                .find(|key| !self.tasks.contains(*key))
-                                                .cloned()
-                                        {
-                                            self.background_tasks.remove(&old);
-                                        }
-                                        if self.background_tasks.len() < 256
-                                            || self.background_tasks.contains_key(&task_id)
-                                        {
-                                            self.background_tasks
-                                                .insert(task_id.clone(), Some(id.into()));
-                                            output.push(Action::BackgroundTask(
-                                                BackgroundTaskUpdate {
-                                                    id: task_id,
-                                                    tool_use_id: Some(id.into()),
-                                                    title: (!tool_title.is_empty())
-                                                        .then_some(tool_title),
-                                                    command: tool_cmd,
-                                                    status: Some(SubagentStatus::Running),
-                                                    summary: None,
-                                                },
-                                            ));
-                                        }
-                                    }
-                                }
-                                if let Some(stop_target) = self.stop_tools.remove(id) {
-                                    let text = extract_content_text(&block["content"]);
-                                    let settled = if block["is_error"] != true {
-                                        Some(SubagentStatus::Stopped)
-                                    } else if text.contains("not running (status: completed)") {
-                                        Some(SubagentStatus::Completed)
-                                    } else if text.contains("not running (status: failed)") {
-                                        Some(SubagentStatus::Failed)
-                                    } else if text.contains("not running (status: stopped)")
-                                        || text.contains("not running (status: killed)")
-                                    {
-                                        Some(SubagentStatus::Stopped)
-                                    } else {
-                                        None
-                                    };
-                                    if let Some(status) = settled {
-                                        self.tasks.remove(&stop_target);
-                                        let tool_ref =
-                                            self.background_tasks.remove(&stop_target).flatten();
-                                        if !self.agent_tasks.contains_key(&stop_target) {
-                                            output.push(Action::BackgroundTask(
-                                                BackgroundTaskUpdate {
-                                                    id: stop_target,
-                                                    tool_use_id: tool_ref,
-                                                    title: None,
-                                                    command: None,
-                                                    status: Some(status),
-                                                    summary: None,
-                                                },
-                                            ));
-                                        }
-                                    }
-                                }
+                                output.extend(self.observe_tool_result_background(&m, block, id)?);
                             }
                             output.push(Action::Event(EventKind::ToolResult {
                                 id: block["tool_use_id"].as_str().unwrap_or_default().into(),
@@ -5139,5 +5181,148 @@ mod tests {
             )
             .is_err()
         );
+    }
+    #[test]
+    fn receipt_tracked_background_tasks_require_terminal_evidence_across_close_drain() {
+        let mut a = Claude::default();
+        a.advance(Input::Start { prompt: "bg" }).unwrap();
+        message(&mut a, initialized()).unwrap();
+        message(
+            &mut a,
+            json!({
+                "type": "assistant",
+                "parent_tool_use_id": null,
+                "message": {
+                    "content": [
+                        {
+                            "type": "tool_use",
+                            "id": "bash-bg-1",
+                            "name": "Bash",
+                            "input": {
+                                "command": "sleep 60",
+                                "description": "Long sleep",
+                                "run_in_background": true
+                            }
+                        },
+                        {
+                            "type": "tool_use",
+                            "id": "mon-bg-1",
+                            "name": "Monitor",
+                            "input": {
+                                "command": "tail -f app.log",
+                                "description": "Watch app log"
+                            }
+                        }
+                    ]
+                }
+            }),
+        )
+        .unwrap();
+        message(
+            &mut a,
+            json!({
+                "type": "user",
+                "parent_tool_use_id": null,
+                "toolUseResult": { "backgroundTaskId": "bg-receipt-1" },
+                "message": {
+                    "role": "user",
+                    "content": [
+                        {
+                            "type": "tool_result",
+                            "tool_use_id": "bash-bg-1",
+                            "content": "Command running in background with ID: bg-receipt-1"
+                        }
+                    ]
+                }
+            }),
+        )
+        .unwrap();
+        message(
+            &mut a,
+            json!({
+                "type": "user",
+                "parent_tool_use_id": null,
+                "message": {
+                    "role": "user",
+                    "content": [
+                        {
+                            "type": "tool_result",
+                            "tool_use_id": "mon-bg-1",
+                            "content": "Monitoring started"
+                        }
+                    ]
+                }
+            }),
+        )
+        .unwrap();
+        message(
+            &mut a,
+            json!({"type": "result", "subtype": "success", "is_error": false}),
+        )
+        .unwrap();
+        message(
+            &mut a,
+            json!({"type": "system", "subtype": "session_state_changed", "state": "idle"}),
+        )
+        .unwrap();
+
+        assert!(a.tasks.is_empty());
+        assert!(a.has_background_work());
+        assert!(!a.can_reconfigure());
+        assert!(!a.background_close_complete());
+
+        // Control ack alone never satisfies close completion while receipt-tracked tasks remain active.
+        assert!(
+            a.close_ack(
+                &json!({
+                    "type": "control_response",
+                    "response": { "request_id": "latte-end-session", "subtype": "success" }
+                })
+                .to_string()
+            )
+        );
+        assert!(!a.background_close_complete());
+
+        // XML <task-notification> in a user frame during close drain settles bg-receipt-1.
+        a.observe_close_output(
+            &json!({
+                "type": "user",
+                "parent_tool_use_id": null,
+                "message": {
+                    "role": "user",
+                    "content": "<task-notification>\n<task-id>bg-receipt-1</task-id>\n<status>stopped</status>\n<summary>Terminated on session close</summary>\n</task-notification>"
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        assert!(!a.background_close_complete());
+
+        // Late task_started for mon-bg-1 promotes tool:mon-bg-1 to native ID so task_notification(task_id) settles both.
+        a.observe_close_output(
+            &json!({
+                "type": "system",
+                "subtype": "task_started",
+                "task_id": "mon-native-1",
+                "task_type": "monitor",
+                "tool_use_id": "mon-bg-1"
+            })
+            .to_string(),
+        )
+        .unwrap();
+        assert!(!a.background_close_complete());
+
+        a.observe_close_output(
+            &json!({
+                "type": "system",
+                "subtype": "task_notification",
+                "task_id": "mon-native-1",
+                "status": "stopped"
+            })
+            .to_string(),
+        )
+        .unwrap();
+        assert!(a.background_close_complete());
+        assert!(!a.has_background_work());
     }
 }

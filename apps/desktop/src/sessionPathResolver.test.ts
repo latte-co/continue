@@ -680,4 +680,153 @@ describe("sessionPathResolver", () => {
       ),
     ).toEqual({ kind: "projectPath", path: "README.md" });
   });
+
+  it("bounds parent-session fallback evidence to each side-chat turn so later parent reads never flip old side-chat links", async () => {
+    const probeDir = mockFilesystem({
+      "": { "README.md": "file", site: "dir" },
+      site: { "README.md": "file" },
+    });
+
+    const parentInitial: Event[] = [
+      {
+        seq: 1,
+        session_id: "parent",
+        at: 1000,
+        event: { kind: "user", request_id: "p1", text: "初始化" },
+      },
+    ];
+    const sideTurn1: Event[] = [
+      {
+        seq: 2,
+        session_id: "side",
+        at: 2000,
+        event: { kind: "user", request_id: "s1", text: "总结根目录文档" },
+      },
+      {
+        seq: 3,
+        session_id: "side",
+        at: 2100,
+        event: { kind: "text", text: "请阅读 `README.md`。" },
+      },
+    ];
+
+    // Before parent touches `site/README.md`, side-chat turn 1 resolves `README.md` to root.
+    const beforeParentRead = createSessionPathResolver({
+      index: buildSessionPathIndex(sideTurn1, "/repo"),
+      fallbackIndex: buildSessionPathIndex(parentInitial, "/repo"),
+      probeDir,
+    });
+    expect(
+      beforeParentRead.resolveSync(
+        { kind: "projectPath", path: "README.md" },
+        "side:2",
+      ),
+    ).toEqual({ kind: "projectPath", path: "README.md" });
+    expect(
+      await beforeParentRead.resolve(
+        { kind: "projectPath", path: "README.md" },
+        "side:2",
+      ),
+    ).toEqual({ kind: "projectPath", path: "README.md" });
+
+    // Parent subsequently reads `site/README.md` without changing side-chat messages or disk.
+    const parentAfterRead: Event[] = [
+      ...parentInitial,
+      {
+        seq: 4,
+        session_id: "parent",
+        at: 3000,
+        event: { kind: "user", request_id: "p2", text: "读取站点说明" },
+      },
+      {
+        seq: 5,
+        session_id: "parent",
+        at: 3100,
+        event: {
+          kind: "tool",
+          id: "parent-read-site",
+          name: "Read",
+          input: { file_path: "/repo/site/README.md" },
+        },
+      },
+      {
+        seq: 6,
+        session_id: "parent",
+        at: 3200,
+        event: {
+          kind: "tool_result",
+          id: "parent-read-site",
+          content: "# Site README",
+          is_error: false,
+        },
+      },
+    ];
+
+    // Even on a fresh resolver (no warm cache) and both with/without explicit turnKey,
+    // side-chat turn 1 (`side:2`) MUST stay anchored to root `README.md`.
+    const afterParentRead = createSessionPathResolver({
+      index: buildSessionPathIndex(sideTurn1, "/repo"),
+      fallbackIndex: buildSessionPathIndex(parentAfterRead, "/repo"),
+      probeDir,
+    });
+    expect(
+      afterParentRead.resolveSync(
+        { kind: "projectPath", path: "README.md" },
+        "side:2",
+      ),
+    ).toEqual({ kind: "projectPath", path: "README.md" });
+    expect(
+      await afterParentRead.resolve(
+        { kind: "projectPath", path: "README.md" },
+        "side:2",
+      ),
+    ).toEqual({ kind: "projectPath", path: "README.md" });
+
+    // A later side-chat turn 2 (`side:7`) started AFTER parent read `site/README.md`
+    // can see parent's `site/README.md` while turn 1 (`side:2`) remains at root `README.md`.
+    const sideTurn1And2: Event[] = [
+      ...sideTurn1,
+      {
+        seq: 7,
+        session_id: "side",
+        at: 4000,
+        event: { kind: "user", request_id: "s2", text: "那刚才读的那份呢" },
+      },
+      {
+        seq: 8,
+        session_id: "side",
+        at: 4100,
+        event: { kind: "text", text: "站点说明在 `README.md`。" },
+      },
+    ];
+    const multiTurnResolver = createSessionPathResolver({
+      index: buildSessionPathIndex(sideTurn1And2, "/repo"),
+      fallbackIndex: buildSessionPathIndex(parentAfterRead, "/repo"),
+      probeDir,
+    });
+    expect(
+      multiTurnResolver.resolveSync(
+        { kind: "projectPath", path: "README.md" },
+        "side:2",
+      ),
+    ).toEqual({ kind: "projectPath", path: "README.md" });
+    expect(
+      await multiTurnResolver.resolve(
+        { kind: "projectPath", path: "README.md" },
+        "side:2",
+      ),
+    ).toEqual({ kind: "projectPath", path: "README.md" });
+    expect(
+      multiTurnResolver.resolveSync(
+        { kind: "projectPath", path: "README.md" },
+        "side:7",
+      ),
+    ).toEqual({ kind: "projectPath", path: "site/README.md" });
+    expect(
+      await multiTurnResolver.resolve(
+        { kind: "projectPath", path: "README.md" },
+        "side:7",
+      ),
+    ).toEqual({ kind: "projectPath", path: "site/README.md" });
+  });
 });

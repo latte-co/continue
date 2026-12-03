@@ -804,6 +804,7 @@ export type Response =
       tasks: Array<Subagent>;
       truncated: boolean;
       next_offset?: number;
+      reset?: boolean;
       background_tasks?: Array<BackgroundTask>;
     }
   | { kind: "subagent_transcript"; events: Array<Event>; truncated: boolean }

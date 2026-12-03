@@ -1881,3 +1881,116 @@ it("sizes cached transcripts incrementally on new poll pages without re-serializ
     spy.mockRestore();
   }
 });
+
+it("keeps existing side-chat links anchored to root README.md when the parent session subsequently reads site/README.md", async () => {
+  const { props, state } = createSideChatReviewFixture();
+  const openFile = vi.fn();
+  const sideEvents: Event[] = [
+    {
+      seq: 1,
+      at: 0,
+      session_id: props.sideId,
+      event: { kind: "user", request_id: "s-1", text: "看文档" },
+    },
+    {
+      seq: 2,
+      at: 0,
+      session_id: props.sideId,
+      event: { kind: "text", text: "入口见 `README.md`。" },
+    },
+  ];
+  const initialParentEvents: Event[] = [
+    {
+      seq: 1,
+      at: 0,
+      session_id: props.parent.id,
+      event: { kind: "user", request_id: "p-1", text: "开始" },
+    },
+  ];
+
+  request.mockImplementation(async (_host: string, action: Request) => {
+    if (action.method === "poll") {
+      return {
+        kind: "events",
+        session: { ...state.session, status: "completed" },
+        events: action.after === 0 ? sideEvents : [],
+        has_more: false,
+      };
+    }
+    if (action.method === "files") {
+      if (!action.path || action.path === ".") {
+        return {
+          kind: "files",
+          entries: [
+            { name: "README.md", path: "README.md", directory: false },
+            { name: "site", path: "site", directory: true },
+          ],
+        };
+      }
+      if (action.path === "site") {
+        return {
+          kind: "files",
+          entries: [
+            {
+              name: "README.md",
+              path: "site/README.md",
+              directory: false,
+            },
+          ],
+        };
+      }
+    }
+    return { kind: "agent_permissions", modes: [] };
+  });
+
+  const view = render(
+    <SideChat
+      {...props}
+      projectPath="/repo"
+      openFile={openFile}
+      parentEvents={initialParentEvents}
+    />,
+  );
+  const chipLabel = await screen.findByText("README.md");
+  const chip = chipLabel.closest("button")!;
+  expect(chip).not.toBeNull();
+
+  // Now the parent session reads `site/README.md` while side-chat messages and disk stay unchanged.
+  const updatedParentEvents: Event[] = [
+    ...initialParentEvents,
+    {
+      seq: 2,
+      at: 0,
+      session_id: props.parent.id,
+      event: {
+        kind: "tool",
+        id: "parent-read-site",
+        name: "Read",
+        input: { file_path: "/repo/site/README.md" },
+      },
+    },
+    {
+      seq: 3,
+      at: 0,
+      session_id: props.parent.id,
+      event: {
+        kind: "tool_result",
+        id: "parent-read-site",
+        content: "# Site",
+        is_error: false,
+      },
+    },
+  ];
+
+  view.rerender(
+    <SideChat
+      {...props}
+      projectPath="/repo"
+      openFile={openFile}
+      parentEvents={updatedParentEvents}
+    />,
+  );
+
+  fireEvent.click(chip);
+  await waitFor(() => expect(openFile).toHaveBeenCalledWith("README.md"));
+});

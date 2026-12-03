@@ -156,19 +156,22 @@ impl SubagentPageCache {
         session_id: &str,
         rowids: std::sync::Arc<[i64]>,
         min_id_after: u32,
+        claimed: bool,
     ) -> u32 {
-        let unclaimed = self
-            .entries
-            .iter()
-            .filter(|entry| !entry.claimed && entry.session_id == session_id)
-            .count();
-        if unclaimed >= MAX_UNCLAIMED_SUBAGENT_SNAPSHOTS_PER_SESSION
-            && let Some(idx) = self
+        if !claimed {
+            let unclaimed = self
                 .entries
                 .iter()
-                .position(|entry| !entry.claimed && entry.session_id == session_id)
-        {
-            self.entries.remove(idx);
+                .filter(|entry| !entry.claimed && entry.session_id == session_id)
+                .count();
+            if unclaimed >= MAX_UNCLAIMED_SUBAGENT_SNAPSHOTS_PER_SESSION
+                && let Some(idx) = self
+                    .entries
+                    .iter()
+                    .position(|entry| !entry.claimed && entry.session_id == session_id)
+            {
+                self.entries.remove(idx);
+            }
         }
         while self.entries.len() >= MAX_SUBAGENT_SNAPSHOTS {
             if let Some(idx) = self.entries.iter().position(|entry| !entry.claimed) {
@@ -196,7 +199,7 @@ impl SubagentPageCache {
         self.entries.push_back(SubagentPageSnapshot {
             id: candidate,
             session_id: session_id.to_owned(),
-            claimed: false,
+            claimed,
             rowids,
         });
         candidate
@@ -1237,11 +1240,19 @@ impl Store {
     pub fn subagents(&self, id: &str) -> Result<(Vec<Subagent>, bool)> {
         let mut all = Vec::new();
         let mut offset = 0usize;
+        let mut resets = 0usize;
         loop {
-            let (page, next) = self.subagents_page(id, offset)?;
+            let (page, next, reset) = self.subagents_page(id, offset)?;
+            if offset > 0 && reset {
+                resets += 1;
+                if resets > 4 {
+                    return Ok((all, true));
+                }
+                all.clear();
+            }
             all.extend(page);
             match next {
-                Some(next_offset) if next_offset > offset => offset = next_offset,
+                Some(next_offset) if reset || next_offset > offset => offset = next_offset,
                 _ => break,
             }
         }
@@ -1251,25 +1262,28 @@ impl Store {
         &self,
         id: &str,
         offset: usize,
-    ) -> Result<(Vec<Subagent>, Option<usize>)> {
+    ) -> Result<(Vec<Subagent>, Option<usize>, bool)> {
         const PAGE_LIMIT: usize = 512;
         const PAGE_WIRE_BUDGET: usize = latte_work_protocol::MAX_FRAME / 2;
         const SNAPSHOT_CAP: i64 = SUBAGENT_CURSOR_POS_MASK as i64;
 
         let req_snapshot_id = u32::try_from(offset >> SUBAGENT_CURSOR_POS_BITS).unwrap_or(0);
-        let start_pos = if req_snapshot_id > 0 {
-            offset & SUBAGENT_CURSOR_POS_MASK
-        } else {
-            offset
-        };
-
-        let cached_snapshot = if offset > 0 && req_snapshot_id > 0 {
+        let requested_snapshot = offset > 0 && req_snapshot_id > 0;
+        let cached_snapshot = if requested_snapshot {
             self.subagent_pages
                 .borrow_mut()
                 .claim(req_snapshot_id, id)
                 .map(|rowids| (req_snapshot_id, rowids))
         } else {
             None
+        };
+        let reset = requested_snapshot && cached_snapshot.is_none();
+        let start_pos = if reset {
+            0
+        } else if req_snapshot_id > 0 {
+            offset & SUBAGENT_CURSOR_POS_MASK
+        } else {
+            offset
         };
 
         let (existing_id, rowids): (Option<u32>, std::sync::Arc<[i64]>) = if let Some((
@@ -1322,10 +1336,10 @@ impl Store {
                 None => self
                     .subagent_pages
                     .borrow_mut()
-                    .insert(id, rowids, req_snapshot_id),
+                    .insert(id, rowids, req_snapshot_id, reset),
             };
             let encoded = ((snap_id as usize) << SUBAGENT_CURSOR_POS_BITS) | next_pos;
-            if encoded > offset {
+            if reset || encoded > offset {
                 Some(encoded)
             } else {
                 None
@@ -1336,7 +1350,7 @@ impl Store {
             }
             None
         };
-        Ok((tasks, next_offset))
+        Ok((tasks, next_offset, reset))
     }
     pub fn active_background_tasks(&self, id: &str) -> Result<Vec<BackgroundTask>> {
         const BG_LIMIT: i64 = 128;
@@ -5192,7 +5206,8 @@ mod tests {
                 },
             )
             .unwrap();
-        let (first_page, next_offset) = store.subagents_page(&session.id, 0).unwrap();
+        let (first_page, next_offset, first_reset) = store.subagents_page(&session.id, 0).unwrap();
+        assert!(!first_reset);
         assert_eq!(first_page.len(), 512);
         assert_eq!(first_page[0].native_id, "child-running");
         assert_eq!(first_page[0].status, SubagentStatus::Running);
@@ -5202,6 +5217,7 @@ mod tests {
             tasks: first_page.clone(),
             truncated: next_offset.is_some(),
             next_offset,
+            reset: None,
             background_tasks: Some(Vec::new()),
         };
         assert!(serde_json::to_vec(&page_response).unwrap().len() < latte_work_protocol::MAX_FRAME);
@@ -5223,7 +5239,9 @@ mod tests {
                 },
             )
             .unwrap();
-        let (second_page, end_offset) = store.subagents_page(&session.id, cursor).unwrap();
+        let (second_page, end_offset, second_reset) =
+            store.subagents_page(&session.id, cursor).unwrap();
+        assert!(!second_reset);
         assert_eq!(second_page.len(), 90);
         assert_eq!(end_offset, None);
         let unique_ids: std::collections::HashSet<_> = first_page
@@ -5240,6 +5258,104 @@ mod tests {
         let (tasks, truncated) = store.subagents(&session.id).unwrap();
         assert_eq!(tasks.len(), 602);
         assert!(!truncated);
+    }
+
+    #[test]
+    fn subagents_page_restarts_from_first_page_when_snapshot_expires_after_promotion() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = super::Store::open(&dir.path().join("subagents-reset.db")).unwrap();
+        let project = store.add_project(dir.path()).unwrap();
+        let session = store.create_session(project.id, "claude".into()).unwrap();
+
+        for i in 0..513 {
+            let ts = (i + 1) as f64;
+            let native_id = format!("item-{i}");
+            store
+                .db
+                .execute(
+                    "INSERT INTO subagents(session_id, id, native_id, tool_use_id, active, at, data) VALUES (?1, ?2, ?2, NULL, 0, ?3, ?4)",
+                    rusqlite::params![
+                        &session.id,
+                        &native_id,
+                        ts,
+                        serde_json::to_string(&latte_work_protocol::Subagent {
+                            id: native_id.clone(),
+                            native_id: native_id.clone(),
+                            tool_use_id: None,
+                            title: format!("Task {i}"),
+                            agent_type: None,
+                            status: SubagentStatus::Completed,
+                            summary: None,
+                            last_tool: None,
+                            started_at: Some(ts),
+                            updated_at: ts,
+                        })
+                        .unwrap()
+                    ],
+                )
+                .unwrap();
+        }
+
+        // Read Page 1: `item-0` is the single unreturned item (index 512).
+        let (p1, cursor1, reset1) = store.subagents_page(&session.id, 0).unwrap();
+        assert!(!reset1);
+        assert_eq!(p1.len(), 512);
+        assert!(!p1.iter().any(|t| t.native_id == "item-0"));
+        let cursor1 = cursor1.expect("513 items require Page 2 cursor");
+
+        // Promote `item-0` to Running so it jumps to index 0 of live sort order.
+        store
+            .db
+            .execute(
+                "UPDATE subagents SET active=1, at=9999.0, data=?2 WHERE session_id=?1 AND id='item-0'",
+                rusqlite::params![
+                    &session.id,
+                    serde_json::to_string(&latte_work_protocol::Subagent {
+                        id: "item-0".into(),
+                        native_id: "item-0".into(),
+                        tool_use_id: None,
+                        title: "Task 0".into(),
+                        agent_type: None,
+                        status: SubagentStatus::Running,
+                        summary: None,
+                        last_tool: None,
+                        started_at: Some(1.0),
+                        updated_at: 9999.0,
+                    })
+                    .unwrap()
+                ],
+            )
+            .unwrap();
+
+        // Issue 4 concurrent Page-1 reads to evict `cursor1`'s unclaimed snapshot.
+        for _ in 0..4 {
+            let _ = store.subagents_page(&session.id, 0).unwrap();
+        }
+
+        // Resuming with evicted `cursor1` must signal `reset = true` and return fresh Page 1!
+        let (restarted_p1, cursor2, reset2) = store.subagents_page(&session.id, cursor1).unwrap();
+        assert!(reset2, "expired snapshot must instruct caller to restart");
+        assert_eq!(restarted_p1.len(), 512);
+        assert_eq!(restarted_p1[0].native_id, "item-0");
+        assert_eq!(restarted_p1[0].status, SubagentStatus::Running);
+        let cursor2 = cursor2.expect("restarted Page 1 must return cursor for remaining item");
+
+        // Even 4 more unclaimed Page-1 reads must NOT evict `cursor2` because restarted cursors are claimed.
+        for _ in 0..4 {
+            let _ = store.subagents_page(&session.id, 0).unwrap();
+        }
+
+        let (restarted_p2, cursor3, reset3) = store.subagents_page(&session.id, cursor2).unwrap();
+        assert!(!reset3);
+        assert_eq!(restarted_p2.len(), 1);
+        assert_eq!(cursor3, None);
+
+        let distinct: std::collections::HashSet<_> = restarted_p1
+            .iter()
+            .chain(restarted_p2.iter())
+            .map(|t| t.id.as_str())
+            .collect();
+        assert_eq!(distinct.len(), 513);
     }
 
     #[test]

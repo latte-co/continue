@@ -1312,6 +1312,9 @@ pub enum Response {
         next_offset: Option<usize>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[ts(optional)]
+        reset: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
         background_tasks: Option<Vec<BackgroundTask>>,
     },
     SubagentTranscript {

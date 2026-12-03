@@ -184,6 +184,61 @@ it("aggregates all subagent pages beyond 128 items via next_offset without sendi
   expect(hook.result.current.tasks[511].summary).toBe("updated");
 });
 
+it("restarts pagination from fresh Page 1 when the server signals reset=true on an expired snapshot cursor", async () => {
+  const initialPage1 = Array.from({ length: 512 }, (_, i) => ({
+    ...task,
+    id: `item-${512 - i}`,
+    native_id: `item-${512 - i}`,
+    status: "completed" as const,
+    updated_at: 513 - i,
+  }));
+  const restartedPage1 = [
+    {
+      ...task,
+      id: "item-0",
+      native_id: "item-0",
+      status: "running" as const,
+      updated_at: 9999,
+    },
+    ...initialPage1.slice(0, 511),
+  ];
+  const restartedPage2 = [initialPage1[511]];
+
+  // Even when the replacement snapshot ID wraps around `0x7FF` (so `next_offset < offset`),
+  // `reset: true` clears stale Page 1 and continues cleanly through the new snapshot.
+  mocks.request
+    .mockResolvedValueOnce({
+      kind: "subagents",
+      tasks: initialPage1,
+      truncated: true,
+      next_offset: (0x7ff << 20) | 512,
+    })
+    .mockResolvedValueOnce({
+      kind: "subagents",
+      tasks: restartedPage1,
+      truncated: true,
+      reset: true,
+      next_offset: (1 << 20) | 512,
+    })
+    .mockResolvedValueOnce({
+      kind: "subagents",
+      tasks: restartedPage2,
+      truncated: false,
+      next_offset: null,
+    });
+
+  const hook = renderHook(() => useSubagents("local", "s-513", true, []));
+  await act(async () => {});
+
+  expect(mocks.request).toHaveBeenCalledTimes(3);
+  expect(hook.result.current.truncated).toBe(false);
+  expect(hook.result.current.tasks).toHaveLength(513);
+  expect(hook.result.current.tasks[0]).toMatchObject({
+    id: "item-0",
+    status: "running",
+  });
+});
+
 it("preserves truncated=true for legacy single-page servers without next_offset and sorts active/updated tasks first", async () => {
   mocks.request.mockResolvedValueOnce({
     kind: "subagents",
@@ -472,4 +527,104 @@ it("detects Claude Bash(run_in_background) and Monitor tasks on legacy hosts and
     events: claudeEvents,
   });
   expect(hook.result.current.backgroundTasks).toEqual([]);
+});
+
+it("waits for the current connection's first response before enabling legacy background_tasks fallback", async () => {
+  let resolveFirst!: (value: unknown) => void;
+  let resolveReconnect!: (value: unknown) => void;
+  mocks.request
+    .mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          resolveFirst = resolve;
+        }),
+    )
+    .mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          resolveReconnect = resolve;
+        }),
+    );
+
+  const historicalEvents: Event[] = [
+    {
+      seq: 1,
+      session_id: "s-pending",
+      at: 1000,
+      event: {
+        kind: "tool",
+        id: "old",
+        name: "Bash",
+        input: {
+          command: "sleep 10",
+          description: "old",
+          run_in_background: true,
+        },
+      },
+    },
+    {
+      seq: 2,
+      session_id: "s-pending",
+      at: 1050,
+      event: {
+        kind: "tool_result",
+        id: "old",
+        content: "Command running in background with ID: bg-old",
+        is_error: false,
+      },
+    },
+  ];
+
+  const hook = renderHook(
+    ({ version }: { version: number }) =>
+      useSubagents(
+        "local",
+        "s-pending",
+        true,
+        historicalEvents,
+        version,
+        false,
+        undefined,
+        true,
+        {
+          status: "running",
+          agent_session_busy: true,
+          agent_session_open: true,
+        },
+      ),
+    { initialProps: { version: 0 } },
+  );
+
+  // While the initial RPC for connection 0 is still pending, historical task `old`
+  // MUST NOT be flashed as running (or unknown) before confirming server capabilities.
+  expect(hook.result.current.backgroundTasks).toEqual([]);
+
+  // Server replies with an empty `background_tasks: []` -> stays empty.
+  await act(async () => {
+    resolveFirst({
+      kind: "subagents",
+      tasks: [],
+      truncated: false,
+      background_tasks: [],
+    });
+  });
+  expect(hook.result.current.backgroundTasks).toEqual([]);
+
+  // On a new connection (`version: 1`) whose first response is delayed, still empty
+  // until that connection confirms `background_tasks` is omitted.
+  hook.rerender({ version: 1 });
+  expect(hook.result.current.backgroundTasks).toEqual([]);
+
+  await act(async () => {
+    resolveReconnect({
+      kind: "subagents",
+      tasks: [],
+      truncated: false,
+    });
+  });
+  expect(hook.result.current.backgroundTasks).toHaveLength(1);
+  expect(hook.result.current.backgroundTasks?.[0]).toMatchObject({
+    title: "old",
+    status: "running",
+  });
 });

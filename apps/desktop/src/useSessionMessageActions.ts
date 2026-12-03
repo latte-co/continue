@@ -11,6 +11,7 @@ import {
   type DirectoryEntryKind,
   type DirectoryProber,
   type DirectoryProbeResult,
+  type FallbackCutoff,
 } from "./sessionPathResolver";
 import { loadSource } from "./sourceLoader";
 
@@ -125,6 +126,10 @@ export function useSessionMessageActions({
 }): MessageActions {
   const indexReaderRef = useRef(createSessionPathIndexReader());
   const parentReaderRef = useRef(createSessionPathIndexReader());
+  const fallbackCutoffsRef = useRef<{
+    scope: string;
+    map: Map<string, FallbackCutoff>;
+  }>({ scope: "", map: new Map() });
 
   const index = useMemo(
     () => indexReaderRef.current(events, projectRoot),
@@ -137,6 +142,37 @@ export function useSessionMessageActions({
         : undefined,
     [parentEvents, projectRoot],
   );
+  const fallbackCutoffs = useMemo(() => {
+    if (parentEvents === undefined) return undefined;
+    const sessionScope = `${hostId}\0${projectRoot ?? ""}\0${events[0]?.session_id ?? ""}`;
+    if (fallbackCutoffsRef.current.scope !== sessionScope) {
+      fallbackCutoffsRef.current = { scope: sessionScope, map: new Map() };
+    }
+    const map = fallbackCutoffsRef.current.map;
+    let maxParentSeq = 0;
+    for (const parentEvent of parentEvents) {
+      if (parentEvent.seq > maxParentSeq) maxParentSeq = parentEvent.seq;
+    }
+    for (const turnKey of index.turnOrder) {
+      if (map.has(turnKey)) continue;
+      const turn = index.turns.get(turnKey);
+      if (!turn) continue;
+      const hasTimestamp = turn.startedAt > 0 || turn.endedAt > 0;
+      if (!hasTimestamp || parentEvents.length > 0) {
+        map.set(turnKey, { maxSeq: maxParentSeq });
+      }
+    }
+    if (!map.has("")) {
+      const hasAnyTimestamp = index.turnOrder.some((turnKey) => {
+        const turn = index.turns.get(turnKey);
+        return Boolean(turn && (turn.startedAt > 0 || turn.endedAt > 0));
+      });
+      if (!hasAnyTimestamp || parentEvents.length > 0) {
+        map.set("", { maxSeq: maxParentSeq });
+      }
+    }
+    return new Map(map);
+  }, [events, hostId, index, parentEvents, projectRoot]);
   const probeDir = useMemo(
     () => (projectId ? createProjectDirProber(hostId, projectId) : undefined),
     [hostId, projectId],
@@ -146,9 +182,10 @@ export function useSessionMessageActions({
       createSessionPathResolver({
         index,
         fallbackIndex,
+        fallbackCutoffs,
         probeDir,
       }),
-    [index, fallbackIndex, probeDir],
+    [index, fallbackIndex, fallbackCutoffs, probeDir],
   );
   const readProjectFile = useMemo(
     () =>

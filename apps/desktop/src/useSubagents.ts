@@ -228,6 +228,7 @@ export function useSubagents(
     const byId = new Map<string, Subagent>();
     let serverBackgroundTasks: BackgroundTask[] | undefined;
     let offset: number | undefined;
+    let resets = 0;
     let truncated = false;
     for (;;) {
       const response = await request(
@@ -238,7 +239,19 @@ export function useSubagents(
       );
       if (response.kind !== "subagents")
         throw new Error("此 Server 不支持子智能体列表，请更新 Server");
-      if (offset === undefined && response.background_tasks !== undefined) {
+      const restarted = offset !== undefined && response.reset === true;
+      if (restarted) {
+        resets += 1;
+        if (resets > 4) {
+          truncated = true;
+          break;
+        }
+        byId.clear();
+      }
+      if (
+        (offset === undefined || restarted) &&
+        response.background_tasks !== undefined
+      ) {
         serverBackgroundTasks = response.background_tasks;
       }
       for (const item of response.tasks) {
@@ -249,7 +262,7 @@ export function useSubagents(
       if (
         nextOffset === null ||
         nextOffset === undefined ||
-        nextOffset <= (offset ?? 0) ||
+        (!restarted && nextOffset <= (offset ?? 0)) ||
         response.tasks.length === 0
       ) {
         break;
@@ -269,6 +282,7 @@ export function useSubagents(
     return { tasks, backgroundTasks, truncated };
   }, [hostId, sessionId]);
   const [liveScope, setLiveScope] = useState<string | null>(null);
+  const [legacyScope, setLegacyScope] = useState<string | null>(null);
   const latestScope = useRef(scope);
   latestScope.current = scope;
   const legacyBackgroundTasks = useMemo(
@@ -297,13 +311,15 @@ export function useSubagents(
         (task) => task.status === "running" || task.status === "paused",
       );
     setLiveScope(live ? scope : null);
+    setLegacyScope(result.backgroundTasks === undefined ? scope : null);
     return result;
   }, [read, scope]);
   const hasLiveItems =
     liveScope === scope ||
-    legacyBackgroundTasks.some(
-      (task) => task.status === "running" || task.status === "paused",
-    );
+    (legacyScope === scope &&
+      legacyBackgroundTasks.some(
+        (task) => task.status === "running" || task.status === "paused",
+      ));
   const snapshot = usePollingSnapshot(
     scope,
     !!sessionId && connected,
@@ -318,9 +334,11 @@ export function useSubagents(
     loading: snapshot.loading,
     error: snapshot.error,
   };
-  const baseBackgroundTasks = state.backgroundTasks ?? legacyBackgroundTasks;
-  const confirmedLive =
-    connected && (state.backgroundTasks === undefined || snapshot.confirmed);
+  const useLegacyFallback =
+    snapshot.confirmed && state.backgroundTasks === undefined;
+  const baseBackgroundTasks =
+    state.backgroundTasks ?? (useLegacyFallback ? legacyBackgroundTasks : []);
+  const confirmedLive = connected && snapshot.confirmed;
   return {
     ...state,
     connectionVersion,

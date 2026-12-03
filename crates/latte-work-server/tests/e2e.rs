@@ -12139,3 +12139,106 @@ async fn terminal_opens_in_active_agent_worktree_across_all_agents_and_falls_bac
     )
     .await;
 }
+
+#[tokio::test]
+async fn receipt_tracked_claude_background_tasks_gate_session_close_confirmation() {
+    let host = Host::start().await;
+    let root = tempfile::tempdir().unwrap();
+    let mut c = host.client().await;
+
+    // 1. Receipt-only background task with no terminal notification on end_session
+    //    must keep agent_close_pending set even when end_session acks and exits 0.
+    let unconfirmed_sid = session(&mut c, root.path()).await;
+    send(
+        &mut c,
+        &unconfirmed_sid,
+        "bg-1",
+        "receipt-background-unconfirmed",
+    )
+    .await;
+    wait(&mut c, &unconfirmed_sid, Status::Completed).await;
+    assert!(matches!(
+        ask(
+            &mut c,
+            Request::Subagents {
+                session_id: unconfirmed_sid.clone(),
+                offset: None,
+            }
+        )
+        .await,
+        Response::Subagents {
+            background_tasks: Some(ref bg),
+            ..
+        } if bg.len() == 1 && bg[0].native_id == "bg-receipt"
+    ));
+    assert!(matches!(
+        ask(
+            &mut c,
+            Request::CloseAgentSession {
+                session_id: unconfirmed_sid.clone(),
+                only_if_idle: Some(false),
+            }
+        )
+        .await,
+        Response::Error { .. }
+    ));
+    assert!(matches!(
+        ask(
+            &mut c,
+            Request::Session {
+                session_id: unconfirmed_sid.clone(),
+            }
+        )
+        .await,
+        Response::Session { session }
+            if session.agent_session_open == Some(false) && session.agent_close_pending.is_some()
+    ));
+
+    // 2. Receipt-only background task settled via <task-notification> user XML during
+    //    end_session close drain confirms session close cleanly.
+    let confirmed_sid = session(&mut c, root.path()).await;
+    send(
+        &mut c,
+        &confirmed_sid,
+        "bg-2",
+        "receipt-background-xml-close",
+    )
+    .await;
+    wait(&mut c, &confirmed_sid, Status::Completed).await;
+    assert!(matches!(
+        ask(
+            &mut c,
+            Request::CloseAgentSession {
+                session_id: confirmed_sid.clone(),
+                only_if_idle: Some(false),
+            }
+        )
+        .await,
+        Response::Ok
+    ));
+    assert!(matches!(
+        ask(
+            &mut c,
+            Request::Session {
+                session_id: confirmed_sid.clone(),
+            }
+        )
+        .await,
+        Response::Session { session }
+            if session.agent_session_open == Some(false) && session.agent_close_pending.is_none()
+    ));
+    assert!(matches!(
+        ask(
+            &mut c,
+            Request::Subagents {
+                session_id: confirmed_sid,
+                offset: None,
+            }
+        )
+        .await,
+        Response::Subagents {
+            background_tasks: Some(ref bg),
+            ..
+        } if bg.is_empty()
+    ));
+}
