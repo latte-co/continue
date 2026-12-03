@@ -126,6 +126,25 @@ export type Subagent = {
   started_at: number | null;
   updated_at: number;
 };
+export type BackgroundTaskUpdate = {
+  id: string;
+  tool_use_id: string | null;
+  title: string | null;
+  command?: string;
+  status: SubagentStatus | null;
+  summary: string | null;
+};
+export type BackgroundTask = {
+  id: string;
+  native_id: string;
+  tool_use_id: string | null;
+  title: string;
+  command?: string;
+  status: SubagentStatus;
+  summary: string | null;
+  started_at: number | null;
+  updated_at: number;
+};
 export type AgentCommandKind = "command" | "skill";
 export type AgentCommandUiAction = "subagents";
 export type ComposerPredictionStatus =
@@ -785,6 +804,7 @@ export type Response =
       tasks: Array<Subagent>;
       truncated: boolean;
       next_offset?: number;
+      background_tasks?: Array<BackgroundTask>;
     }
   | { kind: "subagent_transcript"; events: Array<Event>; truncated: boolean }
   | {

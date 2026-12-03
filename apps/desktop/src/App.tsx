@@ -32,6 +32,7 @@ import {
   openSideChatTab,
   sideChatId,
   openTurnChanges,
+  openSubagent,
   openSubagents,
   updateWorkspace,
   CONVERSATION_MIN_WIDTH,
@@ -105,26 +106,36 @@ export default function App() {
     interactionLocked: sidebarInteraction || statusOpen,
     toggle: toggleSidebar,
   });
+  const merged = panel && workbench.workspace.expanded && !skillsOpen;
+  const conversationHidden = merged && !workbench.workspace.conversationActive;
+  const conversationVisible =
+    !conversationHidden && !workbench.modal && !dialogOpen;
+  const subagentWorkspaceVisible =
+    workbench.workspace.visible &&
+    !(workbench.workspace.expanded && workbench.workspace.conversationActive) &&
+    !workbench.modal &&
+    !dialogOpen &&
+    workbench.workspace.tabs.some(
+      (tab) =>
+        tab.id === workbench.workspace.current &&
+        (tab.kind === "subagents" ||
+          tab.kind === "subagent" ||
+          tab.kind === "taskInfo"),
+    );
+  const sessionBusy =
+    !!session &&
+    (session.status === "running" ||
+      session.status === "waiting" ||
+      !!session.agent_session_busy);
   const subagents = useSubagents(
     hostId,
     session?.id,
     connected,
     events,
     workbench.hostConnectionVersions?.[hostId] ?? 0,
-    workbench.workspace.visible &&
-      !(
-        workbench.workspace.expanded && workbench.workspace.conversationActive
-      ) &&
-      !workbench.modal &&
-      !dialogOpen &&
-      workbench.workspace.tabs.some(
-        (tab) =>
-          tab.id === workbench.workspace.current &&
-          (tab.kind === "subagents" ||
-            tab.kind === "subagent" ||
-            tab.kind === "taskInfo"),
-      ),
+    subagentWorkspaceVisible || (conversationVisible && sessionBusy),
     workbench.serverId,
+    conversationVisible,
   );
   const lastTurn = latestTurnChanges(events);
   const lastTurnVersion = lastTurn
@@ -136,7 +147,6 @@ export default function App() {
       ])
     : undefined;
   const showSubagents = () => openSubagents(workbench.workspaceId);
-  const merged = panel && workbench.workspace.expanded && !skillsOpen;
   const statusNotices = workbench.hosts.flatMap<StatusNotice>((target) => {
     const detail = workbench.hostErrors[target.id];
     if (detail)
@@ -214,7 +224,6 @@ export default function App() {
   ) : (
     statusCenter
   );
-  const conversationHidden = merged && !workbench.workspace.conversationActive;
   useEffect(() => {
     workbench.setPredictionVisible(
       !conversationHidden &&
@@ -405,6 +414,8 @@ export default function App() {
               captureQueuedPredictionRetirement={
                 workbench.captureQueuedPredictionRetirement
               }
+              subagents={subagents}
+              openSubagent={(task) => openSubagent(workbench.workspaceId, task)}
               openSubagents={showSubagents}
               openSideChat={canOpenSide ? showSide : undefined}
               openBlockingSideChat={

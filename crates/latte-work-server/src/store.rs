@@ -1,8 +1,8 @@
 //! SQLite is the source of truth for sessions and replayable presentation events.
 use anyhow::{Context, Result, bail};
 use latte_work_protocol::{
-    ContentEncoding, Effort, Event, EventKind, Project, RecentCursor, RecentSession, Session,
-    Status, Subagent, SubagentStatus, SubagentUpdate,
+    BackgroundTask, BackgroundTaskUpdate, ContentEncoding, Effort, Event, EventKind, Project,
+    RecentCursor, RecentSession, Session, Status, Subagent, SubagentStatus, SubagentUpdate,
 };
 use rusqlite::{Connection, OptionalExtension, params};
 use std::{
@@ -269,6 +269,9 @@ impl Store {
         CREATE TABLE IF NOT EXISTS subagent_history(session_id TEXT NOT NULL,task_id TEXT NOT NULL,source TEXT NOT NULL,seq REAL NOT NULL,at REAL NOT NULL,data TEXT NOT NULL,PRIMARY KEY(session_id,task_id,source,seq),FOREIGN KEY(session_id,task_id) REFERENCES subagents(session_id,id));
         CREATE TABLE IF NOT EXISTS subagent_history_sources(session_id TEXT NOT NULL,task_id TEXT NOT NULL,cursor TEXT NOT NULL,PRIMARY KEY(session_id,task_id),FOREIGN KEY(session_id,task_id) REFERENCES subagents(session_id,id));
         CREATE TABLE IF NOT EXISTS subagent_native_transcripts(session_id TEXT NOT NULL,task_id TEXT NOT NULL,data TEXT NOT NULL,PRIMARY KEY(session_id,task_id),FOREIGN KEY(session_id,task_id) REFERENCES subagents(session_id,id));
+        CREATE TABLE IF NOT EXISTS background_tasks(session_id TEXT NOT NULL REFERENCES sessions(id), id TEXT NOT NULL, native_id TEXT NOT NULL, tool_use_id TEXT, active INTEGER NOT NULL, at REAL NOT NULL, data TEXT NOT NULL, PRIMARY KEY(session_id,id));
+        CREATE INDEX IF NOT EXISTS background_tasks_session ON background_tasks(session_id,active,at);
+        CREATE INDEX IF NOT EXISTS background_tasks_tool ON background_tasks(session_id,tool_use_id);
         CREATE INDEX IF NOT EXISTS events_session ON events(session_id,seq);
         CREATE TABLE IF NOT EXISTS turn_changes(session_id TEXT NOT NULL REFERENCES sessions(id), request_id TEXT NOT NULL REFERENCES requests(id), baseline TEXT, data TEXT, PRIMARY KEY(session_id,request_id));
         CREATE TABLE IF NOT EXISTS task_baselines(session_id TEXT PRIMARY KEY REFERENCES sessions(id), data TEXT NOT NULL);
@@ -404,7 +407,11 @@ impl Store {
         // turn had already completed while background work continued.
         let child_sessions = store
             .db
-            .prepare("SELECT DISTINCT session_id FROM subagents WHERE active=1")?
+            .prepare(
+                "SELECT DISTINCT session_id FROM subagents WHERE active=1
+                 UNION
+                 SELECT DISTINCT session_id FROM background_tasks WHERE active=1",
+            )?
             .query_map([], |row| row.get::<_, String>(0))?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         for id in child_sessions {
@@ -1331,7 +1338,119 @@ impl Store {
         };
         Ok((tasks, next_offset))
     }
+    pub fn active_background_tasks(&self, id: &str) -> Result<Vec<BackgroundTask>> {
+        const BG_LIMIT: i64 = 128;
+        const BG_WIRE_BUDGET: usize = latte_work_protocol::MAX_FRAME / 8;
+        let mut stmt = self.db.prepare_cached(
+            "SELECT data FROM background_tasks WHERE session_id=?1 AND active=1 ORDER BY at DESC, rowid DESC LIMIT ?2",
+        )?;
+        let rows = stmt.query_map(params![id, BG_LIMIT], |row| row.get::<_, String>(0))?;
+        let mut tasks = Vec::new();
+        let mut wire_bytes = 0usize;
+        for row in rows {
+            let raw = row?;
+            let item_bytes = raw.len().saturating_add(2);
+            if wire_bytes.saturating_add(item_bytes) > BG_WIRE_BUDGET {
+                break;
+            }
+            wire_bytes = wire_bytes.saturating_add(item_bytes);
+            tasks.push(serde_json::from_str::<BackgroundTask>(&raw)?);
+        }
+        Ok(tasks)
+    }
+    pub fn update_background_task(&self, id: &str, update: BackgroundTaskUpdate) -> Result<()> {
+        fn bound_text(text: String, max_chars: usize) -> String {
+            text.chars().take(max_chars).collect()
+        }
+        let at = now();
+        let tx = rusqlite::Transaction::new_unchecked(
+            &self.db,
+            rusqlite::TransactionBehavior::Immediate,
+        )?;
+        let data = tx
+            .query_row(
+                "SELECT data FROM background_tasks WHERE session_id=?1 AND (id=?2 OR native_id=?2 OR (tool_use_id IS NOT NULL AND tool_use_id=?3)) ORDER BY at DESC LIMIT 1",
+                params![id, update.id, update.tool_use_id],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()?;
+        let mut task = if let Some(raw) = data {
+            serde_json::from_str::<BackgroundTask>(&raw)?
+        } else {
+            BackgroundTask {
+                id: bound_text(update.id.clone(), 512),
+                native_id: bound_text(update.id.clone(), 512),
+                tool_use_id: update.tool_use_id.clone().map(|s| bound_text(s, 512)),
+                title: "后台任务".into(),
+                command: None,
+                status: SubagentStatus::Running,
+                summary: None,
+                started_at: None,
+                updated_at: at,
+            }
+        };
+        task.native_id = bound_text(update.id, 512);
+        if let Some(tool) = update.tool_use_id {
+            task.tool_use_id = Some(bound_text(tool, 512));
+        }
+        if let Some(title) = update.title.filter(|s| !s.trim().is_empty()) {
+            task.title = bound_text(title, 512);
+        }
+        if let Some(command) = update.command.filter(|s| !s.trim().is_empty()) {
+            task.command = Some(bound_text(command, 1024));
+        }
+        if let Some(status) = update.status {
+            if task.status.active() || task.status == SubagentStatus::Unknown || !status.active() {
+                task.status = status;
+            }
+            if status.active() && task.started_at.is_none() {
+                task.started_at = Some(at);
+            }
+        }
+        if let Some(summary) = update.summary {
+            task.summary = Some(bound_text(summary, 1024));
+        }
+        task.updated_at = at;
+        tx.execute(
+            "INSERT INTO background_tasks(session_id,id,native_id,tool_use_id,active,at,data) VALUES (?1,?2,?3,?4,?5,?6,?7)
+             ON CONFLICT(session_id,id) DO UPDATE SET native_id=excluded.native_id,tool_use_id=excluded.tool_use_id,active=excluded.active,at=excluded.at,data=excluded.data",
+            params![
+                id,
+                task.id,
+                task.native_id,
+                task.tool_use_id,
+                task.status.active(),
+                at,
+                serde_json::to_string(&task)?,
+            ],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+    pub fn end_background_tasks(&self, id: &str, status: SubagentStatus) -> Result<()> {
+        let tasks = self
+            .db
+            .prepare("SELECT data FROM background_tasks WHERE session_id=?1 AND active=1")?
+            .query_map([id], |row| row.get::<_, String>(0))?
+            .map(|row| Ok(serde_json::from_str(&row?)?))
+            .collect::<Result<Vec<BackgroundTask>>>()?;
+        for task in tasks {
+            self.update_background_task(
+                id,
+                BackgroundTaskUpdate {
+                    id: task.native_id,
+                    tool_use_id: task.tool_use_id,
+                    title: None,
+                    command: None,
+                    status: Some(status),
+                    summary: None,
+                },
+            )?;
+        }
+        Ok(())
+    }
     pub fn end_subagents(&self, id: &str, status: SubagentStatus) -> Result<()> {
+        self.end_background_tasks(id, status)?;
         let tasks = self
             .db
             .prepare("SELECT data FROM subagents WHERE session_id=?1 AND active=1")?
@@ -5083,6 +5202,7 @@ mod tests {
             tasks: first_page.clone(),
             truncated: next_offset.is_some(),
             next_offset,
+            background_tasks: Some(Vec::new()),
         };
         assert!(serde_json::to_vec(&page_response).unwrap().len() < latte_work_protocol::MAX_FRAME);
         // Updating a Page-2 item (`child-0`, among the oldest completed items) between pages so its
@@ -6588,5 +6708,119 @@ mod legacy_snapshot_compatibility {
             })
             .unwrap();
         assert!(size < 1024);
+    }
+
+    #[test]
+    fn background_tasks_track_active_lifecycle_and_settle_on_end_or_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("store.sqlite");
+        let store = Store::open(&db_path).unwrap();
+        let project = store.add_project(dir.path()).unwrap();
+        let session = store.create_session(project.id, "claude".into()).unwrap();
+
+        store
+            .update_background_task(
+                &session.id,
+                BackgroundTaskUpdate {
+                    id: "bg-1".into(),
+                    tool_use_id: Some("tool-bg-1".into()),
+                    title: Some("Run integration suite".into()),
+                    command: Some("cargo test --test e2e".into()),
+                    status: Some(SubagentStatus::Running),
+                    summary: None,
+                },
+            )
+            .unwrap();
+        store
+            .update_background_task(
+                &session.id,
+                BackgroundTaskUpdate {
+                    id: "bg-2".into(),
+                    tool_use_id: Some("tool-bg-2".into()),
+                    title: Some("Watch server logs".into()),
+                    command: Some("tail -f server.log".into()),
+                    status: Some(SubagentStatus::Running),
+                    summary: None,
+                },
+            )
+            .unwrap();
+
+        let active = store.active_background_tasks(&session.id).unwrap();
+        assert_eq!(active.len(), 2);
+        assert!(active.iter().any(|item| {
+            item.id == "bg-1"
+                && item.title == "Run integration suite"
+                && item.command.as_deref() == Some("cargo test --test e2e")
+                && item.started_at.is_some()
+        }));
+
+        // Completing bg-1 removes it from active_background_tasks and prevents resurrection.
+        store
+            .update_background_task(
+                &session.id,
+                BackgroundTaskUpdate {
+                    id: "bg-1".into(),
+                    tool_use_id: None,
+                    title: None,
+                    command: None,
+                    status: Some(SubagentStatus::Completed),
+                    summary: Some("0 failures".into()),
+                },
+            )
+            .unwrap();
+        store
+            .update_background_task(
+                &session.id,
+                BackgroundTaskUpdate {
+                    id: "bg-1".into(),
+                    tool_use_id: None,
+                    title: None,
+                    command: None,
+                    status: Some(SubagentStatus::Running),
+                    summary: None,
+                },
+            )
+            .unwrap();
+        let active_after_done = store.active_background_tasks(&session.id).unwrap();
+        assert_eq!(active_after_done.len(), 1);
+        assert_eq!(active_after_done[0].id, "bg-2");
+
+        // Reopening Store transitions surviving active background tasks to Unknown (inactive).
+        drop(store);
+        let reopened = Store::open(&db_path).unwrap();
+        assert!(
+            reopened
+                .active_background_tasks(&session.id)
+                .unwrap()
+                .is_empty()
+        );
+
+        // Starting bg-3 and calling end_subagents settles active background tasks as Stopped.
+        reopened
+            .update_background_task(
+                &session.id,
+                BackgroundTaskUpdate {
+                    id: "bg-3".into(),
+                    tool_use_id: None,
+                    title: Some("Dev server".into()),
+                    command: Some("npm run dev".into()),
+                    status: Some(SubagentStatus::Running),
+                    summary: None,
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            reopened.active_background_tasks(&session.id).unwrap().len(),
+            1
+        );
+        reopened
+            .end_subagents(&session.id, SubagentStatus::Stopped)
+            .unwrap();
+        assert!(
+            reopened
+                .active_background_tasks(&session.id)
+                .unwrap()
+                .is_empty()
+        );
     }
 }

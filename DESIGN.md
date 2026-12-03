@@ -535,6 +535,23 @@ var(--color-border)`) `.activity-well` containers:
     centered in `.composer-context` with `display: inline-flex; align-items:
     center; height: 28px; padding: 0 10px; line-height: 1` and zero vertical
     baseline drift.
+- **Composer Active Task Dock (`ComposerTaskDock.tsx`)**:
+  - Left-aligned inside `.composer-context` (`height: var(--control-height-sm)`
+    `28px`, `border-radius: var(--radius-control)` `8px` — never `999px` pills),
+    rendering `子智能体` and `后台任务` subtle tactile triggers **only** while
+    `running` or `paused` items exist in that category (collapsed by default;
+    zero idle chrome; unconfirmed/disconnected items downgrade to `unknown` and
+    do not claim live activity).
+  - Each trigger displays `<StatusSignal>` (`running` 3-dot emerald pulse or
+    `waiting` amber pause) + label + tabular count (`tabular-nums`) + rotating
+    `13px` chevron.
+  - Clicking a trigger expands a `10px` `<Card className="composer-task-drawer">`
+    (`--color-card`, `--shadow-card`, `34px` header + `1px` hairline-divided
+    rows up to `max-height: 184px`) **directly above** `.composer-context` so the
+    clicked trigger never shifts beneath the cursor, showing live `1s`-ticking
+    elapsed durations (`--font-ui` + `tabular-nums`), raw shell commands in
+    `--font-code`, click-to-open subagent detail navigation, `Escape` focus
+    restoration, and automatic collapse as soon as active tasks finish.
 
 ### Rich WYSIWYG Markdown Composer & Ultra-Compact `@` / `/` Menus
 

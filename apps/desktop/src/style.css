@@ -1036,6 +1036,7 @@ button.recent-notice {
 }
 .composer-wrap {
   --composer-radius: var(--radius-island);
+  position: relative;
   container-type: inline-size;
   container-name: composer;
   padding: var(--space-2) var(--content-gutter) 14px;
@@ -1058,6 +1059,205 @@ button.recent-notice {
   margin: 0;
   font-size: var(--text-sm);
   line-height: 1;
+}
+.composer-task-triggers {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  max-width: 100%;
+  flex-wrap: wrap;
+}
+.composer-context .composer-task-trigger {
+  height: var(--control-height-sm);
+  border-radius: var(--radius-control);
+  padding: 0 8px 0 7.5px;
+  gap: 5px;
+  color: var(--color-text-secondary);
+}
+.composer-context .composer-task-trigger[data-active="true"] {
+  background: var(--color-elevated);
+  border-color: var(--color-border-strong);
+  color: var(--color-text);
+}
+.composer-task-trigger-label {
+  font-weight: 500;
+}
+.composer-task-trigger-count {
+  font-variant-numeric: tabular-nums;
+  color: var(--color-text-muted);
+  font-weight: 500;
+}
+.composer-context
+  .composer-task-trigger[data-active="true"]
+  .composer-task-trigger-count {
+  color: var(--color-text-secondary);
+}
+.composer-task-trigger-chevron {
+  flex-shrink: 0;
+  color: var(--color-text-faint);
+  transition:
+    transform var(--duration-fast) ease,
+    color var(--duration-fast) ease;
+}
+.composer-task-trigger:hover .composer-task-trigger-chevron,
+.composer-task-trigger[data-active="true"] .composer-task-trigger-chevron {
+  color: var(--color-text-muted);
+}
+.composer-task-trigger[aria-expanded="true"] .composer-task-trigger-chevron {
+  transform: rotate(180deg);
+}
+.composer-task-drawer {
+  margin-bottom: 6px;
+  overflow: clip;
+}
+.composer-task-drawer-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+  min-height: 34px;
+  padding: 4px 6px 4px 12px;
+  border-bottom: 1px solid var(--color-border-subtle);
+  font-family: var(--font-ui);
+}
+.composer-task-drawer-heading {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  font-size: var(--text-sm);
+  color: var(--color-text-muted);
+}
+.composer-task-drawer-title {
+  color: var(--color-text);
+  font-weight: 500;
+}
+.composer-task-drawer-count {
+  font-variant-numeric: tabular-nums;
+  color: var(--color-text-muted);
+}
+.composer-task-drawer-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  flex-shrink: 0;
+}
+.composer-task-drawer-list {
+  max-height: 184px;
+  overflow-y: auto;
+}
+.composer-task-item + .composer-task-item {
+  border-top: 1px solid var(--color-border-subtle);
+}
+.composer-task-row {
+  width: 100%;
+  box-sizing: border-box;
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  min-height: 34px;
+  padding: 6px 12px;
+  border: 0;
+  background: transparent;
+  text-align: left;
+  font-family: var(--font-ui);
+  font-size: var(--text-sm);
+  line-height: 1.4;
+  color: var(--color-text);
+}
+.composer-task-row--interactive {
+  cursor: pointer;
+  transition: background var(--duration-fast) ease;
+}
+.composer-task-row--interactive:hover {
+  background: var(--color-hover);
+}
+.composer-task-row--interactive:focus-visible {
+  outline: none;
+  background: var(--color-focus-background);
+  box-shadow: var(--focus-ring-inset);
+}
+.composer-task-row-lead {
+  width: 16px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  color: var(--color-text-muted);
+}
+.composer-task-row-icon {
+  color: var(--color-text-muted);
+}
+.composer-task-row-main {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: flex;
+  align-items: baseline;
+  gap: var(--space-2);
+  overflow: hidden;
+}
+.composer-task-row-title {
+  font-weight: 500;
+  color: var(--color-text);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  flex-shrink: 1;
+  min-width: 0;
+}
+.composer-task-row-meta {
+  font-size: var(--text-xs);
+  color: var(--color-text-muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  flex: 0 1 auto;
+  min-width: 0;
+}
+.composer-task-row-command {
+  font-family: var(--font-code);
+  font-size: var(--text-xs);
+  font-variant-ligatures: none;
+  color: var(--color-text-muted);
+  background: transparent;
+  padding: 0;
+  border: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  flex: 0 1 auto;
+  min-width: 0;
+}
+.composer-task-row-side {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+  margin-left: auto;
+  color: var(--color-text-muted);
+}
+.composer-task-row-duration {
+  font-size: var(--text-sm);
+  font-variant-numeric: tabular-nums;
+  color: var(--color-text-muted);
+}
+.composer-task-row-arrow {
+  color: var(--color-text-faint);
+  transition:
+    color var(--duration-fast) ease,
+    transform var(--duration-fast) ease;
+}
+.composer-task-row--interactive:hover .composer-task-row-arrow {
+  color: var(--color-text-secondary);
+  transform: translateX(1px);
+}
+@media (prefers-reduced-motion: reduce) {
+  .composer-task-trigger-chevron,
+  .composer-task-row--interactive,
+  .composer-task-row-arrow {
+    transition: none;
+  }
 }
 .task-project-picker {
   position: relative;
@@ -5480,6 +5680,27 @@ button.danger-soft:not(:disabled):hover {
   }
 }
 /* One model trigger, with Agent-native effort values in a nested menu. */
+@container composer (max-width: 560px) {
+  .composer-wrap:not(:has(.composer-task-drawer))
+    .composer-context:has(.composer-task-triggers)
+    > :is(.return-latest, .agent-session-opening) {
+    bottom: calc(100% + 6px);
+    z-index: 6;
+  }
+  .composer-wrap:has(.composer-task-drawer) .composer-context {
+    position: static;
+  }
+  .composer-wrap:has(.composer-task-drawer)
+    .composer-context
+    > :is(.return-latest, .agent-session-opening) {
+    bottom: calc(100% - 2px);
+    z-index: 6;
+  }
+  .composer-task-row-meta,
+  .composer-task-row-command {
+    display: none;
+  }
+}
 @container composer (max-width: 480px) {
   .composer {
     padding: 10px 12px;

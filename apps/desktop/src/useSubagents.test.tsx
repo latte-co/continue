@@ -2,7 +2,7 @@
 import { act, cleanup, renderHook } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
 import { useSubagents } from "./useSubagents";
-import type { Subagent } from "./protocol";
+import type { Event, Subagent } from "./protocol";
 const mocks = vi.hoisted(() => ({ request: vi.fn() }));
 vi.mock("./api", () => ({ request: mocks.request, message: String }));
 afterEach(() => {
@@ -203,4 +203,143 @@ it("preserves truncated=true for legacy single-page servers without next_offset 
     "newer-done",
     "older-done",
   ]);
+});
+
+it("tracks server background_tasks, polls while pollWhenActive has live work, and downgrades on disconnect", async () => {
+  vi.useFakeTimers();
+  mocks.request
+    .mockResolvedValueOnce({
+      kind: "subagents",
+      tasks: [],
+      truncated: false,
+      background_tasks: [
+        {
+          id: "bg-1",
+          native_id: "bg-1",
+          tool_use_id: "tool-1",
+          title: "Run tests",
+          command: "cargo test",
+          status: "running",
+          summary: null,
+          started_at: 10,
+          updated_at: 12,
+        },
+      ],
+    })
+    .mockResolvedValueOnce({
+      kind: "subagents",
+      tasks: [],
+      truncated: false,
+      background_tasks: [
+        {
+          id: "bg-1",
+          native_id: "bg-1",
+          tool_use_id: "tool-1",
+          title: "Run tests",
+          command: "cargo test",
+          status: "running",
+          summary: null,
+          started_at: 10,
+          updated_at: 15,
+        },
+      ],
+    })
+    .mockResolvedValue({
+      kind: "subagents",
+      tasks: [],
+      truncated: false,
+      background_tasks: [],
+    });
+
+  const hook = renderHook(
+    ({ connected }) =>
+      useSubagents("local", "s-bg", connected, [], 0, false, undefined, true),
+    { initialProps: { connected: true } },
+  );
+  await act(async () => {});
+  expect(hook.result.current.backgroundTasks).toHaveLength(1);
+  expect(hook.result.current.backgroundTasks?.[0].status).toBe("running");
+
+  // Disconnecting marks unconfirmed running background tasks as unknown
+  hook.rerender({ connected: false });
+  expect(hook.result.current.backgroundTasks?.[0].status).toBe("unknown");
+
+  // Reconnecting resumes active polling until background_tasks becomes empty, then stops
+  hook.rerender({ connected: true });
+  await act(async () => {});
+  expect(hook.result.current.backgroundTasks).toEqual([]);
+  const callsAfterSettled = mocks.request.mock.calls.length;
+  await act(async () => {
+    await vi.advanceTimersByTimeAsync(5_000);
+  });
+  expect(mocks.request).toHaveBeenCalledTimes(callsAfterSettled);
+});
+
+it("falls back to unresolved background-command notices only when legacy servers omit background_tasks", async () => {
+  mocks.request.mockResolvedValue({
+    kind: "subagents",
+    tasks: [],
+    truncated: false,
+  });
+
+  const initialEvents: Event[] = [
+    {
+      seq: 1,
+      session_id: "s-old",
+      at: 1000,
+      event: {
+        kind: "tool",
+        id: "call-1",
+        name: "Bash",
+        input: {
+          command: "python3 -m http.server",
+          description: "启动测试服务",
+        },
+      },
+    },
+    {
+      seq: 2,
+      session_id: "s-old",
+      at: 1100,
+      event: {
+        kind: "notice",
+        text: "命令已转入后台继续运行，结果待确认（工具 ID：call-1，进程 ID：9021）",
+      },
+    },
+  ];
+  const hook = renderHook(
+    ({ events }: { events: Event[] }) =>
+      useSubagents("ssh-legacy", "s-old", true, events),
+    {
+      initialProps: { events: initialEvents },
+    },
+  );
+  await act(async () => {});
+  expect(hook.result.current.backgroundTasks).toHaveLength(1);
+  expect(hook.result.current.backgroundTasks?.[0]).toMatchObject({
+    id: "call-1",
+    title: "启动测试服务",
+    command: "python3 -m http.server",
+    status: "running",
+  });
+
+  // Once ToolResult arrives, legacy fallback clears the active task
+  hook.rerender({
+    events: [
+      ...initialEvents,
+      {
+        seq: 3,
+        session_id: "s-old",
+        at: 2000,
+        event: {
+          kind: "tool_result",
+          id: "call-1",
+          content: "done",
+          is_error: false,
+        },
+      },
+    ],
+  });
+  await act(async () => {});
+  expect(hook.result.current.backgroundTasks).toEqual([]);
 });

@@ -32,10 +32,17 @@ import type {
   Effort,
   Event,
   Session,
+  Subagent,
   TurnChanges,
 } from "./protocol";
 import type { Host } from "./api";
 import type { HostedProject } from "./projectCatalog";
+import type { SubagentsState } from "./useSubagents";
+import {
+  ComposerTaskDrawer,
+  ComposerTaskTriggers,
+  useComposerTaskDock,
+} from "./ComposerTaskDock";
 import {
   Composer,
   composerReferenceScope,
@@ -77,6 +84,8 @@ interface Props {
   openBlockingSideChat?: (sideId: string) => void | Promise<void>;
   quoteInSideChat?: (text: string) => void;
   focusRequest?: number;
+  subagents?: SubagentsState;
+  openSubagent?: (task: Subagent) => void;
   openSubagents?: () => void;
   openTurnChanges?: (changes: TurnChanges, path?: string) => void;
   openFile?: (path: string) => void;
@@ -132,6 +141,8 @@ const FOLLOW_THRESHOLD = 90;
 export function Conversation({
   composerPrediction,
   captureQueuedPredictionRetirement,
+  subagents,
+  openSubagent,
   openSubagents,
   openSideChat,
   openBlockingSideChat,
@@ -762,6 +773,11 @@ export function Conversation({
     }
   }
   const hostName = hosts.find((host) => host.id === hostId)?.name ?? "主机";
+  const taskDock = useComposerTaskDock(
+    draftKey,
+    session ? subagents : undefined,
+    settingsOpen,
+  );
   useStatusIssues([
     {
       id: `connection:${hostId}`,
@@ -1196,7 +1212,15 @@ export function Conversation({
         )}
       </div>
       <div className="composer-wrap">
+        {session && (
+          <ComposerTaskDrawer
+            dock={taskDock}
+            onOpenSubagents={openSubagents}
+            onOpenSubagent={openSubagent}
+          />
+        )}
         <div className="composer-context">
+          {session && <ComposerTaskTriggers dock={taskDock} />}
           {!connected && (connecting || !connectionError) && text.trim() && (
             <WorkingStatus label="正在准备…" animated />
           )}

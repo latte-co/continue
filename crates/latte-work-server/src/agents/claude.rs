@@ -4,7 +4,8 @@ use super::{Action, AgentAdapter, AgentCommand, Input};
 use crate::providers::LaunchConfig;
 use anyhow::{Context, Result, bail};
 use latte_work_protocol::{
-    ContextUsage, EventKind, ExecutionPhase, SubagentStatus, SubagentUpdate, TurnUsage,
+    BackgroundTaskUpdate, ContextUsage, EventKind, ExecutionPhase, SubagentStatus, SubagentUpdate,
+    TurnUsage,
 };
 use serde_json::{Value, json};
 
@@ -284,6 +285,8 @@ pub struct Claude {
     skill_loads: HashSet<String>,
     tasks: HashSet<String>,
     agent_tasks: HashMap<String, Option<String>>,
+    background_tasks: HashMap<String, Option<String>>,
+    background_tools: HashMap<String, (String, Option<String>)>,
     foreground_agents: HashSet<String>,
     session_state: Option<String>,
     delegated: bool,
@@ -1372,6 +1375,36 @@ impl Claude {
                     }
                     self.agent_tasks.insert(id.into(), tool.clone());
                     output.push(subagent_action(id, tool, &m, Some(SubagentStatus::Running)));
+                } else {
+                    if self.background_tasks.len() >= 256
+                        && !self.background_tasks.contains_key(id)
+                        && let Some(old) = self
+                            .background_tasks
+                            .keys()
+                            .find(|key| !self.tasks.contains(*key))
+                            .cloned()
+                    {
+                        self.background_tasks.remove(&old);
+                    }
+                    let (tool_title, tool_cmd) = tool
+                        .as_deref()
+                        .and_then(|tool_id| self.background_tools.remove(tool_id))
+                        .unwrap_or((String::new(), None));
+                    let title = bounded_field(&m, "description", 512)
+                        .or_else(|| bounded_field(&m, "title", 512))
+                        .or_else(|| (!tool_title.is_empty()).then_some(tool_title));
+                    let command = bounded_field(&m, "command", 512).or(tool_cmd);
+                    if self.background_tasks.len() < 256 || self.background_tasks.contains_key(id) {
+                        self.background_tasks.insert(id.into(), tool.clone());
+                        output.push(Action::BackgroundTask(BackgroundTaskUpdate {
+                            id: id.into(),
+                            tool_use_id: tool,
+                            title,
+                            command,
+                            status: Some(SubagentStatus::Running),
+                            summary: None,
+                        }));
+                    }
                 }
             }
             "system"
@@ -1405,12 +1438,28 @@ impl Claude {
                         update.title = None;
                     }
                     output.push(action);
+                } else if let Some(tool) = self.background_tasks.get(id).cloned() {
+                    let title = if m["subtype"] == "task_progress" {
+                        None
+                    } else {
+                        bounded_field(fields, "description", 512)
+                            .or_else(|| bounded_field(fields, "title", 512))
+                    };
+                    output.push(Action::BackgroundTask(BackgroundTaskUpdate {
+                        id: id.into(),
+                        tool_use_id: tool,
+                        title,
+                        command: bounded_field(fields, "command", 512),
+                        status,
+                        summary: bounded_field(fields, "summary", 2048),
+                    }));
                 }
                 if matches!(
                     raw_status,
                     Some("completed" | "failed" | "stopped" | "killed")
                 ) {
                     self.tasks.remove(id);
+                    self.background_tasks.remove(id);
                 }
             }
             "system" if m["subtype"] == "compact_boundary" => {
@@ -1609,6 +1658,24 @@ impl Claude {
                                             Some(SubagentStatus::Running),
                                         ));
                                     }
+                                } else if m["parent_tool_use_id"].is_null()
+                                    && ((block["name"] == "Bash"
+                                        && block["input"]["run_in_background"] == true)
+                                        || block["name"] == "Monitor")
+                                    && let Some(tool_id) = block["id"]
+                                        .as_str()
+                                        .filter(|id| !id.is_empty() && id.len() <= 256)
+                                {
+                                    if self.background_tools.len() >= 256
+                                        && !self.background_tools.contains_key(tool_id)
+                                    {
+                                        self.background_tools.clear();
+                                    }
+                                    let cmd = bounded_field(&block["input"], "command", 512);
+                                    let title = bounded_field(&block["input"], "description", 512)
+                                        .or_else(|| cmd.clone())
+                                        .unwrap_or_else(|| "后台命令".into());
+                                    self.background_tools.insert(tool_id.into(), (title, cmd));
                                 }
                                 output.push(Action::Event(EventKind::Tool {
                                     id: block["id"].as_str().unwrap_or_default().into(),
@@ -3538,9 +3605,26 @@ mod tests {
         let summary = agent.decode(json!({"type":"system","subtype":"task_notification","task_id":"native-child","status":"stopped","summary":"已停止"})).unwrap();
         assert!(summary.iter().any(|action| matches!(action, Action::Event(EventKind::Subagent { update }) if update.summary.as_deref() == Some("已停止"))));
         let shell = agent.decode(json!({"type":"system","subtype":"task_started","task_id":"shell","task_type":"local_bash"})).unwrap();
-        assert!(shell.is_empty());
-        assert!(agent.decode(json!({"type":"system","subtype":"task_progress","task_id":"shell","description":"shell progress"})).unwrap().is_empty());
-        agent.decode(json!({"type":"system","subtype":"task_updated","task_id":"shell","patch":{"status":"completed"}})).unwrap();
+        assert!(matches!(
+            &shell[..],
+            [Action::BackgroundTask(update)]
+                if update.id == "shell" && update.status == Some(SubagentStatus::Running)
+        ));
+        let shell_progress = agent
+            .decode(json!({"type":"system","subtype":"task_progress","task_id":"shell","description":"shell progress"}))
+            .unwrap();
+        assert!(matches!(
+            &shell_progress[..],
+            [Action::BackgroundTask(update)] if update.id == "shell" && update.title.is_none()
+        ));
+        let shell_done = agent
+            .decode(json!({"type":"system","subtype":"task_updated","task_id":"shell","patch":{"status":"completed"}}))
+            .unwrap();
+        assert!(matches!(
+            &shell_done[..],
+            [Action::BackgroundTask(update)]
+                if update.id == "shell" && update.status == Some(SubagentStatus::Completed)
+        ));
         assert!(agent.tasks.is_empty());
         agent.decode(json!({"type":"assistant","message":{"content":[{"type":"tool_use","id":"foreground","name":"Task","input":{"description":"前台"}}]}})).unwrap();
         let done = agent.decode(json!({"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"foreground","content":"完成","is_error":false}]}})).unwrap();

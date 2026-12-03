@@ -1250,6 +1250,12 @@ impl TurnState {
                         }
                     }
                 }
+                Action::BackgroundTask(mut update) => {
+                    update.title = update.title.map(|text| config.redact(&text));
+                    update.command = update.command.map(|text| config.redact(&text));
+                    update.summary = update.summary.map(|text| config.redact(&text));
+                    db(database, |s| s.update_background_task(session_id, update))?;
+                }
                 Action::SubagentEvent { tool_use_id, event } => {
                     self.event(database, session_id, &tool_use_id, event)?;
                 }

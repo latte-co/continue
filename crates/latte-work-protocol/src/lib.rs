@@ -207,6 +207,31 @@ pub struct Subagent {
     pub updated_at: f64,
 }
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
+pub struct BackgroundTaskUpdate {
+    pub id: String,
+    pub tool_use_id: Option<String>,
+    pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub command: Option<String>,
+    pub status: Option<SubagentStatus>,
+    pub summary: Option<String>,
+}
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+pub struct BackgroundTask {
+    pub id: String,
+    pub native_id: String,
+    pub tool_use_id: Option<String>,
+    pub title: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub command: Option<String>,
+    pub status: SubagentStatus,
+    pub summary: Option<String>,
+    pub started_at: Option<f64>,
+    pub updated_at: f64,
+}
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum EventKind {
     TurnChanges {
@@ -1285,6 +1310,9 @@ pub enum Response {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[ts(optional)]
         next_offset: Option<usize>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        background_tasks: Option<Vec<BackgroundTask>>,
     },
     SubagentTranscript {
         events: Vec<Event>,

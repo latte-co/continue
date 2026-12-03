@@ -4223,6 +4223,7 @@ async fn failed_close_promotion_rolls_back_admission_and_allows_clean_retry_acro
         tasks: p1,
         truncated: t1,
         next_offset: next1,
+        ..
     } = ask(
         &mut client,
         Request::Subagents {
@@ -4258,6 +4259,7 @@ async fn failed_close_promotion_rolls_back_admission_and_allows_clean_retry_acro
         tasks: p2,
         truncated: t2,
         next_offset: next2,
+        ..
     } = ask(
         &mut client,
         Request::Subagents {
@@ -6317,7 +6319,7 @@ async fn subagents_native_commands_snapshot_reconnect_and_close_share_one_protoc
     )
     .await;
     assert!(
-        matches!(snapshot, Response::Subagents {tasks, truncated:false, next_offset: None} if tasks.len()==1 && tasks[0].status == SubagentStatus::Running && tasks[0].native_id == "native-child" && tasks[0].last_tool.as_deref()==Some("Read") && tasks[0].agent_type.as_deref()==Some("Explore"))
+        matches!(snapshot, Response::Subagents {tasks, truncated:false, next_offset: None, ..} if tasks.len()==1 && tasks[0].status == SubagentStatus::Running && tasks[0].native_id == "native-child" && tasks[0].last_tool.as_deref()==Some("Read") && tasks[0].agent_type.as_deref()==Some("Explore"))
     );
     drop(client);
     let mut client = host.client().await;
@@ -6348,6 +6350,50 @@ async fn subagents_native_commands_snapshot_reconnect_and_close_share_one_protoc
     assert!(
         matches!(ask(&mut client, Request::Subagents {session_id:id, offset: None}).await, Response::Subagents {tasks,..} if tasks.iter().all(|task| !task.status.active()) && tasks.iter().any(|task| task.native_id=="bg-task" && task.status==SubagentStatus::Stopped))
     );
+
+    let bg_session = session(&mut client, folder.path()).await;
+    send(&mut client, &bg_session, "bg-bash", "background-detached").await;
+    wait(&mut client, &bg_session, Status::Completed).await;
+    assert!(matches!(
+        ask(
+            &mut client,
+            Request::Subagents {
+                session_id: bg_session.clone(),
+                offset: None,
+            },
+        )
+        .await,
+        Response::Subagents {
+            tasks,
+            background_tasks: Some(bg_tasks),
+            ..
+        } if tasks.is_empty()
+            && bg_tasks.len() == 1
+            && bg_tasks[0].native_id == "bg-task"
+            && bg_tasks[0].status == SubagentStatus::Running
+    ));
+    ask(
+        &mut client,
+        Request::CloseAgentSession {
+            session_id: bg_session.clone(),
+            only_if_idle: Some(false),
+        },
+    )
+    .await;
+    assert!(matches!(
+        ask(
+            &mut client,
+            Request::Subagents {
+                session_id: bg_session,
+                offset: None,
+            },
+        )
+        .await,
+        Response::Subagents {
+            background_tasks: Some(bg_tasks),
+            ..
+        } if bg_tasks.is_empty()
+    ));
 }
 
 #[tokio::test]
