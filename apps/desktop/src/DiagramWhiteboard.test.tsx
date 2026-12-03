@@ -227,10 +227,10 @@ describe("DiagramWhiteboard in MessageContent", () => {
     expect(container.querySelector("pre")?.hidden).toBe(true);
     expect(annotationRange(container, annotation)?.toString()).toBe(quote);
 
-    // Open fullscreen preview modal and close with Escape
+    // Open fullscreen preview modal and verify it omits base 460px `.modal` class, then close with Escape
     fireEvent.click(screen.getByRole("button", { name: "全屏预览画板" }));
     const dialog = screen.getByRole("dialog", { name: "架构画板全屏预览" });
-    expect(dialog).toBeTruthy();
+    expect(dialog.className).toBe("diagram-fullscreen-dialog");
     fireEvent.keyDown(dialog, { key: "Escape" });
     expect(
       screen.queryByRole("dialog", { name: "架构画板全屏预览" }),

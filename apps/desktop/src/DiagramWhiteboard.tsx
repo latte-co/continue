@@ -589,7 +589,7 @@ export function DiagramWhiteboard({
             }}
           >
             <Modal
-              className="modal diagram-fullscreen-dialog"
+              className="diagram-fullscreen-dialog"
               aria-label={`${titleLabel}全屏预览`}
               onKeyDown={(e) => {
                 if (e.defaultPrevented || e.altKey || e.ctrlKey || e.metaKey) {

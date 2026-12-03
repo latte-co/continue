@@ -2967,11 +2967,13 @@ button.user-inline-reference:focus-visible {
 .diagram-modal-backdrop {
   padding: 24px;
 }
-.diagram-fullscreen-dialog {
+.diagram-fullscreen-dialog,
+.modal.diagram-fullscreen-dialog {
+  position: relative;
   display: flex;
   flex-direction: column;
-  width: min(1280px, calc(100vw - 48px));
-  height: min(860px, calc(100vh - 48px));
+  width: min(1680px, calc(100vw - 48px));
+  height: min(980px, calc(100dvh - 48px));
   max-width: none;
   max-height: none;
   padding: 0;
