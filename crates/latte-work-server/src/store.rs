@@ -131,10 +131,105 @@ struct PayloadCache {
 /// Cached stream payloads are bounded in total, so slicing stays cheap without
 /// pinning unbounded memory.
 const CACHE_BYTES: usize = 64 * 1024 * 1024;
+const SUBAGENT_CURSOR_POS_BITS: u32 = 20;
+const SUBAGENT_CURSOR_POS_MASK: usize = (1usize << SUBAGENT_CURSOR_POS_BITS) - 1;
+const SUBAGENT_CURSOR_ID_MASK: u32 = 0x7FF;
+const MAX_SUBAGENT_SNAPSHOTS: usize = 128;
+const MAX_UNCLAIMED_SUBAGENT_SNAPSHOTS_PER_SESSION: usize = 4;
+
+struct SubagentPageSnapshot {
+    id: u32,
+    session_id: String,
+    claimed: bool,
+    rowids: std::sync::Arc<[i64]>,
+}
+
+#[derive(Default)]
+struct SubagentPageCache {
+    next_id: u32,
+    entries: std::collections::VecDeque<SubagentPageSnapshot>,
+}
+
+impl SubagentPageCache {
+    fn insert(
+        &mut self,
+        session_id: &str,
+        rowids: std::sync::Arc<[i64]>,
+        min_id_after: u32,
+    ) -> u32 {
+        let unclaimed = self
+            .entries
+            .iter()
+            .filter(|entry| !entry.claimed && entry.session_id == session_id)
+            .count();
+        if unclaimed >= MAX_UNCLAIMED_SUBAGENT_SNAPSHOTS_PER_SESSION
+            && let Some(idx) = self
+                .entries
+                .iter()
+                .position(|entry| !entry.claimed && entry.session_id == session_id)
+        {
+            self.entries.remove(idx);
+        }
+        while self.entries.len() >= MAX_SUBAGENT_SNAPSHOTS {
+            if let Some(idx) = self.entries.iter().position(|entry| !entry.claimed) {
+                self.entries.remove(idx);
+            } else {
+                self.entries.pop_front();
+            }
+        }
+        let base = if min_id_after > self.next_id && min_id_after < SUBAGENT_CURSOR_ID_MASK {
+            min_id_after
+        } else {
+            self.next_id
+        };
+        let mut candidate = (base & SUBAGENT_CURSOR_ID_MASK) + 1;
+        for _ in 0..=SUBAGENT_CURSOR_ID_MASK {
+            if candidate == 0 || candidate > SUBAGENT_CURSOR_ID_MASK {
+                candidate = 1;
+            }
+            if !self.entries.iter().any(|entry| entry.id == candidate) {
+                break;
+            }
+            candidate = (candidate & SUBAGENT_CURSOR_ID_MASK) + 1;
+        }
+        self.next_id = candidate;
+        self.entries.push_back(SubagentPageSnapshot {
+            id: candidate,
+            session_id: session_id.to_owned(),
+            claimed: false,
+            rowids,
+        });
+        candidate
+    }
+
+    fn claim(&mut self, id: u32, session_id: &str) -> Option<std::sync::Arc<[i64]>> {
+        let idx = self
+            .entries
+            .iter()
+            .position(|entry| entry.id == id && entry.session_id == session_id)?;
+        let mut entry = self.entries.remove(idx)?;
+        entry.claimed = true;
+        let rowids = std::sync::Arc::clone(&entry.rowids);
+        self.entries.push_back(entry);
+        Some(rowids)
+    }
+
+    fn remove(&mut self, id: u32, session_id: &str) {
+        if let Some(idx) = self
+            .entries
+            .iter()
+            .position(|entry| entry.id == id && entry.session_id == session_id)
+        {
+            self.entries.remove(idx);
+        }
+    }
+}
+
 pub struct Store {
     pub(crate) db: Connection,
     pub(crate) snapshot_dir: std::path::PathBuf,
     content_cache: std::cell::RefCell<PayloadCache>,
+    subagent_pages: std::cell::RefCell<SubagentPageCache>,
 }
 pub fn now() -> f64 {
     SystemTime::now()
@@ -294,6 +389,7 @@ impl Store {
             db,
             snapshot_dir,
             content_cache: std::cell::RefCell::default(),
+            subagent_pages: std::cell::RefCell::default(),
         };
         let forwarded = store
             .db
@@ -1151,34 +1247,86 @@ impl Store {
     ) -> Result<(Vec<Subagent>, Option<usize>)> {
         const PAGE_LIMIT: usize = 512;
         const PAGE_WIRE_BUDGET: usize = latte_work_protocol::MAX_FRAME / 2;
-        let mut stmt = self.db.prepare_cached(
-            "SELECT rowid, data FROM subagents WHERE session_id=?1 AND rowid>?2 ORDER BY rowid ASC LIMIT ?3",
-        )?;
-        let limit = i64::try_from(PAGE_LIMIT + 1).unwrap_or(513);
-        let after_rowid = i64::try_from(offset).unwrap_or(i64::MAX);
-        let rows = stmt.query_map(params![id, after_rowid, limit], |row| {
-            Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
-        })?;
+        const SNAPSHOT_CAP: i64 = SUBAGENT_CURSOR_POS_MASK as i64;
+
+        let req_snapshot_id = u32::try_from(offset >> SUBAGENT_CURSOR_POS_BITS).unwrap_or(0);
+        let start_pos = if req_snapshot_id > 0 {
+            offset & SUBAGENT_CURSOR_POS_MASK
+        } else {
+            offset
+        };
+
+        let cached_snapshot = if offset > 0 && req_snapshot_id > 0 {
+            self.subagent_pages
+                .borrow_mut()
+                .claim(req_snapshot_id, id)
+                .map(|rowids| (req_snapshot_id, rowids))
+        } else {
+            None
+        };
+
+        let (existing_id, rowids): (Option<u32>, std::sync::Arc<[i64]>) = if let Some((
+            snap_id,
+            rowids,
+        )) = cached_snapshot
+        {
+            (Some(snap_id), rowids)
+        } else {
+            let mut order_stmt = self.db.prepare_cached(
+                    "SELECT rowid FROM subagents WHERE session_id=?1 ORDER BY active DESC, at DESC, rowid DESC LIMIT ?2",
+                )?;
+            let fetched = order_stmt
+                .query_map(params![id, SNAPSHOT_CAP], |row| row.get::<_, i64>(0))?
+                .collect::<rusqlite::Result<Vec<i64>>>()?;
+            (None, std::sync::Arc::from(fetched))
+        };
+
+        let mut row_stmt = self
+            .db
+            .prepare_cached("SELECT data FROM subagents WHERE session_id=?1 AND rowid=?2")?;
         let mut tasks = Vec::new();
         let mut wire_bytes = 0usize;
-        let mut last_rowid = after_rowid;
+        let slice = rowids.get(start_pos..).unwrap_or(&[]);
+        let mut next_pos = rowids.len();
         let mut has_more = false;
-        for row in rows {
-            let (rowid, raw) = row?;
+
+        for (idx, &rowid) in slice.iter().enumerate() {
+            let Some(raw) = row_stmt
+                .query_row(params![id, rowid], |row| row.get::<_, String>(0))
+                .optional()?
+            else {
+                continue;
+            };
             let item_bytes = raw.len().saturating_add(2);
             if tasks.len() >= PAGE_LIMIT
                 || (!tasks.is_empty() && wire_bytes.saturating_add(item_bytes) > PAGE_WIRE_BUDGET)
             {
                 has_more = true;
+                next_pos = start_pos.saturating_add(idx);
                 break;
             }
             wire_bytes = wire_bytes.saturating_add(item_bytes);
-            last_rowid = rowid;
             tasks.push(serde_json::from_str::<Subagent>(&raw)?);
         }
-        let next_offset = if has_more {
-            Some(usize::try_from(last_rowid).unwrap_or(usize::MAX))
+
+        let next_offset = if has_more && next_pos <= SUBAGENT_CURSOR_POS_MASK {
+            let snap_id = match existing_id {
+                Some(snap_id) => snap_id,
+                None => self
+                    .subagent_pages
+                    .borrow_mut()
+                    .insert(id, rowids, req_snapshot_id),
+            };
+            let encoded = ((snap_id as usize) << SUBAGENT_CURSOR_POS_BITS) | next_pos;
+            if encoded > offset {
+                Some(encoded)
+            } else {
+                None
+            }
         } else {
+            if let Some(snap_id) = existing_id {
+                self.subagent_pages.borrow_mut().remove(snap_id, id);
+            }
             None
         };
         Ok((tasks, next_offset))
@@ -4907,26 +5055,17 @@ mod tests {
                 )
                 .unwrap();
         }
-        let (first_page, next_offset) = store.subagents_page(&session.id, 0).unwrap();
-        assert_eq!(first_page.len(), 512);
-        let cursor = next_offset.expect("more than 512 subagents must return a rowid cursor");
-        assert!(cursor > 0);
-        let page_response = latte_work_protocol::Response::Subagents {
-            tasks: first_page.clone(),
-            truncated: next_offset.is_some(),
-            next_offset,
-        };
-        assert!(serde_json::to_vec(&page_response).unwrap().len() < latte_work_protocol::MAX_FRAME);
-        // Mutating the tail item to Running between pages must not cause it to be skipped.
+        // 602nd item is Running after >512 Completed items: Page 1 must place active items first
+        // so legacy single-page clients still see the only running subagent.
         store
             .event(
                 &session.id,
                 EventKind::Subagent {
                     update: SubagentUpdate {
                         agent_type: None,
-                        id: "child-599".into(),
+                        id: "child-running".into(),
                         tool_use_id: None,
-                        title: Some("promoted".into()),
+                        title: Some("active worker".into()),
                         status: Some(SubagentStatus::Running),
                         summary: None,
                         last_tool: None,
@@ -4934,18 +5073,52 @@ mod tests {
                 },
             )
             .unwrap();
+        let (first_page, next_offset) = store.subagents_page(&session.id, 0).unwrap();
+        assert_eq!(first_page.len(), 512);
+        assert_eq!(first_page[0].native_id, "child-running");
+        assert_eq!(first_page[0].status, SubagentStatus::Running);
+        let cursor = next_offset.expect("more than 512 subagents must return a snapshot cursor");
+        assert!(cursor > 0);
+        let page_response = latte_work_protocol::Response::Subagents {
+            tasks: first_page.clone(),
+            truncated: next_offset.is_some(),
+            next_offset,
+        };
+        assert!(serde_json::to_vec(&page_response).unwrap().len() < latte_work_protocol::MAX_FRAME);
+        // Updating a Page-2 item (`child-0`, among the oldest completed items) between pages so its
+        // live sort order jumps to Page 1 must neither duplicate Page-1 items nor skip `child-0`.
+        store
+            .event(
+                &session.id,
+                EventKind::Subagent {
+                    update: SubagentUpdate {
+                        agent_type: None,
+                        id: "child-0".into(),
+                        tool_use_id: None,
+                        title: Some("promoted".into()),
+                        status: None,
+                        summary: Some("updated between pages".into()),
+                        last_tool: None,
+                    },
+                },
+            )
+            .unwrap();
         let (second_page, end_offset) = store.subagents_page(&session.id, cursor).unwrap();
-        assert_eq!(second_page.len(), 89);
+        assert_eq!(second_page.len(), 90);
         assert_eq!(end_offset, None);
         let unique_ids: std::collections::HashSet<_> = first_page
             .iter()
             .chain(second_page.iter())
             .map(|item| item.id.as_str())
             .collect();
-        assert_eq!(unique_ids.len(), 601);
-        assert!(unique_ids.contains("child-599"));
+        assert_eq!(unique_ids.len(), 602);
+        assert!(
+            second_page
+                .iter()
+                .any(|item| item.native_id == "child-0" && item.title == "promoted")
+        );
         let (tasks, truncated) = store.subagents(&session.id).unwrap();
-        assert_eq!(tasks.len(), 601);
+        assert_eq!(tasks.len(), 602);
         assert!(!truncated);
     }
 

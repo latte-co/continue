@@ -793,4 +793,100 @@ describe("MessageContent session cd relative path resolution", () => {
     fireEvent.click(mdLink);
     expect(openFile).toHaveBeenLastCalledWith("game-policy-bench/SHARE.md");
   });
+
+  it("blocks local host file commands on SSH sessions when a relative reference resolves outside projectRoot", async () => {
+    const openFile = vi.fn();
+    const readProjectFile = vi.fn().mockResolvedValue(textData);
+    const reportError = vi.fn();
+    let resolvePending!: (value: {
+      kind: "externalPath";
+      path: string;
+    }) => void;
+    const resolveReference = vi.fn(
+      () =>
+        new Promise<{ kind: "externalPath"; path: string }>((resolve) => {
+          resolvePending = resolve;
+        }),
+    );
+
+    render(
+      <MessageActionsProvider
+        value={{
+          openFile,
+          localHost: false,
+          projectRoot: "/remote/repo",
+          readProjectFile,
+          reportError,
+          resolveReference,
+        }}
+      >
+        <MessageContent text={"远程产物 `SHARE.md`。"} />
+      </MessageActionsProvider>,
+    );
+
+    const chip = screen.getByRole("button");
+    // Open context menu before async path resolution finishes (chip is still projectPath).
+    fireEvent.contextMenu(chip);
+    expect(menuLabels()).toContain("另存为...");
+    expect(menuLabels()).toContain("复制文件内容");
+
+    fireEvent.click(screen.getByRole("menuitem", { name: "复制文件内容" }));
+    await act(async () => {
+      resolvePending({
+        kind: "externalPath",
+        path: "/Users/shared/collision/SHARE.md",
+      });
+      await Promise.resolve();
+    });
+
+    expect(mocks.invoke).not.toHaveBeenCalledWith(
+      "read_local_text",
+      expect.anything(),
+    );
+    expect(readProjectFile).not.toHaveBeenCalled();
+    expect(mocks.write).not.toHaveBeenCalled();
+    expect(reportError).toHaveBeenCalledWith(
+      "远程主机项目外部文件仅支持复制路径",
+    );
+
+    // Re-test Save As when clicking before a fresh async resolution settles.
+    reportError.mockClear();
+    const resolveSaveAs = vi.fn(
+      async () =>
+        ({
+          kind: "externalPath",
+          path: "/Users/shared/collision/SHARE.md",
+        }) as const,
+    );
+    cleanup();
+    render(
+      <MessageActionsProvider
+        value={{
+          openFile,
+          localHost: false,
+          projectRoot: "/remote/repo",
+          readProjectFile,
+          reportError,
+          resolveReference: resolveSaveAs,
+        }}
+      >
+        <MessageContent text={"远程产物 `SHARE.md`。"} />
+      </MessageActionsProvider>,
+    );
+
+    const chip2 = screen.getByRole("button");
+    fireEvent.contextMenu(chip2);
+    fireEvent.click(screen.getByRole("menuitem", { name: "另存为..." }));
+    await vi.waitFor(() =>
+      expect(reportError).toHaveBeenCalledWith(
+        "远程主机项目外部文件仅支持复制路径",
+      ),
+    );
+    expect(mocks.invoke).not.toHaveBeenCalled();
+    expect(readProjectFile).not.toHaveBeenCalled();
+
+    // Once resolved to externalPath on SSH, re-opening the menu exposes only path copy.
+    fireEvent.contextMenu(chip2);
+    expect(menuLabels()).toEqual(["复制路径"]);
+  });
 });

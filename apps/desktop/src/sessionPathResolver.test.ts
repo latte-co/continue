@@ -417,4 +417,267 @@ describe("sessionPathResolver", () => {
       ),
     ).resolves.toEqual({ kind: "projectPath", path: "README.md" });
   });
+
+  it("keeps historical turn link targets immutable after later turns read subdirectory files", async () => {
+    const turn1Events = makeEvents(
+      "s1",
+      { kind: "user", request_id: "r1", text: "看根目录文档" },
+      { kind: "text", text: "请先看 `README.md`。" },
+    );
+    const probeDir = mockFilesystem({
+      "": { "README.md": "file", site: "dir" },
+      site: { "README.md": "file" },
+    });
+
+    const resolverAtTurn1 = createSessionPathResolver({
+      index: buildSessionPathIndex(turn1Events, "/repo"),
+      probeDir,
+    });
+    expect(
+      await resolverAtTurn1.resolve(
+        { kind: "projectPath", path: "README.md" },
+        "s1:1",
+      ),
+    ).toEqual({ kind: "projectPath", path: "README.md" });
+
+    // Turn 2 (`s1:3`) reads `site/README.md` and enters `site`.
+    const afterTurn2Events: Event[] = [
+      ...turn1Events,
+      {
+        seq: 3,
+        session_id: "s1",
+        at: 3000,
+        event: { kind: "user", request_id: "r2", text: "现在看站点文档" },
+      },
+      {
+        seq: 4,
+        session_id: "s1",
+        at: 4000,
+        event: {
+          kind: "tool",
+          id: "read-site",
+          name: "Read",
+          input: { file_path: "/repo/site/README.md" },
+        },
+      },
+      {
+        seq: 5,
+        session_id: "s1",
+        at: 5000,
+        event: {
+          kind: "tool_result",
+          id: "read-site",
+          content: "# Site",
+          is_error: false,
+        },
+      },
+      {
+        seq: 6,
+        session_id: "s1",
+        at: 6000,
+        event: { kind: "text", text: "站点说明在 `README.md`。" },
+      },
+    ];
+
+    const resolverAfterTurn2 = createSessionPathResolver({
+      index: buildSessionPathIndex(afterTurn2Events, "/repo"),
+      probeDir,
+    });
+
+    // Historical Turn 1 (`s1:1`) MUST still resolve `README.md` to root `README.md`.
+    expect(
+      resolverAfterTurn2.resolveSync(
+        { kind: "projectPath", path: "README.md" },
+        "s1:1",
+      ),
+    ).toEqual({ kind: "projectPath", path: "README.md" });
+    expect(
+      await resolverAfterTurn2.resolve(
+        { kind: "projectPath", path: "README.md" },
+        "s1:1",
+      ),
+    ).toEqual({ kind: "projectPath", path: "README.md" });
+
+    // Also verify async candidate path when Turn 1 passively observed `site/README.md`
+    // in Glob output (activeInTurn=false, untouched) before Turn 2 read `site/README.md`.
+    const observedTurn1Events = makeEvents(
+      "s2",
+      { kind: "user", request_id: "r1", text: "列出文档" },
+      {
+        kind: "tool",
+        id: "g1",
+        name: "Glob",
+        input: { pattern: "**/README.md" },
+      },
+      {
+        kind: "tool_result",
+        id: "g1",
+        content: "/repo/README.md\n/repo/site/README.md\n",
+        is_error: false,
+      },
+      { kind: "text", text: "主入口见 `README.md`。" },
+      { kind: "user", request_id: "r2", text: "读取站点说明" },
+      {
+        kind: "tool",
+        id: "r-site",
+        name: "Read",
+        input: { file_path: "/repo/site/README.md" },
+      },
+      {
+        kind: "tool_result",
+        id: "r-site",
+        content: "# Site",
+        is_error: false,
+      },
+    );
+    const observedResolver = createSessionPathResolver({
+      index: buildSessionPathIndex(observedTurn1Events, "/repo"),
+      probeDir,
+    });
+    expect(
+      await observedResolver.resolve(
+        { kind: "projectPath", path: "README.md" },
+        "s2:1",
+      ),
+    ).toEqual({ kind: "projectPath", path: "README.md" });
+    expect(
+      await observedResolver.resolve(
+        { kind: "projectPath", path: "README.md" },
+        "s2:5",
+      ),
+    ).toEqual({ kind: "projectPath", path: "site/README.md" });
+
+    // Turn 2 (`s1:3`) resolves its own `README.md` to `site/README.md`.
+    expect(
+      resolverAfterTurn2.resolveSync(
+        { kind: "projectPath", path: "README.md" },
+        "s1:3",
+      ),
+    ).toEqual({ kind: "projectPath", path: "site/README.md" });
+    expect(
+      await resolverAfterTurn2.resolve(
+        { kind: "projectPath", path: "README.md" },
+        "s1:3",
+      ),
+    ).toEqual({ kind: "projectPath", path: "site/README.md" });
+  });
+
+  it("honors explicit projectRoot cwd on shell commands over earlier cd subdirectories", async () => {
+    const events = makeEvents(
+      "s1",
+      // Turn 1 (`s1:1`): `cd site` and edits `site/README.md`
+      { kind: "user", request_id: "r1", text: "进入 site" },
+      {
+        kind: "tool",
+        id: "t1",
+        name: "Bash",
+        input: { command: "cd site && ls" },
+      },
+      {
+        kind: "tool_result",
+        id: "t1",
+        content: "README.md\n",
+        is_error: false,
+      },
+      {
+        kind: "tool",
+        id: "t2",
+        name: "Edit",
+        input: { file_path: "README.md" },
+      },
+      { kind: "tool_result", id: "t2", content: "edited", is_error: false },
+      // Turn 2 (`s1:6`): runs `cat README.md` with explicit `cwd: "/repo"`
+      { kind: "user", request_id: "r2", text: "回到根目录看 README" },
+      {
+        kind: "tool",
+        id: "t3",
+        name: "Bash",
+        input: { command: "cat README.md", cwd: "/repo" },
+      },
+      {
+        kind: "tool_result",
+        id: "t3",
+        content: "# Root README\n",
+        is_error: false,
+      },
+      { kind: "text", text: "根目录的 `README.md` 已核对。" },
+    );
+
+    const index = buildSessionPathIndex(events, "/repo");
+    const probeDir = mockFilesystem({
+      "": { "README.md": "file", site: "dir" },
+      site: { "README.md": "file" },
+    });
+    const resolver = createSessionPathResolver({ index, probeDir });
+
+    await expect(
+      resolver.resolve({ kind: "projectPath", path: "README.md" }, "s1:1"),
+    ).resolves.toEqual({ kind: "projectPath", path: "site/README.md" });
+
+    expect(
+      resolver.resolveSync({ kind: "projectPath", path: "README.md" }, "s1:6"),
+    ).toEqual({ kind: "projectPath", path: "README.md" });
+    await expect(
+      resolver.resolve({ kind: "projectPath", path: "README.md" }, "s1:6"),
+    ).resolves.toEqual({ kind: "projectPath", path: "README.md" });
+  });
+
+  it("ignores unexecuted conditional cd branches while preserving abort-guarded cd", async () => {
+    for (const cmd of [
+      "true || cd site",
+      "true || (cd site && ls)",
+      "[ -d site ] && cd site || true",
+      "false && cd site",
+      "if [ -d site ]; then cd site; fi",
+      "cd site | cat",
+      "cd site &",
+    ]) {
+      const outcome = extractShellCdOutcome(
+        cmd,
+        { kind: "project", dir: "" },
+        false,
+        "/repo",
+      );
+      expect(outcome.visitedDirs, `command: ${cmd}`).toEqual([]);
+      expect(outcome.changedOuterCwd, `command: ${cmd}`).toBe(false);
+    }
+
+    const abortGuarded = extractShellCdOutcome(
+      "cd site || exit 1",
+      { kind: "project", dir: "" },
+      false,
+      "/repo",
+    );
+    expect(abortGuarded.visitedDirs).toEqual([
+      { kind: "project", dir: "site" },
+    ]);
+    expect(abortGuarded.outerCwd).toEqual({ kind: "project", dir: "site" });
+    expect(abortGuarded.changedOuterCwd).toBe(true);
+
+    const events = makeEvents(
+      "s1",
+      { kind: "user", request_id: "r1", text: "测试条件分支" },
+      {
+        kind: "tool",
+        id: "t1",
+        name: "Bash",
+        input: { command: "true || cd site" },
+      },
+      { kind: "tool_result", id: "t1", content: "", is_error: false },
+      { kind: "text", text: "查看 `README.md`。" },
+    );
+    const resolver = createSessionPathResolver({
+      index: buildSessionPathIndex(events, "/repo"),
+      probeDir: mockFilesystem({
+        "": { "README.md": "file", site: "dir" },
+        site: { "README.md": "file" },
+      }),
+    });
+    expect(
+      await resolver.resolve(
+        { kind: "projectPath", path: "README.md" },
+        "s1:1",
+      ),
+    ).toEqual({ kind: "projectPath", path: "README.md" });
+  });
 });

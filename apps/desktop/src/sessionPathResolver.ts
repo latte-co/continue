@@ -267,21 +267,49 @@ function extractCommandString(
   return null;
 }
 
+type ShellJoinOp = "start" | "seq" | "and" | "or" | "pipe" | "bg";
+
 interface RawShellClause {
+  precedingOp: ShellJoinOp;
+  followedByPipe: boolean;
+  followedByBg: boolean;
   openParens: number;
   text: string;
   closeParens: number;
 }
 
 /**
- * Split a shell command across top-level `;`, `\n`, `&&`, and `||` boundaries
- * while tracking leading `(` and trailing `)` subshell depth per clause.
+ * Split a shell command across top-level `;`, `\n`, `&&`, `||`, `|`, and
+ * background `&` boundaries while tracking leading `(` and trailing `)`
+ * subshell depth and join operators per clause.
  */
 function splitShellClauses(command: string): RawShellClause[] {
-  const rawParts: string[] = [];
+  const rawSegments: Array<{
+    precedingOp: ShellJoinOp;
+    followedByPipe: boolean;
+    followedByBg: boolean;
+    raw: string;
+  }> = [];
   let start = 0;
+  let pendingOp: ShellJoinOp = "start";
   let single = false;
   let double = false;
+
+  const emit = (
+    end: number,
+    nextOp: ShellJoinOp,
+    followedByPipe = false,
+    followedByBg = false,
+  ) => {
+    rawSegments.push({
+      precedingOp: pendingOp,
+      followedByPipe,
+      followedByBg,
+      raw: command.slice(start, end),
+    });
+    pendingOp = nextOp;
+  };
+
   for (let i = 0; i < command.length; i++) {
     const ch = command[i];
     if (single) {
@@ -309,26 +337,45 @@ function splitShellClauses(command: string): RawShellClause[] {
       continue;
     }
     if (ch === ";" || ch === "\n") {
-      rawParts.push(command.slice(start, i));
+      emit(i, "seq");
+      start = i + 1;
+      continue;
+    }
+    if (ch === "&" && command[i + 1] === "&") {
+      emit(i, "and");
+      i++;
+      start = i + 1;
+      continue;
+    }
+    if (ch === "|" && command[i + 1] === "|") {
+      emit(i, "or");
+      i++;
+      start = i + 1;
+      continue;
+    }
+    if (ch === "|") {
+      emit(i, "pipe", true, false);
+      if (command[i + 1] === "&") i++;
       start = i + 1;
       continue;
     }
     if (
-      (ch === "&" && command[i + 1] === "&") ||
-      (ch === "|" && command[i + 1] === "|")
+      ch === "&" &&
+      command[i - 1] !== ">" &&
+      command[i - 1] !== "<" &&
+      command[i + 1] !== ">"
     ) {
-      rawParts.push(command.slice(start, i));
-      i++;
+      emit(i, "bg", false, true);
       start = i + 1;
     }
   }
   if (start <= command.length) {
-    rawParts.push(command.slice(start));
+    emit(command.length, "seq");
   }
 
   const clauses: RawShellClause[] = [];
-  for (const part of rawParts) {
-    let s = part.trim();
+  for (const seg of rawSegments) {
+    let s = seg.raw.trim();
     if (!s) continue;
     let openParens = 0;
     while (s.startsWith("(")) {
@@ -341,7 +388,14 @@ function splitShellClauses(command: string): RawShellClause[] {
       closeParens++;
       s = s.slice(0, -1).trimEnd();
     }
-    clauses.push({ openParens, text: s, closeParens });
+    clauses.push({
+      precedingOp: seg.precedingOp,
+      followedByPipe: seg.followedByPipe,
+      followedByBg: seg.followedByBg,
+      openParens,
+      text: s,
+      closeParens,
+    });
   }
   return clauses;
 }
@@ -475,6 +529,131 @@ function parseCdTargetFromClause(clause: string): string | null {
   return token;
 }
 
+function isAbortFallbackClause(rawText: string): boolean {
+  const rest = stripLeadingEnvAssignments(rawText);
+  return (
+    rest === "exit" ||
+    /^exit\s/.test(rest) ||
+    rest === "return" ||
+    /^return\s/.test(rest)
+  );
+}
+
+function isConditionalGuardClause(rawText: string): boolean {
+  let rest = stripLeadingEnvAssignments(rawText);
+  while (rest.startsWith("!") && (rest.length === 1 || /^\s/.test(rest[1]))) {
+    rest = rest.slice(1).trimStart();
+  }
+  return (
+    rest === "false" ||
+    /^false\s/.test(rest) ||
+    rest === "[" ||
+    /^\[\s/.test(rest) ||
+    rest === "[[" ||
+    /^\[\[\s/.test(rest) ||
+    rest === "test" ||
+    /^test\s/.test(rest)
+  );
+}
+
+function leadingShellWord(
+  rawText: string,
+): { word: string; rest: string } | null {
+  const trimmed = rawText.trimStart();
+  const match = trimmed.match(/^([a-z]+)(?:$|[\s;(])/);
+  if (!match) return null;
+  return {
+    word: match[1],
+    rest: trimmed.slice(match[1].length).trimStart(),
+  };
+}
+
+function advanceCompoundState(
+  rawText: string,
+  state: { ifDepth: number; loopDepth: number; caseDepth: number },
+): boolean {
+  let cur = rawText.trimStart();
+  let touchedCompound =
+    state.ifDepth > 0 || state.loopDepth > 0 || state.caseDepth > 0;
+  for (let step = 0; step < 4 && cur; step++) {
+    const lead = leadingShellWord(cur);
+    if (!lead) break;
+    const { word, rest } = lead;
+    if (word === "then" || word === "else" || word === "do") {
+      touchedCompound = true;
+      cur = rest;
+      continue;
+    }
+    if (word === "elif") {
+      touchedCompound = true;
+      break;
+    }
+    if (word === "if") {
+      state.ifDepth++;
+      touchedCompound = true;
+      break;
+    }
+    if (word === "fi") {
+      touchedCompound = true;
+      if (state.ifDepth > 0) state.ifDepth--;
+      break;
+    }
+    if (
+      word === "for" ||
+      word === "while" ||
+      word === "until" ||
+      word === "select"
+    ) {
+      state.loopDepth++;
+      touchedCompound = true;
+      break;
+    }
+    if (word === "done") {
+      touchedCompound = true;
+      if (state.loopDepth > 0) state.loopDepth--;
+      break;
+    }
+    if (word === "case") {
+      state.caseDepth++;
+      touchedCompound = true;
+      break;
+    }
+    if (word === "esac") {
+      touchedCompound = true;
+      if (state.caseDepth > 0) state.caseDepth--;
+      break;
+    }
+    break;
+  }
+  return (
+    touchedCompound ||
+    state.ifDepth > 0 ||
+    state.loopDepth > 0 ||
+    state.caseDepth > 0
+  );
+}
+
+function hasSwallowingOrAhead(clauses: RawShellClause[], idx: number): boolean {
+  let relDepth = 0;
+  for (let j = idx + 1; j < clauses.length; j++) {
+    relDepth -= clauses[j - 1].closeParens;
+    const op = clauses[j].precedingOp;
+    if (relDepth <= 0 && (op === "seq" || op === "bg")) {
+      break;
+    }
+    if (relDepth <= 0 && op === "or") {
+      if (
+        clauses[j].openParens > 0 ||
+        !isAbortFallbackClause(clauses[j].text)
+      ) {
+        return true;
+      }
+    }
+    relDepth += clauses[j].openParens;
+  }
+  return false;
+}
+
 export function extractShellCdOutcome(
   command: string,
   initialCwd: DirectoryCandidate,
@@ -489,21 +668,54 @@ export function extractShellCdOutcome(
   if (!trimmed || trimmed.length > MAX_COMMAND_LEN) {
     return { visitedDirs: [], outerCwd: initialCwd, changedOuterCwd: false };
   }
-  const stack: DirectoryCandidate[] = [initialCwd];
-  const frameMoved: boolean[] = [false];
+  const stack: Array<{
+    cwd: DirectoryCandidate;
+    moved: boolean;
+    chainTainted: boolean;
+  }> = [{ cwd: initialCwd, moved: false, chainTainted: false }];
+  const compoundState = { ifDepth: 0, loopDepth: 0, caseDepth: 0 };
   const visitedDirs: DirectoryCandidate[] = [];
   let changedOuterCwd = false;
 
-  for (const clause of splitShellClauses(trimmed)) {
-    for (let p = 0; p < clause.openParens; p++) {
-      stack.push(stack[stack.length - 1]);
-      frameMoved.push(frameMoved[frameMoved.length - 1]);
+  const clauses = splitShellClauses(trimmed);
+  for (let i = 0; i < clauses.length; i++) {
+    const clause = clauses[i];
+    const outerTop = stack[stack.length - 1];
+    if (clause.precedingOp === "seq" || clause.precedingOp === "bg") {
+      outerTop.chainTainted = false;
+    } else if (clause.precedingOp === "or") {
+      outerTop.chainTainted = true;
     }
-    const target = clause.text ? parseCdTargetFromClause(clause.text) : null;
+
+    for (let p = 0; p < clause.openParens; p++) {
+      const parent = stack[stack.length - 1];
+      stack.push({
+        cwd: parent.cwd,
+        moved: parent.moved,
+        chainTainted: parent.chainTainted,
+      });
+    }
+
+    const insideCompound = advanceCompoundState(clause.text, compoundState);
+    const isPipedOrBg =
+      clause.precedingOp === "pipe" ||
+      clause.followedByPipe ||
+      clause.followedByBg;
+    const anyTainted = stack.some((frame) => frame.chainTainted);
+
+    const target =
+      !insideCompound &&
+      !isPipedOrBg &&
+      !anyTainted &&
+      !hasSwallowingOrAhead(clauses, i) &&
+      clause.text
+        ? parseCdTargetFromClause(clause.text)
+        : null;
+
     if (target && target !== ".") {
-      const top = stack.length - 1;
-      const currentBase = stack[top];
-      const alreadyMovedInThisCommand = frameMoved[top];
+      const top = stack[stack.length - 1];
+      const currentBase = top.cwd;
+      const alreadyMovedInThisCommand = top.moved;
       const resolved = resolveDirectoryAgainst(
         currentBase,
         target,
@@ -528,23 +740,27 @@ export function extractShellCdOutcome(
         }
       }
       if (resolved) {
-        stack[top] = resolved;
-        frameMoved[top] = true;
+        top.cwd = resolved;
+        top.moved = true;
         if (stack.length === 1) changedOuterCwd = true;
         visitedDirs.push(resolved);
       }
     }
+
+    if (clause.text && isConditionalGuardClause(clause.text)) {
+      stack[stack.length - 1].chainTainted = true;
+    }
+
     for (let p = 0; p < clause.closeParens; p++) {
       if (stack.length > 1) {
         stack.pop();
-        frameMoved.pop();
       }
     }
   }
 
   return {
     visitedDirs,
-    outerCwd: stack[0],
+    outerCwd: stack[0].cwd,
     changedOuterCwd,
   };
 }
@@ -626,6 +842,7 @@ function stringifyToolResultPreview(content: JsonValue): string {
 
 interface TurnPathRecord {
   key: string;
+  turnIndex: number;
   inheritedCwd: DirectoryCandidate;
   explicitlyResetToRoot: boolean;
   /** Most-recent-first explicit working directories visited in this turn. */
@@ -826,21 +1043,19 @@ export function buildSessionPathIndex(
           if (explicitCwd) break;
         }
       }
-      // Adapters without an explicit `workdir` default `cwd` to `projectRoot`.
-      const nonRootExplicitCwd =
-        explicitCwd && !isProjectRootDir(explicitCwd) ? explicitCwd : null;
-      if (nonRootExplicitCwd) {
-        recordCd(turn, nonRootExplicitCwd);
+      if (explicitCwd) {
+        recordCd(turn, explicitCwd);
+        persistentCwd = explicitCwd;
       }
 
-      const commandBase = nonRootExplicitCwd ?? persistentCwd;
+      const commandBase = explicitCwd ?? persistentCwd;
       const cmdText = extractCommandString(map);
       let effectiveCmdBase = commandBase;
       if (cmdText) {
         const cdOutcome = extractShellCdOutcome(
           cmdText,
           commandBase,
-          nonRootExplicitCwd !== null,
+          explicitCwd !== null,
           root,
         );
         // Visit in execution order so the last `cd` ends up at index 0.
@@ -937,7 +1152,10 @@ export function buildSessionPathIndex(
             if (item) recordTouch(turn, item);
           } else {
             const dir = resolveDirectoryAgainst(activeBase, raw, root);
-            if (dir) recordCd(turn, dir);
+            if (dir && !isProjectRootDir(dir)) {
+              prependUniqueDir(turn.cdDirs, dir);
+              prependUniqueDir(sessionCdDirs, dir);
+            }
           }
         }
       }
@@ -970,6 +1188,7 @@ export function buildSessionPathIndex(
       const key = `${entry.session_id}:${entry.seq}`;
       currentTurn = {
         key,
+        turnIndex: turnOrder.length,
         inheritedCwd: persistentCwd,
         explicitlyResetToRoot: false,
         cdDirs: [],
@@ -1216,8 +1435,7 @@ function collectCandidateTargets(
       pushDir(dir, false);
     }
 
-    const turnIdx = index.turnOrder.indexOf(turn.key);
-    for (let i = turnIdx - 1; i >= 0; i--) {
+    for (let i = turn.turnIndex - 1; i >= 0; i--) {
       const earlier = index.turns.get(index.turnOrder[i]);
       if (!earlier) continue;
       for (const dir of earlier.cdDirs) pushDir(dir, false);
@@ -1235,21 +1453,21 @@ function collectCandidateTargets(
         pushDir(dir, false);
       }
     }
-  }
-
-  for (const dir of index.sessionCdDirs) pushDir(dir, turn === undefined);
-  for (const dir of index.sessionUserDirs) pushDir(dir, turn === undefined);
-  for (const dir of suffixMatchedDirs(
-    index.sessionTouchedItems,
-    cleanRelNoSlash,
-  )) {
-    pushDir(dir, false);
-  }
-  for (const dir of suffixMatchedDirs(
-    index.sessionObservedItems,
-    cleanRelNoSlash,
-  )) {
-    pushDir(dir, false);
+  } else {
+    for (const dir of index.sessionCdDirs) pushDir(dir, true);
+    for (const dir of index.sessionUserDirs) pushDir(dir, true);
+    for (const dir of suffixMatchedDirs(
+      index.sessionTouchedItems,
+      cleanRelNoSlash,
+    )) {
+      pushDir(dir, false);
+    }
+    for (const dir of suffixMatchedDirs(
+      index.sessionObservedItems,
+      cleanRelNoSlash,
+    )) {
+      pushDir(dir, false);
+    }
   }
 
   if (fallbackIndex) {
@@ -1287,6 +1505,34 @@ function parseCleanRelativeReference(
   const cleanRelNoSlash = normalizeRelativePosix(stripped);
   if (!cleanRelNoSlash) return null;
   return { cleanRelNoSlash, isDirectory };
+}
+
+function latestTouchOrderInIndex(
+  index: SessionPathIndex,
+  turn: TurnPathRecord | undefined,
+  normKey: string,
+): number | undefined {
+  if (!turn) {
+    return index.sessionTouchedOrder.get(normKey);
+  }
+  for (let i = turn.turnIndex; i >= 0; i--) {
+    const rec = index.turns.get(index.turnOrder[i]);
+    const order = rec?.touchedOrder.get(normKey);
+    if (order !== undefined) return order;
+  }
+  return undefined;
+}
+
+function hasTouchedUpToTurn(
+  index: SessionPathIndex,
+  fallbackIndex: SessionPathIndex | undefined,
+  turn: TurnPathRecord | undefined,
+  normKey: string,
+): boolean {
+  if (latestTouchOrderInIndex(index, turn, normKey) !== undefined) {
+    return true;
+  }
+  return fallbackIndex?.sessionTouchedOrder.has(normKey) ?? false;
 }
 
 function resolveSynchronously(
@@ -1335,16 +1581,13 @@ function resolveSynchronously(
     if (rootTurnOrder !== undefined) return reference;
   }
 
-  const rootSessionOrder =
-    index.sessionTouchedOrder.get(rootTarget.normKey) ??
-    fallbackIndex?.sessionTouchedOrder.get(rootTarget.normKey);
-  if (rootSessionOrder === undefined) {
+  if (
+    !turn?.explicitlyResetToRoot &&
+    !hasTouchedUpToTurn(index, fallbackIndex, turn, rootTarget.normKey)
+  ) {
     for (const cand of candidates) {
       if (isAlreadyPrefixed(cand)) continue;
-      if (
-        index.sessionTouchedOrder.has(cand.normKey) ||
-        fallbackIndex?.sessionTouchedOrder.has(cand.normKey)
-      ) {
+      if (hasTouchedUpToTurn(index, fallbackIndex, turn, cand.normKey)) {
         return cand.ref;
       }
     }
@@ -1370,12 +1613,10 @@ async function probeTargetExistence(
   probeDir: DirectoryProber,
   index: SessionPathIndex,
   fallbackIndex: SessionPathIndex | undefined,
+  turn: TurnPathRecord | undefined,
 ): Promise<ExistenceStatus> {
   if (target.ref.kind === "externalPath") {
-    if (
-      index.sessionTouchedOrder.has(target.normKey) ||
-      fallbackIndex?.sessionTouchedOrder.has(target.normKey)
-    ) {
+    if (hasTouchedUpToTurn(index, fallbackIndex, turn, target.normKey)) {
       return "exists";
     }
     return "unknown";
@@ -1387,8 +1628,7 @@ async function probeTargetExistence(
   const baseName = slash >= 0 ? clean.slice(slash + 1) : clean;
   if (!baseName) return "unknown";
   if (SERVER_SKIPPED_NAMES.has(baseName)) {
-    return index.sessionTouchedOrder.has(target.normKey) ||
-      fallbackIndex?.sessionTouchedOrder.has(target.normKey)
+    return hasTouchedUpToTurn(index, fallbackIndex, turn, target.normKey)
       ? "exists"
       : "unknown";
   }
@@ -1484,6 +1724,7 @@ export function createSessionPathResolver(options: {
           probeDir,
           index,
           fallbackIndex,
+          turn,
         ),
         ...candidates.map((cand) =>
           probeTargetExistence(
@@ -1492,6 +1733,7 @@ export function createSessionPathResolver(options: {
             probeDir,
             index,
             fallbackIndex,
+            turn,
           ),
         ),
       ]);
@@ -1549,14 +1791,12 @@ export function createSessionPathResolver(options: {
           return remember(activeExisting.ref);
         }
 
-        const rootSessionOrder =
-          index.sessionTouchedOrder.get(rootTarget.normKey) ??
-          fallbackIndex?.sessionTouchedOrder.get(rootTarget.normKey);
-        if (rootSessionOrder === undefined) {
-          const touchedEarlier = existingCands.find(
-            (cand) =>
-              index.sessionTouchedOrder.has(cand.normKey) ||
-              fallbackIndex?.sessionTouchedOrder.has(cand.normKey),
+        if (
+          !turn?.explicitlyResetToRoot &&
+          !hasTouchedUpToTurn(index, fallbackIndex, turn, rootTarget.normKey)
+        ) {
+          const touchedEarlier = existingCands.find((cand) =>
+            hasTouchedUpToTurn(index, fallbackIndex, turn, cand.normKey),
           );
           if (touchedEarlier) {
             return remember(touchedEarlier.ref);

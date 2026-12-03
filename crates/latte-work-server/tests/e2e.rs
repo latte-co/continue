@@ -4185,25 +4185,34 @@ async fn failed_close_promotion_rolls_back_admission_and_allows_clean_retry_acro
     );
     wait(&mut client, &id, Status::Completed).await;
 
-    // Also verify Subagents per-page `truncated` flag for 513 items via wire protocol.
+    // Also verify Subagents per-page `truncated` flag and active-first Page 1 for 513 items:
+    // items 0..512 are Completed, item 512 is Running (with an older timestamp than Completed items).
     for n in 0..513 {
+        let is_running = n == 512;
+        let status = if is_running {
+            latte_work_protocol::SubagentStatus::Running
+        } else {
+            latte_work_protocol::SubagentStatus::Completed
+        };
+        let ts = if is_running { 0.5 } else { (n + 1) as f64 };
         db.execute(
-            "INSERT INTO subagents(session_id,id,native_id,tool_use_id,active,at,data) VALUES (?1,?2,?2,NULL,0,?3,?4)",
+            "INSERT INTO subagents(session_id,id,native_id,tool_use_id,active,at,data) VALUES (?1,?2,?2,NULL,?3,?4,?5)",
             rusqlite::params![
                 &id,
                 format!("wire-sub-{n}"),
-                n as f64,
+                i32::from(is_running),
+                ts,
                 serde_json::to_string(&latte_work_protocol::Subagent {
                     id: format!("wire-sub-{n}"),
                     native_id: format!("wire-sub-{n}"),
                     tool_use_id: None,
                     title: format!("Task {n}"),
                     agent_type: None,
-                    status: latte_work_protocol::SubagentStatus::Completed,
+                    status,
                     summary: None,
                     last_tool: None,
-                    started_at: Some(1.0),
-                    updated_at: n as f64,
+                    started_at: Some(0.5),
+                    updated_at: ts,
                 })
                 .unwrap()
             ],
@@ -4226,11 +4235,24 @@ async fn failed_close_promotion_rolls_back_admission_and_allows_clean_retry_acro
         panic!("subagents page 1");
     };
     assert_eq!(p1.len(), 512);
+    assert_eq!(
+        p1[0].id, "wire-sub-512",
+        "Page 1 must surface the running 513th subagent first for legacy single-page clients"
+    );
+    assert_eq!(p1[0].status, latte_work_protocol::SubagentStatus::Running);
     assert!(
         t1,
         "first page of 513 must set truncated=true for legacy single-page clients"
     );
     assert!(next1.is_some());
+
+    // Promote the single remaining Page-2 item (`wire-sub-0`) to active=1 between pages;
+    // snapshot cursor must still return all 513 distinct subagents without duplicates.
+    db.execute(
+        "UPDATE subagents SET active=1, at=9999.0 WHERE session_id=?1 AND id='wire-sub-0'",
+        rusqlite::params![&id],
+    )
+    .unwrap();
 
     let Response::Subagents {
         tasks: p2,
@@ -4248,8 +4270,12 @@ async fn failed_close_promotion_rolls_back_admission_and_allows_clean_retry_acro
         panic!("subagents page 2");
     };
     assert_eq!(p2.len(), 1);
+    assert_eq!(p2[0].id, "wire-sub-0");
     assert!(!t2, "final page must clear truncated=false");
     assert!(next2.is_none());
+    let unique: std::collections::HashSet<_> =
+        p1.iter().chain(p2.iter()).map(|t| t.id.as_str()).collect();
+    assert_eq!(unique.len(), 513);
 }
 
 #[tokio::test]

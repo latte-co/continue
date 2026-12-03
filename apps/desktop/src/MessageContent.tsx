@@ -150,6 +150,7 @@ async function saveAs(
   name: string,
   report: (text: string) => void,
 ) {
+  if (path.endsWith("/")) return;
   try {
     if (kind === "projectPath") {
       if (!actions.readProjectFile) return;
@@ -157,20 +158,50 @@ async function saveAs(
       await invoke("save_file_as", { name, data: Array.from(data.bytes) });
       return;
     }
+    const relative = projectRelative(actions.projectRoot, path);
+    if (relative && actions.readProjectFile) {
+      const data = await actions.readProjectFile(relative);
+      await invoke("save_file_as", { name, data: Array.from(data.bytes) });
+      return;
+    }
+    if (!actions.localHost) {
+      report("远程主机项目外部文件仅支持复制路径");
+      return;
+    }
     await invoke("save_local_file_as", { path, name });
   } catch (e) {
     report(message(e));
   }
 }
+function normalizeAbsPosix(raw: string): string | null {
+  if (!raw.startsWith("/")) return null;
+  const out: string[] = [];
+  for (const part of raw.split("/")) {
+    if (!part || part === ".") continue;
+    if (part === "..") {
+      if (out.length > 0) out.pop();
+      continue;
+    }
+    out.push(part);
+  }
+  return `/${out.join("/")}`;
+}
+
 /** An absolute path inside the current project, as the file tab's relative form. */
 function projectRelative(
   root: string | undefined,
   external: string,
 ): string | null {
   if (!root) return null;
-  const base = root.replace(/\/$/, "");
-  return external.startsWith(`${base}/`)
-    ? external.slice(base.length + 1)
+  const base = normalizeAbsPosix(root);
+  const full = normalizeAbsPosix(external);
+  if (!base || !full) return null;
+  const trailingSlash = external.endsWith("/") && full !== "/" ? "/" : "";
+  if (base === "/") {
+    return full.length > 1 ? `${full.slice(1)}${trailingSlash}` : null;
+  }
+  return full.startsWith(`${base}/`)
+    ? `${full.slice(base.length + 1)}${trailingSlash}`
     : null;
 }
 function openInlineReference(
@@ -342,6 +373,7 @@ function inlineRefMenuItems(
         label: "在 VS Code 中打开",
         run: () =>
           runAction((resolved) => {
+            if (!actions.localHost) return;
             const target =
               resolved.kind === "projectPath"
                 ? absolutePath(actions.projectRoot, resolved.path)
@@ -398,8 +430,18 @@ function inlineRefMenuItems(
       label: "复制文件内容",
       run: () =>
         runAction((resolved) => {
+          if (resolved.path.endsWith("/")) return;
           if (resolved.kind === "projectPath") {
             void copyProjectContent(actions, resolved.path, report);
+            return;
+          }
+          const relative = projectRelative(actions.projectRoot, resolved.path);
+          if (relative && actions.readProjectFile) {
+            void copyProjectContent(actions, relative, report);
+            return;
+          }
+          if (!actions.localHost) {
+            report("远程主机项目外部文件仅支持复制路径");
             return;
           }
           void invoke<string>("read_local_text", { path: resolved.path })
@@ -417,7 +459,12 @@ function inlineRefMenuItems(
         label: "在访达中显示",
         run: () =>
           runAction((resolved) => {
-            void invoke("reveal_path", { path: resolved.path }).catch((e) =>
+            if (!actions.localHost) return;
+            const target =
+              resolved.kind === "projectPath"
+                ? absolutePath(actions.projectRoot, resolved.path)
+                : resolved.path;
+            void invoke("reveal_path", { path: target }).catch((e) =>
               report(message(e)),
             );
           }),
