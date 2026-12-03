@@ -1,7 +1,7 @@
 import { useCallback, useMemo, useRef, useState } from "react";
 import { request } from "./api";
 import { LIVE_POLL_MS, usePollingSnapshot } from "./usePollingSnapshot";
-import type { BackgroundTask, Event, Subagent } from "./protocol";
+import type { BackgroundTask, Event, Session, Subagent } from "./protocol";
 
 const empty = {
   tasks: [] as Subagent[],
@@ -9,11 +9,21 @@ const empty = {
   truncated: false,
 };
 
+export interface LegacySessionHint {
+  status?: Session["status"];
+  agent_session_busy?: boolean;
+  agent_session_open?: boolean;
+}
+
 function commandPreview(input: unknown): {
   title: string;
   command?: string;
+  runInBackground: boolean;
+  stopTargetId?: string;
 } {
-  if (!input || typeof input !== "object") return { title: "后台命令" };
+  if (!input || typeof input !== "object") {
+    return { title: "后台命令", runInBackground: false };
+  }
   const record = input as Record<string, unknown>;
   const rawCommand =
     typeof record.command === "string"
@@ -28,22 +38,71 @@ function commandPreview(input: unknown): {
     typeof record.description === "string" ? record.description.trim() : "";
   const command = rawCommand ? rawCommand.slice(0, 512) : undefined;
   const title = (description || command || "后台命令").slice(0, 512);
-  return { title, command };
+  const runInBackground = record.run_in_background === true;
+  const stopTargetId =
+    typeof record.task_id === "string" && record.task_id.trim()
+      ? record.task_id.trim()
+      : typeof record.shell_id === "string" && record.shell_id.trim()
+        ? record.shell_id.trim()
+        : undefined;
+  return { title, command, runInBackground, stopTargetId };
+}
+
+function toolResultText(content: unknown): string {
+  if (typeof content === "string") return content;
+  if (Array.isArray(content)) {
+    return content
+      .map((item) =>
+        item &&
+        typeof item === "object" &&
+        typeof (item as { text?: unknown }).text === "string"
+          ? (item as { text: string }).text
+          : "",
+      )
+      .filter(Boolean)
+      .join("\n");
+  }
+  return "";
+}
+
+function extractBackgroundIdFromText(text: string): string | undefined {
+  const match = text.match(
+    /(?:Command )?running in background with ID:\s*([A-Za-z0-9_-]+)/i,
+  );
+  return match?.[1];
 }
 
 /**
- * Fallback extractor for legacy remote servers that omit `background_tasks` on
- * `Response::Subagents` Page 1. Updated servers always return an explicit array
+ * Fallback extractor for legacy remote/local servers that omit `background_tasks`
+ * on `Response::Subagents` Page 1. Updated servers always return an explicit array
  * (`[]` when idle), so this fallback never runs against updated daemons.
  */
 export function legacyBackgroundTasksFromEvents(
   events: readonly Event[],
   sessionId: string | undefined,
+  session?: LegacySessionHint,
 ): BackgroundTask[] {
   if (!sessionId) return [];
+  if (
+    session &&
+    session.status !== "running" &&
+    session.status !== "waiting" &&
+    (session.agent_session_open === false ||
+      session.agent_session_busy === false)
+  ) {
+    return [];
+  }
+
   const tools = new Map<
     string,
-    { title: string; command?: string; at: number }
+    {
+      name: string;
+      title: string;
+      command?: string;
+      runInBackground: boolean;
+      stopTargetId?: string;
+      at: number;
+    }
   >();
   const active = new Map<string, BackgroundTask>();
   let lastToolId: string | undefined;
@@ -53,7 +112,7 @@ export function legacyBackgroundTasksFromEvents(
     const ev = entry.event;
     if (ev.kind === "tool") {
       const meta = commandPreview(ev.input);
-      tools.set(ev.id, { ...meta, at: entry.at });
+      tools.set(ev.id, { name: ev.name, ...meta, at: entry.at });
       lastToolId = ev.id;
     } else if (ev.kind === "notice") {
       if (
@@ -79,7 +138,43 @@ export function legacyBackgroundTasksFromEvents(
         updated_at: entry.at,
       });
     } else if (ev.kind === "tool_result") {
-      active.delete(ev.id);
+      const meta = tools.get(ev.id);
+      const text = toolResultText(ev.content);
+      const bgId = extractBackgroundIdFromText(text);
+      const isClaudeBgLaunch =
+        !ev.is_error &&
+        (Boolean(bgId) ||
+          meta?.name === "Monitor" ||
+          (meta?.name === "Bash" && meta.runInBackground));
+
+      if (isClaudeBgLaunch) {
+        const id = bgId ?? `tool:${ev.id}`;
+        active.set(id, {
+          id,
+          native_id: id,
+          tool_use_id: ev.id,
+          title: meta?.title ?? "后台命令",
+          command: meta?.command,
+          status: "running",
+          summary: null,
+          started_at: meta?.at ?? entry.at,
+          updated_at: entry.at,
+        });
+      } else if (
+        (meta?.name === "TaskStop" || meta?.name === "KillShell") &&
+        meta.stopTargetId &&
+        (!ev.is_error || text.includes("is not running"))
+      ) {
+        const target = meta.stopTargetId;
+        active.delete(target);
+        for (const [key, item] of active.entries()) {
+          if (item.native_id === target || item.tool_use_id === target) {
+            active.delete(key);
+          }
+        }
+      } else {
+        active.delete(ev.id);
+      }
       if (lastToolId === ev.id) lastToolId = undefined;
     } else if (
       ev.kind === "state" &&
@@ -113,6 +208,7 @@ export function useSubagents(
   visible = false,
   serverId?: string,
   pollWhenActive = false,
+  sessionHint?: LegacySessionHint,
 ): SubagentsState {
   const [reloadVersion, setReloadVersion] = useState(0);
   const reload = () => setReloadVersion((value) => value + 1);
@@ -176,8 +272,19 @@ export function useSubagents(
   const latestScope = useRef(scope);
   latestScope.current = scope;
   const legacyBackgroundTasks = useMemo(
-    () => legacyBackgroundTasksFromEvents(events, sessionId),
-    [events, sessionId],
+    () =>
+      legacyBackgroundTasksFromEvents(events, sessionId, {
+        status: sessionHint?.status,
+        agent_session_busy: sessionHint?.agent_session_busy,
+        agent_session_open: sessionHint?.agent_session_open,
+      }),
+    [
+      events,
+      sessionId,
+      sessionHint?.status,
+      sessionHint?.agent_session_busy,
+      sessionHint?.agent_session_open,
+    ],
   );
   const readWithLive = useCallback(async () => {
     const result = await read();

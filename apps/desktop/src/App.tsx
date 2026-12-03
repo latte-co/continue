@@ -136,6 +136,7 @@ export default function App() {
     subagentWorkspaceVisible || (conversationVisible && sessionBusy),
     workbench.serverId,
     conversationVisible,
+    session,
   );
   const lastTurn = latestTurnChanges(events);
   const lastTurnVersion = lastTurn

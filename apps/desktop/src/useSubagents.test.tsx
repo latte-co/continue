@@ -343,3 +343,133 @@ it("falls back to unresolved background-command notices only when legacy servers
   await act(async () => {});
   expect(hook.result.current.backgroundTasks).toEqual([]);
 });
+
+it("detects Claude Bash(run_in_background) and Monitor tasks on legacy hosts and clears them when idle or stopped", async () => {
+  mocks.request.mockResolvedValue({
+    kind: "subagents",
+    tasks: [],
+    truncated: false,
+  });
+
+  const claudeEvents: Event[] = [
+    {
+      seq: 1,
+      session_id: "s-claude-legacy",
+      at: 1000,
+      event: {
+        kind: "tool",
+        id: "call-bg-1",
+        name: "Bash",
+        input: {
+          command: "sleep 15",
+          description: "bg-task-1（15s 节奏）",
+          run_in_background: true,
+        },
+      },
+    },
+    {
+      seq: 2,
+      session_id: "s-claude-legacy",
+      at: 1050,
+      event: {
+        kind: "tool_result",
+        id: "call-bg-1",
+        content:
+          "Command running in background with ID: brjg82at4. Output is being written to: /tmp/brjg82at4.output",
+        is_error: false,
+      },
+    },
+    {
+      seq: 3,
+      session_id: "s-claude-legacy",
+      at: 1100,
+      event: {
+        kind: "tool",
+        id: "call-mon-1",
+        name: "Monitor",
+        input: {
+          command: "tail -f log",
+          description: "bg-task-2（20s 节奏）",
+        },
+      },
+    },
+    {
+      seq: 4,
+      session_id: "s-claude-legacy",
+      at: 1150,
+      event: {
+        kind: "tool_result",
+        id: "call-mon-1",
+        content: "Monitor started",
+        is_error: false,
+      },
+    },
+  ];
+
+  const hook = renderHook(
+    ({ events, busy }: { events: Event[]; busy: boolean }) =>
+      useSubagents(
+        "devbox",
+        "s-claude-legacy",
+        true,
+        events,
+        0,
+        false,
+        undefined,
+        false,
+        {
+          status: "completed",
+          agent_session_busy: busy,
+          agent_session_open: true,
+        },
+      ),
+    { initialProps: { events: claudeEvents, busy: true } },
+  );
+  await act(async () => {});
+  expect(hook.result.current.backgroundTasks).toHaveLength(2);
+  expect(hook.result.current.backgroundTasks?.map((t) => t.title)).toEqual([
+    "bg-task-2（20s 节奏）",
+    "bg-task-1（15s 节奏）",
+  ]);
+
+  // TaskStop settles a specific background task while others stay active
+  hook.rerender({
+    busy: true,
+    events: [
+      ...claudeEvents,
+      {
+        seq: 5,
+        session_id: "s-claude-legacy",
+        at: 1500,
+        event: {
+          kind: "tool",
+          id: "call-stop-1",
+          name: "TaskStop",
+          input: { task_id: "brjg82at4" },
+        },
+      },
+      {
+        seq: 6,
+        session_id: "s-claude-legacy",
+        at: 1550,
+        event: {
+          kind: "tool_result",
+          id: "call-stop-1",
+          content: "Successfully stopped task: brjg82at4",
+          is_error: false,
+        },
+      },
+    ],
+  });
+  expect(hook.result.current.backgroundTasks).toHaveLength(1);
+  expect(hook.result.current.backgroundTasks?.[0].title).toBe(
+    "bg-task-2（20s 节奏）",
+  );
+
+  // Once the server reports agent_session_busy=false after turn completion, remaining legacy tasks clear
+  hook.rerender({
+    busy: false,
+    events: claudeEvents,
+  });
+  expect(hook.result.current.backgroundTasks).toEqual([]);
+});

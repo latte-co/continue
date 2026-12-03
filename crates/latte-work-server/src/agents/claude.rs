@@ -286,7 +286,8 @@ pub struct Claude {
     tasks: HashSet<String>,
     agent_tasks: HashMap<String, Option<String>>,
     background_tasks: HashMap<String, Option<String>>,
-    background_tools: HashMap<String, (String, Option<String>)>,
+    background_tools: HashMap<String, (String, Option<String>, bool)>,
+    stop_tools: HashMap<String, String>,
     foreground_agents: HashSet<String>,
     session_state: Option<String>,
     delegated: bool,
@@ -426,7 +427,9 @@ impl AgentAdapter for Claude {
         self.initial_title = if resuming { None } else { title };
     }
     fn has_background_work(&self) -> bool {
-        !self.tasks.is_empty() || !self.foreground_agents.is_empty()
+        !self.tasks.is_empty()
+            || !self.background_tasks.is_empty()
+            || !self.foreground_agents.is_empty()
     }
     fn close_request(&self) -> Result<Option<Vec<u8>>> {
         let mut request = serde_json::to_vec(&json!({
@@ -1389,6 +1392,7 @@ impl Claude {
                     let (tool_title, tool_cmd) = tool
                         .as_deref()
                         .and_then(|tool_id| self.background_tools.remove(tool_id))
+                        .map(|(title, cmd, _)| (title, cmd))
                         .unwrap_or((String::new(), None));
                     let title = bounded_field(&m, "description", 512)
                         .or_else(|| bounded_field(&m, "title", 512))
@@ -1438,21 +1442,35 @@ impl Claude {
                         update.title = None;
                     }
                     output.push(action);
-                } else if let Some(tool) = self.background_tasks.get(id).cloned() {
-                    let title = if m["subtype"] == "task_progress" {
-                        None
-                    } else {
-                        bounded_field(fields, "description", 512)
-                            .or_else(|| bounded_field(fields, "title", 512))
-                    };
-                    output.push(Action::BackgroundTask(BackgroundTaskUpdate {
-                        id: id.into(),
-                        tool_use_id: tool,
-                        title,
-                        command: bounded_field(fields, "command", 512),
-                        status,
-                        summary: bounded_field(fields, "summary", 2048),
-                    }));
+                } else {
+                    let msg_tool = bounded_field(&m, "tool_use_id", 256);
+                    let matched_by_tool = msg_tool.as_deref().and_then(|tool_id| {
+                        self.background_tasks
+                            .iter()
+                            .find(|(_, v)| v.as_deref() == Some(tool_id))
+                            .map(|(k, _)| k.clone())
+                    });
+                    if let Some(tool) = self
+                        .background_tasks
+                        .get(id)
+                        .cloned()
+                        .or_else(|| matched_by_tool.as_ref().map(|_| msg_tool.clone()))
+                    {
+                        let title = if m["subtype"] == "task_progress" {
+                            None
+                        } else {
+                            bounded_field(fields, "description", 512)
+                                .or_else(|| bounded_field(fields, "title", 512))
+                        };
+                        output.push(Action::BackgroundTask(BackgroundTaskUpdate {
+                            id: id.into(),
+                            tool_use_id: tool.or(msg_tool),
+                            title,
+                            command: bounded_field(fields, "command", 512),
+                            status,
+                            summary: bounded_field(fields, "summary", 2048),
+                        }));
+                    }
                 }
                 if matches!(
                     raw_status,
@@ -1460,6 +1478,10 @@ impl Claude {
                 ) {
                     self.tasks.remove(id);
                     self.background_tasks.remove(id);
+                    if let Some(tool_id) = m["tool_use_id"].as_str() {
+                        self.background_tasks
+                            .retain(|_, v| v.as_deref() != Some(tool_id));
+                    }
                 }
             }
             "system" if m["subtype"] == "compact_boundary" => {
@@ -1659,9 +1681,7 @@ impl Claude {
                                         ));
                                     }
                                 } else if m["parent_tool_use_id"].is_null()
-                                    && ((block["name"] == "Bash"
-                                        && block["input"]["run_in_background"] == true)
-                                        || block["name"] == "Monitor")
+                                    && matches!(block["name"].as_str(), Some("Bash" | "Monitor"))
                                     && let Some(tool_id) = block["id"]
                                         .as_str()
                                         .filter(|id| !id.is_empty() && id.len() <= 256)
@@ -1671,11 +1691,33 @@ impl Claude {
                                     {
                                         self.background_tools.clear();
                                     }
+                                    let explicit_bg = block["name"] == "Monitor"
+                                        || block["input"]["run_in_background"] == true;
                                     let cmd = bounded_field(&block["input"], "command", 512);
                                     let title = bounded_field(&block["input"], "description", 512)
                                         .or_else(|| cmd.clone())
                                         .unwrap_or_else(|| "后台命令".into());
-                                    self.background_tools.insert(tool_id.into(), (title, cmd));
+                                    self.background_tools
+                                        .insert(tool_id.into(), (title, cmd, explicit_bg));
+                                } else if m["parent_tool_use_id"].is_null()
+                                    && matches!(
+                                        block["name"].as_str(),
+                                        Some("TaskStop" | "KillShell")
+                                    )
+                                    && let Some(tool_id) = block["id"]
+                                        .as_str()
+                                        .filter(|id| !id.is_empty() && id.len() <= 256)
+                                    && let Some(target_id) =
+                                        bounded_field(&block["input"], "task_id", 256).or_else(
+                                            || bounded_field(&block["input"], "shell_id", 256),
+                                        )
+                                {
+                                    if self.stop_tools.len() >= 256
+                                        && !self.stop_tools.contains_key(tool_id)
+                                    {
+                                        self.stop_tools.clear();
+                                    }
+                                    self.stop_tools.insert(tool_id.into(), target_id);
                                 }
                                 output.push(Action::Event(EventKind::Tool {
                                     id: block["id"].as_str().unwrap_or_default().into(),
@@ -1693,26 +1735,159 @@ impl Claude {
                 if let Some(event) = self.skill_load(&m) {
                     output.push(Action::Event(event));
                 }
+                if m["parent_tool_use_id"].is_null() {
+                    for ParsedTaskNotification {
+                        task_id,
+                        tool_use_id: xml_tool,
+                        status,
+                        summary,
+                    } in parse_task_notifications(&m["message"]["content"])
+                    {
+                        let terminal = matches!(
+                            status,
+                            Some(
+                                SubagentStatus::Completed
+                                    | SubagentStatus::Failed
+                                    | SubagentStatus::Stopped
+                            )
+                        );
+                        if let Some(existing_tool) = self.agent_tasks.get(&task_id).cloned() {
+                            output.push(Action::Event(EventKind::Subagent {
+                                update: SubagentUpdate {
+                                    id: task_id.clone(),
+                                    tool_use_id: existing_tool.or(xml_tool),
+                                    title: None,
+                                    agent_type: None,
+                                    status,
+                                    summary,
+                                    last_tool: None,
+                                },
+                            }));
+                        } else {
+                            let known_tool = self
+                                .background_tasks
+                                .get(&task_id)
+                                .cloned()
+                                .flatten()
+                                .or(xml_tool);
+                            let matched_by_tool = known_tool.as_deref().is_some_and(|tool_id| {
+                                self.background_tasks
+                                    .values()
+                                    .any(|v| v.as_deref() == Some(tool_id))
+                            });
+                            if self.background_tasks.contains_key(&task_id) || matched_by_tool {
+                                output.push(Action::BackgroundTask(BackgroundTaskUpdate {
+                                    id: task_id.clone(),
+                                    tool_use_id: known_tool.clone(),
+                                    title: None,
+                                    command: None,
+                                    status,
+                                    summary,
+                                }));
+                            }
+                            if terminal && let Some(ref tool_id) = known_tool {
+                                self.background_tasks
+                                    .retain(|_, v| v.as_deref() != Some(tool_id.as_str()));
+                            }
+                        }
+                        if terminal {
+                            self.tasks.remove(&task_id);
+                            self.background_tasks.remove(&task_id);
+                        }
+                    }
+                }
                 if let Some(blocks) = m["message"]["content"].as_array() {
                     for block in blocks {
                         if block["type"] == "tool_result" && m["parent_tool_use_id"].is_null() {
-                            if let Some(id) = block["tool_use_id"].as_str()
-                                && self.foreground_agents.remove(id)
-                            {
-                                let summary = match &block["content"] {
-                                    Value::String(text) => text.clone(),
-                                    value => value.to_string(),
-                                };
-                                output.push(subagent_action(
-                                    &format!("tool:{id}"),
-                                    Some(id.into()),
-                                    &json!({"summary":summary}),
-                                    Some(if block["is_error"] == true {
-                                        SubagentStatus::Failed
+                            if let Some(id) = block["tool_use_id"].as_str() {
+                                if self.foreground_agents.remove(id) {
+                                    let summary = match &block["content"] {
+                                        Value::String(text) => text.clone(),
+                                        value => value.to_string(),
+                                    };
+                                    output.push(subagent_action(
+                                        &format!("tool:{id}"),
+                                        Some(id.into()),
+                                        &json!({"summary":summary}),
+                                        Some(if block["is_error"] == true {
+                                            SubagentStatus::Failed
+                                        } else {
+                                            SubagentStatus::Completed
+                                        }),
+                                    ));
+                                }
+                                if let Some((tool_title, tool_cmd, explicit_bg)) =
+                                    self.background_tools.remove(id)
+                                {
+                                    let bg_id = extract_background_task_id(
+                                        &m["toolUseResult"],
+                                        &block["content"],
+                                    );
+                                    if block["is_error"] != true && (bg_id.is_some() || explicit_bg)
+                                    {
+                                        let task_id = bg_id.unwrap_or_else(|| format!("tool:{id}"));
+                                        if self.background_tasks.len() >= 256
+                                            && !self.background_tasks.contains_key(&task_id)
+                                            && let Some(old) = self
+                                                .background_tasks
+                                                .keys()
+                                                .find(|key| !self.tasks.contains(*key))
+                                                .cloned()
+                                        {
+                                            self.background_tasks.remove(&old);
+                                        }
+                                        if self.background_tasks.len() < 256
+                                            || self.background_tasks.contains_key(&task_id)
+                                        {
+                                            self.background_tasks
+                                                .insert(task_id.clone(), Some(id.into()));
+                                            output.push(Action::BackgroundTask(
+                                                BackgroundTaskUpdate {
+                                                    id: task_id,
+                                                    tool_use_id: Some(id.into()),
+                                                    title: (!tool_title.is_empty())
+                                                        .then_some(tool_title),
+                                                    command: tool_cmd,
+                                                    status: Some(SubagentStatus::Running),
+                                                    summary: None,
+                                                },
+                                            ));
+                                        }
+                                    }
+                                }
+                                if let Some(stop_target) = self.stop_tools.remove(id) {
+                                    let text = extract_content_text(&block["content"]);
+                                    let settled = if block["is_error"] != true {
+                                        Some(SubagentStatus::Stopped)
+                                    } else if text.contains("not running (status: completed)") {
+                                        Some(SubagentStatus::Completed)
+                                    } else if text.contains("not running (status: failed)") {
+                                        Some(SubagentStatus::Failed)
+                                    } else if text.contains("not running (status: stopped)")
+                                        || text.contains("not running (status: killed)")
+                                    {
+                                        Some(SubagentStatus::Stopped)
                                     } else {
-                                        SubagentStatus::Completed
-                                    }),
-                                ));
+                                        None
+                                    };
+                                    if let Some(status) = settled {
+                                        self.tasks.remove(&stop_target);
+                                        let tool_ref =
+                                            self.background_tasks.remove(&stop_target).flatten();
+                                        if !self.agent_tasks.contains_key(&stop_target) {
+                                            output.push(Action::BackgroundTask(
+                                                BackgroundTaskUpdate {
+                                                    id: stop_target,
+                                                    tool_use_id: tool_ref,
+                                                    title: None,
+                                                    command: None,
+                                                    status: Some(status),
+                                                    summary: None,
+                                                },
+                                            ));
+                                        }
+                                    }
+                                }
                             }
                             output.push(Action::Event(EventKind::ToolResult {
                                 id: block["tool_use_id"].as_str().unwrap_or_default().into(),
@@ -1893,6 +2068,94 @@ fn bounded_field(value: &Value, key: &str, limit: usize) -> Option<String> {
         .as_str()
         .filter(|s| !s.is_empty())
         .map(|s| s.chars().take(limit).collect())
+}
+fn extract_content_text(content: &Value) -> String {
+    match content {
+        Value::String(text) => text.clone(),
+        Value::Array(blocks) => blocks
+            .iter()
+            .filter_map(|block| block["text"].as_str().or_else(|| block["content"].as_str()))
+            .collect::<Vec<_>>()
+            .join("\n"),
+        _ => String::new(),
+    }
+}
+fn valid_task_token(raw: &str) -> Option<String> {
+    let token: String = raw
+        .trim()
+        .chars()
+        .take_while(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
+        .take(128)
+        .collect();
+    (!token.is_empty()).then_some(token)
+}
+fn extract_background_task_id(tool_use_result: &Value, content: &Value) -> Option<String> {
+    for key in ["backgroundTaskId", "taskId", "task_id"] {
+        if let Some(id) = tool_use_result[key].as_str().and_then(valid_task_token) {
+            return Some(id);
+        }
+    }
+    let text = extract_content_text(content);
+    for marker in [
+        "Command running in background with ID:",
+        "running in background with ID:",
+        "Monitor started (task ",
+    ] {
+        if let Some((_, rest)) = text.split_once(marker)
+            && let Some(id) = valid_task_token(rest)
+        {
+            return Some(id);
+        }
+    }
+    None
+}
+fn xml_tag_value(block: &str, tag: &str) -> Option<String> {
+    let open = format!("<{tag}>");
+    let close = format!("</{tag}>");
+    let (_, after_open) = block.split_once(&open)?;
+    let (inner, _) = after_open.split_once(&close)?;
+    let trimmed = inner.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_owned())
+}
+struct ParsedTaskNotification {
+    task_id: String,
+    tool_use_id: Option<String>,
+    status: Option<SubagentStatus>,
+    summary: Option<String>,
+}
+fn parse_task_notifications(content: &Value) -> Vec<ParsedTaskNotification> {
+    let text = extract_content_text(content);
+    if !text.contains("<task-notification>") {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    let mut rest = text.as_str();
+    while let Some((_, after_open)) = rest.split_once("<task-notification>") {
+        let Some((body, tail)) = after_open.split_once("</task-notification>") else {
+            break;
+        };
+        rest = tail;
+        let Some(task_id) = xml_tag_value(body, "task-id").filter(|id| id.len() <= 256) else {
+            continue;
+        };
+        let tool_use_id = xml_tag_value(body, "tool-use-id").map(|s| s.chars().take(256).collect());
+        let status = match xml_tag_value(body, "status").as_deref() {
+            Some("running" | "pending") => Some(SubagentStatus::Running),
+            Some("paused") => Some(SubagentStatus::Paused),
+            Some("completed") => Some(SubagentStatus::Completed),
+            Some("failed") => Some(SubagentStatus::Failed),
+            Some("stopped" | "killed") => Some(SubagentStatus::Stopped),
+            _ => None,
+        };
+        let summary = xml_tag_value(body, "summary").map(|s| s.chars().take(2048).collect());
+        out.push(ParsedTaskNotification {
+            task_id,
+            tool_use_id,
+            status,
+            summary,
+        });
+    }
+    out
 }
 /// Full native history is indexed page by page; page limits never trim fields.
 pub(super) fn parse_child_history(
@@ -3626,6 +3889,128 @@ mod tests {
                 if update.id == "shell" && update.status == Some(SubagentStatus::Completed)
         ));
         assert!(agent.tasks.is_empty());
+
+        // Real Claude Code Bash(run_in_background: true) + toolUseResult.backgroundTaskId + <task-notification> XML + TaskStop
+        agent
+            .decode(json!({
+                "type": "assistant",
+                "message": {
+                    "content": [{
+                        "type": "tool_use",
+                        "id": "call-bg-1",
+                        "name": "Bash",
+                        "input": {
+                            "command": "sleep 15 && echo tick",
+                            "description": "bg-task-1（15s 节奏）",
+                            "run_in_background": true
+                        }
+                    }, {
+                        "type": "tool_use",
+                        "id": "call-mon-1",
+                        "name": "Monitor",
+                        "input": {
+                            "command": "tail -f app.log",
+                            "description": "bg-task-2（日志监听）"
+                        }
+                    }]
+                }
+            }))
+            .unwrap();
+        let bg_started = agent
+            .decode(json!({
+                "type": "user",
+                "toolUseResult": { "backgroundTaskId": "brjg82at4" },
+                "message": {
+                    "content": [{
+                        "type": "tool_result",
+                        "tool_use_id": "call-bg-1",
+                        "content": "Command running in background with ID: brjg82at4. Output is being written to: /tmp/brjg82at4.output.",
+                        "is_error": false
+                    }]
+                }
+            }))
+            .unwrap();
+        assert!(bg_started.iter().any(|action| matches!(
+            action,
+            Action::BackgroundTask(update)
+                if update.id == "brjg82at4"
+                    && update.tool_use_id.as_deref() == Some("call-bg-1")
+                    && update.title.as_deref() == Some("bg-task-1（15s 节奏）")
+                    && update.command.as_deref() == Some("sleep 15 && echo tick")
+                    && update.status == Some(SubagentStatus::Running)
+        )));
+        let mon_started = agent
+            .decode(json!({
+                "type": "user",
+                "message": {
+                    "content": [{
+                        "type": "tool_result",
+                        "tool_use_id": "call-mon-1",
+                        "content": "Monitor started in background",
+                        "is_error": false
+                    }]
+                }
+            }))
+            .unwrap();
+        assert!(mon_started.iter().any(|action| matches!(
+            action,
+            Action::BackgroundTask(update)
+                if update.id == "tool:call-mon-1"
+                    && update.title.as_deref() == Some("bg-task-2（日志监听）")
+                    && update.status == Some(SubagentStatus::Running)
+        )));
+        assert!(agent.has_background_work());
+
+        let xml_done = agent
+            .decode(json!({
+                "type": "user",
+                "message": {
+                    "role": "user",
+                    "content": "<task-notification>\n<task-id>brjg82at4</task-id>\n<tool-use-id>call-bg-1</tool-use-id>\n<status>completed</status>\n<summary>Background command completed (exit code 0)</summary>\n</task-notification>"
+                }
+            }))
+            .unwrap();
+        assert!(xml_done.iter().any(|action| matches!(
+            action,
+            Action::BackgroundTask(update)
+                if update.id == "brjg82at4"
+                    && update.status == Some(SubagentStatus::Completed)
+                    && update.summary.as_deref() == Some("Background command completed (exit code 0)")
+        )));
+
+        agent
+            .decode(json!({
+                "type": "assistant",
+                "message": {
+                    "content": [{
+                        "type": "tool_use",
+                        "id": "call-stop-1",
+                        "name": "TaskStop",
+                        "input": { "task_id": "tool:call-mon-1" }
+                    }]
+                }
+            }))
+            .unwrap();
+        let stop_done = agent
+            .decode(json!({
+                "type": "user",
+                "message": {
+                    "content": [{
+                        "type": "tool_result",
+                        "tool_use_id": "call-stop-1",
+                        "content": "{\"message\":\"Successfully stopped task\"}",
+                        "is_error": false
+                    }]
+                }
+            }))
+            .unwrap();
+        assert!(stop_done.iter().any(|action| matches!(
+            action,
+            Action::BackgroundTask(update)
+                if update.id == "tool:call-mon-1"
+                    && update.status == Some(SubagentStatus::Stopped)
+        )));
+        assert!(!agent.has_background_work());
         agent.decode(json!({"type":"assistant","message":{"content":[{"type":"tool_use","id":"foreground","name":"Task","input":{"description":"前台"}}]}})).unwrap();
         let done = agent.decode(json!({"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"foreground","content":"完成","is_error":false}]}})).unwrap();
         assert!(done.iter().any(|action| matches!(action, Action::Event(EventKind::Subagent { update }) if update.status == Some(SubagentStatus::Completed))));

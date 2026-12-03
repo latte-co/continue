@@ -1070,15 +1070,32 @@ button.recent-notice {
 }
 .composer-context .composer-task-trigger {
   height: var(--control-height-sm);
+  border: 0;
   border-radius: var(--radius-control);
   padding: 0 8px 0 7.5px;
   gap: 5px;
+  background: var(--color-card);
+  box-shadow: var(--shadow-card);
   color: var(--color-text-secondary);
+}
+.composer-context .composer-task-trigger:hover:not(:disabled) {
+  background: var(--color-elevated);
+  box-shadow: 0 0 0 1px var(--color-border);
+  color: var(--color-text);
 }
 .composer-context .composer-task-trigger[data-active="true"] {
   background: var(--color-elevated);
-  border-color: var(--color-border-strong);
+  box-shadow: 0 0 0 1px var(--color-border-strong);
   color: var(--color-text);
+}
+.composer-context .composer-task-trigger:active:not(:disabled) {
+  transform: translateY(0.5px);
+  box-shadow: 0 0 0 1px var(--color-border-strong);
+}
+:root .composer-context .composer-task-trigger:focus-visible {
+  outline: none;
+  border: 0;
+  box-shadow: 0 0 0 1px var(--color-focus-ring);
 }
 .composer-task-trigger-label {
   font-weight: 500;
