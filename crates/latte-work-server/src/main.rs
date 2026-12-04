@@ -4,10 +4,12 @@ mod agent_environment;
 mod agent_workdir;
 mod agents;
 mod attachments;
+mod cli_tools;
 mod files;
 mod git_review;
 mod image_preview;
 mod message_queue;
+mod peer_sessions;
 mod predictions;
 mod providers;
 mod questions;
@@ -61,6 +63,7 @@ struct Service {
     agents: Vec<(String, AgentInfo)>,
     server_id: String,
     providers: Arc<Mutex<providers::ProviderStore>>,
+    peer_hub: peer_sessions::PeerHub,
 }
 impl Service {
     async fn resolve_native_model(
@@ -132,8 +135,16 @@ impl Service {
 }
 #[tokio::main]
 async fn main() {
-    if let Err(error) = entry().await {
-        eprintln!("latte-continue-server: {error:#}");
+    let bin_name = std::env::args_os()
+        .next()
+        .and_then(|p| {
+            PathBuf::from(p)
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+        })
+        .unwrap_or_else(|| "latte-continue-server".into());
+    if let Err(error) = entry(&bin_name).await {
+        eprintln!("{bin_name}: {error:#}");
         std::process::exit(1);
     }
 }
@@ -146,8 +157,14 @@ fn default_state_dir(home: Option<std::ffi::OsString>) -> Result<PathBuf> {
     std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700))?;
     Ok(root.join("data"))
 }
-async fn entry() -> Result<()> {
+async fn entry(bin_name: &str) -> Result<()> {
     let args: Vec<_> = std::env::args().skip(1).collect();
+    if bin_name == "latte-continue" {
+        return cli_tools::run_cli(args).await;
+    }
+    if args.first().map(String::as_str) == Some("internal-cli") {
+        return cli_tools::run_cli(args.into_iter().skip(1).collect()).await;
+    }
     if args.is_empty() || args[0] == "--help" {
         println!(
             "latte-continue-server 0.1.0\nUsage: latte-continue-server <serve|connect|connect-local> [--state-dir PATH]\nOne daemon per host user; connect starts it if absent.\nLATTE_WORK_CLAUDE / LATTE_WORK_TRAEX / LATTE_WORK_CODEX: CLI path overrides (default auto-detected claude / traex / codex)."
@@ -273,7 +290,10 @@ async fn serve(dir: &Path) -> Result<()> {
         file_admission: Arc::new(tokio::sync::RwLock::new(())),
         agents,
         server_id: uuid::Uuid::new_v4().to_string(),
+        peer_hub: peer_sessions::PeerHub::default(),
     };
+    let (cli_listener, _) = cli_tools::provision_and_bind(dir)?;
+    let canonical_dir = dir.canonicalize()?;
     let listener = UnixListener::bind(&socket)?;
     std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o600))?;
     eprintln!(
@@ -285,12 +305,23 @@ async fn serve(dir: &Path) -> Result<()> {
     loop {
         tokio::select! {
             result=listener.accept()=>{let (stream,_)=result?;let service=service.clone();tokio::spawn(async move {if let Err(e)=connection(stream,service).await {eprintln!("client disconnected: {e}");}});},
+            cli_res=cli_listener.accept()=>{
+                let (stream, _) = cli_res?;
+                let dir_clone = canonical_dir.clone();
+                let db_clone = service.database.clone();
+                let providers_clone = service.providers.clone();
+                let hub_clone = service.peer_hub.clone();
+                tokio::spawn(async move {
+                    let _ = cli_tools::handle_cli_connection(stream, dir_clone, db_clone, providers_clone, hub_clone).await;
+                });
+            },
             _=tokio::signal::ctrl_c()=>break,
         _=terminate.recv()=>break,
         _=service.lifecycle.shutdown.notified()=>break,
         }
     }
     drain_service(&service).await?;
+    cli_tools::cleanup_socket(dir);
     std::fs::remove_file(socket)?;
     Ok(())
 }
@@ -341,111 +372,190 @@ async fn drain_service(service: &Service) -> Result<()> {
 async fn connection(stream: UnixStream, service: Service) -> Result<()> {
     let (reader, mut writer) = stream.into_split();
     let mut lines = FramedRead::new(reader, LinesCodec::new_with_max_length(MAX_FRAME));
-    let mut ready = false;
-    let mut claims = upgrade::ConnectionClaims::default();
-    while let Some(line) = lines.next().await {
-        let line = line?;
-        if let Ok(request) = serde_json::from_str::<upgrade::Request>(&line) {
-            let response = upgrade::handle(&service, request, &mut claims).await;
-            let mut bytes = serde_json::to_vec(&response)?;
-            bytes.push(b'\n');
-            let written =
-                tokio::time::timeout(Duration::from_secs(15), writer.write_all(&bytes)).await;
-            if matches!(response, upgrade::Response::UpgradeReady) {
-                service.lifecycle.shutdown.notify_one();
-            }
-            written??;
-            continue;
+    let (out_tx, mut out_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(64);
+    let (req_tx, mut req_rx) = tokio::sync::mpsc::channel::<String>(32);
+
+    let writer_task = tokio::spawn(async move {
+        while let Some(bytes) = out_rx.recv().await {
+            tokio::time::timeout(Duration::from_secs(15), writer.write_all(&bytes)).await??;
+            writer.flush().await?;
         }
-        // Own decoded Send continuations before any lifecycle/file gate can suspend them.
-        // This covers received attempts, not future requests or unread transport bytes.
-        let decoded = serde_json::from_str::<Request>(&line);
-        let admission = match &decoded {
-            Ok(request) if ready => reserve_send(&service.database, request),
-            _ => Ok(None),
-        };
-        // Hold admission through dispatch so a Send/CreateTerminal cannot race an idle check.
-        let draining = service.lifecycle.draining.read().await;
-        let response = if *draining {
-            Response::Error {
-                code: "server_upgrading".into(),
-                message: "本机后台正在更新，请重新连接；任务不会自动重发".into(),
+        Ok::<_, anyhow::Error>(())
+    });
+
+    let dispatch_service = service.clone();
+    let dispatch_out = out_tx.clone();
+    let dispatch_task = tokio::spawn(async move {
+        let mut ready = false;
+        let mut claims = upgrade::ConnectionClaims::default();
+        while let Some(line) = req_rx.recv().await {
+            if let Ok(request) = serde_json::from_str::<upgrade::Request>(&line) {
+                let response = upgrade::handle(&dispatch_service, request, &mut claims).await;
+                let mut bytes = serde_json::to_vec(&response)?;
+                bytes.push(b'\n');
+                let is_upgrade_ready = matches!(response, upgrade::Response::UpgradeReady);
+                if dispatch_out.send(bytes).await.is_err() {
+                    break;
+                }
+                if is_upgrade_ready {
+                    dispatch_service.lifecycle.shutdown.notify_one();
+                }
+                continue;
             }
-        } else {
-            match decoded {
-                Ok(Request::Hello { version }) => {
-                    if version == VERSION {
-                        ready = true;
-                        Response::Hello {
-                            version: VERSION,
-                            server_id: service.server_id.clone(),
-                            agents: service
-                                .agents
-                                .iter()
-                                .map(|(_, agent)| agent.clone())
-                                .collect(),
-                            composer_predictions: true,
-                            permission_settings: true,
-                            custom_agent_environment: true,
-                            history_window: true,
-                            skill_management: true,
-                            skill_file_import: true,
-                            change_preview: true,
-                            side_chat_controls: true,
-                            claude_side_chat: true,
-                            side_chat_inherit_permission: true,
-                        }
-                    } else {
-                        Response::Error {
-                            code: "version_mismatch".into(),
-                            message: format!("Server 协议为 {VERSION}，客户端为 {version}"),
+            // Own decoded Send continuations before any lifecycle/file gate can suspend them.
+            // This covers received attempts, not future requests or unread transport bytes.
+            let decoded = serde_json::from_str::<Request>(&line);
+            let admission = match &decoded {
+                Ok(request) if ready => reserve_send(&dispatch_service.database, request),
+                _ => Ok(None),
+            };
+            // Hold admission through dispatch so a Send/CreateTerminal cannot race an idle check.
+            let draining = dispatch_service.lifecycle.draining.read().await;
+            let response = if *draining {
+                Response::Error {
+                    code: "server_upgrading".into(),
+                    message: "本机后台正在更新，请重新连接；任务不会自动重发".into(),
+                }
+            } else {
+                match decoded {
+                    Ok(Request::Hello { version }) => {
+                        if version == VERSION {
+                            ready = true;
+                            Response::Hello {
+                                version: VERSION,
+                                server_id: dispatch_service.server_id.clone(),
+                                agents: dispatch_service
+                                    .agents
+                                    .iter()
+                                    .map(|(_, agent)| agent.clone())
+                                    .collect(),
+                                composer_predictions: true,
+                                permission_settings: true,
+                                custom_agent_environment: true,
+                                history_window: true,
+                                skill_management: true,
+                                skill_file_import: true,
+                                change_preview: true,
+                                side_chat_controls: true,
+                                claude_side_chat: true,
+                                side_chat_inherit_permission: true,
+                                peer_sessions: true,
+                            }
+                        } else {
+                            Response::Error {
+                                code: "version_mismatch".into(),
+                                message: format!("Server 协议为 {VERSION}，客户端为 {version}"),
+                            }
                         }
                     }
-                }
-                Ok(request) if ready => {
-                    let result = match admission {
-                        Ok(admission) => {
-                            dispatch_reserved(&service, request, &mut claims, admission).await
-                        }
-                        Err(error) => Err(error),
-                    };
-                    match result {
-                        Ok(response) => response,
-                        Err(error) => Response::Error {
-                            code: if error.is::<runtime::SendNotAdmitted>() {
-                                "send_not_admitted"
-                            } else if error.is::<runtime::AdmissionUnknown>() {
-                                "admission_unknown"
-                            } else if error.is::<files::NotGitRepository>() {
-                                "not_git_repository"
-                            } else {
-                                "request_failed"
+                    Ok(request) if ready => {
+                        let result = match admission {
+                            Ok(admission) => {
+                                dispatch_reserved(
+                                    &dispatch_service,
+                                    request,
+                                    &mut claims,
+                                    admission,
+                                )
+                                .await
                             }
-                            .into(),
+                            Err(error) => Err(error),
+                        };
+                        match result {
+                            Ok(response) => response,
+                            Err(error) => Response::Error {
+                                code: if error.is::<runtime::SendNotAdmitted>() {
+                                    "send_not_admitted"
+                                } else if error.is::<runtime::AdmissionUnknown>() {
+                                    "admission_unknown"
+                                } else if error.is::<files::NotGitRepository>() {
+                                    "not_git_repository"
+                                } else {
+                                    "request_failed"
+                                }
+                                .into(),
+                                message: error.to_string(),
+                            },
+                        }
+                    }
+                    Ok(_) => Response::Error {
+                        code: "handshake_required".into(),
+                        message: "请先发送 hello".into(),
+                    },
+                    Err(error) => Response::Error {
+                        code: "invalid_request".into(),
+                        message: error.to_string(),
+                    },
+                }
+            };
+            let mut bytes = serde_json::to_vec(&response)?;
+            if bytes.len() > MAX_FRAME {
+                bytes = serde_json::to_vec(&Response::Error {
+                    code: "response_too_large".into(),
+                    message: "响应超出限制".into(),
+                })?;
+            }
+            bytes.push(b'\n');
+            if dispatch_out.send(bytes).await.is_err() {
+                break;
+            }
+        }
+        Ok::<_, anyhow::Error>(())
+    });
+
+    let mut _peer_registration: Option<peer_sessions::BridgeRegistration> = None;
+    let mut read_error: Option<anyhow::Error> = None;
+    while let Some(line) = lines.next().await {
+        let line = match line {
+            Ok(line) => line,
+            Err(error) => {
+                read_error = Some(error.into());
+                break;
+            }
+        };
+        if let Ok(reply) = serde_json::from_str::<latte_work_protocol::peer::WireReply>(&line) {
+            service.peer_hub.complete_reply(reply);
+            continue;
+        }
+        if let Ok(peer_req) = serde_json::from_str::<latte_work_protocol::peer::Request>(&line) {
+            let reply = match peer_req {
+                latte_work_protocol::peer::Request::RegisterPeerBridge { host_id, host_name } => {
+                    match service
+                        .peer_hub
+                        .register_bridge(host_id, host_name, out_tx.clone())
+                    {
+                        Ok(guard) => {
+                            _peer_registration = Some(guard);
+                            latte_work_protocol::peer::Response::PeerBridgeRegistered
+                        }
+                        Err(error) => latte_work_protocol::peer::Response::Error {
+                            code: "invalid_bridge".into(),
                             message: error.to_string(),
                         },
                     }
                 }
-                Ok(_) => Response::Error {
-                    code: "handshake_required".into(),
-                    message: "请先发送 hello".into(),
-                },
-                Err(error) => Response::Error {
-                    code: "invalid_request".into(),
-                    message: error.to_string(),
-                },
+            };
+            let mut bytes = serde_json::to_vec(&reply)?;
+            bytes.push(b'\n');
+            if out_tx.send(bytes).await.is_err() {
+                break;
             }
-        };
-        let mut bytes = serde_json::to_vec(&response)?;
-        if bytes.len() > MAX_FRAME {
-            bytes = serde_json::to_vec(&Response::Error {
-                code: "response_too_large".into(),
-                message: "响应超出限制".into(),
-            })?;
+            continue;
         }
-        bytes.push(b'\n');
-        tokio::time::timeout(Duration::from_secs(15), writer.write_all(&bytes)).await??;
+        if req_tx.send(line).await.is_err() {
+            break;
+        }
     }
+    drop(req_tx);
+    drop(_peer_registration);
+    let dispatch_res = dispatch_task.await?;
+    drop(out_tx);
+    let writer_res = writer_task.await?;
+    if let Some(error) = read_error {
+        return Err(error);
+    }
+    dispatch_res?;
+    writer_res?;
     Ok(())
 }
 fn reserve_send(database: &Database, request: &Request) -> Result<Option<admission::Guard>> {
@@ -1017,6 +1127,111 @@ async fn dispatch_admitted(
         Request::RecentSessions { before } => {
             let (sessions, next) = db(&s.database, |d| d.recent_sessions(before.as_ref()))?;
             Response::RecentSessions { sessions, next }
+        }
+        Request::LocalSessionCatalog {
+            query,
+            limit,
+            include_archived,
+        } => {
+            let (host_id, host_name) = s.peer_hub.self_identity();
+            let redactor = peer_sessions::host_redactor(&s.providers);
+            let sessions = db(&s.database, |d| {
+                peer_sessions::local_catalog(
+                    d,
+                    &redactor,
+                    &host_id,
+                    &host_name,
+                    query.as_deref(),
+                    limit,
+                    include_archived,
+                )
+            })?;
+            Response::SessionCatalog {
+                sessions,
+                warnings: Vec::new(),
+            }
+        }
+        Request::LocalSessionOverview {
+            session_id,
+            turn_offset,
+            turn_limit,
+        } => {
+            let (host_id, host_name) = s.peer_hub.self_identity();
+            let redactor = peer_sessions::host_redactor(&s.providers);
+            let overview = db(&s.database, |d| {
+                peer_sessions::local_overview(
+                    d,
+                    &redactor,
+                    &host_id,
+                    &host_name,
+                    &session_id,
+                    turn_offset,
+                    turn_limit,
+                )
+            })?;
+            Response::SessionOverview {
+                overview: Box::new(overview),
+            }
+        }
+        Request::LocalSessionTurnDetail {
+            session_id,
+            turn_index,
+        } => {
+            let (host_id, host_name) = s.peer_hub.self_identity();
+            let redactor = peer_sessions::host_redactor(&s.providers);
+            let turn = db(&s.database, |d| {
+                peer_sessions::local_turn_detail(
+                    d,
+                    &redactor,
+                    &host_id,
+                    &host_name,
+                    &session_id,
+                    turn_index,
+                )
+            })?;
+            Response::SessionTurnDetail {
+                turn: Box::new(turn),
+            }
+        }
+        Request::LocalSessionSearch {
+            query,
+            session_id,
+            limit,
+        } => {
+            let (host_id, host_name) = s.peer_hub.self_identity();
+            let redactor = peer_sessions::host_redactor(&s.providers);
+            let hits = db(&s.database, |d| {
+                peer_sessions::local_search(
+                    d,
+                    &redactor,
+                    &host_id,
+                    &host_name,
+                    &query,
+                    session_id.as_deref(),
+                    limit,
+                )
+            })?;
+            Response::SessionSearch {
+                hits,
+                warnings: Vec::new(),
+            }
+        }
+        Request::LocalSessionSnapshot { session_id } => {
+            let (host_id, host_name) = s.peer_hub.self_identity();
+            let redactor = peer_sessions::host_redactor(&s.providers);
+            let snapshot = db(&s.database, |d| {
+                peer_sessions::local_snapshot(d, &redactor, &host_id, &host_name, &session_id)
+            })?;
+            Response::SessionSnapshot {
+                snapshot: Box::new(snapshot),
+            }
+        }
+        Request::StagePeerSessionSnapshots { snapshots } => {
+            let redactor = peer_sessions::host_redactor(&s.providers);
+            db(&s.database, |d| {
+                peer_sessions::stage_snapshots(d, &redactor, &snapshots)
+            })?;
+            Response::Ok
         }
         Request::RenameSession {
             session_id,
@@ -2499,6 +2714,7 @@ mod send_admission_tests {
             )],
             server_id: "fixture".into(),
             providers: Arc::new(Mutex::new(providers::ProviderStore::open(dir).unwrap())),
+            peer_hub: peer_sessions::PeerHub::default(),
         }
     }
 
@@ -3140,6 +3356,7 @@ mod skill_admission_tests {
             )],
             server_id: "fixture".into(),
             providers: Arc::new(Mutex::new(providers::ProviderStore::open(dir).unwrap())),
+            peer_hub: peer_sessions::PeerHub::default(),
         };
         let mut config = service
             .providers
@@ -3206,6 +3423,7 @@ mod skill_admission_tests {
             )],
             server_id: "fixture".into(),
             providers: Arc::new(Mutex::new(providers::ProviderStore::open(dir).unwrap())),
+            peer_hub: peer_sessions::PeerHub::default(),
         };
         let (started, start) = tokio::sync::oneshot::channel();
         let (release, wait) = tokio::sync::oneshot::channel();

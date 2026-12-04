@@ -18,6 +18,7 @@ pub fn lane(request: &Request) -> Lane {
         | Request::ConfirmAgentClosed { .. }
         | Request::ArchiveSession { archived: true, .. }
         | Request::UpdateProject { .. }
+        | Request::StagePeerSessionSnapshots { .. }
         | Request::Send { .. }
         | Request::SendQueued { .. }
         | Request::ResumeMessageQueue { .. }
@@ -41,6 +42,11 @@ pub fn lane(request: &Request) -> Lane {
         | Request::Models { .. }
         | Request::ModelsForProvider { .. }
         | Request::ReadFile { .. }
+        | Request::LocalSessionCatalog { .. }
+        | Request::LocalSessionOverview { .. }
+        | Request::LocalSessionTurnDetail { .. }
+        | Request::LocalSessionSearch { .. }
+        | Request::LocalSessionSnapshot { .. }
         | Request::SubagentTranscript { .. }
         | Request::Diff { .. }
         | Request::Changes { .. }

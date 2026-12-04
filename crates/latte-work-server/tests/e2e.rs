@@ -9,6 +9,8 @@ mod environment_e2e;
 mod fixture_bridge;
 #[path = "support/opencode.rs"]
 mod opencode_e2e;
+#[path = "support/peer_sessions.rs"]
+mod peer_sessions_e2e;
 #[path = "support/prediction_admission.rs"]
 mod prediction_admission_e2e;
 #[path = "support/prediction_reads.rs"]

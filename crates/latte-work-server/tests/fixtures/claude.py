@@ -382,6 +382,19 @@ for line in sys.stdin:
             emit({'type':'assistant','message':{'content':[{'type':'text','text':output}]}})
             emit({'type':'result','subtype':'success','is_error':False})
             continue
+        if text.startswith('echo-reply:'):
+            reply_body=text[len('echo-reply:'):]
+            emit({'type':'assistant','message':{'content':[{'type':'text','text':reply_body}]}})
+            emit({'type':'result','subtype':'success','is_error':False})
+            continue
+        if text.startswith('latte-continue:'):
+            import shlex
+            args=['latte-continue']+shlex.split(text[len('latte-continue:'):])
+            completed=subprocess.run(args,capture_output=True,text=True)
+            output=completed.stdout if completed.returncode==0 else f'ERR({completed.returncode}):{completed.stderr}'
+            emit({'type':'assistant','message':{'content':[{'type':'text','text':output}]}})
+            emit({'type':'result','subtype':'success','is_error':False})
+            continue
         if text in ('usage','usage-alias','usage-unknown'):
             alias=text!='usage'
             response_model='model_api/experimental_0812' if alias else 'fixture-model'

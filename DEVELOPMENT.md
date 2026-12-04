@@ -299,6 +299,44 @@ Focused tests: `npm test`, adapter/runtime unit tests and the final-binary
 `agent_commands_discovery_dispatch_resume_and_unsupported_are_native` test. A real
 CLI smoke check should separately verify discovery and a non-model native command.
 
+### Cross-host `@` conversation references and internal `latte-continue` tools
+
+Typing `@` at the root level of the composer queries visible unarchived conversations
+across all connected hosts (`local_session_catalog`, falling back to `recent_sessions`
+on older servers) alongside workspace files, presenting conversations and files in
+separate grouped sections. Remote conversations display a muted trailing host badge
+(`devbox`, `sandbox`, or the local host label when composing on a remote host);
+same-host local conversations omit the badge. Selected conversations render as inline
+speech-bubble chips with a 350ms hover card (title, project, host, status) and
+click-to-jump navigation in both the composer and rendered user transcripts. Sent
+user messages also collapse side-chat and reply `> ...` quote blocks into a compact
+disclosure chip (`QuoteSummary`) matching `AnnotationSummary`.
+
+Prompts serialize session references as backward-compatible `type: "file"` `session://`
+URIs (`session://<host_id>/<session_id>?h=...&p=...&cli=...`, while also accepting
+legacy `type: "session"` entries) inside the bounded reference manifest so both
+upgraded and older desktop clients strip the manifest cleanly without inlining full
+transcripts. Each `serve` instance
+provisions `<state_dir>/bin/latte-continue` (symlinked to `latte-continue-server`),
+listens on a `0600` read-only `<state_dir>/cli.sock` authenticated by a per-daemon
+`LATTE_CONTINUE_TOKEN`, and injects `PATH` + socket env + internal skill guidance into
+launched Agent sessions without listing `latte-continue-internal` in the user-facing
+Skills catalog.
+
+Cross-device reads (`hosts`, `list`, `search`, `show`, `turn`) travel over a full-duplex
+`peer::Request::RegisterPeerBridge` channel multiplexed onto the existing SSH `connect`
+(or local `connect-local`) stdio pipe, routed 1-hop by the desktop hub so `devbox ↔ local`
+and `devbox A ↔ sandbox B` work without inbound ports or nested SSH. All exported text
+redacts Provider secrets, environment secrets, inline `Bearer`/`sk-*`/`ghp_*` tokens,
+and hidden projects, and wraps output in `<continue-session-reference>` provenance tags.
+Before `Send`, the desktop also stages redacted `CachedSessionSnapshot` records onto the
+execution host (`stage_peer_session_snapshots`, bounded to 256 rows / 512 KiB per
+snapshot, plus read-through caching on live reads) so Agents fall back to
+`source="cached-snapshot"` if the peer host sleeps or disconnects mid-turn.
+Focused checks: `SessionMentions.test.tsx`, `referenceMessage.test.ts`, `peer_sessions`
+and `cli_tools` server unit tests, `duplex_peer_bridge_handles_reverse_queries_while_idle_and_in_flight`,
+and final-binary `cross_host_peer_bridge_cli_redaction_and_offline_snapshot_fallback`.
+
 ## Remembered Agent selections
 
 The desktop persists explicit model and effort choices per host / Agent in local

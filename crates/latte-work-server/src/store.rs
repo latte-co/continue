@@ -49,16 +49,29 @@ impl ConfirmedNotStarted {
 }
 
 fn initial_prompt_title(text: &str, is_side_chat: bool) -> String {
+    let mut clean = text;
+    for marker in [
+        "\n\n引用（相对项目；绝对路径在当前主机，按现有权限读取）：\n",
+        "\n\n文件引用（相对路径基于当前项目根目录；绝对路径位于当前执行主机。仅引用路径，按当前权限读取）：\n",
+        "\n\n会话注释（所选原文与用户评论）：\n",
+    ] {
+        if let Some(idx) = clean.rfind(marker)
+            && idx > 0
+        {
+            clean = &clean[..idx];
+        }
+    }
     if is_side_chat {
-        text.lines()
+        clean
+            .lines()
             .map(str::trim)
             .find(|line| !line.is_empty() && !line.starts_with('>'))
-            .unwrap_or(text.trim())
+            .unwrap_or(clean.trim())
             .chars()
             .take(48)
             .collect()
     } else {
-        text.chars().take(48).collect()
+        clean.chars().take(48).collect()
     }
 }
 
@@ -281,6 +294,8 @@ impl Store {
         CREATE TABLE IF NOT EXISTS task_sources(session_id TEXT NOT NULL REFERENCES sessions(id), id TEXT NOT NULL, data TEXT NOT NULL, at REAL NOT NULL, PRIMARY KEY(session_id,id));
         CREATE TABLE IF NOT EXISTS observed_tools(session_id TEXT NOT NULL REFERENCES sessions(id), id TEXT NOT NULL, PRIMARY KEY(session_id,id));
         CREATE TABLE IF NOT EXISTS reference_access(project_id TEXT NOT NULL REFERENCES projects(id), path TEXT NOT NULL, directory INTEGER NOT NULL, PRIMARY KEY(project_id,path));
+        CREATE TABLE IF NOT EXISTS peer_session_snapshots(host_id TEXT NOT NULL, session_id TEXT NOT NULL, host_name TEXT NOT NULL, updated_at REAL NOT NULL, captured_at REAL NOT NULL, data TEXT NOT NULL, PRIMARY KEY(host_id,session_id));
+        CREATE INDEX IF NOT EXISTS peer_session_snapshots_captured ON peer_session_snapshots(captured_at DESC);
         CREATE TABLE IF NOT EXISTS requests(id TEXT PRIMARY KEY,session_id TEXT NOT NULL,text TEXT NOT NULL);")?;
         let migration =
             rusqlite::Transaction::new_unchecked(&db, rusqlite::TransactionBehavior::Immediate)?;

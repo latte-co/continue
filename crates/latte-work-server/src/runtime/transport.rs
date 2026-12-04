@@ -80,6 +80,7 @@ impl Transport {
         lifetime: agents::TransportLifetime,
     ) -> Result<Self> {
         let bidirectional = lifetime == agents::TransportLifetime::Persistent;
+        crate::cli_tools::configure_agent_command(&mut prepared.command, &config.settings_dir);
         let redactor = stderr_redactor(&prepared.command, std::env::vars_os(), config);
         let child = prepared
             .command

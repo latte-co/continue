@@ -86,6 +86,80 @@ export type Session = {
 };
 export type RecentCursor = { updated_at: number; id: string };
 export type RecentSession = { session: Session; updated_at: number };
+export type PeerHostInfo = {
+  host_id: string;
+  host_name: string;
+  connected: boolean;
+  is_self: boolean;
+};
+export type SessionSummaryItem = {
+  host_id: string;
+  host_name: string;
+  project_id: string;
+  project_name: string;
+  project_path: string;
+  session_id: string;
+  title: string;
+  agent: string;
+  status: Status;
+  updated_at: number;
+  created_at: number;
+  archived: boolean;
+};
+export type SessionTurnDigest = {
+  turn_index: number;
+  request_id: string;
+  at: number;
+  user_text: string;
+  assistant_text: string;
+  tool_count: number;
+  changed_files: number;
+  subagent_count: number;
+  status?: Status;
+};
+export type SessionToolDigest = {
+  id: string;
+  name: string;
+  input_summary: string;
+  output_summary?: string;
+  is_error: boolean;
+};
+export type SessionOverview = {
+  meta: SessionSummaryItem;
+  total_turns: number;
+  turns: Array<SessionTurnDigest>;
+  subagents: Array<Subagent>;
+  cached_fallback: boolean;
+  snapshot_at?: number;
+};
+export type SessionTurnDetail = {
+  meta: SessionSummaryItem;
+  turn_index: number;
+  total_turns: number;
+  request_id: string;
+  at: number;
+  user_text: string;
+  assistant_text: string;
+  tools: Array<SessionToolDigest>;
+  changed_files: Array<TaskChange>;
+  subagents: Array<Subagent>;
+  status?: Status;
+  cached_fallback: boolean;
+  snapshot_at?: number;
+};
+export type SessionSearchHit = {
+  meta: SessionSummaryItem;
+  turn_index?: number;
+  match_kind: string;
+  snippet: string;
+  cached_fallback: boolean;
+};
+export type CachedSessionSnapshot = {
+  meta: SessionSummaryItem;
+  turns: Array<SessionTurnDetail>;
+  subagents: Array<Subagent>;
+  captured_at: number;
+};
 export type ExecutionPhase = "waiting" | "thinking" | "replying";
 export type ContextUsage = {
   model: string;
@@ -511,6 +585,34 @@ export type Request =
   | { method: "pinned_sessions" }
   | { method: "recent_sessions"; before: RecentCursor | null }
   | {
+      method: "local_session_catalog";
+      query: string | null;
+      limit: number | null;
+      include_archived: boolean;
+    }
+  | {
+      method: "local_session_overview";
+      session_id: string;
+      turn_offset: number | null;
+      turn_limit: number | null;
+    }
+  | {
+      method: "local_session_turn_detail";
+      session_id: string;
+      turn_index: number;
+    }
+  | {
+      method: "local_session_search";
+      query: string;
+      session_id: string | null;
+      limit: number | null;
+    }
+  | { method: "local_session_snapshot"; session_id: string }
+  | {
+      method: "stage_peer_session_snapshots";
+      snapshots: Array<CachedSessionSnapshot>;
+    }
+  | {
       method: "rename_session";
       session_id: string;
       title: string;
@@ -765,6 +867,19 @@ export type Response =
       sessions: Array<RecentSession>;
       next: RecentCursor | null;
     }
+  | {
+      kind: "session_catalog";
+      sessions: Array<SessionSummaryItem>;
+      warnings: Array<string>;
+    }
+  | { kind: "session_overview"; overview: SessionOverview }
+  | { kind: "session_turn_detail"; turn: SessionTurnDetail }
+  | {
+      kind: "session_search";
+      hits: Array<SessionSearchHit>;
+      warnings: Array<string>;
+    }
+  | { kind: "session_snapshot"; snapshot: CachedSessionSnapshot }
   | { kind: "side_chat_history"; sessions: Array<Session>; next: string | null }
   | {
       kind: "project_agent_sessions";
@@ -892,6 +1007,7 @@ export type Response =
       side_chat_controls: boolean;
       claude_side_chat: boolean;
       side_chat_inherit_permission: boolean;
+      peer_sessions: boolean;
     }
   | { kind: "projects"; projects: Array<Project> }
   | { kind: "project"; project: Project }

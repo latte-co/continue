@@ -153,6 +153,14 @@ impl ProviderStore {
     pub fn list(&self) -> Response {
         self.list_bindings(&self.config.bindings)
     }
+    pub fn secret_values(&self) -> Vec<String> {
+        self.config
+            .providers
+            .iter()
+            .map(|r| r.credential.clone())
+            .filter(|c| !c.is_empty())
+            .collect()
+    }
     fn list_bindings(&self, bindings: &BTreeMap<String, String>) -> Response {
         Response::Providers {
             providers: self

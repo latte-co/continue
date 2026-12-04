@@ -167,6 +167,18 @@ async fn connect_host(
         })
         .await
         .map_err(|e| e.to_string())?;
+    let host_label = if host.ssh.is_none() && host.name.trim().is_empty() {
+        "本机".to_owned()
+    } else {
+        host.name.clone()
+    };
+    let _ = client
+        .enable_peer_bridge(
+            host.id.clone(),
+            host_label,
+            peer_handler_for_host(app.clone(), host.id.clone()),
+        )
+        .await;
     state
         .host_targets
         .lock()
@@ -414,7 +426,15 @@ async fn local_client(
     if let Some(client) = state.clients.lock().await.get("local").cloned() {
         return Ok(client);
     }
-    let client = Arc::new(Mutex::new(connect_local(app).await?));
+    let mut raw = connect_local(app).await?;
+    let _ = raw
+        .enable_peer_bridge(
+            "local".into(),
+            "本机".into(),
+            peer_handler_for_host(app.clone(), "local".into()),
+        )
+        .await;
+    let client = Arc::new(Mutex::new(raw));
     Ok(state
         .clients
         .lock()
@@ -422,6 +442,100 @@ async fn local_client(
         .entry("local".into())
         .or_insert(client)
         .clone())
+}
+
+fn peer_handler_for_host(
+    app: tauri::AppHandle,
+    origin_host_id: String,
+) -> latte_work_client::PeerHandler {
+    Arc::new(move |query| {
+        let app = app.clone();
+        let origin = origin_host_id.clone();
+        Box::pin(async move {
+            let state = app.state::<Connections>();
+            if state.quitting.load(Ordering::SeqCst) {
+                return latte_work_protocol::peer::QueryResult::Error {
+                    code: "app_quitting".into(),
+                    message: "桌面端正在退出".into(),
+                };
+            }
+            let mut descriptors = Vec::new();
+            let local_primary = match state.clients.lock().await.get("local").cloned() {
+                Some(client) => Some(client),
+                None => local_client(&app, &state).await.ok(),
+            };
+            let local_lane = match local_primary {
+                Some(primary) => match request_client(
+                    &app,
+                    &state,
+                    "local",
+                    primary.clone(),
+                    request_channels::Lane::Metadata,
+                )
+                .await
+                {
+                    Ok(lane) => Some(lane),
+                    Err(_) => Some(primary),
+                },
+                None => None,
+            };
+            let local_name = state
+                .host_targets
+                .lock()
+                .await
+                .get("local")
+                .map(|h| h.name.trim().to_owned())
+                .filter(|name| !name.is_empty())
+                .unwrap_or_else(|| "本机".to_owned());
+            descriptors.push(latte_work_client::peer_router::PeerHostDescriptor {
+                host_id: "local".into(),
+                host_name: local_name,
+                client: local_lane,
+            });
+            let mut known: std::collections::BTreeMap<String, String> =
+                std::collections::BTreeMap::new();
+            if let Ok(saved) = load_hosts(app.clone()) {
+                for host in saved {
+                    if host.id != "local" {
+                        known.insert(host.id, host.name);
+                    }
+                }
+            }
+            for (id, host) in state.host_targets.lock().await.iter() {
+                if id != "local" {
+                    known.insert(id.clone(), host.name.clone());
+                }
+            }
+            for (host_id, host_name) in known {
+                let primary = state.clients.lock().await.get(&host_id).cloned();
+                let lane = match primary {
+                    Some(primary) => match request_client(
+                        &app,
+                        &state,
+                        &host_id,
+                        primary.clone(),
+                        request_channels::Lane::Metadata,
+                    )
+                    .await
+                    {
+                        Ok(lane) => Some(lane),
+                        Err(_) => Some(primary),
+                    },
+                    None => None,
+                };
+                descriptors.push(latte_work_client::peer_router::PeerHostDescriptor {
+                    host_id,
+                    host_name: if host_name.trim().is_empty() {
+                        "SSH 主机".into()
+                    } else {
+                        host_name
+                    },
+                    client: lane,
+                });
+            }
+            latte_work_client::peer_router::execute_query(&origin, descriptors, query).await
+        })
+    })
 }
 async fn claim_resource(
     state: &Connections,

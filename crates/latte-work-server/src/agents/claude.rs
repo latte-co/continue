@@ -577,6 +577,15 @@ impl AgentAdapter for Claude {
             bail!("Agent 不支持所选权限模式");
         }
         let mut instructions = crate::skills::platform_instructions(&config.settings_dir);
+        if !matches!(self.phase, Phase::Discovering) {
+            let internal = crate::cli_tools::internal_skill_instructions(&config.settings_dir);
+            if !internal.is_empty() {
+                if !instructions.is_empty() {
+                    instructions.push_str("\n\n");
+                }
+                instructions.push_str(&internal);
+            }
+        }
         if let Some(parent) = self.side_parent {
             // Claude reports the fork's identity in the first turn's init event.
             self.native_session_id = None;
@@ -663,6 +672,10 @@ impl AgentAdapter for Claude {
         }
         if self.side_read_only {
             settings["disableAllHooks"] = json!(true);
+        } else if !matches!(self.phase, Phase::Discovering)
+            && crate::cli_tools::is_provisioned(&config.settings_dir)
+        {
+            settings["permissions"]["allow"] = json!(crate::cli_tools::claude_allowed_tools());
         }
         // An absent override leaves native environment/settings resolution intact.
         // Settings env overrides inherited env. Keep turn-specific effort and
