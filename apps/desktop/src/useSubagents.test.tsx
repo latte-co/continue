@@ -628,3 +628,52 @@ it("waits for the current connection's first response before enabling legacy bac
     status: "running",
   });
 });
+
+it("ignores background-launch marker text inside non-Bash/Monitor Read tool results on legacy servers", async () => {
+  mocks.request.mockResolvedValue({
+    kind: "subagents",
+    tasks: [],
+    truncated: false,
+  });
+
+  const readLogEvents: Event[] = [
+    {
+      seq: 1,
+      session_id: "s-read-log",
+      at: 1000,
+      event: {
+        kind: "tool",
+        id: "read-1",
+        name: "Read",
+        input: { file_path: "/repo/agent.log" },
+      },
+    },
+    {
+      seq: 2,
+      session_id: "s-read-log",
+      at: 1001,
+      event: {
+        kind: "tool_result",
+        id: "read-1",
+        content: "Command running in background with ID: quoted_log_id",
+        is_error: false,
+      },
+    },
+  ];
+
+  const hook = renderHook(() =>
+    useSubagents(
+      "local",
+      "s-read-log",
+      true,
+      readLogEvents,
+      0,
+      false,
+      undefined,
+      true,
+      { status: "running", agent_session_busy: true, agent_session_open: true },
+    ),
+  );
+  await act(async () => {});
+  expect(hook.result.current.backgroundTasks).toEqual([]);
+});

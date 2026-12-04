@@ -829,4 +829,149 @@ describe("sessionPathResolver", () => {
       ),
     ).toEqual({ kind: "projectPath", path: "site/README.md" });
   });
+
+  it("keeps side-chat links stable when an earlier parent read fails or resolves after the side-turn cutoff", async () => {
+    const probeDir = mockFilesystem({
+      "": { "README.md": "file", site: "dir" },
+      site: { "README.md": "file" },
+    });
+
+    const parentInFlight: Event[] = [
+      {
+        seq: 1,
+        session_id: "parent",
+        at: 1000,
+        event: { kind: "user", request_id: "p1", text: "检查站点说明" },
+      },
+      {
+        seq: 2,
+        session_id: "parent",
+        at: 1100,
+        event: {
+          kind: "tool",
+          id: "parent-read-site",
+          name: "Read",
+          input: { file_path: "/repo/site/README.md" },
+        },
+      },
+    ];
+
+    const sideTurn1: Event[] = [
+      {
+        seq: 3,
+        session_id: "side",
+        at: 2000,
+        event: { kind: "user", request_id: "s1", text: "现在在读哪个文件" },
+      },
+      {
+        seq: 4,
+        session_id: "side",
+        at: 2100,
+        event: { kind: "text", text: "正在查看 `README.md`。" },
+      },
+    ];
+    const cutoffs = new Map([["side:3", { maxSeq: 2 }]]);
+
+    const beforeFailure = createSessionPathResolver({
+      index: buildSessionPathIndex(sideTurn1, "/repo"),
+      fallbackIndex: buildSessionPathIndex(parentInFlight, "/repo"),
+      fallbackCutoffs: cutoffs,
+      probeDir,
+    });
+    expect(
+      beforeFailure.resolveSync(
+        { kind: "projectPath", path: "README.md" },
+        "side:3",
+      ),
+    ).toEqual({ kind: "projectPath", path: "site/README.md" });
+    expect(
+      await beforeFailure.resolve(
+        { kind: "projectPath", path: "README.md" },
+        "side:3",
+      ),
+    ).toEqual({ kind: "projectPath", path: "site/README.md" });
+
+    // Append ONLY a late failure receipt on the parent session (`seq: 5 > maxSeq`),
+    // keeping side-chat messages, `fallbackCutoffs`, and disk contents unchanged.
+    const parentAfterLateFailure: Event[] = [
+      ...parentInFlight,
+      {
+        seq: 5,
+        session_id: "parent",
+        at: 3000,
+        event: {
+          kind: "tool_result",
+          id: "parent-read-site",
+          content: "Error: ENOENT",
+          is_error: true,
+        },
+      },
+    ];
+
+    const afterLateFailure = createSessionPathResolver({
+      index: buildSessionPathIndex(sideTurn1, "/repo"),
+      fallbackIndex: buildSessionPathIndex(parentAfterLateFailure, "/repo"),
+      fallbackCutoffs: cutoffs,
+      probeDir,
+    });
+    expect(
+      afterLateFailure.resolveSync(
+        { kind: "projectPath", path: "README.md" },
+        "side:3",
+      ),
+    ).toEqual({ kind: "projectPath", path: "site/README.md" });
+    expect(
+      await afterLateFailure.resolve(
+        { kind: "projectPath", path: "README.md" },
+        "side:3",
+      ),
+    ).toEqual({ kind: "projectPath", path: "site/README.md" });
+
+    // Even without explicit `fallbackCutoffs` (e.g. after reloading persisted history),
+    // timestamp/seq cutoffs preserve `site/README.md` for turn 1 while turn 2 sees the failure.
+    const sideTurn1And2: Event[] = [
+      ...sideTurn1,
+      {
+        seq: 6,
+        session_id: "side",
+        at: 4000,
+        event: { kind: "user", request_id: "s2", text: "读取失败之后呢" },
+      },
+      {
+        seq: 7,
+        session_id: "side",
+        at: 4100,
+        event: { kind: "text", text: "回退到了 `README.md`。" },
+      },
+    ];
+    const reloaded = createSessionPathResolver({
+      index: buildSessionPathIndex(sideTurn1And2, "/repo"),
+      fallbackIndex: buildSessionPathIndex(parentAfterLateFailure, "/repo"),
+      probeDir,
+    });
+    expect(
+      reloaded.resolveSync(
+        { kind: "projectPath", path: "README.md" },
+        "side:3",
+      ),
+    ).toEqual({ kind: "projectPath", path: "site/README.md" });
+    expect(
+      await reloaded.resolve(
+        { kind: "projectPath", path: "README.md" },
+        "side:3",
+      ),
+    ).toEqual({ kind: "projectPath", path: "site/README.md" });
+    expect(
+      reloaded.resolveSync(
+        { kind: "projectPath", path: "README.md" },
+        "side:6",
+      ),
+    ).toEqual({ kind: "projectPath", path: "README.md" });
+    expect(
+      await reloaded.resolve(
+        { kind: "projectPath", path: "README.md" },
+        "side:6",
+      ),
+    ).toEqual({ kind: "projectPath", path: "README.md" });
+  });
 });

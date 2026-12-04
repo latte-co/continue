@@ -12241,4 +12241,72 @@ async fn receipt_tracked_claude_background_tasks_gate_session_close_confirmation
             ..
         } if bg.is_empty()
     ));
+
+    // 3. Background launch arriving ONLY after end_session starts must still be
+    //    registered during close drain and preserve agent_close_pending.
+    let late_close_sid = session(&mut c, root.path()).await;
+    send(
+        &mut c,
+        &late_close_sid,
+        "bg-3",
+        "receipt-background-late-during-close",
+    )
+    .await;
+    wait(&mut c, &late_close_sid, Status::Completed).await;
+    assert!(matches!(
+        ask(
+            &mut c,
+            Request::CloseAgentSession {
+                session_id: late_close_sid.clone(),
+                only_if_idle: Some(false),
+            }
+        )
+        .await,
+        Response::Error { .. }
+    ));
+    assert!(matches!(
+        ask(
+            &mut c,
+            Request::Session {
+                session_id: late_close_sid,
+            }
+        )
+        .await,
+        Response::Session { session }
+            if session.agent_session_open == Some(false) && session.agent_close_pending.is_some()
+    ));
+
+    // 4. Ordinary tool_result output containing <task-notification> text during close
+    //    must not spoof terminal task settlement.
+    let spoof_sid = session(&mut c, root.path()).await;
+    send(
+        &mut c,
+        &spoof_sid,
+        "bg-4",
+        "receipt-background-tool-log-spoof",
+    )
+    .await;
+    wait(&mut c, &spoof_sid, Status::Completed).await;
+    assert!(matches!(
+        ask(
+            &mut c,
+            Request::CloseAgentSession {
+                session_id: spoof_sid.clone(),
+                only_if_idle: Some(false),
+            }
+        )
+        .await,
+        Response::Error { .. }
+    ));
+    assert!(matches!(
+        ask(
+            &mut c,
+            Request::Session {
+                session_id: spoof_sid,
+            }
+        )
+        .await,
+        Response::Session { session }
+            if session.agent_session_open == Some(false) && session.agent_close_pending.is_some()
+    ));
 }

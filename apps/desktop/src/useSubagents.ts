@@ -143,7 +143,8 @@ export function legacyBackgroundTasksFromEvents(
       const bgId = extractBackgroundIdFromText(text);
       const isClaudeBgLaunch =
         !ev.is_error &&
-        (Boolean(bgId) ||
+        ((Boolean(bgId) &&
+          (meta?.name === "Bash" || meta?.name === "Monitor")) ||
           meta?.name === "Monitor" ||
           (meta?.name === "Bash" && meta.runInBackground));
 

@@ -861,19 +861,6 @@ interface TurnPathRecord {
   observedItems: NormalizedItemPath[];
 }
 
-export interface TimedDirRecord {
-  readonly dir: DirectoryCandidate;
-  readonly seq: number;
-  readonly at: number;
-}
-
-export interface TimedItemRecord {
-  readonly item: NormalizedItemPath;
-  readonly normKey: string;
-  readonly seq: number;
-  readonly at: number;
-}
-
 export interface FallbackCutoff {
   readonly maxAt?: number;
   readonly maxSeq?: number;
@@ -882,6 +869,7 @@ export interface FallbackCutoff {
 
 export interface SessionPathIndex {
   readonly projectRoot?: string;
+  readonly relevantEvents: readonly Event[];
   readonly turns: ReadonlyMap<string, TurnPathRecord>;
   readonly turnOrder: readonly string[];
   readonly seqSet: ReadonlySet<number>;
@@ -890,14 +878,6 @@ export interface SessionPathIndex {
   readonly sessionTouchedOrder: ReadonlyMap<string, number>;
   readonly sessionTouchedItems: readonly NormalizedItemPath[];
   readonly sessionObservedItems: readonly NormalizedItemPath[];
-  readonly timedCdDirs: readonly TimedDirRecord[];
-  readonly timedUserDirs: readonly TimedDirRecord[];
-  readonly timedTouchedItems: readonly TimedItemRecord[];
-  readonly timedObservedItems: readonly TimedItemRecord[];
-  readonly firstTouchedMeta: ReadonlyMap<
-    string,
-    { readonly seq: number; readonly at: number }
-  >;
 }
 
 function itemKey(item: NormalizedItemPath): string {
@@ -940,19 +920,33 @@ export function buildSessionPathIndex(
   projectRoot?: string,
 ): SessionPathIndex {
   const root = normalizeProjectRoot(projectRoot);
-  const toolOutcomes = new Map<string, boolean>();
-  const toolOutputs = new Map<string, JsonValue>();
-  const deniedApprovals = new Set<string>();
+  const toolOutcomes = new Map<string, { isError: boolean; seq: number }>();
+  const toolOutputs = new Map<string, { content: JsonValue; seq: number }>();
+  const deniedApprovals = new Map<string, number>();
+  const relevantEvents: Event[] = [];
+  const turnMaxSeqs: number[] = [];
 
   for (const entry of events) {
     const ev = entry.event;
+    if (ev.kind === "user" || turnMaxSeqs.length === 0) {
+      turnMaxSeqs.push(entry.seq);
+    } else if (entry.seq > turnMaxSeqs[turnMaxSeqs.length - 1]) {
+      turnMaxSeqs[turnMaxSeqs.length - 1] = entry.seq;
+    }
+    if (isPathRelevantEvent(ev)) {
+      relevantEvents.push(entry);
+    }
     if (ev.kind === "tool_result") {
       if (!toolOutcomes.has(ev.id)) {
-        toolOutcomes.set(ev.id, ev.is_error);
-        if (!ev.is_error) toolOutputs.set(ev.id, ev.content);
+        toolOutcomes.set(ev.id, { isError: ev.is_error, seq: entry.seq });
+        if (!ev.is_error) {
+          toolOutputs.set(ev.id, { content: ev.content, seq: entry.seq });
+        }
       }
     } else if (ev.kind === "approval_resolved" && !ev.allow) {
-      deniedApprovals.add(ev.request_id);
+      if (!deniedApprovals.has(ev.request_id)) {
+        deniedApprovals.set(ev.request_id, entry.seq);
+      }
     }
   }
 
@@ -964,20 +958,10 @@ export function buildSessionPathIndex(
   const sessionTouchedOrder = new Map<string, number>();
   const sessionTouchedItems: NormalizedItemPath[] = [];
   const sessionObservedItems: NormalizedItemPath[] = [];
-  const timedCdDirs: TimedDirRecord[] = [];
-  const timedUserDirs: TimedDirRecord[] = [];
-  const timedTouchedItems: TimedItemRecord[] = [];
-  const timedObservedItems: TimedItemRecord[] = [];
-  const firstTouchedMeta = new Map<
-    string,
-    { readonly seq: number; readonly at: number }
-  >();
 
   let persistentCwd: DirectoryCandidate = { kind: "project", dir: "" };
   let currentTurn: TurnPathRecord | null = null;
   let touchCounter = 0;
-  let activeEntrySeq = 0;
-  let activeEntryAt = 0;
   const seenToolIds = new Set<string>();
 
   const recordTouch = (turn: TurnPathRecord, item: NormalizedItemPath) => {
@@ -988,27 +972,12 @@ export function buildSessionPathIndex(
     sessionTouchedOrder.set(key, seq);
     prependUniqueItem(turn.touchedItems, item);
     prependUniqueItem(sessionTouchedItems, item);
-    timedTouchedItems.push({
-      item,
-      normKey: key,
-      seq: activeEntrySeq,
-      at: activeEntryAt,
-    });
-    if (!firstTouchedMeta.has(key)) {
-      firstTouchedMeta.set(key, { seq: activeEntrySeq, at: activeEntryAt });
-    }
   };
 
   const recordObserved = (turn: TurnPathRecord, item: NormalizedItemPath) => {
     if (!item.path) return;
     prependUniqueItem(turn.observedItems, item);
     prependUniqueItem(sessionObservedItems, item);
-    timedObservedItems.push({
-      item,
-      normKey: itemKey(item),
-      seq: activeEntrySeq,
-      at: activeEntryAt,
-    });
   };
 
   const recordCd = (turn: TurnPathRecord, dir: DirectoryCandidate) => {
@@ -1019,14 +988,12 @@ export function buildSessionPathIndex(
     turn.explicitlyResetToRoot = false;
     prependUniqueDir(turn.cdDirs, dir);
     prependUniqueDir(sessionCdDirs, dir);
-    timedCdDirs.push({ dir, seq: activeEntrySeq, at: activeEntryAt });
   };
 
   const recordUserDir = (turn: TurnPathRecord, dir: DirectoryCandidate) => {
     if (!isProjectRootDir(dir)) turn.explicitlyResetToRoot = false;
     prependUniqueDir(turn.userDirs, dir);
     prependUniqueDir(sessionUserDirs, dir);
-    timedUserDirs.push({ dir, seq: activeEntrySeq, at: activeEntryAt });
   };
 
   const processToolLike = (
@@ -1215,7 +1182,6 @@ export function buildSessionPathIndex(
             if (dir && !isProjectRootDir(dir)) {
               prependUniqueDir(turn.cdDirs, dir);
               prependUniqueDir(sessionCdDirs, dir);
-              timedCdDirs.push({ dir, seq: activeEntrySeq, at: activeEntryAt });
             }
           }
         }
@@ -1244,8 +1210,6 @@ export function buildSessionPathIndex(
   };
 
   for (const entry of events) {
-    activeEntrySeq = entry.seq;
-    activeEntryAt = entry.at;
     seqSet.add(entry.seq);
     const ev = entry.event;
     if (ev.kind === "user" || !currentTurn) {
@@ -1271,6 +1235,9 @@ export function buildSessionPathIndex(
       if (entry.at > currentTurn.endedAt) currentTurn.endedAt = entry.at;
       if (entry.seq > currentTurn.lastSeq) currentTurn.lastSeq = entry.seq;
     }
+
+    const currentTurnMaxSeq =
+      turnMaxSeqs[currentTurn.turnIndex] ?? currentTurn.lastSeq;
 
     if (ev.kind === "user" || ev.kind === "queued_message_sent") {
       const parsed = userMessageContent(ev.text);
@@ -1301,10 +1268,20 @@ export function buildSessionPathIndex(
     } else if (ev.kind === "tool") {
       if (seenToolIds.has(ev.id)) continue;
       seenToolIds.add(ev.id);
-      if (toolOutcomes.get(ev.id) === true) continue;
-      processToolLike(currentTurn, ev.name, ev.input, toolOutputs.get(ev.id));
+      const outcome = toolOutcomes.get(ev.id);
+      if (outcome && outcome.seq <= currentTurnMaxSeq && outcome.isError) {
+        continue;
+      }
+      const output = toolOutputs.get(ev.id);
+      processToolLike(
+        currentTurn,
+        ev.name,
+        ev.input,
+        output && output.seq <= currentTurnMaxSeq ? output.content : undefined,
+      );
     } else if (ev.kind === "approval") {
-      if (deniedApprovals.has(ev.request_id)) continue;
+      const deniedSeq = deniedApprovals.get(ev.request_id);
+      if (deniedSeq !== undefined && deniedSeq <= currentTurnMaxSeq) continue;
       if (ev.tool_use_id && seenToolIds.has(ev.tool_use_id)) continue;
       processToolLike(currentTurn, ev.tool, ev.input, undefined);
     } else if (ev.kind === "turn_changes") {
@@ -1322,6 +1299,7 @@ export function buildSessionPathIndex(
 
   return {
     projectRoot: root,
+    relevantEvents,
     turns,
     turnOrder,
     seqSet,
@@ -1330,11 +1308,6 @@ export function buildSessionPathIndex(
     sessionTouchedOrder,
     sessionTouchedItems,
     sessionObservedItems,
-    timedCdDirs,
-    timedUserDirs,
-    timedTouchedItems,
-    timedObservedItems,
-    firstTouchedMeta,
   };
 }
 
@@ -1530,6 +1503,38 @@ function isFallbackRecordAllowed(
   return true;
 }
 
+const MAX_BOUNDED_FALLBACK_CACHE = 32;
+const boundedFallbackCache = new WeakMap<
+  SessionPathIndex,
+  Map<string, SessionPathIndex>
+>();
+
+function getBoundedFallbackIndex(
+  fallbackIndex: SessionPathIndex | undefined,
+  cutoff: FallbackCutoff | undefined,
+): SessionPathIndex | undefined {
+  if (!fallbackIndex) return undefined;
+  if (!cutoff) return fallbackIndex;
+  let perIndex = boundedFallbackCache.get(fallbackIndex);
+  const cacheKey = `${cutoff.maxSeq ?? ""}\0${cutoff.maxAt ?? ""}\0${cutoff.tieBreakMaxSeq ?? ""}`;
+  if (perIndex) {
+    const hit = perIndex.get(cacheKey);
+    if (hit) return hit;
+  } else {
+    perIndex = new Map();
+    boundedFallbackCache.set(fallbackIndex, perIndex);
+  }
+  const allowed = fallbackIndex.relevantEvents.filter((entry) =>
+    isFallbackRecordAllowed(entry, cutoff),
+  );
+  const bounded =
+    allowed.length === fallbackIndex.relevantEvents.length
+      ? fallbackIndex
+      : buildSessionPathIndex(allowed, fallbackIndex.projectRoot);
+  writeBoundedMap(perIndex, cacheKey, bounded, MAX_BOUNDED_FALLBACK_CACHE);
+  return bounded;
+}
+
 function collectCandidateTargets(
   index: SessionPathIndex,
   fallbackIndex: SessionPathIndex | undefined,
@@ -1540,7 +1545,7 @@ function collectCandidateTargets(
   turnKey: string | undefined,
 ): {
   turn: TurnPathRecord | undefined;
-  fallbackCutoff: FallbackCutoff | undefined;
+  boundedFallback: SessionPathIndex | undefined;
   rootTarget: CandidateTarget;
   candidates: CandidateTarget[];
 } {
@@ -1556,6 +1561,10 @@ function collectCandidateTargets(
     fallbackIndex,
     turn,
     fallbackCutoffs,
+  );
+  const boundedFallback = getBoundedFallbackIndex(
+    fallbackIndex,
+    fallbackCutoff,
   );
   const orderedDirs: Array<{ dir: DirectoryCandidate; activeInTurn: boolean }> =
     [];
@@ -1619,33 +1628,19 @@ function collectCandidateTargets(
     }
   }
 
-  if (fallbackIndex) {
-    for (let i = fallbackIndex.timedCdDirs.length - 1; i >= 0; i--) {
-      const rec = fallbackIndex.timedCdDirs[i];
-      if (isFallbackRecordAllowed(rec, fallbackCutoff)) pushDir(rec.dir, false);
-    }
-    for (let i = fallbackIndex.timedUserDirs.length - 1; i >= 0; i--) {
-      const rec = fallbackIndex.timedUserDirs[i];
-      if (isFallbackRecordAllowed(rec, fallbackCutoff)) pushDir(rec.dir, false);
-    }
-    const allowedTouched: NormalizedItemPath[] = [];
-    for (let i = fallbackIndex.timedTouchedItems.length - 1; i >= 0; i--) {
-      const rec = fallbackIndex.timedTouchedItems[i];
-      if (isFallbackRecordAllowed(rec, fallbackCutoff)) {
-        allowedTouched.push(rec.item);
-      }
-    }
-    for (const dir of suffixMatchedDirs(allowedTouched, cleanRelNoSlash)) {
+  if (boundedFallback) {
+    for (const dir of boundedFallback.sessionCdDirs) pushDir(dir, false);
+    for (const dir of boundedFallback.sessionUserDirs) pushDir(dir, false);
+    for (const dir of suffixMatchedDirs(
+      boundedFallback.sessionTouchedItems,
+      cleanRelNoSlash,
+    )) {
       pushDir(dir, false);
     }
-    const allowedObserved: NormalizedItemPath[] = [];
-    for (let i = fallbackIndex.timedObservedItems.length - 1; i >= 0; i--) {
-      const rec = fallbackIndex.timedObservedItems[i];
-      if (isFallbackRecordAllowed(rec, fallbackCutoff)) {
-        allowedObserved.push(rec.item);
-      }
-    }
-    for (const dir of suffixMatchedDirs(allowedObserved, cleanRelNoSlash)) {
+    for (const dir of suffixMatchedDirs(
+      boundedFallback.sessionObservedItems,
+      cleanRelNoSlash,
+    )) {
       pushDir(dir, false);
     }
   }
@@ -1656,7 +1651,7 @@ function collectCandidateTargets(
     return built;
   });
 
-  return { turn, fallbackCutoff, rootTarget, candidates };
+  return { turn, boundedFallback, rootTarget, candidates };
 }
 
 function parseCleanRelativeReference(
@@ -1688,18 +1683,14 @@ function latestTouchOrderInIndex(
 
 function hasTouchedUpToTurn(
   index: SessionPathIndex,
-  fallbackIndex: SessionPathIndex | undefined,
+  boundedFallback: SessionPathIndex | undefined,
   turn: TurnPathRecord | undefined,
   normKey: string,
-  fallbackCutoff: FallbackCutoff | undefined,
 ): boolean {
   if (latestTouchOrderInIndex(index, turn, normKey) !== undefined) {
     return true;
   }
-  if (!fallbackIndex) return false;
-  const meta = fallbackIndex.firstTouchedMeta.get(normKey);
-  if (!meta) return false;
-  return isFallbackRecordAllowed(meta, fallbackCutoff);
+  return boundedFallback?.sessionTouchedOrder.has(normKey) ?? false;
 }
 
 function resolveSynchronously(
@@ -1713,7 +1704,7 @@ function resolveSynchronously(
   const parsed = parseCleanRelativeReference(reference);
   if (!parsed) return reference;
   const { cleanRelNoSlash, isDirectory } = parsed;
-  const { turn, fallbackCutoff, rootTarget, candidates } =
+  const { turn, boundedFallback, rootTarget, candidates } =
     collectCandidateTargets(
       index,
       fallbackIndex,
@@ -1753,25 +1744,11 @@ function resolveSynchronously(
 
   if (
     !turn?.explicitlyResetToRoot &&
-    !hasTouchedUpToTurn(
-      index,
-      fallbackIndex,
-      turn,
-      rootTarget.normKey,
-      fallbackCutoff,
-    )
+    !hasTouchedUpToTurn(index, boundedFallback, turn, rootTarget.normKey)
   ) {
     for (const cand of candidates) {
       if (isAlreadyPrefixed(cand)) continue;
-      if (
-        hasTouchedUpToTurn(
-          index,
-          fallbackIndex,
-          turn,
-          cand.normKey,
-          fallbackCutoff,
-        )
-      ) {
+      if (hasTouchedUpToTurn(index, boundedFallback, turn, cand.normKey)) {
         return cand.ref;
       }
     }
@@ -1796,20 +1773,11 @@ async function probeTargetExistence(
   isDirectory: boolean,
   probeDir: DirectoryProber,
   index: SessionPathIndex,
-  fallbackIndex: SessionPathIndex | undefined,
+  boundedFallback: SessionPathIndex | undefined,
   turn: TurnPathRecord | undefined,
-  fallbackCutoff: FallbackCutoff | undefined,
 ): Promise<ExistenceStatus> {
   if (target.ref.kind === "externalPath") {
-    if (
-      hasTouchedUpToTurn(
-        index,
-        fallbackIndex,
-        turn,
-        target.normKey,
-        fallbackCutoff,
-      )
-    ) {
+    if (hasTouchedUpToTurn(index, boundedFallback, turn, target.normKey)) {
       return "exists";
     }
     return "unknown";
@@ -1821,13 +1789,7 @@ async function probeTargetExistence(
   const baseName = slash >= 0 ? clean.slice(slash + 1) : clean;
   if (!baseName) return "unknown";
   if (SERVER_SKIPPED_NAMES.has(baseName)) {
-    return hasTouchedUpToTurn(
-      index,
-      fallbackIndex,
-      turn,
-      target.normKey,
-      fallbackCutoff,
-    )
+    return hasTouchedUpToTurn(index, boundedFallback, turn, target.normKey)
       ? "exists"
       : "unknown";
   }
@@ -1899,7 +1861,7 @@ export function createSessionPathResolver(options: {
     }
 
     const { cleanRelNoSlash, isDirectory } = parsed;
-    const { turn, fallbackCutoff, rootTarget, candidates } =
+    const { turn, boundedFallback, rootTarget, candidates } =
       collectCandidateTargets(
         index,
         fallbackIndex,
@@ -1927,9 +1889,8 @@ export function createSessionPathResolver(options: {
           isDirectory,
           probeDir,
           index,
-          fallbackIndex,
+          boundedFallback,
           turn,
-          fallbackCutoff,
         ),
         ...candidates.map((cand) =>
           probeTargetExistence(
@@ -1937,9 +1898,8 @@ export function createSessionPathResolver(options: {
             isDirectory,
             probeDir,
             index,
-            fallbackIndex,
+            boundedFallback,
             turn,
-            fallbackCutoff,
           ),
         ),
       ]);
@@ -1999,22 +1959,10 @@ export function createSessionPathResolver(options: {
 
         if (
           !turn?.explicitlyResetToRoot &&
-          !hasTouchedUpToTurn(
-            index,
-            fallbackIndex,
-            turn,
-            rootTarget.normKey,
-            fallbackCutoff,
-          )
+          !hasTouchedUpToTurn(index, boundedFallback, turn, rootTarget.normKey)
         ) {
           const touchedEarlier = existingCands.find((cand) =>
-            hasTouchedUpToTurn(
-              index,
-              fallbackIndex,
-              turn,
-              cand.normKey,
-              fallbackCutoff,
-            ),
+            hasTouchedUpToTurn(index, boundedFallback, turn, cand.normKey),
           );
           if (touchedEarlier) {
             return remember(touchedEarlier.ref);
