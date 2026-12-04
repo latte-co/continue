@@ -195,6 +195,14 @@ the subpixel:
       intent="danger"` (muted at rest, crimson on hover), and inline row
       confirmations always follow left-to-right `[取消 (subtle)] [确认移除/删除 (danger)]`
       ordering matching Dialog footers.
+    - **Busy vs Inert Disabled States (`aria-busy="true"` vs `:disabled`)**:
+      Inert `:disabled` controls flatten via explicit token mixes (`opacity: 1`,
+      `transition: none`) rather than group `opacity < 1` transitions so flex
+      reflows inside frosted dialogs never leave WKWebView backing-store strips;
+      actively submitting `busy` buttons (`aria-busy="true"`) wrap their spinner
+      inside `.ui-btn-spinner` and preserve their semantic `primary` / `danger` /
+      `subtle` fill at calm active intensity instead of collapsing into
+      `--color-disabled-bg`.
 
 - **Toolbar Non-Wrap Priority**: Inside `.ui-page-actions > .ui-filter-bar` (e.g.
   `SkillsSettings`), `.ui-search-wrap` uses `flex: 0 1 220px` (`min-width: 150px`)

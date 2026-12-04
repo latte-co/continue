@@ -373,7 +373,7 @@ export function SessionActions({
               variant="primary"
               size="md"
               busy={busy}
-              disabled={busy}
+              disabled={busy || !title.trim()}
             >
               {busy ? "保存中…" : "保存"}
             </Button>
