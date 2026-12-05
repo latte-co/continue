@@ -20,6 +20,9 @@ impl Object {
     pub fn key(&self) -> &str {
         &self.key
     }
+    pub fn size(&self) -> u64 {
+        self.size
+    }
     pub fn attach(&mut self, root: &Path) {
         self.root = root.to_owned();
     }
@@ -105,11 +108,38 @@ impl<W: Write> Write for HashedWriter<W> {
         self.output.flush()
     }
 }
-fn publish(temp: tempfile::NamedTempFile, root: &Path, key: String, size: u64) -> Result<Object> {
+pub fn existing_object(root: &Path, key: &str, size: u64) -> Option<Object> {
+    let candidate = Object {
+        key: key.to_owned(),
+        size,
+        root: root.to_owned(),
+    };
+    candidate.path().ok().map(|_| candidate)
+}
+
+pub fn sync_dir(root: &Path) -> Result<()> {
+    std::fs::File::open(root)?.sync_all()?;
+    Ok(())
+}
+
+fn publish_inner(
+    temp: tempfile::NamedTempFile,
+    root: &Path,
+    key: String,
+    size: u64,
+    sync_parent_dir: bool,
+) -> Result<(Object, bool)> {
+    if let Some(existing) = existing_object(root, &key, size) {
+        return Ok((existing, false));
+    }
     temp.as_file().sync_all()?;
+    let mut inserted = false;
     match temp.persist_noclobber(root.join(&key)) {
         Ok(_) => {
-            std::fs::File::open(root)?.sync_all()?;
+            inserted = true;
+            if sync_parent_dir {
+                sync_dir(root)?;
+            }
         }
         Err(e) if e.error.kind() == std::io::ErrorKind::AlreadyExists => {}
         Err(e) => return Err(e.error.into()),
@@ -120,7 +150,11 @@ fn publish(temp: tempfile::NamedTempFile, root: &Path, key: String, size: u64) -
         root: root.to_owned(),
     };
     object.path()?;
-    Ok(object)
+    Ok((object, inserted))
+}
+
+fn publish(temp: tempfile::NamedTempFile, root: &Path, key: String, size: u64) -> Result<Object> {
+    Ok(publish_inner(temp, root, key, size, true)?.0)
 }
 pub fn prepare(root: &Path) -> Result<PathBuf> {
     use std::os::unix::fs::PermissionsExt;
@@ -146,40 +180,100 @@ pub fn save_json(root: &Path, value: &impl Serialize) -> Result<Object> {
     drop(writer);
     publish(temp, root, key, size)
 }
-pub fn save_bytes(root: &Path, bytes: &[u8]) -> Result<Object> {
+pub fn save_bytes_batched(root: &Path, bytes: &[u8]) -> Result<(Object, bool)> {
+    let key = format!("{:x}", Sha256::digest(bytes));
+    let size = bytes.len() as u64;
+    if let Some(existing) = existing_object(root, &key, size) {
+        return Ok((existing, false));
+    }
     let mut temp = tempfile::NamedTempFile::new_in(root)?;
-    let mut writer = HashedWriter {
-        output: BufWriter::new(temp.as_file_mut()),
-        digest: Sha256::new(),
-        size: 0,
-    };
-    writer.write_all(bytes)?;
-    writer.flush()?;
-    let key = format!("{:x}", writer.digest.clone().finalize());
-    let size = writer.size;
-    drop(writer);
-    publish(temp, root, key, size)
+    temp.as_file_mut().write_all(bytes)?;
+    temp.as_file_mut().flush()?;
+    publish_inner(temp, root, key, size, false)
 }
-pub async fn save_file(root: &Path, mut source: impl AsyncRead + Unpin) -> Result<Object> {
-    let temp = tempfile::NamedTempFile::new_in(root)?;
-    let mut output = tokio::fs::File::from_std(temp.reopen()?);
+
+pub fn save_bytes(root: &Path, bytes: &[u8]) -> Result<Object> {
+    let (object, inserted) = save_bytes_batched(root, bytes)?;
+    if inserted {
+        sync_dir(root)?;
+    }
+    Ok(object)
+}
+
+pub async fn save_file_batched(
+    root: &Path,
+    mut source: impl AsyncRead + Unpin,
+) -> Result<(Object, bool)> {
+    const INLINE_DEDUP_LIMIT: usize = 256 * 1024;
     let mut digest = Sha256::new();
-    let mut size = 0;
-    let mut chunk = vec![0; 64 * 1024];
+    let mut size = 0u64;
+    let mut chunk = vec![0u8; 64 * 1024];
+    let mut small_buf: Option<Vec<u8>> = Some(Vec::new());
+    let mut temp_writer: Option<(tempfile::NamedTempFile, tokio::fs::File)> = None;
+
     loop {
         let n = source.read(&mut chunk).await?;
         if n == 0 {
             break;
         }
         digest.update(&chunk[..n]);
-        output.write_all(&chunk[..n]).await?;
         size += n as u64;
+        if let Some(buf) = small_buf.as_mut() {
+            if buf.len().saturating_add(n) <= INLINE_DEDUP_LIMIT {
+                buf.extend_from_slice(&chunk[..n]);
+            } else {
+                let spilled = small_buf.take().unwrap_or_default();
+                let root_buf = root.to_owned();
+                let created = tokio::task::spawn_blocking(
+                    move || -> Result<(tempfile::NamedTempFile, std::fs::File)> {
+                        let temp = tempfile::NamedTempFile::new_in(&root_buf)?;
+                        let reopened = temp.reopen()?;
+                        Ok((temp, reopened))
+                    },
+                )
+                .await??;
+                let mut async_file = tokio::fs::File::from_std(created.1);
+                if !spilled.is_empty() {
+                    async_file.write_all(&spilled).await?;
+                }
+                async_file.write_all(&chunk[..n]).await?;
+                temp_writer = Some((created.0, async_file));
+            }
+        } else if let Some((_, async_file)) = temp_writer.as_mut() {
+            async_file.write_all(&chunk[..n]).await?;
+        }
         tokio::task::yield_now().await;
     }
+
+    let key = format!("{:x}", digest.finalize());
+    let root_owned = root.to_owned();
+    if let Some(buf) = small_buf {
+        return tokio::task::spawn_blocking(move || {
+            if let Some(existing) = existing_object(&root_owned, &key, size) {
+                return Ok((existing, false));
+            }
+            let mut temp = tempfile::NamedTempFile::new_in(&root_owned)?;
+            temp.as_file_mut().write_all(&buf)?;
+            temp.as_file_mut().flush()?;
+            publish_inner(temp, &root_owned, key, size, false)
+        })
+        .await?;
+    }
+
+    let (temp, mut output) = temp_writer.context("临时快照写入器缺失")?;
     output.flush().await?;
-    output.sync_all().await?;
     drop(output);
-    publish(temp, root, format!("{:x}", digest.finalize()), size)
+    tokio::task::spawn_blocking(move || publish_inner(temp, &root_owned, key, size, false)).await?
+}
+
+#[cfg(test)]
+pub async fn save_file(root: &Path, source: impl AsyncRead + Unpin) -> Result<Object> {
+    let (object, inserted) = save_file_batched(root, source).await?;
+    if inserted {
+        let root_owned = root.to_owned();
+        tokio::task::spawn_blocking(move || sync_dir(&root_owned)).await??;
+    }
+    Ok(object)
 }
 #[derive(Clone, Serialize)]
 #[serde(untagged)]
@@ -257,7 +351,7 @@ impl Contents {
             None
         }
     }
-    fn digest(&self) -> String {
+    pub fn digest(&self) -> String {
         match self {
             Self::Legacy(bytes) => format!("{:x}", Sha256::digest(bytes)),
             Self::Object(o) => o.key.clone(),

@@ -2278,3 +2278,47 @@ TRAE documents a parent-linked side window with separate input and history
 ([interaction](https://docs.trae.cn/ide_chat)). Both installed app-server schemas expose
 `thread/fork`; Traex also exposes the single-question `turn/btw` RPC. Latte uses a
 persistent fork for multi-turn follow-ups and reopening.
+
+## Observability, storage concurrency, and incremental wire capabilities
+
+`crates/latte-work-log` provides bounded JSON-lines rotating logging (`10 MiB` per file
+across at most `5` files, `8 KiB` per entry, `0o700` directory and `0o600` non-symlink
+file permissions) with built-in credential/proxy redaction and panic hooks. The host
+daemon writes `<state_dir>/logs/server.log` (and `<state_dir>/logs/bootstrap.log` on
+pre-logger startup failures); the desktop app writes `~/.latte/continue/logs/desktop.log`
+and bridges rate-limited WebView `ErrorBoundary` / unhandled error events through
+`log_frontend_error`. `latte-work-client` retains a bounded `8 KiB` redacted `stderr`
+ring buffer from local/SSH bridge children to surface transport failure diagnostics
+without logging prompts, replies, or credentials.
+
+The server binds `control.sock` before background CLI discovery and timestamp-guarded
+deferred snapshot garbage collection, runs SQLite in WAL mode (`synchronous=NORMAL`)
+with an isolated `ReadPool` of repeatable-read (`BEGIN DEFERRED`) connections on
+`spawn_blocking`, commits burst main-turn events in single SQLite transactions while
+preserving per-event boundaries, and maintains indexed `session_activity` and
+`state_seq_counter` watermarks via SQLite triggers. Workspace snapshots skip unchanged
+files through a 1-second racy-Git-guarded `(dev, ino, size, mtime, mode)` `StatIndex`,
+keep read-only summaries and single-file patches write-free, deduplicate objects before
+staging, sync the snapshot directory once per capture batch, and persist follow-up turn
+baselines as `DeltaManifest`s against the session's initial manifest.
+
+`Response::Hello` advertises additive capabilities (`incremental_sync`, `binary_base64`,
+`multiplexed_rpc`, `long_poll`) that default to `false` on older servers:
+- `multiplexed_rpc`: wraps post-handshake frames in `{"id", "request"}` / `{"id", "response"}`
+  envelopes so `Read`, `Control`, and `Metadata` lanes share one SSH bridge without
+  head-of-line blocking, and a single timed-out request releases only its own slot
+  instead of terminating the shared tunnel. `Send` admission reservations still occur
+  synchronously upon frame decode before lifecycle or file gates.
+- `incremental_sync` & `long_poll`: `SyncSessionStates` reconciles host-wide session
+  lists (`Sidebar`, `Pinned`, `Recent`, and settled foreground sessions) via monotonic
+  `(state_seq, runtime_seq)` watermarks (`SessionStatePatch` for status/unread/runtime
+  transitions, `SessionStateUpsert` for new or renamed sessions, and automatic `reset`
+  fallback across `server_id` changes) while refreshing `active_session_id` liveness.
+  `PollSync`, `ChangeSummary`, and `GitReview` accept revision/prediction acknowledgements,
+  `TaskChange` / `GitReviewFile` expose `diff_key` digests for client LRU caching, and
+  `TurnProvider::Cached` reuses verified launch configurations within the same connection
+  without persisting credentials.
+- `binary_base64`: encodes `SourcePreview`, `TerminalOutput`, `ImagePreviewChunk`, and
+  `AttachmentChunkBase64` payloads in Base64 across SSH and Tauri `RawValue` IPC while
+  remaining transparent to Rust `Client::request` callers and falling back to byte arrays
+  for legacy servers.

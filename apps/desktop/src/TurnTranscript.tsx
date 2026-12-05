@@ -13,101 +13,147 @@ import {
 } from "./activity";
 import { queuedInputReceipts } from "./transcript";
 
+interface CachedTurnEntry {
+  length: number;
+  lastEvent: Event;
+  receiptCount: number;
+  turn: TranscriptTurn;
+}
+
+const settledTurnCache = new WeakMap<Event, CachedTurnEntry>();
+
+function buildSingleTurn(
+  events: Event[],
+  receipts: ReturnType<typeof queuedInputReceipts>,
+) {
+  let items = activityTranscript(events, receipts).filter(
+    (item) =>
+      !(
+        item.type === "event" &&
+        item.value.kind === "notice" &&
+        (/^模型：/.test(item.value.text) ||
+          /^Provider：.* · 模型：/.test(item.value.text))
+      ),
+  );
+  const first = items[0];
+  const user = first?.type === "user" && !first.handoff ? first : undefined;
+  if (user) items.shift();
+  let end: Event | undefined;
+  for (let i = events.length - 1; i >= 0; i--) {
+    if (events[i].event.kind === "state") {
+      end = events[i];
+      break;
+    }
+  }
+  const completed =
+    end?.event.kind === "state" && end.event.status === "completed";
+  const stopped = end?.event.kind === "state" && end.event.status === "stopped";
+  if (stopped)
+    items = items.filter(
+      (item) =>
+        !(
+          item.type === "event" &&
+          item.value.kind === "state" &&
+          item.value.status === "stopped"
+        ),
+    );
+  const isTool = (item: ActivityItem) =>
+    item.type === "tool" ||
+    item.type === "tools" ||
+    item.type === "tool_images";
+  const duration = end && user ? end.at - events[0].at : null;
+  const elapsed = stopped
+    ? `已停止${duration != null && duration >= 1000 ? ` · ${formatElapsed(duration)}` : ""}`
+    : duration != null
+      ? formatElapsed(duration)
+      : "执行过程";
+  const reply = finalReplyItems(items);
+  const lastAssistant = reply.at(-1);
+  const finalIndex = reply.length ? items.indexOf(reply[0]) : -1;
+  // Plain text has no semantic phase. Keep the whole terminal reply, and
+  // retain earlier prose in the explicitly labelled, expandable process.
+  const hasFinal =
+    !!user &&
+    completed &&
+    finalIndex >= 0 &&
+    !items.some(
+      (item) =>
+        item.type === "event" &&
+        (item.value.kind === "approval" || item.value.kind === "question") &&
+        !item.resolved,
+    );
+  const segments = activitySegments(items, (item, index) =>
+    stopped
+      ? isTool(item)
+      : hasFinal && index < finalIndex && isProcessActivity(item),
+  );
+  return {
+    key: `${events[0].session_id}:${events[0].seq}`,
+    user,
+    status: end?.event.kind === "state" ? end.event.status : undefined,
+    finalKey: hasFinal ? lastAssistant?.key : undefined,
+    finalText: hasFinal
+      ? reply.map((item) => item.text).join("\n\n")
+      : undefined,
+    finalAt: hasFinal ? end?.at : undefined,
+    stopped,
+    elapsed,
+    segments,
+    processCount: segments.filter((part) => part.process).length,
+    process: segments
+      .filter((part) => part.process)
+      .flatMap((part) => part.items),
+    visible: segments
+      .filter((part) => !part.process)
+      .flatMap((part) => part.items),
+  };
+}
+
+export type TranscriptTurn = ReturnType<typeof buildSingleTurn>;
+
 /** Fold confirmed outcomes only; stopped turns retain their prose and approvals. */
-export function turnTranscript(events: Event[]) {
+export function turnTranscript(events: Event[]): TranscriptTurn[] {
   const receipts = queuedInputReceipts(events);
+  const receiptCount = receipts.size;
   const groups: Event[][] = [];
   for (const event of events) {
     if (event.event.kind === "user" || !groups.length) groups.push([]);
     groups.at(-1)!.push(event);
   }
-  return groups.map((events) => {
-    let items = activityTranscript(events, receipts).filter(
-      (item) =>
-        !(
-          item.type === "event" &&
-          item.value.kind === "notice" &&
-          (/^模型：/.test(item.value.text) ||
-            /^Provider：.* · 模型：/.test(item.value.text))
-        ),
-    );
-    const first = items[0];
-    const user = first?.type === "user" && !first.handoff ? first : undefined;
-    if (user) items.shift();
-    let end: Event | undefined;
-    for (let i = events.length - 1; i >= 0; i--) {
-      if (events[i].event.kind === "state") {
-        end = events[i];
-        break;
+  return groups.map((group, groupIndex) => {
+    const isHistorical = groupIndex < groups.length - 1;
+    const anchor = group[0];
+    const lastEvent = group[group.length - 1];
+    if (isHistorical && anchor && lastEvent) {
+      const cached = settledTurnCache.get(anchor);
+      if (
+        cached &&
+        cached.length === group.length &&
+        cached.lastEvent === lastEvent &&
+        cached.receiptCount === receiptCount
+      ) {
+        return cached.turn;
       }
     }
-    const completed =
-      end?.event.kind === "state" && end.event.status === "completed";
-    const stopped =
-      end?.event.kind === "state" && end.event.status === "stopped";
-    if (stopped)
-      items = items.filter(
-        (item) =>
-          !(
-            item.type === "event" &&
-            item.value.kind === "state" &&
-            item.value.status === "stopped"
-          ),
-      );
-    const isTool = (item: ActivityItem) =>
-      item.type === "tool" ||
-      item.type === "tools" ||
-      item.type === "tool_images";
-    const duration = end && user ? end.at - events[0].at : null;
-    const elapsed = stopped
-      ? `已停止${duration != null && duration >= 1000 ? ` · ${formatElapsed(duration)}` : ""}`
-      : duration != null
-        ? formatElapsed(duration)
-        : "执行过程";
-    const reply = finalReplyItems(items);
-    const lastAssistant = reply.at(-1);
-    const finalIndex = reply.length ? items.indexOf(reply[0]) : -1;
-    // Plain text has no semantic phase. Keep the whole terminal reply, and
-    // retain earlier prose in the explicitly labelled, expandable process.
-    const hasFinal =
-      !!user &&
-      completed &&
-      finalIndex >= 0 &&
-      !items.some(
-        (item) =>
-          item.type === "event" &&
-          (item.value.kind === "approval" || item.value.kind === "question") &&
-          !item.resolved,
-      );
-    const segments = activitySegments(items, (item, index) =>
-      stopped
-        ? isTool(item)
-        : hasFinal && index < finalIndex && isProcessActivity(item),
-    );
-    return {
-      key: `${events[0].session_id}:${events[0].seq}`,
-      user,
-      status: end?.event.kind === "state" ? end.event.status : undefined,
-      finalKey: hasFinal ? lastAssistant?.key : undefined,
-      finalText: hasFinal
-        ? reply.map((item) => item.text).join("\n\n")
-        : undefined,
-      finalAt: hasFinal ? end?.at : undefined,
-      stopped,
-      elapsed,
-      segments,
-      processCount: segments.filter((part) => part.process).length,
-      process: segments
-        .filter((part) => part.process)
-        .flatMap((part) => part.items),
-      visible: segments
-        .filter((part) => !part.process)
-        .flatMap((part) => part.items),
-    };
+    const built = buildSingleTurn(group, receipts);
+    if (
+      isHistorical &&
+      anchor &&
+      lastEvent &&
+      (built.status === "completed" ||
+        built.status === "stopped" ||
+        built.status === "failed")
+    ) {
+      settledTurnCache.set(anchor, {
+        length: group.length,
+        lastEvent,
+        receiptCount,
+        turn: built,
+      });
+    }
+    return built;
   });
 }
-
-export type TranscriptTurn = ReturnType<typeof turnTranscript>[number];
 
 export interface TurnRenderContext {
   turn: TranscriptTurn;

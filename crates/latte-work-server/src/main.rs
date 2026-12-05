@@ -45,6 +45,38 @@ use tokio_util::codec::{FramedRead, LinesCodec};
 
 use agents::CommandSkillCache;
 
+type BinaryStamp = (u64, i64, i64, u64);
+
+#[derive(Default)]
+struct ProbeCache {
+    permissions: HashMap<
+        (String, BinaryStamp),
+        (
+            std::time::Instant,
+            Vec<latte_work_protocol::AgentPermissionMode>,
+        ),
+    >,
+}
+
+fn binary_stamp(binary: &str) -> BinaryStamp {
+    use std::os::unix::fs::MetadataExt;
+    match std::fs::metadata(binary) {
+        Ok(meta) => (meta.ino(), meta.mtime(), meta.mtime_nsec(), meta.len()),
+        Err(_) => (0, 0, 0, 0),
+    }
+}
+
+async fn discover_agents_with_env() -> Vec<(String, AgentInfo)> {
+    let environment_warning = agent_environment::initialize().await;
+    let mut agents = agents::discover().await;
+    if let Some(warning) = environment_warning {
+        for (_, agent) in &mut agents {
+            agent.detail = format!("{} · {warning}", agent.detail);
+        }
+    }
+    agents
+}
+
 #[derive(Clone)]
 struct Service {
     attachments: Arc<Mutex<attachments::Attachments>>,
@@ -53,16 +85,77 @@ struct Service {
     lifecycle: Arc<upgrade::Lifecycle>,
     terminals: terminal::SharedTerminals,
     database: Database,
+    read_pool: Arc<store::ReadPool>,
+    state_hub: Arc<store::StateHub>,
     runs: Runs,
     title_refresh: Arc<Mutex<runtime::TitleRefreshCache>>,
     command_skill_paths: Arc<Mutex<CommandSkillCache>>,
     command_probes: Arc<tokio::sync::Semaphore>,
+    admission_probes: Arc<tokio::sync::Semaphore>,
+    probe_cache: Arc<Mutex<ProbeCache>>,
     file_admission: Arc<tokio::sync::RwLock<()>>,
-    agents: Vec<(String, AgentInfo)>,
+    agents: Arc<tokio::sync::OnceCell<Vec<(String, AgentInfo)>>>,
     server_id: String,
     providers: Arc<Mutex<providers::ProviderStore>>,
 }
 impl Service {
+    async fn agents_list(&self) -> &[(String, AgentInfo)] {
+        self.agents
+            .get_or_init(discover_agents_with_env)
+            .await
+            .as_slice()
+    }
+    async fn cached_permission_modes(
+        &self,
+        agent: &str,
+        binary: &str,
+        for_admission: bool,
+    ) -> Result<Vec<latte_work_protocol::AgentPermissionMode>> {
+        let key = (agent.to_owned(), binary_stamp(binary));
+        if let Ok(mut cache) = self.probe_cache.lock() {
+            if let Some((saved_at, modes)) = cache.permissions.get(&key)
+                && saved_at.elapsed() < Duration::from_secs(60)
+            {
+                return Ok(modes.clone());
+            }
+            cache
+                .permissions
+                .retain(|_, (t, _)| t.elapsed() < Duration::from_secs(60));
+        }
+        let semaphore = if for_admission {
+            &self.admission_probes
+        } else {
+            &self.command_probes
+        };
+        let _permit = semaphore.try_acquire().context(if for_admission {
+            "权限能力正在加载，请稍后重试"
+        } else {
+            "权限选项正在加载，请稍后重试"
+        })?;
+        let modes = agents::permission_modes(agent, binary).await?;
+        if let Ok(mut cache) = self.probe_cache.lock()
+            && cache.permissions.len() < 128
+        {
+            cache
+                .permissions
+                .insert(key, (std::time::Instant::now(), modes.clone()));
+        }
+        Ok(modes)
+    }
+    async fn cached_native_models(
+        &self,
+        agent: &str,
+        binary: &str,
+        project_path: Option<&str>,
+        model: Option<&str>,
+        environment: &latte_work_protocol::AgentEnvironment,
+    ) -> Result<Response> {
+        let _permit = self
+            .command_probes
+            .try_acquire()
+            .context("模型列表正在加载，请稍后重试")?;
+        agents::native_models(agent, binary, project_path, model, environment).await
+    }
     async fn resolve_native_model(
         &self,
         agent: &str,
@@ -77,50 +170,51 @@ impl Service {
         if agent == "opencode" {
             return Ok(());
         }
+        let binary = self.agent_binary(agent).await?;
         let _permit = self
-            .command_probes
+            .admission_probes
             .try_acquire()
             .context("模型能力正在加载，请稍后重试")?;
         if agent == "codex" {
             agents::codex::validate_selection(
-                self.agent_binary(agent)?,
+                &binary,
                 Some(path),
                 config.model.as_deref(),
                 config.effort,
                 &config.environment,
             )
-            .await?;
-            return Ok(());
-        }
-        if agent == "cursor" {
+            .await
+        } else if agent == "cursor" {
             agents::cursor::validate_selection(
-                self.agent_binary(agent)?,
+                &binary,
+                Some(path),
+                config.model.as_deref(),
+                config.effort,
+                &config.environment,
+            )
+            .await
+        } else {
+            config.traex_model = agents::traex::validate_selection(
+                &binary,
                 Some(path),
                 config.model.as_deref(),
                 config.effort,
                 &config.environment,
             )
             .await?;
-            return Ok(());
+            Ok(())
         }
-        config.traex_model = agents::traex::validate_selection(
-            self.agent_binary(agent)?,
-            Some(path),
-            config.model.as_deref(),
-            config.effort,
-            &config.environment,
-        )
-        .await?;
-        Ok(())
     }
-    fn agent_entry(&self, id: &str) -> Result<&(String, AgentInfo)> {
-        self.agents
+    async fn agent_entry(&self, id: &str) -> Result<(String, AgentInfo)> {
+        self.agents_list()
+            .await
             .iter()
             .find(|(_, info)| info.id == id)
+            .cloned()
             .context("此 Agent 尚未实现")
     }
-    fn agent_binary(&self, id: &str) -> Result<&str> {
-        let (binary, info) = self.agent_entry(id)?;
+    async fn agent_binary(&self, id: &str) -> Result<String> {
+        let (binary, info) = self.agent_entry(id).await?;
         if !info.available {
             bail!(
                 "{} CLI 不可用；请在此 Host 安装并登录后重启 Server",
@@ -163,11 +257,26 @@ async fn entry() -> Result<()> {
     };
     let dir = prepare_dir(&dir)?;
     match args[0].as_str() {
-        "serve" => serve(&dir).await,
+        "serve" => {
+            if let Err(error) = serve(&dir).await {
+                latte_work_log::write_bootstrap_error(&dir, &format!("{error:#}"));
+                tracing::error!(
+                    target: "latte_work_server::bootstrap",
+                    state_dir = %dir.display(),
+                    "server daemon terminated with error: {error:#}"
+                );
+                return Err(error);
+            }
+            Ok(())
+        }
         "connect" => bridge(&dir).await,
         "connect-local" => match upgrade::connect_local(&dir).await {
             Ok(stream) => forward(stream).await,
             Err(error) => {
+                latte_work_log::write_bootstrap_error(
+                    &dir,
+                    &format!("connect-local failed: {error:#}"),
+                );
                 let response = Response::Error {
                     code: "local_upgrade_required".into(),
                     message: error.to_string(),
@@ -267,6 +376,11 @@ impl Drop for ActiveConnectionGuard {
 
 async fn serve(dir: &Path) -> Result<()> {
     let _lock = lock(dir)?;
+    let mirror_stderr = std::io::IsTerminal::is_terminal(&std::io::stderr())
+        || std::env::var("LATTE_WORK_LOG_STDERR").as_deref() == Ok("1");
+    let mut log_cfg = latte_work_log::LogConfig::new(dir.join("logs"), "server.log");
+    log_cfg.mirror_stderr = mirror_stderr;
+    let _ = latte_work_log::init_global(log_cfg, "latte-continue-server");
     let socket = dir.join("control.sock");
     if let Ok(metadata) = socket.symlink_metadata() {
         if !metadata.file_type().is_socket() {
@@ -274,14 +388,14 @@ async fn serve(dir: &Path) -> Result<()> {
         }
         std::fs::remove_file(&socket)?;
     }
-    let database = Arc::new(Mutex::new(store::Store::open(&dir.join("state.sqlite"))?));
-    let environment_warning = agent_environment::initialize().await;
-    let mut agents = agents::discover().await;
-    if let Some(warning) = environment_warning {
-        for (_, agent) in &mut agents {
-            agent.detail = format!("{} · {warning}", agent.detail);
-        }
-    }
+    let gc_cutoff = std::time::SystemTime::now()
+        .checked_sub(Duration::from_secs(2))
+        .unwrap_or(std::time::UNIX_EPOCH);
+    let opened_store = store::Store::open_with_options(&dir.join("state.sqlite"), true)?;
+    let read_pool = opened_store.open_read_pool(4)?;
+    let state_hub = opened_store.state_hub();
+    let database = Arc::new(Mutex::new(opened_store));
+    let agents = Arc::new(tokio::sync::OnceCell::new());
     let service = Service {
         skills: Arc::new(skills::Skills::new(dir)?),
         skill_worker: skill_worker::Worker::new(),
@@ -290,10 +404,14 @@ async fn serve(dir: &Path) -> Result<()> {
         terminals: Arc::new(Mutex::new(terminal::Terminals::default())),
         providers: Arc::new(Mutex::new(providers::ProviderStore::open(dir)?)),
         database,
+        read_pool,
+        state_hub,
         runs: Arc::new(Mutex::new(HashMap::new())),
         title_refresh: Arc::new(Mutex::new(runtime::TitleRefreshCache::default())),
         command_skill_paths: Arc::new(Mutex::new(CommandSkillCache::default())),
         command_probes: Arc::new(tokio::sync::Semaphore::new(2)),
+        admission_probes: Arc::new(tokio::sync::Semaphore::new(4)),
+        probe_cache: Arc::default(),
         file_admission: Arc::new(tokio::sync::RwLock::new(())),
         agents,
         server_id: uuid::Uuid::new_v4().to_string(),
@@ -301,12 +419,37 @@ async fn serve(dir: &Path) -> Result<()> {
     let listener = UnixListener::bind(&socket)?;
     std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o600))?;
     let bound_socket = socket_identity(&socket);
+    {
+        let agents_warmup = service.agents.clone();
+        tokio::spawn(async move {
+            let _ = agents_warmup.get_or_init(discover_agents_with_env).await;
+        });
+        let gc_database = service.database.clone();
+        tokio::task::spawn_blocking(move || {
+            if let Err(error) = runtime::db(&gc_database, |store| {
+                store.run_deferred_snapshot_gc(gc_cutoff)
+            }) {
+                tracing::warn!(
+                    target: "latte_work_server::store",
+                    "deferred snapshot GC skipped: {error:#}"
+                );
+            }
+        });
+    }
     let active_connections = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    eprintln!(
-        "Continue server {} listening at {}",
-        service.server_id,
-        socket.display()
+    tracing::info!(
+        target: "latte_work_server",
+        server_id = %service.server_id,
+        socket = %socket.display(),
+        "Continue server listening"
     );
+    if mirror_stderr {
+        eprintln!(
+            "Continue server {} listening at {}",
+            service.server_id,
+            socket.display()
+        );
+    }
     let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
     let check_period = orphan_check_interval();
     let mut orphan_check =
@@ -322,7 +465,10 @@ async fn serve(dir: &Path) -> Result<()> {
                 tokio::spawn(async move {
                     let _guard = guard;
                     if let Err(e)=connection(stream,service).await {
-                        eprintln!("client disconnected: {e}");
+                        tracing::warn!(
+                            target: "latte_work_server::connection",
+                            "client connection ended with error: {e:#}"
+                        );
                     }
                 });
             },
@@ -337,7 +483,11 @@ async fn serve(dir: &Path) -> Result<()> {
                     && service.terminals.lock().is_ok_and(|terminals| terminals.is_empty())
                     && agents::codex_jobs::registry().inventory().is_empty()
                 {
-                    eprintln!("Continue server {}: control socket removed while idle; exiting", service.server_id);
+                    tracing::info!(
+                        target: "latte_work_server",
+                        server_id = %service.server_id,
+                        "control socket removed while idle; exiting"
+                    );
                     break;
                 }
             },
@@ -358,12 +508,20 @@ async fn drain_service(service: &Service) -> Result<()> {
     *service.lifecycle.draining.write().await = true;
     match service.terminals.lock() {
         Ok(mut terminals) => terminals.close_all(),
-        Err(error) => eprintln!("Terminal shutdown remains unconfirmed: {error}"),
+        Err(error) => tracing::error!(
+            target: "latte_work_server::drain",
+            server_id = %service.server_id,
+            "terminal shutdown remains unconfirmed: {error}"
+        ),
     }
     let controls: Vec<_> = match service.runs.lock() {
         Ok(runs) => runs.values().map(|run| run.control.clone()).collect(),
         Err(error) => {
-            eprintln!("Agent shutdown inventory unavailable: {error}");
+            tracing::error!(
+                target: "latte_work_server::drain",
+                server_id = %service.server_id,
+                "agent shutdown inventory unavailable: {error}"
+            );
             Vec::new()
         }
     };
@@ -386,125 +544,620 @@ async fn drain_service(service: &Service) -> Result<()> {
         .collect();
     while let Some(result) = closing.next().await {
         if let Err(error) = result {
-            eprintln!("Agent shutdown remains unconfirmed: {error}");
+            tracing::error!(
+                target: "latte_work_server::drain",
+                server_id = %service.server_id,
+                "agent shutdown remains unconfirmed: {error:#}"
+            );
         }
     }
     // An observation deadline cannot destroy a resource owner. Keep the runtime
     // alive until direct children are reaped; forced OS termination is best effort.
     while !jobs.wait_drained(Duration::from_secs(5)).await {
-        eprintln!("Codex auxiliary cleanup remains unconfirmed; continuing drain");
+        tracing::warn!(
+            target: "latte_work_server::drain",
+            server_id = %service.server_id,
+            "Codex auxiliary cleanup remains unconfirmed; continuing drain"
+        );
     }
     Ok(())
 }
+const MAX_CONNECTION_PROVIDER_CACHE: usize = 32;
+
+#[derive(serde::Deserialize)]
+struct MultiplexedRequestEnvelope {
+    id: u64,
+    request: Box<serde_json::value::RawValue>,
+}
+
+#[derive(serde::Serialize)]
+struct MultiplexedResponseEnvelope<'a> {
+    id: u64,
+    response: &'a serde_json::value::RawValue,
+}
+
+fn resolve_connection_provider(
+    cache: &Mutex<HashMap<String, latte_work_protocol::TurnProvider>>,
+    slot: &mut Option<latte_work_protocol::TurnProvider>,
+) -> Result<()> {
+    use latte_work_protocol::TurnProvider;
+    use sha2::{Digest, Sha256};
+    let Some(current) = slot.as_ref() else {
+        return Ok(());
+    };
+    match current {
+        TurnProvider::Cli => Ok(()),
+        TurnProvider::Cached { digest } => {
+            let resolved = cache
+                .lock()
+                .map_err(|_| anyhow::anyhow!("连接 Provider 缓存锁异常"))?
+                .get(digest)
+                .cloned()
+                .context("连接级 Provider 缓存未命中，请重新连接后重试")?;
+            *slot = Some(resolved);
+            Ok(())
+        }
+        TurnProvider::Snapshot(_) | TurnProvider::Configured { .. } => {
+            if let Ok(bytes) = serde_json::to_vec(current) {
+                let digest = format!("{:x}", Sha256::digest(bytes));
+                if let Ok(mut map) = cache.lock()
+                    && (map.len() < MAX_CONNECTION_PROVIDER_CACHE || map.contains_key(&digest))
+                {
+                    map.insert(digest, current.clone());
+                }
+            }
+            Ok(())
+        }
+    }
+}
+
+fn resolve_request_provider_cache(
+    cache: &Mutex<HashMap<String, latte_work_protocol::TurnProvider>>,
+    request: &mut Request,
+) -> Result<()> {
+    match request {
+        Request::Send { provider, .. }
+        | Request::SendQueued { provider, .. }
+        | Request::DispatchQueuedMessage { provider, .. }
+        | Request::ResumeMessageQueue { provider, .. }
+        | Request::OpenAgentSession { provider, .. }
+        | Request::AgentCommands { provider, .. }
+        | Request::SkillInfo { provider, .. }
+        | Request::RenameSession { provider, .. }
+        | Request::SubagentHistory { provider, .. } => resolve_connection_provider(cache, provider),
+        _ => Ok(()),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn execute_decoded_request(
+    service: &Service,
+    ready: &std::sync::atomic::AtomicBool,
+    claims: &Mutex<upgrade::ConnectionClaims>,
+    decoded: std::result::Result<Request, serde_json::Error>,
+    provider_err: Option<anyhow::Error>,
+    admission: Result<Option<admission::Guard>>,
+    raw_len: usize,
+    use_base64: bool,
+) -> Result<Vec<u8>> {
+    let rpc_started = std::time::Instant::now();
+    let (method_name, req_session_id, req_id) = match &decoded {
+        Ok(req) => request_telemetry(req),
+        Err(_) => ("invalid_json", None, None),
+    };
+    let draining = service.lifecycle.draining.read().await;
+    let mut response = if *draining {
+        Response::Error {
+            code: "server_upgrading".into(),
+            message: "本机后台正在更新，请重新连接；任务不会自动重发".into(),
+        }
+    } else if let Some(error) = provider_err {
+        tracing::error!(
+            target: "latte_work_server::rpc",
+            server_id = %service.server_id,
+            method = method_name,
+            session_id = ?req_session_id,
+            request_id = ?req_id,
+            "connection provider digest resolution failed: {error:#}"
+        );
+        Response::Error {
+            code: "provider_cache_miss".into(),
+            message: error.to_string(),
+        }
+    } else {
+        match decoded {
+            Ok(Request::Hello { version }) => {
+                if version == VERSION {
+                    ready.store(true, std::sync::atomic::Ordering::SeqCst);
+                    let discovered_agents = service.agents_list().await;
+                    Response::Hello {
+                        version: VERSION,
+                        server_id: service.server_id.clone(),
+                        agents: discovered_agents
+                            .iter()
+                            .map(|(_, agent)| agent.clone())
+                            .collect(),
+                        composer_predictions: true,
+                        permission_settings: true,
+                        custom_agent_environment: true,
+                        history_window: true,
+                        skill_management: true,
+                        skill_file_import: true,
+                        change_preview: true,
+                        side_chat_controls: true,
+                        claude_side_chat: true,
+                        side_chat_inherit_permission: true,
+                        incremental_sync: true,
+                        binary_base64: true,
+                        multiplexed_rpc: true,
+                        long_poll: true,
+                    }
+                } else {
+                    tracing::error!(
+                        target: "latte_work_server::rpc",
+                        server_id = %service.server_id,
+                        client_version = version,
+                        server_version = VERSION,
+                        "client protocol version mismatch"
+                    );
+                    Response::Error {
+                        code: "version_mismatch".into(),
+                        message: format!("Server 协议为 {VERSION}，客户端为 {version}"),
+                    }
+                }
+            }
+            Ok(request) if ready.load(std::sync::atomic::Ordering::SeqCst) => {
+                let result = match admission {
+                    Ok(admission) => dispatch_reserved(service, request, claims, admission).await,
+                    Err(error) => Err(error),
+                };
+                match result {
+                    Ok(response) => response,
+                    Err(error) => {
+                        let code = if error.is::<runtime::SendNotAdmitted>() {
+                            "send_not_admitted"
+                        } else if error.is::<runtime::AdmissionUnknown>() {
+                            "admission_unknown"
+                        } else if error.is::<files::NotGitRepository>() {
+                            "not_git_repository"
+                        } else {
+                            "request_failed"
+                        };
+                        if code != "not_git_repository" {
+                            tracing::error!(
+                                target: "latte_work_server::rpc",
+                                server_id = %service.server_id,
+                                method = method_name,
+                                session_id = ?req_session_id,
+                                request_id = ?req_id,
+                                error_code = code,
+                                duration_ms = rpc_started.elapsed().as_millis() as u64,
+                                "request failed: {error:#}"
+                            );
+                        }
+                        Response::Error {
+                            code: code.into(),
+                            message: error.to_string(),
+                        }
+                    }
+                }
+            }
+            Ok(_) => Response::Error {
+                code: "handshake_required".into(),
+                message: "请先发送 hello".into(),
+            },
+            Err(error) => {
+                tracing::error!(
+                    target: "latte_work_server::rpc",
+                    server_id = %service.server_id,
+                    frame_bytes = raw_len,
+                    "invalid request JSON frame: {error}"
+                );
+                Response::Error {
+                    code: "invalid_request".into(),
+                    message: error.to_string(),
+                }
+            }
+        }
+    };
+    drop(draining);
+    if use_base64 {
+        response.encode_binary_base64();
+    }
+    let mut bytes = serde_json::to_vec(&response)?;
+    if bytes.len() > MAX_FRAME {
+        tracing::error!(
+            target: "latte_work_server::rpc",
+            server_id = %service.server_id,
+            method = method_name,
+            session_id = ?req_session_id,
+            resp_bytes = bytes.len(),
+            "serialized response exceeded MAX_FRAME"
+        );
+        bytes = serde_json::to_vec(&Response::Error {
+            code: "response_too_large".into(),
+            message: "响应超出限制".into(),
+        })?;
+    }
+    let elapsed_ms = rpc_started.elapsed().as_millis() as u64;
+    if elapsed_ms >= 2_000 || bytes.len() >= 512 * 1024 {
+        tracing::warn!(
+            target: "latte_work_server::rpc",
+            server_id = %service.server_id,
+            method = method_name,
+            session_id = ?req_session_id,
+            duration_ms = elapsed_ms,
+            resp_bytes = bytes.len(),
+            "slow or large RPC response"
+        );
+    }
+    Ok(bytes)
+}
+
 async fn connection(stream: UnixStream, service: Service) -> Result<()> {
     let (reader, mut writer) = stream.into_split();
     let mut lines = FramedRead::new(reader, LinesCodec::new_with_max_length(MAX_FRAME));
-    let mut ready = false;
-    let mut claims = upgrade::ConnectionClaims::default();
-    while let Some(line) = lines.next().await {
-        let line = line?;
-        if let Ok(request) = serde_json::from_str::<upgrade::Request>(&line) {
-            let response = upgrade::handle(&service, request, &mut claims).await;
-            let mut bytes = serde_json::to_vec(&response)?;
+    let ready = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let claims = Arc::new(Mutex::new(upgrade::ConnectionClaims::default()));
+    let conn_providers: Arc<Mutex<HashMap<String, latte_work_protocol::TurnProvider>>> =
+        Arc::default();
+    let (out_tx, mut out_rx) =
+        tokio::sync::mpsc::unbounded_channel::<(Vec<u8>, Option<oneshot::Sender<Result<()>>>)>();
+    let writer_server_id = service.server_id.clone();
+    let writer_task = tokio::spawn(async move {
+        while let Some((bytes, ack)) = out_rx.recv().await {
+            let outcome =
+                match tokio::time::timeout(Duration::from_secs(15), writer.write_all(&bytes)).await
+                {
+                    Ok(Ok(())) => Ok(()),
+                    Ok(Err(err)) => {
+                        tracing::error!(
+                            target: "latte_work_server::rpc",
+                            server_id = %writer_server_id,
+                            resp_bytes = bytes.len(),
+                            "failed writing response frame to client socket: {err}"
+                        );
+                        Err(anyhow::Error::from(err))
+                    }
+                    Err(timeout_err) => {
+                        tracing::error!(
+                            target: "latte_work_server::rpc",
+                            server_id = %writer_server_id,
+                            resp_bytes = bytes.len(),
+                            "timed out after 15s writing response frame to client socket"
+                        );
+                        Err(anyhow::Error::from(timeout_err))
+                    }
+                };
+            let failed = outcome.is_err();
+            if let Some(ack_tx) = ack {
+                let _ = ack_tx.send(outcome);
+            } else {
+                outcome?;
+            }
+            if failed {
+                return Ok(());
+            }
+        }
+        Ok::<(), anyhow::Error>(())
+    });
+
+    let mut mux_tasks = tokio::task::JoinSet::new();
+    let read_loop_res: Result<()> = async {
+        while let Some(line) = lines.next().await {
+            let line = line?;
+            while mux_tasks.try_join_next().is_some() {}
+
+            if let Ok(mux_env) = serde_json::from_str::<MultiplexedRequestEnvelope>(&line) {
+                let req_id = mux_env.id;
+                let inner_raw = mux_env.request.get();
+                if let Ok(up_request) = serde_json::from_str::<upgrade::Request>(inner_raw) {
+                    let svc = service.clone();
+                    let claims_ref = Arc::clone(&claims);
+                    let tx = out_tx.clone();
+                    mux_tasks.spawn(async move {
+                        let response = upgrade::handle_shared(&svc, up_request, &claims_ref).await;
+                        let trigger_shutdown = matches!(response, upgrade::Response::UpgradeReady);
+                        if let Ok(resp_str) = serde_json::to_string(&response)
+                            && let Ok(raw_val) = serde_json::value::RawValue::from_string(resp_str)
+                            && let Ok(mut wrapped) =
+                                serde_json::to_vec(&MultiplexedResponseEnvelope {
+                                    id: req_id,
+                                    response: &raw_val,
+                                })
+                        {
+                            wrapped.push(b'\n');
+                            let _ = tx.send((wrapped, None));
+                        }
+                        if trigger_shutdown {
+                            svc.lifecycle.shutdown.notify_one();
+                        }
+                    });
+                    continue;
+                }
+
+                // Synchronously decode, resolve connection provider digest, and reserve Send
+                // BEFORE spawning or suspending on any lifecycle/file gate.
+                let mut decoded = serde_json::from_str::<Request>(inner_raw);
+                let provider_err = match &mut decoded {
+                    Ok(req) => resolve_request_provider_cache(&conn_providers, req).err(),
+                    Err(_) => None,
+                };
+                let admission = match (&decoded, &provider_err) {
+                    (Ok(request), None) if ready.load(std::sync::atomic::Ordering::SeqCst) => {
+                        reserve_send(&service.database, request)
+                    }
+                    _ => Ok(None),
+                };
+                let raw_len = inner_raw.len();
+                let svc = service.clone();
+                let ready_ref = Arc::clone(&ready);
+                let claims_ref = Arc::clone(&claims);
+                let tx = out_tx.clone();
+                mux_tasks.spawn(async move {
+                    if let Ok(payload_bytes) = execute_decoded_request(
+                        &svc,
+                        &ready_ref,
+                        &claims_ref,
+                        decoded,
+                        provider_err,
+                        admission,
+                        raw_len,
+                        true,
+                    )
+                    .await
+                        && let Ok(payload_str) = String::from_utf8(payload_bytes)
+                        && let Ok(raw_val) = serde_json::value::RawValue::from_string(payload_str)
+                    {
+                        let mut wrapped = match serde_json::to_vec(&MultiplexedResponseEnvelope {
+                            id: req_id,
+                            response: &raw_val,
+                        }) {
+                            Ok(v) if v.len() <= MAX_FRAME => v,
+                            _ => serde_json::to_vec(&serde_json::json!({
+                                "id": req_id,
+                                "response": {
+                                    "kind": "error",
+                                    "code": "response_too_large",
+                                    "message": "响应超出限制"
+                                }
+                            }))
+                            .unwrap_or_default(),
+                        };
+                        if !wrapped.is_empty() {
+                            wrapped.push(b'\n');
+                            let _ = tx.send((wrapped, None));
+                        }
+                    }
+                });
+                continue;
+            }
+
+            if let Ok(request) = serde_json::from_str::<upgrade::Request>(&line) {
+                let response = upgrade::handle_shared(&service, request, &claims).await;
+                let trigger_shutdown = matches!(response, upgrade::Response::UpgradeReady);
+                let mut bytes = serde_json::to_vec(&response)?;
+                bytes.push(b'\n');
+                let (ack_tx, ack_rx) = oneshot::channel();
+                if out_tx.send((bytes, Some(ack_tx))).is_err() {
+                    bail!("client socket writer closed");
+                }
+                let written = ack_rx.await;
+                if trigger_shutdown {
+                    service.lifecycle.shutdown.notify_one();
+                }
+                written??;
+                continue;
+            }
+
+            // Own decoded Send continuations before any lifecycle/file gate can suspend them.
+            let mut decoded = serde_json::from_str::<Request>(&line);
+            let provider_err = match &mut decoded {
+                Ok(req) => resolve_request_provider_cache(&conn_providers, req).err(),
+                Err(_) => None,
+            };
+            let admission = match (&decoded, &provider_err) {
+                (Ok(request), None) if ready.load(std::sync::atomic::Ordering::SeqCst) => {
+                    reserve_send(&service.database, request)
+                }
+                _ => Ok(None),
+            };
+            let mut bytes = execute_decoded_request(
+                &service,
+                &ready,
+                &claims,
+                decoded,
+                provider_err,
+                admission,
+                line.len(),
+                false,
+            )
+            .await?;
             bytes.push(b'\n');
-            let written =
-                tokio::time::timeout(Duration::from_secs(15), writer.write_all(&bytes)).await;
-            if matches!(response, upgrade::Response::UpgradeReady) {
-                service.lifecycle.shutdown.notify_one();
+            let (ack_tx, ack_rx) = oneshot::channel();
+            if out_tx.send((bytes, Some(ack_tx))).is_err() {
+                bail!("client socket writer closed");
             }
-            written??;
-            continue;
+            ack_rx.await??;
         }
-        // Own decoded Send continuations before any lifecycle/file gate can suspend them.
-        // This covers received attempts, not future requests or unread transport bytes.
-        let decoded = serde_json::from_str::<Request>(&line);
-        let admission = match &decoded {
-            Ok(request) if ready => reserve_send(&service.database, request),
-            _ => Ok(None),
-        };
-        // Hold admission through dispatch so a Send/CreateTerminal cannot race an idle check.
-        let draining = service.lifecycle.draining.read().await;
-        let response = if *draining {
-            Response::Error {
-                code: "server_upgrading".into(),
-                message: "本机后台正在更新，请重新连接；任务不会自动重发".into(),
-            }
-        } else {
-            match decoded {
-                Ok(Request::Hello { version }) => {
-                    if version == VERSION {
-                        ready = true;
-                        Response::Hello {
-                            version: VERSION,
-                            server_id: service.server_id.clone(),
-                            agents: service
-                                .agents
-                                .iter()
-                                .map(|(_, agent)| agent.clone())
-                                .collect(),
-                            composer_predictions: true,
-                            permission_settings: true,
-                            custom_agent_environment: true,
-                            history_window: true,
-                            skill_management: true,
-                            skill_file_import: true,
-                            change_preview: true,
-                            side_chat_controls: true,
-                            claude_side_chat: true,
-                            side_chat_inherit_permission: true,
-                        }
-                    } else {
-                        Response::Error {
-                            code: "version_mismatch".into(),
-                            message: format!("Server 协议为 {VERSION}，客户端为 {version}"),
-                        }
-                    }
-                }
-                Ok(request) if ready => {
-                    let result = match admission {
-                        Ok(admission) => {
-                            dispatch_reserved(&service, request, &mut claims, admission).await
-                        }
-                        Err(error) => Err(error),
-                    };
-                    match result {
-                        Ok(response) => response,
-                        Err(error) => Response::Error {
-                            code: if error.is::<runtime::SendNotAdmitted>() {
-                                "send_not_admitted"
-                            } else if error.is::<runtime::AdmissionUnknown>() {
-                                "admission_unknown"
-                            } else if error.is::<files::NotGitRepository>() {
-                                "not_git_repository"
-                            } else {
-                                "request_failed"
-                            }
-                            .into(),
-                            message: error.to_string(),
-                        },
-                    }
-                }
-                Ok(_) => Response::Error {
-                    code: "handshake_required".into(),
-                    message: "请先发送 hello".into(),
-                },
-                Err(error) => Response::Error {
-                    code: "invalid_request".into(),
-                    message: error.to_string(),
-                },
-            }
-        };
-        let mut bytes = serde_json::to_vec(&response)?;
-        if bytes.len() > MAX_FRAME {
-            bytes = serde_json::to_vec(&Response::Error {
-                code: "response_too_large".into(),
-                message: "响应超出限制".into(),
-            })?;
-        }
-        bytes.push(b'\n');
-        tokio::time::timeout(Duration::from_secs(15), writer.write_all(&bytes)).await??;
+        Ok(())
     }
-    Ok(())
+    .await;
+
+    while mux_tasks.join_next().await.is_some() {}
+    drop(out_tx);
+    let writer_res = writer_task.await?;
+    read_loop_res?;
+    writer_res
+}
+
+fn request_telemetry(request: &Request) -> (&'static str, Option<String>, Option<String>) {
+    match request {
+        Request::Hello { .. } => ("hello", None, None),
+        Request::Projects => ("projects", None, None),
+        Request::AddProject { .. } => ("add_project", None, None),
+        Request::RenameProject { .. } => ("rename_project", None, None),
+        Request::UpdateProject { .. } => ("update_project", None, None),
+        Request::RemoveProject { .. } => ("remove_project", None, None),
+        Request::BrowseDirectories { .. } => ("browse_directories", None, None),
+        Request::Sessions { .. } => ("sessions", None, None),
+        Request::PinnedSessions => ("pinned_sessions", None, None),
+        Request::RecentSessions { .. } => ("recent_sessions", None, None),
+        Request::SyncSessionStates {
+            active_session_id, ..
+        } => ("sync_session_states", active_session_id.clone(), None),
+        Request::Session { session_id } => ("session", Some(session_id.clone()), None),
+        Request::CreateSession { .. } => ("create_session", None, None),
+        Request::RenameSession { session_id, .. } => {
+            ("rename_session", Some(session_id.clone()), None)
+        }
+        Request::PinSession { session_id, .. } => ("pin_session", Some(session_id.clone()), None),
+        Request::MarkSessionUnread { session_id, .. } => {
+            ("mark_session_unread", Some(session_id.clone()), None)
+        }
+        Request::ArchiveSession { session_id, .. } => {
+            ("archive_session", Some(session_id.clone()), None)
+        }
+        Request::OpenAgentSession { session_id, .. } => {
+            ("open_agent_session", Some(session_id.clone()), None)
+        }
+        Request::CloseAgentSession { session_id, .. } => {
+            ("close_agent_session", Some(session_id.clone()), None)
+        }
+        Request::ConfirmSideWritesEnded {
+            session_id,
+            request_id,
+        } => (
+            "confirm_side_writes_ended",
+            Some(session_id.clone()),
+            Some(request_id.clone()),
+        ),
+        Request::ConfirmAgentClosed {
+            session_id,
+            close_id,
+        } => (
+            "confirm_agent_closed",
+            Some(session_id.clone()),
+            Some(close_id.clone()),
+        ),
+        Request::Send {
+            session_id,
+            request_id,
+            ..
+        } => ("send", Some(session_id.clone()), Some(request_id.clone())),
+        Request::SendQueued {
+            session_id,
+            request_id,
+            ..
+        } => (
+            "send_queued",
+            Some(session_id.clone()),
+            Some(request_id.clone()),
+        ),
+        Request::Poll { session_id, .. } => ("poll", Some(session_id.clone()), None),
+        Request::PollSync { session_id, .. } => ("poll_sync", Some(session_id.clone()), None),
+        Request::History { session_id, .. } => ("history", Some(session_id.clone()), None),
+        Request::EventContent { session_id, .. } => {
+            ("event_content", Some(session_id.clone()), None)
+        }
+        Request::Cancel { session_id } => ("cancel", Some(session_id.clone()), None),
+        Request::Approve {
+            session_id,
+            request_id,
+            ..
+        } => (
+            "approve",
+            Some(session_id.clone()),
+            Some(request_id.clone()),
+        ),
+        Request::AnswerQuestion {
+            session_id,
+            request_id,
+            ..
+        } => (
+            "answer_question",
+            Some(session_id.clone()),
+            Some(request_id.clone()),
+        ),
+        Request::UndoTurnChanges {
+            session_id,
+            request_id,
+        } => (
+            "undo_turn_changes",
+            Some(session_id.clone()),
+            Some(request_id.clone()),
+        ),
+        Request::LastTurnChanges { session_id, .. } => {
+            ("last_turn_changes", Some(session_id.clone()), None)
+        }
+        Request::TurnChangeSummary {
+            session_id,
+            request_id,
+            ..
+        } => (
+            "turn_change_summary",
+            Some(session_id.clone()),
+            Some(request_id.clone()),
+        ),
+        Request::TurnChangeDiff {
+            session_id,
+            request_id,
+            ..
+        } => (
+            "turn_change_diff",
+            Some(session_id.clone()),
+            Some(request_id.clone()),
+        ),
+        Request::ChangeSummary { session_id, .. } => ("change_summary", session_id.clone(), None),
+        Request::Changes { .. } => ("changes", None, None),
+        Request::ChangeDiff { .. } => ("change_diff", None, None),
+        Request::PreviewChange { .. } => ("preview_change", None, None),
+        Request::GitRepositories { .. } => ("git_repositories", None, None),
+        Request::GitInfo { .. } => ("git_info", None, None),
+        Request::GitCommits { .. } => ("git_commits", None, None),
+        Request::GitReview { .. } => ("git_review", None, None),
+        Request::GitReviewDiff { .. } => ("git_review_diff", None, None),
+        Request::CreateTerminal { .. } => ("create_terminal", None, None),
+        Request::ReadTerminal { .. } => ("read_terminal", None, None),
+        Request::WriteTerminal { .. } => ("write_terminal", None, None),
+        Request::ResizeTerminal { .. } => ("resize_terminal", None, None),
+        Request::CloseTerminal { .. } => ("close_terminal", None, None),
+        Request::Terminals { .. } => ("terminals", None, None),
+        Request::Models { .. } => ("models", None, None),
+        Request::ModelsForProvider { .. } => ("models_for_provider", None, None),
+        Request::AgentPermissions { .. } => ("agent_permissions", None, None),
+        Request::AgentCommands { .. } => ("agent_commands", None, None),
+        Request::Subagents { session_id, .. } => ("subagents", Some(session_id.clone()), None),
+        Request::SubagentTranscript { session_id, .. } => {
+            ("subagent_transcript", Some(session_id.clone()), None)
+        }
+        Request::SubagentHistory { session_id, .. } => {
+            ("subagent_history", Some(session_id.clone()), None)
+        }
+        Request::MessageQueue { session_id } => ("message_queue", Some(session_id.clone()), None),
+        Request::TakeQueuedMessage {
+            session_id,
+            request_id,
+            ..
+        } => (
+            "take_queued_message",
+            Some(session_id.clone()),
+            Some(request_id.clone()),
+        ),
+        Request::DispatchQueuedMessage {
+            session_id,
+            request_id,
+            ..
+        } => (
+            "dispatch_queued_message",
+            Some(session_id.clone()),
+            Some(request_id.clone()),
+        ),
+        Request::ResumeMessageQueue { session_id, .. } => {
+            ("resume_message_queue", Some(session_id.clone()), None)
+        }
+        _ => ("other", None, None),
+    }
 }
 fn reserve_send(database: &Database, request: &Request) -> Result<Option<admission::Guard>> {
     match request {
@@ -521,12 +1174,18 @@ async fn dispatch(
     claims: &mut upgrade::ConnectionClaims,
 ) -> Result<Response> {
     let admission = reserve_send(&s.database, &request)?;
-    dispatch_reserved(s, request, claims, admission).await
+    let taken = std::mem::take(claims);
+    let shared = Mutex::new(taken);
+    let res = dispatch_reserved(s, request, &shared, admission).await;
+    if let Ok(inner) = shared.into_inner() {
+        *claims = inner;
+    }
+    res
 }
 async fn dispatch_reserved(
     s: &Service,
     request: Request,
-    claims: &mut upgrade::ConnectionClaims,
+    claims: &Mutex<upgrade::ConnectionClaims>,
     admission: Option<admission::Guard>,
 ) -> Result<Response> {
     let allow_queue = matches!(&request, Request::SendQueued { .. });
@@ -635,7 +1294,12 @@ async fn dispatch_reserved(
     };
     let admitted_claim = admitted_resource
         .as_ref()
-        .map(|resource| s.lifecycle.admit_claim(resource, claims))
+        .map(|resource| {
+            let guard = claims
+                .lock()
+                .map_err(|_| anyhow::anyhow!("连接归属锁异常"))?;
+            s.lifecycle.admit_claim(resource, &guard)
+        })
         .transpose()?
         .flatten();
     let result = dispatch_admitted(
@@ -657,7 +1321,7 @@ async fn dispatch_reserved(
 async fn dispatch_admitted(
     s: &Service,
     request: Request,
-    claims: &mut upgrade::ConnectionClaims,
+    claims: &Mutex<upgrade::ConnectionClaims>,
     allow_queue: bool,
     admission: Option<admission::Guard>,
     mut closed_resource: Option<upgrade::Resource>,
@@ -666,12 +1330,15 @@ async fn dispatch_admitted(
     let mut response = match request {
         Request::Hello { .. } => unreachable!(),
         Request::ComposerPrediction { session_id } => {
-            let (session, is_side) = db(&s.database, |store| {
-                Ok((
-                    store.session(&session_id)?,
-                    store.side_parent(&session_id)?.is_some(),
-                ))
-            })?;
+            let (session, is_side) = s
+                .read_pool
+                .read(move |store| {
+                    Ok((
+                        store.session(&session_id)?,
+                        store.side_parent(&session_id)?.is_some(),
+                    ))
+                })
+                .await?;
             predictions::query(&session, is_side)?
         }
         Request::Providers => s
@@ -680,13 +1347,9 @@ async fn dispatch_admitted(
             .map_err(|_| anyhow::anyhow!("Provider 配置锁异常"))?
             .list(),
         Request::AgentPermissions { agent } => {
-            let binary = s.agent_binary(&agent)?;
-            let _permit = s
-                .command_probes
-                .try_acquire()
-                .context("权限选项正在加载，请稍后重试")?;
+            let binary = s.agent_binary(&agent).await?;
             Response::AgentPermissions {
-                modes: agents::permission_modes(&agent, binary).await?,
+                modes: s.cached_permission_modes(&agent, &binary, false).await?,
             }
         }
         Request::AgentCommands {
@@ -694,8 +1357,8 @@ async fn dispatch_admitted(
             project_id,
             provider,
         } => {
-            let binary = s.agent_binary(&agent)?;
-            let project = db(&s.database, |d| d.project(&project_id))?;
+            let binary = s.agent_binary(&agent).await?;
+            let project = s.read_pool.read(move |d| d.project(&project_id)).await?;
             let _permit = s
                 .command_probes
                 .try_acquire()
@@ -706,7 +1369,7 @@ async fn dispatch_admitted(
                 .map_err(|_| anyhow::anyhow!("Provider 配置锁异常"))?
                 .turn_config(&agent, None, provider)?;
             let (commands, skill_paths) =
-                runtime::commands(binary, &agent, &project.path, &config).await?;
+                runtime::commands(&binary, &agent, &project.path, &config).await?;
             if let Some(paths) = skill_paths {
                 agents::cache_command_skill_paths(
                     &s.command_skill_paths,
@@ -724,9 +1387,10 @@ async fn dispatch_admitted(
             model,
             project_id,
         } => {
-            let project = project_id
-                .map(|id| db(&s.database, |d| d.project(&id)))
-                .transpose()?;
+            let project = match project_id {
+                Some(id) => Some(s.read_pool.read(move |d| d.project(&id)).await?),
+                None => None,
+            };
             let mut response = s
                 .providers
                 .lock()
@@ -735,19 +1399,16 @@ async fn dispatch_admitted(
             if agents::has_native_models(&agent)
                 && matches!(&response, Response::Models { provider: None, .. })
             {
-                let binary = s.agent_binary(&agent)?;
-                let _permit = s
-                    .command_probes
-                    .try_acquire()
-                    .context("模型列表正在加载，请稍后重试")?;
-                response = agents::native_models(
-                    &agent,
-                    binary,
-                    project.as_ref().map(|p| p.path.as_str()),
-                    model.as_deref(),
-                    &Default::default(),
-                )
-                .await?;
+                let binary = s.agent_binary(&agent).await?;
+                response = s
+                    .cached_native_models(
+                        &agent,
+                        &binary,
+                        project.as_ref().map(|p| p.path.as_str()),
+                        model.as_deref(),
+                        &Default::default(),
+                    )
+                    .await?;
             }
             if !agents::has_native_models(&agent)
                 && let Response::Models {
@@ -843,27 +1504,25 @@ async fn dispatch_admitted(
             environment,
         } => {
             latte_work_config::validate_agent_environment(&environment)?;
-            let project = project_id
-                .map(|id| db(&s.database, |d| d.project(&id)))
-                .transpose()?;
+            let project = match project_id {
+                Some(id) => Some(s.read_pool.read(move |d| d.project(&id)).await?),
+                None => None,
+            };
             let mut response =
                 providers::ProviderStore::models_for_provider(&agent, model.as_deref(), provider)?;
             if agents::has_native_models(&agent)
                 && matches!(&response, Response::Models { provider: None, .. })
             {
-                let binary = s.agent_binary(&agent)?;
-                let _permit = s
-                    .command_probes
-                    .try_acquire()
-                    .context("模型列表正在加载，请稍后重试")?;
-                response = agents::native_models(
-                    &agent,
-                    binary,
-                    project.as_ref().map(|p| p.path.as_str()),
-                    model.as_deref(),
-                    &environment,
-                )
-                .await?;
+                let binary = s.agent_binary(&agent).await?;
+                response = s
+                    .cached_native_models(
+                        &agent,
+                        &binary,
+                        project.as_ref().map(|p| p.path.as_str()),
+                        model.as_deref(),
+                        &environment,
+                    )
+                    .await?;
             }
             if !agents::has_native_models(&agent)
                 && let Response::Models {
@@ -881,7 +1540,7 @@ async fn dispatch_admitted(
             response
         }
         Request::Session { session_id } => Response::Session {
-            session: db(&s.database, |d| d.session(&session_id))?,
+            session: s.read_pool.read(move |d| d.session(&session_id)).await?,
         },
         Request::SyncAgentProvider { agent, snapshot } => s
             .providers
@@ -950,15 +1609,17 @@ async fn dispatch_admitted(
             .map_err(|_| anyhow::anyhow!("终端锁异常"))?
             .close(&terminal_id),
         Request::Projects => Response::Projects {
-            projects: db(&s.database, |d| d.projects())?,
+            projects: s.read_pool.read(|d| d.projects()).await?,
         },
         Request::AddProject { path, name } => Response::Project {
-            project: db(&s.database, |d| {
+            project: runtime::db_async(&s.database, move |d| {
                 d.add_named_project(Path::new(&path), name.as_deref())
-            })?,
+            })
+            .await?,
         },
         Request::RenameProject { project_id, name } => Response::Project {
-            project: db(&s.database, |d| d.rename_project(&project_id, &name))?,
+            project: runtime::db_async(&s.database, move |d| d.rename_project(&project_id, &name))
+                .await?,
         },
         Request::UpdateProject {
             project_id,
@@ -1013,7 +1674,12 @@ async fn dispatch_admitted(
                 }
                 for (id, resource, version) in targets {
                     runtime::close(&s.database, &s.runs, &id, true).await?;
-                    s.lifecycle.forget_claim(&resource, version, claims)?;
+                    {
+                        let mut guard = claims
+                            .lock()
+                            .map_err(|_| anyhow::anyhow!("连接归属锁异常"))?;
+                        s.lifecycle.forget_claim(&resource, version, &mut guard)?;
+                    }
                     closed_session_ids.push(id);
                 }
                 let exited_terminals = {
@@ -1038,7 +1704,12 @@ async fn dispatch_admitted(
                 for terminal_id in exited_terminals {
                     let resource = upgrade::Resource::Terminal(terminal_id.clone());
                     let version = s.lifecycle.claim_version(&resource)?;
-                    s.lifecycle.forget_claim(&resource, version, claims)?;
+                    {
+                        let mut guard = claims
+                            .lock()
+                            .map_err(|_| anyhow::anyhow!("连接归属锁异常"))?;
+                        s.lifecycle.forget_claim(&resource, version, &mut guard)?;
+                    }
                     closed_terminal_ids.push(terminal_id);
                 }
                 let project = db(&s.database, |d| d.commit_project_update(&prepared))?;
@@ -1067,22 +1738,80 @@ async fn dispatch_admitted(
                 .await??
         }
         Request::Sessions { project_id } => Response::Sessions {
-            sessions: db(&s.database, |d| d.sessions(&project_id))?,
+            sessions: s.read_pool.read(move |d| d.sessions(&project_id)).await?,
         },
         Request::PinnedSessions => Response::Sessions {
-            sessions: db(&s.database, |d| d.pinned_sessions())?,
+            sessions: s.read_pool.read(|d| d.pinned_sessions()).await?,
         },
         Request::RecentSessions { before } => {
-            let (sessions, next) = db(&s.database, |d| d.recent_sessions(before.as_ref()))?;
+            let (sessions, next) = s
+                .read_pool
+                .read(move |d| d.recent_sessions(before.as_ref()))
+                .await?;
             Response::RecentSessions { sessions, next }
+        }
+        Request::SyncSessionStates {
+            server_id,
+            after_state_seq,
+            after_runtime_seq,
+            active_session_id,
+            wait_ms,
+        } => {
+            if let Some(active_id) = active_session_id.as_deref() {
+                runtime::touch_session(&s.runs, active_id);
+            }
+            let after_rt = after_runtime_seq.unwrap_or(0);
+            let effective_after = if server_id == s.server_id {
+                after_state_seq
+            } else {
+                0
+            };
+            if effective_after > 0
+                && s.state_hub.current_watermarks() == (effective_after, after_rt)
+            {
+                if let Some(ms) = wait_ms.filter(|ms| *ms > 0) {
+                    let dur = Duration::from_millis(ms.min(15_000));
+                    let notified = s.state_hub.notify.notified();
+                    tokio::pin!(notified);
+                    notified.as_mut().enable();
+                    if s.state_hub.current_watermarks() == (effective_after, after_rt)
+                        && !*s.lifecycle.draining.read().await
+                    {
+                        let _ = tokio::time::timeout(dur, notified).await;
+                        if let Some(active_id) = active_session_id.as_deref() {
+                            runtime::touch_session(&s.runs, active_id);
+                        }
+                    }
+                }
+                if s.state_hub.current_watermarks() == (effective_after, after_rt) {
+                    return Ok(Response::SessionStates {
+                        server_id: s.server_id.clone(),
+                        state_seq: effective_after,
+                        runtime_seq: after_rt,
+                        reset: false,
+                        patches: Vec::new(),
+                        upserts: Vec::new(),
+                    });
+                }
+            }
+            let srv_id = s.server_id.clone();
+            s.read_pool
+                .read(move |d| d.sync_session_states(&srv_id, effective_after, after_rt))
+                .await?
         }
         Request::RenameSession {
             session_id,
             title,
             provider,
         } => {
-            let session = db(&s.database, |d| d.session(&session_id))?;
-            let project = db(&s.database, |d| d.project(&session.project_id))?;
+            let (session, project) = s
+                .read_pool
+                .read(move |d| {
+                    let session = d.session(&session_id)?;
+                    let project = d.project(&session.project_id)?;
+                    Ok((session, project))
+                })
+                .await?;
             // Omitted snapshots never consult a newly selected host Provider.
             let config = s
                 .providers
@@ -1093,9 +1822,11 @@ async fn dispatch_admitted(
                     None,
                     Some(provider.unwrap_or(latte_work_protocol::TurnProvider::Cli)),
                 )?;
-            let open_code_binary = (session.agent == "opencode" && session.native_id.is_some())
-                .then(|| s.agent_binary("opencode").map(str::to_owned))
-                .transpose()?;
+            let open_code_binary = if session.agent == "opencode" && session.native_id.is_some() {
+                Some(s.agent_binary("opencode").await?)
+            } else {
+                None
+            };
             Response::Session {
                 session: runtime::rename_title(
                     &s.database,
@@ -1135,7 +1866,10 @@ async fn dispatch_admitted(
             // Archive holds exclusive execution admission. Retire only the
             // child claims captured before closing, preserving concurrent claims.
             for (resource, version) in children {
-                s.lifecycle.forget_claim(&resource, version, claims)?;
+                let mut guard = claims
+                    .lock()
+                    .map_err(|_| anyhow::anyhow!("连接归属锁异常"))?;
+                s.lifecycle.forget_claim(&resource, version, &mut guard)?;
             }
             Response::Session { session }
         }
@@ -1148,35 +1882,44 @@ async fn dispatch_admitted(
             })?,
         },
         Request::SideChats { session_id } => Response::Sessions {
-            sessions: db(&s.database, |d| {
-                Ok(d.side_chat_history(&session_id, None)?.0)
-            })?,
+            sessions: s
+                .read_pool
+                .read(move |d| Ok(d.side_chat_history(&session_id, None)?.0))
+                .await?,
         },
         Request::SideChatHistory { session_id, before } => {
-            let (sessions, next) = db(&s.database, |d| {
-                d.side_chat_history(&session_id, before.as_deref())
-            })?;
+            let (sessions, next) = s
+                .read_pool
+                .read(move |d| d.side_chat_history(&session_id, before.as_deref()))
+                .await?;
             Response::SideChatHistory { sessions, next }
         }
         Request::ProjectAgentSessions { project_id, after } => {
             runtime::project_agent_sessions(&s.database, &s.runs, &project_id, after.as_deref())?
         }
         Request::CreateSession { project_id, agent } => {
-            s.agent_binary(&agent)?;
+            s.agent_binary(&agent).await?;
             Response::Session {
-                session: db(&s.database, |d| d.create_session(project_id, agent))?,
+                session: runtime::db_async(&s.database, move |d| {
+                    d.create_session(project_id, agent)
+                })
+                .await?,
             }
         }
         Request::OpenAgentSession {
             session_id,
             provider,
         } => {
-            let (session, path) = db(&s.database, |d| {
-                let session = d.session(&session_id)?;
-                let path = d.project(&session.project_id)?.path;
-                Ok((session, path))
-            })?;
-            let binary = s.agent_binary(&session.agent)?;
+            let sid = session_id.clone();
+            let (session, path) = s
+                .read_pool
+                .read(move |d| {
+                    let session = d.session(&sid)?;
+                    let path = d.project(&session.project_id)?.path;
+                    Ok((session, path))
+                })
+                .await?;
+            let binary = s.agent_binary(&session.agent).await?;
             if session.archived {
                 bail!("请先取消归档再打开 Agent 会话");
             }
@@ -1195,7 +1938,7 @@ async fn dispatch_admitted(
                 // Open preserves historical model/native ID even after catalog removal.
                 // Send still validates current membership before accepting a new turn.
                 agents::cursor::validate_selection(
-                    binary,
+                    &binary,
                     Some(&path),
                     None,
                     config.effort,
@@ -1209,7 +1952,7 @@ async fn dispatch_admitted(
             runtime::open(
                 s.database.clone(),
                 s.runs.clone(),
-                binary.to_owned(),
+                binary,
                 session,
                 path,
                 config,
@@ -1370,7 +2113,7 @@ async fn dispatch_admitted(
                     return Ok(Response::Accepted { duplicate: true });
                 }
             }
-            let binary = s.agent_binary(&agent_id)?;
+            let binary = s.agent_binary(&agent_id).await?;
             let launch_config = {
                 let providers = s
                     .providers
@@ -1402,22 +2145,17 @@ async fn dispatch_admitted(
             let is_side_chat = db(&s.database, |d| Ok(d.side_parent(&session_id)?.is_some()))?;
             if let Some(mode) = &permission_mode
                 && !(is_side_chat && mode == "inherit")
-            {
-                let _permit = s
-                    .command_probes
-                    .try_acquire()
-                    .context("权限能力正在加载，请稍后重试")?;
-                if !agents::permission_modes(&agent_id, binary)
+                && !s
+                    .cached_permission_modes(&agent_id, &binary, true)
                     .await?
                     .iter()
                     .any(|item| &item.id == mode)
-                {
-                    return Err(runtime::reject_send(
-                        &admission,
-                        &request_id,
-                        format!("此 Agent 不支持所选权限模式：{mode}"),
-                    ));
-                }
+            {
+                return Err(runtime::reject_send(
+                    &admission,
+                    &request_id,
+                    format!("此 Agent 不支持所选权限模式：{mode}"),
+                ));
             }
             launch_config.permission_mode = permission_mode.clone();
             launch_config.effort = effort;
@@ -1434,7 +2172,7 @@ async fn dispatch_admitted(
             runtime::submit_reserved(
                 s.database.clone(),
                 s.runs.clone(),
-                binary.to_owned(),
+                binary,
                 session,
                 path,
                 runtime::Submission {
@@ -1451,7 +2189,11 @@ async fn dispatch_admitted(
             )
             .await?
         }
-        Request::MessageQueue { session_id } => db(&s.database, |d| d.queue_snapshot(&session_id))?,
+        Request::MessageQueue { session_id } => {
+            s.read_pool
+                .read(move |d| d.queue_snapshot(&session_id))
+                .await?
+        }
         request @ (Request::TakeQueuedMessage { .. }
         | Request::DispatchQueuedMessage { .. }
         | Request::ReorderMessageQueue { .. }
@@ -1490,7 +2232,7 @@ async fn dispatch_admitted(
                     provider,
                     ..
                 } => {
-                    s.agent_binary(&session.agent)?;
+                    s.agent_binary(&session.agent).await?;
                     if provider.is_none() || session.archived {
                         bail!("Agent 不可用、会话已归档或执行配置未确认");
                     }
@@ -1542,7 +2284,7 @@ async fn dispatch_admitted(
                 },
                 Request::ClearMessageQueue { .. } => runtime::QueueAction::Clear,
                 Request::ResumeMessageQueue { provider, .. } => {
-                    s.agent_binary(&session.agent)?;
+                    s.agent_binary(&session.agent).await?;
                     if provider.is_none() {
                         bail!("继续排队需要重新确认执行配置，请更新客户端");
                     }
@@ -1579,49 +2321,58 @@ async fn dispatch_admitted(
                 }
                 _ => unreachable!(),
             };
-            let binary = s.agent_entry(&session.agent)?.0.as_str();
+            let binary = s.agent_entry(&session.agent).await?.0;
             runtime::queue_action(
                 s.database.clone(),
                 s.runs.clone(),
-                binary.to_owned(),
+                binary,
                 session,
                 path,
                 action,
             )
             .await?
         }
-        Request::History { session_id, before } => db(&s.database, |d| {
-            let session = d.session(&session_id)?;
-            let (events, has_more, needs_earlier, before) = d.history(&session_id, before)?;
-            let composer_prediction = d
-                .side_parent(&session_id)
-                .ok()
-                .and_then(|parent| predictions::snapshot(&session, parent.is_some()));
-            Ok(Response::History {
-                session,
-                events,
-                has_more,
-                needs_earlier,
-                before,
-                composer_prediction,
-            })
-        })?,
-        Request::Subagents { session_id, offset } => db(&s.database, |d| {
-            d.session(&session_id)?;
-            let page_offset = offset.unwrap_or(0);
-            let (tasks, next_offset, reset) = d.subagents_page(&session_id, page_offset)?;
-            let background_tasks = (page_offset == 0 || reset)
-                .then(|| d.active_background_tasks(&session_id))
-                .transpose()?;
-            let truncated = next_offset.is_some();
-            Ok(Response::Subagents {
-                tasks,
-                truncated,
-                next_offset,
-                reset: reset.then_some(true),
-                background_tasks,
-            })
-        })?,
+        Request::History { session_id, before } => {
+            s.read_pool
+                .read(move |d| {
+                    let session = d.session(&session_id)?;
+                    let (events, has_more, needs_earlier, before) =
+                        d.history(&session_id, before)?;
+                    let composer_prediction = d
+                        .side_parent(&session_id)
+                        .ok()
+                        .and_then(|parent| predictions::snapshot(&session, parent.is_some()));
+                    Ok(Response::History {
+                        session,
+                        events,
+                        has_more,
+                        needs_earlier,
+                        before,
+                        composer_prediction,
+                    })
+                })
+                .await?
+        }
+        Request::Subagents { session_id, offset } => {
+            s.read_pool
+                .read(move |d| {
+                    d.session(&session_id)?;
+                    let page_offset = offset.unwrap_or(0);
+                    let (tasks, next_offset, reset) = d.subagents_page(&session_id, page_offset)?;
+                    let background_tasks = (page_offset == 0 || reset)
+                        .then(|| d.active_background_tasks(&session_id))
+                        .transpose()?;
+                    let truncated = next_offset.is_some();
+                    Ok(Response::Subagents {
+                        tasks,
+                        truncated,
+                        next_offset,
+                        reset: reset.then_some(true),
+                        background_tasks,
+                    })
+                })
+                .await?
+        }
         Request::SubagentHistory {
             provider,
             session_id,
@@ -1661,7 +2412,7 @@ async fn dispatch_admitted(
             if session.agent == "opencode"
                 && cursor.identity.is_empty()
                 && let Some(parent) = session.native_id.as_deref()
-                && let Ok(binary) = s.agent_binary("opencode")
+                && let Ok(binary) = s.agent_binary("opencode").await
             {
                 let (child, (project, former_paths), accepted, known_children) =
                     db(&s.database, |d| {
@@ -1681,7 +2432,7 @@ async fn dispatch_admitted(
                         .turn_config("opencode", None, provider.clone())?;
                     if (fingerprint.is_some() || config.provider.is_none())
                         && let Ok(Some(page)) = agents::opencode_child_history(
-                            binary,
+                            &binary,
                             std::path::Path::new(&project.path),
                             &former_paths,
                             parent,
@@ -1801,35 +2552,157 @@ async fn dispatch_admitted(
         }
         Request::Poll { session_id, after } => {
             runtime::touch_session(&s.runs, &session_id);
-            db(&s.database, |d| {
-                let session = d.session(&session_id)?;
-                let (events, has_more) = d.events(&session_id, after)?;
-                let composer_prediction = d
-                    .side_parent(&session_id)
-                    .ok()
-                    .and_then(|parent| predictions::snapshot(&session, parent.is_some()));
-                Ok(Response::Events {
-                    session,
-                    events,
-                    has_more,
-                    composer_prediction,
+            s.read_pool
+                .read(move |d| {
+                    let session = d.session(&session_id)?;
+                    let (events, has_more) = d.events(&session_id, after)?;
+                    let composer_prediction = d
+                        .side_parent(&session_id)
+                        .ok()
+                        .and_then(|parent| predictions::snapshot(&session, parent.is_some()));
+                    Ok(Response::Events {
+                        session,
+                        events,
+                        has_more,
+                        composer_prediction,
+                        session_rev: None,
+                        prediction_unchanged: None,
+                    })
                 })
-            })?
+                .await?
+        }
+        Request::PollSync {
+            session_id,
+            after,
+            ack_session_rev,
+            ack_prediction_id,
+            wait_ms,
+        } => {
+            runtime::touch_session(&s.runs, &session_id);
+            let read_once = |sid: String| {
+                let pool = Arc::clone(&s.read_pool);
+                let runs = s.runs.clone();
+                async move {
+                    let mut resp = pool
+                        .read(move |d| {
+                            let mut session = d.session(&sid)?;
+                            d.project_session_recovery(&mut session)?;
+                            let (events, has_more) = d.events(&sid, after)?;
+                            let composer_prediction = d.side_parent(&sid).ok().and_then(|parent| {
+                                predictions::snapshot(&session, parent.is_some())
+                            });
+                            Ok(Response::Events {
+                                session,
+                                events,
+                                has_more,
+                                composer_prediction,
+                                session_rev: None,
+                                prediction_unchanged: None,
+                            })
+                        })
+                        .await?;
+                    runtime::project_session_state(&runs, &mut resp)?;
+                    Ok::<Response, anyhow::Error>(resp)
+                }
+            };
+            let mut resp = read_once(session_id.clone()).await?;
+            let compute_revs = |r: &Response| -> (String, Option<String>, bool) {
+                use sha2::{Digest, Sha256};
+                let Response::Events {
+                    session,
+                    composer_prediction,
+                    ..
+                } = r
+                else {
+                    return (String::new(), None, false);
+                };
+                let s_rev = serde_json::to_vec(session)
+                    .map(|b| format!("{:x}", Sha256::digest(b)))
+                    .unwrap_or_default();
+                let (p_key, p_pending) = match composer_prediction {
+                    Some(p) => {
+                        let status_str = serde_json::to_value(&p.status)
+                            .ok()
+                            .and_then(|v| v.as_str().map(str::to_owned))
+                            .unwrap_or_default();
+                        (
+                            Some(format!(
+                                "{status_str}:{}:{}",
+                                p.source_request_id.as_deref().unwrap_or(""),
+                                p.generation_id.as_deref().unwrap_or("")
+                            )),
+                            p.status == latte_work_protocol::ComposerPredictionStatus::Pending,
+                        )
+                    }
+                    None => (None, false),
+                };
+                (s_rev, p_key, p_pending)
+            };
+            let (mut s_rev, mut p_key, p_pending) = compute_revs(&resp);
+            if let Response::Events {
+                events, has_more, ..
+            } = &resp
+                && events.is_empty()
+                && !*has_more
+                && ack_session_rev.as_deref() == Some(s_rev.as_str())
+                && ack_prediction_id == p_key
+                && let Some(ms) = wait_ms.filter(|ms| *ms > 0)
+            {
+                let max_ms = if p_pending {
+                    ms.min(650)
+                } else {
+                    ms.min(10_000)
+                };
+                let notified = s.state_hub.notify.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                if !*s.lifecycle.draining.read().await {
+                    let woken = tokio::time::timeout(Duration::from_millis(max_ms), notified)
+                        .await
+                        .is_ok();
+                    runtime::touch_session(&s.runs, &session_id);
+                    if woken || p_pending {
+                        resp = read_once(session_id).await?;
+                        let next_revs = compute_revs(&resp);
+                        s_rev = next_revs.0;
+                        p_key = next_revs.1;
+                    }
+                }
+            }
+            if let Response::Events {
+                composer_prediction,
+                session_rev,
+                prediction_unchanged,
+                ..
+            } = &mut resp
+            {
+                *session_rev = Some(s_rev);
+                if ack_prediction_id.is_some() && ack_prediction_id == p_key {
+                    *composer_prediction = None;
+                    *prediction_unchanged = Some(true);
+                }
+            }
+            resp
         }
         Request::EventContent {
             session_id,
             seq,
             offset,
-        } => db(&s.database, |d| {
-            d.session(&session_id)?;
-            let (encoding, chunk, total, next) = d.event_content(&session_id, seq, offset)?;
-            Ok(Response::EventContent {
-                encoding,
-                chunk,
-                total,
-                next,
-            })
-        })?,
+        } => {
+            s.read_pool
+                .read(move |d| {
+                    d.session(&session_id)?;
+                    let (encoding, chunk, total, next) =
+                        d.event_content(&session_id, seq, offset)?;
+                    Ok(Response::EventContent {
+                        encoding,
+                        chunk,
+                        total,
+                        next,
+                    })
+                })
+                .await?
+        }
         Request::AnswerQuestion {
             session_id,
             request_id,
@@ -1896,10 +2769,11 @@ async fn dispatch_admitted(
             Response::Ok
         }
         Request::Files { project_id, path } => {
-            let p = db(&s.database, |d| d.project(&project_id))?;
-            Response::Files {
-                entries: files::list(Path::new(&p.path), &path)?,
-            }
+            let p = s.read_pool.read(move |d| d.project(&project_id)).await?;
+            let entries =
+                tokio::task::spawn_blocking(move || files::list(Path::new(&p.path), &path))
+                    .await??;
+            Response::Files { entries }
         }
         Request::BeginAttachment { name, size } => Response::AttachmentUpload {
             id: s
@@ -1909,6 +2783,21 @@ async fn dispatch_admitted(
                 .begin(name, size)?,
         },
         Request::AttachmentChunk { id, offset, data } => {
+            s.attachments
+                .lock()
+                .map_err(|_| anyhow::anyhow!("附件存储锁异常"))?
+                .chunk(&id, offset, &data)?;
+            Response::Ok
+        }
+        Request::AttachmentChunkBase64 {
+            id,
+            offset,
+            data_base64,
+        } => {
+            use base64::Engine as _;
+            let data = base64::engine::general_purpose::STANDARD
+                .decode(&data_base64)
+                .context("附件 Base64 数据无效")?;
             s.attachments
                 .lock()
                 .map_err(|_| anyhow::anyhow!("附件存储锁异常"))?
@@ -1940,7 +2829,10 @@ async fn dispatch_admitted(
             Response::FileReference { entry }
         }
         Request::ReferenceAccess { project_id } => {
-            let (entries, truncated) = db(&s.database, |d| d.reference_access(&project_id))?;
+            let (entries, truncated) = s
+                .read_pool
+                .read(move |d| d.reference_access(&project_id))
+                .await?;
             Response::ReferenceAccess { entries, truncated }
         }
         Request::RevokeReferenceAccess { project_id, path } => {
@@ -2048,6 +2940,9 @@ async fn dispatch_admitted(
                     latte_work_protocol::TurnProvider::Cli
                     | latte_work_protocol::TurnProvider::Snapshot(_),
                 ) => latte_work_protocol::AgentEnvironment::default(),
+                Some(latte_work_protocol::TurnProvider::Cached { .. }) => {
+                    bail!("连接级 Provider 缓存未命中，请重新连接后重试")
+                }
                 None => runtime::session_environment(&s.runs, &session_id)
                     .await
                     .unwrap_or_default(),
@@ -2072,7 +2967,8 @@ async fn dispatch_admitted(
             }
         }
         Request::Sources { session_id } => {
-            let (entries, truncated) = db(&s.database, |d| d.sources(&session_id))?;
+            let (entries, truncated) =
+                runtime::db_async(&s.database, move |d| d.sources(&session_id)).await?;
             Response::Sources { entries, truncated }
         }
         Request::ChangeSummary {
@@ -2080,14 +2976,19 @@ async fn dispatch_admitted(
             session_id,
             offset,
             path,
+            ack_rev,
         } => {
-            let p = db(&s.database, |d| d.project(&project_id))?;
+            let pid = project_id.clone();
+            let p = s.read_pool.read(move |d| d.project(&pid)).await?;
             let summary = if let Some(id) = session_id {
-                let session = db(&s.database, |d| d.session(&id))?;
+                let (session, baseline) = s
+                    .read_pool
+                    .read(move |d| Ok((d.session(&id)?, d.baseline(&id)?)))
+                    .await?;
                 if session.project_id != project_id {
                     bail!("任务不属于当前项目");
                 }
-                let baseline = db(&s.database, |d| d.baseline(&id))?.unwrap_or_else(|| {
+                let baseline = baseline.unwrap_or_else(|| {
                     task_changes::Snapshot::unavailable(
                         "此任务没有记录文件基线，请查看工作区改动".into(),
                     )
@@ -2096,16 +2997,24 @@ async fn dispatch_admitted(
             } else {
                 task_changes::workspace_summary(Path::new(&p.path)).await?
             };
-            Response::ChangeSummary {
-                summary: task_changes::summary_page(
-                    &summary,
-                    offset.unwrap_or_else(|| {
-                        path.as_ref()
-                            .and_then(|path| summary.entries.iter().position(|e| &e.path == path))
-                            .unwrap_or(0) as u32
-                    }),
-                )?,
+            let mut page = task_changes::summary_page(
+                &summary,
+                offset.unwrap_or_else(|| {
+                    path.as_ref()
+                        .and_then(|path| summary.entries.iter().position(|e| &e.path == path))
+                        .unwrap_or(0) as u32
+                }),
+            )?;
+            if offset.is_none()
+                && path.is_none()
+                && ack_rev.is_some()
+                && page.rev.is_some()
+                && ack_rev == page.rev
+            {
+                page.entries.clear();
+                page.unchanged = Some(true);
             }
+            Response::ChangeSummary { summary: page }
         }
         Request::UndoTurnChanges {
             session_id,
@@ -2194,7 +3103,10 @@ async fn dispatch_admitted(
             offset,
             path,
         } => {
-            let turn = db(&s.database, |d| d.last_turn_changes(&session_id))?;
+            let turn = s
+                .read_pool
+                .read(move |d| d.last_turn_changes(&session_id))
+                .await?;
             let changes = if let Some(mut turn) = turn {
                 turn.changes.summary = turn.page_for_async(offset, path.as_deref()).await?;
                 Some(turn.changes)
@@ -2209,7 +3121,10 @@ async fn dispatch_admitted(
             offset,
             path,
         } => {
-            let mut turn = db(&s.database, |d| d.turn_changes(&session_id, &request_id))?;
+            let mut turn = s
+                .read_pool
+                .read(move |d| d.turn_changes(&session_id, &request_id))
+                .await?;
             turn.changes.summary = turn.page_for_async(offset, path.as_deref()).await?;
             Response::TurnChanges {
                 changes: turn.changes,
@@ -2220,15 +3135,23 @@ async fn dispatch_admitted(
             request_id,
             path,
         } => {
-            let turn = db(&s.database, |d| d.turn_changes(&session_id, &request_id))?;
+            let turn = s
+                .read_pool
+                .read(move |d| d.turn_changes(&session_id, &request_id))
+                .await?;
             let (text, truncated) = turn.patch(&path).await?;
             Response::Content { text, truncated }
         }
         Request::TaskChangeDiff { session_id, path } => {
-            let session = db(&s.database, |d| d.session(&session_id))?;
-            let project = db(&s.database, |d| d.project(&session.project_id))?;
-            let baseline =
-                db(&s.database, |d| d.baseline(&session_id))?.context("此任务没有记录文件基线")?;
+            let (project, baseline) = s
+                .read_pool
+                .read(move |d| {
+                    let session = d.session(&session_id)?;
+                    let project = d.project(&session.project_id)?;
+                    let baseline = d.baseline(&session_id)?.context("此任务没有记录文件基线")?;
+                    Ok((project, baseline))
+                })
+                .await?;
             let (text, truncated) = baseline.patch(Path::new(&project.path), &path).await?;
             Response::Content { text, truncated }
         }
@@ -2401,17 +3324,17 @@ async fn dispatch_admitted(
             data
         }
         Request::ReadFile { project_id, path } => {
-            let p = db(&s.database, |d| d.project(&project_id))?;
+            let p = s.read_pool.read(move |d| d.project(&project_id)).await?;
             let (text, truncated) = files::read(Path::new(&p.path), &path).await?;
             Response::Content { text, truncated }
         }
         Request::Changes { project_id } => {
-            let p = db(&s.database, |d| d.project(&project_id))?;
+            let p = s.read_pool.read(move |d| d.project(&project_id)).await?;
             let (entries, truncated) = files::changes(Path::new(&p.path)).await?;
             Response::Changes { entries, truncated }
         }
         Request::GitRepositories { project_id } => {
-            let p = db(&s.database, |d| d.project(&project_id))?;
+            let p = s.read_pool.read(move |d| d.project(&project_id)).await?;
             let (repositories, truncated) =
                 git_review::discover_repositories(Path::new(&p.path)).await?;
             Response::GitRepositories {
@@ -2423,7 +3346,7 @@ async fn dispatch_admitted(
             project_id,
             repo_path,
         } => {
-            let p = db(&s.database, |d| d.project(&project_id))?;
+            let p = s.read_pool.read(move |d| d.project(&project_id)).await?;
             Response::GitInfo {
                 info: git_review::info_for_project(Path::new(&p.path), repo_path.as_deref())
                     .await?,
@@ -2435,7 +3358,7 @@ async fn dispatch_admitted(
             offset,
             repo_path,
         } => {
-            let p = db(&s.database, |d| d.project(&project_id))?;
+            let p = s.read_pool.read(move |d| d.project(&project_id)).await?;
             let repo_root =
                 git_review::resolve_repository(Path::new(&p.path), repo_path.as_deref()).await?;
             let (head, commits, has_more) =
@@ -2451,13 +3374,17 @@ async fn dispatch_admitted(
             scope,
             base,
             repo_path,
+            ack_rev,
         } => {
-            let p = db(&s.database, |d| d.project(&project_id))?;
+            let p = s.read_pool.read(move |d| d.project(&project_id)).await?;
             let repo_root =
                 git_review::resolve_repository(Path::new(&p.path), repo_path.as_deref()).await?;
-            Response::GitReview {
-                review: git_review::review(&repo_root, scope, base.as_deref()).await?,
+            let mut review = git_review::review(&repo_root, scope, base.as_deref()).await?;
+            if ack_rev.is_some() && review.rev.is_some() && ack_rev == review.rev {
+                review.entries.clear();
+                review.unchanged = Some(true);
             }
+            Response::GitReview { review }
         }
         Request::GitReviewDiff {
             project_id,
@@ -2468,7 +3395,7 @@ async fn dispatch_admitted(
             full_context,
             repo_path,
         } => {
-            let p = db(&s.database, |d| d.project(&project_id))?;
+            let p = s.read_pool.read(move |d| d.project(&project_id)).await?;
             let repo_root =
                 git_review::resolve_repository(Path::new(&p.path), repo_path.as_deref()).await?;
             let (text, truncated) = git_review::diff(
@@ -2487,41 +3414,61 @@ async fn dispatch_admitted(
             path,
             section,
         } => {
-            let p = db(&s.database, |d| d.project(&project_id))?;
+            let p = s.read_pool.read(move |d| d.project(&project_id)).await?;
             let (text, truncated) = files::change_diff(Path::new(&p.path), &path, section).await?;
             Response::Content { text, truncated }
         }
         Request::Diff { project_id } => {
-            let p = db(&s.database, |d| d.project(&project_id))?;
+            let p = s.read_pool.read(move |d| d.project(&project_id)).await?;
             let (text, truncated) = files::diff(Path::new(&p.path)).await?;
             Response::Content { text, truncated }
         }
     };
     if let Some(resource) = closed_resource {
-        s.lifecycle.forget_claim(&resource, closing_claim, claims)?;
+        let mut guard = claims
+            .lock()
+            .map_err(|_| anyhow::anyhow!("连接归属锁异常"))?;
+        s.lifecycle
+            .forget_claim(&resource, closing_claim, &mut guard)?;
     }
     runtime::refresh_titles(&s.database, &s.runs, &s.title_refresh, &mut response).await?;
-    db(&s.database, |d| {
-        match &mut response {
-            Response::Session { session }
-            | Response::Events { session, .. }
-            | Response::History { session, .. } => d.project_session_recovery(session)?,
-            Response::Sessions { sessions }
-            | Response::SideChatHistory { sessions, .. }
-            | Response::ProjectAgentSessions { sessions, .. } => {
-                for session in sessions {
-                    d.project_session_recovery(session)?;
+    if matches!(
+        &response,
+        Response::Session { .. }
+            | Response::Events { .. }
+            | Response::History { .. }
+            | Response::Sessions { .. }
+            | Response::SideChatHistory { .. }
+            | Response::ProjectAgentSessions { .. }
+            | Response::RecentSessions { .. }
+    ) {
+        response = s
+            .read_pool
+            .read(move |d| {
+                let mut resp = response;
+                match &mut resp {
+                    Response::Session { session }
+                    | Response::Events { session, .. }
+                    | Response::History { session, .. } => d.project_session_recovery(session)?,
+                    Response::Sessions { sessions }
+                    | Response::SideChatHistory { sessions, .. }
+                    | Response::ProjectAgentSessions { sessions, .. } => {
+                        d.project_session_recovery_batch(sessions)?;
+                    }
+                    Response::RecentSessions { sessions, .. } => {
+                        let mut extracted: Vec<_> =
+                            sessions.iter().map(|entry| entry.session.clone()).collect();
+                        d.project_session_recovery_batch(&mut extracted)?;
+                        for (entry, projected) in sessions.iter_mut().zip(extracted) {
+                            entry.session = projected;
+                        }
+                    }
+                    _ => {}
                 }
-            }
-            Response::RecentSessions { sessions, .. } => {
-                for entry in sessions {
-                    d.project_session_recovery(&mut entry.session)?;
-                }
-            }
-            _ => {}
-        }
-        Ok(())
-    })?;
+                Ok(resp)
+            })
+            .await?;
+    }
     runtime::project_session_state(&s.runs, &mut response)?;
     Ok(response)
 }
@@ -2530,22 +3477,27 @@ async fn dispatch_admitted(
 mod send_admission_tests {
     use super::*;
 
-    fn service(dir: &Path) -> Service {
+    pub(super) fn service(dir: &Path) -> Service {
+        let store = store::Store::open(&dir.join("state.sqlite")).unwrap();
+        let read_pool = store.open_read_pool(2).unwrap();
+        let state_hub = store.state_hub();
         Service {
             attachments: Arc::new(Mutex::new(attachments::Attachments::new(dir).unwrap())),
             skills: Arc::new(skills::Skills::new(dir).unwrap()),
             skill_worker: skill_worker::Worker::new(),
             lifecycle: Arc::new(upgrade::Lifecycle::new().unwrap()),
             terminals: Arc::new(Mutex::new(terminal::Terminals::default())),
-            database: Arc::new(Mutex::new(
-                store::Store::open(&dir.join("state.sqlite")).unwrap(),
-            )),
+            database: Arc::new(Mutex::new(store)),
+            read_pool,
+            state_hub,
             runs: Arc::default(),
             title_refresh: Arc::default(),
             command_skill_paths: Arc::default(),
             command_probes: Arc::new(tokio::sync::Semaphore::new(2)),
+            admission_probes: Arc::new(tokio::sync::Semaphore::new(4)),
+            probe_cache: Arc::default(),
             file_admission: Arc::new(tokio::sync::RwLock::new(())),
-            agents: vec![(
+            agents: Arc::new(tokio::sync::OnceCell::from(vec![(
                 PathBuf::from(env!("CARGO_MANIFEST_DIR"))
                     .join("tests/fixtures/codex.py")
                     .to_string_lossy()
@@ -2557,7 +3509,7 @@ mod send_admission_tests {
                     provider_protocols: vec![],
                     detail: "fixture".into(),
                 },
-            )],
+            )])),
             server_id: "fixture".into(),
             providers: Arc::new(Mutex::new(providers::ProviderStore::open(dir).unwrap())),
         }
@@ -2573,7 +3525,7 @@ mod send_admission_tests {
 
     async fn decoded_send_is_owned_before_gate(lifecycle: bool) {
         let root = tempfile::tempdir().unwrap();
-        let service = service(root.path());
+        let service = super::send_admission_tests::service(root.path());
         let session = db(&service.database, |store| {
             let project = store.add_project(root.path())?;
             store.create_session(project.id, "codex".into())
@@ -2725,7 +3677,7 @@ mod send_admission_tests {
     #[tokio::test]
     async fn provider_model_rejection_requires_sole_guard_not_old_same_id_continuation() {
         let root = tempfile::tempdir().unwrap();
-        let service = service(root.path());
+        let service = super::send_admission_tests::service(root.path());
         let older = admission::Guard::reserve(&service.database, "same-provider-model-id").unwrap();
         let error = provider_model_rejection(&service, root.path(), "same-provider-model-id").await;
         assert!(
@@ -2761,7 +3713,7 @@ mod send_admission_tests {
     #[tokio::test]
     async fn provider_model_rejection_stays_generic_when_queue_ledger_read_fails() {
         let root = tempfile::tempdir().unwrap();
-        let service = service(root.path());
+        let service = super::send_admission_tests::service(root.path());
         rusqlite::Connection::open(root.path().join("state.sqlite"))
             .unwrap()
             .execute_batch("DROP TABLE message_queue")
@@ -2790,7 +3742,7 @@ mod send_admission_tests {
     #[tokio::test]
     async fn native_model_rejection_requires_sole_guard_not_old_same_id_continuation() {
         let root = tempfile::tempdir().unwrap();
-        let service = service(root.path());
+        let service = super::send_admission_tests::service(root.path());
         let older = admission::Guard::reserve(&service.database, "same-model-id").unwrap();
         let error = model_rejection(&service, root.path(), "same-model-id").await;
         assert!(
@@ -2814,7 +3766,7 @@ mod send_admission_tests {
     #[tokio::test]
     async fn native_model_rejection_stays_generic_when_queue_ledger_read_fails() {
         let root = tempfile::tempdir().unwrap();
-        let service = service(root.path());
+        let service = super::send_admission_tests::service(root.path());
         // Send's early dedup reads requests only; break the other ledger so
         // native validation still runs but the final absence proof cannot pass.
         rusqlite::Connection::open(root.path().join("state.sqlite"))
@@ -2844,7 +3796,7 @@ mod send_admission_tests {
     #[tokio::test(start_paused = true)]
     async fn unsupported_prevalidation_does_not_prove_absence_with_an_older_timed_out_control() {
         let root = tempfile::tempdir().unwrap();
-        let service = service(root.path());
+        let service = super::send_admission_tests::service(root.path());
         let session = db(&service.database, |store| {
             let project = store.add_project(root.path())?;
             store.create_session(project.id, "codex".into())
@@ -3177,21 +4129,26 @@ mod skill_admission_tests {
         let binary = dir.join("cursor-fixture");
         std::fs::write(&binary, "#!/bin/sh\n[ \"$#\" = 1 ] && [ \"$1\" = models ] || exit 77\nprintf 'Available models\\nfixture-native - Native High 1M (default)\\n'\n").unwrap();
         std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let opened_store = store::Store::open(&dir.join("state.sqlite")).unwrap();
+        let read_pool = opened_store.open_read_pool(2).unwrap();
+        let state_hub = opened_store.state_hub();
         let service = Service {
             attachments: Arc::new(Mutex::new(attachments::Attachments::new(dir).unwrap())),
             skills: Arc::new(skills::Skills::new(dir).unwrap()),
             skill_worker: skill_worker::Worker::new(),
             lifecycle: Arc::new(upgrade::Lifecycle::new().unwrap()),
             terminals: Arc::new(Mutex::new(terminal::Terminals::default())),
-            database: Arc::new(Mutex::new(
-                store::Store::open(&dir.join("state.sqlite")).unwrap(),
-            )),
+            database: Arc::new(Mutex::new(opened_store)),
+            read_pool,
+            state_hub,
             runs: Arc::new(Mutex::new(HashMap::new())),
             title_refresh: Arc::new(Mutex::new(runtime::TitleRefreshCache::default())),
             command_skill_paths: Arc::new(Mutex::new(CommandSkillCache::default())),
             command_probes: Arc::new(tokio::sync::Semaphore::new(2)),
+            admission_probes: Arc::new(tokio::sync::Semaphore::new(4)),
+            probe_cache: Arc::default(),
             file_admission: Arc::new(tokio::sync::RwLock::new(())),
-            agents: vec![(
+            agents: Arc::new(tokio::sync::OnceCell::from(vec![(
                 binary.to_string_lossy().into_owned(),
                 AgentInfo {
                     id: "cursor".into(),
@@ -3200,7 +4157,7 @@ mod skill_admission_tests {
                     provider_protocols: vec![],
                     detail: "fixture".into(),
                 },
-            )],
+            )])),
             server_id: "fixture".into(),
             providers: Arc::new(Mutex::new(providers::ProviderStore::open(dir).unwrap())),
         };
@@ -3240,21 +4197,26 @@ mod skill_admission_tests {
     async fn busy_skill_worker_keeps_agent_probe_capacity_available() {
         let root = tempfile::tempdir().unwrap();
         let dir = root.path();
+        let opened_store = store::Store::open(&dir.join("state.sqlite")).unwrap();
+        let read_pool = opened_store.open_read_pool(2).unwrap();
+        let state_hub = opened_store.state_hub();
         let service = Service {
             attachments: Arc::new(Mutex::new(attachments::Attachments::new(dir).unwrap())),
             skills: Arc::new(skills::Skills::new(dir).unwrap()),
             skill_worker: skill_worker::Worker::new(),
             lifecycle: Arc::new(upgrade::Lifecycle::new().unwrap()),
             terminals: Arc::new(Mutex::new(terminal::Terminals::default())),
-            database: Arc::new(Mutex::new(
-                store::Store::open(&dir.join("state.sqlite")).unwrap(),
-            )),
+            database: Arc::new(Mutex::new(opened_store)),
+            read_pool,
+            state_hub,
             runs: Arc::new(Mutex::new(HashMap::new())),
             title_refresh: Arc::new(Mutex::new(runtime::TitleRefreshCache::default())),
             command_skill_paths: Arc::new(Mutex::new(CommandSkillCache::default())),
             command_probes: Arc::new(tokio::sync::Semaphore::new(2)),
+            admission_probes: Arc::new(tokio::sync::Semaphore::new(4)),
+            probe_cache: Arc::default(),
             file_admission: Arc::new(tokio::sync::RwLock::new(())),
-            agents: vec![(
+            agents: Arc::new(tokio::sync::OnceCell::from(vec![(
                 PathBuf::from(env!("CARGO_MANIFEST_DIR"))
                     .join("tests/fixtures/claude.py")
                     .to_string_lossy()
@@ -3266,7 +4228,7 @@ mod skill_admission_tests {
                     provider_protocols: vec![],
                     detail: "fixture".into(),
                 },
-            )],
+            )])),
             server_id: "fixture".into(),
             providers: Arc::new(Mutex::new(providers::ProviderStore::open(dir).unwrap())),
         };
@@ -3319,5 +4281,196 @@ mod skill_admission_tests {
         let link = home.path().join(".latte/continue-link");
         std::os::unix::fs::symlink(&prepared, &link).unwrap();
         assert!(prepare_dir(&link).is_err());
+    }
+
+    #[tokio::test]
+    async fn incremental_sync_and_multiplexed_base64_round_trip() {
+        use base64::Engine as _;
+        let root = tempfile::tempdir().unwrap();
+        let service = super::send_admission_tests::service(root.path());
+        let (project, s1) = db(&service.database, |store| {
+            let project = store.add_project(root.path())?;
+            let s1 = store.create_session(project.id.clone(), "codex".into())?;
+            Ok((project, s1))
+        })
+        .unwrap();
+
+        // 1. Initial baseline via SyncSessionStates (after_state_seq = 0 -> reset: true)
+        let Response::SessionStates {
+            server_id,
+            state_seq: seq0,
+            runtime_seq: rt0,
+            reset: true,
+            patches,
+            upserts,
+        } = dispatch(
+            &service,
+            Request::SyncSessionStates {
+                server_id: service.server_id.clone(),
+                after_state_seq: 0,
+                after_runtime_seq: None,
+                active_session_id: Some(s1.id.clone()),
+                wait_ms: None,
+            },
+            &mut upgrade::ConnectionClaims::default(),
+        )
+        .await
+        .unwrap()
+        else {
+            panic!("expected initial SessionStates reset");
+        };
+        assert_eq!(server_id, service.server_id);
+        assert!(patches.is_empty());
+        assert_eq!(upserts.len(), 1);
+        assert_eq!(upserts[0].session.id, s1.id);
+
+        // 2. Unchanged watermark returns empty delta immediately in O(1)
+        let Response::SessionStates {
+            state_seq: seq_same,
+            reset: false,
+            patches: empty_p,
+            upserts: empty_u,
+            ..
+        } = dispatch(
+            &service,
+            Request::SyncSessionStates {
+                server_id: service.server_id.clone(),
+                after_state_seq: seq0,
+                after_runtime_seq: Some(rt0),
+                active_session_id: Some(s1.id.clone()),
+                wait_ms: None,
+            },
+            &mut upgrade::ConnectionClaims::default(),
+        )
+        .await
+        .unwrap()
+        else {
+            panic!("expected empty delta");
+        };
+        assert_eq!(seq_same, seq0);
+        assert!(empty_p.is_empty() && empty_u.is_empty());
+
+        // 3. Status/unread mutation produces lightweight SessionStatePatch (not full Upsert)
+        db(&service.database, |store| {
+            store.mark_session_unread(&s1.id, true)
+        })
+        .unwrap();
+        let Response::SessionStates {
+            state_seq: seq1,
+            runtime_seq: rt1,
+            reset: false,
+            patches: p1,
+            upserts: u1,
+            ..
+        } = dispatch(
+            &service,
+            Request::SyncSessionStates {
+                server_id: service.server_id.clone(),
+                after_state_seq: seq0,
+                after_runtime_seq: Some(rt0),
+                active_session_id: None,
+                wait_ms: None,
+            },
+            &mut upgrade::ConnectionClaims::default(),
+        )
+        .await
+        .unwrap()
+        else {
+            panic!("expected state patch");
+        };
+        assert!(seq1 > seq0);
+        assert!(u1.is_empty());
+        assert_eq!(p1.len(), 1);
+        assert_eq!(p1[0].id, s1.id);
+        assert!(p1[0].unread);
+
+        // 4. Title rename produces full SessionStateUpsert
+        db(&service.database, |store| {
+            store.rename_session(&s1.id, "Renamed Title")
+        })
+        .unwrap();
+        let Response::SessionStates {
+            state_seq: seq2,
+            reset: false,
+            patches: p2,
+            upserts: u2,
+            ..
+        } = dispatch(
+            &service,
+            Request::SyncSessionStates {
+                server_id: service.server_id.clone(),
+                after_state_seq: seq1,
+                after_runtime_seq: Some(rt1),
+                active_session_id: None,
+                wait_ms: None,
+            },
+            &mut upgrade::ConnectionClaims::default(),
+        )
+        .await
+        .unwrap()
+        else {
+            panic!("expected session upsert");
+        };
+        assert!(seq2 > seq1);
+        assert!(p2.is_empty());
+        assert_eq!(u2.len(), 1);
+        assert_eq!(u2[0].session.title, "Renamed Title");
+
+        // 5. Multiplexed socket framing + Base64 attachment & preview round-trip
+        let (server_sock, client_sock) = UnixStream::pair().unwrap();
+        let server_task = tokio::spawn(connection(server_sock, service.clone()));
+        let (reader, mut writer) = client_sock.into_split();
+        let mut lines = FramedRead::new(reader, LinesCodec::new());
+
+        writer
+            .write_all(b"{\"method\":\"hello\",\"version\":1}\n")
+            .await
+            .unwrap();
+        let hello: Response = serde_json::from_str(&lines.next().await.unwrap().unwrap()).unwrap();
+        assert!(matches!(
+            hello,
+            Response::Hello {
+                incremental_sync: true,
+                binary_base64: true,
+                multiplexed_rpc: true,
+                long_poll: true,
+                ..
+            }
+        ));
+
+        let png = b"\x89PNG\r\n\x1a\nhello";
+        let preview_path = root.path().join("sample.png");
+        std::fs::write(&preview_path, png).unwrap();
+
+        let mux_req = serde_json::json!({
+            "id": 42,
+            "request": {
+                "method": "preview_source",
+                "project_id": project.id,
+                "session_id": null,
+                "path": "sample.png",
+                "offset": 0
+            }
+        });
+        writer
+            .write_all(format!("{mux_req}\n").as_bytes())
+            .await
+            .unwrap();
+        let mux_resp: serde_json::Value =
+            serde_json::from_str(&lines.next().await.unwrap().unwrap()).unwrap();
+        assert_eq!(mux_resp["id"], 42);
+        assert_eq!(mux_resp["response"]["kind"], "source_preview");
+        assert_eq!(mux_resp["response"]["data"], serde_json::json!([]));
+        let encoded_b64 = mux_resp["response"]["data_base64"].as_str().unwrap();
+        assert_eq!(
+            base64::engine::general_purpose::STANDARD
+                .decode(encoded_b64)
+                .unwrap(),
+            png
+        );
+
+        drop(writer);
+        drop(lines);
+        server_task.await.unwrap().unwrap();
     }
 }

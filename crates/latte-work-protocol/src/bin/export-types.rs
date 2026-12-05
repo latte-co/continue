@@ -12,6 +12,8 @@ fn main() {
         Session::decl(),
         RecentCursor::decl(),
         RecentSession::decl(),
+        SessionStatePatch::decl(),
+        SessionStateUpsert::decl(),
         ExecutionPhase::decl(),
         ContextUsage::decl(),
         TurnUsage::decl(),

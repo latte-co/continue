@@ -6,6 +6,7 @@ import { FitAddon } from "@xterm/addon-fit";
 import "@xterm/xterm/css/xterm.css";
 import { APPEARANCE_EVENT } from "./appearance";
 import { request, message } from "./api";
+import { decodeWireBytes } from "./binary";
 import type { TerminalInfo } from "./protocol";
 import { useStatusIssues } from "./statusNotices";
 
@@ -31,6 +32,7 @@ export function TerminalPane({
   const writable = useRef(false);
   const pending = useRef(0);
   const chain = useRef(Promise.resolve());
+  const wakePollRef = useRef<(() => void) | null>(null);
   const [error, setError] = useState("");
   const [revision, retry] = useState(0);
   const [ready, setReady] = useState(false);
@@ -132,6 +134,7 @@ export function TerminalPane({
                 data: Array.from(data.slice(i, i + 16 * 1024)),
               });
             }
+            wakePollRef.current?.();
           } catch (e) {
             writable.current = false;
             setError(`输入可能部分送达，未自动重发。${message(e)}`);
@@ -228,6 +231,7 @@ export function TerminalPane({
     if (!active || !connected || !ready || exited.current) return;
     let disposed = false;
     let timer: ReturnType<typeof setTimeout>;
+    let idleDelayMs = 80;
     const poll = async () => {
       if (polling.current) {
         timer = setTimeout(() => void poll(), 80);
@@ -248,17 +252,31 @@ export function TerminalPane({
           setLost(true);
         }
         const term = instance.current?.term;
-        if (term && response.data.length)
+        const outputBytes = decodeWireBytes(
+          response.data,
+          response.data_base64,
+        );
+        if (term && outputBytes.length) {
+          idleDelayMs = 80;
           await new Promise<void>((resolve) =>
-            term.write(Uint8Array.from(response.data), resolve),
+            term.write(outputBytes, resolve),
           );
+        } else if (!response.has_more) {
+          idleDelayMs = Math.min(480, Math.round(idleDelayMs * 1.5));
+        }
         // Finish this batch even if the tab was hidden while xterm parsed it.
         cursor.current = response.next;
         if (response.terminal.exited && !response.has_more) {
           exited.current = true;
           setFinished(true);
-        } else if (!disposed)
-          timer = setTimeout(() => void poll(), response.has_more ? 0 : 80);
+        } else if (!disposed) {
+          const delay = response.has_more
+            ? 0
+            : document.visibilityState === "hidden"
+              ? Math.max(idleDelayMs, 600)
+              : idleDelayMs;
+          timer = setTimeout(() => void poll(), delay);
+        }
       } catch (e) {
         if (!disposed) setError(message(e));
       } finally {
@@ -266,9 +284,17 @@ export function TerminalPane({
         if (!disposed) setRetrying(false);
       }
     };
+    wakePollRef.current = () => {
+      idleDelayMs = 80;
+      if (!polling.current && !disposed) {
+        clearTimeout(timer);
+        timer = setTimeout(() => void poll(), 12);
+      }
+    };
     void poll();
     return () => {
       disposed = true;
+      wakePollRef.current = null;
       clearTimeout(timer);
     };
   }, [active, connected, ready, hostId, terminal.id, revision]);

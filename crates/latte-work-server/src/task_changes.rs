@@ -187,8 +187,10 @@ async fn inventory_with(root: &Path, excluded: Option<&Path>) -> Result<(Vec<Str
         Err(error) => return Err(error),
     };
     if inside.trim() == "true" && !truncated {
-        let (prefix, a) = files::git(root, &["rev-parse", "--show-prefix"]).await?;
-        let paths = git_paths(&canonical, excluded).await?;
+        let ((prefix, a), paths) = tokio::try_join!(
+            files::git(root, &["rev-parse", "--show-prefix"]),
+            git_paths(&canonical, excluded),
+        )?;
         let (paths, partial) =
             decode_git_paths(&paths, prefix.trim_end_matches('\n'), &canonical, excluded);
         return Ok((paths, a || partial));
@@ -253,6 +255,117 @@ async fn inventory_with(root: &Path, excluded: Option<&Path>) -> Result<(Vec<Str
     paths.sort();
     Ok((paths, truncated))
 }
+#[derive(Clone)]
+struct StatIndexEntry {
+    dev: u64,
+    ino: u64,
+    size: u64,
+    mtime: i64,
+    mtime_nsec: i64,
+    mode: u32,
+    object: Object,
+}
+
+#[derive(Default)]
+struct StatIndex {
+    projects: std::collections::HashMap<PathBuf, std::collections::HashMap<String, StatIndexEntry>>,
+}
+
+static STAT_INDEX: std::sync::OnceLock<std::sync::Mutex<StatIndex>> = std::sync::OnceLock::new();
+
+fn global_stat_index() -> &'static std::sync::Mutex<StatIndex> {
+    STAT_INDEX.get_or_init(|| std::sync::Mutex::new(StatIndex::default()))
+}
+
+fn is_racy_clean(meta: &std::fs::Metadata, capture_wall: (i64, i64)) -> bool {
+    // Racy-Git guard: only trust stat metadata when mtime is strictly more than
+    // 1 full second before snapshot capture started.
+    let threshold_sec = capture_wall.0.saturating_sub(1);
+    (meta.mtime(), meta.mtime_nsec()) < (threshold_sec, capture_wall.1)
+}
+
+fn wall_clock_stamp() -> (i64, i64) {
+    match std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH) {
+        Ok(dur) => (
+            i64::try_from(dur.as_secs()).unwrap_or(i64::MAX),
+            i64::from(dur.subsec_nanos()),
+        ),
+        Err(_) => (0, 0),
+    }
+}
+
+fn verify_contained_regular_parent(
+    root: &Path,
+    canonical_root: &Path,
+    relative: &str,
+    checked_dirs: &mut std::collections::HashMap<PathBuf, bool>,
+) -> Result<bool> {
+    validate_path(relative)?;
+    let rel_path = Path::new(relative);
+    if let Some(parent) = rel_path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        let mut cur = PathBuf::new();
+        for component in parent.components() {
+            if !matches!(component, std::path::Component::Normal(_)) {
+                bail!("路径必须位于项目目录内");
+            }
+            cur.push(component);
+            if let Some(&ok) = checked_dirs.get(&cur) {
+                if !ok {
+                    return Ok(false);
+                }
+                continue;
+            }
+            let candidate = root.join(&cur);
+            let meta = match candidate.symlink_metadata() {
+                Ok(meta) => meta,
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                    checked_dirs.insert(cur, false);
+                    return Ok(false);
+                }
+                Err(err) => return Err(err.into()),
+            };
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                checked_dirs.insert(cur, false);
+                bail!("拒绝访问指向项目外部的路径");
+            }
+            let resolved = match candidate.canonicalize() {
+                Ok(resolved) => resolved,
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                    checked_dirs.insert(cur, false);
+                    return Ok(false);
+                }
+                Err(err) => return Err(err.into()),
+            };
+            if !resolved.starts_with(canonical_root) {
+                checked_dirs.insert(cur, false);
+                bail!("拒绝访问指向项目外部的路径");
+            }
+            checked_dirs.insert(cur.clone(), true);
+        }
+    }
+    Ok(true)
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+struct DeltaManifestRef {
+    base: Object,
+    patch: Object,
+}
+
+#[derive(Serialize, Deserialize)]
+struct SnapshotDelta {
+    at: f64,
+    root_identity: Option<(u64, u64)>,
+    upserted_files: BTreeMap<String, Option<Contents>>,
+    deleted_files: Vec<String>,
+    upserted_modes: BTreeMap<String, u32>,
+    deleted_modes: Vec<String>,
+    truncated: bool,
+    unavailable: Option<String>,
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Snapshot {
     pub at: f64,
@@ -261,6 +374,8 @@ pub struct Snapshot {
     files: BTreeMap<String, Option<Contents>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     manifest: Option<Object>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    delta_manifest: Option<DeltaManifestRef>,
     #[serde(skip)]
     storage: Option<PathBuf>,
     #[serde(default)]
@@ -311,6 +426,7 @@ impl Snapshot {
             root_identity: None,
             files: BTreeMap::new(),
             manifest: None,
+            delta_manifest: None,
             storage: None,
             modes: BTreeMap::new(),
             truncated: false,
@@ -319,7 +435,7 @@ impl Snapshot {
     }
     pub fn migrate_legacy(mut self, storage: &Path) -> Result<Self> {
         self.attach(storage);
-        if self.manifest.is_some() {
+        if self.manifest.is_some() || self.delta_manifest.is_some() {
             self.materialized()?;
             return Ok(self);
         }
@@ -334,6 +450,10 @@ impl Snapshot {
         if let Some(manifest) = &self.manifest {
             keys.insert(manifest.key().to_owned());
         }
+        if let Some(delta) = &self.delta_manifest {
+            keys.insert(delta.base.key().to_owned());
+            keys.insert(delta.patch.key().to_owned());
+        }
         for contents in self.materialized()?.files.values().flatten() {
             if let Some(object) = contents.object() {
                 keys.insert(object.key().to_owned());
@@ -346,11 +466,41 @@ impl Snapshot {
         if let Some(object) = &mut self.manifest {
             object.attach(storage)
         }
+        if let Some(delta) = &mut self.delta_manifest {
+            delta.base.attach(storage);
+            delta.patch.attach(storage);
+        }
         for contents in self.files.values_mut().flatten() {
             contents.attach(storage)
         }
     }
     fn materialized(&self) -> Result<Self> {
+        if let Some(delta) = &self.delta_manifest {
+            let mut result: Self = delta.base.read()?;
+            let patch: SnapshotDelta = delta.patch.read()?;
+            for key in patch.deleted_files {
+                result.files.remove(&key);
+            }
+            for (key, value) in patch.upserted_files {
+                result.files.insert(key, value);
+            }
+            for key in patch.deleted_modes {
+                result.modes.remove(&key);
+            }
+            for (key, mode) in patch.upserted_modes {
+                result.modes.insert(key, mode);
+            }
+            result.at = patch.at;
+            result.root_identity = patch.root_identity;
+            result.truncated = patch.truncated;
+            result.unavailable = patch.unavailable;
+            result.manifest = None;
+            result.delta_manifest = None;
+            if let Some(storage) = &self.storage {
+                result.attach(storage);
+            }
+            return Ok(result);
+        }
         let Some(manifest) = &self.manifest else {
             return Ok(self.clone());
         };
@@ -359,10 +509,11 @@ impl Snapshot {
             result.attach(storage)
         }
         result.manifest = None;
+        result.delta_manifest = None;
         Ok(result)
     }
     fn persist(mut self) -> Result<Self> {
-        if self.manifest.is_some() {
+        if self.manifest.is_some() || self.delta_manifest.is_some() {
             return Ok(self);
         }
         if let Some(storage) = &self.storage {
@@ -378,36 +529,146 @@ impl Snapshot {
         }
         Ok(self)
     }
+    fn persist_with_base(mut self, base: Option<&Self>) -> Result<Self> {
+        if self.manifest.is_some() || self.delta_manifest.is_some() {
+            return Ok(self);
+        }
+        if let Some(storage) = &self.storage
+            && let Some(base_snap) = base
+            && let Some(base_obj) = &base_snap.manifest
+            && let Ok(base_loaded) = base_snap.materialized()
+            && base_loaded.unavailable.is_none()
+            && base_loaded.root_identity == self.root_identity
+        {
+            let mut upserted_files = BTreeMap::new();
+            let mut deleted_files = Vec::new();
+            for (path, cur_val) in &self.files {
+                if base_loaded.files.get(path) != Some(cur_val) {
+                    upserted_files.insert(path.clone(), cur_val.clone());
+                }
+            }
+            for path in base_loaded.files.keys() {
+                if !self.files.contains_key(path) {
+                    deleted_files.push(path.clone());
+                }
+            }
+            let mut upserted_modes = BTreeMap::new();
+            let mut deleted_modes = Vec::new();
+            for (path, &mode) in &self.modes {
+                if base_loaded.modes.get(path) != Some(&mode) {
+                    upserted_modes.insert(path.clone(), mode);
+                }
+            }
+            for path in base_loaded.modes.keys() {
+                if !self.modes.contains_key(path) {
+                    deleted_modes.push(path.clone());
+                }
+            }
+            // Only emit a DeltaManifest when it touches fewer entries than a full tree.
+            if upserted_files.len().saturating_add(deleted_files.len()) * 2
+                <= base_loaded.files.len()
+            {
+                let delta = SnapshotDelta {
+                    at: self.at,
+                    root_identity: self.root_identity,
+                    upserted_files,
+                    deleted_files,
+                    upserted_modes,
+                    deleted_modes,
+                    truncated: self.truncated,
+                    unavailable: self.unavailable.clone(),
+                };
+                let patch = snapshot_storage::save_json(storage, &delta)?;
+                let mut base_ref = base_obj.clone();
+                base_ref.attach(storage);
+                self.files.clear();
+                self.modes.clear();
+                self.delta_manifest = Some(DeltaManifestRef {
+                    base: base_ref,
+                    patch,
+                });
+                self.unavailable = Some("快照使用独立存储，请使用新版 Server 读取。".into());
+                self.root_identity = None;
+                return Ok(self);
+            }
+        }
+        self.persist()
+    }
+    #[cfg(test)]
     pub async fn capture_stored(root: &Path, storage: &Path) -> Result<Self> {
-        Self::capture_with(root, Some(storage)).await
+        Self::capture_core(root, Some(storage), None, true, None, None).await
+    }
+    pub async fn capture_stored_with_base(
+        root: &Path,
+        storage: &Path,
+        base: Option<&Self>,
+    ) -> Result<Self> {
+        Self::capture_core(root, Some(storage), None, true, base, None).await
+    }
+    pub async fn capture_ephemeral_stored(root: &Path, storage: &Path) -> Result<Self> {
+        Self::capture_core(root, Some(storage), None, false, None, None).await
     }
     #[cfg(test)]
     pub async fn capture(root: &Path) -> Result<Self> {
-        Self::capture_with(root, None).await
+        Self::capture_core(root, None, None, false, None, None).await
     }
-    async fn capture_with(root: &Path, storage: Option<&Path>) -> Result<Self> {
-        tokio::time::timeout(Duration::from_secs(12), async {
+    async fn capture_readonly(
+        root: &Path,
+        excluded_storage: Option<&Path>,
+        reference: Option<&Self>,
+    ) -> Result<Self> {
+        Self::capture_core(root, None, excluded_storage, false, None, reference).await
+    }
+    async fn capture_core(
+        root: &Path,
+        storage: Option<&Path>,
+        excluded_storage: Option<&Path>,
+        persist_manifest: bool,
+        base_for_delta: Option<&Self>,
+        readonly_reference: Option<&Self>,
+    ) -> Result<Self> {
+        let capture_started = std::time::Instant::now();
+        let capture_wall = wall_clock_stamp();
+        let captured = tokio::time::timeout(Duration::from_secs(12), async {
             // Git keeps its tracked/ignored-file semantics. Ordinary directories
             // use a symlink-free inventory. Both retain every readable file.
-            let excluded = storage.and_then(Path::parent);
+            let excluded = storage.or(excluded_storage).and_then(Path::parent);
+            let canonical_root = root.canonicalize()?;
             anyhow::ensure!(
-                !excluded.is_some_and(|state| root
-                    .canonicalize()
-                    .is_ok_and(|root| root.starts_with(state))),
+                !excluded.is_some_and(|state| canonical_root.starts_with(state)),
                 "项目目录位于 Server 状态目录内，无法安全采集文件快照"
             );
             let (paths, inventory_truncated) = inventory_with(root, excluded).await?;
+            let scanned_files = paths.len();
             let root_metadata = std::fs::metadata(root)?;
             let mut snapshot = Self {
                 at: now(),
                 root_identity: Some((root_metadata.dev(), root_metadata.ino())),
                 files: BTreeMap::new(),
                 manifest: None,
+                delta_manifest: None,
                 storage: storage.map(Path::to_owned),
                 modes: BTreeMap::new(),
                 truncated: inventory_truncated,
                 unavailable: None,
             };
+            let prev_stat_map = global_stat_index()
+                .lock()
+                .ok()
+                .and_then(|idx| idx.projects.get(&canonical_root).cloned())
+                .unwrap_or_default();
+            let mut next_stat_map: std::collections::HashMap<String, StatIndexEntry> =
+                if storage.is_some() {
+                    std::collections::HashMap::with_capacity(paths.len().min(65536))
+                } else {
+                    std::collections::HashMap::new()
+                };
+            let mut checked_dirs: std::collections::HashMap<PathBuf, bool> =
+                std::collections::HashMap::new();
+            let mut cache_hits = 0usize;
+            let mut new_objects = 0usize;
+            let mut any_dir_sync_needed = false;
+
             for path in &paths {
                 let path = path.as_str();
                 if snapshot.files.contains_key(path) {
@@ -426,22 +687,97 @@ impl Snapshot {
                     snapshot.truncated = true;
                     continue;
                 }
-                let Some(target) = if_present(files::resolve(root, path))? else {
+                if !verify_contained_regular_parent(root, &canonical_root, path, &mut checked_dirs)?
+                {
                     snapshot.files.insert(path.into(), None);
                     continue;
-                };
-                if !target.is_file() {
+                }
+                if !metadata.is_file() {
                     snapshot.truncated = true;
                     continue;
                 }
+
+                let racy_clean = is_racy_clean(&metadata, capture_wall);
+                if racy_clean
+                    && let Some(cached) = prev_stat_map.get(path)
+                    && cached.dev == metadata.dev()
+                    && cached.ino == metadata.ino()
+                    && cached.size == metadata.len()
+                    && cached.mtime == metadata.mtime()
+                    && cached.mtime_nsec == metadata.mtime_nsec()
+                    && cached.mode == metadata.mode()
+                    && cached.object.path().is_ok()
+                {
+                    cache_hits += 1;
+                    if storage.is_some() && next_stat_map.len() < 65536 {
+                        next_stat_map.insert(path.into(), cached.clone());
+                    }
+                    snapshot.modes.insert(path.into(), metadata.mode());
+                    snapshot
+                        .files
+                        .insert(path.into(), Some(Contents::Object(cached.object.clone())));
+                    continue;
+                }
+
+                if storage.is_none()
+                    && let Some(ref_snap) = readonly_reference
+                    && let Some(Some(old_contents)) = ref_snap.files.get(path)
+                    && metadata.len() == old_contents.len() as u64
+                {
+                    let check_target = target.clone();
+                    let check_contents = old_contents.clone();
+                    let matched =
+                        tokio::task::spawn_blocking(move || check_contents.matches(&check_target))
+                            .await?;
+                    match matched {
+                        Ok(true) => {
+                            cache_hits += 1;
+                            snapshot.modes.insert(path.into(), metadata.mode());
+                            snapshot
+                                .files
+                                .insert(path.into(), Some(old_contents.clone()));
+                            continue;
+                        }
+                        Err(err)
+                            if err
+                                .downcast_ref::<std::io::Error>()
+                                .is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound) =>
+                        {
+                            snapshot.files.insert(path.into(), None);
+                            continue;
+                        }
+                        _ => {}
+                    }
+                }
+
                 let Some(file) =
-                    if_present(tokio::fs::File::open(target).await.map_err(Into::into))?
+                    if_present(tokio::fs::File::open(&target).await.map_err(Into::into))?
                 else {
                     snapshot.files.insert(path.into(), None);
                     continue;
                 };
-                let bytes = if let Some(storage) = storage {
-                    Contents::Object(snapshot_storage::save_file(storage, file).await?)
+                let bytes = if let Some(storage_dir) = storage {
+                    let (object, inserted) =
+                        snapshot_storage::save_file_batched(storage_dir, file).await?;
+                    if inserted {
+                        new_objects += 1;
+                        any_dir_sync_needed = true;
+                    }
+                    if next_stat_map.len() < 65536 && object.size() == metadata.len() {
+                        next_stat_map.insert(
+                            path.into(),
+                            StatIndexEntry {
+                                dev: metadata.dev(),
+                                ino: metadata.ino(),
+                                size: metadata.len(),
+                                mtime: metadata.mtime(),
+                                mtime_nsec: metadata.mtime_nsec(),
+                                mode: metadata.mode(),
+                                object: object.clone(),
+                            },
+                        );
+                    }
+                    Contents::Object(object)
                 } else {
                     Contents::Legacy(read_chunks(file).await?)
                 };
@@ -452,19 +788,80 @@ impl Snapshot {
             if snapshot.root_identity != Some((root_metadata.dev(), root_metadata.ino())) {
                 bail!("项目目录在采集时已改变，请核对工作区");
             }
-            tokio::task::spawn_blocking(move || snapshot.persist())
-                .await
-                .context("保存快照对象失败")?
+            if let Some(storage_dir) = storage {
+                if any_dir_sync_needed {
+                    let dir_owned = storage_dir.to_owned();
+                    tokio::task::spawn_blocking(move || snapshot_storage::sync_dir(&dir_owned))
+                        .await
+                        .context("同步快照目录失败")??;
+                }
+                if let Ok(mut idx) = global_stat_index().lock() {
+                    if idx.projects.len() >= 32 && !idx.projects.contains_key(&canonical_root) {
+                        idx.projects.clear();
+                    }
+                    idx.projects.insert(canonical_root, next_stat_map);
+                }
+            }
+            let persisted = if persist_manifest {
+                let base_clone = base_for_delta.cloned();
+                tokio::task::spawn_blocking(move || snapshot.persist_with_base(base_clone.as_ref()))
+                    .await
+                    .context("保存快照对象失败")??
+            } else {
+                snapshot
+            };
+            Ok::<_, anyhow::Error>((persisted, scanned_files, cache_hits, new_objects))
         })
-        .await
-        .context("读取任务变更基线超时")?
+        .await;
+        let elapsed_ms = capture_started.elapsed().as_millis() as u64;
+        match captured {
+            Ok(Ok((snapshot, scanned_files, cache_hits, new_objects))) => {
+                if elapsed_ms >= 1_000 {
+                    tracing::warn!(
+                        target: "latte_work_server::snapshot",
+                        duration_ms = elapsed_ms,
+                        scanned_files = scanned_files,
+                        cache_hits = cache_hits,
+                        new_objects = new_objects,
+                        stored = storage.is_some(),
+                        "slow workspace snapshot capture"
+                    );
+                }
+                Ok(snapshot)
+            }
+            Ok(Err(err)) => {
+                tracing::error!(
+                    target: "latte_work_server::snapshot",
+                    duration_ms = elapsed_ms,
+                    stored = storage.is_some(),
+                    "workspace snapshot capture failed: {err:#}"
+                );
+                Err(err)
+            }
+            Err(_) => {
+                tracing::error!(
+                    target: "latte_work_server::snapshot",
+                    duration_ms = elapsed_ms,
+                    stored = storage.is_some(),
+                    "workspace snapshot capture timed out after 12s"
+                );
+                bail!("读取任务变更基线超时")
+            }
+        }
     }
     pub async fn summary(&self, root: &Path) -> Result<ChangeSummary> {
-        if self.manifest.is_none() && self.unavailable.is_some() {
+        if self.manifest.is_none() && self.delta_manifest.is_none() && self.unavailable.is_some() {
             return Ok(self.empty_summary());
         }
-        let current = Self::capture_with(root, self.storage.as_deref()).await?;
-        self.compare(&current).await
+        let baseline_clone = self.clone();
+        let before = tokio::task::spawn_blocking(move || baseline_clone.materialized())
+            .await
+            .context("读取快照基线失败")??;
+        if before.unavailable.is_some() {
+            return Ok(before.empty_summary());
+        }
+        let current = Self::capture_readonly(root, self.storage.as_deref(), Some(&before)).await?;
+        before.compare(&current).await
     }
     pub async fn compare(&self, current: &Self) -> Result<ChangeSummary> {
         let before = self.clone();
@@ -529,6 +926,11 @@ impl Snapshot {
             if let Some(bytes) = new {
                 bytes.write_to(&after.join(index.to_string()))?;
             }
+            let diff_key = Some(format!(
+                "snap:{}:{}",
+                old.map(Contents::digest).unwrap_or_default(),
+                new.map(Contents::digest).unwrap_or_default()
+            ));
             result.entries.push(TaskChange {
                 path,
                 status: if old.is_none() {
@@ -541,9 +943,11 @@ impl Snapshot {
                 .into(),
                 added: None,
                 removed: None,
+                diff_key,
             });
         }
         if result.entries.is_empty() {
+            result.rev = Some(compute_summary_rev(&result));
             return Ok(result);
         }
         let (stats, truncated) = no_index(&before, &after, true).await?;
@@ -585,6 +989,7 @@ impl Snapshot {
                 _ => result.binary_files += 1,
             }
         }
+        result.rev = Some(compute_summary_rev(&result));
         Ok(result)
     }
     fn empty_summary(&self) -> ChangeSummary {
@@ -599,11 +1004,59 @@ impl Snapshot {
             truncated: self.truncated,
             baseline_at: Some(self.at),
             unavailable: self.unavailable.clone(),
+            rev: None,
+            unchanged: None,
         }
     }
     pub async fn patch(&self, root: &Path, path: &str) -> Result<(String, bool)> {
-        let current = Self::capture_with(root, self.storage.as_deref()).await?;
-        self.patch_between(&current, path).await
+        validate_path(path)?;
+        let baseline_clone = self.clone();
+        let before = tokio::task::spawn_blocking(move || baseline_clone.materialized())
+            .await
+            .context("读取快照基线失败")??;
+        if let Some(error) = &before.unavailable {
+            bail!("{error}");
+        }
+        let excluded = self.storage.as_deref().and_then(Path::parent);
+        let canonical_root = root.canonicalize()?;
+        anyhow::ensure!(
+            !excluded.is_some_and(|state| canonical_root.starts_with(state)),
+            "项目目录位于 Server 状态目录内，无法安全采集文件快照"
+        );
+        let root_meta = std::fs::metadata(root)?;
+        if before.root_identity.is_some()
+            && before.root_identity != Some((root_meta.dev(), root_meta.ino()))
+        {
+            bail!("项目目录已改变，无法确认本轮变更");
+        }
+        let target = root.join(path);
+        let mut checked_dirs = std::collections::HashMap::new();
+        if let Ok(meta) = target.symlink_metadata()
+            && !meta.file_type().is_symlink()
+            && meta.is_file()
+            && verify_contained_regular_parent(root, &canonical_root, path, &mut checked_dirs)?
+        {
+            let file = tokio::fs::File::open(&target).await?;
+            let live_bytes = Contents::Legacy(read_chunks(file).await?);
+            let mut single_current = Self {
+                at: now(),
+                root_identity: Some((root_meta.dev(), root_meta.ino())),
+                files: BTreeMap::new(),
+                manifest: None,
+                delta_manifest: None,
+                storage: None,
+                modes: BTreeMap::new(),
+                truncated: false,
+                unavailable: None,
+            };
+            single_current
+                .files
+                .insert(path.to_owned(), Some(live_bytes));
+            single_current.modes.insert(path.to_owned(), meta.mode());
+            return before.patch_between(&single_current, path).await;
+        }
+        let current = Self::capture_readonly(root, self.storage.as_deref(), Some(&before)).await?;
+        before.patch_between(&current, path).await
     }
     pub async fn patch_between(&self, current: &Self, path: &str) -> Result<(String, bool)> {
         let before = self.clone();
@@ -701,6 +1154,29 @@ impl SummaryData {
         }
     }
 }
+fn compute_summary_rev(summary: &ChangeSummary) -> String {
+    use sha2::{Digest, Sha256};
+    let mut hasher = Sha256::new();
+    hasher.update(summary.added.to_le_bytes());
+    hasher.update(summary.removed.to_le_bytes());
+    hasher.update(summary.binary_files.to_le_bytes());
+    hasher.update([u8::from(summary.truncated)]);
+    if let Some(unavail) = &summary.unavailable {
+        hasher.update(unavail.as_bytes());
+    }
+    for entry in &summary.entries {
+        hasher.update(entry.path.as_bytes());
+        hasher.update([0]);
+        hasher.update(entry.status.as_bytes());
+        hasher.update([0]);
+        if let Some(dk) = &entry.diff_key {
+            hasher.update(dk.as_bytes());
+        }
+        hasher.update([0]);
+    }
+    format!("{:x}", hasher.finalize())
+}
+
 /// Presentation pages are independent of complete capture and undo state.
 pub fn summary_page(summary: &ChangeSummary, offset: u32) -> Result<ChangeSummary> {
     let offset = offset as usize;
@@ -716,6 +1192,8 @@ pub fn summary_page(summary: &ChangeSummary, offset: u32) -> Result<ChangeSummar
         truncated: summary.truncated,
         baseline_at: summary.baseline_at,
         unavailable: summary.unavailable.clone(),
+        rev: summary.rev.clone(),
+        unchanged: None,
     };
     let mut bytes = 0;
     for entry in summary.entries.iter().skip(offset).take(64) {
@@ -1135,6 +1613,8 @@ pub async fn workspace_summary(root: &Path) -> Result<ChangeSummary> {
         truncated,
         baseline_at: None,
         unavailable: None,
+        rev: None,
+        unchanged: None,
     };
     // Count the net HEAD-to-worktree diff once, including both staged and unstaged
     // edits. An unborn repository has no HEAD, so compare against its empty index.
@@ -1220,9 +1700,11 @@ pub async fn workspace_summary(root: &Path) -> Result<ChangeSummary> {
                 status: entry.status,
                 added: None,
                 removed: None,
+                diff_key: None,
             });
         }
     }
+    result.rev = Some(compute_summary_rev(&result));
     Ok(result)
 }
 
@@ -1354,6 +1836,7 @@ mod tests {
                     status: "A".into(),
                     added: Some(1),
                     removed: Some(0),
+                    diff_key: None,
                 })
                 .collect(),
             total_files: None,
@@ -1365,6 +1848,8 @@ mod tests {
             truncated: false,
             baseline_at: Some(1.0),
             unavailable: None,
+            rev: None,
+            unchanged: None,
         };
         assert!(serde_json::to_vec(&full).unwrap().len() > latte_work_protocol::MAX_FRAME);
         let object = snapshot_storage::save_json(&root, &full).unwrap();
@@ -1846,6 +2331,88 @@ mod tests {
                 .unwrap()
                 .0
                 .contains("+edited in a")
+        );
+    }
+    #[tokio::test]
+    async fn readonly_summary_and_patch_never_write_snapshot_objects() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().join("state");
+        let storage = snapshot_storage::prepare(&state.join("snapshots")).unwrap();
+        let root = dir.path().join("project");
+        std::fs::create_dir(&root).unwrap();
+        repository(&root);
+
+        let baseline = Snapshot::capture_stored(&root, &storage).await.unwrap();
+        let count_objects = || std::fs::read_dir(&storage).unwrap().count();
+        let before_count = count_objects();
+
+        std::fs::write(root.join("dirty.txt"), "changed withoutturn\n").unwrap();
+        std::fs::write(root.join("added.txt"), "brand new content\n").unwrap();
+
+        let summary = baseline.summary(&root).await.unwrap();
+        assert_eq!(summary.entries.len(), 2);
+        assert_eq!(
+            count_objects(),
+            before_count,
+            "read-only summary must not write new objects to snapshot storage"
+        );
+
+        let (patch, _) = baseline.patch(&root, "dirty.txt").await.unwrap();
+        assert!(patch.contains("+changed withoutturn"));
+        assert_eq!(
+            count_objects(),
+            before_count,
+            "read-only patch must not write new objects to snapshot storage"
+        );
+    }
+    #[tokio::test]
+    async fn delta_manifest_and_racy_git_preserve_exact_diffs_and_undo() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().join("state");
+        let storage = snapshot_storage::prepare(&state.join("snapshots")).unwrap();
+        let root = dir.path().join("project");
+        std::fs::create_dir(&root).unwrap();
+        repository(&root);
+        for idx in 0..20 {
+            std::fs::write(root.join(format!("f{idx}.txt")), format!("base-{idx}\n")).unwrap();
+        }
+
+        let task_baseline = Snapshot::capture_stored(&root, &storage).await.unwrap();
+        assert!(task_baseline.manifest.is_some());
+
+        // Same-second in-place edit of equal byte length exercises the racy-git guard.
+        std::fs::write(root.join("f0.txt"), "turn-0\n").unwrap();
+        let turn_before = Snapshot::capture_stored_with_base(&root, &storage, Some(&task_baseline))
+            .await
+            .unwrap();
+        assert!(
+            turn_before.delta_manifest.is_some(),
+            "follow-up turn baseline should persist as a compact DeltaManifest"
+        );
+
+        // Round-trip through JSON + reattach to verify GC object accounting and materialization.
+        let encoded = serde_json::to_string(&turn_before).unwrap();
+        let mut reloaded: Snapshot = serde_json::from_str(&encoded).unwrap();
+        reloaded.attach(&storage);
+        let mut referenced = std::collections::HashSet::new();
+        reloaded.referenced_objects(&mut referenced).unwrap();
+        assert!(referenced.len() >= 3);
+
+        std::fs::write(root.join("f0.txt"), "after0\n").unwrap();
+        let turn_after = Snapshot::capture_ephemeral_stored(&root, &storage)
+            .await
+            .unwrap();
+        let turn = FrozenTurn::freeze("turn-delta".into(), reloaded, turn_after, false, false)
+            .await
+            .unwrap();
+        assert_eq!(turn.changes.summary.entries.len(), 1);
+        assert_eq!(turn.changes.summary.entries[0].path, "f0.txt");
+
+        turn.validate_undo(&root).unwrap();
+        turn.restore(&root).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(root.join("f0.txt")).unwrap(),
+            "turn-0\n"
         );
     }
 }

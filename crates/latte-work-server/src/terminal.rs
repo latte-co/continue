@@ -378,6 +378,7 @@ impl Terminals {
         Ok(Response::TerminalOutput {
             terminal: info,
             data,
+            data_base64: None,
             next,
             has_more,
             truncated,

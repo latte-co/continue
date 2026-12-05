@@ -1,5 +1,7 @@
 import { invoke } from "@tauri-apps/api/core";
 import { native } from "./api";
+import { encodeWireBase64 } from "./binary";
+import { supportsBinaryBase64 } from "./hostCapabilities";
 import type { FileEntry, Request, Response } from "./protocol";
 import { attachmentKind, type AttachmentKind } from "./attachmentKinds";
 export {
@@ -62,14 +64,28 @@ export async function storePastedFile(
   try {
     for (let offset = 0; offset < file.size; offset += 65536) {
       if (!valid()) throw new Error("附件添加已取消");
-      const data = Array.from(
-        new Uint8Array(await file.slice(offset, offset + 65536).arrayBuffer()),
+      const rawBytes = new Uint8Array(
+        await file.slice(offset, offset + 65536).arrayBuffer(),
       );
       if (!valid()) throw new Error("附件添加已取消");
-      await stage({ method: "attachment_chunk", id: start.id, offset, data });
+      if (supportsBinaryBase64("local")) {
+        await stage({
+          method: "attachment_chunk_base64",
+          id: start.id,
+          offset,
+          data_base64: encodeWireBase64(rawBytes),
+        });
+      } else {
+        await stage({
+          method: "attachment_chunk",
+          id: start.id,
+          offset,
+          data: Array.from(rawBytes),
+        });
+      }
       progress(
         Math.round(
-          (Math.min(file.size, offset + data.length) / file.size) * 100,
+          (Math.min(file.size, offset + rawBytes.length) / file.size) * 100,
         ),
       );
     }
