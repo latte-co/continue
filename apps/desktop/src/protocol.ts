@@ -15,9 +15,13 @@ export type TerminalInfo = {
   exited: boolean;
   exit_code: number | null;
   /**
-   * Canonical working directory where this terminal shell was spawned.
+   * Canonical working directory of this terminal shell.
    */
   cwd?: string;
+  /**
+   * Present when a foreground process group other than the login shell owns the PTY.
+   */
+  foreground_busy?: boolean;
 };
 export type Status =
   | "ready"
@@ -570,6 +574,13 @@ export type Request =
       rows: number;
       session_id?: string;
       repo_path?: string;
+      cwd?: string;
+    }
+  | {
+      method: "terminal_workdir";
+      project_id: string;
+      session_id?: string;
+      repo_path?: string;
     }
   | { method: "read_terminal"; terminal_id: string; after: number }
   | { method: "write_terminal"; terminal_id: string; data: Array<number> }
@@ -1045,6 +1056,7 @@ export type Response =
       has_more: boolean;
       truncated: boolean;
     }
+  | { kind: "terminal_workdir"; project_cwd: string; agent_cwd?: string }
   | {
       kind: "models";
       models: Array<string>;

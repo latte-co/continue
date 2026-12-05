@@ -2547,6 +2547,7 @@ async fn terminal_pty_cwd_resize_unicode_reconnect_interrupt_and_exit() {
                     rows: 24,
                     session_id: None,
                     repo_path: None,
+                    cwd: None,
                 }
             )
             .await,
@@ -2679,6 +2680,7 @@ async fn terminal_close_kills_shell_that_ignores_hangup() {
                 rows: 24,
                 session_id: None,
                 repo_path: None,
+                cwd: None,
             }
         )
         .await,
@@ -2735,6 +2737,7 @@ async fn terminal_limits_project_isolation_and_close_foreground_process() {
                     rows: 24,
                     session_id: None,
                     repo_path: None,
+                    cwd: None,
                 }
             )
             .await,
@@ -2751,6 +2754,7 @@ async fn terminal_limits_project_isolation_and_close_foreground_process() {
                 rows: 24,
                 session_id: None,
                 repo_path: None,
+                cwd: None,
             }
         )
         .await,
@@ -2766,6 +2770,7 @@ async fn terminal_limits_project_isolation_and_close_foreground_process() {
                 rows: 24,
                 session_id: None,
                 repo_path: None,
+                cwd: None,
             }
         )
         .await,
@@ -2826,6 +2831,7 @@ async fn terminal_limits_project_isolation_and_close_foreground_process() {
             rows: 24,
             session_id: None,
             repo_path: None,
+            cwd: None,
         },
     )
     .await;
@@ -2850,6 +2856,7 @@ async fn terminal_daemon_shutdown_cleans_up_and_restart_never_replays() {
             rows: 24,
             session_id: None,
             repo_path: None,
+            cwd: None,
         },
     )
     .await;
@@ -3010,6 +3017,7 @@ async fn upgrade_refuses_tasks_and_terminals_then_drains_existing_clients() {
                 rows: 24,
                 session_id: None,
                 repo_path: None,
+                cwd: None,
             }
         )
         .await,
@@ -3459,6 +3467,7 @@ async fn busy_server_with_one_pending_close_releases_other_owned_processes() {
                     rows: 24,
                     session_id: None,
                     repo_path: None,
+                    cwd: None,
                 }
             )
             .await,
@@ -5584,6 +5593,7 @@ async fn native_idle_shutdown_preserves_busy_terminal_then_exits_after_close() {
                 rows: 24,
                 session_id: None,
                 repo_path: None,
+                cwd: None,
             }
         )
         .await,
@@ -6974,6 +6984,7 @@ async fn turn_changes_freeze_each_request_and_undo_rejects_conflicts_then_reconc
             rows: 24,
             session_id: None,
             repo_path: None,
+            cwd: None,
         },
     )
     .await;
@@ -11307,6 +11318,7 @@ async fn update_project_directory_guards_terminals_and_preserves_claude_resume_f
                 rows: 24,
                 session_id: None,
                 repo_path: None,
+                cwd: None,
             },
         )
         .await,
@@ -11522,6 +11534,7 @@ async fn update_project_directory_guards_terminals_and_preserves_claude_resume_f
                 rows: 24,
                 session_id: None,
                 repo_path: None,
+                cwd: None,
             },
         )
         .await,
@@ -11929,6 +11942,7 @@ async fn terminal_opens_in_active_agent_worktree_across_all_agents_and_falls_bac
                 rows: 24,
                 session_id: session_id.map(str::to_owned),
                 repo_path: repo_path.map(str::to_owned),
+                cwd: None,
             },
         )
         .await
@@ -12573,4 +12587,141 @@ async fn orphan_daemon_exits_when_control_socket_is_removed_while_idle() {
     };
     assert!(status.success(), "orphaned daemon exited with {status}");
     assert_gone(opened_pid).await;
+}
+
+#[tokio::test]
+async fn terminal_tracks_live_cwd_changes_resolves_workdir_and_supports_explicit_cwd() {
+    use serde_json::json;
+
+    let host = Host::start().await;
+    let mut client = host.client().await;
+    let project_dir = tempfile::tempdir().unwrap();
+    let canonical_root = std::fs::canonicalize(project_dir.path()).unwrap();
+    let subdir = canonical_root.join("nested-dir");
+    let custom_dir = tempfile::tempdir().unwrap();
+    let canonical_custom = std::fs::canonicalize(custom_dir.path()).unwrap();
+    std::fs::create_dir_all(&subdir).unwrap();
+
+    let worktree_dir = canonical_root.join("agent-sub");
+    std::fs::create_dir_all(&worktree_dir).unwrap();
+    let canonical_wt = std::fs::canonicalize(&worktree_dir).unwrap();
+
+    let project_id = terminal_project(&mut client, &canonical_root).await;
+
+    let Response::Session { session } = ask(
+        &mut client,
+        Request::CreateSession {
+            project_id: project_id.clone(),
+            agent: "claude".into(),
+        },
+    )
+    .await
+    else {
+        panic!("create session");
+    };
+    {
+        let db = rusqlite::Connection::open(host.directory.path().join("state.sqlite")).unwrap();
+        let tool = EventKind::Tool {
+            id: "bash-wt".into(),
+            name: "Bash".into(),
+            input: json!({ "command": "(cd agent-sub && pwd)" }),
+        };
+        let res = EventKind::ToolResult {
+            id: "bash-wt".into(),
+            content: json!("ok"),
+            is_error: false,
+        };
+        db.execute(
+            "INSERT INTO events(session_id, at, data) VALUES (?1, 1.0, ?2)",
+            rusqlite::params![session.id, serde_json::to_string(&tool).unwrap()],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO events(session_id, at, data) VALUES (?1, 2.0, ?2)",
+            rusqlite::params![session.id, serde_json::to_string(&res).unwrap()],
+        )
+        .unwrap();
+    }
+
+    let Response::TerminalWorkdir {
+        project_cwd,
+        agent_cwd,
+    } = ask(
+        &mut client,
+        Request::TerminalWorkdir {
+            project_id: project_id.clone(),
+            session_id: Some(session.id.clone()),
+            repo_path: None,
+        },
+    )
+    .await
+    else {
+        panic!("terminal_workdir");
+    };
+    assert_eq!(project_cwd, canonical_root.to_str().unwrap());
+    assert_eq!(agent_cwd.as_deref(), Some(canonical_wt.to_str().unwrap()));
+
+    // Spawn a terminal explicitly in `canonical_custom`, overriding `session_id`'s worktree.
+    let term_id = uuid::Uuid::new_v4().to_string();
+    let Response::Terminal { terminal } = ask(
+        &mut client,
+        Request::CreateTerminal {
+            project_id: project_id.clone(),
+            terminal_id: term_id.clone(),
+            cols: 80,
+            rows: 24,
+            session_id: Some(session.id.clone()),
+            repo_path: None,
+            cwd: Some(canonical_custom.to_string_lossy().into_owned()),
+        },
+    )
+    .await
+    else {
+        panic!("create terminal with explicit cwd");
+    };
+    assert_eq!(
+        terminal.cwd.as_deref(),
+        Some(canonical_custom.to_str().unwrap())
+    );
+
+    // Manually `cd` inside the live shell and verify `TerminalInfo.cwd` updates dynamically.
+    let mut cursor = 0.0;
+    let cd_cmd = format!(
+        "cd '{}' && printf 'CD_READY\\n'\n",
+        subdir.to_string_lossy()
+    );
+    terminal_write(&mut client, &term_id, cd_cmd.as_bytes()).await;
+    let _ = terminal_until(&mut client, &term_id, &mut cursor, "CD_READY\r\n").await;
+
+    let expected_sub = subdir.to_str().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let observed = loop {
+        let Response::TerminalOutput { terminal, .. } = ask(
+            &mut client,
+            Request::ReadTerminal {
+                terminal_id: term_id.clone(),
+                after: cursor,
+            },
+        )
+        .await
+        else {
+            panic!("read_terminal");
+        };
+        if terminal.cwd.as_deref() == Some(expected_sub) {
+            break terminal.cwd;
+        }
+        if Instant::now() >= deadline {
+            break terminal.cwd;
+        }
+        tokio::time::sleep(Duration::from_millis(80)).await;
+    };
+    assert_eq!(observed.as_deref(), Some(expected_sub));
+
+    ask(
+        &mut client,
+        Request::CloseTerminal {
+            terminal_id: term_id,
+        },
+    )
+    .await;
 }

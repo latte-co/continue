@@ -12,7 +12,7 @@ use std::{
     path::Path,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -29,6 +29,7 @@ pub struct Terminals {
 pub type SharedTerminals = Arc<Mutex<Terminals>>;
 struct Terminal {
     info: TerminalInfo,
+    live_cwd: Arc<Mutex<Option<String>>>,
     output: Arc<Mutex<Output>>,
     control: Arc<Mutex<Control>>,
     input: mpsc::Sender<Input>,
@@ -127,6 +128,164 @@ fn size(cols: u16, rows: u16) -> Result<PtySize> {
         pixel_height: 0,
     })
 }
+fn normalize_cwd(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if !trimmed.starts_with('/') || trimmed.contains('\0') {
+        return None;
+    }
+    let clean = if trimmed.len() > 1 {
+        trimmed.trim_end_matches('/')
+    } else {
+        trimmed
+    };
+    Some(clean.to_owned())
+}
+
+fn percent_decode_path(encoded: &[u8]) -> Option<String> {
+    let mut out = Vec::with_capacity(encoded.len());
+    let mut i = 0;
+    while i < encoded.len() {
+        if encoded[i] == b'%' && i + 2 < encoded.len() {
+            let hi = (encoded[i + 1] as char).to_digit(16)?;
+            let lo = (encoded[i + 2] as char).to_digit(16)?;
+            out.push(((hi << 4) | lo) as u8);
+            i += 3;
+        } else {
+            out.push(encoded[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
+/// Extract the latest OSC 7 (`\x1b]7;file://host/path\x07` or `\x1b\\`) working
+/// directory from a PTY byte stream, keeping any incomplete trailing OSC 7 prefix
+/// (bounded to 512 bytes) in `tail` across read chunks.
+fn extract_osc7_cwd(tail: &mut Vec<u8>, chunk: &[u8]) -> Option<String> {
+    const PREFIX: &[u8] = b"\x1b]7;file://";
+    const MAX_OSC_LEN: usize = 512;
+
+    let combined: Vec<u8> = if tail.is_empty() {
+        chunk.to_vec()
+    } else {
+        let mut buf = std::mem::take(tail);
+        buf.extend_from_slice(chunk);
+        buf
+    };
+
+    let mut latest = None;
+    let mut cursor = 0;
+    while cursor < combined.len() {
+        let Some(rel_start) = combined[cursor..]
+            .windows(PREFIX.len())
+            .position(|w| w == PREFIX)
+        else {
+            break;
+        };
+        let osc_start = cursor + rel_start;
+        let payload_start = osc_start + PREFIX.len();
+        let rest = &combined[payload_start..];
+        let mut term_pos = None;
+        let mut term_len = 0;
+        for idx in 0..rest.len() {
+            if rest[idx] == 0x07 {
+                term_pos = Some(idx);
+                term_len = 1;
+                break;
+            }
+            if rest[idx] == 0x1b && idx + 1 < rest.len() && rest[idx + 1] == b'\\' {
+                term_pos = Some(idx);
+                term_len = 2;
+                break;
+            }
+        }
+        if let Some(end_rel) = term_pos {
+            let uri_rest = &rest[..end_rel];
+            if let Some(slash_idx) = uri_rest.iter().position(|&b| b == b'/')
+                && let Some(decoded) = percent_decode_path(&uri_rest[slash_idx..])
+                && let Some(clean) = normalize_cwd(&decoded)
+            {
+                latest = Some(clean);
+            }
+            cursor = payload_start + end_rel + term_len;
+        } else {
+            if combined.len() - osc_start <= MAX_OSC_LEN {
+                tail.extend_from_slice(&combined[osc_start..]);
+            }
+            return latest;
+        }
+    }
+
+    // Preserve a partial `\x1b]7;file://` prefix split right at the end of `combined`.
+    let max_prefix = (PREFIX.len() - 1).min(combined.len());
+    for len in (1..=max_prefix).rev() {
+        if combined.ends_with(&PREFIX[..len]) {
+            tail.extend_from_slice(&combined[combined.len() - len..]);
+            break;
+        }
+    }
+    latest
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn parse_lsof_cwd(out: &str) -> Option<String> {
+    let mut saw_cwd_fd = false;
+    for line in out.lines() {
+        if line == "fcwd" {
+            saw_cwd_fd = true;
+        } else if saw_cwd_fd && let Some(path) = line.strip_prefix('n') {
+            return normalize_cwd(path);
+        }
+    }
+    None
+}
+
+#[cfg(target_os = "linux")]
+fn query_process_cwd(pid: u32) -> Option<String> {
+    let path = std::fs::read_link(format!("/proc/{pid}/cwd")).ok()?;
+    path.is_dir()
+        .then(|| path.to_string_lossy())
+        .and_then(|s| normalize_cwd(&s))
+}
+
+#[cfg(target_os = "macos")]
+fn query_process_cwd(pid: u32) -> Option<String> {
+    use std::process::{Command, Stdio};
+    let mut child = Command::new("/usr/sbin/lsof")
+        .args(["-a", "-d", "cwd", "-Fn", "-p", &pid.to_string()])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let deadline = Instant::now() + Duration::from_millis(400);
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                if !status.success() {
+                    return None;
+                }
+                let mut out = String::new();
+                child.stdout.take()?.read_to_string(&mut out).ok()?;
+                return parse_lsof_cwd(&out);
+            }
+            Ok(None) if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(8));
+            }
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
+    }
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn query_process_cwd(_pid: u32) -> Option<String> {
+    None
+}
+
 impl Terminal {
     fn snapshot(&self) -> Result<TerminalInfo> {
         let control = self
@@ -134,13 +293,27 @@ impl Terminal {
             .lock()
             .map_err(|_| anyhow::anyhow!("终端锁异常"))?;
         let mut info = self.info.clone();
-        info.exited = control.exited
+        let exited = control.exited
             && self
                 .output
                 .lock()
                 .map_err(|_| anyhow::anyhow!("终端输出锁异常"))?
                 .eof;
+        info.exited = exited;
         info.exit_code = control.exit_code;
+        if let Ok(guard) = self.live_cwd.lock()
+            && let Some(cwd) = guard.as_ref()
+        {
+            info.cwd = Some(cwd.clone());
+        }
+        let shell_pid = control.child.process_id().map(|p| p as i32);
+        let busy = !exited
+            && control.closing.is_none()
+            && control
+                .master
+                .process_group_leader()
+                .is_some_and(|pgid| pgid > 1 && Some(pgid) != shell_pid);
+        info.foreground_busy = busy.then_some(true);
         Ok(info)
     }
 }
@@ -245,6 +418,8 @@ impl Terminals {
             closing: None,
         }));
         let output = Arc::new(Mutex::new(Output::default()));
+        let live_cwd = Arc::new(Mutex::new(Some(cwd_string.clone())));
+        let output_seq = Arc::new(AtomicU64::new(0));
         let (input, mut receive) = mpsc::channel::<Input>(8);
         let stopped = Arc::new(AtomicBool::new(false));
         let terminal = Terminal {
@@ -262,7 +437,9 @@ impl Terminals {
                 exited: false,
                 exit_code: None,
                 cwd: Some(cwd_string),
+                foreground_busy: None,
             },
+            live_cwd: live_cwd.clone(),
             control: control.clone(),
             output: output.clone(),
             input,
@@ -274,12 +451,21 @@ impl Terminals {
         // a macOS shell stuck in tty teardown, even after SIGKILL was delivered.
         let read_stopped = Arc::new(AtomicBool::new(false));
         let read_done = read_stopped.clone();
+        let reader_cwd = live_cwd.clone();
+        let reader_seq = output_seq.clone();
         std::thread::spawn(move || {
             let mut buffer = [0; 8192];
+            let mut osc_tail = Vec::new();
             while !read_stopped.load(Ordering::Relaxed) {
                 match reader.read(&mut buffer) {
                     Ok(0) => break,
                     Ok(n) => {
+                        if let Some(osc_dir) = extract_osc7_cwd(&mut osc_tail, &buffer[..n])
+                            && let Ok(mut guard) = reader_cwd.lock()
+                        {
+                            *guard = Some(osc_dir);
+                        }
+                        reader_seq.fetch_add(1, Ordering::Release);
                         if let Ok(mut output) = output.lock() {
                             output.append(&buffer[..n]);
                         } else {
@@ -326,8 +512,17 @@ impl Terminals {
                 }
             }
         });
+        let supervisor_cwd = live_cwd;
+        let supervisor_seq = output_seq;
         std::thread::spawn(move || {
+            let mut last_probed_seq = 0_u64;
+            let mut last_probe_at = Instant::now()
+                .checked_sub(Duration::from_secs(1))
+                .unwrap_or_else(Instant::now);
+            let mut was_busy = false;
+            let probing = Arc::new(AtomicBool::new(false));
             loop {
+                let mut probe_pid = None;
                 if let Ok(mut c) = control.lock() {
                     c.advance_close();
                     match c.child.try_wait() {
@@ -341,7 +536,27 @@ impl Terminals {
                             read_done.store(true, Ordering::Relaxed);
                             break;
                         }
-                        Ok(None) => (),
+                        Ok(None) => {
+                            if c.closing.is_none()
+                                && let Some(pid) = c.child.process_id().filter(|p| *p > 1)
+                            {
+                                let now_busy = c
+                                    .master
+                                    .process_group_leader()
+                                    .is_some_and(|pgid| pgid > 1 && pgid != pid as i32);
+                                let seq = supervisor_seq.load(Ordering::Acquire);
+                                let settled_from_busy = was_busy && !now_busy;
+                                was_busy = now_busy;
+                                if (seq != last_probed_seq || settled_from_busy)
+                                    && last_probe_at.elapsed() >= Duration::from_millis(200)
+                                    && !probing.swap(true, Ordering::AcqRel)
+                                {
+                                    last_probed_seq = seq;
+                                    last_probe_at = Instant::now();
+                                    probe_pid = Some(pid);
+                                }
+                            }
+                        }
                         Err(_) => {
                             c.stop();
                             // The timed close loop cannot continue after a wait error.
@@ -354,6 +569,30 @@ impl Terminals {
                     }
                 } else {
                     break;
+                }
+                if let Some(pid) = probe_pid {
+                    let target_cwd = supervisor_cwd.clone();
+                    let probe_flag = probing.clone();
+                    #[cfg(target_os = "linux")]
+                    {
+                        if let Some(dir) = query_process_cwd(pid)
+                            && let Ok(mut guard) = target_cwd.lock()
+                        {
+                            *guard = Some(dir);
+                        }
+                        probe_flag.store(false, Ordering::Release);
+                    }
+                    #[cfg(not(target_os = "linux"))]
+                    {
+                        std::thread::spawn(move || {
+                            if let Some(dir) = query_process_cwd(pid)
+                                && let Ok(mut guard) = target_cwd.lock()
+                            {
+                                *guard = Some(dir);
+                            }
+                            probe_flag.store(false, Ordering::Release);
+                        });
+                    }
                 }
                 std::thread::sleep(Duration::from_millis(100));
             }
@@ -454,5 +693,28 @@ mod tests {
         assert!(output.read((OUTPUT_LIMIT + 8) as f64).is_err());
         assert!(size(0, 24).is_err());
         assert!(size(80, 301).is_err());
+    }
+
+    #[test]
+    fn osc7_and_lsof_parsers_handle_split_sequences_and_percent_encoded_paths() {
+        let mut tail = Vec::new();
+        assert_eq!(
+            extract_osc7_cwd(&mut tail, b"hello \x1b]7;file://devbox.local/data00/my%20"),
+            None
+        );
+        assert!(!tail.is_empty());
+        assert_eq!(
+            extract_osc7_cwd(&mut tail, b"proj/sub/\x07prompt$ "),
+            Some("/data00/my proj/sub".to_owned())
+        );
+        assert!(tail.is_empty());
+        assert_eq!(
+            extract_osc7_cwd(&mut tail, b"\x1b]7;file:///tmp/logs\x1b\\"),
+            Some("/tmp/logs".to_owned())
+        );
+        assert_eq!(
+            parse_lsof_cwd("p1234\nfcwd\nn/Users/demo/project/\n"),
+            Some("/Users/demo/project".to_owned())
+        );
     }
 }

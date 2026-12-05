@@ -147,6 +147,12 @@ terminal through `close_terminal`. Live output is drained before closing; restor
 exited metadata also retires the tab. Disconnects and read failures keep the tab,
 and exiting a nested shell does not close a still-running parent shell. Failed
 cleanup remains visible for explicit retry rather than automatically replaying it.
+Active terminals also track live `cwd` changes (via OSC 7 sequences and non-blocking
+host process `cwd` checks) and PTY foreground-job occupancy (`foreground_busy`);
+the workspace topbar directory menu resolves the project root and active Agent
+working directory via `terminal_workdir`, retains up to 12 MRU recent directories
+per host/project, sends line-cleared `cd` commands when idle, and spawns a fresh
+terminal tab via `create_terminal` (`cwd`) whenever a foreground job owns the PTY.
 
 ## Agent adapter development
 

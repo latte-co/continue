@@ -356,8 +356,18 @@ it("docks approval actions above the composer while history keeps only a record"
   );
   const dock = await screen.findByRole("region", { name: "待审批操作" });
   const composer = view.container.querySelector(".composer-wrap")!;
+  const composerContext = view.container.querySelector(".composer-context")!;
+  const composerForm = view.container.querySelector(".composer")!;
   const history = view.container.querySelector(".conversation-history")!;
   expect(composer.contains(dock)).toBe(true);
+  expect(
+    dock.compareDocumentPosition(composerContext) &
+      Node.DOCUMENT_POSITION_FOLLOWING,
+  ).toBeTruthy();
+  expect(
+    composerContext.compareDocumentPosition(composerForm) &
+      Node.DOCUMENT_POSITION_FOLLOWING,
+  ).toBeTruthy();
   expect(history.querySelector(".approval-card")).toBeNull();
   expect(
     within(history as HTMLElement).queryByRole("button", { name: "允许一次" }),

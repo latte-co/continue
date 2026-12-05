@@ -1392,6 +1392,52 @@ export function Conversation({
         )}
       </div>
       <div className="composer-wrap">
+        {pendingQuestions.length > 0 && (
+          <section
+            className="approval-dock question-dock"
+            aria-label="待回答问题"
+          >
+            {pendingQuestions.map((question) => (
+              <QuestionCard
+                key={JSON.stringify([draftKey, question.request_id])}
+                request={question}
+                disabled={
+                  !connected ||
+                  stopping ||
+                  !!submittingApproval ||
+                  !answerQuestion
+                }
+                busy={submittingApproval === question.request_id}
+                onAnswer={(answers) =>
+                  void answer(question.request_id, answers)
+                }
+              />
+            ))}
+          </section>
+        )}
+        {pendingApprovals.length > 0 && (
+          <section className="approval-dock" aria-label="待审批操作">
+            {pendingApprovals.length > 1 && (
+              <p className="approval-dock-count">
+                {pendingApprovals.length} 项操作等待确认
+              </p>
+            )}
+            {pendingApprovals.map(({ request, tool }) => (
+              <ApprovalCard
+                key={JSON.stringify([draftKey, request.request_id])}
+                request={request}
+                tool={tool}
+                projectPath={project?.path}
+                disabled={!connected || stopping || !!submittingApproval}
+                busy={submittingApproval === request.request_id}
+                loadContext={
+                  session ? { hostId, sessionId: session.id } : undefined
+                }
+                onDecision={(allow) => void decide(request.request_id, allow)}
+              />
+            ))}
+          </section>
+        )}
         <div className="composer-context">
           {session && (
             <>
@@ -1488,52 +1534,6 @@ export function Conversation({
             </span>
           )}
         </div>
-        {pendingQuestions.length > 0 && (
-          <section
-            className="approval-dock question-dock"
-            aria-label="待回答问题"
-          >
-            {pendingQuestions.map((question) => (
-              <QuestionCard
-                key={JSON.stringify([draftKey, question.request_id])}
-                request={question}
-                disabled={
-                  !connected ||
-                  stopping ||
-                  !!submittingApproval ||
-                  !answerQuestion
-                }
-                busy={submittingApproval === question.request_id}
-                onAnswer={(answers) =>
-                  void answer(question.request_id, answers)
-                }
-              />
-            ))}
-          </section>
-        )}
-        {pendingApprovals.length > 0 && (
-          <section className="approval-dock" aria-label="待审批操作">
-            {pendingApprovals.length > 1 && (
-              <p className="approval-dock-count">
-                {pendingApprovals.length} 项操作等待确认
-              </p>
-            )}
-            {pendingApprovals.map(({ request, tool }) => (
-              <ApprovalCard
-                key={JSON.stringify([draftKey, request.request_id])}
-                request={request}
-                tool={tool}
-                projectPath={project?.path}
-                disabled={!connected || stopping || !!submittingApproval}
-                busy={submittingApproval === request.request_id}
-                loadContext={
-                  session ? { hostId, sessionId: session.id } : undefined
-                }
-                onDecision={(allow) => void decide(request.request_id, allow)}
-              />
-            ))}
-          </section>
-        )}
         <MessageQueue
           key={`${hostId}:${session?.id}`}
           hostId={hostId}

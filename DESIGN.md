@@ -646,7 +646,9 @@ var(--color-border)`) `.activity-well` containers:
     baseline drift.
 - **Composer Active Task Dock (`ComposerTaskDock.tsx`)**:
   - Left-aligned inside `.composer-context` (`height: var(--control-height-sm)`
-    `28px`, `border-radius: var(--radius-control)` `8px` — never `999px` pills),
+    `28px`, `border-radius: var(--radius-control)` `8px` — never `999px` pills,
+    paired directly above `<MessageQueue />` + `<Composer />` so pending
+    `.approval-dock` / `.question-dock` cards stack above `.composer-context`),
     rendering borderless ghost `子智能体` and `后台任务` triggers (`transparent` at
     rest, `--color-hover` on hover, matching `TaskProjectPicker`) **only** while
     `running` or `paused` items exist in that category (collapsed by default;
@@ -663,6 +665,22 @@ var(--color-border)`) `.activity-well` containers:
     `tabular-nums`), raw shell commands in `--font-code`, click-to-open subagent
     detail navigation, outside-click dismissal, `Escape` focus restoration, and
     automatic collapse as soon as active tasks finish.
+- **Workspace Terminal Directory Switcher (`Workspace.tsx` + `terminalDirectoryHistory.ts`)**:
+  - When a `terminal` tab is active, renders a right-aligned `28px` borderless
+    `.terminal-dir-trigger` button in the workspace topbar displaying the live
+    short directory name (`FolderOpen` + live `cwd` badge + rotating chevron, zero
+    extra vertical height).
+  - Opens an elevated `.terminal-dir-popover` (`width: min(336px, calc(100vw - 24px))`)
+    with stateless repeatable jump actions for `工作区主目录` (`project.path`),
+    `Agent 工作目录` (resolved via `terminal_workdir` when distinct from root), up
+    to **12** per-project persisted MRU `最近目录` (`localStorage` with one-click
+    `清空`), and `返回上一目录` (`cd -`), each paired with a trailing `+` action to
+    spawn a new terminal tab in that directory.
+  - When the active PTY has no foreground child process group, clicking a target
+    sends a line-cleared POSIX-quoted `cd` (`\x05\x15cd -- '...'\r`); when
+    `foreground_busy` is true, clicking automatically opens a fresh terminal tab
+    in the target directory (`create_terminal` `cwd`) without polluting the
+    running foreground process.
 
 ### Rich WYSIWYG Markdown Composer & Ultra-Compact `@` / `/` Menus
 

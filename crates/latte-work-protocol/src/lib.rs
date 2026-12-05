@@ -30,10 +30,14 @@ pub struct TerminalInfo {
     pub title: String,
     pub exited: bool,
     pub exit_code: Option<u32>,
-    /// Canonical working directory where this terminal shell was spawned.
+    /// Canonical working directory of this terminal shell.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub cwd: Option<String>,
+    /// Present when a foreground process group other than the login shell owns the PTY.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub foreground_busy: Option<bool>,
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "snake_case")]
@@ -770,6 +774,19 @@ pub enum Request {
         terminal_id: String,
         cols: u16,
         rows: u16,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        session_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        repo_path: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        cwd: Option<String>,
+    },
+    /// Resolve canonical project root and active Agent working directory for terminal navigation.
+    TerminalWorkdir {
+        project_id: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[ts(optional)]
         session_id: Option<String>,
@@ -1691,6 +1708,12 @@ pub enum Response {
         next: f64,
         has_more: bool,
         truncated: bool,
+    },
+    TerminalWorkdir {
+        project_cwd: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        agent_cwd: Option<String>,
     },
     Models {
         models: Vec<String>,

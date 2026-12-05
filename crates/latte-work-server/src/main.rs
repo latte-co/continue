@@ -1566,15 +1566,37 @@ async fn dispatch_admitted(
             rows,
             session_id,
             repo_path,
+            cwd,
         } => {
             let project = db(&s.database, |d| d.project(&project_id))?;
-            let preferred_cwd = agent_workdir::resolve_terminal_cwd(
-                s,
-                &project,
-                session_id.as_deref(),
-                repo_path.as_deref(),
-            )
-            .await;
+            let preferred_cwd =
+                if let Some(explicit) = cwd.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                    if explicit.len() > 4096 || explicit.contains('\0') {
+                        bail!("终端目录路径无效");
+                    }
+                    let raw = Path::new(explicit);
+                    if !raw.is_absolute() {
+                        bail!("终端目录必须为绝对路径");
+                    }
+                    let canonical = tokio::fs::canonicalize(raw)
+                        .await
+                        .with_context(|| format!("终端目标目录不存在：{explicit}"))?;
+                    let meta = tokio::fs::metadata(&canonical)
+                        .await
+                        .with_context(|| format!("无法读取终端目标目录：{explicit}"))?;
+                    if !meta.is_dir() {
+                        bail!("终端目标路径不是目录：{explicit}");
+                    }
+                    Some(canonical)
+                } else {
+                    agent_workdir::resolve_terminal_cwd(
+                        s,
+                        &project,
+                        session_id.as_deref(),
+                        repo_path.as_deref(),
+                    )
+                    .await
+                };
             let terminals = s.terminals.clone();
             tokio::task::spawn_blocking(move || {
                 terminals
@@ -1590,6 +1612,31 @@ async fn dispatch_admitted(
                     )
             })
             .await??
+        }
+        Request::TerminalWorkdir {
+            project_id,
+            session_id,
+            repo_path,
+        } => {
+            let project = db(&s.database, |d| d.project(&project_id))?;
+            let project_cwd = tokio::fs::canonicalize(&project.path)
+                .await
+                .unwrap_or_else(|_| PathBuf::from(&project.path))
+                .to_string_lossy()
+                .into_owned();
+            let agent_cwd = agent_workdir::resolve_terminal_cwd(
+                s,
+                &project,
+                session_id.as_deref(),
+                repo_path.as_deref(),
+            )
+            .await
+            .map(|p| p.to_string_lossy().into_owned())
+            .filter(|resolved| resolved != &project_cwd);
+            Response::TerminalWorkdir {
+                project_cwd,
+                agent_cwd,
+            }
         }
         Request::Terminals { project_id } => {
             db(&s.database, |d| d.project(&project_id))?;
