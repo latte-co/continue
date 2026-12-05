@@ -78,10 +78,11 @@ async fn host_rpc(client: &Arc<Mutex<Client>>, request: Request) -> Result<Respo
     guard.request(request).await.map_err(|e| format!("{e:#}"))
 }
 
-/// Maximum pre-write preparation window before a side-effecting peer RPC may start.
-/// Together with `Client::exchange` (`25s`), any initiated mutation finishes within `<= 33s`,
-/// strictly inside `PeerHub::query` (`36s`) and CLI socket read timeouts (`42s`).
-pub const PEER_MUTATION_START_BUDGET: Duration = Duration::from_secs(8);
+/// Shared end-to-end pre-admission budget across Origin -> Desktop -> Target before a
+/// side-effecting peer mutation may start execution. Together with `Client::exchange` (`25s`),
+/// every initiated RPC settles within `<= 37s`, strictly inside `PeerHub::query` (`42s`) and
+/// CLI socket read timeouts (`50s`).
+pub const PEER_MUTATION_START_BUDGET: Duration = Duration::from_secs(12);
 
 async fn host_rpc_before_deadline(
     client: &Arc<Mutex<Client>>,
@@ -109,6 +110,38 @@ async fn host_rpc_before_deadline(
         })
 }
 
+async fn host_rpc_mutation_before_deadline(
+    client: &Arc<Mutex<Client>>,
+    start_deadline: tokio::time::Instant,
+    build_request: impl FnOnce(u64) -> Request,
+) -> std::result::Result<Response, QueryResult> {
+    let Ok(mut guard) = tokio::time::timeout_at(start_deadline, client.lock()).await else {
+        return Err(QueryResult::Error {
+            code: "peer_timeout".into(),
+            message: "目标主机连接繁忙，请求未发送；请稍后重试".into(),
+        });
+    };
+    let Some(remaining) = start_deadline
+        .checked_duration_since(tokio::time::Instant::now())
+        .filter(|d| !d.is_zero())
+    else {
+        return Err(QueryResult::Error {
+            code: "peer_timeout".into(),
+            message: "目标主机连接准备超时，请求未发送；请稍后重试".into(),
+        });
+    };
+    let budget_ms = u64::try_from(remaining.as_millis())
+        .unwrap_or(u64::MAX)
+        .clamp(1, 12_000);
+    guard
+        .request(build_request(budget_ms))
+        .await
+        .map_err(|e| QueryResult::Error {
+            code: "host_offline".into(),
+            message: format!("{e:#}"),
+        })
+}
+
 /// Execute a 1-hop peer query across registered host connections.
 pub async fn execute_query(
     origin_host_id: &str,
@@ -123,6 +156,21 @@ pub async fn execute_query_with_budget(
     hosts: Vec<PeerHostDescriptor>,
     query: Query,
     mutation_start_budget: Duration,
+) -> QueryResult {
+    execute_query_with_deadline(
+        origin_host_id,
+        hosts,
+        query,
+        tokio::time::Instant::now() + mutation_start_budget,
+    )
+    .await
+}
+
+pub async fn execute_query_with_deadline(
+    origin_host_id: &str,
+    hosts: Vec<PeerHostDescriptor>,
+    query: Query,
+    start_deadline: tokio::time::Instant,
 ) -> QueryResult {
     match query {
         Query::Hosts => QueryResult::Hosts {
@@ -535,16 +583,14 @@ pub async fn execute_query_with_budget(
                     message: format!("主机 `{}` ({}) 当前未连接", desc.host_name, desc.host_id),
                 };
             };
-            let start_deadline = tokio::time::Instant::now() + mutation_start_budget;
-            match host_rpc_before_deadline(
-                client,
-                start_deadline,
+            match host_rpc_mutation_before_deadline(client, start_deadline, |budget_ms| {
                 Request::DeliverPeerSessionNotice {
                     session_id,
                     caller,
                     text,
-                },
-            )
+                    start_budget_ms: Some(budget_ms),
+                }
+            })
             .await
             {
                 Ok(Response::PeerSessionDelivered { mut outcome }) => {
@@ -576,7 +622,6 @@ pub async fn execute_query_with_budget(
                     message: format!("主机 `{}` ({}) 当前未连接", desc.host_name, desc.host_id),
                 };
             };
-            let start_deadline = tokio::time::Instant::now() + mutation_start_budget;
             let provider = if let Some(resolver) = &desc.launch_config {
                 let agent = match host_rpc_before_deadline(
                     client,
@@ -624,17 +669,16 @@ pub async fn execute_query_with_budget(
             } else {
                 Some(TurnProvider::Cli)
             };
-            match host_rpc_before_deadline(
-                client,
-                start_deadline,
+            match host_rpc_mutation_before_deadline(client, start_deadline, |budget_ms| {
                 Request::DeliverPeerSessionMessage {
                     session_id,
                     request_id,
                     caller,
                     text,
                     provider,
-                },
-            )
+                    start_budget_ms: Some(budget_ms),
+                }
+            })
             .await
             {
                 Ok(Response::PeerSessionDelivered { mut outcome }) => {
@@ -666,17 +710,15 @@ pub async fn execute_query_with_budget(
                     message: format!("主机 `{}` ({}) 当前未连接", desc.host_name, desc.host_id),
                 };
             };
-            let start_deadline = tokio::time::Instant::now() + mutation_start_budget;
-            match host_rpc_before_deadline(
-                client,
-                start_deadline,
+            match host_rpc_mutation_before_deadline(client, start_deadline, |budget_ms| {
                 Request::WatchPeerSession {
                     session_id,
                     caller,
                     mode,
                     note,
-                },
-            )
+                    start_budget_ms: Some(budget_ms),
+                }
+            })
             .await
             {
                 Ok(Response::PeerSessionWatched { mut outcome }) => {
@@ -726,10 +768,18 @@ impl StaticPeerHub {
 
     pub fn handler_for(&self, origin_host_id: String) -> crate::PeerHandler {
         let hub = self.clone();
-        Arc::new(move |query| -> BoxFuture<'static, QueryResult> {
+        Arc::new(move |envelope| -> BoxFuture<'static, QueryResult> {
             let snapshot = hub.hosts.read().expect("peer hub lock").clone();
             let origin = origin_host_id.clone();
-            Box::pin(async move { execute_query(&origin, snapshot, query).await })
+            Box::pin(async move {
+                execute_query_with_deadline(
+                    &origin,
+                    snapshot,
+                    envelope.query,
+                    envelope.start_deadline,
+                )
+                .await
+            })
         })
     }
 }

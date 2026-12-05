@@ -123,7 +123,7 @@ impl CliCommand {
     fn client_timeout_secs(&self) -> u64 {
         match self {
             Self::Wait { timeout_secs, .. } => (*timeout_secs).clamp(1, 300).saturating_add(25),
-            Self::Send { .. } | Self::Event { .. } | Self::Watch { .. } => 42,
+            Self::Send { .. } | Self::Event { .. } | Self::Watch { .. } => 50,
             _ => 22,
         }
     }
@@ -583,6 +583,8 @@ async fn dispatch_cli_command(
                     message: "当前调用缺少源对话身份，无法跨会话发送消息".into(),
                 };
             };
+            let start_deadline =
+                tokio::time::Instant::now() + peer_sessions::PeerHub::MUTATION_START_BUDGET;
             let result = async {
                 let (host_sel, target_sid) = peer_sessions::parse_session_ref(&reference)?;
                 peer_sessions::require_session_grant(
@@ -610,6 +612,9 @@ async fn dispatch_cli_command(
                 {
                     bail!("不能向当前对话自身发送跨会话消息");
                 }
+                if tokio::time::Instant::now() >= start_deadline {
+                    bail!("跨会话消息投递准备超时，消息未发送；请稍后重试");
+                }
                 let redacted_message = peer_sessions::redact_outbound_text(&redactor, &message);
                 crate::deliver_caller_message(
                     service,
@@ -618,6 +623,7 @@ async fn dispatch_cli_command(
                     None,
                     caller,
                     redacted_message,
+                    Some(start_deadline),
                 )
                 .await
             }
@@ -637,6 +643,8 @@ async fn dispatch_cli_command(
                     message: "当前调用缺少源对话身份，无法跨会话发送事件".into(),
                 };
             };
+            let start_deadline =
+                tokio::time::Instant::now() + peer_sessions::PeerHub::MUTATION_START_BUDGET;
             match peer_sessions::federated_deliver_notice(
                 &service.database,
                 &service.providers,
@@ -644,6 +652,7 @@ async fn dispatch_cli_command(
                 caller_id,
                 &reference,
                 &text,
+                Some(start_deadline),
             )
             .await
             {
@@ -665,7 +674,18 @@ async fn dispatch_cli_command(
                     message: "当前调用缺少源对话身份，无法订阅完成通知".into(),
                 };
             };
-            match peer_sessions::federated_watch(service, caller_id, &reference, mode, note).await {
+            let start_deadline =
+                tokio::time::Instant::now() + peer_sessions::PeerHub::MUTATION_START_BUDGET;
+            match peer_sessions::federated_watch(
+                service,
+                caller_id,
+                &reference,
+                mode,
+                note,
+                Some(start_deadline),
+            )
+            .await
+            {
                 Ok(outcome) => CliWireResponse::Watched {
                     outcome: Box::new(outcome),
                 },
@@ -784,6 +804,7 @@ pub(crate) async fn run_watcher_loop(service: crate::Service) {
                     Some(format!("watcher-{}", item.id)),
                     item.caller.clone(),
                     item.summary_text.clone(),
+                    None,
                 )
                 .await
                 {

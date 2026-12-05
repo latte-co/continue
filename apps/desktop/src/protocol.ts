@@ -672,6 +672,7 @@ export type Request =
       session_id: string;
       caller: PeerSessionCaller;
       text: string;
+      start_budget_ms?: bigint;
     }
   | {
       method: "deliver_peer_session_message";
@@ -680,6 +681,7 @@ export type Request =
       caller: PeerSessionCaller;
       text: string;
       provider?: TurnProvider;
+      start_budget_ms?: bigint;
     }
   | {
       method: "watch_peer_session";
@@ -687,6 +689,7 @@ export type Request =
       caller: PeerSessionCaller;
       mode: PeerWatchMode;
       note?: string;
+      start_budget_ms?: bigint;
     }
   | {
       method: "rename_session";

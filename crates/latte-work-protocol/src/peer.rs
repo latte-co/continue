@@ -141,6 +141,8 @@ pub enum QueryResult {
 pub struct WireRequest {
     pub peer_request_id: String,
     pub query: Query,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub budget_ms: Option<u64>,
 }
 
 /// Reverse reply emitted on a registered bridge's stdin from hub to daemon.

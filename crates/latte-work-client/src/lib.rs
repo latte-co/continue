@@ -19,10 +19,14 @@ use tokio::{
 };
 use tokio_util::codec::{FramedRead, LinesCodec};
 
+#[derive(Debug, Clone)]
+pub struct PeerRequestEnvelope {
+    pub query: latte_work_protocol::peer::Query,
+    pub start_deadline: tokio::time::Instant,
+}
+
 pub type PeerHandler = Arc<
-    dyn Fn(
-            latte_work_protocol::peer::Query,
-        ) -> BoxFuture<'static, latte_work_protocol::peer::QueryResult>
+    dyn Fn(PeerRequestEnvelope) -> BoxFuture<'static, latte_work_protocol::peer::QueryResult>
         + Send
         + Sync,
 >;
@@ -111,13 +115,24 @@ impl DuplexTransport {
                         if let Ok(wire) =
                             serde_json::from_str::<latte_work_protocol::peer::WireRequest>(&line)
                         {
+                            let budget = wire.budget_ms.map_or(
+                                crate::peer_router::PEER_MUTATION_START_BUDGET,
+                                |ms| {
+                                    Duration::from_millis(ms)
+                                        .min(crate::peer_router::PEER_MUTATION_START_BUDGET)
+                                },
+                            );
+                            let envelope = PeerRequestEnvelope {
+                                query: wire.query,
+                                start_deadline: tokio::time::Instant::now() + budget,
+                            };
                             let writer = reply_writer.clone();
                             let handler = handler.clone();
                             match permits.clone().try_acquire_owned() {
                                 Ok(permit) => {
                                     tokio::spawn(async move {
                                         let _permit = permit;
-                                        let result = handler(wire.query).await;
+                                        let result = handler(envelope).await;
                                         send_peer_reply(&writer, wire.peer_request_id, result)
                                             .await;
                                     });
@@ -1289,7 +1304,7 @@ while line := sys.stdin.readline():
             .enable_peer_bridge(
                 "devbox".into(),
                 "Devbox".into(),
-                Arc::new(move |_query| {
+                Arc::new(move |_envelope| {
                     let seen_handler = seen_handler.clone();
                     Box::pin(async move {
                         seen_handler.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -1339,6 +1354,8 @@ while line := sys.stdin.readline():
         }}), flush=True)
     elif method == 'deliver_peer_session_message':
         delivered = True
+        budget = msg.get('start_budget_ms')
+        assert isinstance(budget, int) and 1 <= budget <= 500, f'unexpected start_budget_ms: {budget}'
         print(json.dumps({'kind':'peer_session_delivered','outcome':{
             'target_host_id':'devbox',
             'target_session_id':msg['session_id'],
@@ -1346,7 +1363,7 @@ while line := sys.stdin.readline():
             'request_id':msg['request_id'],
             'delivery':'started',
             'hop':1,
-            'message':'ok'
+            'message':f'budget={budget}'
         }}), flush=True)
     elif method == 'projects':
         assert not delivered, 'DeliverPeerSessionMessage was unexpectedly sent after timeout'
@@ -1394,6 +1411,36 @@ while line := sys.stdin.readline():
             ),
             "expected peer_timeout before DeliverPeerSessionMessage starts, got {result:?}"
         );
+        // Also verify an already-expired outer deadline (e.g. consumed during lane setup) never sends.
+        let expired_deadline = tokio::time::Instant::now();
+        let expired_res = crate::peer_router::execute_query_with_deadline(
+            "local",
+            vec![crate::peer_router::PeerHostDescriptor {
+                host_id: "devbox".into(),
+                host_name: "Devbox".into(),
+                client: Some(client.clone()),
+                launch_config: None,
+            }],
+            latte_work_protocol::peer::Query::DeliverMessage {
+                host_id: "devbox".into(),
+                session_id: "s-target".into(),
+                request_id: "req-expired".into(),
+                caller: latte_work_protocol::PeerSessionCaller {
+                    host_id: "local".into(),
+                    host_name: "本机".into(),
+                    session_id: "s-caller".into(),
+                    title: "Caller".into(),
+                    hop: 0,
+                },
+                text: "must not send when outer deadline expired".into(),
+            },
+            expired_deadline,
+        )
+        .await;
+        assert!(matches!(
+            expired_res,
+            latte_work_protocol::peer::QueryResult::Error { ref code, .. } if code == "peer_timeout"
+        ));
         tokio::time::sleep(Duration::from_millis(150)).await;
         let check = client
             .lock()
@@ -1402,5 +1449,35 @@ while line := sys.stdin.readline():
             .await
             .unwrap();
         assert!(matches!(check, Response::Projects { projects } if projects.is_empty()));
+
+        // Within budget, remaining start_budget_ms is forwarded to Target Server.
+        let ok_res = crate::peer_router::execute_query_with_budget(
+            "local",
+            vec![crate::peer_router::PeerHostDescriptor {
+                host_id: "devbox".into(),
+                host_name: "Devbox".into(),
+                client: Some(client),
+                launch_config: None,
+            }],
+            latte_work_protocol::peer::Query::DeliverMessage {
+                host_id: "devbox".into(),
+                session_id: "s-target".into(),
+                request_id: "req-ok".into(),
+                caller: latte_work_protocol::PeerSessionCaller {
+                    host_id: "local".into(),
+                    host_name: "本机".into(),
+                    session_id: "s-caller".into(),
+                    title: "Caller".into(),
+                    hop: 0,
+                },
+                text: "within budget".into(),
+            },
+            Duration::from_millis(400),
+        )
+        .await;
+        assert!(matches!(
+            ok_res,
+            latte_work_protocol::peer::QueryResult::Delivered { .. }
+        ));
     }
 }

@@ -192,6 +192,7 @@ pub(crate) struct Submission {
     pub turn: SendTurn,
     pub allow_queue: bool,
     pub admission: Guard,
+    pub start_deadline: Option<tokio::time::Instant>,
 }
 pub enum QueueAction {
     Take {
@@ -258,6 +259,7 @@ pub enum Control {
         turn: SendTurn,
         allow_queue: bool,
         admission: Guard,
+        start_deadline: Option<tokio::time::Instant>,
         reply: oneshot::Sender<Result<Response>>,
     },
     Cancel {
@@ -379,6 +381,7 @@ pub async fn submit(
             turn,
             allow_queue,
             admission,
+            start_deadline: None,
         },
     )
     .await
@@ -397,9 +400,17 @@ pub(crate) async fn submit_reserved(
         turn,
         allow_queue,
         admission,
+        start_deadline,
     } = submission;
     if !admission.matches(&database, &turn.request_id) {
         bail!("消息准入所有权不匹配，请使用原请求 ID 核对");
+    }
+    if start_deadline.is_some_and(|dl| tokio::time::Instant::now() >= dl) {
+        return Err(reject_send(
+            &admission,
+            &turn.request_id,
+            "目标主机准入等待超时，消息未投递；请稍后重试".into(),
+        ));
     }
     if session.agent == "cursor" {
         agents::cursor::validate_prompt(&turn.text)
@@ -411,6 +422,7 @@ pub(crate) async fn submit_reserved(
         turn,
         allow_queue,
         admission,
+        start_deadline,
         reply,
     }) {
         let Control::Send {
@@ -2797,15 +2809,13 @@ async fn actor(
     let idle_ttl = idle_session_ttl();
     let secret_lease = crate::peer_sessions::ActiveSecretLease::new();
     loop {
-        if let Some(p) = &process {
-            secret_lease.pin(&p.config.secret_values());
-        }
-        if let Some(imm) = &immediate {
-            secret_lease.pin(&imm.turn.config.secret_values());
-        }
-        for cfg in queued_configs.values() {
-            secret_lease.pin(&cfg.secret_values());
-        }
+        secret_lease.sync_live(
+            process
+                .iter()
+                .map(|p| &p.config)
+                .chain(immediate.iter().map(|imm| &imm.turn.config))
+                .chain(queued_configs.values()),
+        );
         let idle_evict_deadline = idle_ttl.and_then(|ttl| idle_since.map(|since| since + ttl));
         let init_deadline = process
             .as_ref()
@@ -2860,7 +2870,7 @@ async fn actor(
                     } else {let _=reply.send(Err("原生会话尚未就绪，标题未修改".into()));Ok(())}
                 }
                 Some(Control::Open { config, reply }) => {
-                    secret_lease.pin(&config.secret_values());
+                    secret_lease.pin_config(&config);
                     if process.as_ref().is_some_and(|p| p.close_blocked) {
                         let _ = reply.send(Err("关闭记录写入失败，请重试关闭后再打开".into()));
                         continue;
@@ -3079,7 +3089,7 @@ async fn actor(
                 }
                 Some(Control::Queue { action: QueueAction::Dispatch {interrupt:false,request_id,revision,config}, reply }) if process.as_ref().is_some_and(|p|p.turn_active) => {
                     let config=*config;
-                    secret_lease.pin(&config.secret_values());
+                    secret_lease.pin_config(&config);
                     let prepared=(|| {
                         if immediate.is_some() || forwarded.len()>=16 {bail!("Agent 正在切换任务或待处理消息已达上限");}
                         let p=process.as_mut().context("Agent 未启动")?;
@@ -3111,7 +3121,7 @@ async fn actor(
                 }
                 Some(Control::Queue { action: QueueAction::Dispatch {interrupt, request_id, revision, config}, reply }) => async {
                     let config=*config;
-                    secret_lease.pin(&config.secret_values());
+                    secret_lease.pin_config(&config);
                     let prepared = (|| {
                         if immediate.is_some() { bail!("正在发送，请稍后重试"); }
                         if !interrupt && !forwarded.is_empty() { bail!("Agent 尚有已交付的消息待处理，请稍后重试"); }
@@ -3212,7 +3222,7 @@ async fn actor(
                                 if entries.len()!=configs.len() || entries.iter().any(|(e,_)|!configs.contains_key(&e.request_id)) {bail!("队列已变化，请刷新后继续");}
                                 d.resume_queue(&session.id, !entries.is_empty() && process.is_none())?;
                                 for cfg in configs.values() {
-                                    secret_lease.pin(&cfg.secret_values());
+                                    secret_lease.pin_config(cfg);
                                 }
                                 queued_configs=configs;
                             }
@@ -3233,9 +3243,19 @@ async fn actor(
                     let _=reply.send(result.map_err(|e|e.to_string()));
                     Ok(())
                 }
-                Some(Control::Send { turn, allow_queue, admission, reply }) => {
+                Some(Control::Send { turn, allow_queue, admission, start_deadline, reply }) => {
+                    if start_deadline.is_some_and(|dl| tokio::time::Instant::now() >= dl) {
+                        let err = reject_turn(
+                            Some(&admission),
+                            &turn.request_id,
+                            "目标对话繁忙，跨会话投递准入超时，消息未投递；请稍后重试".into(),
+                        );
+                        let _ = reply.send(Err(err));
+                        drop(admission);
+                        continue;
+                    }
                     safe_to_close.store(false, Ordering::SeqCst);
-                    secret_lease.pin(&turn.config.secret_values());
+                    secret_lease.pin_config(&turn.config);
                     let mut reply = Some(reply);
                     let result = receive_turn(&mut process, &database, &binary, &session, &path, turn, &session_open, allow_queue, !forwarded.is_empty() || immediate.is_some(), &mut queued_configs, &admission, || {
                         if let Some(reply) = reply.take() {

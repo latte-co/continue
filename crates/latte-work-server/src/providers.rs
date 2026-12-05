@@ -490,7 +490,7 @@ impl ProviderStore {
         }
         let mut config = self.launch_config(agent);
         config.model = model.map(str::to_owned);
-        crate::peer_sessions::remember_ephemeral_secrets(&config.secret_values());
+        crate::peer_sessions::remember_ephemeral_config(&config);
         Ok(config)
     }
     pub fn open_config(
@@ -563,7 +563,7 @@ impl ProviderStore {
             bail!("模型不在当前 Provider 的可选列表中，请刷新模型列表");
         }
         config.model = model.map(str::to_owned);
-        crate::peer_sessions::remember_ephemeral_secrets(&config.secret_values());
+        crate::peer_sessions::remember_ephemeral_config(&config);
         Ok(config)
     }
     pub fn launch_config(&self, agent: &str) -> LaunchConfig {

@@ -934,6 +934,9 @@ pub enum Request {
         session_id: String,
         caller: PeerSessionCaller,
         text: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        start_budget_ms: Option<u64>,
     },
     /// Native/peer-only: admit a provenance-tagged turn or FIFO queued message on target session.
     DeliverPeerSessionMessage {
@@ -944,6 +947,9 @@ pub enum Request {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[ts(optional)]
         provider: Option<TurnProvider>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        start_budget_ms: Option<u64>,
     },
     /// Native/peer-only: subscribe to target session's active turn completion.
     WatchPeerSession {
@@ -953,6 +959,9 @@ pub enum Request {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[ts(optional)]
         note: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        start_budget_ms: Option<u64>,
     },
     RenameSession {
         session_id: String,

@@ -222,7 +222,38 @@ impl PeerHub {
         }
     }
 
+    pub const MUTATION_START_BUDGET: Duration = Duration::from_secs(12);
+
     pub async fn query(&self, query: Query) -> Result<QueryResult> {
+        self.query_with_deadline(query, None).await
+    }
+
+    pub async fn query_with_deadline(
+        &self,
+        query: Query,
+        start_deadline: Option<tokio::time::Instant>,
+    ) -> Result<QueryResult> {
+        let is_mutation = matches!(
+            query,
+            Query::DeliverMessage { .. } | Query::DeliverNotice { .. } | Query::Watch { .. }
+        );
+        let budget_ms = if is_mutation {
+            let effective_deadline = start_deadline
+                .unwrap_or_else(|| tokio::time::Instant::now() + Self::MUTATION_START_BUDGET);
+            let Some(remaining) = effective_deadline
+                .checked_duration_since(tokio::time::Instant::now())
+                .filter(|d| !d.is_zero())
+            else {
+                bail!("跨会话请求准备超时，请求未发送；请稍后重试");
+            };
+            Some(
+                u64::try_from(remaining.as_millis())
+                    .unwrap_or(u64::MAX)
+                    .clamp(1, 12_000),
+            )
+        } else {
+            None
+        };
         let (link_id, writer, peer_request_id, rx) = {
             let mut guard = self
                 .inner
@@ -239,13 +270,10 @@ impl PeerHub {
             guard.pending.insert(req_id.clone(), (link_id, tx));
             (link_id, writer, req_id, rx)
         };
-        let is_mutation = matches!(
-            query,
-            Query::DeliverMessage { .. } | Query::DeliverNotice { .. } | Query::Watch { .. }
-        );
         let mut frame = serde_json::to_vec(&WireRequest {
             peer_request_id: peer_request_id.clone(),
             query,
+            budget_ms,
         })?;
         if frame.len() > MAX_FRAME {
             self.remove_pending(&peer_request_id, link_id);
@@ -256,14 +284,14 @@ impl PeerHub {
             self.remove_pending(&peer_request_id, link_id);
             bail!("跨设备桥接通道已关闭");
         }
-        let wait_budget = Duration::from_secs(if is_mutation { 36 } else { 18 });
+        let wait_budget = Duration::from_secs(if is_mutation { 42 } else { 18 });
         match tokio::time::timeout(wait_budget, rx).await {
             Ok(Ok(result)) => Ok(result),
             Ok(Err(_)) => bail!("跨设备桥接连接在响应前断开"),
             Err(_) => {
                 self.remove_pending(&peer_request_id, link_id);
                 if is_mutation {
-                    bail!("跨设备会话投递响应超时");
+                    bail!("跨设备会话投递响应超时，目标可能已接收；请先核对目标状态，勿盲目重发");
                 }
                 bail!("跨设备会话读取超时");
             }
@@ -306,10 +334,21 @@ fn looks_like_env_credential(name: &str, value: &str) -> bool {
 }
 
 #[derive(Default)]
+struct ActiveLeaseRecord {
+    /// Complete uncapped set of secrets belonging to currently live `LaunchConfig`s on this
+    /// runtime actor (`process`, `immediate`, `queued_configs`, and in-flight control turns).
+    /// Naturally bounded by protocol limits (`<= 64` env vars/config, `<= 32` queued entries).
+    live: HashSet<String>,
+    /// Bounded LRU history of secrets rotated out during earlier turns of this still-open session.
+    retired_ring: VecDeque<String>,
+}
+
+#[derive(Default)]
 struct EphemeralSecretStore {
     next_lease_id: u64,
-    active_leases: HashMap<u64, VecDeque<String>>,
-    historical_ring: VecDeque<String>,
+    active_leases: HashMap<u64, ActiveLeaseRecord>,
+    historical_provider_credentials: VecDeque<String>,
+    historical_env_secrets: VecDeque<String>,
 }
 
 impl EphemeralSecretStore {
@@ -334,7 +373,7 @@ fn secret_store() -> &'static Mutex<EphemeralSecretStore> {
 }
 
 /// Pins a live runtime actor's Provider and custom-environment secrets so ring turnover
-/// from closed sessions or metadata probes can never evict an active session's credentials.
+/// or large `AgentEnvironment` maps can never evict an active session's credentials.
 pub struct ActiveSecretLease {
     id: u64,
 }
@@ -352,10 +391,11 @@ impl ActiveSecretLease {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         store.next_lease_id = store.next_lease_id.wrapping_add(1);
         let id = store.next_lease_id;
-        store.active_leases.insert(id, VecDeque::new());
+        store.active_leases.insert(id, ActiveLeaseRecord::default());
         Self { id }
     }
 
+    #[cfg(test)]
     pub fn pin(&self, values: &[String]) {
         if values.is_empty() {
             return;
@@ -365,8 +405,72 @@ impl ActiveSecretLease {
         };
         let entry = store.active_leases.entry(self.id).or_default();
         for raw in values {
-            EphemeralSecretStore::push_bounded(entry, raw, 64);
+            let trimmed = raw.trim();
+            if trimmed.len() >= 4 {
+                entry.live.insert(trimmed.to_owned());
+            }
         }
+    }
+
+    pub fn pin_config(&self, config: &crate::providers::LaunchConfig) {
+        let values = config.secret_values();
+        let Ok(mut store) = secret_store().lock() else {
+            return;
+        };
+        if let Some(ref p) = config.provider {
+            EphemeralSecretStore::push_bounded(
+                &mut store.historical_provider_credentials,
+                &p.credential,
+                256,
+            );
+        }
+        let entry = store.active_leases.entry(self.id).or_default();
+        for raw in values {
+            let trimmed = raw.trim();
+            if trimmed.len() >= 4 {
+                entry.live.insert(trimmed.to_owned());
+            }
+        }
+    }
+
+    pub fn sync_live<'a>(
+        &self,
+        configs: impl IntoIterator<Item = &'a crate::providers::LaunchConfig>,
+    ) {
+        let mut new_live = HashSet::new();
+        let mut creds = Vec::new();
+        for cfg in configs {
+            if let Some(ref p) = cfg.provider {
+                creds.push(p.credential.clone());
+            }
+            for raw in cfg.secret_values() {
+                let trimmed = raw.trim();
+                if trimmed.len() >= 4 {
+                    new_live.insert(trimmed.to_owned());
+                }
+            }
+        }
+        let Ok(mut store) = secret_store().lock() else {
+            return;
+        };
+        for cred in &creds {
+            EphemeralSecretStore::push_bounded(
+                &mut store.historical_provider_credentials,
+                cred,
+                256,
+            );
+        }
+        let entry = store.active_leases.entry(self.id).or_default();
+        let retired: Vec<String> = entry
+            .live
+            .iter()
+            .filter(|old| !new_live.contains(*old))
+            .cloned()
+            .collect();
+        for val in retired {
+            EphemeralSecretStore::push_bounded(&mut entry.retired_ring, &val, 256);
+        }
+        entry.live = new_live;
     }
 }
 
@@ -375,20 +479,45 @@ impl Drop for ActiveSecretLease {
         let Ok(mut store) = secret_store().lock() else {
             return;
         };
-        if let Some(pinned) = store.active_leases.remove(&self.id) {
-            for val in pinned {
-                EphemeralSecretStore::push_bounded(&mut store.historical_ring, &val, 256);
+        if let Some(record) = store.active_leases.remove(&self.id) {
+            for val in record.retired_ring {
+                EphemeralSecretStore::push_bounded(&mut store.historical_env_secrets, &val, 512);
+            }
+            for val in record.live {
+                EphemeralSecretStore::push_bounded(&mut store.historical_env_secrets, &val, 512);
             }
         }
     }
 }
 
+pub fn remember_ephemeral_config(config: &crate::providers::LaunchConfig) {
+    let values = config.secret_values();
+    let Ok(mut store) = secret_store().lock() else {
+        return;
+    };
+    if let Some(ref p) = config.provider {
+        EphemeralSecretStore::push_bounded(
+            &mut store.historical_provider_credentials,
+            &p.credential,
+            256,
+        );
+    }
+    let cred_trimmed = config.provider.as_ref().map(|p| p.credential.trim());
+    for raw in &values {
+        if cred_trimmed.is_some_and(|c| c == raw.trim()) {
+            continue;
+        }
+        EphemeralSecretStore::push_bounded(&mut store.historical_env_secrets, raw, 512);
+    }
+}
+
+#[cfg(test)]
 pub fn remember_ephemeral_secrets(values: &[String]) {
     let Ok(mut store) = secret_store().lock() else {
         return;
     };
     for raw in values {
-        EphemeralSecretStore::push_bounded(&mut store.historical_ring, raw, 256);
+        EphemeralSecretStore::push_bounded(&mut store.historical_env_secrets, raw, 512);
     }
 }
 
@@ -400,10 +529,12 @@ pub fn host_redactor(providers: &Arc<Mutex<ProviderStore>>) -> Redactor {
     if let Some(store_lock) = EPHEMERAL_SECRETS.get()
         && let Ok(guard) = store_lock.lock()
     {
-        for lease_secrets in guard.active_leases.values() {
-            secrets.extend(lease_secrets.iter().cloned());
+        for lease in guard.active_leases.values() {
+            secrets.extend(lease.live.iter().cloned());
+            secrets.extend(lease.retired_ring.iter().cloned());
         }
-        secrets.extend(guard.historical_ring.iter().cloned());
+        secrets.extend(guard.historical_provider_credentials.iter().cloned());
+        secrets.extend(guard.historical_env_secrets.iter().cloned());
     }
     let command = crate::agent_environment::command("unused");
     for (k, v) in std::env::vars_os() {
@@ -3083,6 +3214,21 @@ fn query_watcher_page(
     Ok(rows)
 }
 
+#[derive(Clone)]
+struct FrozenWatcherSettlement {
+    created_at: f64,
+    settled_at: f64,
+    summary_text: String,
+    safe_title: String,
+}
+
+static PENDING_WATCHER_SETTLEMENTS: OnceLock<Mutex<HashMap<String, FrozenWatcherSettlement>>> =
+    OnceLock::new();
+
+fn watcher_settlement_cache() -> &'static Mutex<HashMap<String, FrozenWatcherSettlement>> {
+    PENDING_WATCHER_SETTLEMENTS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
 pub fn collect_ready_watchers(
     store: &Store,
     runs: &Runs,
@@ -3131,6 +3277,9 @@ pub fn collect_ready_watchers(
         if row.settled_at.is_some()
             && let Some(frozen_summary) = row.settled_summary.as_ref()
         {
+            if let Ok(mut cache) = watcher_settlement_cache().lock() {
+                cache.remove(&row.id);
+            }
             let (target_sess, _, _) = match verify_visible_session(store, &row.target_session_id) {
                 Ok(v) => v,
                 Err(err) => {
@@ -3173,75 +3322,126 @@ pub fn collect_ready_watchers(
             continue;
         }
 
-        let live = match local_live_status(
-            store,
-            runs,
-            redactor,
-            self_id,
-            self_name,
-            &row.target_session_id,
-        ) {
-            Ok(v) => v,
-            Err(err) => {
+        let cached_frozen = watcher_settlement_cache()
+            .lock()
+            .ok()
+            .and_then(|cache| cache.get(&row.id).cloned())
+            .filter(|entry| (entry.created_at - row.created_at).abs() < f64::EPSILON);
+
+        let (settled_at, summary_text, safe_title) = if let Some(frozen) = cached_frozen {
+            if let Err(err) = verify_visible_session(store, &row.target_session_id) {
                 let msg = err.to_string();
                 if msg.contains("会话不存在") || msg.contains("所属项目已隐藏") {
+                    if let Ok(mut cache) = watcher_settlement_cache().lock() {
+                        cache.remove(&row.id);
+                    }
                     let _ = store
                         .db
                         .execute("DELETE FROM peer_session_watchers WHERE id = ?1", [&row.id]);
                 }
                 continue;
             }
-        };
-        let queue_settled = live.queued_messages == 0 || live.queue_paused;
-        let settled = !live.meta.status.active()
-            && !live.agent_session_busy
-            && queue_settled
-            && (live.total_turns > row.baseline_turns
-                || matches!(
-                    live.meta.status,
-                    Status::Completed | Status::Failed | Status::Stopped
-                ));
-        if !settled {
-            continue;
-        }
-        let status_label = match live.meta.status {
-            Status::Completed => "已完成",
-            Status::Failed => "执行失败",
-            Status::Stopped => "已停止",
-            Status::Ready => "已就绪",
-            Status::Running => "运行中",
-            Status::Waiting => "等待中",
-            Status::Unknown => "状态待确认",
-        };
-        let mut summary_text = format!("所订阅对话当前轮次{status_label}。");
-        if let Some(note) = row.note.as_deref().filter(|s| !s.is_empty()) {
-            summary_text.push_str(&format!("\n订阅备注：{note}"));
-        }
-        if let Some(details) = format_settled_watch_summary(&live) {
-            if live
-                .status_message
-                .as_deref()
-                .is_some_and(|s| !s.is_empty())
-                || (live.queue_paused && live.queued_messages > 0)
-            {
-                summary_text.push('\n');
-                summary_text.push_str(&details);
-            } else {
-                summary_text.push_str(&format!("\n最新回复摘要：\n{details}"));
+            (
+                frozen.settled_at,
+                redact_outbound_text(redactor, &frozen.summary_text),
+                clean_text(redactor, &frozen.safe_title, 128),
+            )
+        } else {
+            let live = match local_live_status(
+                store,
+                runs,
+                redactor,
+                self_id,
+                self_name,
+                &row.target_session_id,
+            ) {
+                Ok(v) => v,
+                Err(err) => {
+                    let msg = err.to_string();
+                    if msg.contains("会话不存在") || msg.contains("所属项目已隐藏") {
+                        let _ = store
+                            .db
+                            .execute("DELETE FROM peer_session_watchers WHERE id = ?1", [&row.id]);
+                    }
+                    continue;
+                }
+            };
+            let queue_settled = live.queued_messages == 0 || live.queue_paused;
+            let settled = !live.meta.status.active()
+                && !live.agent_session_busy
+                && queue_settled
+                && (live.total_turns > row.baseline_turns
+                    || matches!(
+                        live.meta.status,
+                        Status::Completed | Status::Failed | Status::Stopped
+                    ));
+            if !settled {
+                continue;
             }
-        }
-        let summary_text = redact_outbound_text(redactor, &summary_text);
-        let safe_title = clean_text(redactor, &live.meta.title, 128);
+            let status_label = match live.meta.status {
+                Status::Completed => "已完成",
+                Status::Failed => "执行失败",
+                Status::Stopped => "已停止",
+                Status::Ready => "已就绪",
+                Status::Running => "运行中",
+                Status::Waiting => "等待中",
+                Status::Unknown => "状态待确认",
+            };
+            let mut summary_text = format!("所订阅对话当前轮次{status_label}。");
+            if let Some(note) = row.note.as_deref().filter(|s| !s.is_empty()) {
+                summary_text.push_str(&format!("\n订阅备注：{note}"));
+            }
+            if let Some(details) = format_settled_watch_summary(&live) {
+                if live
+                    .status_message
+                    .as_deref()
+                    .is_some_and(|s| !s.is_empty())
+                    || (live.queue_paused && live.queued_messages > 0)
+                {
+                    summary_text.push('\n');
+                    summary_text.push_str(&details);
+                } else {
+                    summary_text.push_str(&format!("\n最新回复摘要：\n{details}"));
+                }
+            }
+            let summary_text = redact_outbound_text(redactor, &summary_text);
+            let safe_title = clean_text(redactor, &live.meta.title, 128);
+            if let Ok(mut cache) = watcher_settlement_cache().lock() {
+                if cache.len() >= 4096
+                    && !cache.contains_key(&row.id)
+                    && let Some(oldest_key) = cache
+                        .iter()
+                        .min_by(|a, b| a.1.settled_at.total_cmp(&b.1.settled_at))
+                        .map(|(k, _)| k.clone())
+                {
+                    cache.remove(&oldest_key);
+                }
+                cache.insert(
+                    row.id.clone(),
+                    FrozenWatcherSettlement {
+                        created_at: row.created_at,
+                        settled_at: now_ts,
+                        summary_text: summary_text.clone(),
+                        safe_title: safe_title.clone(),
+                    },
+                );
+            }
+            (now_ts, summary_text, safe_title)
+        };
+
         let Ok(changed) = store.db.execute(
             "UPDATE peer_session_watchers
              SET settled_at = COALESCE(settled_at, ?2),
                  settled_summary = COALESCE(settled_summary, ?3),
                  settled_title = COALESCE(settled_title, ?4)
              WHERE id = ?1",
-            params![row.id, now_ts, &summary_text, &safe_title],
+            params![row.id, settled_at, &summary_text, &safe_title],
         ) else {
             continue;
         };
+        if let Ok(mut cache) = watcher_settlement_cache().lock() {
+            cache.remove(&row.id);
+        }
         if changed == 0 || row.next_retry_at > now_ts {
             continue;
         }
@@ -4089,7 +4289,10 @@ pub async fn federated_deliver_notice(
     caller_session_id: &str,
     reference: &str,
     text: &str,
+    start_deadline: Option<tokio::time::Instant>,
 ) -> Result<SessionSendOutcome> {
+    let effective_deadline = start_deadline
+        .unwrap_or_else(|| tokio::time::Instant::now() + PeerHub::MUTATION_START_BUDGET);
     let (host_sel, session_id) = parse_session_ref(reference)?;
     require_session_grant(
         database,
@@ -4104,6 +4307,9 @@ pub async fn federated_deliver_notice(
         caller_provenance(store, &redactor, &self_id, &self_name, caller_session_id)
     })?;
     let sanitized_text = clean_text(&redactor, text, 4_000);
+    if tokio::time::Instant::now() >= effective_deadline {
+        bail!("跨会话通知准备超时，通知未发送；请稍后重试");
+    }
 
     if host_sel
         .as_deref()
@@ -4114,6 +4320,9 @@ pub async fn federated_deliver_notice(
         }
         let (local_exists, local_try) = db(database, |store| {
             let exists = store.session(&session_id).is_ok();
+            if tokio::time::Instant::now() >= effective_deadline {
+                bail!("目标对话繁忙，跨会话通知准入超时，通知未发送；请稍后重试");
+            }
             Ok((
                 exists,
                 deliver_local_notice(
@@ -4139,12 +4348,15 @@ pub async fn federated_deliver_notice(
         bail!("桌面端 SSH 桥接当前未连接，无法向主机 `{target_host}` 发送实时事件");
     }
     match peer_hub
-        .query(Query::DeliverNotice {
-            host_id: target_host,
-            session_id,
-            caller,
-            text: sanitized_text,
-        })
+        .query_with_deadline(
+            Query::DeliverNotice {
+                host_id: target_host,
+                session_id,
+                caller,
+                text: sanitized_text,
+            },
+            Some(effective_deadline),
+        )
         .await?
     {
         QueryResult::Delivered { outcome } => Ok(*outcome),
@@ -4159,7 +4371,10 @@ pub(crate) async fn federated_watch(
     reference: &str,
     mode: PeerWatchMode,
     note: Option<String>,
+    start_deadline: Option<tokio::time::Instant>,
 ) -> Result<SessionWatchOutcome> {
+    let effective_deadline = start_deadline
+        .unwrap_or_else(|| tokio::time::Instant::now() + PeerHub::MUTATION_START_BUDGET);
     let database = &s.database;
     let runs = &s.runs;
     let providers = &s.providers;
@@ -4182,6 +4397,9 @@ pub(crate) async fn federated_watch(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(|s| clean_text(&redactor, s, 500));
+    if tokio::time::Instant::now() >= effective_deadline {
+        bail!("跨会话完成订阅准备超时，请求未生效；请稍后重试");
+    }
 
     if host_sel
         .as_deref()
@@ -4192,6 +4410,9 @@ pub(crate) async fn federated_watch(
         }
         let (local_exists, local_try) = db(database, |store| {
             let exists = store.session(&session_id).is_ok();
+            if tokio::time::Instant::now() >= effective_deadline {
+                bail!("目标对话繁忙，完成订阅准入超时，请求未生效；请稍后重试");
+            }
             Ok((
                 exists,
                 register_local_watcher(
@@ -4222,13 +4443,16 @@ pub(crate) async fn federated_watch(
         bail!("桌面端 SSH 桥接当前未连接，无法跨设备订阅主机 `{target_host}` 上的对话");
     }
     match peer_hub
-        .query(Query::Watch {
-            host_id: target_host,
-            session_id,
-            caller,
-            mode,
-            note: clean_note,
-        })
+        .query_with_deadline(
+            Query::Watch {
+                host_id: target_host,
+                session_id,
+                caller,
+                mode,
+                note: clean_note,
+            },
+            Some(effective_deadline),
+        )
         .await?
     {
         QueryResult::Watched { outcome } => Ok(*outcome),
@@ -5587,17 +5811,28 @@ mod tests {
         let providers = Arc::new(Mutex::new(ProviderStore::open(dir.path()).unwrap()));
         let active_secret = "active-session-pinned-secret-alpha-9001".to_owned();
         let lease = ActiveSecretLease::new();
-        lease.pin(std::slice::from_ref(&active_secret));
+        // Pin the Provider credential FIRST, followed by 96 custom environment secrets in the
+        // same active session (exceeding the old 64-entry per-lease cap!).
+        let mut live_batch = vec![active_secret.clone()];
+        for idx in 0..96 {
+            live_batch.push(format!("active-env-secret-{idx:04}-var"));
+        }
+        lease.pin(&live_batch);
 
-        // Churn >300 ephemeral secrets from closed sessions / model discovery probes.
-        for idx in 0..320 {
+        // Churn >600 ephemeral secrets from closed sessions / model discovery probes.
+        for idx in 0..640 {
             remember_ephemeral_secrets(&[format!("closed-ephemeral-secret-{idx:04}-xyz")]);
         }
         let redactor_while_active = host_redactor(&providers);
         assert!(
             !redact_outbound_text(&redactor_while_active, &format!("payload={active_secret}"))
                 .contains(&active_secret),
-            "active session lease secret must never be evicted by historical ring turnover"
+            "active Provider credential must never be evicted by >64 env secrets or historical turnover"
+        );
+        assert!(
+            !redact_outbound_text(&redactor_while_active, "env=active-env-secret-0095-var")
+                .contains("active-env-secret-0095-var"),
+            "all live environment secrets of an active session must remain redacted"
         );
         drop(lease);
         let redactor_right_after_close = host_redactor(&providers);
@@ -5607,10 +5842,11 @@ mod tests {
                 &format!("payload={active_secret}")
             )
             .contains(&active_secret),
-            "dropping an active lease must retain its secret at the tail of the historical ring"
+            "dropping an active lease must retain its secret in the historical ring"
         );
 
-        // Watcher must not emit ReadyWatcherNotification if persisting settled_summary fails.
+        // Watcher must not emit ReadyWatcherNotification if persisting settled_summary fails,
+        // AND must retain Turn 1's frozen summary in memory even if Turn 2 completes before retry!
         let db_path = dir.path().join("watcher_persist.sqlite");
         let mut store = Store::open(&db_path).unwrap();
         store.db.busy_timeout(Duration::from_millis(0)).unwrap();
@@ -5678,6 +5914,26 @@ mod tests {
         locker.execute_batch("ROLLBACK;").unwrap();
         drop(locker);
 
+        // Before the next watcher sweep runs, Turn 2 runs and completes on `target`!
+        store
+            .event(
+                &target.id,
+                EventKind::User {
+                    text: "unrelated turn 2".into(),
+                    request_id: "w-u2".into(),
+                },
+            )
+            .unwrap();
+        store
+            .event(
+                &target.id,
+                EventKind::Text {
+                    text: "Turn 2 unrelated follow-up".into(),
+                },
+            )
+            .unwrap();
+        store.state(&target.id, Status::Completed, None).unwrap();
+
         let (ready_after_unlock, _) = collect_ready_watchers(
             &store,
             &runs,
@@ -5691,6 +5947,11 @@ mod tests {
             ready_after_unlock[0]
                 .summary_text
                 .contains("Turn 1 benchmark completed")
+                && !ready_after_unlock[0]
+                    .summary_text
+                    .contains("Turn 2 unrelated follow-up"),
+            "retry after failed initial SQLite write must still report Turn 1 summary, got: {}",
+            ready_after_unlock[0].summary_text
         );
     }
 }
