@@ -545,9 +545,10 @@ async fn dispatch_cli_command(
                 .await
                 {
                     Ok(status) => {
+                        let queue_settled = status.queued_messages == 0 || status.queue_paused;
                         let done = (!status.meta.status.active()
                             && !status.agent_session_busy
-                            && status.queued_messages == 0)
+                            && queue_settled)
                             || status.pending_approval
                             || status.pending_question;
                         if done {

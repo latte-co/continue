@@ -2318,6 +2318,57 @@ pub fn format_inter_session_prompt(caller: &PeerSessionCaller, message: &str) ->
     format!("{body}{}{manifest}", REF_MARKERS[0])
 }
 
+fn read_turn_assistant_text(
+    store: &Store,
+    session_id: &str,
+    seq_start: i64,
+    seq_end_exclusive: Option<i64>,
+) -> Result<String> {
+    let upper = seq_end_exclusive.unwrap_or(i64::MAX);
+    let text_rows = store
+        .db
+        .prepare(
+            "SELECT CASE WHEN length(data) <= ?4 THEN data ELSE NULL END, length(data)
+             FROM events
+             WHERE session_id = ?1
+               AND seq >= ?2
+               AND seq < ?3
+               AND json_extract(data, '$.kind') = 'text'
+               AND length(COALESCE(json_extract(data, '$.text'), '')) > 0
+             ORDER BY seq ASC
+             LIMIT ?5",
+        )?
+        .query_map(
+            params![
+                session_id,
+                seq_start,
+                upper,
+                EVENT_ROW_CAP,
+                LIVE_STATUS_TEXT_EVENT_CAP
+            ],
+            |r| Ok((r.get::<_, Option<String>>(0)?, r.get::<_, i64>(1)?)),
+        )?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let mut out = String::new();
+    for (raw_opt, byte_len) in text_rows {
+        match raw_opt {
+            Some(raw) => {
+                if let Ok(EventKind::Text { text }) = serde_json::from_str::<EventKind>(&raw) {
+                    out.push_str(&text);
+                    if out.len() >= 16_384 {
+                        break;
+                    }
+                }
+            }
+            None if out.is_empty() => {
+                out = format!("[包含超大事件记录（{byte_len} 字节），已省略原始负载]");
+            }
+            None => {}
+        }
+    }
+    Ok(out)
+}
+
 pub fn local_live_status(
     store: &Store,
     runs: &Runs,
@@ -2356,52 +2407,82 @@ pub fn local_live_status(
         )
         .unwrap_or(0);
 
-    let (total_turns, last_turn_seq): (u32, i64) = store.db.query_row(
-        "SELECT COUNT(*), COALESCE(MAX(seq), 0)
+    let (total_turns, last_turn_seq, last_user_seq): (u32, i64, i64) = store.db.query_row(
+        "SELECT
+            COUNT(*),
+            COALESCE(MAX(seq), 0),
+            COALESCE(MAX(CASE WHEN json_extract(data, '$.kind') = 'user' THEN seq END), 0)
          FROM events
          WHERE session_id = ?1
            AND json_extract(data, '$.kind') IN ('user', 'queued_message_sent')",
         [session_id],
-        |row| Ok((row.get::<_, i64>(0)?.max(0) as u32, row.get::<_, i64>(1)?)),
+        |row| {
+            Ok((
+                row.get::<_, i64>(0)?.max(0) as u32,
+                row.get::<_, i64>(1)?,
+                row.get::<_, i64>(2)?,
+            ))
+        },
     )?;
 
-    let mut last_assistant = String::new();
-    let text_rows = store
-        .db
-        .prepare(
-            "SELECT CASE WHEN length(data) <= ?3 THEN data ELSE NULL END, length(data)
-             FROM events
-             WHERE session_id = ?1
-               AND seq >= ?2
-               AND json_extract(data, '$.kind') = 'text'
-               AND length(COALESCE(json_extract(data, '$.text'), '')) > 0
-             ORDER BY seq ASC
-             LIMIT ?4",
-        )?
-        .query_map(
-            params![
-                session_id,
-                last_turn_seq,
-                EVENT_ROW_CAP,
-                LIVE_STATUS_TEXT_EVENT_CAP
-            ],
-            |r| Ok((r.get::<_, Option<String>>(0)?, r.get::<_, i64>(1)?)),
-        )?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
-    for (raw_opt, byte_len) in text_rows {
-        match raw_opt {
-            Some(raw) => {
-                if let Ok(EventKind::Text { text }) = serde_json::from_str::<EventKind>(&raw) {
-                    last_assistant.push_str(&text);
-                    if last_assistant.len() >= 16_384 {
-                        break;
-                    }
-                }
+    // `QueuedMessageSent` records a mid-turn native stdin/steer handoff and does not
+    // end the active execution or resolve open approvals/questions. Anchor active-turn
+    // control state at the latest `User` turn or terminal `State` boundary instead.
+    let last_terminal_state_seq: i64 = store.db.query_row(
+        "SELECT COALESCE((
+            SELECT seq FROM events
+            WHERE session_id = ?1
+              AND seq >= ?2
+              AND json_extract(data,'$.kind') IN ('progress','approval','approval_resolved','question','question_resolved','state')
+              AND json_extract(data,'$.kind') = 'state'
+              AND json_extract(data,'$.status') NOT IN ('running', 'waiting')
+            ORDER BY seq DESC
+            LIMIT 1
+        ), 0)",
+        params![session_id, last_user_seq],
+        |row| row.get(0),
+    )?;
+    let active_epoch_seq = last_user_seq.max(last_terminal_state_seq);
+
+    let turn_text_floor = if session.status.active() {
+        last_turn_seq.max(active_epoch_seq)
+    } else {
+        last_turn_seq
+    };
+    let fallback_text_floor = if session.status.active() {
+        active_epoch_seq
+    } else {
+        last_user_seq
+    };
+    let mut last_assistant = read_turn_assistant_text(store, session_id, turn_text_floor, None)?;
+    if last_assistant.trim().is_empty() && turn_text_floor > fallback_text_floor {
+        let recent_starts = store
+            .db
+            .prepare(
+                "SELECT seq
+                 FROM events
+                 WHERE session_id = ?1
+                   AND seq >= ?2
+                   AND json_extract(data, '$.kind') IN ('user', 'queued_message_sent')
+                 ORDER BY seq DESC
+                 LIMIT 17",
+            )?
+            .query_map(params![session_id, fallback_text_floor], |r| {
+                r.get::<_, i64>(0)
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let mut upper = turn_text_floor;
+        for &start_seq in recent_starts.iter().skip(1) {
+            let candidate = read_turn_assistant_text(store, session_id, start_seq, Some(upper))?;
+            if !candidate.trim().is_empty() {
+                last_assistant = candidate;
+                break;
             }
-            None if last_assistant.is_empty() => {
-                last_assistant = format!("[包含超大事件记录（{byte_len} 字节），已省略原始负载]");
-            }
-            None => {}
+            upper = start_seq;
+        }
+        if last_assistant.trim().is_empty() && upper > fallback_text_floor {
+            last_assistant =
+                read_turn_assistant_text(store, session_id, fallback_text_floor, Some(upper))?;
         }
     }
 
@@ -2416,7 +2497,7 @@ pub fn local_live_status(
                AND json_extract(data,'$.kind') = 'progress'
              ORDER BY seq DESC
              LIMIT 1",
-            params![session_id, last_turn_seq, EVENT_ROW_CAP],
+            params![session_id, active_epoch_seq, EVENT_ROW_CAP],
             |r| r.get::<_, Option<String>>(0),
         )
         .optional()?
@@ -2426,6 +2507,11 @@ pub fn local_live_status(
             _ => None,
         });
 
+    let status_message_floor = if session.status.active() {
+        active_epoch_seq
+    } else {
+        last_user_seq
+    };
     let status_message: Option<String> = store
         .db
         .query_row(
@@ -2437,7 +2523,7 @@ pub fn local_live_status(
                AND json_extract(data,'$.kind') = 'state'
              ORDER BY seq DESC
              LIMIT 1",
-            params![session_id, last_turn_seq, EVENT_ROW_CAP],
+            params![session_id, status_message_floor, EVENT_ROW_CAP],
             |r| r.get::<_, Option<String>>(0),
         )
         .optional()?
@@ -2498,7 +2584,7 @@ pub fn local_live_status(
                             AND json_extract(r.data,'$.request_id') = json_extract(q.data,'$.request_id')
                       )
                 )",
-            params![session_id, last_turn_seq],
+            params![session_id, active_epoch_seq],
             |r| Ok((r.get(0)?, r.get(1)?)),
         )?
     } else {
@@ -2606,9 +2692,10 @@ pub fn register_local_watcher(
     } else {
         requested_mode
     };
+    let queue_settled = status.queued_messages == 0 || status.queue_paused;
     if !status.meta.status.active()
         && !status.agent_session_busy
-        && status.queued_messages == 0
+        && queue_settled
         && status.total_turns > 0
     {
         return Ok(SessionWatchOutcome {
@@ -2829,9 +2916,10 @@ pub fn collect_ready_watchers(
                 .execute("DELETE FROM peer_session_watchers WHERE id = ?1", [&row.id]);
             continue;
         };
+        let queue_settled = live.queued_messages == 0 || live.queue_paused;
         let settled = !live.meta.status.active()
             && !live.agent_session_busy
-            && live.queued_messages == 0
+            && queue_settled
             && (live.total_turns > row.baseline_turns
                 || matches!(
                     live.meta.status,
@@ -2864,6 +2952,19 @@ pub fn collect_ready_watchers(
         }
         if let Some(err) = live.status_message.as_deref().filter(|s| !s.is_empty()) {
             summary_text.push_str(&format!("\n状态说明：{err}"));
+        }
+        if live.queue_paused && live.queued_messages > 0 {
+            if let Some(reason) = live.queue_pause_reason.as_deref().filter(|s| !s.is_empty()) {
+                summary_text.push_str(&format!(
+                    "\n队列状态：已暂停（剩余 {} 条待发消息：{reason}）",
+                    live.queued_messages
+                ));
+            } else {
+                summary_text.push_str(&format!(
+                    "\n队列状态：已暂停（剩余 {} 条待发消息）",
+                    live.queued_messages
+                ));
+            }
         }
         if let Some(reply) = live
             .last_assistant_text
@@ -4883,6 +4984,65 @@ mod tests {
             "unresolved Question earlier than >8,192 Progress events must still report pending_question = true"
         );
 
+        // Forwarding queued messages (`QueuedMessageSent`) mid-turn while interactions
+        // remain open must NOT hide unresolved approvals, questions, phase, or assistant text.
+        store
+            .event(
+                &busy.id,
+                EventKind::QueuedMessageSent {
+                    text: "steered follow-up 1".into(),
+                    request_id: "q-handoff-1".into(),
+                },
+            )
+            .unwrap();
+        let after_first_handoff =
+            local_live_status(&store, &runs, &redactor, "local", "本机", &busy.id).unwrap();
+        assert_eq!(after_first_handoff.total_turns, 2);
+        assert!(
+            after_first_handoff.pending_approval,
+            "mid-turn QueuedMessageSent handoff must preserve unresolved pending_approval"
+        );
+        assert!(
+            after_first_handoff.pending_question,
+            "mid-turn QueuedMessageSent handoff must preserve unresolved pending_question"
+        );
+        assert_eq!(after_first_handoff.phase, Some(ExecutionPhase::Replying));
+        assert!(
+            after_first_handoff
+                .last_assistant_text
+                .as_deref()
+                .is_some_and(|t| t.contains("stream")),
+            "mid-turn QueuedMessageSent handoff without post-handoff text must retain active turn assistant text"
+        );
+
+        store
+            .event(
+                &busy.id,
+                EventKind::Text {
+                    text: "post-handoff assistant update".into(),
+                },
+            )
+            .unwrap();
+        store
+            .event(
+                &busy.id,
+                EventKind::QueuedMessageSent {
+                    text: "steered follow-up 2".into(),
+                    request_id: "q-handoff-2".into(),
+                },
+            )
+            .unwrap();
+        let after_second_handoff =
+            local_live_status(&store, &runs, &redactor, "local", "本机", &busy.id).unwrap();
+        assert_eq!(after_second_handoff.total_turns, 3);
+        assert!(after_second_handoff.pending_approval);
+        assert!(after_second_handoff.pending_question);
+        assert_eq!(
+            after_second_handoff.last_assistant_text.as_deref(),
+            Some("post-handoff assistant update"),
+            "fallback across handoffs must pick the most recent non-empty turn slice"
+        );
+
         // Resolving the approval clears pending_approval while keeping pending_question true;
         // stopping the turn clears pending_question as well.
         store
@@ -4907,6 +5067,34 @@ mod tests {
         assert!(!after_stopped.pending_approval);
         assert!(!after_stopped.pending_question);
         assert_eq!(after_stopped.status_message.as_deref(), Some("用户已停止"));
+
+        // A native follow-up turn starting after a terminal state (without a new `User` event)
+        // must not leak pre-terminal phase/interactions, while still tracking new interactions.
+        store.state(&busy.id, Status::Running, None).unwrap();
+        let followup_started =
+            local_live_status(&store, &runs, &redactor, "local", "本机", &busy.id).unwrap();
+        assert!(!followup_started.pending_approval);
+        assert!(!followup_started.pending_question);
+        assert_eq!(followup_started.phase, None);
+        assert_eq!(followup_started.last_assistant_text, None);
+
+        store
+            .event(
+                &busy.id,
+                EventKind::Approval {
+                    request_id: "apr-followup".into(),
+                    tool_use_id: None,
+                    tool: "Bash".into(),
+                    input: serde_json::json!({"command": "pwd"}),
+                },
+            )
+            .unwrap();
+        let followup_approval =
+            local_live_status(&store, &runs, &redactor, "local", "本机", &busy.id).unwrap();
+        assert!(
+            followup_approval.pending_approval,
+            "approval inside a native follow-up turn after QueuedMessageSent + terminal State must be detected"
+        );
 
         // 2. Overview: >32,768 turns rejects `--turn-offset` outside the retained window explicitly.
         let many_turns = store
