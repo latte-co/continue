@@ -4,10 +4,12 @@ mod agent_environment;
 mod agent_workdir;
 mod agents;
 mod attachments;
+mod cli_tools;
 mod files;
 mod git_review;
 mod image_preview;
 mod message_queue;
+mod peer_sessions;
 mod predictions;
 mod providers;
 mod questions;
@@ -46,21 +48,22 @@ use tokio_util::codec::{FramedRead, LinesCodec};
 use agents::CommandSkillCache;
 
 #[derive(Clone)]
-struct Service {
+pub(crate) struct Service {
     attachments: Arc<Mutex<attachments::Attachments>>,
     skills: Arc<skills::Skills>,
     skill_worker: skill_worker::Worker,
     lifecycle: Arc<upgrade::Lifecycle>,
     terminals: terminal::SharedTerminals,
-    database: Database,
-    runs: Runs,
+    pub(crate) database: Database,
+    pub(crate) runs: Runs,
     title_refresh: Arc<Mutex<runtime::TitleRefreshCache>>,
     command_skill_paths: Arc<Mutex<CommandSkillCache>>,
     command_probes: Arc<tokio::sync::Semaphore>,
     file_admission: Arc<tokio::sync::RwLock<()>>,
     agents: Vec<(String, AgentInfo)>,
     server_id: String,
-    providers: Arc<Mutex<providers::ProviderStore>>,
+    pub(crate) providers: Arc<Mutex<providers::ProviderStore>>,
+    pub(crate) peer_hub: peer_sessions::PeerHub,
 }
 impl Service {
     async fn resolve_native_model(
@@ -132,8 +135,16 @@ impl Service {
 }
 #[tokio::main]
 async fn main() {
-    if let Err(error) = entry().await {
-        eprintln!("latte-continue-server: {error:#}");
+    let bin_name = std::env::args_os()
+        .next()
+        .and_then(|p| {
+            PathBuf::from(p)
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+        })
+        .unwrap_or_else(|| "latte-continue-server".into());
+    if let Err(error) = entry(&bin_name).await {
+        eprintln!("{bin_name}: {error:#}");
         std::process::exit(1);
     }
 }
@@ -146,8 +157,14 @@ fn default_state_dir(home: Option<std::ffi::OsString>) -> Result<PathBuf> {
     std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700))?;
     Ok(root.join("data"))
 }
-async fn entry() -> Result<()> {
+async fn entry(bin_name: &str) -> Result<()> {
     let args: Vec<_> = std::env::args().skip(1).collect();
+    if bin_name == "latte-continue" {
+        return cli_tools::run_cli(args).await;
+    }
+    if args.first().map(String::as_str) == Some("internal-cli") {
+        return cli_tools::run_cli(args.into_iter().skip(1).collect()).await;
+    }
     if args.is_empty() || args[0] == "--help" {
         println!(
             "latte-continue-server 0.1.0\nUsage: latte-continue-server <serve|connect|connect-local> [--state-dir PATH]\nOne daemon per host user; connect starts it if absent.\nLATTE_WORK_CLAUDE / LATTE_WORK_TRAEX / LATTE_WORK_CODEX: CLI path overrides (default auto-detected claude / traex / codex)."
@@ -297,7 +314,15 @@ async fn serve(dir: &Path) -> Result<()> {
         file_admission: Arc::new(tokio::sync::RwLock::new(())),
         agents,
         server_id: uuid::Uuid::new_v4().to_string(),
+        peer_hub: peer_sessions::PeerHub::default(),
     };
+    let (cli_listener, cli_socket) = cli_tools::provision_and_bind(dir)?;
+    let bound_cli_socket = socket_identity(&cli_socket);
+    let canonical_dir = dir.canonicalize()?;
+    if db(&service.database, peer_sessions::has_any_watchers).unwrap_or(false) {
+        service.peer_hub.activate_watchers();
+    }
+    let watcher_task = tokio::spawn(cli_tools::run_watcher_loop(service.clone()));
     let listener = UnixListener::bind(&socket)?;
     std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o600))?;
     let bound_socket = socket_identity(&socket);
@@ -326,6 +351,17 @@ async fn serve(dir: &Path) -> Result<()> {
                     }
                 });
             },
+            cli_res=cli_listener.accept()=>{
+                let (stream, _) = cli_res?;
+                let dir_clone = canonical_dir.clone();
+                let srv_clone = service.clone();
+                active_connections.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let guard = ActiveConnectionGuard(active_connections.clone());
+                tokio::spawn(async move {
+                    let _guard = guard;
+                    let _ = cli_tools::handle_cli_connection(stream, dir_clone, srv_clone).await;
+                });
+            },
             _=orphan_check.tick()=>{
                 if bound_socket.is_some()
                     && socket_identity(&socket) != bound_socket
@@ -346,7 +382,11 @@ async fn serve(dir: &Path) -> Result<()> {
             _=service.lifecycle.shutdown.notified()=>break,
         }
     }
+    watcher_task.abort();
     drain_service(&service).await?;
+    if bound_cli_socket.is_some() && socket_identity(&cli_socket) == bound_cli_socket {
+        cli_tools::cleanup_socket(dir);
+    }
     if bound_socket.is_some() && socket_identity(&socket) == bound_socket {
         let _ = std::fs::remove_file(socket);
     }
@@ -399,119 +439,473 @@ async fn drain_service(service: &Service) -> Result<()> {
 async fn connection(stream: UnixStream, service: Service) -> Result<()> {
     let (reader, mut writer) = stream.into_split();
     let mut lines = FramedRead::new(reader, LinesCodec::new_with_max_length(MAX_FRAME));
-    let mut ready = false;
-    let mut claims = upgrade::ConnectionClaims::default();
-    while let Some(line) = lines.next().await {
-        let line = line?;
-        if let Ok(request) = serde_json::from_str::<upgrade::Request>(&line) {
-            let response = upgrade::handle(&service, request, &mut claims).await;
-            let mut bytes = serde_json::to_vec(&response)?;
-            bytes.push(b'\n');
-            let written =
-                tokio::time::timeout(Duration::from_secs(15), writer.write_all(&bytes)).await;
-            if matches!(response, upgrade::Response::UpgradeReady) {
-                service.lifecycle.shutdown.notify_one();
+    let (out_tx, mut out_rx) =
+        tokio::sync::mpsc::channel::<(Vec<u8>, Option<oneshot::Sender<()>>)>(64);
+    let (req_tx, mut req_rx) = tokio::sync::mpsc::channel::<(String, tokio::time::Instant)>(32);
+
+    let writer_task = tokio::spawn(async move {
+        while let Some((bytes, flushed)) = out_rx.recv().await {
+            tokio::time::timeout(Duration::from_secs(15), async {
+                writer.write_all(&bytes).await?;
+                writer.flush().await
+            })
+            .await??;
+            if let Some(ack) = flushed {
+                let _ = ack.send(());
             }
-            written??;
-            continue;
         }
-        // Own decoded Send continuations before any lifecycle/file gate can suspend them.
-        // This covers received attempts, not future requests or unread transport bytes.
-        let decoded = serde_json::from_str::<Request>(&line);
-        let admission = match &decoded {
-            Ok(request) if ready => reserve_send(&service.database, request),
-            _ => Ok(None),
-        };
-        // Hold admission through dispatch so a Send/CreateTerminal cannot race an idle check.
-        let draining = service.lifecycle.draining.read().await;
-        let response = if *draining {
-            Response::Error {
-                code: "server_upgrading".into(),
-                message: "本机后台正在更新，请重新连接；任务不会自动重发".into(),
-            }
-        } else {
-            match decoded {
-                Ok(Request::Hello { version }) => {
-                    if version == VERSION {
-                        ready = true;
-                        Response::Hello {
-                            version: VERSION,
-                            server_id: service.server_id.clone(),
-                            agents: service
-                                .agents
-                                .iter()
-                                .map(|(_, agent)| agent.clone())
-                                .collect(),
-                            composer_predictions: true,
-                            permission_settings: true,
-                            custom_agent_environment: true,
-                            history_window: true,
-                            skill_management: true,
-                            skill_file_import: true,
-                            change_preview: true,
-                            side_chat_controls: true,
-                            claude_side_chat: true,
-                            side_chat_inherit_permission: true,
+        Ok::<_, anyhow::Error>(())
+    });
+
+    let dispatch_service = service.clone();
+    let dispatch_out = out_tx.clone();
+    let dispatch_task = tokio::spawn(async move {
+        let mut ready = false;
+        let mut claims = upgrade::ConnectionClaims::default();
+        while let Some((line, received_at)) = req_rx.recv().await {
+            if let Ok(request) = serde_json::from_str::<upgrade::Request>(&line) {
+                let response = upgrade::handle(&dispatch_service, request, &mut claims).await;
+                let is_upgrade_ready = matches!(response, upgrade::Response::UpgradeReady);
+                let mut bytes = match serde_json::to_vec(&response) {
+                    Ok(bytes) => bytes,
+                    Err(err) => {
+                        if is_upgrade_ready {
+                            dispatch_service.lifecycle.shutdown.notify_one();
                         }
-                    } else {
-                        Response::Error {
-                            code: "version_mismatch".into(),
-                            message: format!("Server 协议为 {VERSION}，客户端为 {version}"),
+                        return Err(err.into());
+                    }
+                };
+                bytes.push(b'\n');
+                let (ack_tx, ack_rx) = if is_upgrade_ready {
+                    let (tx, rx) = oneshot::channel();
+                    (Some(tx), Some(rx))
+                } else {
+                    (None, None)
+                };
+                let queued = dispatch_out.send((bytes, ack_tx)).await.is_ok();
+                if let Some(rx) = ack_rx {
+                    // Always notify shutdown once draining has been set by UpgradeReady,
+                    // even if socket write/flush failed or the client disconnected early.
+                    if queued {
+                        let _ = rx.await;
+                    }
+                    dispatch_service.lifecycle.shutdown.notify_one();
+                }
+                if !queued {
+                    break;
+                }
+                continue;
+            }
+            // Own decoded Send continuations before any lifecycle/file gate can suspend them.
+            // This covers received attempts, not future requests or unread transport bytes.
+            let decoded = serde_json::from_str::<Request>(&line);
+            let admission = match &decoded {
+                Ok(request) if ready => reserve_send(&dispatch_service.database, request),
+                _ => Ok(None),
+            };
+            // Hold admission through dispatch so a Send/CreateTerminal cannot race an idle check.
+            let draining = dispatch_service.lifecycle.draining.read().await;
+            let response = if *draining {
+                Response::Error {
+                    code: "server_upgrading".into(),
+                    message: "本机后台正在更新，请重新连接；任务不会自动重发".into(),
+                }
+            } else {
+                match decoded {
+                    Ok(Request::Hello { version }) => {
+                        if version == VERSION {
+                            ready = true;
+                            Response::Hello {
+                                version: VERSION,
+                                server_id: dispatch_service.server_id.clone(),
+                                agents: dispatch_service
+                                    .agents
+                                    .iter()
+                                    .map(|(_, agent)| agent.clone())
+                                    .collect(),
+                                composer_predictions: true,
+                                permission_settings: true,
+                                custom_agent_environment: true,
+                                history_window: true,
+                                skill_management: true,
+                                skill_file_import: true,
+                                change_preview: true,
+                                side_chat_controls: true,
+                                claude_side_chat: true,
+                                side_chat_inherit_permission: true,
+                                peer_sessions: true,
+                            }
+                        } else {
+                            Response::Error {
+                                code: "version_mismatch".into(),
+                                message: format!("Server 协议为 {VERSION}，客户端为 {version}"),
+                            }
                         }
                     }
-                }
-                Ok(request) if ready => {
-                    let result = match admission {
-                        Ok(admission) => {
-                            dispatch_reserved(&service, request, &mut claims, admission).await
-                        }
-                        Err(error) => Err(error),
-                    };
-                    match result {
-                        Ok(response) => response,
-                        Err(error) => Response::Error {
-                            code: if error.is::<runtime::SendNotAdmitted>() {
-                                "send_not_admitted"
-                            } else if error.is::<runtime::AdmissionUnknown>() {
-                                "admission_unknown"
-                            } else if error.is::<files::NotGitRepository>() {
-                                "not_git_repository"
-                            } else {
-                                "request_failed"
+                    Ok(request) if ready => {
+                        let result = match admission {
+                            Ok(admission) => {
+                                dispatch_reserved_at(
+                                    &dispatch_service,
+                                    request,
+                                    &mut claims,
+                                    admission,
+                                    received_at,
+                                    None,
+                                )
+                                .await
                             }
-                            .into(),
+                            Err(error) => Err(error),
+                        };
+                        match result {
+                            Ok(response) => response,
+                            Err(error) => Response::Error {
+                                code: if error.is::<runtime::SendNotAdmitted>() {
+                                    "send_not_admitted"
+                                } else if error.is::<runtime::AdmissionUnknown>() {
+                                    "admission_unknown"
+                                } else if error.is::<files::NotGitRepository>() {
+                                    "not_git_repository"
+                                } else {
+                                    "request_failed"
+                                }
+                                .into(),
+                                message: error.to_string(),
+                            },
+                        }
+                    }
+                    Ok(_) => Response::Error {
+                        code: "handshake_required".into(),
+                        message: "请先发送 hello".into(),
+                    },
+                    Err(error) => Response::Error {
+                        code: "invalid_request".into(),
+                        message: error.to_string(),
+                    },
+                }
+            };
+            let mut bytes = serde_json::to_vec(&response)?;
+            if bytes.len() > MAX_FRAME {
+                bytes = serde_json::to_vec(&Response::Error {
+                    code: "response_too_large".into(),
+                    message: "响应超出限制".into(),
+                })?;
+            }
+            bytes.push(b'\n');
+            if dispatch_out.send((bytes, None)).await.is_err() {
+                break;
+            }
+        }
+        Ok::<_, anyhow::Error>(())
+    });
+
+    let mut _peer_registration: Option<peer_sessions::BridgeRegistration> = None;
+    let mut read_error: Option<anyhow::Error> = None;
+    while let Some(line) = lines.next().await {
+        let line = match line {
+            Ok(line) => line,
+            Err(error) => {
+                read_error = Some(error.into());
+                break;
+            }
+        };
+        if let Ok(reply) = serde_json::from_str::<latte_work_protocol::peer::WireReply>(&line) {
+            service.peer_hub.complete_reply(reply);
+            continue;
+        }
+        if let Ok(peer_req) = serde_json::from_str::<latte_work_protocol::peer::Request>(&line) {
+            let reply = match peer_req {
+                latte_work_protocol::peer::Request::RegisterPeerBridge { host_id, host_name } => {
+                    match service
+                        .peer_hub
+                        .register_bridge(host_id, host_name, out_tx.clone())
+                    {
+                        Ok(guard) => {
+                            _peer_registration = Some(guard);
+                            latte_work_protocol::peer::Response::PeerBridgeRegistered
+                        }
+                        Err(error) => latte_work_protocol::peer::Response::Error {
+                            code: "invalid_bridge".into(),
                             message: error.to_string(),
                         },
                     }
                 }
-                Ok(_) => Response::Error {
-                    code: "handshake_required".into(),
-                    message: "请先发送 hello".into(),
-                },
-                Err(error) => Response::Error {
-                    code: "invalid_request".into(),
-                    message: error.to_string(),
-                },
+            };
+            let mut bytes = serde_json::to_vec(&reply)?;
+            bytes.push(b'\n');
+            if out_tx.send((bytes, None)).await.is_err() {
+                break;
             }
-        };
-        let mut bytes = serde_json::to_vec(&response)?;
-        if bytes.len() > MAX_FRAME {
-            bytes = serde_json::to_vec(&Response::Error {
-                code: "response_too_large".into(),
-                message: "响应超出限制".into(),
-            })?;
+            continue;
         }
-        bytes.push(b'\n');
-        tokio::time::timeout(Duration::from_secs(15), writer.write_all(&bytes)).await??;
+        if req_tx
+            .send((line, tokio::time::Instant::now()))
+            .await
+            .is_err()
+        {
+            break;
+        }
     }
+    drop(req_tx);
+    drop(_peer_registration);
+    let dispatch_res = dispatch_task.await?;
+    drop(out_tx);
+    let writer_res = writer_task.await?;
+    if let Some(error) = read_error {
+        return Err(error);
+    }
+    dispatch_res?;
+    writer_res?;
     Ok(())
 }
 fn reserve_send(database: &Database, request: &Request) -> Result<Option<admission::Guard>> {
     match request {
-        Request::Send { request_id, .. } | Request::SendQueued { request_id, .. } => {
+        Request::Send { request_id, .. }
+        | Request::SendQueued { request_id, .. }
+        | Request::DeliverPeerSessionMessage { request_id, .. } => {
             admission::Guard::reserve(database, request_id).map(Some)
         }
         _ => Ok(None),
+    }
+}
+
+pub(crate) async fn deliver_local_peer_message(
+    s: &Service,
+    session_id: String,
+    request_id: String,
+    caller: latte_work_protocol::PeerSessionCaller,
+    text: String,
+    provider: Option<latte_work_protocol::TurnProvider>,
+    (admission, start_deadline): (Option<admission::Guard>, Option<tokio::time::Instant>),
+) -> Result<latte_work_protocol::SessionSendOutcome> {
+    if start_deadline.is_some_and(|dl| tokio::time::Instant::now() >= dl) {
+        drop(admission);
+        bail!("目标主机准入等待超时，消息未投递；请稍后重试");
+    }
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        bail!("发送的消息内容不能为空");
+    }
+    if trimmed.len() > 64 * 1024 {
+        bail!("跨会话消息内容过长（上限 64 KiB）");
+    }
+    let (self_id, _) = s.peer_hub.self_identity();
+    let redactor = peer_sessions::host_redactor(&s.providers);
+    let (target_session, is_side_chat) = db(&s.database, |d| {
+        let sess = d.session(&session_id)?;
+        let hidden: bool = d.db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM hidden_projects WHERE project_id=?1)",
+            [&sess.project_id],
+            |row| row.get(0),
+        )?;
+        if hidden {
+            bail!("目标会话所属项目已隐藏或不可访问");
+        }
+        Ok((sess, d.side_parent(&session_id)?.is_some()))
+    })?;
+    if target_session.archived {
+        bail!("目标对话已归档，无法发送消息");
+    }
+    if is_side_chat {
+        bail!("侧边聊天不支持跨会话消息投递，请发送至主对话");
+    }
+    if caller.hop >= peer_sessions::MAX_AUTO_HOPS {
+        drop(admission);
+        return db(&s.database, |d| {
+            peer_sessions::deliver_local_notice(
+                d,
+                &redactor,
+                &self_id,
+                &session_id,
+                &caller,
+                trimmed,
+                true,
+            )
+        });
+    }
+    let Some(explicit_provider) = provider else {
+        drop(admission);
+        bail!(
+            "桌面端桥接当前未连接，无法验证目标对话的 Provider 与账号配置；拒绝回退默认 CLI 执行"
+        );
+    };
+    let effective_provider = Some(explicit_provider);
+    if start_deadline.is_some_and(|dl| tokio::time::Instant::now() >= dl) {
+        drop(admission);
+        bail!("目标主机准入等待超时，消息未投递；请稍后重试");
+    }
+    let next_hop = caller.hop.saturating_add(1);
+    let had_prior_grant: bool = db(&s.database, |d| {
+        let existed: bool = d.db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM peer_session_grants WHERE local_session_id=?1 AND peer_host_id=?2 AND peer_session_id=?3)",
+            rusqlite::params![&session_id, caller.host_id.trim(), caller.session_id.trim()],
+            |row| row.get(0),
+        )?;
+        peer_sessions::record_inbound_grant(d, &session_id, &caller)?;
+        peer_sessions::record_inter_session_turn(d, &session_id, &request_id, &caller, next_hop)?;
+        Ok(existed)
+    })?;
+    let formatted_prompt = peer_sessions::format_inter_session_prompt(&caller, trimmed);
+    let guard = match admission {
+        Some(g) => g,
+        None => admission::Guard::reserve(&s.database, &request_id)?,
+    };
+    let mut claims = upgrade::ConnectionClaims::default();
+    let resp = match Box::pin(dispatch_reserved_at(
+        s,
+        Request::SendQueued {
+            provider: effective_provider,
+            session_id: session_id.clone(),
+            request_id: request_id.clone(),
+            text: formatted_prompt,
+            model: target_session.model.clone(),
+            effort: target_session.effort,
+            permission_mode: target_session.permission_mode.clone(),
+        },
+        &mut claims,
+        Some(guard),
+        tokio::time::Instant::now(),
+        start_deadline,
+    ))
+    .await
+    {
+        Ok(resp) => resp,
+        Err(error) => {
+            if error.is::<runtime::SendNotAdmitted>() {
+                let _ = db(&s.database, |d| {
+                    let _ = d.db.execute(
+                        "DELETE FROM inter_session_turns WHERE request_id = ?1",
+                        [&request_id],
+                    );
+                    if !had_prior_grant {
+                        let _ = d.db.execute(
+                            "DELETE FROM peer_session_grants WHERE local_session_id = ?1 AND peer_session_id = ?2 AND (peer_host_id = ?3 OR peer_host_id = ?4)",
+                            rusqlite::params![
+                                &session_id,
+                                caller.session_id.trim(),
+                                caller.host_id.trim(),
+                                caller.host_name.trim()
+                            ],
+                        );
+                    }
+                    Ok(())
+                });
+            }
+            return Err(error);
+        }
+    };
+    let _ = db(&s.database, |d| d.mark_session_unread(&session_id, true));
+    let (delivery, message) = match resp {
+        Response::Accepted { .. } => (
+            latte_work_protocol::PeerDeliveryKind::Started,
+            "目标对话空闲，已直接启动新一轮执行".to_owned(),
+        ),
+        Response::MessageQueued { .. } => (
+            latte_work_protocol::PeerDeliveryKind::Queued,
+            "目标对话正在执行中，消息已加入排队列表".to_owned(),
+        ),
+        Response::Error { message, .. } => bail!("{message}"),
+        _ => bail!("消息投递响应状态异常"),
+    };
+    Ok(latte_work_protocol::SessionSendOutcome {
+        target_host_id: self_id,
+        target_session_id: session_id,
+        target_title: peer_sessions::redact_title(&redactor, &target_session.title),
+        request_id: Some(request_id),
+        delivery,
+        hop: next_hop,
+        message,
+    })
+}
+
+pub(crate) async fn deliver_caller_message(
+    s: &Service,
+    target_host_sel: Option<String>,
+    target_session_id: String,
+    explicit_request_id: Option<String>,
+    caller: latte_work_protocol::PeerSessionCaller,
+    text: String,
+    start_deadline: Option<tokio::time::Instant>,
+) -> Result<latte_work_protocol::SessionSendOutcome> {
+    let effective_deadline = start_deadline.unwrap_or_else(|| {
+        tokio::time::Instant::now() + peer_sessions::PeerHub::MUTATION_START_BUDGET
+    });
+    let (self_id, self_name) = s.peer_hub.self_identity();
+    let redactor = peer_sessions::host_redactor(&s.providers);
+    let text = peer_sessions::redact_outbound_text(&redactor, &text);
+    let mut caller = caller;
+    caller.title = peer_sessions::redact_outbound_text(&redactor, &caller.title);
+    let request_id = explicit_request_id.unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+    let target_is_self = target_host_sel.as_deref().is_none_or(|sel| {
+        sel.eq_ignore_ascii_case("self")
+            || sel == self_id
+            || sel.eq_ignore_ascii_case(&self_name)
+            || (self_id == "local" && (sel.eq_ignore_ascii_case("local") || sel == "本机"))
+    });
+
+    if target_is_self {
+        let local_exists = db(&s.database, |d| Ok(d.session(&target_session_id).is_ok()))?;
+        if local_exists || target_host_sel.is_some() {
+            if s.peer_hub.has_bridge() {
+                return match s
+                    .peer_hub
+                    .query_with_deadline(
+                        latte_work_protocol::peer::Query::DeliverMessage {
+                            host_id: self_id,
+                            session_id: target_session_id,
+                            request_id,
+                            caller,
+                            text,
+                        },
+                        Some(effective_deadline),
+                    )
+                    .await?
+                {
+                    latte_work_protocol::peer::QueryResult::Delivered { outcome } => Ok(*outcome),
+                    latte_work_protocol::peer::QueryResult::Error { message, .. } => {
+                        bail!("{message}")
+                    }
+                    _ => bail!("跨会话消息投递响应格式不匹配"),
+                };
+            }
+            return deliver_local_peer_message(
+                s,
+                target_session_id,
+                request_id,
+                caller,
+                text,
+                None,
+                (None, Some(effective_deadline)),
+            )
+            .await;
+        }
+    }
+
+    let Some(target_host) = target_host_sel else {
+        bail!(
+            "当前主机未找到对话 `{target_session_id}`；若为跨设备对话，请使用 `<host>/{target_session_id}`"
+        );
+    };
+    if !s.peer_hub.has_bridge() {
+        bail!("桌面端 SSH 桥接当前未连接，无法向主机 `{target_host}` 发送实时消息");
+    }
+    match s
+        .peer_hub
+        .query_with_deadline(
+            latte_work_protocol::peer::Query::DeliverMessage {
+                host_id: target_host,
+                session_id: target_session_id,
+                request_id,
+                caller,
+                text,
+            },
+            Some(effective_deadline),
+        )
+        .await?
+    {
+        latte_work_protocol::peer::QueryResult::Delivered { outcome } => Ok(*outcome),
+        latte_work_protocol::peer::QueryResult::Error { message, .. } => bail!("{message}"),
+        _ => bail!("跨设备消息投递响应格式不匹配"),
     }
 }
 #[cfg(test)]
@@ -521,14 +915,53 @@ async fn dispatch(
     claims: &mut upgrade::ConnectionClaims,
 ) -> Result<Response> {
     let admission = reserve_send(&s.database, &request)?;
-    dispatch_reserved(s, request, claims, admission).await
+    dispatch_reserved_at(
+        s,
+        request,
+        claims,
+        admission,
+        tokio::time::Instant::now(),
+        None,
+    )
+    .await
 }
-async fn dispatch_reserved(
+async fn dispatch_reserved_at(
     s: &Service,
     request: Request,
     claims: &mut upgrade::ConnectionClaims,
     admission: Option<admission::Guard>,
+    received_at: tokio::time::Instant,
+    send_start_deadline: Option<tokio::time::Instant>,
 ) -> Result<Response> {
+    if let Request::DeliverPeerSessionMessage {
+        session_id,
+        request_id,
+        caller,
+        text,
+        provider,
+        start_budget_ms,
+    } = request
+    {
+        let deadline = send_start_deadline.or_else(|| {
+            start_budget_ms.map(|ms| {
+                received_at
+                    + Duration::from_millis(ms).min(peer_sessions::PeerHub::MUTATION_START_BUDGET)
+            })
+        });
+        let outcome = deliver_local_peer_message(
+            s,
+            session_id,
+            request_id,
+            caller,
+            text,
+            provider,
+            (admission, deadline),
+        )
+        .await?;
+        return Ok(Response::PeerSessionDelivered {
+            outcome: Box::new(outcome),
+        });
+    }
     let allow_queue = matches!(&request, Request::SendQueued { .. });
     let request = match request {
         Request::SendQueued {
@@ -642,7 +1075,7 @@ async fn dispatch_reserved(
         s,
         request,
         claims,
-        allow_queue,
+        (allow_queue, received_at, send_start_deadline),
         admission,
         closed_resource,
         closing_claim,
@@ -658,7 +1091,11 @@ async fn dispatch_admitted(
     s: &Service,
     request: Request,
     claims: &mut upgrade::ConnectionClaims,
-    allow_queue: bool,
+    (allow_queue, received_at, send_start_deadline): (
+        bool,
+        tokio::time::Instant,
+        Option<tokio::time::Instant>,
+    ),
     admission: Option<admission::Guard>,
     mut closed_resource: Option<upgrade::Resource>,
     closing_claim: Option<uuid::Uuid>,
@@ -1076,6 +1513,205 @@ async fn dispatch_admitted(
             let (sessions, next) = db(&s.database, |d| d.recent_sessions(before.as_ref()))?;
             Response::RecentSessions { sessions, next }
         }
+        Request::LocalSessionCatalog {
+            query,
+            limit,
+            include_archived,
+            session_ids,
+        } => {
+            let (host_id, host_name) = s.peer_hub.self_identity();
+            let redactor = peer_sessions::host_redactor(&s.providers);
+            let (sessions, warnings) = db(&s.database, |d| {
+                peer_sessions::local_catalog(
+                    d,
+                    &redactor,
+                    (&host_id, &host_name),
+                    query.as_deref(),
+                    limit,
+                    include_archived,
+                    session_ids.as_deref(),
+                )
+            })?;
+            Response::SessionCatalog { sessions, warnings }
+        }
+        Request::LocalSessionOverview {
+            session_id,
+            turn_offset,
+            turn_limit,
+        } => {
+            let (host_id, host_name) = s.peer_hub.self_identity();
+            let redactor = peer_sessions::host_redactor(&s.providers);
+            let overview = db(&s.database, |d| {
+                peer_sessions::local_overview(
+                    d,
+                    &redactor,
+                    &host_id,
+                    &host_name,
+                    &session_id,
+                    turn_offset,
+                    turn_limit,
+                )
+            })?;
+            Response::SessionOverview {
+                overview: Box::new(overview),
+            }
+        }
+        Request::LocalSessionTurnDetail {
+            session_id,
+            turn_index,
+        } => {
+            let (host_id, host_name) = s.peer_hub.self_identity();
+            let redactor = peer_sessions::host_redactor(&s.providers);
+            let turn = db(&s.database, |d| {
+                peer_sessions::local_turn_detail(
+                    d,
+                    &redactor,
+                    &host_id,
+                    &host_name,
+                    &session_id,
+                    turn_index,
+                )
+            })?;
+            Response::SessionTurnDetail {
+                turn: Box::new(turn),
+            }
+        }
+        Request::LocalSessionSearch {
+            query,
+            session_id,
+            session_ids,
+            limit,
+        } => {
+            let (host_id, host_name) = s.peer_hub.self_identity();
+            let redactor = peer_sessions::host_redactor(&s.providers);
+            let (hits, warnings) = db(&s.database, |d| {
+                peer_sessions::local_search(
+                    d,
+                    &redactor,
+                    (&host_id, &host_name),
+                    &query,
+                    session_id.as_deref(),
+                    session_ids.as_deref(),
+                    limit,
+                )
+            })?;
+            Response::SessionSearch { hits, warnings }
+        }
+        Request::LocalSessionSnapshot { session_id } => {
+            let (host_id, host_name) = s.peer_hub.self_identity();
+            let redactor = peer_sessions::host_redactor(&s.providers);
+            let snapshot = db(&s.database, |d| {
+                peer_sessions::local_snapshot(d, &redactor, &host_id, &host_name, &session_id)
+            })?;
+            Response::SessionSnapshot {
+                snapshot: Box::new(snapshot),
+            }
+        }
+        Request::StagePeerSessionSnapshots { snapshots } => {
+            let redactor = peer_sessions::host_redactor(&s.providers);
+            db(&s.database, |d| {
+                peer_sessions::stage_snapshots(d, &redactor, &snapshots)
+            })?;
+            Response::Ok
+        }
+        Request::LocalSessionLiveStatus { session_id } => {
+            let (host_id, host_name) = s.peer_hub.self_identity();
+            let redactor = peer_sessions::host_redactor(&s.providers);
+            let status = db(&s.database, |d| {
+                peer_sessions::local_live_status(
+                    d,
+                    &s.runs,
+                    &redactor,
+                    &host_id,
+                    &host_name,
+                    &session_id,
+                )
+            })?;
+            Response::SessionLiveStatus {
+                status: Box::new(status),
+            }
+        }
+        Request::DeliverPeerSessionNotice {
+            session_id,
+            caller,
+            text,
+            start_budget_ms,
+        } => {
+            if let Some(ms) = start_budget_ms {
+                let dl = received_at
+                    + Duration::from_millis(ms).min(peer_sessions::PeerHub::MUTATION_START_BUDGET);
+                if tokio::time::Instant::now() >= dl {
+                    bail!("目标主机准入等待超时，通知未投递；请稍后重试");
+                }
+            }
+            let (host_id, _) = s.peer_hub.self_identity();
+            let redactor = peer_sessions::host_redactor(&s.providers);
+            let outcome = db(&s.database, |d| {
+                if let Some(ms) = start_budget_ms {
+                    let dl = received_at
+                        + Duration::from_millis(ms)
+                            .min(peer_sessions::PeerHub::MUTATION_START_BUDGET);
+                    if tokio::time::Instant::now() >= dl {
+                        bail!("目标主机准入等待超时，通知未投递；请稍后重试");
+                    }
+                }
+                peer_sessions::deliver_local_notice(
+                    d,
+                    &redactor,
+                    &host_id,
+                    &session_id,
+                    &caller,
+                    &text,
+                    false,
+                )
+            })?;
+            Response::PeerSessionDelivered {
+                outcome: Box::new(outcome),
+            }
+        }
+        Request::WatchPeerSession {
+            session_id,
+            caller,
+            mode,
+            note,
+            start_budget_ms,
+        } => {
+            if let Some(ms) = start_budget_ms {
+                let dl = received_at
+                    + Duration::from_millis(ms).min(peer_sessions::PeerHub::MUTATION_START_BUDGET);
+                if tokio::time::Instant::now() >= dl {
+                    bail!("目标主机准入等待超时，完成订阅未生效；请稍后重试");
+                }
+            }
+            let (host_id, host_name) = s.peer_hub.self_identity();
+            let redactor = peer_sessions::host_redactor(&s.providers);
+            let outcome = db(&s.database, |d| {
+                if let Some(ms) = start_budget_ms {
+                    let dl = received_at
+                        + Duration::from_millis(ms)
+                            .min(peer_sessions::PeerHub::MUTATION_START_BUDGET);
+                    if tokio::time::Instant::now() >= dl {
+                        bail!("目标主机准入等待超时，完成订阅未生效；请稍后重试");
+                    }
+                }
+                peer_sessions::register_local_watcher(
+                    d,
+                    &s.runs,
+                    &redactor,
+                    (&host_id, &host_name),
+                    &session_id,
+                    &caller,
+                    (mode, note.as_deref()),
+                )
+            })?;
+            if !outcome.already_settled {
+                s.peer_hub.activate_watchers();
+            }
+            Response::PeerSessionWatched {
+                outcome: Box::new(outcome),
+            }
+        }
+        Request::DeliverPeerSessionMessage { .. } => unreachable!(),
         Request::RenameSession {
             session_id,
             title,
@@ -1400,6 +2036,15 @@ async fn dispatch_admitted(
                 ));
             }
             let is_side_chat = db(&s.database, |d| Ok(d.side_parent(&session_id)?.is_some()))?;
+            if let Some(dl) = send_start_deadline
+                && tokio::time::Instant::now() >= dl
+            {
+                return Err(runtime::reject_send(
+                    &admission,
+                    &request_id,
+                    "目标主机准入等待超时，消息未投递；请稍后重试".into(),
+                ));
+            }
             if let Some(mode) = &permission_mode
                 && !(is_side_chat && mode == "inherit")
             {
@@ -1407,11 +2052,21 @@ async fn dispatch_admitted(
                     .command_probes
                     .try_acquire()
                     .context("权限能力正在加载，请稍后重试")?;
-                if !agents::permission_modes(&agent_id, binary)
-                    .await?
-                    .iter()
-                    .any(|item| &item.id == mode)
-                {
+                let modes = match send_start_deadline {
+                    Some(dl) => {
+                        tokio::time::timeout_at(dl, agents::permission_modes(&agent_id, binary))
+                            .await
+                            .map_err(|_| {
+                                runtime::reject_send(
+                                    &admission,
+                                    &request_id,
+                                    "目标主机校验权限模式超时，消息未投递；请稍后重试".into(),
+                                )
+                            })??
+                    }
+                    None => agents::permission_modes(&agent_id, binary).await?,
+                };
+                if !modes.iter().any(|item| &item.id == mode) {
                     return Err(runtime::reject_send(
                         &admission,
                         &request_id,
@@ -1426,11 +2081,29 @@ async fn dispatch_admitted(
                 let path = d.project(&session.project_id)?.path;
                 Ok((session, path))
             })?;
-            s.resolve_native_model(&agent_id, &path, &mut launch_config)
+            match send_start_deadline {
+                Some(dl) => tokio::time::timeout_at(
+                    dl,
+                    s.resolve_native_model(&agent_id, &path, &mut launch_config),
+                )
                 .await
+                .map_err(|_| {
+                    runtime::reject_send(
+                        &admission,
+                        &request_id,
+                        "目标主机解析模型配置超时，消息未投递；请稍后重试".into(),
+                    )
+                })?
                 .map_err(|error| {
                     runtime::reject_send(&admission, &request_id, error.to_string())
-                })?;
+                })?,
+                None => s
+                    .resolve_native_model(&agent_id, &path, &mut launch_config)
+                    .await
+                    .map_err(|error| {
+                        runtime::reject_send(&admission, &request_id, error.to_string())
+                    })?,
+            }
             runtime::submit_reserved(
                 s.database.clone(),
                 s.runs.clone(),
@@ -1447,6 +2120,7 @@ async fn dispatch_admitted(
                     },
                     allow_queue,
                     admission,
+                    start_deadline: send_start_deadline,
                 },
             )
             .await?
@@ -2560,6 +3234,7 @@ mod send_admission_tests {
             )],
             server_id: "fixture".into(),
             providers: Arc::new(Mutex::new(providers::ProviderStore::open(dir).unwrap())),
+            peer_hub: peer_sessions::PeerHub::default(),
         }
     }
 
@@ -3203,6 +3878,7 @@ mod skill_admission_tests {
             )],
             server_id: "fixture".into(),
             providers: Arc::new(Mutex::new(providers::ProviderStore::open(dir).unwrap())),
+            peer_hub: peer_sessions::PeerHub::default(),
         };
         let mut config = service
             .providers
@@ -3269,6 +3945,7 @@ mod skill_admission_tests {
             )],
             server_id: "fixture".into(),
             providers: Arc::new(Mutex::new(providers::ProviderStore::open(dir).unwrap())),
+            peer_hub: peer_sessions::PeerHub::default(),
         };
         let (started, start) = tokio::sync::oneshot::channel();
         let (release, wait) = tokio::sync::oneshot::channel();

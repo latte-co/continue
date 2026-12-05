@@ -49,8 +49,8 @@ impl ConfirmedNotStarted {
 }
 
 fn initial_prompt_title(text: &str, is_side_chat: bool) -> String {
+    let visible = crate::predictions::visible_prompt(text);
     if is_side_chat {
-        let visible = crate::predictions::visible_prompt(text);
         visible
             .lines()
             .map(str::trim)
@@ -65,8 +65,10 @@ fn initial_prompt_title(text: &str, is_side_chat: bool) -> String {
             .chars()
             .take(48)
             .collect()
+    } else if visible.trim().is_empty() {
+        "新任务".into()
     } else {
-        text.chars().take(48).collect()
+        visible.chars().take(48).collect()
     }
 }
 
@@ -303,6 +305,14 @@ impl Store {
         CREATE TABLE IF NOT EXISTS task_sources(session_id TEXT NOT NULL REFERENCES sessions(id), id TEXT NOT NULL, data TEXT NOT NULL, at REAL NOT NULL, PRIMARY KEY(session_id,id));
         CREATE TABLE IF NOT EXISTS observed_tools(session_id TEXT NOT NULL REFERENCES sessions(id), id TEXT NOT NULL, PRIMARY KEY(session_id,id));
         CREATE TABLE IF NOT EXISTS reference_access(project_id TEXT NOT NULL REFERENCES projects(id), path TEXT NOT NULL, directory INTEGER NOT NULL, PRIMARY KEY(project_id,path));
+        CREATE TABLE IF NOT EXISTS peer_session_snapshots(host_id TEXT NOT NULL, session_id TEXT NOT NULL, host_name TEXT NOT NULL, updated_at REAL NOT NULL, captured_at REAL NOT NULL, data TEXT NOT NULL, PRIMARY KEY(host_id,session_id));
+        CREATE INDEX IF NOT EXISTS peer_session_snapshots_captured ON peer_session_snapshots(captured_at DESC);
+        CREATE TABLE IF NOT EXISTS inter_session_turns(request_id TEXT PRIMARY KEY, session_id TEXT NOT NULL, from_host_id TEXT NOT NULL, from_session_id TEXT NOT NULL, from_title TEXT NOT NULL, hop INTEGER NOT NULL, created_at REAL NOT NULL);
+        CREATE INDEX IF NOT EXISTS inter_session_turns_session ON inter_session_turns(session_id, created_at DESC);
+        CREATE TABLE IF NOT EXISTS peer_session_grants(local_session_id TEXT NOT NULL, peer_host_id TEXT NOT NULL, peer_session_id TEXT NOT NULL, updated_at REAL NOT NULL, PRIMARY KEY(local_session_id, peer_host_id, peer_session_id));
+        CREATE TABLE IF NOT EXISTS peer_session_grant_cursors(session_id TEXT PRIMARY KEY, last_seq INTEGER NOT NULL);
+        CREATE TABLE IF NOT EXISTS peer_session_watchers(id TEXT PRIMARY KEY, target_session_id TEXT NOT NULL, subscriber_host_id TEXT NOT NULL, subscriber_host_name TEXT NOT NULL, subscriber_session_id TEXT NOT NULL, subscriber_title TEXT NOT NULL, mode TEXT NOT NULL, note TEXT, hop INTEGER NOT NULL, baseline_turns INTEGER NOT NULL, retries INTEGER NOT NULL DEFAULT 0, next_retry_at REAL NOT NULL DEFAULT 0, settled_at REAL, settled_summary TEXT, settled_title TEXT, created_at REAL NOT NULL, UNIQUE(target_session_id, subscriber_host_id, subscriber_session_id));
+        CREATE INDEX IF NOT EXISTS peer_session_watchers_scan ON peer_session_watchers(created_at ASC, id ASC);
         CREATE TABLE IF NOT EXISTS requests(id TEXT PRIMARY KEY,session_id TEXT NOT NULL,text TEXT NOT NULL);")?;
         let migration =
             rusqlite::Transaction::new_unchecked(&db, rusqlite::TransactionBehavior::Immediate)?;
@@ -313,6 +323,46 @@ impl Store {
         )? {
             migration.execute(
                 "ALTER TABLE native_session_contexts ADD COLUMN environment_proof TEXT",
+                [],
+            )?;
+        }
+        if !migration.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('peer_session_watchers') WHERE name='next_retry_at')",
+            [],
+            |row| row.get::<_, bool>(0),
+        )? {
+            migration.execute(
+                "ALTER TABLE peer_session_watchers ADD COLUMN next_retry_at REAL NOT NULL DEFAULT 0",
+                [],
+            )?;
+        }
+        if !migration.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('peer_session_watchers') WHERE name='settled_at')",
+            [],
+            |row| row.get::<_, bool>(0),
+        )? {
+            migration.execute(
+                "ALTER TABLE peer_session_watchers ADD COLUMN settled_at REAL",
+                [],
+            )?;
+        }
+        if !migration.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('peer_session_watchers') WHERE name='settled_summary')",
+            [],
+            |row| row.get::<_, bool>(0),
+        )? {
+            migration.execute(
+                "ALTER TABLE peer_session_watchers ADD COLUMN settled_summary TEXT",
+                [],
+            )?;
+        }
+        if !migration.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('peer_session_watchers') WHERE name='settled_title')",
+            [],
+            |row| row.get::<_, bool>(0),
+        )? {
+            migration.execute(
+                "ALTER TABLE peer_session_watchers ADD COLUMN settled_title TEXT",
                 [],
             )?;
         }
@@ -328,6 +378,8 @@ impl Store {
                 DROP TABLE side_chats_legacy;")?;
         }
         migration.execute_batch("CREATE INDEX IF NOT EXISTS side_chats_parent ON side_chats(parent_id);
+        CREATE INDEX IF NOT EXISTS events_turn_starts ON events(session_id,seq ASC) WHERE json_extract(data,'$.kind') IN ('user','queued_message_sent');
+        CREATE INDEX IF NOT EXISTS events_session_control ON events(session_id,json_extract(data,'$.kind'),seq DESC) WHERE json_extract(data,'$.kind') IN ('progress','approval','approval_resolved','question','question_resolved','state');
         CREATE INDEX IF NOT EXISTS events_recent_activity_v2 ON events(session_id,seq DESC) WHERE json_extract(data,'$.kind') IN ('user','queued_message_sent','text','tool','tool_result','approval','approval_resolved','subagent');
         CREATE INDEX IF NOT EXISTS events_workdir_tool_calls ON events(session_id,seq DESC) WHERE json_extract(data,'$.kind')='tool' AND lower(COALESCE(json_extract(data,'$.name'),'')) NOT IN ('read','glob','grep','ls','webfetch','websearch','todowrite','todoread','skill','askuserquestion','taskoutput','taskstop');
         CREATE INDEX IF NOT EXISTS events_workdir_tool_results ON events(session_id,json_extract(data,'$.id'),seq ASC,COALESCE(json_extract(data,'$.is_error'),0)) WHERE json_extract(data,'$.kind')='tool_result';
