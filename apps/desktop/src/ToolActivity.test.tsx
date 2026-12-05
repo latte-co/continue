@@ -702,4 +702,134 @@ describe("ToolRow and ToolGroup semantic presentation", () => {
       );
     });
   });
+
+  it("uses animated >_ terminal prompt while pending and static >_ once subagents or background commands complete", () => {
+    const runningAgent: ToolActivity = {
+      key: 1,
+      type: "tool",
+      name: "Agent",
+      input: { description: "Finish etcd replay" },
+      status: "pending",
+    };
+    const runningBgBash: ToolActivity = {
+      key: 2,
+      type: "tool",
+      name: "Bash",
+      background: true,
+      input: {
+        description: "Rebuild verifier:0.8.0",
+        command: "docker build -t verifier:0.8.0 .",
+        run_in_background: true,
+      },
+      status: "pending",
+    };
+    const doneAgent: ToolActivity = {
+      key: 3,
+      type: "tool",
+      name: "Agent",
+      input: { description: "Finish rocksdb replay" },
+      status: "completed",
+    };
+
+    const { container, rerender } = render(
+      <ToolGroup tools={[runningAgent, runningBgBash, doneAgent]} />,
+    );
+    const groupSummary = container.querySelector(".activity-group > summary")!;
+    expect(
+      groupSummary.querySelector(".activity-group-summary")?.textContent,
+    ).toBe("正在后台运行 1 条命令并协同 2 个子智能体");
+    expect(
+      groupSummary
+        .querySelector("svg.ui-terminal-prompt")
+        ?.getAttribute("data-animated"),
+    ).toBe("true");
+
+    const rows = container.querySelectorAll(".activity-row > summary");
+    expect(rows).toHaveLength(3);
+    expect(
+      rows[0]
+        ?.querySelector("svg.ui-terminal-prompt")
+        ?.getAttribute("data-animated"),
+    ).toBe("true");
+    expect(
+      rows[1]
+        ?.querySelector("svg.ui-terminal-prompt")
+        ?.getAttribute("data-animated"),
+    ).toBe("true");
+    expect(rows[1]?.querySelector(".activity-verb")?.textContent).toBe(
+      "后台运行",
+    );
+    expect(rows[1]?.querySelector(".activity-status")?.textContent).toBe(
+      "执行中",
+    );
+    // Completed subagent row renders static >_ without breathing animation
+    expect(rows[2]?.querySelector("svg.ui-terminal-prompt")).not.toBeNull();
+    expect(
+      rows[2]
+        ?.querySelector("svg.ui-terminal-prompt")
+        ?.getAttribute("data-animated"),
+    ).toBeNull();
+
+    rerender(
+      <ToolGroup
+        tools={[
+          { ...runningAgent, status: "completed" },
+          { ...runningBgBash, status: "completed" },
+          doneAgent,
+        ]}
+      />,
+    );
+    expect(
+      container
+        .querySelector(".activity-group > summary svg.ui-terminal-prompt")
+        ?.getAttribute("data-animated"),
+    ).toBeNull();
+  });
+
+  it("renders net confirmed DiffStat on settled ToolGroup headers while excluding unconfirmed edits", () => {
+    const confirmedEdit: ToolActivity = {
+      key: 301,
+      type: "tool",
+      name: "Edit",
+      input: {
+        file_path: "/repo/a.ts",
+        old_string: "const a = 1;",
+        new_string: "const a = 2;\nconst b = 3;",
+      },
+      output: "ok",
+      status: "completed",
+    };
+    const unconfirmedEdit: ToolActivity = {
+      key: 302,
+      type: "tool",
+      name: "Edit",
+      input: {
+        file_path: "/repo/b.ts",
+        old_string: "x",
+        new_string: "y\nz\nw",
+      },
+      status: "unconfirmed",
+    };
+    const failedBash: ToolActivity = {
+      key: 303,
+      type: "tool",
+      name: "Bash",
+      input: { command: "npm test" },
+      output: "failed",
+      status: "failed",
+    };
+
+    const { container } = render(
+      <ToolGroup
+        tools={[confirmedEdit, unconfirmedEdit, failedBash]}
+        unrecovered
+      />,
+    );
+    const summary = container.querySelector(".activity-group > summary")!;
+    expect(summary.querySelector(".ui-diff-stat-add")?.textContent).toBe("+2");
+    expect(summary.querySelector(".ui-diff-stat-del")?.textContent).toBe("-1");
+    expect(summary.querySelector(".activity-status.failure")?.textContent).toBe(
+      "失败",
+    );
+  });
 });

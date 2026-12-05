@@ -1117,7 +1117,7 @@ function SideChatPane({
               !readError && <WorkingStatus label="正在读取记录…" animated />}
             <MessageActionsProvider value={openFile ? messageActions : {}}>
               <TurnTranscript key={key} events={effectiveEvents}>
-                {(item) => {
+                {(item, { turn }) => {
                   if (item.type === "user")
                     return (
                       <UserMessage
@@ -1129,6 +1129,7 @@ function SideChatPane({
                         sessionId={effectiveSession?.id}
                         connected={connected}
                         active={active}
+                        quoteSource="main"
                       />
                     );
                   if (item.type === "assistant")
@@ -1178,7 +1179,18 @@ function SideChatPane({
                   if (v.kind === "notice")
                     return <p className="notice">{v.text}</p>;
                   if (v.kind === "state" && v.status === "failed" && v.message)
-                    return <TurnErrorRow message={v.message} />;
+                    return (
+                      <TurnErrorRow
+                        message={v.message}
+                        duration={
+                          turn.durationCompact && turn.durationCompact !== "0s"
+                            ? turn.durationCompact
+                            : undefined
+                        }
+                        stepCount={turn.stepCount}
+                        usage={turn.usage}
+                      />
+                    );
                   if (
                     v.kind === "state" &&
                     (v.message || v.status === "unknown")
