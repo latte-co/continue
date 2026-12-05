@@ -416,6 +416,7 @@ async fn serve(dir: &Path) -> Result<()> {
         agents,
         server_id: uuid::Uuid::new_v4().to_string(),
     };
+    snapshot_storage::begin_startup_gc_window();
     let listener = UnixListener::bind(&socket)?;
     std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o600))?;
     let bound_socket = socket_identity(&socket);
@@ -424,11 +425,12 @@ async fn serve(dir: &Path) -> Result<()> {
         tokio::spawn(async move {
             let _ = agents_warmup.get_or_init(discover_agents_with_env).await;
         });
-        let gc_database = service.database.clone();
-        tokio::task::spawn_blocking(move || {
-            if let Err(error) = runtime::db(&gc_database, |store| {
-                store.run_deferred_snapshot_gc(gc_cutoff)
-            }) {
+        let gc_read_pool = service.read_pool.clone();
+        tokio::spawn(async move {
+            if let Err(error) = gc_read_pool
+                .read(move |store| store.run_deferred_snapshot_gc(gc_cutoff))
+                .await
+            {
                 tracing::warn!(
                     target: "latte_work_server::store",
                     "deferred snapshot GC skipped: {error:#}"
@@ -505,7 +507,9 @@ async fn serve(dir: &Path) -> Result<()> {
 async fn drain_service(service: &Service) -> Result<()> {
     let jobs = agents::codex_jobs::registry();
     jobs.begin_drain();
+    service.lifecycle.drain_wake.notify_waiters();
     *service.lifecycle.draining.write().await = true;
+    service.lifecycle.drain_wake.notify_waiters();
     match service.terminals.lock() {
         Ok(mut terminals) => terminals.close_all(),
         Err(error) => tracing::error!(
@@ -645,8 +649,20 @@ async fn execute_decoded_request(
         Ok(req) => request_telemetry(req),
         Err(_) => ("invalid_json", None, None),
     };
-    let draining = service.lifecycle.draining.read().await;
-    let mut response = if *draining {
+    // Read-only long-poll RPCs must not hold the draining read fence across their
+    // sleep window, otherwise PrepareUpgrade / CloseOwnedResources time out waiting
+    // to acquire draining.write().
+    let holds_admission_fence = !matches!(
+        &decoded,
+        Ok(Request::SyncSessionStates { .. } | Request::PollSync { .. })
+    );
+    let (is_draining, draining_guard) = if holds_admission_fence {
+        let guard = service.lifecycle.draining.read().await;
+        (*guard, Some(guard))
+    } else {
+        (*service.lifecycle.draining.read().await, None)
+    };
+    let mut response = if is_draining {
         Response::Error {
             code: "server_upgrading".into(),
             message: "本机后台正在更新，请重新连接；任务不会自动重发".into(),
@@ -760,7 +776,7 @@ async fn execute_decoded_request(
             }
         }
     };
-    drop(draining);
+    drop(draining_guard);
     if use_base64 {
         response.encode_binary_base64();
     }
@@ -1772,12 +1788,18 @@ async fn dispatch_admitted(
                 if let Some(ms) = wait_ms.filter(|ms| *ms > 0) {
                     let dur = Duration::from_millis(ms.min(15_000));
                     let notified = s.state_hub.notify.notified();
+                    let drain_woken = s.lifecycle.drain_wake.notified();
                     tokio::pin!(notified);
+                    tokio::pin!(drain_woken);
                     notified.as_mut().enable();
+                    drain_woken.as_mut().enable();
                     if s.state_hub.current_watermarks() == (effective_after, after_rt)
                         && !*s.lifecycle.draining.read().await
                     {
-                        let _ = tokio::time::timeout(dur, notified).await;
+                        tokio::select! {
+                            _ = tokio::time::timeout(dur, notified) => {}
+                            _ = drain_woken => {}
+                        }
                         if let Some(active_id) = active_session_id.as_deref() {
                             runtime::touch_session(&s.runs, active_id);
                         }
@@ -2654,12 +2676,16 @@ async fn dispatch_admitted(
                     ms.min(10_000)
                 };
                 let notified = s.state_hub.notify.notified();
+                let drain_woken = s.lifecycle.drain_wake.notified();
                 tokio::pin!(notified);
+                tokio::pin!(drain_woken);
                 notified.as_mut().enable();
+                drain_woken.as_mut().enable();
                 if !*s.lifecycle.draining.read().await {
-                    let woken = tokio::time::timeout(Duration::from_millis(max_ms), notified)
-                        .await
-                        .is_ok();
+                    let woken = tokio::select! {
+                        res = tokio::time::timeout(Duration::from_millis(max_ms), notified) => res.is_ok(),
+                        _ = drain_woken => false,
+                    };
                     runtime::touch_session(&s.runs, &session_id);
                     if woken || p_pending {
                         resp = read_once(session_id).await?;
@@ -4468,6 +4494,153 @@ mod skill_admission_tests {
                 .unwrap(),
             png
         );
+
+        drop(writer);
+        drop(lines);
+        server_task.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn idle_long_poll_does_not_block_prepare_upgrade_and_wakes_immediately() {
+        let dir = tempfile::tempdir().unwrap();
+        let service = super::send_admission_tests::service(dir.path());
+        let expected_server_id = service.server_id.clone();
+
+        let (server_sock, client_sock) = UnixStream::pair().unwrap();
+        let server_task = tokio::spawn(connection(server_sock, service.clone()));
+        let (reader, mut writer) = client_sock.into_split();
+        let mut lines = FramedRead::new(reader, LinesCodec::new());
+
+        writer
+            .write_all(b"{\"method\":\"hello\",\"version\":1}\n")
+            .await
+            .unwrap();
+        let _hello = lines.next().await.unwrap().unwrap();
+
+        // Prime watermark to current state_seq so the next request enters the 15s long-poll wait.
+        let init_req = serde_json::json!({
+            "id": 1,
+            "request": {
+                "method": "sync_session_states",
+                "server_id": expected_server_id,
+                "after_state_seq": 0,
+                "after_runtime_seq": null,
+                "wait_ms": null,
+                "active_session_id": null
+            }
+        });
+        writer
+            .write_all(format!("{init_req}\n").as_bytes())
+            .await
+            .unwrap();
+        let init_resp: serde_json::Value =
+            serde_json::from_str(&lines.next().await.unwrap().unwrap()).unwrap();
+        let cur_seq = init_resp["response"]["state_seq"].as_u64().unwrap();
+        let cur_rt = init_resp["response"]["runtime_seq"].as_u64().unwrap();
+
+        let long_poll_req = serde_json::json!({
+            "id": 2,
+            "request": {
+                "method": "sync_session_states",
+                "server_id": expected_server_id,
+                "after_state_seq": cur_seq,
+                "after_runtime_seq": cur_rt,
+                "wait_ms": 15000,
+                "active_session_id": null
+            }
+        });
+        writer
+            .write_all(format!("{long_poll_req}\n").as_bytes())
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(80)).await;
+
+        // 1. CloseOwnedResources (quit cleanup) must succeed immediately instead of timing out
+        // behind the 15s SyncSessionStates long-poll, and must wake the sleeping long-poll.
+        let started = std::time::Instant::now();
+        let upgrade_claims = Mutex::new(upgrade::ConnectionClaims::default());
+        let close_resp = upgrade::handle_shared(
+            &service,
+            upgrade::Request::CloseOwnedResources {
+                server_id: service.server_id.clone(),
+                owner_id: "test-owner".into(),
+                resources: vec![],
+            },
+            &upgrade_claims,
+        )
+        .await;
+        assert!(
+            matches!(close_resp, upgrade::Response::ResourcesClosed),
+            "expected ResourcesClosed while idle long-poll is sleeping"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "CloseOwnedResources took too long: {:?}",
+            started.elapsed()
+        );
+        let woken_line = tokio::time::timeout(Duration::from_secs(1), lines.next())
+            .await
+            .expect("sleeping long-poll must wake on close_owned")
+            .unwrap()
+            .unwrap();
+        let woken_resp: serde_json::Value = serde_json::from_str(&woken_line).unwrap();
+        assert_eq!(woken_resp["id"], 2);
+        assert_eq!(woken_resp["response"]["kind"], "session_states");
+
+        // 2. PrepareUpgrade must also acquire draining.write() immediately and wake a fresh
+        // 15s long-poll (never timing out with "后台正在处理请求").
+        let long_poll_req_2 = serde_json::json!({
+            "id": 3,
+            "request": {
+                "method": "sync_session_states",
+                "server_id": expected_server_id,
+                "after_state_seq": cur_seq,
+                "after_runtime_seq": cur_rt,
+                "wait_ms": 15000,
+                "active_session_id": null
+            }
+        });
+        writer
+            .write_all(format!("{long_poll_req_2}\n").as_bytes())
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(80)).await;
+
+        let started = std::time::Instant::now();
+        let upgrade_resp = upgrade::handle_shared(
+            &service,
+            upgrade::Request::PrepareUpgrade {
+                server_id: service.server_id.clone(),
+            },
+            &upgrade_claims,
+        )
+        .await;
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "PrepareUpgrade took too long: {:?}",
+            started.elapsed()
+        );
+        match upgrade_resp {
+            upgrade::Response::UpgradeReady => {}
+            upgrade::Response::Error { message, .. } => {
+                // Parallel unit tests share the process-wide codex_jobs registry, which may
+                // legitimately report busy auxiliary work, but must never report request drain timeout.
+                assert!(
+                    !message.contains("后台正在处理请求"),
+                    "PrepareUpgrade timed out behind idle long-poll: {message}"
+                );
+            }
+            _ => panic!("unexpected PrepareUpgrade response variant"),
+        }
+
+        let woken_line_2 = tokio::time::timeout(Duration::from_secs(1), lines.next())
+            .await
+            .expect("sleeping long-poll must wake on PrepareUpgrade")
+            .unwrap()
+            .unwrap();
+        let woken_resp_2: serde_json::Value = serde_json::from_str(&woken_line_2).unwrap();
+        assert_eq!(woken_resp_2["id"], 3);
+        assert_eq!(woken_resp_2["response"]["kind"], "session_states");
 
         drop(writer);
         drop(lines);

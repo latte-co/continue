@@ -36,7 +36,11 @@ async fn read_chunks(mut input: impl AsyncRead + Unpin) -> Result<Vec<u8>> {
     }
 }
 
-async fn git_paths(root: &Path, excluded: Option<&Path>) -> Result<Vec<u8>> {
+async fn git_paths(
+    root: &Path,
+    excluded: Option<&Path>,
+    target_path: Option<&str>,
+) -> Result<Vec<u8>> {
     let mut command = Command::new("git");
     command.args([
         "--literal-pathspecs",
@@ -68,7 +72,7 @@ async fn git_paths(root: &Path, excluded: Option<&Path>) -> Result<Vec<u8>> {
         command.arg(pattern);
     }
     let mut child = command
-        .args(["--", "."])
+        .args(["--", target_path.unwrap_or(".")])
         .current_dir(root)
         .env("GIT_OPTIONAL_LOCKS", "0")
         .env("LC_ALL", "C")
@@ -189,7 +193,7 @@ async fn inventory_with(root: &Path, excluded: Option<&Path>) -> Result<(Vec<Str
     if inside.trim() == "true" && !truncated {
         let ((prefix, a), paths) = tokio::try_join!(
             files::git(root, &["rev-parse", "--show-prefix"]),
-            git_paths(&canonical, excluded),
+            git_paths(&canonical, excluded, None),
         )?;
         let (paths, partial) =
             decode_git_paths(&paths, prefix.trim_end_matches('\n'), &canonical, excluded);
@@ -255,42 +259,283 @@ async fn inventory_with(root: &Path, excluded: Option<&Path>) -> Result<(Vec<Str
     paths.sort();
     Ok((paths, truncated))
 }
-#[derive(Clone)]
-struct StatIndexEntry {
-    dev: u64,
-    ino: u64,
+fn is_excluded_ordinary_component(name: &str) -> bool {
+    matches!(
+        name,
+        ".git"
+            | "node_modules"
+            | "target"
+            | ".DS_Store"
+            | ".venv"
+            | "venv"
+            | "__pycache__"
+            | "dist"
+    )
+}
+
+async fn path_eligible_in_snapshot(
+    root: &Path,
+    canonical_root: &Path,
+    path: &str,
+    excluded: Option<&Path>,
+) -> Result<bool> {
+    validate_path(path)?;
+    if excluded.is_some_and(|ex| canonical_root.join(path).starts_with(ex)) {
+        return Ok(false);
+    }
+    let (inside, truncated) = match files::git(root, &["rev-parse", "--is-inside-work-tree"]).await
+    {
+        Ok(result) => result,
+        Err(error) if error.is::<files::NotGitRepository>() => (String::new(), false),
+        Err(error) => return Err(error),
+    };
+    if inside.trim() == "true" && !truncated {
+        let ((prefix, _), raw) = tokio::try_join!(
+            files::git(root, &["rev-parse", "--show-prefix"]),
+            git_paths(canonical_root, excluded, Some(path)),
+        )?;
+        let (paths, _) = decode_git_paths(
+            &raw,
+            prefix.trim_end_matches('\n'),
+            canonical_root,
+            excluded,
+        );
+        return Ok(paths.iter().any(|candidate| candidate == path));
+    }
+    for component in Path::new(path).components() {
+        let std::path::Component::Normal(part) = component else {
+            return Ok(false);
+        };
+        let Some(name) = part.to_str() else {
+            return Ok(false);
+        };
+        if is_excluded_ordinary_component(name) {
+            return Ok(false);
+        }
+    }
+    let target = root.join(path);
+    if target.symlink_metadata().is_ok() {
+        no_symlink_ancestors(root, Path::new(path))?;
+        files::resolve(root, path)?;
+    }
+    Ok(true)
+}
+
+const BINARY_SNIFF_BYTES: usize = 8000;
+const MAX_DIFF_LINES: usize = 2_000_000;
+const MAX_MYERS_DISTANCE: usize = 4096;
+
+struct StreamedFileSummary {
     size: u64,
-    mtime: i64,
-    mtime_nsec: i64,
-    mode: u32,
-    object: Object,
+    sha256: String,
+    is_binary: bool,
+    line_count: u32,
+    line_hashes: Option<Vec<u64>>,
 }
 
-#[derive(Default)]
-struct StatIndex {
-    projects: std::collections::HashMap<PathBuf, std::collections::HashMap<String, StatIndexEntry>>,
+struct LineDigestAccumulator {
+    size: u64,
+    sha: sha2::Sha256,
+    binary_checked: usize,
+    is_binary: bool,
+    line_count: u32,
+    line_hashes: Option<Vec<u64>>,
+    cur_hash: u64,
+    cur_len: u64,
 }
 
-static STAT_INDEX: std::sync::OnceLock<std::sync::Mutex<StatIndex>> = std::sync::OnceLock::new();
+impl LineDigestAccumulator {
+    fn new(collect_lines: bool) -> Self {
+        use sha2::Digest;
+        Self {
+            size: 0,
+            sha: sha2::Sha256::new(),
+            binary_checked: 0,
+            is_binary: false,
+            line_count: 0,
+            line_hashes: collect_lines.then(Vec::new),
+            cur_hash: 0xcbf29ce484222325,
+            cur_len: 0,
+        }
+    }
 
-fn global_stat_index() -> &'static std::sync::Mutex<StatIndex> {
-    STAT_INDEX.get_or_init(|| std::sync::Mutex::new(StatIndex::default()))
+    fn update(&mut self, chunk: &[u8]) {
+        use sha2::Digest;
+        if chunk.is_empty() {
+            return;
+        }
+        self.size = self.size.saturating_add(chunk.len() as u64);
+        self.sha.update(chunk);
+        if !self.is_binary && self.binary_checked < BINARY_SNIFF_BYTES {
+            let inspect = chunk.len().min(BINARY_SNIFF_BYTES - self.binary_checked);
+            if chunk[..inspect].contains(&0) {
+                self.is_binary = true;
+                self.line_hashes = None;
+            }
+            self.binary_checked += inspect;
+        }
+        if self.is_binary {
+            return;
+        }
+        for &byte in chunk {
+            self.cur_hash ^= u64::from(byte);
+            self.cur_hash = self.cur_hash.wrapping_mul(0x100000001b3);
+            self.cur_len = self.cur_len.saturating_add(1);
+            if byte == b'\n' {
+                self.finish_line();
+            }
+        }
+    }
+
+    fn finish_line(&mut self) {
+        self.line_count = self.line_count.saturating_add(1);
+        let finalized = self.cur_hash ^ self.cur_len.rotate_left(17);
+        if let Some(hashes) = self.line_hashes.as_mut() {
+            if hashes.len() < MAX_DIFF_LINES {
+                hashes.push(finalized);
+            } else {
+                self.line_hashes = None;
+            }
+        }
+        self.cur_hash = 0xcbf29ce484222325;
+        self.cur_len = 0;
+    }
+
+    fn finish(mut self) -> StreamedFileSummary {
+        use sha2::Digest;
+        if !self.is_binary && self.cur_len > 0 {
+            self.finish_line();
+        }
+        StreamedFileSummary {
+            size: self.size,
+            sha256: format!("{:x}", self.sha.finalize()),
+            is_binary: self.is_binary,
+            line_count: self.line_count,
+            line_hashes: self.line_hashes,
+        }
+    }
 }
 
-fn is_racy_clean(meta: &std::fs::Metadata, capture_wall: (i64, i64)) -> bool {
-    // Racy-Git guard: only trust stat metadata when mtime is strictly more than
-    // 1 full second before snapshot capture started.
-    let threshold_sec = capture_wall.0.saturating_sub(1);
-    (meta.mtime(), meta.mtime_nsec()) < (threshold_sec, capture_wall.1)
+fn stream_contents_summary(
+    contents: &Contents,
+    collect_lines: bool,
+) -> Result<StreamedFileSummary> {
+    let mut acc = LineDigestAccumulator::new(collect_lines);
+    contents.stream_chunks(|chunk| {
+        acc.update(chunk);
+        Ok(())
+    })?;
+    Ok(acc.finish())
 }
 
-fn wall_clock_stamp() -> (i64, i64) {
-    match std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH) {
-        Ok(dur) => (
-            i64::try_from(dur.as_secs()).unwrap_or(i64::MAX),
-            i64::from(dur.subsec_nanos()),
-        ),
-        Err(_) => (0, 0),
+async fn stream_disk_file_summary(
+    mut file: tokio::fs::File,
+    collect_lines: bool,
+) -> Result<StreamedFileSummary> {
+    let mut acc = LineDigestAccumulator::new(collect_lines);
+    let mut chunk = vec![0u8; 64 * 1024];
+    loop {
+        let n = file.read(&mut chunk).await?;
+        if n == 0 {
+            break;
+        }
+        acc.update(&chunk[..n]);
+        tokio::task::yield_now().await;
+    }
+    Ok(acc.finish())
+}
+
+fn myers_diff_counts(old: &[u64], new: &[u64]) -> (u32, u32) {
+    let mut start = 0usize;
+    let min_len = old.len().min(new.len());
+    while start < min_len && old[start] == new[start] {
+        start += 1;
+    }
+    let mut old_end = old.len();
+    let mut new_end = new.len();
+    while old_end > start && new_end > start && old[old_end - 1] == new[new_end - 1] {
+        old_end -= 1;
+        new_end -= 1;
+    }
+    let a = &old[start..old_end];
+    let b = &new[start..new_end];
+    let n = a.len();
+    let m = b.len();
+    if n == 0 {
+        return (u32::try_from(m).unwrap_or(u32::MAX), 0);
+    }
+    if m == 0 {
+        return (0, u32::try_from(n).unwrap_or(u32::MAX));
+    }
+    let max_d = (n + m).min(MAX_MYERS_DISTANCE);
+    let offset = max_d as isize;
+    let mut v = vec![0isize; 2 * max_d + 1];
+    for d in 0..=max_d {
+        let d_i = d as isize;
+        let mut k = -d_i;
+        while k <= d_i {
+            let idx = (k + offset) as usize;
+            let mut x = if k == -d_i || (k != d_i && v[idx - 1] < v[idx + 1]) {
+                v[idx + 1]
+            } else {
+                v[idx - 1] + 1
+            };
+            let mut y = x - k;
+            while (x as usize) < n && (y as usize) < m && a[x as usize] == b[y as usize] {
+                x += 1;
+                y += 1;
+            }
+            v[idx] = x;
+            if (x as usize) >= n && (y as usize) >= m {
+                let d_usize = d;
+                let added = (d_usize + m).saturating_sub(n) / 2;
+                let removed = (d_usize + n).saturating_sub(m) / 2;
+                return (
+                    u32::try_from(added).unwrap_or(u32::MAX),
+                    u32::try_from(removed).unwrap_or(u32::MAX),
+                );
+            }
+            k += 2;
+        }
+    }
+    (
+        u32::try_from(m).unwrap_or(u32::MAX),
+        u32::try_from(n).unwrap_or(u32::MAX),
+    )
+}
+
+fn compute_line_stats(
+    old: Option<&StreamedFileSummary>,
+    new: Option<&StreamedFileSummary>,
+) -> (Option<u32>, Option<u32>) {
+    match (old, new) {
+        (None, Some(n)) => {
+            if n.is_binary {
+                (None, None)
+            } else {
+                (Some(n.line_count), Some(0))
+            }
+        }
+        (Some(o), None) => {
+            if o.is_binary {
+                (None, None)
+            } else {
+                (Some(0), Some(o.line_count))
+            }
+        }
+        (Some(o), Some(n)) => {
+            if o.is_binary || n.is_binary {
+                return (None, None);
+            }
+            match (&o.line_hashes, &n.line_hashes) {
+                (Some(oh), Some(nh)) => {
+                    let (a, r) = myers_diff_counts(oh, nh);
+                    (Some(a), Some(r))
+                }
+                _ => (Some(n.line_count), Some(o.line_count)),
+            }
+        }
+        (None, None) => (Some(0), Some(0)),
     }
 }
 
@@ -596,43 +841,33 @@ impl Snapshot {
     }
     #[cfg(test)]
     pub async fn capture_stored(root: &Path, storage: &Path) -> Result<Self> {
-        Self::capture_core(root, Some(storage), None, true, None, None).await
+        Self::capture_core(root, Some(storage), true, None).await
     }
     pub async fn capture_stored_with_base(
         root: &Path,
         storage: &Path,
         base: Option<&Self>,
     ) -> Result<Self> {
-        Self::capture_core(root, Some(storage), None, true, base, None).await
+        Self::capture_core(root, Some(storage), true, base).await
     }
     pub async fn capture_ephemeral_stored(root: &Path, storage: &Path) -> Result<Self> {
-        Self::capture_core(root, Some(storage), None, false, None, None).await
+        Self::capture_core(root, Some(storage), false, None).await
     }
     #[cfg(test)]
     pub async fn capture(root: &Path) -> Result<Self> {
-        Self::capture_core(root, None, None, false, None, None).await
-    }
-    async fn capture_readonly(
-        root: &Path,
-        excluded_storage: Option<&Path>,
-        reference: Option<&Self>,
-    ) -> Result<Self> {
-        Self::capture_core(root, None, excluded_storage, false, None, reference).await
+        Self::capture_core(root, None, false, None).await
     }
     async fn capture_core(
         root: &Path,
         storage: Option<&Path>,
-        excluded_storage: Option<&Path>,
         persist_manifest: bool,
         base_for_delta: Option<&Self>,
-        readonly_reference: Option<&Self>,
     ) -> Result<Self> {
         let capture_started = std::time::Instant::now();
-        let capture_wall = wall_clock_stamp();
         let captured = tokio::time::timeout(Duration::from_secs(12), async {
             // Git keeps its tracked/ignored-file semantics. Ordinary directories
             // use a symlink-free inventory. Both retain every readable file.
-            let excluded = storage.or(excluded_storage).and_then(Path::parent);
+            let excluded = storage.and_then(Path::parent);
             let canonical_root = root.canonicalize()?;
             anyhow::ensure!(
                 !excluded.is_some_and(|state| canonical_root.starts_with(state)),
@@ -652,17 +887,6 @@ impl Snapshot {
                 truncated: inventory_truncated,
                 unavailable: None,
             };
-            let prev_stat_map = global_stat_index()
-                .lock()
-                .ok()
-                .and_then(|idx| idx.projects.get(&canonical_root).cloned())
-                .unwrap_or_default();
-            let mut next_stat_map: std::collections::HashMap<String, StatIndexEntry> =
-                if storage.is_some() {
-                    std::collections::HashMap::with_capacity(paths.len().min(65536))
-                } else {
-                    std::collections::HashMap::new()
-                };
             let mut checked_dirs: std::collections::HashMap<PathBuf, bool> =
                 std::collections::HashMap::new();
             let mut cache_hits = 0usize;
@@ -697,59 +921,8 @@ impl Snapshot {
                     continue;
                 }
 
-                let racy_clean = is_racy_clean(&metadata, capture_wall);
-                if racy_clean
-                    && let Some(cached) = prev_stat_map.get(path)
-                    && cached.dev == metadata.dev()
-                    && cached.ino == metadata.ino()
-                    && cached.size == metadata.len()
-                    && cached.mtime == metadata.mtime()
-                    && cached.mtime_nsec == metadata.mtime_nsec()
-                    && cached.mode == metadata.mode()
-                    && cached.object.path().is_ok()
-                {
-                    cache_hits += 1;
-                    if storage.is_some() && next_stat_map.len() < 65536 {
-                        next_stat_map.insert(path.into(), cached.clone());
-                    }
-                    snapshot.modes.insert(path.into(), metadata.mode());
-                    snapshot
-                        .files
-                        .insert(path.into(), Some(Contents::Object(cached.object.clone())));
-                    continue;
-                }
-
-                if storage.is_none()
-                    && let Some(ref_snap) = readonly_reference
-                    && let Some(Some(old_contents)) = ref_snap.files.get(path)
-                    && metadata.len() == old_contents.len() as u64
-                {
-                    let check_target = target.clone();
-                    let check_contents = old_contents.clone();
-                    let matched =
-                        tokio::task::spawn_blocking(move || check_contents.matches(&check_target))
-                            .await?;
-                    match matched {
-                        Ok(true) => {
-                            cache_hits += 1;
-                            snapshot.modes.insert(path.into(), metadata.mode());
-                            snapshot
-                                .files
-                                .insert(path.into(), Some(old_contents.clone()));
-                            continue;
-                        }
-                        Err(err)
-                            if err
-                                .downcast_ref::<std::io::Error>()
-                                .is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound) =>
-                        {
-                            snapshot.files.insert(path.into(), None);
-                            continue;
-                        }
-                        _ => {}
-                    }
-                }
-
+                // Authoritative Undo baselines always verify actual content bytes
+                // (never trusting mtime/size alone against same-size in-place edits).
                 let Some(file) =
                     if_present(tokio::fs::File::open(&target).await.map_err(Into::into))?
                 else {
@@ -762,20 +935,8 @@ impl Snapshot {
                     if inserted {
                         new_objects += 1;
                         any_dir_sync_needed = true;
-                    }
-                    if next_stat_map.len() < 65536 && object.size() == metadata.len() {
-                        next_stat_map.insert(
-                            path.into(),
-                            StatIndexEntry {
-                                dev: metadata.dev(),
-                                ino: metadata.ino(),
-                                size: metadata.len(),
-                                mtime: metadata.mtime(),
-                                mtime_nsec: metadata.mtime_nsec(),
-                                mode: metadata.mode(),
-                                object: object.clone(),
-                            },
-                        );
+                    } else {
+                        cache_hits += 1;
                     }
                     Contents::Object(object)
                 } else {
@@ -788,19 +949,13 @@ impl Snapshot {
             if snapshot.root_identity != Some((root_metadata.dev(), root_metadata.ino())) {
                 bail!("项目目录在采集时已改变，请核对工作区");
             }
-            if let Some(storage_dir) = storage {
-                if any_dir_sync_needed {
-                    let dir_owned = storage_dir.to_owned();
-                    tokio::task::spawn_blocking(move || snapshot_storage::sync_dir(&dir_owned))
-                        .await
-                        .context("同步快照目录失败")??;
-                }
-                if let Ok(mut idx) = global_stat_index().lock() {
-                    if idx.projects.len() >= 32 && !idx.projects.contains_key(&canonical_root) {
-                        idx.projects.clear();
-                    }
-                    idx.projects.insert(canonical_root, next_stat_map);
-                }
+            if let Some(storage_dir) = storage
+                && any_dir_sync_needed
+            {
+                let dir_owned = storage_dir.to_owned();
+                tokio::task::spawn_blocking(move || snapshot_storage::sync_dir(&dir_owned))
+                    .await
+                    .context("同步快照目录失败")??;
             }
             let persisted = if persist_manifest {
                 let base_clone = base_for_delta.cloned();
@@ -860,22 +1015,204 @@ impl Snapshot {
         if before.unavailable.is_some() {
             return Ok(before.empty_summary());
         }
-        let current = Self::capture_readonly(root, self.storage.as_deref(), Some(&before)).await?;
-        before.compare(&current).await
-    }
-    pub async fn compare(&self, current: &Self) -> Result<ChangeSummary> {
-        let before = self.clone();
-        let after = current.clone();
-        tokio::task::spawn_blocking(move || {
-            tokio::runtime::Handle::current().block_on(async move {
-                before
-                    .materialized()?
-                    .compare_loaded(&after.materialized()?)
-                    .await
-            })
+        let excluded = self.storage.as_deref().and_then(Path::parent);
+        let canonical_root = root.canonicalize()?;
+        anyhow::ensure!(
+            !excluded.is_some_and(|state| canonical_root.starts_with(state)),
+            "项目目录位于 Server 状态目录内，无法安全采集文件快照"
+        );
+        let root_meta = std::fs::metadata(root)?;
+        if before.root_identity.is_some()
+            && before.root_identity != Some((root_meta.dev(), root_meta.ino()))
+        {
+            bail!("项目目录已改变，无法确认本轮变更");
+        }
+        let summary_started = std::time::Instant::now();
+        let outcome = tokio::time::timeout(Duration::from_secs(12), async {
+            let (current_list, mut current_truncated) = inventory_with(root, excluded).await?;
+            let current_set: std::collections::BTreeSet<String> =
+                current_list.into_iter().collect();
+            let mut all_paths: Vec<String> = before
+                .files
+                .keys()
+                .chain(current_set.iter())
+                .cloned()
+                .collect();
+            all_paths.sort();
+            all_paths.dedup();
+
+            let mut result = before.empty_summary();
+            let mut checked_dirs: std::collections::HashMap<PathBuf, bool> =
+                std::collections::HashMap::new();
+
+            for path in all_paths {
+                let old = before.files.get(&path).and_then(Option::as_ref);
+                let mut live_summary: Option<StreamedFileSummary> = None;
+                let mut present_in_current = false;
+                if current_set.contains(&path) {
+                    let target = root.join(&path);
+                    match target.symlink_metadata() {
+                        Ok(meta) => {
+                            if meta.file_type().is_symlink() || !meta.is_file() {
+                                current_truncated = true;
+                                continue;
+                            }
+                            if verify_contained_regular_parent(
+                                root,
+                                &canonical_root,
+                                &path,
+                                &mut checked_dirs,
+                            )? {
+                                if let Some(file) = if_present(
+                                    tokio::fs::File::open(&target).await.map_err(Into::into),
+                                )? {
+                                    present_in_current = true;
+                                    // Pass 1 streams hash/size/line count with zero line-hash
+                                    // buffering so unchanged and newly added files stay O(1) RAM.
+                                    live_summary =
+                                        Some(stream_disk_file_summary(file, false).await?);
+                                } else {
+                                    present_in_current = true;
+                                }
+                            } else {
+                                present_in_current = true;
+                            }
+                        }
+                        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                            present_in_current = true;
+                        }
+                        Err(err) => return Err(err.into()),
+                    }
+                }
+
+                match (old, live_summary.as_ref()) {
+                    (None, None) => continue,
+                    (Some(old_contents), Some(new_sum))
+                        if old_contents.len() as u64 == new_sum.size
+                            && old_contents.digest() == new_sum.sha256 =>
+                    {
+                        continue;
+                    }
+                    (Some(_), None) if !present_in_current && current_truncated => {
+                        result.truncated = true;
+                        continue;
+                    }
+                    (None, Some(_)) if !before.files.contains_key(&path) && before.truncated => {
+                        result.truncated = true;
+                        continue;
+                    }
+                    (Some(old_contents), Some(new_sum)) => {
+                        let (added, removed, old_sha) = if new_sum.is_binary {
+                            (None, None, old_contents.digest())
+                        } else {
+                            let old_clone = old_contents.clone();
+                            let old_sum = tokio::task::spawn_blocking(move || {
+                                stream_contents_summary(&old_clone, true)
+                            })
+                            .await??;
+                            if old_sum.is_binary {
+                                (None, None, old_sum.sha256)
+                            } else {
+                                let target = root.join(&path);
+                                let new_with_lines = if let Some(file) = if_present(
+                                    tokio::fs::File::open(&target).await.map_err(Into::into),
+                                )? {
+                                    stream_disk_file_summary(file, true).await?
+                                } else {
+                                    stream_disk_file_summary(
+                                        tokio::fs::File::open(&target).await?,
+                                        true,
+                                    )
+                                    .await?
+                                };
+                                let (a, r) =
+                                    compute_line_stats(Some(&old_sum), Some(&new_with_lines));
+                                (a, r, old_sum.sha256)
+                            }
+                        };
+                        match (added, removed) {
+                            (Some(a), Some(r)) => {
+                                result.added = result.added.saturating_add(a);
+                                result.removed = result.removed.saturating_add(r);
+                            }
+                            _ => result.binary_files = result.binary_files.saturating_add(1),
+                        }
+                        result.entries.push(TaskChange {
+                            path,
+                            status: "M".into(),
+                            added,
+                            removed,
+                            diff_key: Some(format!("snap:{}:{}", old_sha, new_sum.sha256)),
+                        });
+                    }
+                    (None, Some(new_sum)) => {
+                        let (added, removed) = compute_line_stats(None, Some(new_sum));
+                        match (added, removed) {
+                            (Some(a), Some(r)) => {
+                                result.added = result.added.saturating_add(a);
+                                result.removed = result.removed.saturating_add(r);
+                            }
+                            _ => result.binary_files = result.binary_files.saturating_add(1),
+                        }
+                        result.entries.push(TaskChange {
+                            path,
+                            status: "A".into(),
+                            added,
+                            removed,
+                            diff_key: Some(format!("snap::{}", new_sum.sha256)),
+                        });
+                    }
+                    (Some(old_contents), None) => {
+                        let old_clone = old_contents.clone();
+                        let old_sum = tokio::task::spawn_blocking(move || {
+                            stream_contents_summary(&old_clone, false)
+                        })
+                        .await??;
+                        let (added, removed) = compute_line_stats(Some(&old_sum), None);
+                        match (added, removed) {
+                            (Some(a), Some(r)) => {
+                                result.added = result.added.saturating_add(a);
+                                result.removed = result.removed.saturating_add(r);
+                            }
+                            _ => result.binary_files = result.binary_files.saturating_add(1),
+                        }
+                        result.entries.push(TaskChange {
+                            path,
+                            status: "D".into(),
+                            added,
+                            removed,
+                            diff_key: Some(format!("snap:{}:", old_sum.sha256)),
+                        });
+                    }
+                }
+            }
+            let after_meta = std::fs::metadata(root)?;
+            if before.root_identity.is_some()
+                && before.root_identity != Some((after_meta.dev(), after_meta.ino()))
+            {
+                bail!("项目目录在采集时已改变，请核对工作区");
+            }
+            result.truncated |= current_truncated;
+            result.rev = Some(compute_summary_rev(&result));
+            Ok::<_, anyhow::Error>(result)
         })
-        .await
-        .context("比较快照失败")?
+        .await;
+        match outcome {
+            Ok(Ok(summary)) => {
+                let elapsed_ms = summary_started.elapsed().as_millis() as u64;
+                if elapsed_ms >= 1_000 {
+                    tracing::warn!(
+                        target: "latte_work_server::snapshot",
+                        duration_ms = elapsed_ms,
+                        changed_files = summary.entries.len(),
+                        "slow read-only streaming change summary"
+                    );
+                }
+                Ok(summary)
+            }
+            Ok(Err(err)) => Err(err),
+            Err(_) => bail!("读取任务变更摘要超时"),
+        }
     }
     async fn compare_loaded(&self, current: &Self) -> Result<ChangeSummary> {
         if self.root_identity.is_some()
@@ -893,11 +1230,6 @@ impl Snapshot {
                 .or_else(|| current.unavailable.clone());
             return Ok(result);
         }
-        let temp = tempfile::tempdir()?;
-        let before = temp.path().join("before");
-        let after = temp.path().join("after");
-        std::fs::create_dir(&before)?;
-        std::fs::create_dir(&after)?;
         let mut paths: Vec<_> = self
             .files
             .keys()
@@ -919,17 +1251,25 @@ impl Snapshot {
                 result.truncated = true;
                 continue;
             }
-            let index = result.entries.len();
-            if let Some(bytes) = old {
-                bytes.write_to(&before.join(index.to_string()))?;
-            }
-            if let Some(bytes) = new {
-                bytes.write_to(&after.join(index.to_string()))?;
+            let both_present = old.is_some() && new.is_some();
+            let old_sum = old
+                .map(|c| stream_contents_summary(c, both_present))
+                .transpose()?;
+            let new_sum = new
+                .map(|c| stream_contents_summary(c, both_present))
+                .transpose()?;
+            let (added, removed) = compute_line_stats(old_sum.as_ref(), new_sum.as_ref());
+            match (added, removed) {
+                (Some(a), Some(r)) => {
+                    result.added = result.added.saturating_add(a);
+                    result.removed = result.removed.saturating_add(r);
+                }
+                _ => result.binary_files = result.binary_files.saturating_add(1),
             }
             let diff_key = Some(format!(
                 "snap:{}:{}",
-                old.map(Contents::digest).unwrap_or_default(),
-                new.map(Contents::digest).unwrap_or_default()
+                old_sum.as_ref().map(|s| s.sha256.as_str()).unwrap_or(""),
+                new_sum.as_ref().map(|s| s.sha256.as_str()).unwrap_or("")
             ));
             result.entries.push(TaskChange {
                 path,
@@ -941,53 +1281,10 @@ impl Snapshot {
                     "M"
                 }
                 .into(),
-                added: None,
-                removed: None,
+                added,
+                removed,
                 diff_key,
             });
-        }
-        if result.entries.is_empty() {
-            result.rev = Some(compute_summary_rev(&result));
-            return Ok(result);
-        }
-        let (stats, truncated) = no_index(&before, &after, true).await?;
-        result.truncated |= truncated;
-        let mut records = stats.split('\0');
-        while let Some(line) = records.next().filter(|line| !line.is_empty()) {
-            let mut fields = line.splitn(3, '\t');
-            let (Some(added), Some(removed), Some(path)) =
-                (fields.next(), fields.next(), fields.next())
-            else {
-                result.truncated = true;
-                break;
-            };
-            let path = if path.is_empty() {
-                let (Some(old), Some(new)) = (records.next(), records.next()) else {
-                    result.truncated = true;
-                    break;
-                };
-                if new == "/dev/null" { old } else { new }
-            } else {
-                path
-            };
-            let Some(entry) = path
-                .rsplit('/')
-                .next()
-                .and_then(|p| p.parse::<usize>().ok())
-                .and_then(|i| result.entries.get_mut(i))
-            else {
-                result.truncated = true;
-                continue;
-            };
-            entry.added = added.parse().ok();
-            entry.removed = removed.parse().ok();
-            match (entry.added, entry.removed) {
-                (Some(a), Some(r)) => {
-                    result.added += a;
-                    result.removed += r;
-                }
-                _ => result.binary_files += 1,
-            }
         }
         result.rev = Some(compute_summary_rev(&result));
         Ok(result)
@@ -1029,34 +1326,56 @@ impl Snapshot {
         {
             bail!("项目目录已改变，无法确认本轮变更");
         }
-        let target = root.join(path);
-        let mut checked_dirs = std::collections::HashMap::new();
-        if let Ok(meta) = target.symlink_metadata()
-            && !meta.file_type().is_symlink()
-            && meta.is_file()
-            && verify_contained_regular_parent(root, &canonical_root, path, &mut checked_dirs)?
-        {
-            let file = tokio::fs::File::open(&target).await?;
-            let live_bytes = Contents::Legacy(read_chunks(file).await?);
-            let mut single_current = Self {
-                at: now(),
-                root_identity: Some((root_meta.dev(), root_meta.ino())),
-                files: BTreeMap::new(),
-                manifest: None,
-                delta_manifest: None,
-                storage: None,
-                modes: BTreeMap::new(),
-                truncated: false,
-                unavailable: None,
-            };
-            single_current
-                .files
-                .insert(path.to_owned(), Some(live_bytes));
-            single_current.modes.insert(path.to_owned(), meta.mode());
-            return before.patch_between(&single_current, path).await;
+        let mut single_current = Self {
+            at: now(),
+            root_identity: Some((root_meta.dev(), root_meta.ino())),
+            files: BTreeMap::new(),
+            manifest: None,
+            delta_manifest: None,
+            storage: None,
+            modes: BTreeMap::new(),
+            truncated: false,
+            unavailable: None,
+        };
+        // Enforce the exact snapshot inclusion rules (.gitignore, excluded dirs,
+        // nested subprojects, and state-dir exclusions) before reading live bytes.
+        let eligible = path_eligible_in_snapshot(root, &canonical_root, path, excluded).await?;
+        if eligible {
+            let target = root.join(path);
+            let mut checked_dirs = std::collections::HashMap::new();
+            match target.symlink_metadata() {
+                Ok(meta)
+                    if !meta.file_type().is_symlink()
+                        && meta.is_file()
+                        && verify_contained_regular_parent(
+                            root,
+                            &canonical_root,
+                            path,
+                            &mut checked_dirs,
+                        )? =>
+                {
+                    if let Some(file) =
+                        if_present(tokio::fs::File::open(&target).await.map_err(Into::into))?
+                    {
+                        let live_bytes = Contents::Legacy(read_chunks(file).await?);
+                        single_current
+                            .files
+                            .insert(path.to_owned(), Some(live_bytes));
+                        single_current.modes.insert(path.to_owned(), meta.mode());
+                    } else {
+                        single_current.files.insert(path.to_owned(), None);
+                    }
+                }
+                Ok(_) => {
+                    single_current.truncated = true;
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                    single_current.files.insert(path.to_owned(), None);
+                }
+                Err(err) => return Err(err.into()),
+            }
         }
-        let current = Self::capture_readonly(root, self.storage.as_deref(), Some(&before)).await?;
-        before.patch_between(&current, path).await
+        before.patch_between(&single_current, path).await
     }
     pub async fn patch_between(&self, current: &Self, path: &str) -> Result<(String, bool)> {
         let before = self.clone();
@@ -2413,6 +2732,112 @@ mod tests {
         assert_eq!(
             std::fs::read_to_string(root.join("f0.txt")).unwrap(),
             "turn-0\n"
+        );
+    }
+    #[tokio::test]
+    async fn undo_baseline_detects_same_size_mtime_preserving_edit() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().join("state");
+        let storage = snapshot_storage::prepare(&state.join("snapshots")).unwrap();
+        let root = dir.path().join("project");
+        std::fs::create_dir(&root).unwrap();
+        repository(&root);
+        let file_path = root.join("doc.txt");
+        std::fs::write(&file_path, "AAAA\n").unwrap();
+        let old_mtime = std::time::SystemTime::now() - Duration::from_secs(10);
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&file_path)
+            .unwrap()
+            .set_modified(old_mtime)
+            .unwrap();
+
+        let task_baseline = Snapshot::capture_stored(&root, &storage).await.unwrap();
+
+        // In-place equal-length rewrite while explicitly restoring identical mtime.
+        {
+            use std::io::{Seek, Write};
+            let mut f = std::fs::OpenOptions::new()
+                .write(true)
+                .open(&file_path)
+                .unwrap();
+            f.seek(std::io::SeekFrom::Start(0)).unwrap();
+            f.write_all(b"BBBB\n").unwrap();
+            f.sync_all().unwrap();
+            f.set_modified(old_mtime).unwrap();
+        }
+        let turn_before = Snapshot::capture_stored_with_base(&root, &storage, Some(&task_baseline))
+            .await
+            .unwrap();
+        std::fs::write(&file_path, "CCCC\n").unwrap();
+        let turn_after = Snapshot::capture_ephemeral_stored(&root, &storage)
+            .await
+            .unwrap();
+        let turn = FrozenTurn::freeze("turn-mtime".into(), turn_before, turn_after, false, false)
+            .await
+            .unwrap();
+        turn.validate_undo(&root).unwrap();
+        turn.restore(&root).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&file_path).unwrap(),
+            "BBBB\n",
+            "Undo must restore the user's same-size mtime-preserved edit, never the stale earlier baseline"
+        );
+    }
+    #[tokio::test]
+    async fn single_file_patch_enforces_gitignore_and_excluded_snapshot_filters() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().join("state");
+        let storage = snapshot_storage::prepare(&state.join("snapshots")).unwrap();
+        let root = dir.path().join("git-project");
+        std::fs::create_dir(&root).unwrap();
+        repository(&root);
+        std::fs::write(root.join(".gitignore"), ".env\nignored.secret\n").unwrap();
+        git(&root, &["add", ".gitignore"]);
+        git(&root, &["commit", "-m", "add gitignore"]);
+
+        let baseline = Snapshot::capture_stored(&root, &storage).await.unwrap();
+        std::fs::write(root.join(".env"), "TOKEN=super-secret\n").unwrap();
+        std::fs::write(root.join("ignored.secret"), "private\n").unwrap();
+        std::fs::create_dir_all(root.join("dist")).unwrap();
+        std::fs::write(root.join("dist/bundle.js"), "console.log(1)\n").unwrap();
+        std::fs::write(root.join("dirty.txt"), "tracked edit\n").unwrap();
+
+        assert!(baseline.patch(&root, ".env").await.is_err());
+        assert!(baseline.patch(&root, "ignored.secret").await.is_err());
+        assert!(baseline.patch(&root, "dist/bundle.js").await.is_err());
+        assert!(baseline.patch(&root, ".git/HEAD").await.is_err());
+        assert!(
+            baseline
+                .patch(&root, "dirty.txt")
+                .await
+                .unwrap()
+                .0
+                .contains("+tracked edit")
+        );
+
+        let ordinary = dir.path().join("ordinary-project");
+        std::fs::create_dir_all(ordinary.join("node_modules")).unwrap();
+        std::fs::create_dir_all(ordinary.join("target")).unwrap();
+        std::fs::write(ordinary.join("main.txt"), "v1\n").unwrap();
+        let ord_base = Snapshot::capture_stored(&ordinary, &storage).await.unwrap();
+        std::fs::write(ordinary.join("node_modules/lib.js"), "secret\n").unwrap();
+        std::fs::write(ordinary.join("target/bin.out"), "artifact\n").unwrap();
+        std::fs::write(ordinary.join("main.txt"), "v2\n").unwrap();
+        assert!(
+            ord_base
+                .patch(&ordinary, "node_modules/lib.js")
+                .await
+                .is_err()
+        );
+        assert!(ord_base.patch(&ordinary, "target/bin.out").await.is_err());
+        assert!(
+            ord_base
+                .patch(&ordinary, "main.txt")
+                .await
+                .unwrap()
+                .0
+                .contains("+v2")
         );
     }
 }

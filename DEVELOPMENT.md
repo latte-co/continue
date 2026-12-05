@@ -2271,41 +2271,54 @@ persistent fork for multi-turn follow-ups and reopening.
 
 `crates/latte-work-log` provides bounded JSON-lines rotating logging (`10 MiB` per file
 across at most `5` files, `8 KiB` per entry, `0o700` directory and `0o600` non-symlink
-file permissions) with built-in credential/proxy redaction and panic hooks. The host
-daemon writes `<state_dir>/logs/server.log` (and `<state_dir>/logs/bootstrap.log` on
-pre-logger startup failures); the desktop app writes `~/.latte/continue/logs/desktop.log`
+file permissions) backed by a bounded non-blocking background writer queue (`1024`
+entries, atomic drop accounting on saturation) with built-in credential/proxy redaction
+and panic hooks. The host daemon writes `<state_dir>/logs/server.log` (and
+`<state_dir>/logs/bootstrap.log` on pre-logger startup failures); the desktop app writes
+`~/.latte/continue/logs/desktop.log` with structured `rpc_method` and `lane` diagnostics
 and bridges rate-limited WebView `ErrorBoundary` / unhandled error events through
 `log_frontend_error`. `latte-work-client` retains a bounded `8 KiB` redacted `stderr`
 ring buffer from local/SSH bridge children to surface transport failure diagnostics
 without logging prompts, replies, or credentials.
 
-The server binds `control.sock` before background CLI discovery and timestamp-guarded
-deferred snapshot garbage collection, runs SQLite in WAL mode (`synchronous=NORMAL`)
-with an isolated `ReadPool` of repeatable-read (`BEGIN DEFERRED`) connections on
-`spawn_blocking`, commits burst main-turn events in single SQLite transactions while
-preserving per-event boundaries, and maintains indexed `session_activity` and
-`state_seq_counter` watermarks via SQLite triggers. Workspace snapshots skip unchanged
-files through a 1-second racy-Git-guarded `(dev, ino, size, mtime, mode)` `StatIndex`,
-keep read-only summaries and single-file patches write-free, deduplicate objects before
-staging, sync the snapshot directory once per capture batch, and persist follow-up turn
-baselines as `DeltaManifest`s against the session's initial manifest.
+The server binds `control.sock` before background CLI discovery and `StartupGcGuard`-
+protected deferred snapshot garbage collection, keeps SQLite in WAL mode with
+`synchronous=FULL` for durable turn admissions, write fences, and undo records, isolates
+read-only RPCs onto a repeatable-read (`BEGIN DEFERRED`) `ReadPool` on `spawn_blocking`,
+offloads streaming turn event batches onto `spawn_blocking` in single SQLite transactions
+while preserving per-event boundaries, and maintains indexed `session_activity` and
+`state_seq_counter` watermarks (including `pinned_at`, `archived`, `project_id`, and
+`parent_session_id` metadata transitions) via SQLite triggers. Authoritative Undo and
+turn-freeze baselines always hash live file contents before deduplicating objects via
+`existing_object` and syncing the snapshot directory once per capture batch, storing
+follow-up turn baselines as `DeltaManifest`s against the session's initial manifest.
+Read-only `ChangeSummary` streams files one at a time with bounded pure-Rust Myers line
+diffing (zero snapshot writes, zero temporary diff directories, and `O(single file)`
+memory), while single-file `TaskChangeDiff` enforces the exact snapshot `.gitignore`,
+subproject, and excluded-directory rules.
 
 `Response::Hello` advertises additive capabilities (`incremental_sync`, `binary_base64`,
 `multiplexed_rpc`, `long_poll`) that default to `false` on older servers:
 - `multiplexed_rpc`: wraps post-handshake frames in `{"id", "request"}` / `{"id", "response"}`
-  envelopes so `Read`, `Control`, and `Metadata` lanes share one SSH bridge without
-  head-of-line blocking, and a single timed-out request releases only its own slot
-  instead of terminating the shared tunnel. `Send` admission reservations still occur
-  synchronously upon frame decode before lifecycle or file gates.
+  envelopes so `Read`, `Control`, `Metadata`, and `Sync` lanes share one SSH bridge without
+  head-of-line blocking; the desktop caches an immutable multiplexed handle at connect time
+  so `Send`/`Cancel` never wait on `primary`'s mutex behind a long-poll, and a single
+  timed-out request releases only its own slot instead of terminating the shared tunnel.
+  On legacy sequential servers, `ChangeSummary` / `TurnChangeSummary` / `TaskChangeDiff`
+  route to a resettable `Metadata` auxiliary lane that evicts and reconnects with
+  `server_id` verification instead of escalating auxiliary timeouts to `HOST_CONNECTION_LOST`.
+  `Send` admission reservations still occur synchronously upon frame decode before
+  lifecycle or file gates.
 - `incremental_sync` & `long_poll`: `SyncSessionStates` reconciles host-wide session
   lists (`Sidebar`, `Pinned`, `Recent`, and settled foreground sessions) via monotonic
   `(state_seq, runtime_seq)` watermarks (`SessionStatePatch` for status/unread/runtime
-  transitions, `SessionStateUpsert` for new or renamed sessions, and automatic `reset`
-  fallback across `server_id` changes) while refreshing `active_session_id` liveness.
-  `PollSync`, `ChangeSummary`, and `GitReview` accept revision/prediction acknowledgements,
-  `TaskChange` / `GitReviewFile` expose `diff_key` digests for client LRU caching, and
-  `TurnProvider::Cached` reuses verified launch configurations within the same connection
-  without persisting credentials.
+  transitions, `SessionStateUpsert` for new, renamed, pinned, or unarchived sessions, and
+  automatic `reset` fallback across `server_id` changes) while refreshing `active_session_id`
+  liveness. Long-poll waits do not hold the lifecycle draining read fence and wake
+  immediately on `PrepareUpgrade` or daemon shutdown. `PollSync`, `ChangeSummary`, and
+  `GitReview` accept revision/prediction acknowledgements, `TaskChange` / `GitReviewFile`
+  expose `diff_key` digests for client LRU caching, and `TurnProvider::Cached` reuses
+  verified launch configurations within the same connection without persisting credentials.
 - `binary_base64`: encodes `SourcePreview`, `TerminalOutput`, `ImagePreviewChunk`, and
   `AttachmentChunkBase64` payloads in Base64 across SSH and Tauri `RawValue` IPC while
   remaining transparent to Rust `Client::request` callers and falling back to byte arrays

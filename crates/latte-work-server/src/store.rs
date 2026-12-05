@@ -411,7 +411,7 @@ impl Store {
 
     pub fn open_with_options(path: &Path, defer_gc: bool) -> Result<Self> {
         let db = Connection::open(path)?;
-        db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA wal_autocheckpoint=1000; PRAGMA temp_store=MEMORY; PRAGMA mmap_size=134217728; PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000;
+        db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA wal_autocheckpoint=1000; PRAGMA temp_store=MEMORY; PRAGMA mmap_size=134217728; PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000;
         CREATE TABLE IF NOT EXISTS projects(id TEXT PRIMARY KEY, name TEXT NOT NULL, path TEXT NOT NULL UNIQUE);
         CREATE TABLE IF NOT EXISTS project_former_paths(project_id TEXT NOT NULL REFERENCES projects(id), path TEXT NOT NULL, updated_at REAL NOT NULL, PRIMARY KEY(project_id, path));
         CREATE TABLE IF NOT EXISTS hidden_projects(project_id TEXT PRIMARY KEY REFERENCES projects(id));
@@ -675,11 +675,15 @@ impl Store {
                     updated_at = CASE WHEN session_activity.has_activity = 0 THEN excluded.updated_at ELSE session_activity.updated_at END,
                     state_seq = excluded.state_seq,
                     meta_seq = CASE
-                        WHEN json_extract(OLD.data, '$.title') IS NOT json_extract(NEW.data, '$.title')
+                        WHEN OLD.project_id IS NOT NEW.project_id
+                          OR json_extract(OLD.data, '$.title') IS NOT json_extract(NEW.data, '$.title')
                           OR json_extract(OLD.data, '$.custom_title') IS NOT json_extract(NEW.data, '$.custom_title')
                           OR json_extract(OLD.data, '$.model') IS NOT json_extract(NEW.data, '$.model')
                           OR json_extract(OLD.data, '$.effort') IS NOT json_extract(NEW.data, '$.effort')
                           OR json_extract(OLD.data, '$.permission_mode') IS NOT json_extract(NEW.data, '$.permission_mode')
+                          OR json_extract(OLD.data, '$.pinned_at') IS NOT json_extract(NEW.data, '$.pinned_at')
+                          OR json_extract(OLD.data, '$.archived') IS NOT json_extract(NEW.data, '$.archived')
+                          OR json_extract(OLD.data, '$.parent_session_id') IS NOT json_extract(NEW.data, '$.parent_session_id')
                         THEN excluded.state_seq
                         ELSE session_activity.meta_seq
                     END;
@@ -1152,6 +1156,13 @@ impl Store {
     }
 
     pub fn run_deferred_snapshot_gc(&self, cutoff: std::time::SystemTime) -> Result<()> {
+        struct FinishGuard;
+        impl Drop for FinishGuard {
+            fn drop(&mut self) {
+                crate::snapshot_storage::finish_startup_gc_window();
+            }
+        }
+        let _finish = FinishGuard;
         self.collect_snapshot_garbage(Some(cutoff))
     }
     /// One-time upgrade for rows written before `title_requested` existed. A
@@ -2888,8 +2899,11 @@ impl Store {
                     if !is_older {
                         continue;
                     }
+                    let _ =
+                        crate::snapshot_storage::remove_unreferenced_if_unused(&entry.path(), key);
+                } else {
+                    let _ = std::fs::remove_file(entry.path());
                 }
-                let _ = std::fs::remove_file(entry.path());
             }
         }
         Ok(())
@@ -7906,6 +7920,117 @@ mod legacy_snapshot_compatibility {
                 .active_background_tasks(&session.id)
                 .unwrap()
                 .is_empty()
+        );
+    }
+
+    #[test]
+    fn synchronous_full_and_deferred_gc_and_sync_pin_unarchive_upserts() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("state.sqlite");
+        let store = Store::open(&db_path).unwrap();
+
+        // 1. PRAGMA synchronous must remain FULL (2) so admissions and undo records survive power loss.
+        let sync_mode: i64 = store
+            .db
+            .query_row("PRAGMA synchronous", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(sync_mode, 2, "SQLite synchronous pragma must be FULL (2)");
+
+        // 2. Pinning and unarchiving must advance meta_seq and emit full upserts so other clients
+        // never miss sessions that were previously absent from their pinned/active lists.
+        let project_dir = dir.path().join("proj");
+        std::fs::create_dir(&project_dir).unwrap();
+        let project = store.add_project(&project_dir).unwrap();
+        let session = store
+            .create_session(project.id.clone(), "claude".into())
+            .unwrap();
+        let latte_work_protocol::Response::SessionStates {
+            state_seq: seq_created,
+            ..
+        } = store.sync_session_states("srv-test", 0, 0).unwrap()
+        else {
+            panic!("expected initial session_states");
+        };
+
+        store.pin_session(&session.id, true).unwrap();
+        let latte_work_protocol::Response::SessionStates {
+            state_seq: seq_pinned,
+            patches: pin_patches,
+            upserts: pin_upserts,
+            ..
+        } = store
+            .sync_session_states("srv-test", seq_created, 0)
+            .unwrap()
+        else {
+            panic!("expected pin session_states");
+        };
+        assert!(pin_patches.is_empty());
+        assert_eq!(pin_upserts.len(), 1);
+        assert!(pin_upserts[0].session.pinned_at.is_some());
+
+        store.archive_session(&session.id, true).unwrap();
+        let latte_work_protocol::Response::SessionStates {
+            state_seq: seq_archived,
+            upserts: arch_upserts,
+            ..
+        } = store
+            .sync_session_states("srv-test", seq_pinned, 0)
+            .unwrap()
+        else {
+            panic!("expected archive session_states");
+        };
+        assert_eq!(arch_upserts.len(), 1);
+        assert!(arch_upserts[0].session.archived);
+
+        store.archive_session(&session.id, false).unwrap();
+        let latte_work_protocol::Response::SessionStates {
+            patches: unarch_patches,
+            upserts: unarch_upserts,
+            ..
+        } = store
+            .sync_session_states("srv-test", seq_archived, 0)
+            .unwrap()
+        else {
+            panic!("expected unarchive session_states");
+        };
+        assert!(unarch_patches.is_empty());
+        assert_eq!(unarch_upserts.len(), 1);
+        assert!(!unarch_upserts[0].session.archived);
+
+        // 3. Deferred background GC must never remove an older orphan object that a concurrent
+        // capture already reused via existing_object() before committing SQLite references.
+        let reused_obj =
+            crate::snapshot_storage::save_bytes(&store.snapshot_dir, b"reused-orphan").unwrap();
+        let stale_obj =
+            crate::snapshot_storage::save_bytes(&store.snapshot_dir, b"stale-orphan").unwrap();
+        let old_time = std::time::SystemTime::now() - std::time::Duration::from_secs(300);
+        for obj in [&reused_obj, &stale_obj] {
+            let p = obj.path().unwrap();
+            std::fs::OpenOptions::new()
+                .write(true)
+                .open(&p)
+                .unwrap()
+                .set_modified(old_time)
+                .unwrap();
+        }
+        crate::snapshot_storage::begin_startup_gc_window();
+        assert!(
+            crate::snapshot_storage::existing_object(
+                &store.snapshot_dir,
+                reused_obj.key(),
+                b"reused-orphan".len() as u64,
+            )
+            .is_some()
+        );
+        let cutoff = std::time::SystemTime::now() - std::time::Duration::from_secs(60);
+        store.run_deferred_snapshot_gc(cutoff).unwrap();
+        assert!(
+            reused_obj.path().is_ok(),
+            "reused orphan object must survive deferred background GC"
+        );
+        assert!(
+            stale_obj.path().is_err(),
+            "unreferenced stale orphan object must be collected"
         );
     }
 }

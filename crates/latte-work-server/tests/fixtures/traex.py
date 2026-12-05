@@ -394,7 +394,7 @@ for line in sys.stdin:
             steer_turn = turn
             complete()
             def finish_steer(req_id=value['id'], steer_turn=steer_turn, kind=extra):
-                deadline = time.monotonic() + 10
+                deadline = time.monotonic() + 25
                 while not pathlib.Path('traex-release-steer').exists() and time.monotonic() < deadline:
                     time.sleep(.02)
                 if kind == 'complete-then-reject-steer':

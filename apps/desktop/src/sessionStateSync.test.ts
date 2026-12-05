@@ -98,4 +98,52 @@ describe("sessionStateSync incremental reducers", () => {
       ["s1", 2500],
     ]);
   });
+
+  it("inserts previously unseen pinned and unarchived sessions delivered as upserts", () => {
+    const existing = makeSession({ id: "s1", status: "completed" });
+    const pinUpsertFrame: Extract<Response, { kind: "session_states" }> = {
+      kind: "session_states",
+      server_id: "srv-1",
+      state_seq: 20,
+      runtime_seq: 1,
+      reset: false,
+      patches: [],
+      upserts: [
+        {
+          session: makeSession({
+            id: "s-other-client-pin",
+            project_id: "p1",
+            title: "Pinned from another client",
+            status: "completed",
+            pinned_at: 5000,
+            archived: false,
+          }),
+          updated_at: 4000,
+          last_event_seq: 5,
+        },
+      ],
+    };
+
+    const pinned = applyStatesToPinnedSessions([], pinUpsertFrame);
+    expect(pinned.map((s) => s.id)).toEqual(["s-other-client-pin"]);
+
+    const projectSessions = applyStatesToProjectSessions(
+      [existing],
+      "p1",
+      pinUpsertFrame,
+    );
+    expect(projectSessions.map((s) => s.id)).toEqual([
+      "s-other-client-pin",
+      "s1",
+    ]);
+
+    const recent = applyStatesToRecentSessions(
+      [{ session: existing, updated_at: 1000 }],
+      pinUpsertFrame,
+    );
+    expect(recent.map((r) => r.session.id)).toEqual([
+      "s-other-client-pin",
+      "s1",
+    ]);
+  });
 });

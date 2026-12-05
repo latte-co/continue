@@ -16,6 +16,7 @@ use tokio_util::codec::{FramedRead, LinesCodec};
 pub struct Lifecycle {
     build_id: String,
     pub draining: RwLock<bool>,
+    pub drain_wake: Notify,
     owners: std::sync::Mutex<std::collections::HashMap<Resource, Ownership>>,
     pub shutdown: Notify,
 }
@@ -141,6 +142,7 @@ impl Lifecycle {
         Ok(Self {
             build_id: executable_id()?,
             draining: RwLock::new(false),
+            drain_wake: Notify::new(),
             owners: std::sync::Mutex::new(std::collections::HashMap::new()),
             shutdown: Notify::new(),
         })
@@ -426,6 +428,7 @@ async fn handle_inner(
             if server_id != service.server_id {
                 bail!("后台实例已变化，请重新连接");
             }
+            service.lifecycle.drain_wake.notify_waiters();
             let mut draining =
                 tokio::time::timeout(Duration::from_secs(2), service.lifecycle.draining.write())
                     .await
@@ -460,6 +463,7 @@ async fn handle_inner(
                 );
             }
             *draining = true;
+            service.lifecycle.drain_wake.notify_waiters();
             Ok(Response::UpgradeReady)
         }
     }
@@ -482,6 +486,7 @@ async fn close_owned(service: &Service, owner_id: &str, resources: Vec<Resource>
     let reservations = {
         // Wait out admitted requests, then fence only the resources being
         // closed. Slow native shutdown must leave Hello and other chats usable.
+        service.lifecycle.drain_wake.notify_waiters();
         let admission =
             tokio::time::timeout(Duration::from_secs(2), service.lifecycle.draining.write())
                 .await

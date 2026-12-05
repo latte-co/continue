@@ -186,8 +186,17 @@ async fn connect_host(
         .lock()
         .await
         .insert(host.id.clone(), host.clone());
+    let mux_template = client.try_clone_multiplexed();
     let client = Arc::new(Mutex::new(client));
-    state.request_channels.lock().await.remove(&host.id);
+    let channels = Arc::new(request_channels::Channels::new_with_mux(
+        client.clone(),
+        mux_template,
+    ));
+    state
+        .request_channels
+        .lock()
+        .await
+        .insert(host.id.clone(), channels);
     state
         .clients
         .lock()
@@ -255,7 +264,7 @@ async fn connect_host(
             return;
         }
         let client = match control {
-            Ok(client) => client,
+            Ok(resolved) => resolved.client,
             Err(_) => return,
         };
         for key in sessions {
@@ -445,14 +454,22 @@ async fn local_client(
     if let Some(client) = state.clients.lock().await.get("local").cloned() {
         return Ok(client);
     }
-    let client = Arc::new(Mutex::new(connect_local(app).await?));
-    Ok(state
-        .clients
-        .lock()
-        .await
-        .entry("local".into())
-        .or_insert(client)
-        .clone())
+    let connected = connect_local(app).await?;
+    let mux_template = connected.try_clone_multiplexed();
+    let client = Arc::new(Mutex::new(connected));
+    let mut clients = state.clients.lock().await;
+    if let Some(existing) = clients.get("local").cloned() {
+        return Ok(existing);
+    }
+    state.request_channels.lock().await.insert(
+        "local".into(),
+        Arc::new(request_channels::Channels::new_with_mux(
+            client.clone(),
+            mux_template,
+        )),
+    );
+    clients.insert("local".into(), client.clone());
+    Ok(client)
 }
 async fn claim_resource(
     state: &Connections,
@@ -480,6 +497,11 @@ async fn claim_resource(
         .await
         .map_err(|e| format!("{e:#}"))
 }
+struct ResolvedRequestClient {
+    channels: Arc<request_channels::Channels<Client>>,
+    client: Arc<Mutex<Client>>,
+    uses_shared_mux: bool,
+}
 // Extra lanes connect to the existing daemon only. They do not initialize projects,
 // restore sessions or upgrade a local daemon, and survive ordinary navigation.
 async fn request_client(
@@ -488,7 +510,7 @@ async fn request_client(
     host_id: &str,
     primary: Arc<Mutex<Client>>,
     lane: request_channels::Lane,
-) -> Result<Arc<Mutex<Client>>, String> {
+) -> Result<ResolvedRequestClient, String> {
     if !state
         .clients
         .lock()
@@ -506,23 +528,35 @@ async fn request_client(
         {
             hosts.insert(
                 host_id.to_owned(),
-                Arc::new(request_channels::Channels::new(primary.clone())),
+                Arc::new(request_channels::Channels::new_with_mux(
+                    primary.clone(),
+                    None,
+                )),
             );
         }
         hosts.get(host_id).unwrap().clone()
     };
+    if let Some(template) = channels.multiplexed_template() {
+        // Clone a fresh multiplexed handle directly from the immutable template without
+        // acquiring `primary`'s mutex, so long-polls never block Send/Cancel/Read/Metadata.
+        let cloned = template
+            .try_clone_multiplexed()
+            .ok_or_else(|| "HOST_CONNECTION_LOST:连接已失效，请重新连接".to_owned())?;
+        return Ok(ResolvedRequestClient {
+            channels,
+            client: Arc::new(Mutex::new(cloned)),
+            uses_shared_mux: true,
+        });
+    }
     let expected = state.server_ids.lock().await.get(host_id).cloned();
-    let mux_clone = primary.lock().await.try_clone_multiplexed();
     let client = channels
         .client(lane, || async {
-            if let Some(cloned) = mux_clone {
-                return Ok(cloned);
-            }
             let client = reconnect_for_cleanup(app, state, host_id).await?;
             if expected.as_deref() != Some(client.server_id()) {
                 tracing::warn!(
                     target: "latte_work_desktop::channels",
                     host_id = host_id,
+                    lane = lane.as_str(),
                     expected_server_id = ?expected,
                     observed_server_id = %client.server_id(),
                     "host server_id changed while initializing auxiliary lane"
@@ -541,7 +575,151 @@ async fn request_client(
     {
         return Err("HOST_CONNECTION_LOST:连接已更新，请重试".into());
     }
-    Ok(client)
+    Ok(ResolvedRequestClient {
+        channels,
+        client,
+        uses_shared_mux: false,
+    })
+}
+fn request_method_name(request: &Request) -> &'static str {
+    match request {
+        Request::Hello { .. } => "hello",
+        Request::Projects => "projects",
+        Request::AddProject { .. } => "add_project",
+        Request::RenameProject { .. } => "rename_project",
+        Request::UpdateProject { .. } => "update_project",
+        Request::RemoveProject { .. } => "remove_project",
+        Request::BrowseDirectories { .. } => "browse_directories",
+        Request::Sessions { .. } => "sessions",
+        Request::PinnedSessions => "pinned_sessions",
+        Request::RecentSessions { .. } => "recent_sessions",
+        Request::SyncSessionStates { .. } => "sync_session_states",
+        Request::CreateSession { .. } => "create_session",
+        Request::RenameSession { .. } => "rename_session",
+        Request::PinSession { .. } => "pin_session",
+        Request::MarkSessionUnread { .. } => "mark_session_unread",
+        Request::ArchiveSession { .. } => "archive_session",
+        Request::OpenSideChat { .. } => "open_side_chat",
+        Request::SideChats { .. } => "side_chats",
+        Request::SideChatHistory { .. } => "side_chat_history",
+        Request::ProjectAgentSessions { .. } => "project_agent_sessions",
+        Request::Sources { .. } => "sources",
+        Request::AgentCommands { .. } => "agent_commands",
+        Request::AgentPermissions { .. } => "agent_permissions",
+        Request::Skills { .. } => "skills",
+        Request::SkillDetail { .. } => "skill_detail",
+        Request::SetSkillState { .. } => "set_skill_state",
+        Request::InstallSkill { .. } => "install_skill",
+        Request::ImportSkillFiles { .. } => "import_skill_files",
+        Request::SkillInfo { .. } => "skill_info",
+        Request::Models { .. } => "models",
+        Request::Session { .. } => "session",
+        Request::OpenAgentSession { .. } => "open_agent_session",
+        Request::CloseAgentSession { .. } => "close_agent_session",
+        Request::ConfirmSideWritesEnded { .. } => "confirm_side_writes_ended",
+        Request::ConfirmAgentClosed { .. } => "confirm_agent_closed",
+        Request::Send { .. } => "send",
+        Request::SendQueued { .. } => "send_queued",
+        Request::MessageQueue { .. } => "message_queue",
+        Request::TakeQueuedMessage { .. } => "take_queued_message",
+        Request::DispatchQueuedMessage { .. } => "dispatch_queued_message",
+        Request::ReorderMessageQueue { .. } => "reorder_message_queue",
+        Request::EditQueuedMessage { .. } => "edit_queued_message",
+        Request::CancelQueuedMessage { .. } => "cancel_queued_message",
+        Request::ClearMessageQueue { .. } => "clear_message_queue",
+        Request::ResumeMessageQueue { .. } => "resume_message_queue",
+        Request::Approve { .. } => "approve",
+        Request::AnswerQuestion { .. } => "answer_question",
+        Request::Cancel { .. } => "cancel",
+        Request::Poll { .. } => "poll",
+        Request::PollSync { .. } => "poll_sync",
+        Request::History { .. } => "history",
+        Request::EventContent { .. } => "event_content",
+        Request::Subagents { .. } => "subagents",
+        Request::SubagentHistory { .. } => "subagent_history",
+        Request::SubagentTranscript { .. } => "subagent_transcript",
+        Request::Files { .. } => "files",
+        Request::BeginAttachment { .. } => "begin_attachment",
+        Request::AttachmentChunk { .. } => "attachment_chunk",
+        Request::AttachmentChunkBase64 { .. } => "attachment_chunk_base64",
+        Request::FinishAttachment { .. } => "finish_attachment",
+        Request::AbortAttachment { .. } => "abort_attachment",
+        Request::ResolveReference { .. } => "resolve_reference",
+        Request::ReferenceAccess { .. } => "reference_access",
+        Request::RevokeReferenceAccess { .. } => "revoke_reference_access",
+        Request::ReadFile { .. } => "read_file",
+        Request::Changes { .. } => "changes",
+        Request::ChangeSummary { .. } => "change_summary",
+        Request::LastTurnChanges { .. } => "last_turn_changes",
+        Request::TurnChangeSummary { .. } => "turn_change_summary",
+        Request::TaskChangeDiff { .. } => "task_change_diff",
+        Request::TurnChangeDiff { .. } => "turn_change_diff",
+        Request::PreviewChange { .. } => "preview_change",
+        Request::PreviewSource { .. } => "preview_source",
+        Request::PreviewMessageImage { .. } => "preview_message_image",
+        Request::UndoTurnChanges { .. } => "undo_turn_changes",
+        Request::ChangeDiff { .. } => "change_diff",
+        Request::Diff { .. } => "diff",
+        Request::GitRepositories { .. } => "git_repositories",
+        Request::GitInfo { .. } => "git_info",
+        Request::GitCommits { .. } => "git_commits",
+        Request::GitReview { .. } => "git_review",
+        Request::GitReviewDiff { .. } => "git_review_diff",
+        Request::ComposerPrediction { .. } => "composer_prediction",
+        Request::Terminals { .. } => "terminals",
+        Request::CreateTerminal { .. } => "create_terminal",
+        Request::WriteTerminal { .. } => "write_terminal",
+        Request::ResizeTerminal { .. } => "resize_terminal",
+        Request::ReadTerminal { .. } => "read_terminal",
+        Request::CloseTerminal { .. } => "close_terminal",
+        Request::Providers
+        | Request::SaveProvider { .. }
+        | Request::DeleteProvider { .. }
+        | Request::BindAgentProvider { .. }
+        | Request::ProvidersForHost { .. }
+        | Request::BindHostAgentProvider { .. }
+        | Request::ForgetHostProviders { .. }
+        | Request::ExportHostAgentProvider { .. }
+        | Request::SyncAgentProvider { .. }
+        | Request::ModelsForProvider { .. } => "provider",
+    }
+}
+async fn format_rpc_failure(
+    host_id: &str,
+    method: &'static str,
+    lane: request_channels::Lane,
+    resolved: &ResolvedRequestClient,
+    elapsed_ms: u64,
+    error: anyhow::Error,
+) -> String {
+    let detail = format!("{error:#}");
+    let broken = resolved.client.lock().await.is_broken();
+    // On legacy sequential servers, breaking an auxiliary lane (Metadata/Control/Sync)
+    // evicts only that lane for lazy reconnect + server_id verification instead of
+    // marking the entire host offline while the primary Read lane stays healthy.
+    let evicted_aux_lane =
+        if broken && !resolved.uses_shared_mux && lane != request_channels::Lane::Read {
+            resolved.channels.evict_lane(lane, &resolved.client).await
+        } else {
+            false
+        };
+    let host_lost = broken && (resolved.uses_shared_mux || lane == request_channels::Lane::Read);
+    tracing::error!(
+        target: "latte_work_desktop::rpc",
+        host_id = host_id,
+        rpc_method = method,
+        lane = lane.as_str(),
+        elapsed_ms = elapsed_ms,
+        broken = broken,
+        evicted_aux_lane = evicted_aux_lane,
+        host_lost = host_lost,
+        "host_request failed: {detail}"
+    );
+    if host_lost {
+        format!("HOST_CONNECTION_LOST:{detail}")
+    } else {
+        detail
+    }
 }
 #[derive(Serialize)]
 #[serde(untagged)]
@@ -638,6 +816,9 @@ async fn host_request(
     ) {
         return Err("Provider 配置由 App 管理，请使用 App 设置入口".into());
     }
+    let rpc_started = std::time::Instant::now();
+    let rpc_method = request_method_name(&request);
+    let lane = request_channels::lane(&request);
     let client = state
         .clients
         .lock()
@@ -646,14 +827,8 @@ async fn host_request(
         .cloned()
         .ok_or("HOST_CONNECTION_LOST:Host 未连接")?;
     let primary = client.clone();
-    let client = request_client(
-        &app,
-        &state,
-        &host_id,
-        client,
-        request_channels::lane(&request),
-    )
-    .await?;
+    let resolved = request_client(&app, &state, &host_id, client, lane).await?;
+    let client = resolved.client.clone();
     let _agents = if matches!(
         request,
         Request::Send { .. }
@@ -792,19 +967,15 @@ async fn host_request(
         let raw = match raw_result {
             Ok(raw) => raw,
             Err(error) => {
-                let detail = format!("{error:#}");
-                let broken = client.lock().await.is_broken();
-                tracing::error!(
-                    target: "latte_work_desktop::rpc",
-                    host_id = %host_id,
-                    broken = broken,
-                    "host_request failed: {detail}"
-                );
-                return Err(if broken {
-                    format!("HOST_CONNECTION_LOST:{detail}")
-                } else {
-                    detail
-                });
+                return Err(format_rpc_failure(
+                    &host_id,
+                    rpc_method,
+                    lane,
+                    &resolved,
+                    rpc_started.elapsed().as_millis() as u64,
+                    error,
+                )
+                .await);
             }
         };
         if !state
@@ -881,19 +1052,15 @@ async fn host_request(
     let response = match response {
         Ok(response) => response,
         Err(error) => {
-            let detail = format!("{error:#}");
-            let broken = client.lock().await.is_broken();
-            tracing::error!(
-                target: "latte_work_desktop::rpc",
-                host_id = %host_id,
-                broken = broken,
-                "host_request failed: {detail}"
-            );
-            return Err(if broken {
-                format!("HOST_CONNECTION_LOST:{detail}")
-            } else {
-                detail
-            });
+            return Err(format_rpc_failure(
+                &host_id,
+                rpc_method,
+                lane,
+                &resolved,
+                rpc_started.elapsed().as_millis() as u64,
+                error,
+            )
+            .await);
         }
     };
     if !state

@@ -179,15 +179,95 @@ const fn libc_o_nofollow() -> i32 {
     0
 }
 
+const ASYNC_LOG_QUEUE_CAPACITY: usize = 1024;
+const ASYNC_LOG_FLUSH_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(500);
+
 struct InnerWriter {
     file: File,
     current_bytes: u64,
 }
 
-/// Thread-safe size-rotating file sink with a strict ceiling on total retained bytes.
+enum LogCommand {
+    Line { bytes: Vec<u8>, flush_now: bool },
+    Flush(std::sync::mpsc::SyncSender<()>),
+    Shutdown,
+}
+
+/// Thread-safe size-rotating file sink with a strict ceiling on total retained bytes
+/// and a bounded non-blocking background writer queue so callers never stall on disk I/O.
 pub struct RotatingWriter {
     config: LogConfig,
-    inner: Mutex<InnerWriter>,
+    tx: Mutex<Option<std::sync::mpsc::SyncSender<LogCommand>>>,
+    worker: Mutex<Option<std::thread::JoinHandle<()>>>,
+    dropped: Arc<AtomicU64>,
+}
+
+fn archive_path_for(config: &LogConfig, index: usize) -> PathBuf {
+    if index == 0 {
+        config.dir.join(&config.file_name)
+    } else {
+        config.dir.join(format!("{}.{index}", config.file_name))
+    }
+}
+
+fn rotate_inner(config: &LogConfig, state: &mut InnerWriter) -> Result<()> {
+    let _ = state.file.flush();
+    if config.max_files == 1 {
+        state.file.set_len(0)?;
+        state.file.seek(SeekFrom::Start(0))?;
+        state.current_bytes = 0;
+        return Ok(());
+    }
+    let oldest = archive_path_for(config, config.max_files - 1);
+    if oldest.symlink_metadata().is_ok() {
+        let _ = std::fs::remove_file(&oldest);
+    }
+    for idx in (1..config.max_files - 1).rev() {
+        let from = archive_path_for(config, idx);
+        let to = archive_path_for(config, idx + 1);
+        if from.symlink_metadata().is_ok() {
+            ensure_not_symlink(&from)?;
+            ensure_not_symlink(&to)?;
+            let _ = std::fs::rename(&from, &to);
+        }
+    }
+    let active = archive_path_for(config, 0);
+    let first_archive = archive_path_for(config, 1);
+    ensure_not_symlink(&active)?;
+    ensure_not_symlink(&first_archive)?;
+    if active.symlink_metadata().is_ok() {
+        std::fs::rename(&active, &first_archive)?;
+    }
+    let (fresh, len) = open_private_append(&active, true)?;
+    state.file = fresh;
+    state.current_bytes = len;
+    Ok(())
+}
+
+fn write_line_inner(
+    config: &LogConfig,
+    state: &mut InnerWriter,
+    line: &[u8],
+    flush_now: bool,
+) -> Result<()> {
+    let incoming = line.len() as u64;
+    if (state.current_bytes >= config.max_file_bytes)
+        || (state.current_bytes > 0
+            && state.current_bytes.saturating_add(incoming) > config.max_file_bytes)
+    {
+        rotate_inner(config, state)?;
+    }
+    if !line.is_empty() {
+        state.file.write_all(line)?;
+        state.current_bytes = state.current_bytes.saturating_add(incoming);
+        if flush_now {
+            let _ = state.file.flush();
+        }
+        if config.mirror_stderr {
+            let _ = std::io::stderr().write_all(line);
+        }
+    }
+    Ok(())
 }
 
 impl RotatingWriter {
@@ -210,93 +290,117 @@ impl RotatingWriter {
         sweep_excess_archives(&config.dir, &config.file_name, config.max_files);
         let active = config.dir.join(&config.file_name);
         let (file, current_bytes) = open_private_append(&active, false)?;
-        let writer = Self {
+        let mut inner = InnerWriter {
+            file,
+            current_bytes,
+        };
+        if current_bytes >= config.max_file_bytes {
+            let _ = write_line_inner(&config, &mut inner, &[], false);
+        }
+
+        let (tx, rx) = std::sync::mpsc::sync_channel::<LogCommand>(ASYNC_LOG_QUEUE_CAPACITY);
+        let dropped = Arc::new(AtomicU64::new(0));
+        let worker_dropped = Arc::clone(&dropped);
+        let worker_config = config.clone();
+        let worker = std::thread::Builder::new()
+            .name(format!("latte-log-{}", config.file_name))
+            .spawn(move || {
+                while let Ok(cmd) = rx.recv() {
+                    let missed = worker_dropped.swap(0, Ordering::Relaxed);
+                    if missed > 0 {
+                        let ts = Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true);
+                        if let Ok(mut notice) = serde_json::to_vec(&json!({
+                            "ts": ts,
+                            "level": "WARN",
+                            "target": "latte_work_log::queue",
+                            "dropped_entries": missed,
+                            "message": "dropped log entries while async writer queue was saturated"
+                        })) {
+                            notice.push(b'\n');
+                            let _ = write_line_inner(&worker_config, &mut inner, &notice, false);
+                        }
+                    }
+                    match cmd {
+                        LogCommand::Line { bytes, flush_now } => {
+                            let _ = write_line_inner(&worker_config, &mut inner, &bytes, flush_now);
+                        }
+                        LogCommand::Flush(ack) => {
+                            let _ = inner.file.flush();
+                            let _ = ack.send(());
+                        }
+                        LogCommand::Shutdown => {
+                            let _ = inner.file.flush();
+                            break;
+                        }
+                    }
+                }
+                let _ = inner.file.flush();
+            })
+            .context("failed to spawn async log writer thread")?;
+
+        Ok(Self {
             config,
-            inner: Mutex::new(InnerWriter {
-                file,
-                current_bytes,
-            }),
-        };
-        if current_bytes >= writer.config.max_file_bytes {
-            writer.write_line(&[], false)?;
-        }
-        Ok(writer)
+            tx: Mutex::new(Some(tx)),
+            worker: Mutex::new(Some(worker)),
+            dropped,
+        })
     }
 
-    fn archive_path(&self, index: usize) -> PathBuf {
-        if index == 0 {
-            self.config.dir.join(&self.config.file_name)
+    /// Enqueue a serialized log line without blocking the caller; drops and counts on saturation.
+    pub fn try_enqueue(&self, bytes: Vec<u8>, flush_now: bool) {
+        let sender = match self.tx.lock() {
+            Ok(g) => g.clone(),
+            Err(p) => p.into_inner().clone(),
+        };
+        if let Some(tx) = sender {
+            if tx.try_send(LogCommand::Line { bytes, flush_now }).is_err() {
+                self.dropped.fetch_add(1, Ordering::Relaxed);
+            }
         } else {
-            self.config
-                .dir
-                .join(format!("{}.{index}", self.config.file_name))
+            self.dropped.fetch_add(1, Ordering::Relaxed);
         }
     }
 
-    fn rotate_locked(&self, state: &mut InnerWriter) -> Result<()> {
-        let _ = state.file.flush();
-        if self.config.max_files == 1 {
-            state.file.set_len(0)?;
-            state.file.seek(SeekFrom::Start(0))?;
-            state.current_bytes = 0;
-            return Ok(());
-        }
-        let oldest = self.archive_path(self.config.max_files - 1);
-        if oldest.symlink_metadata().is_ok() {
-            let _ = std::fs::remove_file(&oldest);
-        }
-        for idx in (1..self.config.max_files - 1).rev() {
-            let from = self.archive_path(idx);
-            let to = self.archive_path(idx + 1);
-            if from.symlink_metadata().is_ok() {
-                ensure_not_symlink(&from)?;
-                ensure_not_symlink(&to)?;
-                let _ = std::fs::rename(&from, &to);
-            }
-        }
-        let active = self.archive_path(0);
-        let first_archive = self.archive_path(1);
-        ensure_not_symlink(&active)?;
-        ensure_not_symlink(&first_archive)?;
-        if active.symlink_metadata().is_ok() {
-            std::fs::rename(&active, &first_archive)?;
-        }
-        let (fresh, len) = open_private_append(&active, true)?;
-        state.file = fresh;
-        state.current_bytes = len;
-        Ok(())
+    /// Total log entries dropped while the bounded queue was saturated since the last drain notice.
+    pub fn dropped_count(&self) -> u64 {
+        self.dropped.load(Ordering::Relaxed)
     }
 
-    /// Write a single serialized log line (including trailing `\n`), rotating beforehand if needed.
+    /// Write a single serialized log line (including trailing `\n`), flushing within a bounded wait.
     pub fn write_line(&self, line: &[u8], flush_now: bool) -> Result<()> {
-        let mut guard = match self.inner.lock() {
-            Ok(g) => g,
-            Err(poisoned) => poisoned.into_inner(),
-        };
-        let incoming = line.len() as u64;
-        if (guard.current_bytes >= self.config.max_file_bytes)
-            || (guard.current_bytes > 0
-                && guard.current_bytes.saturating_add(incoming) > self.config.max_file_bytes)
-        {
-            self.rotate_locked(&mut guard)?;
-        }
-        if !line.is_empty() {
-            guard.file.write_all(line)?;
-            guard.current_bytes = guard.current_bytes.saturating_add(incoming);
-            if flush_now {
-                let _ = guard.file.flush();
-            }
-            if self.config.mirror_stderr {
-                let _ = std::io::stderr().write_all(line);
-            }
+        self.try_enqueue(line.to_vec(), flush_now);
+        if flush_now {
+            self.flush();
         }
         Ok(())
     }
 
-    /// Flush buffered log output to the OS immediately.
+    /// Flush queued log output to the OS within a bounded timeout (never blocks indefinitely).
     pub fn flush(&self) {
-        if let Ok(mut guard) = self.inner.lock() {
-            let _ = guard.file.flush();
+        let sender = match self.tx.lock() {
+            Ok(g) => g.clone(),
+            Err(p) => p.into_inner().clone(),
+        };
+        if let Some(tx) = sender {
+            let (ack_tx, ack_rx) = std::sync::mpsc::sync_channel::<()>(1);
+            if tx.try_send(LogCommand::Flush(ack_tx)).is_ok() {
+                let _ = ack_rx.recv_timeout(ASYNC_LOG_FLUSH_TIMEOUT);
+            }
+        }
+    }
+}
+
+impl Drop for RotatingWriter {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.tx.lock()
+            && let Some(tx) = guard.take()
+        {
+            let _ = tx.try_send(LogCommand::Shutdown);
+        }
+        if let Ok(mut guard) = self.worker.lock()
+            && let Some(handle) = guard.take()
+        {
+            let _ = handle.join();
         }
     }
 }
@@ -540,7 +644,7 @@ impl Subscriber for BoundedSubscriber {
         }
         let flush_now = *event.metadata().level() <= Level::WARN;
         let bytes = self.serialize_event(event);
-        let _ = self.writer.write_line(&bytes, flush_now);
+        self.writer.try_enqueue(bytes, flush_now);
     }
 
     fn enter(&self, span: &Id) {
@@ -563,6 +667,12 @@ impl Subscriber for BoundedSubscriber {
             spans.remove(&id.into_u64());
         }
         true
+    }
+}
+
+impl Drop for BoundedSubscriber {
+    fn drop(&mut self) {
+        self.writer.flush();
     }
 }
 

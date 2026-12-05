@@ -1058,7 +1058,7 @@ type Outcome = (Status, Option<String>);
 #[derive(Default)]
 struct TurnState {
     ready: bool,
-    redactor: Option<crate::redaction::Redactor>,
+    redactor: Option<Arc<crate::redaction::Redactor>>,
     text_tails: HashMap<String, String>,
     pending_main_events: Vec<EventKind>,
     pending: HashMap<
@@ -1071,14 +1071,20 @@ struct TurnState {
     >,
 }
 impl TurnState {
-    fn flush_main_events(&mut self, database: &Database, session_id: &str) -> Result<()> {
+    async fn flush_main_events(&mut self, database: &Database, session_id: &str) -> Result<()> {
         if self.pending_main_events.is_empty() {
             return Ok(());
         }
         let batch = std::mem::take(&mut self.pending_main_events);
-        db(database, |s| s.events_batch(session_id, batch))
+        let sid = session_id.to_owned();
+        db_async(database, move |s| s.events_batch(&sid, batch)).await
     }
-    fn flush_text(&mut self, database: &Database, session_id: &str, channel: &str) -> Result<()> {
+    async fn flush_text(
+        &mut self,
+        database: &Database,
+        session_id: &str,
+        channel: &str,
+    ) -> Result<()> {
         // An unfinished prefix is never written in clear, including on an
         // explicit content boundary. It cannot be reconstructed after replay.
         if self.text_tails.remove(channel).is_some() {
@@ -1089,11 +1095,12 @@ impl TurnState {
                 EventKind::Text {
                     text: "[redacted]".into(),
                 },
-            )?;
+            )
+            .await?;
         }
         Ok(())
     }
-    fn store_event(
+    async fn store_event(
         &mut self,
         database: &Database,
         session_id: &str,
@@ -1103,13 +1110,15 @@ impl TurnState {
         if channel.is_empty() {
             self.pending_main_events.push(event);
             if self.pending_main_events.len() >= 64 {
-                self.flush_main_events(database, session_id)?;
+                self.flush_main_events(database, session_id).await?;
             }
             return Ok(());
         }
-        db(database, |s| s.subagent_event(session_id, channel, event))
+        let sid = session_id.to_owned();
+        let chan = channel.to_owned();
+        db_async(database, move |s| s.subagent_event(&sid, &chan, event)).await
     }
-    fn event(
+    async fn event(
         &mut self,
         database: &Database,
         session_id: &str,
@@ -1133,19 +1142,25 @@ impl TurnState {
                 }
             }
             if !text.is_empty() {
-                self.store_event(database, session_id, channel, EventKind::Text { text })?;
+                self.store_event(database, session_id, channel, EventKind::Text { text })
+                    .await?;
             }
         } else {
             if !matches!(event, EventKind::Progress { .. } | EventKind::Usage { .. }) {
-                self.flush_text(database, session_id, channel)?;
+                self.flush_text(database, session_id, channel).await?;
             }
-            let redactor = self.redactor.as_ref().expect("initialized");
+            let redactor = Arc::clone(self.redactor.as_ref().expect("initialized"));
             if channel.is_empty() {
-                self.store_event(database, session_id, channel, redactor.event(event))?;
+                let redacted = redactor.event(event);
+                self.store_event(database, session_id, channel, redacted)
+                    .await?;
             } else {
-                db(database, |s| {
-                    s.redacted_subagent_event(session_id, channel, event, redactor)
-                })?;
+                let sid = session_id.to_owned();
+                let chan = channel.to_owned();
+                db_async(database, move |s| {
+                    s.redacted_subagent_event(&sid, &chan, event, &redactor)
+                })
+                .await?;
             }
         }
         Ok(())
@@ -1158,37 +1173,43 @@ impl TurnState {
         session_id: &str,
         config: &LaunchConfig,
     ) -> Result<Option<Outcome>> {
-        self.redactor.get_or_insert_with(|| config.redactor());
+        self.redactor
+            .get_or_insert_with(|| Arc::new(config.redactor()));
         for action in actions {
             if !matches!(action, Action::Event(_)) {
-                self.flush_main_events(database, session_id)?;
+                self.flush_main_events(database, session_id).await?;
             }
             match action {
                 Action::NativeName(title) => {
-                    db(database, |s| {
-                        s.sync_live_native_title(session_id, &config.redact(&title))
-                    })?;
+                    let sid = session_id.to_owned();
+                    let redacted = config.redact(&title);
+                    db_async(database, move |s| s.sync_live_native_title(&sid, &redacted)).await?;
                 }
                 Action::GeneratedTitle {
                     native_session_id,
                     title,
                 } => {
-                    db(database, |s| {
-                        if s.session(session_id)?.native_id.as_deref() == Some(&native_session_id) {
-                            s.sync_native_title(session_id, &config.redact(&title), false)?;
+                    let sid = session_id.to_owned();
+                    let redacted = config.redact(&title);
+                    db_async(database, move |s| {
+                        if s.session(&sid)?.native_id.as_deref() == Some(&native_session_id) {
+                            s.sync_native_title(&sid, &redacted, false)?;
                         }
                         Ok(())
-                    })?;
+                    })
+                    .await?;
                 }
                 Action::TitleRequested => {
-                    db(database, |s| s.mark_title_requested(session_id))?;
+                    let sid = session_id.to_owned();
+                    db_async(database, move |s| s.mark_title_requested(&sid)).await?;
                 }
                 Action::SpawnTurn(_) => bail!("未处理的Agent进程启动"),
                 Action::TitleRenamed(_) => bail!("未处理的原生标题确认"),
                 Action::ApprovalReply { .. } => bail!("未处理的原生审批确认"),
                 Action::GenerateTitle { .. } => bail!("未处理的标题生成请求"),
                 Action::SourceUsed { id, name } => {
-                    db(database, |s| s.observe_tool(session_id, &id, &name))?
+                    let sid = session_id.to_owned();
+                    db_async(database, move |s| s.observe_tool(&sid, &id, &name)).await?
                 }
                 Action::Commands(_) => bail!("执行中的 Agent 返回了意外的命令目录"),
                 Action::Write(bytes) => write(input, &bytes).await?,
@@ -1206,45 +1227,59 @@ impl TurnState {
                 Action::Ready => self.ready = true,
                 Action::Interrupted => {}
                 Action::InputsConsumed(ids) => {
-                    db(database, |s| s.consume_forwarded(session_id, &ids))?
+                    let sid = session_id.to_owned();
+                    db_async(database, move |s| s.consume_forwarded(&sid, &ids)).await?
                 }
                 Action::InputRejected {
                     request_id,
                     message,
                 } => {
-                    db(database, |s| {
-                        s.reject_forwarded(session_id, &request_id, &config.redact(&message))
-                    })?;
+                    let sid = session_id.to_owned();
+                    let redacted = config.redact(&message);
+                    db_async(database, move |s| {
+                        s.reject_forwarded(&sid, &request_id, &redacted)
+                    })
+                    .await?;
                 }
-                Action::TurnStarted => db(database, |s| {
-                    if !s.session(session_id)?.status.active() {
-                        s.state(session_id, Status::Running, None)?;
-                    }
-                    Ok(())
-                })?,
-                Action::InheritSideChatTitleCredentials { source, target } => db(database, |s| {
-                    s.inherit_side_chat_title_credentials(session_id, &source, &target)
-                })?,
-                Action::NativeSession(id) => db(database, |s| {
-                    let mut current = s.session(session_id)?;
-                    s.remember_native_context(
-                        session_id,
-                        &id,
-                        config.fingerprint()?.as_deref(),
-                        &config.environment_fingerprint()?,
-                    )?;
-                    if let Some(provider) = &config.provider {
-                        s.remember_title_credential(session_id, &id, &provider.credential)?;
-                    }
-                    current.native_id = Some(id);
-                    s.save(&current)
-                })?,
+                Action::TurnStarted => {
+                    let sid = session_id.to_owned();
+                    db_async(database, move |s| {
+                        if !s.session(&sid)?.status.active() {
+                            s.state(&sid, Status::Running, None)?;
+                        }
+                        Ok(())
+                    })
+                    .await?
+                }
+                Action::InheritSideChatTitleCredentials { source, target } => {
+                    let sid = session_id.to_owned();
+                    db_async(database, move |s| {
+                        s.inherit_side_chat_title_credentials(&sid, &source, &target)
+                    })
+                    .await?
+                }
+                Action::NativeSession(id) => {
+                    let sid = session_id.to_owned();
+                    let fp = config.fingerprint()?;
+                    let env_fp = config.environment_fingerprint()?;
+                    let cred = config.provider.as_ref().map(|p| p.credential.clone());
+                    db_async(database, move |s| {
+                        let mut current = s.session(&sid)?;
+                        s.remember_native_context(&sid, &id, fp.as_deref(), &env_fp)?;
+                        if let Some(credential) = cred {
+                            s.remember_title_credential(&sid, &id, &credential)?;
+                        }
+                        current.native_id = Some(id);
+                        s.save(&current)
+                    })
+                    .await?
+                }
                 Action::Event(event) => {
                     if let EventKind::Subagent { update } = &event
                         && update.status.is_some_and(|status| !status.active())
                         && let Some(channel) = &update.tool_use_id
                     {
-                        self.flush_text(database, session_id, channel)?;
+                        self.flush_text(database, session_id, channel).await?;
                     }
                     let terminal_child = match &event {
                         EventKind::Subagent { update }
@@ -1254,11 +1289,11 @@ impl TurnState {
                         }
                         _ => None,
                     };
-                    self.event(database, session_id, "", event)?;
+                    self.event(database, session_id, "", event).await?;
                     // Capture a completed child's full native output before this
                     // process/redaction context can be replaced by a later turn.
                     if terminal_child.is_some() {
-                        self.flush_main_events(database, session_id)?;
+                        self.flush_main_events(database, session_id).await?;
                     }
                     if let Some(native_id) = terminal_child
                         && db(database, |d| Ok(d.session(session_id)?.agent == "claude"))?
@@ -1357,10 +1392,12 @@ impl TurnState {
                     update.title = update.title.map(|text| config.redact(&text));
                     update.command = update.command.map(|text| config.redact(&text));
                     update.summary = update.summary.map(|text| config.redact(&text));
-                    db(database, |s| s.update_background_task(session_id, update))?;
+                    let sid = session_id.to_owned();
+                    db_async(database, move |s| s.update_background_task(&sid, update)).await?;
                 }
                 Action::SubagentEvent { tool_use_id, event } => {
-                    self.event(database, session_id, &tool_use_id, event)?;
+                    self.event(database, session_id, &tool_use_id, event)
+                        .await?;
                 }
                 Action::Question {
                     id,
@@ -1368,25 +1405,25 @@ impl TurnState {
                     input,
                     questions,
                 } => {
-                    self.flush_text(database, session_id, "")?;
-                    self.flush_main_events(database, session_id)?;
+                    self.flush_text(database, session_id, "").await?;
+                    self.flush_main_events(database, session_id).await?;
                     if self.pending.len() >= 32 {
                         bail!("待处理交互数量超出限制");
                     }
                     let public_id = uuid::Uuid::new_v4().to_string();
                     self.pending
                         .insert(public_id.clone(), (id, input, Some(questions.clone())));
-                    db(database, |s| {
-                        s.event(
-                            session_id,
-                            config.redact_event(EventKind::Question {
-                                request_id: public_id,
-                                tool_use_id,
-                                questions,
-                            })?,
-                        )?;
-                        s.state(session_id, Status::Waiting, None)
+                    let redacted_event = config.redact_event(EventKind::Question {
+                        request_id: public_id,
+                        tool_use_id,
+                        questions,
                     })?;
+                    let sid = session_id.to_owned();
+                    db_async(database, move |s| {
+                        s.event(&sid, redacted_event)?;
+                        s.state(&sid, Status::Waiting, None)
+                    })
+                    .await?;
                 }
                 Action::Approval {
                     id,
@@ -1394,30 +1431,30 @@ impl TurnState {
                     tool,
                     input: original,
                 } => {
-                    self.flush_text(database, session_id, "")?;
-                    self.flush_main_events(database, session_id)?;
+                    self.flush_text(database, session_id, "").await?;
+                    self.flush_main_events(database, session_id).await?;
                     if self.pending.len() >= 32 {
                         bail!("待审批工具数量超出限制");
                     }
                     let public_id = uuid::Uuid::new_v4().to_string();
                     self.pending
                         .insert(public_id.clone(), (id, original.clone(), None));
-                    db(database, |s| {
-                        s.event(
-                            session_id,
-                            config.redact_event(EventKind::Approval {
-                                request_id: public_id,
-                                tool_use_id,
-                                tool,
-                                input: original,
-                            })?,
-                        )?;
-                        s.state(session_id, Status::Waiting, None)
+                    let redacted_event = config.redact_event(EventKind::Approval {
+                        request_id: public_id,
+                        tool_use_id,
+                        tool,
+                        input: original,
                     })?;
+                    let sid = session_id.to_owned();
+                    db_async(database, move |s| {
+                        s.event(&sid, redacted_event)?;
+                        s.state(&sid, Status::Waiting, None)
+                    })
+                    .await?;
                 }
                 Action::Finished { failed, message } => {
-                    self.flush_text(database, session_id, "")?;
-                    self.flush_main_events(database, session_id)?;
+                    self.flush_text(database, session_id, "").await?;
+                    self.flush_main_events(database, session_id).await?;
                     return Ok(Some((
                         if failed {
                             Status::Failed
@@ -1429,7 +1466,7 @@ impl TurnState {
                 }
             }
         }
-        self.flush_main_events(database, session_id)?;
+        self.flush_main_events(database, session_id).await?;
         Ok(None)
     }
 }
@@ -1944,7 +1981,7 @@ impl Process {
                         Ok(job) => job.wait().await,
                         Err(error) => Err(error),
                     };
-                    let _ = db(&database, |s| {
+                    let _ = db_async(&database, move |s| {
                         let session = s.session(&id)?;
                         if session.custom_title
                             || session.native_id.as_deref() != Some(&native_session_id)
@@ -1968,7 +2005,8 @@ impl Process {
                             }
                         }
                         Ok(())
-                    });
+                    })
+                    .await;
                 }));
             } else if let Action::TitleRenamed(result) = action {
                 if result.is_ok() {
@@ -2522,7 +2560,8 @@ async fn finish_turn(
                 .await?
             }
         };
-        db(database, |s| s.finish_turn(id, &turn))?;
+        let sid = id.to_owned();
+        db_async(database, move |s| s.finish_turn(&sid, &turn)).await?;
     }
     Ok(())
 }
@@ -3103,17 +3142,22 @@ async fn actor(
                         }
                     } else {
                         let result = if !forwarded.is_empty() {
-                            pause_result.and_then(|()| {
-                                db(&database, |d| {
-                                    if !d.queue_state(&session.id)?.0 {
-                                        d.pause_queue(
-                                            &session.id,
-                                            Some("当前执行已停止，队列已暂停"),
-                                        )?;
-                                    }
-                                    Ok(())
-                                })
-                            })
+                            match pause_result {
+                                Ok(()) => {
+                                    let sid = session.id.clone();
+                                    db_async(&database, move |d| {
+                                        if !d.queue_state(&sid)?.0 {
+                                            d.pause_queue(
+                                                &sid,
+                                                Some("当前执行已停止，队列已暂停"),
+                                            )?;
+                                        }
+                                        Ok(())
+                                    })
+                                    .await
+                                }
+                                Err(err) => Err(err),
+                            }
                         } else {
                             pause_result
                         };

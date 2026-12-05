@@ -727,7 +727,7 @@ impl Client {
             match result {
                 Ok(Ok(line)) => {
                     slot_guard.disarmed = true;
-                    if elapsed_ms >= 2_000 {
+                    if elapsed_ms >= 2_000 && method_tag != "sync_session_states" {
                         tracing::warn!(
                             target: "latte_work_client::rpc",
                             server_id = %self.server_id,

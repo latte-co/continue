@@ -3,10 +3,68 @@ use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use sha2::{Digest, Sha256};
 use std::{
+    collections::HashSet,
     io::{BufReader, BufWriter, Read, Write},
     path::{Path, PathBuf},
+    sync::{
+        Mutex, OnceLock, RwLock,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
+
+struct StartupGcGuard {
+    active: AtomicBool,
+    lock: RwLock<()>,
+    referenced: Mutex<HashSet<String>>,
+}
+
+fn startup_gc_guard() -> &'static StartupGcGuard {
+    static GUARD: OnceLock<StartupGcGuard> = OnceLock::new();
+    GUARD.get_or_init(|| StartupGcGuard {
+        active: AtomicBool::new(false),
+        lock: RwLock::new(()),
+        referenced: Mutex::new(HashSet::new()),
+    })
+}
+
+/// Begin tracking all snapshot objects created or reused while background startup GC runs.
+pub fn begin_startup_gc_window() {
+    let guard = startup_gc_guard();
+    let _exclusive = guard.lock.write().unwrap_or_else(|e| e.into_inner());
+    if let Ok(mut set) = guard.referenced.lock() {
+        set.clear();
+    }
+    guard.active.store(true, Ordering::Release);
+}
+
+/// End the startup GC tracking window and release its transient hash set.
+pub fn finish_startup_gc_window() {
+    let guard = startup_gc_guard();
+    let _exclusive = guard.lock.write().unwrap_or_else(|e| e.into_inner());
+    guard.active.store(false, Ordering::Release);
+    if let Ok(mut set) = guard.referenced.lock() {
+        set.clear();
+        set.shrink_to_fit();
+    }
+}
+
+/// Remove an unreferenced orphan object during deferred background GC only if no
+/// concurrent snapshot capture has created or reused that digest since startup.
+pub fn remove_unreferenced_if_unused(path: &Path, key: &str) -> bool {
+    let guard = startup_gc_guard();
+    let _exclusive = guard.lock.write().unwrap_or_else(|e| e.into_inner());
+    if guard.active.load(Ordering::Acquire)
+        && guard
+            .referenced
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(key)
+    {
+        return false;
+    }
+    std::fs::remove_file(path).is_ok()
+}
 
 pub const RECORD_LIMIT: usize = 256 * 1024;
 #[derive(Clone, Serialize, Deserialize)]
@@ -19,9 +77,6 @@ pub struct Object {
 impl Object {
     pub fn key(&self) -> &str {
         &self.key
-    }
-    pub fn size(&self) -> u64 {
-        self.size
     }
     pub fn attach(&mut self, root: &Path) {
         self.root = root.to_owned();
@@ -109,6 +164,23 @@ impl<W: Write> Write for HashedWriter<W> {
     }
 }
 pub fn existing_object(root: &Path, key: &str, size: u64) -> Option<Object> {
+    let guard = startup_gc_guard();
+    if guard.active.load(Ordering::Acquire) {
+        let _shared = guard.lock.read().unwrap_or_else(|e| e.into_inner());
+        let candidate = Object {
+            key: key.to_owned(),
+            size,
+            root: root.to_owned(),
+        };
+        let found = candidate.path().ok().map(|_| candidate);
+        if found.is_some()
+            && guard.active.load(Ordering::Acquire)
+            && let Ok(mut set) = guard.referenced.lock()
+        {
+            set.insert(key.to_owned());
+        }
+        return found;
+    }
     let candidate = Object {
         key: key.to_owned(),
         size,
@@ -129,8 +201,23 @@ fn publish_inner(
     size: u64,
     sync_parent_dir: bool,
 ) -> Result<(Object, bool)> {
-    if let Some(existing) = existing_object(root, &key, size) {
-        return Ok((existing, false));
+    let guard = startup_gc_guard();
+    let _shared = guard
+        .active
+        .load(Ordering::Acquire)
+        .then(|| guard.lock.read().unwrap_or_else(|e| e.into_inner()));
+    if guard.active.load(Ordering::Acquire)
+        && let Ok(mut set) = guard.referenced.lock()
+    {
+        set.insert(key.clone());
+    }
+    let candidate = Object {
+        key: key.clone(),
+        size,
+        root: root.to_owned(),
+    };
+    if candidate.path().is_ok() {
+        return Ok((candidate, false));
     }
     temp.as_file().sync_all()?;
     let mut inserted = false;
@@ -391,6 +478,23 @@ impl Contents {
             digest.update(&chunk[..n]);
         }
         Ok(count == self.len() && format!("{:x}", digest.finalize()) == self.digest())
+    }
+    pub fn stream_chunks(&self, mut f: impl FnMut(&[u8]) -> Result<()>) -> Result<()> {
+        match self {
+            Self::Legacy(bytes) => f(bytes),
+            Self::Object(o) => {
+                let mut input = CheckedReader::new(o)?;
+                let mut buf = [0u8; 64 * 1024];
+                loop {
+                    let n = input.read(&mut buf)?;
+                    if n == 0 {
+                        break;
+                    }
+                    f(&buf[..n])?;
+                }
+                input.finish()
+            }
+        }
     }
     pub fn write_to_file(&self, file: &mut std::fs::File) -> Result<()> {
         match self {
