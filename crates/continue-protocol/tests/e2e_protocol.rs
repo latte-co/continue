@@ -39,17 +39,88 @@ fn exported_typescript_protocol_matches_checked_in_ui_contract_without_leaking_l
         generated_exports, checked_in_exports,
         "exported TypeScript type declarations drifted; run `make types && make fmt`"
     );
+    // Derive the exact serialized wire method/kind tags from `lifecycle::{Request,Response}` so
+    // spelling matches the snake_case discriminated unions emitted into `protocol.ts`.
+    let lifecycle_requests = [
+        lifecycle::Request::ServerStatus,
+        lifecycle::Request::PrepareUpgrade {
+            server_id: "srv".into(),
+        },
+        lifecycle::Request::ClaimResources {
+            owner_id: "owner".into(),
+            resources: Vec::new(),
+        },
+        lifecycle::Request::AdoptResources {
+            server_id: "srv".into(),
+            previous_owner_id: "prev".into(),
+            owner_id: "owner".into(),
+            resources: Vec::new(),
+        },
+        lifecycle::Request::CloseOwnedResources {
+            server_id: "srv".into(),
+            owner_id: "owner".into(),
+            resources: Vec::new(),
+        },
+    ];
+    let lifecycle_responses = [
+        lifecycle::Response::ServerStatus {
+            server_id: "srv".into(),
+            build_id: "build".into(),
+            draining: false,
+        },
+        lifecycle::Response::UpgradeReady,
+        lifecycle::Response::ResourcesClaimed,
+        lifecycle::Response::ResourcesClosed,
+        lifecycle::Response::ResourcesAdopted {
+            resources: Vec::new(),
+        },
+    ];
+    let mut forbidden_wire_tags = Vec::new();
+    for req in &lifecycle_requests {
+        let value = serde_json::to_value(req).expect("serialize lifecycle request");
+        let method = value["method"]
+            .as_str()
+            .expect("lifecycle request has string `method` tag");
+        forbidden_wire_tags.push(format!("\"{method}\""));
+    }
+    for resp in &lifecycle_responses {
+        let value = serde_json::to_value(resp).expect("serialize lifecycle response");
+        let kind = value["kind"]
+            .as_str()
+            .expect("lifecycle response has string `kind` tag");
+        forbidden_wire_tags.push(format!("\"{kind}\""));
+    }
+    assert!(
+        forbidden_wire_tags
+            .iter()
+            .any(|t| t == "\"prepare_upgrade\"")
+    );
+    assert!(forbidden_wire_tags.iter().any(|t| t == "\"upgrade_ready\""));
+
     for text in [&generated, &checked_in] {
-        for forbidden in [
+        // Positive sentinels verify our quoted wire-tag format matches ts-rs output.
+        assert!(text.contains("\"projects\""));
+        assert!(text.contains("\"hello\""));
+        for forbidden in &forbidden_wire_tags {
+            assert!(
+                !text.contains(forbidden.as_str()),
+                "private pre-Hello lifecycle wire tag `{forbidden}` must never enter WebView protocol.ts"
+            );
+        }
+        for forbidden_type in [
             "PrepareUpgrade",
             "CloseOwnedResources",
             "AdoptResources",
             "ClaimResources",
             "ServerStatus",
+            "UpgradeReady",
+            "ResourcesClaimed",
+            "ResourcesClosed",
+            "ResourcesAdopted",
         ] {
             assert!(
-                !text.contains(forbidden),
-                "private pre-Hello lifecycle message `{forbidden}` must never enter WebView protocol.ts"
+                !text.contains(forbidden_type),
+                "private pre-Hello lifecycle type `{forbidden_type}` must never enter WebView protocol.ts"
             );
         }
     }

@@ -85,8 +85,10 @@ pub(crate) async fn validate_selection(
 }
 
 /// Codex persists this key with the thread. Keep it stable across cold
-/// launches and derive it only from public metadata for the selected Provider
-/// revision. The App changes the opaque revision on edits, including rotation.
+/// launches and upgrades (including the historical `latte-work-side-` prefix
+/// written by pre-rename builds so existing side chats never fork) and derive
+/// it only from public metadata for the selected Provider revision. The App
+/// changes the opaque revision on edits, including rotation.
 pub(super) fn side_provider_id(provider: &continue_protocol::Provider) -> Result<String> {
     use sha2::{Digest, Sha256};
     let identity = (
@@ -96,7 +98,7 @@ pub(super) fn side_provider_id(provider: &continue_protocol::Provider) -> Result
         &provider.auth,
     );
     let digest = Sha256::digest(serde_json::to_vec(&identity)?);
-    Ok(format!("continue-side-{digest:x}"))
+    Ok(format!("latte-work-side-{digest:x}"))
 }
 
 /// Native Responses providers only. No secrets in argv, RPC, or user config.
@@ -169,5 +171,23 @@ mod tests {
                 .1;
             assert_eq!(token.is_some(), auth != "none");
         }
+    }
+
+    #[test]
+    fn codex_side_provider_id_preserves_legacy_prefix_for_persisted_threads() {
+        let provider: continue_protocol::Provider = serde_json::from_value(serde_json::json!({
+            "id": "fixture",
+            "name": "Fixture",
+            "protocol": "openai_responses",
+            "base_url": "http://localhost:8000/v1",
+            "model": "custom-codex",
+            "auth": "bearer",
+            "has_credential": true,
+            "revision": "rev-1"
+        }))
+        .unwrap();
+        let id = side_provider_id(&provider).unwrap();
+        assert!(id.starts_with("latte-work-side-"));
+        assert_eq!(id, side_provider_id(&provider).unwrap());
     }
 }

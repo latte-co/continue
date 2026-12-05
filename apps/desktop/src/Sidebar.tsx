@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import { createPortal } from "react-dom";
+import { readStorageItem } from "./storageMigration";
 import { useListReorder } from "./useListReorder";
 import { pinnedOrderKey } from "./pinnedOrder";
 import { useProjectReorder } from "./useProjectReorder";
@@ -52,7 +53,7 @@ const PROJECT_EXPANSION_KEY = "continue.project-expansion.v1";
 function readProjectExpansion(): Record<string, boolean> {
   try {
     const saved: unknown = JSON.parse(
-      localStorage.getItem(PROJECT_EXPANSION_KEY) ?? "null",
+      readStorageItem(PROJECT_EXPANSION_KEY) ?? "null",
     );
     return saved && typeof saved === "object" && !Array.isArray(saved)
       ? Object.fromEntries(
@@ -129,7 +130,7 @@ export function Sidebar({
     const defaults = { pinned: true, projects: true, recent: true };
     try {
       const value: unknown = JSON.parse(
-        localStorage.getItem("continue.sidebar-sections.v1") ?? "null",
+        readStorageItem("continue.sidebar-sections.v1") ?? "null",
       );
       if (!value || typeof value !== "object") return defaults;
       return {

@@ -1,6 +1,7 @@
 import { webLink } from "./browserLinks";
 import { useSyncExternalStore } from "react";
 import type { FileEntry, Project, TerminalInfo, Subagent } from "./protocol";
+import { readStorageItem } from "./storageMigration";
 
 export type WorkspaceTab = {
   hostId?: string;
@@ -93,6 +94,7 @@ export function clampWorkspaceWidth(
   );
 }
 const prefix = "continue.conversation-workspace.v1:";
+const legacyPrefix = "latte-work.conversation-workspace.v1:";
 const cache = new Map<string, WorkspaceState>();
 const listeners = new Set<() => void>();
 let nextMarkdownPreviewRequest = 0;
@@ -123,14 +125,19 @@ export function readWorkspace(key: string): WorkspaceState {
     width: 350,
   };
   try {
-    let serialized = localStorage.getItem(prefix + key);
+    let serialized = readStorageItem(prefix + key);
     // Preserve preview state written by the earlier host/project-scoped build.
     if (serialized === null) {
       for (let i = 0; i < localStorage.length; i++) {
         const oldKey = localStorage.key(i);
-        if (!oldKey?.startsWith(prefix + "[")) continue;
+        const matchedPrefix = oldKey?.startsWith(prefix + "[")
+          ? prefix
+          : oldKey?.startsWith(legacyPrefix + "[")
+            ? legacyPrefix
+            : null;
+        if (!oldKey || !matchedPrefix) continue;
         try {
-          const scope = JSON.parse(oldKey.slice(prefix.length));
+          const scope = JSON.parse(oldKey.slice(matchedPrefix.length));
           if (Array.isArray(scope) && scope.length === 3 && scope[2] === key) {
             serialized = localStorage.getItem(oldKey);
             if (serialized !== null)

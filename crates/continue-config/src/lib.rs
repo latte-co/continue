@@ -275,16 +275,17 @@ impl ProviderStore {
             .cloned()
             .unwrap_or_default();
         // Keep existing identities byte-for-byte when no overrides are configured.
-        Ok(if environment.0.is_empty() {
-            provider
+        if environment.0.is_empty() {
+            Ok(provider
                 .map(|p| TurnProvider::Snapshot(Box::new(p)))
-                .unwrap_or(TurnProvider::Cli)
+                .unwrap_or(TurnProvider::Cli))
         } else {
-            TurnProvider::Configured {
+            validate_agent_environment(&environment)?;
+            Ok(TurnProvider::Configured {
                 provider: provider.map(Box::new),
                 environment,
-            }
-        })
+            })
+        }
     }
     pub fn bind(&mut self, host: &str, agent: &str, id: Option<String>) -> Result<Response> {
         validate_id(host)?;
@@ -504,7 +505,7 @@ fn validate_config(config: &Config) -> Result<()> {
         }
         for (agent, environment) in agents {
             validate_id(agent)?;
-            validate_agent_environment(environment)?;
+            environment::validate_stored_agent_environment(environment)?;
         }
     }
     Ok(())

@@ -76,35 +76,47 @@ async fn askpass_submode_in_final_desktop_binary_reads_private_socket_and_cleans
 #[tokio::test]
 async fn multi_lane_host_channels_keep_ui_reads_responsive_during_slow_control_requests() {
     let dir = TempDir::new();
+    let entered = dir.path().join("send-entered");
+    let release = dir.path().join("send-release");
     let bridge = write_script(
         dir.path(),
         "lane-bridge",
-        r#"#!/usr/bin/env python3
-import json, sys, time
+        &format!(
+            r#"#!/usr/bin/env python3
+import json, pathlib, sys, time
+
+entered = pathlib.Path({:?})
+release = pathlib.Path({:?})
 
 for raw in sys.stdin:
     req = json.loads(raw)
     method = req.get("method")
     if method == "hello":
-        out = {"kind": "hello", "version": 1, "server_id": "srv-lanes", "agents": []}
+        out = {{"kind": "hello", "version": 1, "server_id": "srv-lanes", "agents": []}}
     elif method == "send":
-        time.sleep(0.35)
-        out = {"kind": "accepted", "duplicate": False}
+        entered.write_text("in-send")
+        deadline = time.monotonic() + 10.0
+        while not release.exists() and time.monotonic() < deadline:
+            time.sleep(0.01)
+        out = {{"kind": "accepted", "duplicate": False}}
     elif method == "projects":
-        out = {"kind": "projects", "projects": [{"id": "p1", "name": "Demo", "path": "/tmp/demo"}]}
+        out = {{"kind": "projects", "projects": [{{"id": "p1", "name": "Demo", "path": "/tmp/demo"}}]}}
     elif method == "models":
-        out = {
+        out = {{
             "kind": "models",
             "models": ["claude-sonnet-4-5"],
             "provider": None,
             "default_model": "claude-sonnet-4-5",
             "effort_levels": [],
-            "model_labels": {},
-        }
+            "model_labels": {{}},
+        }}
     else:
-        raise AssertionError(f"unexpected method: {method}")
+        raise AssertionError(f"unexpected method: {{method}}")
     print(json.dumps(out), flush=True)
 "#,
+            entered.to_str().unwrap(),
+            release.to_str().unwrap(),
+        ),
     );
 
     let dir_path = dir.path().to_path_buf();
@@ -141,22 +153,33 @@ for raw in sys.stdin:
             .unwrap();
         let resp = client.lock().await.request(send_req).await.unwrap();
         assert!(matches!(resp, Response::Accepted { duplicate: false }));
+        client
     });
 
-    // Give the slow control lane time to enter its blocking RPC, then verify Read & Metadata finish fast.
-    tokio::time::sleep(Duration::from_millis(40)).await;
-    let read_client = channels
-        .client(lane(&read_req), || async {
+    // Wait until the Control lane holds its client mutex and is blocked inside the `send` RPC.
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !entered.exists() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("Control lane must enter its blocking RPC");
+
+    // Timeouts must enclose BOTH mutex acquisition and RPC execution so shared-lock stalls fail.
+    let read_client = tokio::time::timeout(
+        Duration::from_millis(200),
+        channels.client(lane(&read_req), || async {
             Err::<Client, String>("Read lane must reuse primary connection".into())
-        })
-        .await
-        .unwrap();
-    let projects = tokio::time::timeout(
-        Duration::from_millis(120),
-        read_client.lock().await.request(read_req),
+        }),
     )
     .await
-    .expect("Read lane must not stall behind Control lane")
+    .expect("Read lane lookup must not stall behind Control lane")
+    .unwrap();
+    let projects = tokio::time::timeout(Duration::from_millis(200), async {
+        read_client.lock().await.request(read_req).await
+    })
+    .await
+    .expect("Read lane must acquire its lock and finish without stalling behind Control lane")
     .unwrap();
     assert!(matches!(projects, Response::Projects { projects } if projects.len() == 1));
 
@@ -166,16 +189,23 @@ for raw in sys.stdin:
         })
         .await
         .unwrap();
-    let models = tokio::time::timeout(
-        Duration::from_millis(200),
-        meta_client.lock().await.request(meta_req),
-    )
+    let models = tokio::time::timeout(Duration::from_millis(200), async {
+        meta_client.lock().await.request(meta_req).await
+    })
     .await
-    .expect("Metadata lane must run independently")
+    .expect("Metadata lane must acquire its lock and finish without stalling behind Control lane")
     .unwrap();
     assert!(matches!(models, Response::Models { .. }));
+    assert!(
+        !control_task.is_finished(),
+        "Control lane must still be blocked while Read and Metadata complete"
+    );
 
-    control_task.await.unwrap();
+    std::fs::write(&release, "go").unwrap();
+    let control_client = control_task.await.unwrap();
+    assert!(!Arc::ptr_eq(&read_client, &control_client));
+    assert!(!Arc::ptr_eq(&meta_client, &control_client));
+    assert!(!Arc::ptr_eq(&read_client, &meta_client));
 }
 
 #[tokio::test]

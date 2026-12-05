@@ -14,9 +14,18 @@ const LIMIT: usize = 512;
 const FILE_LIMIT: u64 = 64 * 1024;
 const BUILTIN: &str = include_str!("../../../skills/continue-context/SKILL.md");
 const BUILTIN_ID: &str = "platform:continue-context";
+const LEGACY_BUILTIN_ID: &str = "platform:latte-work-context";
 #[derive(Default, Serialize, Deserialize)]
 struct Preferences {
     platform: BTreeMap<String, SkillState>,
+}
+fn builtin_state(prefs: &Preferences) -> SkillState {
+    prefs
+        .platform
+        .get(BUILTIN_ID)
+        .or_else(|| prefs.platform.get(LEGACY_BUILTIN_ID))
+        .copied()
+        .unwrap_or(SkillState::Enabled)
 }
 #[derive(Clone)]
 pub struct Skills {
@@ -28,6 +37,7 @@ pub struct Skills {
 struct Entry {
     skill: ManagedSkill,
     root: Option<PathBuf>,
+    path: Option<PathBuf>,
     slug: String,
 }
 pub struct Catalog {
@@ -123,14 +133,13 @@ impl Skills {
                 scope: SkillScope::Platform,
                 state: prefs
                     .as_ref()
-                    .map(|prefs| &prefs.platform)
-                    .and_then(|platform| platform.get(BUILTIN_ID))
-                    .copied()
+                    .map(builtin_state)
                     .unwrap_or(SkillState::Enabled),
                 directory: None,
                 origin: "Continue".into(),
             },
             root: None,
+            path: None,
             slug: "continue-context".into(),
         }];
         if prefs.is_none() {
@@ -174,79 +183,81 @@ impl Skills {
                 SkillState::Disabled,
                 SkillState::Uninstalled,
             ] {
-                let folder = state_root(&root, state)?;
-                if folder
-                    .symlink_metadata()
-                    .is_ok_and(|m| m.file_type().is_symlink())
-                {
-                    warnings.push(format!("技能状态目录不能是符号链接：{}", folder.display()));
-                    continue;
-                }
-                let listing = match std::fs::read_dir(&folder) {
-                    Ok(list) => list,
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
-                    Err(e) => {
-                        warnings.push(format!("{}：{e}", folder.display()));
-                        continue;
-                    }
-                };
-                // Bound traversal, even for directories containing unrelated files.
-                let mut names = Vec::new();
-                for (n, item) in listing.take(LIMIT + 1).enumerate() {
-                    if n == LIMIT {
-                        truncated = true;
-                        break;
-                    }
-                    match item {
-                        Ok(entry) => names.push(entry),
-                        Err(error) => warnings.push(error.to_string()),
-                    }
-                }
-                names.sort_by_key(|entry| entry.file_name());
-                for item in names {
-                    self.check_budget()?;
-                    if entries.len() >= LIMIT
-                        || started.elapsed() > std::time::Duration::from_secs(3)
+                for folder in state_roots(&root, state)? {
+                    if folder
+                        .symlink_metadata()
+                        .is_ok_and(|m| m.file_type().is_symlink())
                     {
-                        truncated = true;
-                        break;
-                    }
-                    let Some(slug) = item.file_name().to_str().map(str::to_owned) else {
-                        warnings.push(format!(
-                            "技能目录名称不是 UTF-8，已跳过：{}",
-                            item.path().display()
-                        ));
+                        warnings.push(format!("技能状态目录不能是符号链接：{}", folder.display()));
                         continue;
+                    }
+                    let listing = match std::fs::read_dir(&folder) {
+                        Ok(list) => list,
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                        Err(e) => {
+                            warnings.push(format!("{}：{e}", folder.display()));
+                            continue;
+                        }
                     };
-                    if !component(&slug) {
-                        // .system is inventoried separately, not a skill installation.
-                        if slug != ".system" {
+                    // Bound traversal, even for directories containing unrelated files.
+                    let mut names = Vec::new();
+                    for (n, item) in listing.take(LIMIT + 1).enumerate() {
+                        if n == LIMIT {
+                            truncated = true;
+                            break;
+                        }
+                        match item {
+                            Ok(entry) => names.push(entry),
+                            Err(error) => warnings.push(error.to_string()),
+                        }
+                    }
+                    names.sort_by_key(|entry| entry.file_name());
+                    for item in names {
+                        self.check_budget()?;
+                        if entries.len() >= LIMIT
+                            || started.elapsed() > std::time::Duration::from_secs(3)
+                        {
+                            truncated = true;
+                            break;
+                        }
+                        let Some(slug) = item.file_name().to_str().map(str::to_owned) else {
                             warnings.push(format!(
-                                "技能目录名称不符合要求，已跳过：{}",
+                                "技能目录名称不是 UTF-8，已跳过：{}",
                                 item.path().display()
                             ));
+                            continue;
+                        };
+                        if !component(&slug) {
+                            // .system is inventoried separately, not a skill installation.
+                            if slug != ".system" {
+                                warnings.push(format!(
+                                    "技能目录名称不符合要求，已跳过：{}",
+                                    item.path().display()
+                                ));
+                            }
+                            continue;
                         }
-                        continue;
-                    }
-                    match inspect(&item.path(), &slug) {
-                        Ok(Some((name, description, _))) => {
-                            let id = identity(&root, &slug);
-                            entries.push(Entry {
-                                skill: ManagedSkill {
-                                    id,
-                                    name,
-                                    description,
-                                    scope,
-                                    state,
-                                    directory: Some(item.path().to_string_lossy().into()),
-                                    origin: root.to_string_lossy().into(),
-                                },
-                                root: Some(root.clone()),
-                                slug,
-                            });
+                        match inspect(&item.path(), &slug) {
+                            Ok(Some((name, description, _))) => {
+                                let id = identity(&root, &slug);
+                                entries.push(Entry {
+                                    skill: ManagedSkill {
+                                        id,
+                                        name,
+                                        description,
+                                        scope,
+                                        state,
+                                        directory: Some(item.path().to_string_lossy().into()),
+                                        origin: root.to_string_lossy().into(),
+                                    },
+                                    root: Some(root.clone()),
+                                    path: Some(item.path()),
+                                    slug,
+                                });
+                            }
+                            Ok(None) => {}
+                            Err(e) => warnings.push(format!("{}：{e}", item.path().display())),
                         }
-                        Ok(None) => {}
-                        Err(e) => warnings.push(format!("{}：{e}", item.path().display())),
                     }
                 }
             }
@@ -314,8 +325,13 @@ impl Skills {
         if id.len() > 128 {
             bail!("Skill 标识无效");
         }
+        let target_id = if id == LEGACY_BUILTIN_ID {
+            BUILTIN_ID
+        } else {
+            id
+        };
         let (entries, _, _) = self.inventory(project)?;
-        let mut matching = entries.into_iter().filter(|e| e.skill.id == id);
+        let mut matching = entries.into_iter().filter(|e| e.skill.id == target_id);
         let entry = matching
             .next()
             .context("Skill 已变更或不存在，请刷新列表")?;
@@ -361,11 +377,18 @@ impl Skills {
             return Ok(());
         }
         if let Some(root) = entry.root {
-            let source = state_root(&root, entry.skill.state)?.join(&entry.slug);
+            let source = entry
+                .path
+                .unwrap_or(state_root(&root, entry.skill.state)?.join(&entry.slug));
             let destination_root = state_root(&root, state)?;
             safe_folder(&destination_root)?;
             let destination = destination_root.join(&entry.slug);
-            require_absent(&destination)?;
+            for candidate_root in state_roots(&root, state)? {
+                let candidate = candidate_root.join(&entry.slug);
+                if candidate != source {
+                    require_absent(&candidate)?;
+                }
+            }
             if source.symlink_metadata()?.file_type().is_symlink() {
                 let link = std::fs::read_link(&source)?;
                 if link.is_relative()
@@ -386,7 +409,8 @@ impl Skills {
                 .context("无法移动 Skill，请检查目录权限和目标位置")?;
         } else {
             let mut prefs = self.preferences()?;
-            prefs.platform.insert(id.into(), state);
+            prefs.platform.remove(LEGACY_BUILTIN_ID);
+            prefs.platform.insert(entry.skill.id, state);
             let mut file = tempfile::NamedTempFile::new_in(&self.directory)?;
             use std::io::Write;
             file.write_all(&serde_json::to_vec(&prefs)?)?;
@@ -541,7 +565,9 @@ impl Skills {
             SkillState::Disabled,
             SkillState::Uninstalled,
         ] {
-            require_absent(&state_root(&root, state)?.join(slug))?;
+            for candidate_root in state_roots(&root, state)? {
+                require_absent(&candidate_root.join(slug))?;
+            }
         }
         let staging = crate::skill_staging::Staging::new(
             root.parent().context("Skill 安装根目录无效")?,
@@ -576,7 +602,7 @@ fn identity(root: &Path, slug: &str) -> String {
         Sha256::digest(root.join(slug).as_os_str().as_encoded_bytes())
     )
 }
-fn state_root(root: &Path, state: SkillState) -> Result<PathBuf> {
+fn state_base(root: &Path) -> Result<(PathBuf, String)> {
     let name = root
         .file_name()
         .and_then(|n| n.to_str())
@@ -591,12 +617,31 @@ fn state_root(root: &Path, state: SkillState) -> Result<PathBuf> {
     let base_name = base
         .file_name()
         .and_then(|s| s.to_str())
-        .context("Skill 根目录无效")?;
+        .context("Skill 根目录无效")?
+        .to_owned();
+    Ok((base, base_name))
+}
+fn state_root(root: &Path, state: SkillState) -> Result<PathBuf> {
+    let (base, base_name) = state_base(root)?;
     Ok(match state {
         SkillState::Enabled => root.into(),
         SkillState::Disabled => base.with_file_name(format!("{base_name}.continue-disabled")),
         SkillState::Uninstalled => base.with_file_name(format!("{base_name}.continue-uninstalled")),
     })
+}
+fn state_roots(root: &Path, state: SkillState) -> Result<Vec<PathBuf>> {
+    let primary = state_root(root, state)?;
+    let (base, base_name) = state_base(root)?;
+    let legacy = match state {
+        SkillState::Enabled => None,
+        SkillState::Disabled => {
+            Some(base.with_file_name(format!("{base_name}.latte-work-disabled")))
+        }
+        SkillState::Uninstalled => {
+            Some(base.with_file_name(format!("{base_name}.latte-work-uninstalled")))
+        }
+    };
+    Ok(std::iter::once(primary).chain(legacy).collect())
 }
 fn require_absent(path: &Path) -> Result<()> {
     match path.symlink_metadata() {
@@ -736,13 +781,7 @@ pub fn platform_instructions(directory: &Path) -> String {
             return String::new();
         }
     };
-    if prefs
-        .platform
-        .get(BUILTIN_ID)
-        .copied()
-        .unwrap_or(SkillState::Enabled)
-        == SkillState::Enabled
-    {
+    if builtin_state(&prefs) == SkillState::Enabled {
         format!(
             "Continue platform skill (applies to this Continue-launched session only):\n{}",
             builtin_body()
@@ -1378,5 +1417,91 @@ mod tests {
                 .iter()
                 .any(|s| s.contains("fifo"))
         );
+    }
+
+    #[test]
+    fn upgrade_preserves_legacy_builtin_preference_and_archived_custom_skills() {
+        let (_temp, manager, _) = setup();
+        // Simulate pre-rename skills.json and archived custom skills on disk.
+        std::fs::write(
+            manager.directory.join("skills.json"),
+            serde_json::json!({
+                "platform": { "platform:latte-work-context": "disabled" }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let write_named_skill = |path: &Path, name: &str| {
+            std::fs::create_dir_all(path).unwrap();
+            std::fs::write(
+                path.join("SKILL.md"),
+                format!("---\nname: {name}\ndescription: Legacy archived skill\n---\n# {name}\n"),
+            )
+            .unwrap();
+        };
+        let legacy_disabled = manager
+            .home
+            .join(".agents/skills.latte-work-disabled/custom-a");
+        write_named_skill(&legacy_disabled, "custom-a");
+        let legacy_uninstalled = manager
+            .home
+            .join(".codex/skills-system.latte-work-uninstalled/sys-b");
+        write_named_skill(&legacy_uninstalled, "sys-b");
+        std::fs::create_dir_all(manager.home.join(".codex/skills/.system")).unwrap();
+
+        // Built-in skill must remain disabled across both inventory and instruction injection.
+        let catalog = manager.list(None).unwrap();
+        let builtin = catalog
+            .skills
+            .iter()
+            .find(|s| s.id == BUILTIN_ID)
+            .expect("built-in skill listed");
+        assert_eq!(builtin.state, SkillState::Disabled);
+        assert!(platform_instructions(&manager.directory).is_empty());
+
+        // Legacy-archived custom and system skills must remain visible and restorable.
+        let custom = catalog
+            .skills
+            .iter()
+            .find(|s| s.name == "custom-a")
+            .expect("legacy disabled skill visible");
+        assert_eq!(custom.state, SkillState::Disabled);
+        let system = catalog
+            .skills
+            .iter()
+            .find(|s| s.name == "sys-b")
+            .expect("legacy uninstalled system skill visible");
+        assert_eq!(system.state, SkillState::Uninstalled);
+
+        // Installing a duplicate slug while a legacy-disabled copy exists must fail cleanly.
+        let incoming = manager.home.join("incoming/custom-a");
+        skill(&incoming);
+        assert!(
+            manager
+                .install(None, SkillScope::System, &incoming)
+                .is_err()
+        );
+
+        // Re-enabling moves the legacy-disabled skill to the active root, and updating
+        // the built-in state writes the canonical key while removing the legacy key.
+        manager
+            .set_state(None, &custom.id, SkillState::Enabled)
+            .unwrap();
+        assert!(!legacy_disabled.exists());
+        assert!(
+            manager
+                .home
+                .join(".agents/skills/custom-a/SKILL.md")
+                .exists()
+        );
+
+        manager
+            .set_state(None, BUILTIN_ID, SkillState::Uninstalled)
+            .unwrap();
+        let persisted: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(manager.directory.join("skills.json")).unwrap())
+                .unwrap();
+        assert_eq!(persisted["platform"][BUILTIN_ID], "uninstalled");
+        assert!(persisted["platform"].get(LEGACY_BUILTIN_ID).is_none());
     }
 }

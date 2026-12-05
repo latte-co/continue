@@ -18,6 +18,7 @@ DEVELOPMENT.md before changing build or runtime contracts.
 
 ## Verification commands
 - `make setup`: install locked frontend dependencies (npm ci once lock exists).
+- `make setup-web-e2e` (runs `npx playwright install chromium`): install the Chromium browser binary required once on a fresh cache before running `make test-e2e-web`, `make test-e2e`, `make test`, or `make ci`.
 - `make fmt`, `make fmt-check`, `make lint`, `make test-unit`,
   `make test-e2e` (and modular `make test-e2e-{protocol,config,client,server,app,web}`),
   `make test-doc`, `make test`, `make web-build`.

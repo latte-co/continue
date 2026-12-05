@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import { webLink } from "./browserLinks";
+import { readStorageItem, removeLegacyStorageItem } from "./storageMigration";
 export type BrowserVisit = {
   id: string;
   url: string;
@@ -10,7 +11,7 @@ const key = "continue.browser-history.v1";
 const changed = "continue-browser-history";
 const limit = 500;
 export function readBrowserHistory(): BrowserVisit[] {
-  const raw = localStorage.getItem(key);
+  const raw = readStorageItem(key);
   if (!raw) return [];
   if (raw.length > 5 * 1024 * 1024) throw new Error("浏览记录过大");
   const value: unknown = JSON.parse(raw);
@@ -31,6 +32,7 @@ export function readBrowserHistory(): BrowserVisit[] {
 }
 function save(items: BrowserVisit[]) {
   localStorage.setItem(key, JSON.stringify(items.slice(-limit)));
+  removeLegacyStorageItem(key);
   window.dispatchEvent(new Event(changed));
 }
 export function recordBrowserVisit(url: string, title?: string) {

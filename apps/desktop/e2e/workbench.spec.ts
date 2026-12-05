@@ -102,26 +102,72 @@ test.describe("Continue web-ui standalone browser E2E", () => {
     await composer.fill("断连期间不应自动重发的请求");
     await page.getByRole("button", { name: "发送任务" }).click();
 
-    const failedSends = host.recordedRequests.filter(
-      ({ request }) =>
-        request.method === "send" || request.method === "send_queued",
-    );
-    expect(failedSends).toHaveLength(1);
+    await expect
+      .poll(
+        () =>
+          host.recordedRequests.filter(
+            ({ request }) =>
+              request.method === "send" || request.method === "send_queued",
+          ).length,
+      )
+      .toBe(1);
 
-    // Restore host availability and verify reconnect never replays the failed send automatically.
+    // StatusCenter must visibly report the disconnect and expose an explicit reconnect action.
+    const statusTrigger = page.getByRole("button", {
+      name: /^状态提示（\d+）$/,
+    });
+    await expect(statusTrigger).toBeVisible();
+    await statusTrigger.click();
+    const statusDialog = page.getByRole("dialog", { name: "状态提示" });
+    await expect(statusDialog).toBeVisible();
+    await expect(statusDialog.getByText("与主机的连接已断开")).toBeVisible();
+    const reconnectButton = statusDialog.getByRole("button", {
+      name: "重新连接",
+    });
+    await expect(reconnectButton).toBeVisible();
+
+    // While the host remains unreachable, clicking reconnect must keep the host disconnected.
+    const failedConnectsBefore = host.connectAttempts;
+    await reconnectButton.click();
+    await expect
+      .poll(() => host.connectAttempts)
+      .toBeGreaterThan(failedConnectsBefore);
+    await expect(statusDialog.getByText(/本机 连接不可用/)).toBeVisible();
+    await expect(reconnectButton).toBeVisible();
+
+    // Restore host availability and verify explicit reconnect recovers without auto-replaying.
     host.disconnectedHosts.delete("local");
-    const reconnectButton = page
-      .getByRole("button", { name: /重新连接|重试连接|连接/ })
-      .first();
-    if (await reconnectButton.isVisible()) {
-      await reconnectButton.click();
-    }
-    await page.waitForTimeout(300);
+    const connectsBefore = host.connectAttempts;
+    await reconnectButton.click();
+    await expect
+      .poll(() => host.connectAttempts)
+      .toBeGreaterThan(connectsBefore);
+    await expect(statusDialog.getByText("当前没有状态提示")).toBeVisible();
+    await statusDialog.getByRole("button", { name: "关闭状态提示" }).click();
+
     const sendsAfterReconnect = host.recordedRequests.filter(
       ({ request }) =>
         request.method === "send" || request.method === "send_queued",
     );
     expect(sendsAfterReconnect).toHaveLength(1);
+
+    // Sending a fresh prompt after recovery succeeds and never replays the failed prompt.
+    await composer.click();
+    await composer.fill("重连后手动发送的新任务");
+    await page.getByRole("button", { name: "发送任务" }).click();
+    await expect(
+      page.getByText("已收到并完成处理：重连后手动发送的新任务"),
+    ).toBeVisible();
+    const finalSends = host.recordedRequests.filter(
+      ({ request }) =>
+        request.method === "send" || request.method === "send_queued",
+    );
+    expect(finalSends).toHaveLength(2);
+    const secondSend = finalSends[1]!.request;
+    if (secondSend.method !== "send" && secondSend.method !== "send_queued") {
+      throw new Error("expected send request");
+    }
+    expect(secondSend.text).toBe("重连后手动发送的新任务");
   });
 
   test("opens workspace files and skills management without a Tauri or Rust process", async ({

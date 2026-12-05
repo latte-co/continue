@@ -187,3 +187,64 @@ fn concurrent_store_transactions_serialize_via_os_file_lock_without_lost_updates
         other => panic!("unexpected list response: {other:?}"),
     }
 }
+
+#[test]
+fn legacy_continue_env_on_one_host_never_blocks_provider_management_on_other_hosts() {
+    let dir = tempfile::tempdir().unwrap();
+    // Simulate a providers.json persisted before `CONTINUE_*` became reserved.
+    std::fs::write(
+        dir.path().join("providers.json"),
+        serde_json::json!({
+            "schema": 2,
+            "bindings": {},
+            "host_bindings": {},
+            "agent_environments": {
+                "devbox": {
+                    "claude": {
+                        "CONTINUE_LEGACY_FLAG": "1",
+                        "KEEP_ME": "yes"
+                    }
+                }
+            },
+            "providers": []
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    // Opening the store and managing unrelated hosts must succeed.
+    let mut store = ProviderStore::open(dir.path(), None).unwrap();
+    let saved = store.save(sample_draft(None, Some("sk-ok"))).unwrap();
+    let id = match saved {
+        Response::Providers { providers, .. } => providers[0].id.clone(),
+        other => panic!("unexpected response: {other:?}"),
+    };
+    store.bind("local", "claude", Some(id)).unwrap();
+    assert!(matches!(
+        store.launch_for_host("local", "claude").unwrap(),
+        TurnProvider::Snapshot(_)
+    ));
+
+    // The legacy entry remains inspectable so the user can clean it up, while launching
+    // that specific host/agent fails explicitly instead of injecting CONTINUE_*.
+    let devbox_envs = store.environments_for_host("devbox").unwrap();
+    assert_eq!(
+        devbox_envs["claude"]
+            .0
+            .get("CONTINUE_LEGACY_FLAG")
+            .map(String::as_str),
+        Some("1")
+    );
+    assert!(store.launch_for_host("devbox", "claude").is_err());
+
+    // Saving a cleaned environment removes the blocker and restores launches on devbox.
+    let mut cleaned = BTreeMap::new();
+    cleaned.insert("KEEP_ME".into(), "yes".into());
+    store
+        .save_environment("devbox", "claude", AgentEnvironment(cleaned))
+        .unwrap();
+    assert!(matches!(
+        store.launch_for_host("devbox", "claude").unwrap(),
+        TurnProvider::Configured { .. }
+    ));
+}

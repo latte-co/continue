@@ -1,3 +1,5 @@
+import { readStorageItem, removeLegacyStorageItem } from "./storageMigration";
+
 export type ThemeMode = "system" | "light" | "dark";
 export type ThemeKind = "light" | "dark";
 export type FontChoice = "system" | "sans" | "serif" | "mono";
@@ -210,16 +212,16 @@ export function parseAppearance(text: string): Appearance {
 }
 export function readAppearance(): { settings: Appearance; error: string } {
   try {
-    const raw = localStorage.getItem(APPEARANCE_KEY);
+    const raw = readStorageItem(APPEARANCE_KEY);
     if (!raw) {
       return { settings: defaultAppearance(), error: "" };
     }
     const parsed = parseAppearance(raw);
-    if (localStorage.getItem(APPEARANCE_MIGRATED_KEY)) {
+    if (readStorageItem(APPEARANCE_MIGRATED_KEY)) {
       return { settings: parsed, error: "" };
     }
     const hadInterimEditorialSerif =
-      localStorage.getItem(INTERIM_EDITORIAL_SERIF_KEY) === "1";
+      readStorageItem(INTERIM_EDITORIAL_SERIF_KEY) === "1";
     return {
       settings: migrateLegacyAppearance(parsed, hadInterimEditorialSerif),
       error: "",
@@ -236,6 +238,9 @@ export function saveAppearance(settings: Appearance): string {
     localStorage.setItem(APPEARANCE_KEY, JSON.stringify(settings));
     localStorage.setItem(APPEARANCE_MIGRATED_KEY, "1");
     localStorage.removeItem(INTERIM_EDITORIAL_SERIF_KEY);
+    removeLegacyStorageItem(APPEARANCE_KEY);
+    removeLegacyStorageItem(APPEARANCE_MIGRATED_KEY);
+    removeLegacyStorageItem(INTERIM_EDITORIAL_SERIF_KEY);
     return "";
   } catch {
     return "外观已应用，但无法保存到本机。重启后可能丢失。";

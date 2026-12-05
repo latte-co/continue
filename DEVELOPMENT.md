@@ -4,7 +4,9 @@ Requires Rust 1.97, Node 22+, macOS Command Line Tools. `make ci` also
 requires actionlint and ShellCheck (install with your package manager). Host server supports macOS
 and Linux; v0.1 desktop is validated on macOS. No Windows runtime claim.
 
-`make setup`, `make dev` starts the native application. `make ci` runs the local
+`make setup`, `make dev` starts the native application. On a fresh browser cache,
+also run `make setup-web-e2e` (`npx playwright install chromium`; add `--with-deps` on Linux)
+before running `make test-e2e-web`, `make test-e2e`, `make test`, or `make ci`. `make ci` runs the local
 gate; `make package` builds an app without Developer ID signing and standalone release host server,
 and on macOS also produces the verified drag-install DMG described below.
 Use `make build` for a debug native app bundle. On macOS, both build modes
@@ -16,7 +18,7 @@ finish with project-owned ad-hoc signing and strict bundle verification. The CLI
 `make test-e2e` aggregates decoupled per-module E2E suites (`make test-e2e-protocol`,
 `make test-e2e-config`, `make test-e2e-client`, `make test-e2e-server` across domain-split
 `e2e_{core,claude,codex,traex,opencode,cursor,queue,workspace,skills_env,lifecycle}` targets,
-`make test-e2e-web` Playwright browser tests against a typed Mock Tauri IPC harness, and
+`make test-e2e-web` Playwright browser tests against a typed Mock Tauri IPC harness (requires `make setup-web-e2e` / `npx playwright install chromium` once per machine), and
 `make test-e2e-app` on macOS using `prepare-stub` without building `continue-server`; when running inside an OpenCode ACP session whose
 inherited `OPENCODE_CONFIG_CONTENT` points at a live socket plugin, isolate the gate
 with `env -u OPENCODE_CONFIG_CONTENT make ci`). `make test-doc` runs Rust documentation
@@ -55,6 +57,15 @@ Cargo target defaults to each checkout's target/ (avoids competing worktree
 locks). Override CARGO_TARGET_DIR for a dedicated persistent build volume. CI
 caches Cargo dependencies and npm content, separately per OS/toolchain/lockfile.
 `make clean` never purges sccache, the Cargo registry, npm cache or runtime data.
+
+Upgrading from pre-rename `latte-work` data preserves persisted state without manual
+cleanup: the desktop frontend migrates `latte-work.*` `localStorage` keys to `continue.*`
+on startup (with read fallback when storage quota is full), `continue-server` falls back to
+legacy `platform:latte-work-context` preferences and `.latte-work-{disabled,uninstalled}`
+skill archives, `continue-config` keeps legacy stored `CONTINUE_*` ENV entries isolated to
+their owning host so Provider management stays usable on all other hosts, and Codex side
+chats retain the persisted `latte-work-side-` provider ID prefix to avoid forking existing
+threads.
 
 The server owns projects, sessions, SQLite events and agent children. Exactly
 one daemon holds an exclusive file lock per canonical state directory (the

@@ -58,6 +58,7 @@ export class MockWorkbenchHost {
   ];
   providers: Provider[] = [];
   recordedRequests: RecordedHostRequest[] = [];
+  connectAttempts = 0;
   disconnectedHosts = new Set<string>();
   nextTurnMode: "complete" | "approval" = "complete";
 
@@ -106,7 +107,14 @@ export class MockWorkbenchHost {
     await page.exposeBinding(
       "__continueMockInvoke",
       async (_source, cmd: string, args: Record<string, unknown> = {}) => {
-        return this.handleInvoke(cmd, args);
+        try {
+          return { ok: true, value: this.handleInvoke(cmd, args) };
+        } catch (cause) {
+          return {
+            ok: false,
+            error: cause instanceof Error ? cause.message : String(cause),
+          };
+        }
       },
     );
 
@@ -166,10 +174,14 @@ export class MockWorkbenchHost {
             __continueMockInvoke: (
               command: string,
               payload: Record<string, unknown>,
-            ) => Promise<unknown>;
+            ) => Promise<
+              { ok: true; value: unknown } | { ok: false; error: string }
+            >;
           }
         ).__continueMockInvoke;
-        return bridge(cmd, args);
+        const result = await bridge(cmd, args);
+        if (!result.ok) throw result.error;
+        return result.value;
       }
 
       Object.assign(window, {
@@ -210,6 +222,7 @@ export class MockWorkbenchHost {
     }
     if (cmd === "disconnect_host") return null;
     if (cmd === "connect_host") {
+      this.connectAttempts += 1;
       const host = args.host as Host;
       if (this.disconnectedHosts.has(host.id)) {
         throw new Error(`HOST_CONNECTION_LOST:${host.name} 连接不可用`);

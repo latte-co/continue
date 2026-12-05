@@ -3,6 +3,7 @@ import { createRoot } from "react-dom/client";
 import App from "./App";
 import { AppearanceProvider } from "./AppearanceProvider";
 import { preventFileNavigation } from "./fileDrag";
+import { migrateLegacyStorage } from "./storageMigration";
 import "./style.css";
 import "./appearance.css";
 import "./settings.css";
@@ -21,6 +22,8 @@ document.addEventListener("contextmenu", (event) => event.preventDefault(), {
 // composer (including settings/no-task views).
 document.addEventListener("dragover", preventFileNavigation, true);
 document.addEventListener("drop", preventFileNavigation, true);
+
+migrateLegacyStorage();
 
 createRoot(document.getElementById("root")!).render(
   <React.StrictMode>

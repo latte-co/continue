@@ -7,11 +7,13 @@ SCCACHE := $(shell command -v sccache 2>/dev/null)
 ifneq ($(SCCACHE),)
 export RUSTC_WRAPPER ?= $(SCCACHE)
 endif
-.PHONY: help setup fmt fmt-check lint test test-unit test-e2e test-e2e-protocol test-e2e-config test-e2e-client test-e2e-server test-e2e-app test-e2e-web test-doc test-native web-build types ci build dev package server clean cache-info prepare prepare-stub types-check lint-ci package-dmg test-ssh-skills smoke-traex-skill-contract icons
+.PHONY: help setup setup-web-e2e fmt fmt-check lint test test-unit test-e2e test-e2e-protocol test-e2e-config test-e2e-client test-e2e-server test-e2e-app test-e2e-web test-doc test-native web-build types ci build dev package server clean cache-info prepare prepare-stub types-check lint-ci package-dmg test-ssh-skills smoke-traex-skill-contract icons
 help: ## Show developer commands
 	@awk 'BEGIN {FS = ":.*## "} /^[a-zA-Z0-9_-]+:.*## / {printf "  %-20s %s\n", $$1, $$2}' $(MAKEFILE_LIST)
 setup: ## Install frontend dependencies, respecting lockfile
 	npm ci
+setup-web-e2e: ## Install Playwright Chromium browser for local web-ui E2E
+	npx playwright install chromium
 icons: ## Regenerate desktop icons from the vector source
 	bash scripts/icons.sh
 types: ## Generate UI types from Rust wire types

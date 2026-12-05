@@ -39,8 +39,9 @@ When no App Provider is bound to an agent on a given host, Continue uses that ho
 ### Run Locally
 
 ```sh
-make setup        # install locked frontend dependencies
-make dev          # launch the native macOS app with the bundled local server
+make setup          # install locked frontend dependencies
+make setup-web-e2e  # install Playwright Chromium once (`npx playwright install chromium`) for web E2E / `make ci`
+make dev            # launch the native macOS app with the bundled local server
 ```
 
 To build distributable artifacts or run the full local verification gate:

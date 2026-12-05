@@ -2,6 +2,7 @@ import {
   HOST_DISCONNECTED_EVENT,
   HostConnectionError,
 } from "./connectionErrors";
+import { readStorageItem } from "./storageMigration";
 import {
   clampWorkspaceWidth,
   clampWorkspaceWidthInStage,
@@ -123,9 +124,7 @@ type HostInitialization = {
 
 function readSidebarPreference(): { open: boolean; width: number } {
   try {
-    const value = JSON.parse(
-      localStorage.getItem("continue.sidebar.v1") ?? "null",
-    );
+    const value = JSON.parse(readStorageItem("continue.sidebar.v1") ?? "null");
     return {
       open: typeof value?.open === "boolean" ? value.open : true,
       width:
