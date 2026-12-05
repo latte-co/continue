@@ -16,19 +16,24 @@ use latte_work_protocol::{
 use rusqlite::{OptionalExtension, params};
 use serde_json::Value;
 use std::{
-    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     sync::{Arc, Mutex, atomic::Ordering},
     time::Duration,
 };
-use tokio::sync::{Notify, mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot, watch};
 use uuid::Uuid;
 
 /// Maximum automatic cross-session wakeup hops before `send` / `watch --mode wake`
 /// automatically downgrades to a non-waking `EventKind::Notice`.
 pub const MAX_AUTO_HOPS: u32 = 2;
 
-const EVENT_SCAN_LIMIT: i64 = 16_384;
 const EVENT_ROW_CAP: i64 = 512 * 1024;
+const EVENT_STREAM_PAGE: i64 = 1_024;
+const PER_TURN_EVENT_CAP: usize = 8_192;
+const LIVE_STATUS_EVENT_CAP: usize = 32_768;
+const SEARCH_SESSION_EVENT_BUDGET: usize = 32_768;
+const SEARCH_REPLY_CHARS: usize = 64_000;
+const MAX_INDEXED_TURNS: usize = 32_768;
 const OVERVIEW_TURN_DEFAULT: u32 = 12;
 const OVERVIEW_TURN_MAX: u32 = 50;
 const OVERVIEW_USER_CHARS: usize = 2_000;
@@ -46,6 +51,7 @@ const GRANT_SCAN_PAGE: i64 = 512;
 const GRANT_EVENT_ROW_CAP: i64 = 2 * 1024 * 1024;
 const UNSCOPED_SEARCH_SESSION_LIMIT: usize = 500;
 const AUTHORIZED_SEARCH_SESSION_LIMIT: usize = 500;
+const MAX_SCOPED_SESSION_IDS: usize = 4_096;
 const WATCHER_SCAN_BATCH: i64 = 32;
 const WATCHER_TTL_MS: f64 = 24.0 * 3_600.0 * 1_000.0;
 
@@ -71,11 +77,19 @@ struct HubState {
     pending: HashMap<String, (u64, oneshot::Sender<QueryResult>)>,
 }
 
+struct ReconnectWatch(watch::Sender<u64>);
+
+impl Default for ReconnectWatch {
+    fn default() -> Self {
+        Self(watch::channel(0).0)
+    }
+}
+
 /// Manages reverse query links from this host daemon back to connected Desktop Hub bridges.
 #[derive(Clone, Default)]
 pub struct PeerHub {
     inner: Arc<Mutex<HubState>>,
-    reconnect_notify: Arc<Notify>,
+    reconnect: Arc<ReconnectWatch>,
 }
 
 /// Unregisters the bridge when its socket connection closes.
@@ -139,15 +153,17 @@ impl PeerHub {
             writer,
         });
         drop(guard);
-        self.reconnect_notify.notify_waiters();
+        let _ = self.reconnect.0.send_replace(id);
         Ok(BridgeRegistration {
             hub: self.clone(),
             id,
         })
     }
 
-    pub async fn wait_reconnected(&self) {
-        self.reconnect_notify.notified().await;
+    /// Subscribe to monotonic bridge-registration generations. Unlike `Notify::notify_waiters`,
+    /// `watch::Receiver` retains unseen generation updates emitted while the consumer is busy.
+    pub fn subscribe_reconnect(&self) -> watch::Receiver<u64> {
+        self.reconnect.0.subscribe()
     }
 
     pub fn self_identity(&self) -> (String, String) {
@@ -430,6 +446,25 @@ struct ParsedTurn {
     changed_total: u32,
     subagent_count: u32,
     status: Option<Status>,
+    events_truncated: bool,
+}
+
+fn format_reply_with_truncation(
+    redactor: &Redactor,
+    text: &str,
+    max_chars: usize,
+    events_truncated: bool,
+) -> String {
+    let mut out = clean_text(redactor, text.trim(), max_chars);
+    if events_truncated {
+        if !out.is_empty() {
+            out.push_str("\n\n");
+        }
+        out.push_str(&format!(
+            "[提示：该轮事件数超过单轮读取上限（{PER_TURN_EVENT_CAP} 条），中间部分流式事件已省略]"
+        ));
+    }
+    out
 }
 
 fn verify_visible_session(store: &Store, session_id: &str) -> Result<(Session, Project, f64)> {
@@ -494,157 +529,336 @@ fn load_subagents(store: &Store, session_id: &str, redactor: &Redactor) -> Vec<S
     items
 }
 
-fn parse_session_turns(
-    store: &Store,
-    session_id: &str,
-    redactor: &Redactor,
-) -> Result<(Vec<ParsedTurn>, HashMap<String, String>)> {
-    let mut stmt = store.db.prepare(
-        "SELECT at, CASE WHEN length(data) <= ?2 THEN data ELSE NULL END, length(data)
-         FROM events WHERE session_id = ?1 ORDER BY seq ASC LIMIT ?3",
-    )?;
-    let rows = stmt
-        .query_map(
-            params![session_id, EVENT_ROW_CAP, EVENT_SCAN_LIMIT],
-            |row| {
-                Ok((
-                    row.get::<_, f64>(0)?,
-                    row.get::<_, Option<String>>(1)?,
-                    row.get::<_, i64>(2)?,
-                ))
-            },
+struct TurnBoundaries {
+    total_turns: usize,
+    base_turn: usize,
+    seqs: Vec<i64>,
+}
+
+fn session_turn_boundaries(store: &Store, session_id: &str) -> Result<TurnBoundaries> {
+    let mut desc_seqs = store
+        .db
+        .prepare(
+            "SELECT seq FROM events
+             WHERE session_id = ?1
+               AND json_extract(data, '$.kind') IN ('user', 'queued_message_sent')
+             ORDER BY seq DESC
+             LIMIT ?2",
         )?
+        .query_map(params![session_id, (MAX_INDEXED_TURNS + 1) as i64], |row| {
+            row.get::<_, i64>(0)
+        })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
 
-    let mut turns: Vec<ParsedTurn> = Vec::new();
-    let mut tool_index: HashMap<String, (usize, usize)> = HashMap::new();
-    let mut raw_tools: HashMap<String, EventKind> = HashMap::new();
-    let mut child_reports: HashMap<String, String> = HashMap::new();
+    if desc_seqs.len() <= MAX_INDEXED_TURNS {
+        desc_seqs.reverse();
+        let total = desc_seqs.len();
+        return Ok(TurnBoundaries {
+            total_turns: total,
+            base_turn: 0,
+            seqs: desc_seqs,
+        });
+    }
 
-    for (at, raw_json, byte_len) in rows {
-        let Some(raw_json) = raw_json else {
-            if let Some(current) = turns.last_mut()
-                && current.assistant_text.is_empty()
-            {
-                current.assistant_text =
-                    format!("[包含超大事件记录（{byte_len} 字节），已省略原始负载]");
-            }
+    desc_seqs.truncate(MAX_INDEXED_TURNS);
+    desc_seqs.reverse();
+    let total_turns: usize = store.db.query_row(
+        "SELECT COUNT(*) FROM events
+         WHERE session_id = ?1
+           AND json_extract(data, '$.kind') IN ('user', 'queued_message_sent')",
+        [session_id],
+        |row| row.get::<_, i64>(0).map(|n| n.max(0) as usize),
+    )?;
+    let base_turn = total_turns.saturating_sub(desc_seqs.len());
+    Ok(TurnBoundaries {
+        total_turns,
+        base_turn,
+        seqs: desc_seqs,
+    })
+}
+
+struct SingleTurnParse {
+    turn: ParsedTurn,
+    events_scanned: usize,
+    truncated: bool,
+}
+
+fn apply_turn_tail_metadata(
+    store: &Store,
+    session_id: &str,
+    after_seq: i64,
+    seq_end_exclusive: i64,
+    turn: &mut ParsedTurn,
+) -> Result<()> {
+    let mut tail = store
+        .db
+        .prepare(
+            "SELECT CASE WHEN length(data) <= ?4 THEN data ELSE NULL END
+             FROM events
+             WHERE session_id = ?1 AND seq > ?2 AND seq < ?3
+             ORDER BY seq DESC
+             LIMIT 64",
+        )?
+        .query_map(
+            params![session_id, after_seq, seq_end_exclusive, EVENT_ROW_CAP],
+            |row| row.get::<_, Option<String>>(0),
+        )?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    tail.reverse();
+    for raw in tail.into_iter().flatten() {
+        let Ok(ev) = serde_json::from_str::<EventKind>(&raw) else {
             continue;
         };
-        let Ok(event) = serde_json::from_str::<EventKind>(&raw_json) else {
-            continue;
-        };
-        match event {
-            EventKind::User { text, request_id }
-            | EventKind::QueuedMessageSent { text, request_id } => {
-                let stripped = strip_user_manifests(&text);
-                turns.push(ParsedTurn {
-                    request_id,
-                    at,
-                    user_text: clean_text(redactor, stripped, DETAIL_USER_CHARS),
-                    assistant_text: String::new(),
-                    tools: Vec::new(),
-                    changed_files: Vec::new(),
-                    changed_total: 0,
-                    subagent_count: 0,
-                    status: None,
-                });
-            }
-            EventKind::Text { text } => {
-                if let Some(current) = turns.last_mut() {
-                    current.assistant_text.push_str(&text);
-                }
-            }
-            EventKind::Tool { id, name, input } => {
-                raw_tools.insert(
-                    id.clone(),
-                    EventKind::Tool {
-                        id: id.clone(),
-                        name: name.clone(),
-                        input: input.clone(),
-                    },
-                );
-                let turn_pos = turns.len().saturating_sub(1);
-                if let Some(current) = turns.last_mut()
-                    && current.tools.len() < TOOL_LIMIT_PER_TURN
-                {
-                    let tool_pos = current.tools.len();
-                    current.tools.push(SessionToolDigest {
-                        id: id.clone(),
-                        name: clean_text(redactor, &name, 128),
-                        input_summary: summarize_tool_input(redactor, &input),
-                        output_summary: None,
-                        is_error: false,
-                    });
-                    tool_index.insert(id, (turn_pos, tool_pos));
-                }
-            }
-            EventKind::ToolResult {
-                id,
-                content,
-                is_error,
-            } => {
-                if let Some(tool_ev) = raw_tools.get(&id) {
-                    let res_ev = EventKind::ToolResult {
-                        id: id.clone(),
-                        content: content.clone(),
-                        is_error,
-                    };
-                    if let Some(report) = crate::agents::confirmed_child_report(tool_ev, &res_ev) {
-                        child_reports.insert(id.clone(), clean_text(redactor, &report, 1_200));
-                    }
-                }
-                if let Some(&(turn_pos, tool_pos)) = tool_index.get(&id)
-                    && let Some(turn) = turns.get_mut(turn_pos)
-                    && let Some(tool) = turn.tools.get_mut(tool_pos)
-                {
-                    tool.is_error = is_error;
-                    tool.output_summary = summarize_tool_output(redactor, &content);
-                }
-            }
+        match ev {
             EventKind::TurnChanges { changes } => {
-                let target_pos = turns
-                    .iter()
-                    .rposition(|t| t.request_id == changes.request_id)
-                    .or_else(|| turns.len().checked_sub(1));
-                if let Some(pos) = target_pos {
-                    let current = &mut turns[pos];
-                    current.changed_total = changes
-                        .summary
-                        .total_files
-                        .unwrap_or(changes.summary.entries.len() as u32);
-                    current.changed_files = changes.summary.entries;
-                }
-            }
-            EventKind::Subagent { update } => {
-                if update.title.is_some()
-                    && let Some(current) = turns.last_mut()
-                {
-                    current.subagent_count = current.subagent_count.saturating_add(1);
-                }
+                turn.changed_total = changes
+                    .summary
+                    .total_files
+                    .unwrap_or(changes.summary.entries.len() as u32);
+                turn.changed_files = changes.summary.entries;
             }
             EventKind::State { status, .. } => {
-                if let Some(current) = turns.last_mut() {
-                    current.status = Some(status);
-                }
+                turn.status = Some(status);
             }
             _ => {}
         }
     }
+    Ok(())
+}
 
-    for turn in &mut turns {
-        turn.assistant_text = clean_text(redactor, turn.assistant_text.trim(), DETAIL_REPLY_CHARS);
-        if turn.changed_files.is_empty()
-            && !turn.request_id.is_empty()
-            && let Ok(frozen) = store.turn_changes(session_id, &turn.request_id)
-        {
-            let summary = frozen.changes.summary;
-            turn.changed_total = summary.total_files.unwrap_or(summary.entries.len() as u32);
-            turn.changed_files = summary.entries;
+fn parse_single_turn(
+    store: &Store,
+    session_id: &str,
+    redactor: &Redactor,
+    (seq_start, seq_end_exclusive): (i64, Option<i64>),
+    reply_char_cap: usize,
+    child_reports: &mut HashMap<String, String>,
+) -> Result<Option<SingleTurnParse>> {
+    let upper = seq_end_exclusive.unwrap_or(i64::MAX);
+    let mut cursor_seq = seq_start.saturating_sub(1);
+    let mut current: Option<ParsedTurn> = None;
+    let mut tool_index: HashMap<String, usize> = HashMap::new();
+    let mut raw_tools: HashMap<String, EventKind> = HashMap::new();
+    let mut scanned = 0usize;
+    let mut truncated = false;
+    let raw_reply_byte_cap = reply_char_cap.saturating_mul(4).max(65_536);
+
+    loop {
+        let remaining = PER_TURN_EVENT_CAP.saturating_sub(scanned);
+        if remaining == 0 {
+            let has_more: bool = store.db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM events WHERE session_id = ?1 AND seq > ?2 AND seq < ?3)",
+                params![session_id, cursor_seq, upper],
+                |row| row.get(0),
+            )?;
+            if has_more {
+                truncated = true;
+                if let Some(ref mut turn) = current {
+                    apply_turn_tail_metadata(store, session_id, cursor_seq, upper, turn)?;
+                }
+            }
+            break;
+        }
+        let batch_limit = (remaining as i64).min(EVENT_STREAM_PAGE);
+        let rows = store
+            .db
+            .prepare(
+                "SELECT seq, at, CASE WHEN length(data) <= ?4 THEN data ELSE NULL END, length(data)
+                 FROM events
+                 WHERE session_id = ?1 AND seq > ?2 AND seq < ?3
+                 ORDER BY seq ASC
+                 LIMIT ?5",
+            )?
+            .query_map(
+                params![session_id, cursor_seq, upper, EVENT_ROW_CAP, batch_limit],
+                |row| {
+                    Ok((
+                        row.get::<_, i64>(0)?,
+                        row.get::<_, f64>(1)?,
+                        row.get::<_, Option<String>>(2)?,
+                        row.get::<_, i64>(3)?,
+                    ))
+                },
+            )?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+
+        if rows.is_empty() {
+            break;
+        }
+        let row_count = rows.len();
+        scanned = scanned.saturating_add(row_count);
+
+        for (seq, at, raw_json, byte_len) in rows {
+            cursor_seq = seq;
+            let Some(raw_json) = raw_json else {
+                if let Some(ref mut turn) = current
+                    && turn.assistant_text.is_empty()
+                {
+                    turn.assistant_text =
+                        format!("[包含超大事件记录（{byte_len} 字节），已省略原始负载]");
+                }
+                continue;
+            };
+            let Ok(event) = serde_json::from_str::<EventKind>(&raw_json) else {
+                continue;
+            };
+            match event {
+                EventKind::User { text, request_id }
+                | EventKind::QueuedMessageSent { text, request_id } => {
+                    if current.is_none() {
+                        let stripped = strip_user_manifests(&text);
+                        current = Some(ParsedTurn {
+                            request_id,
+                            at,
+                            user_text: clean_text(redactor, stripped, DETAIL_USER_CHARS),
+                            assistant_text: String::new(),
+                            tools: Vec::new(),
+                            changed_files: Vec::new(),
+                            changed_total: 0,
+                            subagent_count: 0,
+                            status: None,
+                            events_truncated: false,
+                        });
+                    }
+                }
+                EventKind::Text { text } => {
+                    if let Some(ref mut turn) = current
+                        && turn.assistant_text.len() < raw_reply_byte_cap
+                    {
+                        turn.assistant_text.push_str(&text);
+                    }
+                }
+                EventKind::Tool { id, name, input } => {
+                    raw_tools.insert(
+                        id.clone(),
+                        EventKind::Tool {
+                            id: id.clone(),
+                            name: name.clone(),
+                            input: input.clone(),
+                        },
+                    );
+                    if let Some(ref mut turn) = current
+                        && turn.tools.len() < TOOL_LIMIT_PER_TURN
+                    {
+                        let pos = turn.tools.len();
+                        turn.tools.push(SessionToolDigest {
+                            id: id.clone(),
+                            name: clean_text(redactor, &name, 128),
+                            input_summary: summarize_tool_input(redactor, &input),
+                            output_summary: None,
+                            is_error: false,
+                        });
+                        tool_index.insert(id, pos);
+                    }
+                }
+                EventKind::ToolResult {
+                    id,
+                    content,
+                    is_error,
+                } => {
+                    if let Some(tool_ev) = raw_tools.get(&id) {
+                        let res_ev = EventKind::ToolResult {
+                            id: id.clone(),
+                            content: content.clone(),
+                            is_error,
+                        };
+                        if let Some(report) =
+                            crate::agents::confirmed_child_report(tool_ev, &res_ev)
+                        {
+                            child_reports.insert(id.clone(), clean_text(redactor, &report, 1_200));
+                        }
+                    }
+                    if let Some(&tool_pos) = tool_index.get(&id)
+                        && let Some(ref mut turn) = current
+                        && let Some(tool) = turn.tools.get_mut(tool_pos)
+                    {
+                        tool.is_error = is_error;
+                        tool.output_summary = summarize_tool_output(redactor, &content);
+                    }
+                }
+                EventKind::TurnChanges { changes } => {
+                    if let Some(ref mut turn) = current {
+                        turn.changed_total = changes
+                            .summary
+                            .total_files
+                            .unwrap_or(changes.summary.entries.len() as u32);
+                        turn.changed_files = changes.summary.entries;
+                    }
+                }
+                EventKind::Subagent { update } => {
+                    if update.title.is_some()
+                        && let Some(ref mut turn) = current
+                    {
+                        turn.subagent_count = turn.subagent_count.saturating_add(1);
+                    }
+                }
+                EventKind::State { status, .. } => {
+                    if let Some(ref mut turn) = current {
+                        turn.status = Some(status);
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        if row_count < batch_limit as usize {
+            break;
         }
     }
 
-    Ok((turns, child_reports))
+    let Some(mut turn) = current else {
+        return Ok(None);
+    };
+    turn.assistant_text = clean_text(redactor, turn.assistant_text.trim(), reply_char_cap);
+    turn.events_truncated = truncated;
+    if turn.changed_files.is_empty()
+        && !turn.request_id.is_empty()
+        && let Ok(frozen) = store.turn_changes(session_id, &turn.request_id)
+    {
+        let summary = frozen.changes.summary;
+        turn.changed_total = summary.total_files.unwrap_or(summary.entries.len() as u32);
+        turn.changed_files = summary.entries;
+    }
+    Ok(Some(SingleTurnParse {
+        turn,
+        events_scanned: scanned,
+        truncated,
+    }))
+}
+
+type ParsedTurnRange = (Vec<(usize, ParsedTurn)>, HashMap<String, String>);
+
+fn parse_session_turn_range(
+    store: &Store,
+    session_id: &str,
+    redactor: &Redactor,
+    bounds: &TurnBoundaries,
+    start_turn: usize,
+    end_turn: usize,
+) -> Result<ParsedTurnRange> {
+    let mut out = Vec::new();
+    let mut child_reports = HashMap::new();
+    let effective_start = start_turn.max(bounds.base_turn);
+    let effective_end = end_turn.min(bounds.total_turns);
+    if effective_start >= effective_end {
+        return Ok((out, child_reports));
+    }
+    for turn_idx in effective_start..effective_end {
+        let rel = turn_idx - bounds.base_turn;
+        let seq_start = bounds.seqs[rel];
+        let seq_end = bounds.seqs.get(rel + 1).copied();
+        if let Some(parsed) = parse_single_turn(
+            store,
+            session_id,
+            redactor,
+            (seq_start, seq_end),
+            DETAIL_REPLY_CHARS,
+            &mut child_reports,
+        )? {
+            out.push((turn_idx, parsed.turn));
+        }
+    }
+    Ok((out, child_reports))
 }
 
 fn enrich_subagents(
@@ -681,19 +895,28 @@ pub fn local_catalog(
     limit: Option<u32>,
     include_archived: bool,
     session_ids: Option<&[String]>,
-) -> Result<Vec<SessionSummaryItem>> {
+) -> Result<(Vec<SessionSummaryItem>, Vec<String>)> {
     let cap = limit.unwrap_or(50).clamp(1, 200) as usize;
     let needle = query
         .map(str::trim)
         .filter(|q| !q.is_empty())
         .map(str::to_lowercase);
+    let mut warnings = Vec::new();
 
     if let Some(ids) = session_ids {
         let mut seen = HashSet::new();
         let mut out = Vec::new();
-        for raw_id in ids.iter().take(AUTHORIZED_SEARCH_SESSION_LIMIT) {
+        let mut unique_total = 0usize;
+        for raw_id in ids {
             let sid = raw_id.trim();
-            if sid.is_empty() || !seen.insert(sid) || is_side_chat_session(store, sid) {
+            if sid.is_empty() || !seen.insert(sid) {
+                continue;
+            }
+            unique_total = unique_total.saturating_add(1);
+            if seen.len() > MAX_SCOPED_SESSION_IDS {
+                continue;
+            }
+            if is_side_chat_session(store, sid) {
                 continue;
             }
             let Ok((session, project, updated_at)) = verify_visible_session(store, sid) else {
@@ -714,13 +937,24 @@ pub fn local_catalog(
                 host_id, host_name, &session, &project, updated_at, redactor,
             ));
         }
+        if unique_total > MAX_SCOPED_SESSION_IDS {
+            warnings.push(format!(
+                "已授权对话总数超过单次目录检索上限（{MAX_SCOPED_SESSION_IDS} 个），更早授权记录未完整展示"
+            ));
+        }
         out.sort_by(|a, b| {
             b.updated_at
                 .total_cmp(&a.updated_at)
                 .then_with(|| b.session_id.cmp(&a.session_id))
         });
-        out.truncate(cap);
-        return Ok(out);
+        if out.len() > cap {
+            let total_matched = out.len();
+            out.truncate(cap);
+            warnings.push(format!(
+                "主机 `{host_name}` 已授权对话共匹配 {total_matched} 条，当前按最近更新时间展示前 {cap} 条；可通过 --query 过滤或调整 --limit"
+            ));
+        }
+        return Ok((out, warnings));
     }
 
     let scan_cap = if needle.is_some() { 500i64 } else { cap as i64 };
@@ -776,7 +1010,7 @@ pub fn local_catalog(
             break;
         }
     }
-    Ok(out)
+    Ok((out, warnings))
 }
 
 pub fn local_overview(
@@ -790,29 +1024,35 @@ pub fn local_overview(
 ) -> Result<SessionOverview> {
     let (session, project, updated_at) = verify_visible_session(store, session_id)?;
     let meta = build_meta(host_id, host_name, &session, &project, updated_at, redactor);
-    let (parsed, child_reports) = parse_session_turns(store, session_id, redactor)?;
-    let total_turns = parsed.len() as u32;
+    let bounds = session_turn_boundaries(store, session_id)?;
+    let total_turns = bounds.total_turns as u32;
     let limit = turn_limit
         .unwrap_or(OVERVIEW_TURN_DEFAULT)
         .clamp(1, OVERVIEW_TURN_MAX) as usize;
     let start = match turn_offset {
-        Some(off) if off > 0 => (off.saturating_sub(1) as usize).min(parsed.len()),
-        _ => parsed.len().saturating_sub(limit),
+        Some(off) if off > 0 => (off.saturating_sub(1) as usize).min(bounds.total_turns),
+        _ => bounds.total_turns.saturating_sub(limit),
     };
-    let end = (start + limit).min(parsed.len());
-    let turns = parsed[start..end]
-        .iter()
-        .enumerate()
-        .map(|(idx, turn)| SessionTurnDigest {
-            turn_index: (start + idx + 1) as u32,
-            request_id: turn.request_id.clone(),
+    let end = (start + limit).min(bounds.total_turns);
+    let (parsed, child_reports) =
+        parse_session_turn_range(store, session_id, redactor, &bounds, start, end)?;
+    let turns = parsed
+        .into_iter()
+        .map(|(turn_idx, turn)| SessionTurnDigest {
+            turn_index: (turn_idx + 1) as u32,
+            request_id: turn.request_id,
             at: turn.at,
             user_text: clean_text(redactor, &turn.user_text, OVERVIEW_USER_CHARS),
-            assistant_text: clean_text(redactor, &turn.assistant_text, OVERVIEW_REPLY_CHARS),
+            assistant_text: format_reply_with_truncation(
+                redactor,
+                &turn.assistant_text,
+                OVERVIEW_REPLY_CHARS,
+                turn.events_truncated,
+            ),
             tool_count: turn.tools.len() as u32,
             changed_files: turn.changed_total.max(turn.changed_files.len() as u32),
             subagent_count: turn.subagent_count,
-            status: turn.status.clone(),
+            status: turn.status,
         })
         .collect();
     let subagents = enrich_subagents(load_subagents(store, session_id, redactor), &child_reports);
@@ -839,13 +1079,22 @@ pub fn local_turn_detail(
     }
     let (session, project, updated_at) = verify_visible_session(store, session_id)?;
     let meta = build_meta(host_id, host_name, &session, &project, updated_at, redactor);
-    let (mut parsed, child_reports) = parse_session_turns(store, session_id, redactor)?;
-    let total_turns = parsed.len() as u32;
+    let bounds = session_turn_boundaries(store, session_id)?;
+    let total_turns = bounds.total_turns as u32;
     let pos = (turn_index - 1) as usize;
-    if pos >= parsed.len() {
+    if pos >= bounds.total_turns {
         bail!("会话共有 {total_turns} 轮，未找到第 {turn_index} 轮");
     }
-    let turn = parsed.swap_remove(pos);
+    if pos < bounds.base_turn {
+        bail!(
+            "会话共有 {total_turns} 轮，第 {turn_index} 轮超出单次可索引历史范围（最近 {MAX_INDEXED_TURNS} 轮）"
+        );
+    }
+    let (mut parsed, child_reports) =
+        parse_session_turn_range(store, session_id, redactor, &bounds, pos, pos + 1)?;
+    let Some((_, turn)) = parsed.pop() else {
+        bail!("未找到第 {turn_index} 轮事件记录");
+    };
     let subagents = enrich_subagents(load_subagents(store, session_id, redactor), &child_reports);
     Ok(SessionTurnDetail {
         meta,
@@ -854,7 +1103,12 @@ pub fn local_turn_detail(
         request_id: turn.request_id,
         at: turn.at,
         user_text: turn.user_text,
-        assistant_text: turn.assistant_text,
+        assistant_text: format_reply_with_truncation(
+            redactor,
+            &turn.assistant_text,
+            DETAIL_REPLY_CHARS,
+            turn.events_truncated,
+        ),
         tools: turn.tools,
         changed_files: turn.changed_files,
         subagents,
@@ -916,7 +1170,7 @@ pub fn local_search(
                 continue;
             }
             unique_total = unique_total.saturating_add(1);
-            if items.len() >= AUTHORIZED_SEARCH_SESSION_LIMIT {
+            if seen.len() > MAX_SCOPED_SESSION_IDS {
                 continue;
             }
             if is_side_chat_session(store, sid) {
@@ -929,9 +1183,9 @@ pub fn local_search(
                 host_id, host_name, &session, &project, updated_at, redactor,
             ));
         }
-        if unique_total > AUTHORIZED_SEARCH_SESSION_LIMIT {
+        if unique_total > MAX_SCOPED_SESSION_IDS {
             warnings.push(format!(
-                "已授权对话超过单次搜索范围（上限 {AUTHORIZED_SEARCH_SESSION_LIMIT} 个），请通过 --session <REF> 指定对话检索"
+                "已授权对话总数超过单次检索上限（{MAX_SCOPED_SESSION_IDS} 个），更早授权记录未完整扫描"
             ));
         }
         items.sort_by(|a, b| {
@@ -939,6 +1193,13 @@ pub fn local_search(
                 .total_cmp(&a.updated_at)
                 .then_with(|| b.session_id.cmp(&a.session_id))
         });
+        if items.len() > AUTHORIZED_SEARCH_SESSION_LIMIT {
+            let total_visible = items.len();
+            items.truncate(AUTHORIZED_SEARCH_SESSION_LIMIT);
+            warnings.push(format!(
+                "主机 `{host_name}` 已授权对话共 {total_visible} 个，本次按最近更新时间扫描前 {AUTHORIZED_SEARCH_SESSION_LIMIT} 个，更早对话未完整扫描；可通过 --session <REF> 指定对话检索"
+            ));
+        }
         items
     } else {
         let scan_limit = (UNSCOPED_SEARCH_SESSION_LIMIT + 1) as i64;
@@ -1010,12 +1271,36 @@ pub fn local_search(
                 break;
             }
         }
-        let Ok((turns, child_reports)) = parse_session_turns(store, &meta.session_id, redactor)
-        else {
+        let Ok(bounds) = session_turn_boundaries(store, &meta.session_id) else {
             continue;
         };
-        for (idx, turn) in turns.iter().enumerate() {
-            let turn_no = (idx + 1) as u32;
+        let mut child_reports = HashMap::new();
+        let mut session_events_scanned = 0usize;
+        let mut session_truncated = bounds.base_turn > 0;
+        for turn_idx in (bounds.base_turn..bounds.total_turns).rev() {
+            if session_events_scanned >= SEARCH_SESSION_EVENT_BUDGET {
+                session_truncated = true;
+                break;
+            }
+            let rel = turn_idx - bounds.base_turn;
+            let seq_start = bounds.seqs[rel];
+            let seq_end = bounds.seqs.get(rel + 1).copied();
+            let Ok(Some(parsed)) = parse_single_turn(
+                store,
+                &meta.session_id,
+                redactor,
+                (seq_start, seq_end),
+                SEARCH_REPLY_CHARS,
+                &mut child_reports,
+            ) else {
+                continue;
+            };
+            session_events_scanned = session_events_scanned.saturating_add(parsed.events_scanned);
+            if parsed.truncated {
+                session_truncated = true;
+            }
+            let turn = parsed.turn;
+            let turn_no = (turn_idx + 1) as u32;
             if let Some(snippet) = excerpt_around(&turn.user_text, &needle, 220) {
                 hits.push(SessionSearchHit {
                     meta: meta.clone(),
@@ -1063,6 +1348,12 @@ pub fn local_search(
                 break;
             }
         }
+        if session_truncated && hits.len() < probe_cap {
+            warnings.push(format!(
+                "对话「{}」（{}）事件数量超过单次搜索上限，已优先检索最新轮次，较早事件未完整覆盖；可通过 `latte-continue turn` 查看早期轮次",
+                meta.title, meta.session_id
+            ));
+        }
         if hits.len() < probe_cap {
             let subs = enrich_subagents(
                 load_subagents(store, &meta.session_id, redactor),
@@ -1107,22 +1398,33 @@ pub fn local_snapshot(
 ) -> Result<CachedSessionSnapshot> {
     let (session, project, updated_at) = verify_visible_session(store, session_id)?;
     let meta = build_meta(host_id, host_name, &session, &project, updated_at, redactor);
-    let (parsed, child_reports) = parse_session_turns(store, session_id, redactor)?;
-    let total_turns = parsed.len() as u32;
+    let bounds = session_turn_boundaries(store, session_id)?;
+    let total_turns = bounds.total_turns as u32;
+    let start = bounds.total_turns.saturating_sub(SNAPSHOT_MAX_TURNS);
+    let (parsed, child_reports) = parse_session_turn_range(
+        store,
+        session_id,
+        redactor,
+        &bounds,
+        start,
+        bounds.total_turns,
+    )?;
     let subagents = enrich_subagents(load_subagents(store, session_id, redactor), &child_reports);
-    let start = parsed.len().saturating_sub(SNAPSHOT_MAX_TURNS);
     let mut turns: Vec<SessionTurnDetail> = parsed
         .into_iter()
-        .enumerate()
-        .skip(start)
-        .map(|(idx, turn)| SessionTurnDetail {
+        .map(|(turn_idx, turn)| SessionTurnDetail {
             meta: meta.clone(),
-            turn_index: (idx + 1) as u32,
+            turn_index: (turn_idx + 1) as u32,
             total_turns,
             request_id: turn.request_id,
             at: turn.at,
             user_text: clean_text(redactor, &turn.user_text, 4_000),
-            assistant_text: clean_text(redactor, &turn.assistant_text, 8_000),
+            assistant_text: format_reply_with_truncation(
+                redactor,
+                &turn.assistant_text,
+                8_000,
+                turn.events_truncated,
+            ),
             tools: turn.tools,
             changed_files: turn.changed_files,
             subagents: Vec::new(),
@@ -1751,7 +2053,8 @@ pub fn authorized_grants(
         .db
         .prepare(
             "SELECT peer_host_id, peer_session_id FROM peer_session_grants
-             WHERE local_session_id = ?1",
+             WHERE local_session_id = ?1
+             ORDER BY updated_at DESC",
         )?
         .query_map([caller_session_id], |row| {
             Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
@@ -2017,58 +2320,86 @@ pub fn local_live_status(
         )
         .unwrap_or(0);
 
-    let mut stmt = store.db.prepare(
-        "SELECT CASE WHEN length(data) <= ?2 THEN data ELSE NULL END
-         FROM events WHERE session_id = ?1 ORDER BY seq ASC LIMIT ?3",
+    let (total_turns, last_turn_seq): (u32, i64) = store.db.query_row(
+        "SELECT COUNT(*), COALESCE(MAX(seq), 0)
+         FROM events
+         WHERE session_id = ?1
+           AND json_extract(data, '$.kind') IN ('user', 'queued_message_sent')",
+        [session_id],
+        |row| Ok((row.get::<_, i64>(0)?.max(0) as u32, row.get::<_, i64>(1)?)),
     )?;
-    let rows = stmt
-        .query_map(params![session_id, EVENT_ROW_CAP, EVENT_SCAN_LIMIT], |r| {
-            r.get::<_, Option<String>>(0)
-        })?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
 
-    let mut total_turns = 0u32;
     let mut last_assistant = String::new();
     let mut status_message: Option<String> = None;
     let mut latest_phase: Option<ExecutionPhase> = None;
     let mut open_approvals: HashSet<String> = HashSet::new();
     let mut open_questions: HashSet<String> = HashSet::new();
+    let mut cursor_seq = last_turn_seq.saturating_sub(1);
+    let mut scanned = 0usize;
 
-    for raw in rows.into_iter().flatten() {
-        let Ok(ev) = serde_json::from_str::<EventKind>(&raw) else {
-            continue;
-        };
-        match ev {
-            EventKind::User { .. } | EventKind::QueuedMessageSent { .. } => {
-                total_turns = total_turns.saturating_add(1);
-                last_assistant.clear();
-                status_message = None;
-                latest_phase = None;
-                open_approvals.clear();
-                open_questions.clear();
+    while scanned < LIVE_STATUS_EVENT_CAP {
+        let batch_limit = ((LIVE_STATUS_EVENT_CAP - scanned) as i64).min(EVENT_STREAM_PAGE);
+        let rows = store
+            .db
+            .prepare(
+                "SELECT seq, CASE WHEN length(data) <= ?3 THEN data ELSE NULL END
+                 FROM events
+                 WHERE session_id = ?1
+                   AND seq > ?2
+                   AND json_extract(data, '$.kind') IN (
+                       'text', 'progress', 'approval', 'approval_resolved',
+                       'question', 'question_resolved', 'state'
+                   )
+                 ORDER BY seq ASC
+                 LIMIT ?4",
+            )?
+            .query_map(
+                params![session_id, cursor_seq, EVENT_ROW_CAP, batch_limit],
+                |r| Ok((r.get::<_, i64>(0)?, r.get::<_, Option<String>>(1)?)),
+            )?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        if rows.is_empty() {
+            break;
+        }
+        let count = rows.len();
+        scanned = scanned.saturating_add(count);
+        for (seq, raw_opt) in rows {
+            cursor_seq = seq;
+            let Some(raw) = raw_opt else {
+                continue;
+            };
+            let Ok(ev) = serde_json::from_str::<EventKind>(&raw) else {
+                continue;
+            };
+            match ev {
+                EventKind::Text { text } => {
+                    if last_assistant.len() < 16_384 {
+                        last_assistant.push_str(&text);
+                    }
+                }
+                EventKind::Progress { phase } => {
+                    latest_phase = Some(phase);
+                }
+                EventKind::Approval { request_id, .. } => {
+                    open_approvals.insert(request_id);
+                }
+                EventKind::ApprovalResolved { request_id, .. } => {
+                    open_approvals.remove(&request_id);
+                }
+                EventKind::Question { request_id, .. } => {
+                    open_questions.insert(request_id);
+                }
+                EventKind::QuestionResolved { request_id, .. } => {
+                    open_questions.remove(&request_id);
+                }
+                EventKind::State { message, .. } => {
+                    status_message = message;
+                }
+                _ => {}
             }
-            EventKind::Text { text } => {
-                last_assistant.push_str(&text);
-            }
-            EventKind::Progress { phase } => {
-                latest_phase = Some(phase);
-            }
-            EventKind::Approval { request_id, .. } => {
-                open_approvals.insert(request_id);
-            }
-            EventKind::ApprovalResolved { request_id, .. } => {
-                open_approvals.remove(&request_id);
-            }
-            EventKind::Question { request_id, .. } => {
-                open_questions.insert(request_id);
-            }
-            EventKind::QuestionResolved { request_id, .. } => {
-                open_questions.remove(&request_id);
-            }
-            EventKind::State { message, .. } => {
-                status_message = message;
-            }
-            _ => {}
+        }
+        if count < batch_limit as usize {
+            break;
         }
     }
 
@@ -2603,6 +2934,29 @@ fn filter_hits_by_grants(
         .collect())
 }
 
+fn collect_ordered_grant_ids(
+    grants: Vec<(Option<String>, String)>,
+    exclude_session_id: Option<&str>,
+) -> (Vec<String>, bool) {
+    let mut seen = HashSet::new();
+    let mut ordered = Vec::new();
+    let mut truncated = false;
+    for (_, sid) in grants {
+        if exclude_session_id.is_some_and(|ex| sid == ex) {
+            continue;
+        }
+        if !seen.insert(sid.clone()) {
+            continue;
+        }
+        if ordered.len() >= MAX_SCOPED_SESSION_IDS {
+            truncated = true;
+            continue;
+        }
+        ordered.push(sid);
+    }
+    (ordered, truncated)
+}
+
 pub(crate) async fn federated_list(
     s: &crate::Service,
     caller_session_id: Option<&str>,
@@ -2622,37 +2976,38 @@ pub(crate) async fn federated_list(
     };
     let (self_id, self_name) = peer_hub.self_identity();
     let redactor = host_redactor(providers);
+    let mut pre_warnings = Vec::new();
 
-    let scoped_ids: Option<Vec<String>> =
-        if let Some(caller_id) = caller_session_id.map(str::trim).filter(|s| !s.is_empty()) {
-            let grants = db(database, |store| {
-                authorized_grants(store, &self_id, &self_name, caller_id)
-            })?;
-            let external: Vec<String> = grants
-                .into_iter()
-                .map(|(_, sid)| sid)
-                .filter(|sid| sid != caller_id)
-                .collect::<BTreeSet<_>>()
-                .into_iter()
-                .collect();
-            if external.is_empty() {
-                return Ok((
-                    Vec::new(),
-                    vec![
-                        "当前对话尚未由用户 @ 显式引用其他对话；仅已显式 @ 引用的对话可被检索与交互"
-                            .into(),
-                    ],
+    let scoped_ids: Option<Vec<String>> = if let Some(caller_id) =
+        caller_session_id.map(str::trim).filter(|s| !s.is_empty())
+    {
+        let grants = db(database, |store| {
+            authorized_grants(store, &self_id, &self_name, caller_id)
+        })?;
+        let (external, truncated) = collect_ordered_grant_ids(grants, Some(caller_id));
+        if external.is_empty() {
+            return Ok((
+                Vec::new(),
+                vec![
+                    "当前对话尚未由用户 @ 显式引用其他对话；仅已显式 @ 引用的对话可被检索与交互"
+                        .into(),
+                ],
+            ));
+        }
+        if truncated {
+            pre_warnings.push(format!(
+                    "已授权对话总数超过单次目录检索上限（{MAX_SCOPED_SESSION_IDS} 个），当前优先检索最近授权的对话"
                 ));
-            }
-            Some(external)
-        } else {
-            None
-        };
+        }
+        Some(external)
+    } else {
+        None
+    };
 
     if let Some(ref sel) = host_selector
         && is_self_selector(sel, &self_id, &self_name)
     {
-        let items = db(database, |store| {
+        let (items, mut warnings) = db(database, |store| {
             local_catalog(
                 store,
                 &redactor,
@@ -2663,7 +3018,7 @@ pub(crate) async fn federated_list(
                 scoped_ids.as_deref(),
             )
         })?;
-        let mut warnings = Vec::new();
+        warnings.splice(0..0, pre_warnings);
         let mut filtered = filter_sessions_by_grants(
             database,
             &self_id,
@@ -2672,7 +3027,13 @@ pub(crate) async fn federated_list(
             items,
             &mut warnings,
         )?;
-        filtered.truncate(cap as usize);
+        if filtered.len() > cap as usize {
+            let total = filtered.len();
+            filtered.truncate(cap as usize);
+            warnings.push(format!(
+                "已授权对话共匹配 {total} 条，当前按最近更新时间展示前 {cap} 条；可通过 --query 过滤或调整 --limit"
+            ));
+        }
         return Ok((filtered, warnings));
     }
 
@@ -2691,6 +3052,7 @@ pub(crate) async fn federated_list(
                 sessions,
                 mut warnings,
             }) => {
+                warnings.splice(0..0, pre_warnings);
                 let mut filtered = filter_sessions_by_grants(
                     database,
                     &self_id,
@@ -2699,7 +3061,13 @@ pub(crate) async fn federated_list(
                     sessions,
                     &mut warnings,
                 )?;
-                filtered.truncate(cap as usize);
+                if filtered.len() > cap as usize {
+                    let total = filtered.len();
+                    filtered.truncate(cap as usize);
+                    warnings.push(format!(
+                        "已授权对话共匹配 {total} 条，当前按最近更新时间展示前 {cap} 条；可通过 --query 过滤或调整 --limit"
+                    ));
+                }
                 return Ok((filtered, warnings));
             }
             Ok(QueryResult::Error { code, message }) if code == "host_offline" => {
@@ -2714,7 +3082,8 @@ pub(crate) async fn federated_list(
                     )
                 })?;
                 if !cached.is_empty() {
-                    let mut warnings = vec![format!("{message}；以下结果来自本机缓存快照")];
+                    let mut warnings = pre_warnings;
+                    warnings.push(format!("{message}；以下结果来自本机缓存快照"));
                     let mut filtered = filter_sessions_by_grants(
                         database,
                         &self_id,
@@ -2723,7 +3092,12 @@ pub(crate) async fn federated_list(
                         cached,
                         &mut warnings,
                     )?;
-                    filtered.truncate(cap as usize);
+                    if filtered.len() > cap as usize {
+                        filtered.truncate(cap as usize);
+                        warnings.push(format!(
+                            "离线快照结果超过 {cap} 条上限，当前按最近更新时间展示前 {cap} 条"
+                        ));
+                    }
                     return Ok((filtered, warnings));
                 }
                 bail!("{message}");
@@ -2734,8 +3108,8 @@ pub(crate) async fn federated_list(
         }
     }
 
-    let (items, cached_count) = db(database, |store| {
-        let mut merged = if host_selector.is_none()
+    let (items, local_warnings, cached_count) = db(database, |store| {
+        let (mut merged, local_warnings) = if host_selector.is_none()
             || host_selector
                 .as_deref()
                 .is_some_and(|s| s.eq_ignore_ascii_case("all") || s == "*")
@@ -2750,7 +3124,7 @@ pub(crate) async fn federated_list(
                 scoped_ids.as_deref(),
             )?
         } else {
-            Vec::new()
+            (Vec::new(), Vec::new())
         };
         let cached = list_cached_snapshots(
             store,
@@ -2768,9 +3142,10 @@ pub(crate) async fn federated_list(
                 .then_with(|| b.session_id.cmp(&a.session_id))
         });
         merged.truncate(fetch_cap as usize);
-        Ok((merged, count))
+        Ok((merged, local_warnings, count))
     })?;
-    let mut warnings = Vec::new();
+    let mut warnings = pre_warnings;
+    warnings.extend(local_warnings);
     if host_selector.is_some() && items.is_empty() && scoped_ids.is_none() {
         bail!("当前未建立桌面端 SSH 桥接，且未找到目标主机的本地缓存对话");
     }
@@ -2785,7 +3160,13 @@ pub(crate) async fn federated_list(
         items,
         &mut warnings,
     )?;
-    filtered.truncate(cap as usize);
+    if filtered.len() > cap as usize {
+        let total = filtered.len();
+        filtered.truncate(cap as usize);
+        warnings.push(format!(
+            "已授权对话共匹配 {total} 条，当前按最近更新时间展示前 {cap} 条；可通过 --query 过滤或调整 --limit"
+        ));
+    }
     Ok((filtered, warnings))
 }
 
@@ -2817,6 +3198,7 @@ pub(crate) async fn federated_search(
     };
     let (self_id, self_name) = peer_hub.self_identity();
     let redactor = host_redactor(providers);
+    let mut pre_warnings = Vec::new();
 
     let scoped_ids: Option<Vec<String>> = if session_id.is_none()
         && let Some(caller_id) = caller_session_id.map(str::trim).filter(|s| !s.is_empty())
@@ -2824,14 +3206,13 @@ pub(crate) async fn federated_search(
         let grants = db(database, |store| {
             authorized_grants(store, &self_id, &self_name, caller_id)
         })?;
-        Some(
-            grants
-                .into_iter()
-                .map(|(_, sid)| sid)
-                .collect::<BTreeSet<_>>()
-                .into_iter()
-                .collect(),
-        )
+        let (ordered, truncated) = collect_ordered_grant_ids(grants, None);
+        if truncated {
+            pre_warnings.push(format!(
+                "已授权对话总数超过单次检索上限（{MAX_SCOPED_SESSION_IDS} 个），当前优先检索最近授权的对话"
+            ));
+        }
+        Some(ordered)
     } else {
         None
     };
@@ -2850,6 +3231,7 @@ pub(crate) async fn federated_search(
                 Some(fetch_cap),
             )
         })?;
+        warnings.splice(0..0, pre_warnings);
         let mut filtered = filter_hits_by_grants(
             database,
             &self_id,
@@ -2879,6 +3261,7 @@ pub(crate) async fn federated_search(
             .await
         {
             Ok(QueryResult::Search { hits, mut warnings }) => {
+                warnings.splice(0..0, pre_warnings);
                 let mut filtered = filter_hits_by_grants(
                     database,
                     &self_id,
@@ -2908,7 +3291,8 @@ pub(crate) async fn federated_search(
                     )
                 })?;
                 if !cached.is_empty() {
-                    let mut warnings = vec![format!("{message}；以下结果来自缓存快照")];
+                    let mut warnings = pre_warnings;
+                    warnings.push(format!("{message}；以下结果来自缓存快照"));
                     let mut filtered = filter_hits_by_grants(
                         database,
                         &self_id,
@@ -2928,7 +3312,7 @@ pub(crate) async fn federated_search(
         }
     }
 
-    let (hits, mut warnings, had_cached) = db(database, |store| {
+    let (hits, local_warnings, had_cached) = db(database, |store| {
         let (mut merged, warnings) = if host_selector.is_none()
             || host_selector
                 .as_deref()
@@ -2960,6 +3344,8 @@ pub(crate) async fn federated_search(
         merged.truncate(fetch_cap as usize);
         Ok((merged, warnings, had))
     })?;
+    let mut warnings = pre_warnings;
+    warnings.extend(local_warnings);
     if had_cached {
         warnings.push("桌面端 SSH 实时通道未连接，远端设备搜索结果来自缓存快照".into());
     }
@@ -3769,7 +4155,7 @@ mod tests {
 
         let redactor = Redactor::new(std::iter::empty::<String>());
         let scoped = vec![oldest.id.clone()];
-        let listed = local_catalog(
+        let (listed, list_warnings) = local_catalog(
             &store,
             &redactor,
             ("devbox", "Devbox"),
@@ -3780,6 +4166,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(listed.len(), 1);
+        assert!(list_warnings.is_empty());
         assert_eq!(listed[0].session_id, oldest.id);
 
         let (hits, warnings) = local_search(
@@ -3952,5 +4339,291 @@ mod tests {
             )
             .unwrap();
         assert_eq!(remaining, 0);
+    }
+
+    #[tokio::test]
+    async fn peer_hub_reconnect_watch_retains_signal_emitted_outside_await() {
+        let hub = PeerHub::default();
+        let mut rx = hub.subscribe_reconnect();
+        assert_eq!(*rx.borrow_and_update(), 0);
+        assert!(!rx.has_changed().unwrap());
+
+        // Simulate bridge registration occurring while run_watcher_loop is busy delivering
+        // another watcher (not currently awaiting rx.changed()).
+        let (tx, _out_rx) = mpsc::channel(4);
+        let _reg = hub
+            .register_bridge("devbox".into(), "Devbox".into(), tx)
+            .unwrap();
+
+        assert!(
+            rx.has_changed().unwrap(),
+            "watch receiver must retain unseen reconnect generation emitted while consumer was busy"
+        );
+        assert_eq!(*rx.borrow_and_update(), 1);
+        assert!(!rx.has_changed().unwrap());
+    }
+
+    #[test]
+    fn scoped_catalog_and_search_beyond_500_authorized_sessions_prioritize_newest_and_warn() {
+        let dir = tempfile::tempdir().unwrap();
+        let proj_dir = dir.path().join("repo");
+        std::fs::create_dir_all(&proj_dir).unwrap();
+        let store = Store::open(&dir.path().join("state.sqlite")).unwrap();
+        let project = store
+            .add_named_project(&proj_dir, Some("ManyAuthorized"))
+            .unwrap();
+        let redactor = Redactor::new(std::iter::empty::<String>());
+
+        let mut scoped_ids = Vec::with_capacity(520);
+        for idx in 0..519 {
+            let s = store
+                .create_session(project.id.clone(), "claude".into())
+                .unwrap();
+            store
+                .event(
+                    &s.id,
+                    EventKind::User {
+                        text: format!("older authorized turn {idx}"),
+                        request_id: format!("old-auth-{idx}"),
+                    },
+                )
+                .unwrap();
+            store
+                .db
+                .execute(
+                    "UPDATE events SET at = ?2 WHERE session_id = ?1",
+                    params![&s.id, 1_000.0 + f64::from(idx)],
+                )
+                .unwrap();
+            scoped_ids.push(s.id);
+        }
+
+        // Place the newest session at index 519 (past 500) so any pre-sort 500-item slice would miss it!
+        let mut newest = store
+            .create_session(project.id.clone(), "claude".into())
+            .unwrap();
+        newest.title = "Newest Authorized #520".into();
+        store.save(&newest).unwrap();
+        store
+            .event(
+                &newest.id,
+                EventKind::User {
+                    text: "contains newest_520th_authorized_marker".into(),
+                    request_id: "newest-520".into(),
+                },
+            )
+            .unwrap();
+        store
+            .db
+            .execute(
+                "UPDATE events SET at = 9999999999.0 WHERE session_id = ?1",
+                [&newest.id],
+            )
+            .unwrap();
+        scoped_ids.push(newest.id.clone());
+
+        let (listed, list_warnings) = local_catalog(
+            &store,
+            &redactor,
+            ("devbox", "Devbox"),
+            None,
+            Some(50),
+            false,
+            Some(&scoped_ids),
+        )
+        .unwrap();
+        assert_eq!(listed.len(), 50);
+        assert_eq!(
+            listed[0].session_id, newest.id,
+            "catalog must sort all authorized sessions by updated_at DESC before truncating"
+        );
+        assert!(
+            list_warnings.iter().any(|w| w.contains("520")),
+            "expected catalog truncation warning disclosing 520 matched sessions, got {list_warnings:?}"
+        );
+
+        let (hits, search_warnings) = local_search(
+            &store,
+            &redactor,
+            ("devbox", "Devbox"),
+            "newest_520th_authorized_marker",
+            None,
+            Some(&scoped_ids),
+            Some(20),
+        )
+        .unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].meta.session_id, newest.id);
+        assert!(
+            search_warnings.iter().any(|w| w.contains("520")),
+            "expected search truncation warning disclosing 520 authorized sessions, got {search_warnings:?}"
+        );
+    }
+
+    #[test]
+    fn session_reads_and_search_beyond_16384_events_cover_recent_turns_and_disclose_truncation() {
+        let dir = tempfile::tempdir().unwrap();
+        let proj_dir = dir.path().join("repo");
+        std::fs::create_dir_all(&proj_dir).unwrap();
+        let mut store = Store::open(&dir.path().join("state.sqlite")).unwrap();
+        let project = store
+            .add_named_project(&proj_dir, Some("DeepEvents"))
+            .unwrap();
+        let runs: Runs = Arc::default();
+        let redactor = Redactor::new(std::iter::empty::<String>());
+
+        let mut deep = store
+            .create_session(project.id.clone(), "claude".into())
+            .unwrap();
+        deep.title = "Deep Streaming Session".into();
+        deep.status = Status::Completed;
+        store.save(&deep).unwrap();
+
+        // Bulk-insert >16,500 streaming events in Turn 1 inside one SQLite transaction for speed,
+        // followed by Turn 2 after seq 16,500.
+        {
+            let tx = store.db.transaction().unwrap();
+            tx.execute(
+                "INSERT INTO events(session_id, at, data) VALUES (?1, ?2, ?3)",
+                params![
+                    &deep.id,
+                    1_000.0,
+                    serde_json::to_string(&EventKind::User {
+                        text: "turn 1 prompt".into(),
+                        request_id: "deep-t1".into(),
+                    })
+                    .unwrap()
+                ],
+            )
+            .unwrap();
+            let chunk_json = serde_json::to_string(&EventKind::Text { text: "x".into() }).unwrap();
+            {
+                let mut stmt = tx
+                    .prepare("INSERT INTO events(session_id, at, data) VALUES (?1, ?2, ?3)")
+                    .unwrap();
+                for i in 0..16_600 {
+                    stmt.execute(params![
+                        &deep.id,
+                        1_001.0 + f64::from(i) * 0.001,
+                        &chunk_json
+                    ])
+                    .unwrap();
+                }
+            }
+            tx.execute(
+                "INSERT INTO events(session_id, at, data) VALUES (?1, ?2, ?3)",
+                params![
+                    &deep.id,
+                    1_020.0,
+                    serde_json::to_string(&EventKind::State {
+                        status: Status::Completed,
+                        message: None,
+                    })
+                    .unwrap()
+                ],
+            )
+            .unwrap();
+            tx.execute(
+                "INSERT INTO events(session_id, at, data) VALUES (?1, ?2, ?3)",
+                params![
+                    &deep.id,
+                    2_000.0,
+                    serde_json::to_string(&EventKind::User {
+                        text: "turn 2 follow-up".into(),
+                        request_id: "deep-t2".into(),
+                    })
+                    .unwrap()
+                ],
+            )
+            .unwrap();
+            tx.execute(
+                "INSERT INTO events(session_id, at, data) VALUES (?1, ?2, ?3)",
+                params![
+                    &deep.id,
+                    2_001.0,
+                    serde_json::to_string(&EventKind::Text {
+                        text: "resolved post_16384_late_turn_fact cleanly".into(),
+                    })
+                    .unwrap()
+                ],
+            )
+            .unwrap();
+            tx.execute(
+                "INSERT INTO events(session_id, at, data) VALUES (?1, ?2, ?3)",
+                params![
+                    &deep.id,
+                    2_002.0,
+                    serde_json::to_string(&EventKind::State {
+                        status: Status::Completed,
+                        message: None,
+                    })
+                    .unwrap()
+                ],
+            )
+            .unwrap();
+            tx.commit().unwrap();
+        }
+
+        let overview =
+            local_overview(&store, &redactor, "local", "本机", &deep.id, None, None).unwrap();
+        assert_eq!(overview.total_turns, 2);
+        assert_eq!(overview.turns.len(), 2);
+        assert!(
+            overview.turns[0].assistant_text.contains("上限"),
+            "Turn 1 >8192 events must disclose per-turn stream truncation"
+        );
+        assert_eq!(overview.turns[0].status, Some(Status::Completed));
+        assert!(
+            overview.turns[1]
+                .assistant_text
+                .contains("post_16384_late_turn_fact"),
+            "Overview must reach Turn 2 past >16,384 events"
+        );
+
+        let turn_2 = local_turn_detail(&store, &redactor, "local", "本机", &deep.id, 2).unwrap();
+        assert_eq!(turn_2.turn_index, 2);
+        assert_eq!(turn_2.total_turns, 2);
+        assert!(turn_2.assistant_text.contains("post_16384_late_turn_fact"));
+
+        let live = local_live_status(&store, &runs, &redactor, "local", "本机", &deep.id).unwrap();
+        assert_eq!(live.total_turns, 2);
+        assert!(
+            live.last_assistant_text
+                .as_deref()
+                .unwrap()
+                .contains("post_16384_late_turn_fact")
+        );
+
+        let scoped = vec![deep.id.clone()];
+        let (hits, _) = local_search(
+            &store,
+            &redactor,
+            ("local", "本机"),
+            "post_16384_late_turn_fact",
+            None,
+            Some(&scoped),
+            Some(10),
+        )
+        .unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].turn_index, Some(2));
+
+        let (empty_hits, trunc_warnings) = local_search(
+            &store,
+            &redactor,
+            ("local", "本机"),
+            "never_present_anywhere_token",
+            None,
+            Some(&scoped),
+            Some(10),
+        )
+        .unwrap();
+        assert!(empty_hits.is_empty());
+        assert!(
+            trunc_warnings
+                .iter()
+                .any(|w| w.contains("超过单次搜索上限")),
+            "expected search event-cap truncation warning, got {trunc_warnings:?}"
+        );
     }
 }

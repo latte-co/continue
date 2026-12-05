@@ -207,7 +207,13 @@ pub async fn execute_query(
                     .total_cmp(&a.updated_at)
                     .then_with(|| b.session_id.cmp(&a.session_id))
             });
-            sessions.truncate(cap as usize);
+            if sessions.len() > cap as usize {
+                let total = sessions.len();
+                sessions.truncate(cap as usize);
+                warnings.push(format!(
+                    "跨设备已授权对话共匹配 {total} 条，当前按最近更新时间展示前 {cap} 条；可通过 --host 或 --query 缩小范围"
+                ));
+            }
             QueryResult::Sessions { sessions, warnings }
         }
         Query::Search {

@@ -347,6 +347,7 @@ impl Store {
                 DROP TABLE side_chats_legacy;")?;
         }
         migration.execute_batch("CREATE INDEX IF NOT EXISTS side_chats_parent ON side_chats(parent_id);
+        CREATE INDEX IF NOT EXISTS events_turn_starts ON events(session_id,seq ASC) WHERE json_extract(data,'$.kind') IN ('user','queued_message_sent');
         CREATE INDEX IF NOT EXISTS events_recent_activity_v2 ON events(session_id,seq DESC) WHERE json_extract(data,'$.kind') IN ('user','queued_message_sent','text','tool','tool_result','approval','approval_resolved','subagent');
         CREATE INDEX IF NOT EXISTS events_workdir_tool_calls ON events(session_id,seq DESC) WHERE json_extract(data,'$.kind')='tool' AND lower(COALESCE(json_extract(data,'$.name'),'')) NOT IN ('read','glob','grep','ls','webfetch','websearch','todowrite','todoread','skill','askuserquestion','taskoutput','taskstop');
         CREATE INDEX IF NOT EXISTS events_workdir_tool_results ON events(session_id,json_extract(data,'$.id'),seq ASC,COALESCE(json_extract(data,'$.is_error'),0)) WHERE json_extract(data,'$.kind')='tool_result';

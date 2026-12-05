@@ -1327,7 +1327,7 @@ async fn dispatch_admitted(
         } => {
             let (host_id, host_name) = s.peer_hub.self_identity();
             let redactor = peer_sessions::host_redactor(&s.providers);
-            let sessions = db(&s.database, |d| {
+            let (sessions, warnings) = db(&s.database, |d| {
                 peer_sessions::local_catalog(
                     d,
                     &redactor,
@@ -1338,10 +1338,7 @@ async fn dispatch_admitted(
                     session_ids.as_deref(),
                 )
             })?;
-            Response::SessionCatalog {
-                sessions,
-                warnings: Vec::new(),
-            }
+            Response::SessionCatalog { sessions, warnings }
         }
         Request::LocalSessionOverview {
             session_id,

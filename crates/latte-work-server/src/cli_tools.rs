@@ -671,16 +671,27 @@ async fn dispatch_cli_command(
 /// Background dispatcher that settles one-shot `peer_session_watchers` when target turns complete.
 pub(crate) async fn run_watcher_loop(service: crate::Service) {
     let mut cursor = (0.0f64, String::new());
+    let mut reconnect_rx = service.peer_hub.subscribe_reconnect();
+    let _ = *reconnect_rx.borrow_and_update();
     loop {
-        tokio::select! {
-            () = tokio::time::sleep(Duration::from_millis(350)) => {}
-            () = service.peer_hub.wait_reconnected() => {
-                cursor = (0.0, String::new());
-                let _ = db(&service.database, |store| {
-                    peer_sessions::reset_watcher_backoffs(store);
-                    Ok(())
-                });
+        let reconnected = if reconnect_rx.has_changed().unwrap_or(false) {
+            let _ = *reconnect_rx.borrow_and_update();
+            true
+        } else {
+            tokio::select! {
+                () = tokio::time::sleep(Duration::from_millis(350)) => false,
+                changed = reconnect_rx.changed() => {
+                    let _ = *reconnect_rx.borrow_and_update();
+                    changed.is_ok()
+                }
             }
+        };
+        if reconnected {
+            cursor = (0.0, String::new());
+            let _ = db(&service.database, |store| {
+                peer_sessions::reset_watcher_backoffs(store);
+                Ok(())
+            });
         }
         let (self_id, self_name) = service.peer_hub.self_identity();
         let redactor = peer_sessions::host_redactor(&service.providers);
