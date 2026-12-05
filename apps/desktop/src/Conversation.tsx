@@ -55,6 +55,11 @@ import {
   composerReferenceScope,
   resolveComposerReferences,
 } from "./Composer";
+import { WelcomeSnowStage } from "./WelcomeSnow";
+import {
+  setAmbientMotionEnabled,
+  useResolvedAmbientMotion,
+} from "./welcomeSnowStore";
 import {
   useComposerPrediction,
   type ComposerPredictionResponse,
@@ -841,12 +846,122 @@ export function Conversation({
       action: { label: "知道了", run: () => setInlineRefError("") },
     },
   ]);
+  const ambientMotion = useResolvedAmbientMotion();
+  const isBlankNewTask =
+    !session &&
+    events.length === 0 &&
+    !preparingHistory &&
+    !sending &&
+    !concealSubmitted;
+  const runStartedAt = useRef<{ sessionId: string; startedAt: number } | null>(
+    null,
+  );
+  const [completionGlint, setCompletionGlint] = useState(0);
+  useEffect(() => {
+    const sid = session?.id;
+    const status = session?.status;
+    if (!sid || historyLoading) {
+      runStartedAt.current = null;
+      return;
+    }
+    if (status === "running") {
+      if (runStartedAt.current?.sessionId !== sid) {
+        runStartedAt.current = { sessionId: sid, startedAt: Date.now() };
+      }
+      return;
+    }
+    if (
+      status === "completed" &&
+      runStartedAt.current?.sessionId === sid &&
+      ambientMotion.enabled &&
+      !settingsOpen &&
+      Date.now() - runStartedAt.current.startedAt >= 15_000
+    ) {
+      runStartedAt.current = null;
+      setCompletionGlint((count) => count + 1);
+      return;
+    }
+    if (status !== "waiting") {
+      runStartedAt.current = null;
+    }
+  }, [
+    session?.id,
+    session?.status,
+    historyLoading,
+    ambientMotion.enabled,
+    settingsOpen,
+  ]);
+  useEffect(() => {
+    setCompletionGlint(0);
+  }, [session?.id]);
+  useEffect(() => {
+    if (completionGlint === 0) return;
+    const timer = window.setTimeout(() => setCompletionGlint(0), 950);
+    return () => window.clearTimeout(timer);
+  }, [completionGlint]);
+  const wasBlankNewTask = useRef(false);
+  const exitingFromSend = useRef(false);
+  const sendTargetDraftKey = useRef<string | null>(null);
+  if (isBlankNewTask) {
+    wasBlankNewTask.current = true;
+    exitingFromSend.current = false;
+    sendTargetDraftKey.current = null;
+  } else if (wasBlankNewTask.current) {
+    wasBlankNewTask.current = false;
+    exitingFromSend.current = sending || concealSubmitted;
+    sendTargetDraftKey.current =
+      exitingFromSend.current && draftKey !== "new-task" ? draftKey : null;
+  } else if (exitingFromSend.current && draftKey !== "new-task") {
+    if (
+      sendTargetDraftKey.current === null &&
+      (sending || concealSubmitted || submission.current?.key === "new-task")
+    ) {
+      sendTargetDraftKey.current = draftKey;
+    } else if (draftKey !== sendTargetDraftKey.current) {
+      exitingFromSend.current = false;
+    }
+  }
+  const instantWelcomeExit = !isBlankNewTask && !exitingFromSend.current;
+  const showWelcomeEffect = ambientMotion.enabled && isBlankNewTask;
+  const showRunningStream =
+    ambientMotion.enabled &&
+    Boolean(active) &&
+    !isBlankNewTask &&
+    !historyLoading &&
+    !settingsOpen &&
+    pendingApprovals.length === 0 &&
+    pendingQuestions.length === 0;
   return (
     <section
       className="conversation"
       ref={root}
       data-preparing={!connected && (connecting || !connectionError)}
+      data-ambient-motion={ambientMotion.enabled ? "on" : "off"}
+      data-ambient-effect={ambientMotion.resolved}
     >
+      <div
+        className="conversation-focus-ambient"
+        data-welcome={isBlankNewTask}
+        aria-hidden="true"
+      />
+      {completionGlint > 0 && ambientMotion.enabled && (
+        <div
+          key={completionGlint}
+          className="conversation-completion-glint"
+          aria-hidden="true"
+        />
+      )}
+      <WelcomeSnowStage
+        spotlightActive={isBlankNewTask}
+        effect={ambientMotion.activeEffect}
+        effectActive={showWelcomeEffect}
+        instantExit={instantWelcomeExit}
+        paused={settingsOpen}
+        stageRef={root}
+        onHide={() => {
+          setAmbientMotionEnabled(false);
+        }}
+      />
       <div
         className="conversation-history"
         data-turn-navigation={showTurnNavigation}
@@ -1452,6 +1567,14 @@ export function Conversation({
           }}
         />
         <Composer
+          welcomeEffect={ambientMotion.activeEffect}
+          winterDecor={
+            showWelcomeEffect &&
+            pendingApprovals.length === 0 &&
+            pendingQuestions.length === 0
+          }
+          runningStream={showRunningStream}
+          winterInstantExit={instantWelcomeExit}
           prediction={prediction.prediction}
           onDismissPrediction={prediction.dismiss}
           predictionBlocked={predictionBlocked}
