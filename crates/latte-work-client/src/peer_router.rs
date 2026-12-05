@@ -78,11 +78,51 @@ async fn host_rpc(client: &Arc<Mutex<Client>>, request: Request) -> Result<Respo
     guard.request(request).await.map_err(|e| format!("{e:#}"))
 }
 
-/// Execute a 1-hop read-only peer query across registered host connections.
+/// Maximum pre-write preparation window before a side-effecting peer RPC may start.
+/// Together with `Client::exchange` (`25s`), any initiated mutation finishes within `<= 33s`,
+/// strictly inside `PeerHub::query` (`36s`) and CLI socket read timeouts (`42s`).
+pub const PEER_MUTATION_START_BUDGET: Duration = Duration::from_secs(8);
+
+async fn host_rpc_before_deadline(
+    client: &Arc<Mutex<Client>>,
+    start_deadline: tokio::time::Instant,
+    request: Request,
+) -> std::result::Result<Response, QueryResult> {
+    let Ok(mut guard) = tokio::time::timeout_at(start_deadline, client.lock()).await else {
+        return Err(QueryResult::Error {
+            code: "peer_timeout".into(),
+            message: "目标主机连接繁忙，请求未发送；请稍后重试".into(),
+        });
+    };
+    if tokio::time::Instant::now() >= start_deadline {
+        return Err(QueryResult::Error {
+            code: "peer_timeout".into(),
+            message: "目标主机连接繁忙，请求未发送；请稍后重试".into(),
+        });
+    }
+    guard
+        .request(request)
+        .await
+        .map_err(|e| QueryResult::Error {
+            code: "host_offline".into(),
+            message: format!("{e:#}"),
+        })
+}
+
+/// Execute a 1-hop peer query across registered host connections.
 pub async fn execute_query(
     origin_host_id: &str,
     hosts: Vec<PeerHostDescriptor>,
     query: Query,
+) -> QueryResult {
+    execute_query_with_budget(origin_host_id, hosts, query, PEER_MUTATION_START_BUDGET).await
+}
+
+pub async fn execute_query_with_budget(
+    origin_host_id: &str,
+    hosts: Vec<PeerHostDescriptor>,
+    query: Query,
+    mutation_start_budget: Duration,
 ) -> QueryResult {
     match query {
         Query::Hosts => QueryResult::Hosts {
@@ -495,8 +535,10 @@ pub async fn execute_query(
                     message: format!("主机 `{}` ({}) 当前未连接", desc.host_name, desc.host_id),
                 };
             };
-            match host_rpc(
+            let start_deadline = tokio::time::Instant::now() + mutation_start_budget;
+            match host_rpc_before_deadline(
                 client,
+                start_deadline,
                 Request::DeliverPeerSessionNotice {
                     session_id,
                     caller,
@@ -514,10 +556,7 @@ pub async fn execute_query(
                     code: "protocol_mismatch".into(),
                     message: "目标主机返回了不兼容的事件投递响应".into(),
                 },
-                Err(message) => QueryResult::Error {
-                    code: "host_offline".into(),
-                    message,
-                },
+                Err(err) => err,
             }
         }
         Query::DeliverMessage {
@@ -537,9 +576,11 @@ pub async fn execute_query(
                     message: format!("主机 `{}` ({}) 当前未连接", desc.host_name, desc.host_id),
                 };
             };
+            let start_deadline = tokio::time::Instant::now() + mutation_start_budget;
             let provider = if let Some(resolver) = &desc.launch_config {
-                let agent = match host_rpc(
+                let agent = match host_rpc_before_deadline(
                     client,
+                    start_deadline,
                     Request::Session {
                         session_id: session_id.clone(),
                     },
@@ -556,40 +597,46 @@ pub async fn execute_query(
                             message: "目标主机会话读取响应异常".into(),
                         };
                     }
-                    Err(message) => {
-                        return QueryResult::Error {
-                            code: "host_offline".into(),
-                            message,
-                        };
-                    }
+                    Err(err) => return err,
                 };
-                match resolver(agent).await {
-                    Ok(cfg) => Some(cfg),
-                    Err(message) => {
+                if tokio::time::Instant::now() >= start_deadline {
+                    return QueryResult::Error {
+                        code: "peer_timeout".into(),
+                        message: "目标主机准备超时，消息未发送；请稍后重试".into(),
+                    };
+                }
+                match tokio::time::timeout_at(start_deadline, resolver(agent)).await {
+                    Ok(Ok(cfg)) => Some(cfg),
+                    Ok(Err(message)) => {
                         return QueryResult::Error {
                             code: "provider_error".into(),
                             message,
+                        };
+                    }
+                    Err(_) => {
+                        return QueryResult::Error {
+                            code: "peer_timeout".into(),
+                            message: "目标主机解析 Provider 配置超时，消息未发送；请稍后重试"
+                                .into(),
                         };
                     }
                 }
             } else {
                 Some(TurnProvider::Cli)
             };
-            let rpc_result =
-                match tokio::time::timeout(Duration::from_secs(10), client.lock()).await {
-                    Ok(mut guard) => guard
-                        .request(Request::DeliverPeerSessionMessage {
-                            session_id,
-                            request_id,
-                            caller,
-                            text,
-                            provider,
-                        })
-                        .await
-                        .map_err(|e| format!("{e:#}")),
-                    Err(_) => Err("目标主机连接繁忙，请稍后重试".to_owned()),
-                };
-            match rpc_result {
+            match host_rpc_before_deadline(
+                client,
+                start_deadline,
+                Request::DeliverPeerSessionMessage {
+                    session_id,
+                    request_id,
+                    caller,
+                    text,
+                    provider,
+                },
+            )
+            .await
+            {
                 Ok(Response::PeerSessionDelivered { mut outcome }) => {
                     outcome.target_host_id.clone_from(&desc.host_id);
                     QueryResult::Delivered { outcome }
@@ -599,10 +646,7 @@ pub async fn execute_query(
                     code: "protocol_mismatch".into(),
                     message: "目标主机返回了不兼容的消息投递响应".into(),
                 },
-                Err(message) => QueryResult::Error {
-                    code: "host_offline".into(),
-                    message,
-                },
+                Err(err) => err,
             }
         }
         Query::Watch {
@@ -622,8 +666,10 @@ pub async fn execute_query(
                     message: format!("主机 `{}` ({}) 当前未连接", desc.host_name, desc.host_id),
                 };
             };
-            match host_rpc(
+            let start_deadline = tokio::time::Instant::now() + mutation_start_budget;
+            match host_rpc_before_deadline(
                 client,
+                start_deadline,
                 Request::WatchPeerSession {
                     session_id,
                     caller,
@@ -642,10 +688,7 @@ pub async fn execute_query(
                     code: "protocol_mismatch".into(),
                     message: "目标主机返回了不兼容的完成订阅响应".into(),
                 },
-                Err(message) => QueryResult::Error {
-                    code: "host_offline".into(),
-                    message,
-                },
+                Err(err) => err,
             }
         }
     }

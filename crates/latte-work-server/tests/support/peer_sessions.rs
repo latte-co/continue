@@ -394,6 +394,18 @@ async fn cross_host_peer_bridge_cli_redaction_and_offline_snapshot_fallback() {
         .await,
         Response::Providers { .. }
     ));
+    assert!(matches!(
+        ask(
+            &mut local_ctl,
+            Request::RenameSession {
+                session_id: local_sess.clone(),
+                title: "本地基准 sk-local_target_title_secret_1234567890abcdef".into(),
+                provider: Some(latte_work_protocol::TurnProvider::Cli),
+            },
+        )
+        .await,
+        Response::Session { .. }
+    ));
     let secret_send: serde_json::Value = serde_json::from_str(
         &run_turn(
             &mut devbox_ctl,
@@ -407,6 +419,13 @@ async fn cross_host_peer_bridge_cli_redaction_and_offline_snapshot_fallback() {
     )
     .expect("valid secret send json");
     assert_eq!(secret_send["outcome"]["delivery"], "started");
+    assert!(
+        !secret_send["outcome"]["target_title"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("local_target_title_secret"),
+        "SessionSendOutcome.target_title must redact target-host secrets before returning to source host: {secret_send}"
+    );
     let local_after_secret = wait(&mut local_ctl, &local_sess, Status::Completed).await;
     assert!(
         local_after_secret.iter().all(|ev| match &ev.event {
@@ -544,6 +563,88 @@ async fn cross_host_peer_bridge_cli_redaction_and_offline_snapshot_fallback() {
         );
         tokio::time::sleep(Duration::from_millis(150)).await;
     }
+
+    // 8b. Same-host `latte-continue send` while the desktop bridge is disconnected must fail
+    //     explicitly for BOTH existing CLI sessions and brand-new unstarted draft sessions.
+    drop(local_bridge);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let draft_target_dir = tempfile::tempdir().unwrap();
+    let draft_target_sess = session(&mut local_ctl, draft_target_dir.path()).await;
+    let disconnected_existing_send = run_turn(
+        &mut local_ctl,
+        &local_sess,
+        "cli-same-host-bridge-disconnected-existing",
+        &format!("latte-continue:send local/{unreferenced_sess} 'echo-reply:断桥后绝不能用错账号'"),
+    )
+    .await;
+    assert!(
+        disconnected_existing_send.starts_with("ERR(")
+            && disconnected_existing_send.contains("桌面端桥接当前未连接"),
+        "same-host send to existing session after bridge disconnect must fail explicitly, got: {disconnected_existing_send}"
+    );
+    let unref_after_disconnect = match ask(
+        &mut local_ctl,
+        Request::Poll {
+            session_id: unreferenced_sess.clone(),
+            after: 0.0,
+        },
+    )
+    .await
+    {
+        Response::Events { events, .. } => events,
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(
+        unref_after_disconnect.len(),
+        unref_events.len(),
+        "existing target session must receive no new events when bridge is disconnected"
+    );
+
+    let disconnected_draft_send = run_turn(
+        &mut local_ctl,
+        &local_sess,
+        "cli-same-host-bridge-disconnected-draft",
+        &with_session_mention(
+            &format!(
+                "latte-continue:send local/{draft_target_sess} 'echo-reply:草稿会话断桥绝不能启动默认CLI'"
+            ),
+            "local",
+            "本机",
+            &draft_target_sess,
+        ),
+    )
+    .await;
+    assert!(
+        disconnected_draft_send.starts_with("ERR(")
+            && disconnected_draft_send.contains("桌面端桥接当前未连接"),
+        "same-host send to draft session after bridge disconnect must fail explicitly, got: {disconnected_draft_send}"
+    );
+    let draft_after_disconnect = match ask(
+        &mut local_ctl,
+        Request::Poll {
+            session_id: draft_target_sess,
+            after: 0.0,
+        },
+    )
+    .await
+    {
+        Response::Events { events, .. } => events,
+        other => panic!("{other:?}"),
+    };
+    assert!(
+        draft_after_disconnect.is_empty(),
+        "draft target session must remain untouched when bridge is disconnected"
+    );
+    let mut local_bridge = local_host.client().await;
+    local_bridge
+        .enable_peer_bridge(
+            "local".into(),
+            "本机".into(),
+            hub.handler_for("local".into()),
+        )
+        .await
+        .expect("reconnect local peer bridge after same-host disconnect check");
+    let _keep_local_bridge = &local_bridge;
 
     // 9. Disabling `Continue Sessions` under Platform skills immediately gates `latte-continue`!
     assert!(matches!(

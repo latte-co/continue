@@ -445,8 +445,11 @@ async fn connection(stream: UnixStream, service: Service) -> Result<()> {
 
     let writer_task = tokio::spawn(async move {
         while let Some((bytes, flushed)) = out_rx.recv().await {
-            tokio::time::timeout(Duration::from_secs(15), writer.write_all(&bytes)).await??;
-            writer.flush().await?;
+            tokio::time::timeout(Duration::from_secs(15), async {
+                writer.write_all(&bytes).await?;
+                writer.flush().await
+            })
+            .await??;
             if let Some(ack) = flushed {
                 let _ = ack.send(());
             }
@@ -462,22 +465,34 @@ async fn connection(stream: UnixStream, service: Service) -> Result<()> {
         while let Some(line) = req_rx.recv().await {
             if let Ok(request) = serde_json::from_str::<upgrade::Request>(&line) {
                 let response = upgrade::handle(&dispatch_service, request, &mut claims).await;
-                let mut bytes = serde_json::to_vec(&response)?;
-                bytes.push(b'\n');
                 let is_upgrade_ready = matches!(response, upgrade::Response::UpgradeReady);
+                let mut bytes = match serde_json::to_vec(&response) {
+                    Ok(bytes) => bytes,
+                    Err(err) => {
+                        if is_upgrade_ready {
+                            dispatch_service.lifecycle.shutdown.notify_one();
+                        }
+                        return Err(err.into());
+                    }
+                };
+                bytes.push(b'\n');
                 let (ack_tx, ack_rx) = if is_upgrade_ready {
                     let (tx, rx) = oneshot::channel();
                     (Some(tx), Some(rx))
                 } else {
                     (None, None)
                 };
-                if dispatch_out.send((bytes, ack_tx)).await.is_err() {
-                    break;
-                }
-                if let Some(rx) = ack_rx
-                    && rx.await.is_ok()
-                {
+                let queued = dispatch_out.send((bytes, ack_tx)).await.is_ok();
+                if let Some(rx) = ack_rx {
+                    // Always notify shutdown once draining has been set by UpgradeReady,
+                    // even if socket write/flush failed or the client disconnected early.
+                    if queued {
+                        let _ = rx.await;
+                    }
                     dispatch_service.lifecycle.shutdown.notify_one();
+                }
+                if !queued {
+                    break;
                 }
                 continue;
             }
@@ -698,67 +713,13 @@ pub(crate) async fn deliver_local_peer_message(
             )
         });
     }
-    let effective_provider = match provider {
-        Some(explicit) => Some(explicit),
-        None => {
-            let candidate = {
-                let store = s
-                    .providers
-                    .lock()
-                    .map_err(|_| anyhow::anyhow!("Provider 配置锁异常"))?;
-                let host_cfg = store.launch_config(&target_session.agent);
-                let snapshot = host_cfg.provider.map(|resolved| {
-                    Box::new(latte_work_protocol::ProviderSnapshot {
-                        provider: resolved.metadata,
-                        credential: resolved.credential,
-                    })
-                });
-                if host_cfg.environment.is_empty() {
-                    snapshot
-                        .map(latte_work_protocol::TurnProvider::Snapshot)
-                        .unwrap_or(latte_work_protocol::TurnProvider::Cli)
-                } else {
-                    latte_work_protocol::TurnProvider::Configured {
-                        provider: snapshot,
-                        environment: host_cfg.environment,
-                    }
-                }
-            };
-            let candidate_fp = providers::turn_fingerprint(Some(&candidate))?;
-            let historical_fp: Option<String> = db(&s.database, |d| {
-                if let Some(ref native_id) = target_session.native_id
-                    && let Some(fp) = d
-                        .db
-                        .query_row(
-                            "SELECT fingerprint FROM native_session_contexts WHERE session_id=?1 AND native_id=?2",
-                            rusqlite::params![&session_id, native_id],
-                            |row| row.get::<_, Option<String>>(0),
-                        )
-                        .ok()
-                        .flatten()
-                {
-                    return Ok(Some(fp));
-                }
-                Ok(d.db
-                    .query_row(
-                        "SELECT provider_fingerprint FROM requests WHERE session_id=?1 ORDER BY rowid DESC LIMIT 1",
-                        [&session_id],
-                        |row| row.get::<_, Option<String>>(0),
-                    )
-                    .ok()
-                    .flatten())
-            })?;
-            if let Some(ref expected_fp) = historical_fp
-                && candidate_fp.as_deref() != Some(expected_fp.as_str())
-            {
-                drop(admission);
-                bail!(
-                    "桌面端桥接未连接，无法获取目标对话绑定的自定义 Provider 或执行环境配置；拒绝降级为默认 CLI 执行"
-                );
-            }
-            Some(candidate)
-        }
+    let Some(explicit_provider) = provider else {
+        drop(admission);
+        bail!(
+            "桌面端桥接当前未连接，无法验证目标对话的 Provider 与账号配置；拒绝回退默认 CLI 执行"
+        );
     };
+    let effective_provider = Some(explicit_provider);
     let next_hop = caller.hop.saturating_add(1);
     db(&s.database, |d| {
         peer_sessions::record_inbound_grant(d, &session_id, &caller)?;
@@ -801,7 +762,7 @@ pub(crate) async fn deliver_local_peer_message(
     Ok(latte_work_protocol::SessionSendOutcome {
         target_host_id: self_id,
         target_session_id: session_id,
-        target_title: target_session.title,
+        target_title: peer_sessions::redact_title(&redactor, &target_session.title),
         request_id: Some(request_id),
         delivery,
         hop: next_hop,

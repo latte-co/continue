@@ -123,8 +123,8 @@ impl CliCommand {
     fn client_timeout_secs(&self) -> u64 {
         match self {
             Self::Wait { timeout_secs, .. } => (*timeout_secs).clamp(1, 300).saturating_add(25),
-            Self::Send { .. } => 25,
-            _ => 15,
+            Self::Send { .. } | Self::Event { .. } | Self::Watch { .. } => 42,
+            _ => 22,
         }
     }
 }

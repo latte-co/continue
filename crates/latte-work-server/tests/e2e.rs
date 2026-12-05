@@ -3035,6 +3035,41 @@ async fn upgrade_refuses_tasks_and_terminals_then_drains_existing_clients() {
 }
 
 #[tokio::test]
+async fn upgrade_prepare_dropped_client_socket_still_exits_daemon_instead_of_wedging_in_draining() {
+    let mut host = Host::start().await;
+    let dir = host.directory.path();
+    let status = lifecycle(dir, serde_json::json!({"method": "server_status"})).await;
+    assert_eq!(status["draining"], false);
+    {
+        use tokio::io::AsyncWriteExt;
+        let mut stream = tokio::net::UnixStream::connect(dir.join("control.sock"))
+            .await
+            .unwrap();
+        let mut bytes = serde_json::to_vec(&serde_json::json!({
+            "method": "prepare_upgrade",
+            "server_id": status["server_id"],
+        }))
+        .unwrap();
+        bytes.push(b'\n');
+        stream.write_all(&bytes).await.unwrap();
+        stream.shutdown().await.unwrap();
+        drop(stream);
+    }
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if let Some(exit) = host.process.try_wait().unwrap() {
+            assert!(exit.success(), "expected clean upgrade exit, got {exit:?}");
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "daemon wedged in draining after prepare_upgrade socket dropped"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+#[tokio::test]
 async fn upgrade_local_coordinator_replaces_idle_build_once_for_concurrent_clients() {
     use serde_json::json;
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};

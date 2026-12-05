@@ -239,6 +239,10 @@ impl PeerHub {
             guard.pending.insert(req_id.clone(), (link_id, tx));
             (link_id, writer, req_id, rx)
         };
+        let is_mutation = matches!(
+            query,
+            Query::DeliverMessage { .. } | Query::DeliverNotice { .. } | Query::Watch { .. }
+        );
         let mut frame = serde_json::to_vec(&WireRequest {
             peer_request_id: peer_request_id.clone(),
             query,
@@ -252,11 +256,15 @@ impl PeerHub {
             self.remove_pending(&peer_request_id, link_id);
             bail!("跨设备桥接通道已关闭");
         }
-        match tokio::time::timeout(Duration::from_secs(18), rx).await {
+        let wait_budget = Duration::from_secs(if is_mutation { 36 } else { 18 });
+        match tokio::time::timeout(wait_budget, rx).await {
             Ok(Ok(result)) => Ok(result),
             Ok(Err(_)) => bail!("跨设备桥接连接在响应前断开"),
             Err(_) => {
                 self.remove_pending(&peer_request_id, link_id);
+                if is_mutation {
+                    bail!("跨设备会话投递响应超时");
+                }
                 bail!("跨设备会话读取超时");
             }
         }
@@ -297,22 +305,90 @@ fn looks_like_env_credential(name: &str, value: &str) -> bool {
         .any(|part| upper.contains(part))
 }
 
-static EPHEMERAL_SECRETS: OnceLock<Mutex<VecDeque<String>>> = OnceLock::new();
+#[derive(Default)]
+struct EphemeralSecretStore {
+    next_lease_id: u64,
+    active_leases: HashMap<u64, VecDeque<String>>,
+    historical_ring: VecDeque<String>,
+}
 
-pub fn remember_ephemeral_secrets(values: &[String]) {
-    let guard = EPHEMERAL_SECRETS.get_or_init(|| Mutex::new(VecDeque::new()));
-    let Ok(mut ring) = guard.lock() else {
-        return;
-    };
-    for raw in values {
+impl EphemeralSecretStore {
+    fn push_bounded(ring: &mut VecDeque<String>, raw: &str, cap: usize) {
         let trimmed = raw.trim();
-        if trimmed.len() < 4 || ring.iter().any(|existing| existing == trimmed) {
-            continue;
+        if trimmed.len() < 4 {
+            return;
         }
-        if ring.len() >= 256 {
+        if let Some(pos) = ring.iter().position(|existing| existing == trimmed) {
+            ring.remove(pos);
+        } else if ring.len() >= cap {
             ring.pop_front();
         }
         ring.push_back(trimmed.to_owned());
+    }
+}
+
+static EPHEMERAL_SECRETS: OnceLock<Mutex<EphemeralSecretStore>> = OnceLock::new();
+
+fn secret_store() -> &'static Mutex<EphemeralSecretStore> {
+    EPHEMERAL_SECRETS.get_or_init(|| Mutex::new(EphemeralSecretStore::default()))
+}
+
+/// Pins a live runtime actor's Provider and custom-environment secrets so ring turnover
+/// from closed sessions or metadata probes can never evict an active session's credentials.
+pub struct ActiveSecretLease {
+    id: u64,
+}
+
+impl Default for ActiveSecretLease {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ActiveSecretLease {
+    pub fn new() -> Self {
+        let mut store = secret_store()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        store.next_lease_id = store.next_lease_id.wrapping_add(1);
+        let id = store.next_lease_id;
+        store.active_leases.insert(id, VecDeque::new());
+        Self { id }
+    }
+
+    pub fn pin(&self, values: &[String]) {
+        if values.is_empty() {
+            return;
+        }
+        let Ok(mut store) = secret_store().lock() else {
+            return;
+        };
+        let entry = store.active_leases.entry(self.id).or_default();
+        for raw in values {
+            EphemeralSecretStore::push_bounded(entry, raw, 64);
+        }
+    }
+}
+
+impl Drop for ActiveSecretLease {
+    fn drop(&mut self) {
+        let Ok(mut store) = secret_store().lock() else {
+            return;
+        };
+        if let Some(pinned) = store.active_leases.remove(&self.id) {
+            for val in pinned {
+                EphemeralSecretStore::push_bounded(&mut store.historical_ring, &val, 256);
+            }
+        }
+    }
+}
+
+pub fn remember_ephemeral_secrets(values: &[String]) {
+    let Ok(mut store) = secret_store().lock() else {
+        return;
+    };
+    for raw in values {
+        EphemeralSecretStore::push_bounded(&mut store.historical_ring, raw, 256);
     }
 }
 
@@ -321,10 +397,13 @@ pub fn host_redactor(providers: &Arc<Mutex<ProviderStore>>) -> Redactor {
         .lock()
         .map(|store| store.secret_values())
         .unwrap_or_default();
-    if let Some(ring) = EPHEMERAL_SECRETS.get()
-        && let Ok(guard) = ring.lock()
+    if let Some(store_lock) = EPHEMERAL_SECRETS.get()
+        && let Ok(guard) = store_lock.lock()
     {
-        secrets.extend(guard.iter().cloned());
+        for lease_secrets in guard.active_leases.values() {
+            secrets.extend(lease_secrets.iter().cloned());
+        }
+        secrets.extend(guard.historical_ring.iter().cloned());
     }
     let command = crate::agent_environment::command("unused");
     for (k, v) in std::env::vars_os() {
@@ -391,6 +470,10 @@ fn scrub_inline_tokens(input: &str) -> String {
 
 pub fn redact_outbound_text(redactor: &Redactor, text: &str) -> String {
     redactor.text(&scrub_inline_tokens(text))
+}
+
+pub fn redact_title(redactor: &Redactor, title: &str) -> String {
+    clean_text(redactor, title, 128)
 }
 
 fn clean_text(redactor: &Redactor, text: &str, max_chars: usize) -> String {
@@ -2909,6 +2992,7 @@ pub fn classify_delivery_error(code: Option<&str>, message: &str) -> WatcherDeli
         Some(
             "host_offline"
                 | "bridge_disconnected"
+                | "peer_timeout"
                 | "unknown_host"
                 | "ambiguous_host"
                 | "provider_error"
@@ -3047,12 +3131,17 @@ pub fn collect_ready_watchers(
         if row.settled_at.is_some()
             && let Some(frozen_summary) = row.settled_summary.as_ref()
         {
-            let Ok((target_sess, _, _)) = verify_visible_session(store, &row.target_session_id)
-            else {
-                let _ = store
-                    .db
-                    .execute("DELETE FROM peer_session_watchers WHERE id = ?1", [&row.id]);
-                continue;
+            let (target_sess, _, _) = match verify_visible_session(store, &row.target_session_id) {
+                Ok(v) => v,
+                Err(err) => {
+                    let msg = err.to_string();
+                    if msg.contains("会话不存在") || msg.contains("所属项目已隐藏") {
+                        let _ = store
+                            .db
+                            .execute("DELETE FROM peer_session_watchers WHERE id = ?1", [&row.id]);
+                    }
+                    continue;
+                }
             };
             if row.next_retry_at > now_ts {
                 continue;
@@ -3084,18 +3173,24 @@ pub fn collect_ready_watchers(
             continue;
         }
 
-        let Ok(live) = local_live_status(
+        let live = match local_live_status(
             store,
             runs,
             redactor,
             self_id,
             self_name,
             &row.target_session_id,
-        ) else {
-            let _ = store
-                .db
-                .execute("DELETE FROM peer_session_watchers WHERE id = ?1", [&row.id]);
-            continue;
+        ) {
+            Ok(v) => v,
+            Err(err) => {
+                let msg = err.to_string();
+                if msg.contains("会话不存在") || msg.contains("所属项目已隐藏") {
+                    let _ = store
+                        .db
+                        .execute("DELETE FROM peer_session_watchers WHERE id = ?1", [&row.id]);
+                }
+                continue;
+            }
         };
         let queue_settled = live.queued_messages == 0 || live.queue_paused;
         let settled = !live.meta.status.active()
@@ -3135,15 +3230,19 @@ pub fn collect_ready_watchers(
                 summary_text.push_str(&format!("\n最新回复摘要：\n{details}"));
             }
         }
-        let _ = store.db.execute(
+        let summary_text = redact_outbound_text(redactor, &summary_text);
+        let safe_title = clean_text(redactor, &live.meta.title, 128);
+        let Ok(changed) = store.db.execute(
             "UPDATE peer_session_watchers
              SET settled_at = COALESCE(settled_at, ?2),
-                 settled_summary = ?3,
-                 settled_title = ?4
+                 settled_summary = COALESCE(settled_summary, ?3),
+                 settled_title = COALESCE(settled_title, ?4)
              WHERE id = ?1",
-            params![row.id, now_ts, &summary_text, &live.meta.title],
-        );
-        if row.next_retry_at > now_ts {
+            params![row.id, now_ts, &summary_text, &safe_title],
+        ) else {
+            continue;
+        };
+        if changed == 0 || row.next_retry_at > now_ts {
             continue;
         }
         ready.push(ReadyWatcherNotification {
@@ -3159,7 +3258,7 @@ pub fn collect_ready_watchers(
                 host_id: self_id.to_owned(),
                 host_name: self_name.to_owned(),
                 session_id: row.target_session_id,
-                title: live.meta.title,
+                title: safe_title,
                 hop: row.hop,
             },
             summary_text,
@@ -5479,5 +5578,119 @@ mod tests {
             panic!("cached snapshot must reject turn_offset outside cached tail window");
         };
         assert!(snap_err.to_string().contains("离线快照仅缓存最近轮次"));
+    }
+
+    #[test]
+    fn active_secret_lease_survives_ephemeral_ring_turnover_and_watcher_requires_persisted_summary()
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let providers = Arc::new(Mutex::new(ProviderStore::open(dir.path()).unwrap()));
+        let active_secret = "active-session-pinned-secret-alpha-9001".to_owned();
+        let lease = ActiveSecretLease::new();
+        lease.pin(std::slice::from_ref(&active_secret));
+
+        // Churn >300 ephemeral secrets from closed sessions / model discovery probes.
+        for idx in 0..320 {
+            remember_ephemeral_secrets(&[format!("closed-ephemeral-secret-{idx:04}-xyz")]);
+        }
+        let redactor_while_active = host_redactor(&providers);
+        assert!(
+            !redact_outbound_text(&redactor_while_active, &format!("payload={active_secret}"))
+                .contains(&active_secret),
+            "active session lease secret must never be evicted by historical ring turnover"
+        );
+        drop(lease);
+        let redactor_right_after_close = host_redactor(&providers);
+        assert!(
+            !redact_outbound_text(
+                &redactor_right_after_close,
+                &format!("payload={active_secret}")
+            )
+            .contains(&active_secret),
+            "dropping an active lease must retain its secret at the tail of the historical ring"
+        );
+
+        // Watcher must not emit ReadyWatcherNotification if persisting settled_summary fails.
+        let db_path = dir.path().join("watcher_persist.sqlite");
+        let mut store = Store::open(&db_path).unwrap();
+        store.db.busy_timeout(Duration::from_millis(0)).unwrap();
+        let runs: Runs = Arc::default();
+        let project = store.add_project(dir.path()).unwrap();
+        let target = store
+            .create_session(project.id.clone(), "claude".into())
+            .unwrap();
+        let subscriber = store.create_session(project.id, "claude".into()).unwrap();
+        store.state(&target.id, Status::Running, None).unwrap();
+        store
+            .event(
+                &target.id,
+                EventKind::User {
+                    text: "run benchmark".into(),
+                    request_id: "w-u1".into(),
+                },
+            )
+            .unwrap();
+        let caller = PeerSessionCaller {
+            host_id: "local".into(),
+            host_name: "本机".into(),
+            session_id: subscriber.id.clone(),
+            title: "Subscriber".into(),
+            hop: 0,
+        };
+        let watched = register_local_watcher(
+            &store,
+            &runs,
+            &redactor_right_after_close,
+            ("local", "本机"),
+            &target.id,
+            &caller,
+            (PeerWatchMode::Notice, Some("check summary")),
+        )
+        .unwrap();
+        assert!(!watched.already_settled);
+
+        store
+            .event(
+                &target.id,
+                EventKind::Text {
+                    text: "Turn 1 benchmark completed".into(),
+                },
+            )
+            .unwrap();
+        store.state(&target.id, Status::Completed, None).unwrap();
+
+        let locker = rusqlite::Connection::open(&db_path).unwrap();
+        locker.execute_batch("BEGIN IMMEDIATE;").unwrap();
+        let mut cursor = (0.0, String::new());
+        let (ready_while_locked, still_has_watchers) = collect_ready_watchers(
+            &store,
+            &runs,
+            &redactor_right_after_close,
+            ("local", "本机"),
+            &mut cursor,
+        )
+        .unwrap();
+        assert!(still_has_watchers);
+        assert!(
+            ready_while_locked.is_empty(),
+            "watcher must not emit notification before settled_summary is durably persisted"
+        );
+        locker.execute_batch("ROLLBACK;").unwrap();
+        drop(locker);
+
+        let (ready_after_unlock, _) = collect_ready_watchers(
+            &store,
+            &runs,
+            &redactor_right_after_close,
+            ("local", "本机"),
+            &mut cursor,
+        )
+        .unwrap();
+        assert_eq!(ready_after_unlock.len(), 1);
+        assert!(
+            ready_after_unlock[0]
+                .summary_text
+                .contains("Turn 1 benchmark completed")
+        );
     }
 }

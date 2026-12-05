@@ -2795,7 +2795,17 @@ async fn actor(
     let mut idle_since: Option<tokio::time::Instant> = None;
     let mut idle_recheck_at: Option<tokio::time::Instant> = None;
     let idle_ttl = idle_session_ttl();
+    let secret_lease = crate::peer_sessions::ActiveSecretLease::new();
     loop {
+        if let Some(p) = &process {
+            secret_lease.pin(&p.config.secret_values());
+        }
+        if let Some(imm) = &immediate {
+            secret_lease.pin(&imm.turn.config.secret_values());
+        }
+        for cfg in queued_configs.values() {
+            secret_lease.pin(&cfg.secret_values());
+        }
         let idle_evict_deadline = idle_ttl.and_then(|ttl| idle_since.map(|since| since + ttl));
         let init_deadline = process
             .as_ref()
@@ -2850,6 +2860,7 @@ async fn actor(
                     } else {let _=reply.send(Err("原生会话尚未就绪，标题未修改".into()));Ok(())}
                 }
                 Some(Control::Open { config, reply }) => {
+                    secret_lease.pin(&config.secret_values());
                     if process.as_ref().is_some_and(|p| p.close_blocked) {
                         let _ = reply.send(Err("关闭记录写入失败，请重试关闭后再打开".into()));
                         continue;
@@ -3068,6 +3079,7 @@ async fn actor(
                 }
                 Some(Control::Queue { action: QueueAction::Dispatch {interrupt:false,request_id,revision,config}, reply }) if process.as_ref().is_some_and(|p|p.turn_active) => {
                     let config=*config;
+                    secret_lease.pin(&config.secret_values());
                     let prepared=(|| {
                         if immediate.is_some() || forwarded.len()>=16 {bail!("Agent 正在切换任务或待处理消息已达上限");}
                         let p=process.as_mut().context("Agent 未启动")?;
@@ -3099,6 +3111,7 @@ async fn actor(
                 }
                 Some(Control::Queue { action: QueueAction::Dispatch {interrupt, request_id, revision, config}, reply }) => async {
                     let config=*config;
+                    secret_lease.pin(&config.secret_values());
                     let prepared = (|| {
                         if immediate.is_some() { bail!("正在发送，请稍后重试"); }
                         if !interrupt && !forwarded.is_empty() { bail!("Agent 尚有已交付的消息待处理，请稍后重试"); }
@@ -3198,6 +3211,9 @@ async fn actor(
                                 let entries=d.queued(&session.id)?;
                                 if entries.len()!=configs.len() || entries.iter().any(|(e,_)|!configs.contains_key(&e.request_id)) {bail!("队列已变化，请刷新后继续");}
                                 d.resume_queue(&session.id, !entries.is_empty() && process.is_none())?;
+                                for cfg in configs.values() {
+                                    secret_lease.pin(&cfg.secret_values());
+                                }
                                 queued_configs=configs;
                             }
                         }
@@ -3219,6 +3235,7 @@ async fn actor(
                 }
                 Some(Control::Send { turn, allow_queue, admission, reply }) => {
                     safe_to_close.store(false, Ordering::SeqCst);
+                    secret_lease.pin(&turn.config.secret_values());
                     let mut reply = Some(reply);
                     let result = receive_turn(&mut process, &database, &binary, &session, &path, turn, &session_open, allow_queue, !forwarded.is_empty() || immediate.is_some(), &mut queued_configs, &admission, || {
                         if let Some(reply) = reply.take() {

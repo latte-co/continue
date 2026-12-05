@@ -279,6 +279,7 @@ impl Client {
             Request::ModelsForProvider { environment, .. } => !environment.is_empty(),
             Request::Send { provider, .. }
             | Request::SendQueued { provider, .. }
+            | Request::DeliverPeerSessionMessage { provider, .. }
             | Request::DispatchQueuedMessage { provider, .. }
             | Request::ResumeMessageQueue { provider, .. }
             | Request::OpenAgentSession { provider, .. }
@@ -330,6 +331,9 @@ impl Client {
                 | Request::LocalSessionSearch { .. }
                 | Request::LocalSessionSnapshot { .. }
                 | Request::StagePeerSessionSnapshots { .. }
+                | Request::DeliverPeerSessionNotice { .. }
+                | Request::DeliverPeerSessionMessage { .. }
+                | Request::WatchPeerSession { .. }
         ) && !self.peer_sessions
         {
             bail!("此 Server 不支持跨设备会话引用，请更新 Server 后重新连接");
@@ -1306,5 +1310,97 @@ while line := sys.stdin.readline():
         let resp = client.request(Request::Projects).await.unwrap();
         assert!(matches!(resp, Response::Projects { projects } if projects.len() == 1));
         assert_eq!(seen.load(std::sync::atomic::Ordering::SeqCst), 2);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn deliver_message_never_starts_after_pre_send_budget_expires() {
+        let mut command = Command::new("python3");
+        command.args([
+            "-u",
+            "-c",
+            r#"
+import sys, json
+delivered = False
+while line := sys.stdin.readline():
+    msg = json.loads(line)
+    method = msg.get('method')
+    if method == 'hello':
+        print(json.dumps({'kind':'hello','version':1,'server_id':'peer-srv','peer_sessions':True,'agents':[]}), flush=True)
+    elif method == 'session':
+        print(json.dumps({'kind':'session','session':{
+            'id': msg['session_id'],
+            'project_id': 'p1',
+            'agent': 'claude',
+            'title': 'Target',
+            'status': 'ready',
+            'created_at': 1.0,
+            'updated_at': 1.0
+        }}), flush=True)
+    elif method == 'deliver_peer_session_message':
+        delivered = True
+        print(json.dumps({'kind':'peer_session_delivered','outcome':{
+            'target_host_id':'devbox',
+            'target_session_id':msg['session_id'],
+            'target_title':'Target',
+            'request_id':msg['request_id'],
+            'delivery':'started',
+            'hop':1,
+            'message':'ok'
+        }}), flush=True)
+    elif method == 'projects':
+        assert not delivered, 'DeliverPeerSessionMessage was unexpectedly sent after timeout'
+        print(json.dumps({'kind':'projects','projects':[]}), flush=True)
+"#,
+        ]);
+        let client = Arc::new(tokio::sync::Mutex::new(
+            Client::spawn(command).await.unwrap(),
+        ));
+        let slow_resolver: crate::peer_router::LaunchConfigResolver = Arc::new(|_agent| {
+            Box::pin(async {
+                tokio::time::sleep(Duration::from_millis(120)).await;
+                Ok(latte_work_protocol::TurnProvider::Cli)
+            })
+        });
+        let result = crate::peer_router::execute_query_with_budget(
+            "local",
+            vec![crate::peer_router::PeerHostDescriptor {
+                host_id: "devbox".into(),
+                host_name: "Devbox".into(),
+                client: Some(client.clone()),
+                launch_config: Some(slow_resolver),
+            }],
+            latte_work_protocol::peer::Query::DeliverMessage {
+                host_id: "devbox".into(),
+                session_id: "s-target".into(),
+                request_id: "req-1".into(),
+                caller: latte_work_protocol::PeerSessionCaller {
+                    host_id: "local".into(),
+                    host_name: "本机".into(),
+                    session_id: "s-caller".into(),
+                    title: "Caller".into(),
+                    hop: 0,
+                },
+                text: "must not send after caller timeout".into(),
+            },
+            Duration::from_millis(40),
+        )
+        .await;
+        assert!(
+            matches!(
+                result,
+                latte_work_protocol::peer::QueryResult::Error { ref code, .. }
+                    if code == "peer_timeout"
+            ),
+            "expected peer_timeout before DeliverPeerSessionMessage starts, got {result:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        let check = client
+            .lock()
+            .await
+            .request(Request::Projects)
+            .await
+            .unwrap();
+        assert!(matches!(check, Response::Projects { projects } if projects.is_empty()));
     }
 }
