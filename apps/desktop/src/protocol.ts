@@ -84,9 +84,9 @@ export type Session = {
    */
   agent_closed_by_confirmation?: boolean;
   /**
-   * Last durable conversation activity timestamp (epoch ms); live server projection.
+   * Elapsed inactivity duration in milliseconds computed on the host clock; live server projection.
    */
-  updated_at?: number;
+  idle_ms?: number;
 };
 export type RecentCursor = { updated_at: number; id: string };
 export type RecentSession = { session: Session; updated_at: number };

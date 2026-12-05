@@ -59,9 +59,11 @@ standard user state directory is the default). Clients use a private Unix socket
 SSH runs the same binary's `connect` bridge. The bridge starts the daemon when
 absent, then forwards bytes. Disconnecting a bridge does not stop the daemon.
 If a daemon's bound `control.sock` is unlinked or replaced while no client
-connections, Agent sessions, terminals or auxiliary jobs are active, its periodic
-orphan check drains and exits cleanly (`LATTE_WORK_ORPHAN_CHECK_MS` overrides the
-30-second interval for tests).
+connections, terminals or auxiliary jobs are active and all managed Agent sessions
+are idle (`safe_to_close`), its periodic orphan check drains those idle sessions and
+exits cleanly (`LATTE_WORK_ORPHAN_CHECK_MS` overrides the 30-second interval for
+tests); active turns, pending approvals/questions, background work and open terminals
+are intentionally preserved rather than forcibly killed.
 Native `host_request` failures from a broken client carry the private
 `HOST_CONNECTION_LOST:` prefix (not a wire-protocol change). The WebView reports
 that host as disconnected even for metadata requests, while Server/application
@@ -746,13 +748,15 @@ completed process returns; a new group still starts collapsed.
 
 Opening an unarchived conversation also opens its native Agent session, even without
 sending a message. Switching conversations preserves all opened sessions (an optional
-`LATTE_WORK_IDLE_SESSION_TTL_MS` override can auto-release background idle runtimes
-that have stopped receiving foreground `Poll` reads without altering durable status or
-`native_id`). `ProjectAgentSessions` projects each managed session's durable
-`updated_at` activity timestamp alongside live open/busy flags so the project context
-menu can close idle sessions inactive for `>= 2h / 12h / 24h` (`关闭不活跃对话`) without
-touching running, waiting, busy or active side-chat families; older servers that omit
-`updated_at` disable the inactive submenu rather than guessing from `created_at`. The
+`LATTE_WORK_IDLE_SESSION_TTL_MS` override with a `15,000 ms` minimum floor — above
+the 10s hidden-window poll ceiling — can auto-release background idle runtimes that
+have stopped receiving foreground `Poll` reads without altering durable status or
+`native_id`). `ProjectAgentSessions` projects each managed session's host-clock
+`idle_ms` inactivity duration alongside live open/busy flags so the project context
+menu can close idle sessions inactive for `>= 2h / 12h / 24h` (`关闭不活跃对话`) free of
+client/SSH clock skew and without touching running, waiting, busy or active side-chat
+families; older servers that omit `idle_ms` disable the inactive submenu rather than
+guessing from `created_at`. The
 conversation menu's Close releases the native runtime and returns the selected
 conversation to a draft; history remains on the host. Stop interrupts one turn
 and keeps the native session open. Native reconnect restores every App-owned

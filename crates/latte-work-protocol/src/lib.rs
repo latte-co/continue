@@ -104,10 +104,10 @@ pub struct Session {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub agent_closed_by_confirmation: Option<bool>,
-    /// Last durable conversation activity timestamp (epoch ms); live server projection.
+    /// Elapsed inactivity duration in milliseconds computed on the host clock; live server projection.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
-    pub updated_at: Option<f64>,
+    pub idle_ms: Option<f64>,
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "snake_case")]

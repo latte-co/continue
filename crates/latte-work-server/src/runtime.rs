@@ -36,12 +36,22 @@ use transport::Transport;
 pub type Database = Arc<Mutex<Store>>;
 pub type Runs = Arc<Mutex<HashMap<String, Run>>>;
 const TURN_LIMIT: Duration = Duration::from_secs(24 * 3600);
-fn idle_session_ttl() -> Option<Duration> {
-    std::env::var("LATTE_WORK_IDLE_SESSION_TTL_MS")
-        .ok()
-        .and_then(|raw| raw.parse::<u64>().ok())
-        .filter(|ms| *ms >= 50)
+/// Minimum opt-in idle TTL (15s), strictly above the desktop's 10s hidden-window poll ceiling
+/// so an actively selected foreground conversation is never evicted between polls.
+const MIN_IDLE_SESSION_TTL_MS: u64 = 15_000;
+
+fn parse_idle_session_ttl(raw: Option<&str>) -> Option<Duration> {
+    raw.and_then(|value| value.parse::<u64>().ok())
+        .filter(|ms| *ms >= MIN_IDLE_SESSION_TTL_MS)
         .map(Duration::from_millis)
+}
+
+fn idle_session_ttl() -> Option<Duration> {
+    parse_idle_session_ttl(
+        std::env::var("LATTE_WORK_IDLE_SESSION_TTL_MS")
+            .ok()
+            .as_deref(),
+    )
 }
 const CLOSE_PENDING: &str = "原生会话的关闭状态待确认，请核对主机上的 Agent 和后台任务。";
 const SIDE_CLOSE_PENDING: &str = "本地侧边聊天已关闭，后台写入待确认。";
@@ -293,6 +303,7 @@ pub fn project_agent_sessions(
         .collect();
     ids.sort();
     db(database, |store| {
+        let now = crate::store::now();
         let mut sessions = Vec::new();
         let mut bytes = 0;
         let mut next = None;
@@ -301,7 +312,8 @@ pub fn project_agent_sessions(
             if session.project_id != project_id {
                 continue;
             }
-            session.updated_at = Some(store.session_updated_at(&session.id, session.created_at)?);
+            let updated_at = store.session_updated_at(&session.id, session.created_at)?;
+            session.idle_ms = Some((now - updated_at).max(0.0));
             let size = serde_json::to_vec(&session)?.len();
             if size > 256 * 1024 {
                 bail!("会话元数据超出读取上限");
@@ -4928,6 +4940,23 @@ mod tests {
             )
             .await
             .is_err()
+        );
+    }
+
+    #[test]
+    fn idle_session_ttl_enforces_minimum_floor_above_hidden_poll_interval() {
+        assert_eq!(parse_idle_session_ttl(None), None);
+        assert_eq!(parse_idle_session_ttl(Some("")), None);
+        assert_eq!(parse_idle_session_ttl(Some("50")), None);
+        assert_eq!(parse_idle_session_ttl(Some("10000")), None);
+        assert_eq!(parse_idle_session_ttl(Some("14999")), None);
+        assert_eq!(
+            parse_idle_session_ttl(Some("15000")),
+            Some(Duration::from_secs(15))
+        );
+        assert_eq!(
+            parse_idle_session_ttl(Some("120000")),
+            Some(Duration::from_secs(120))
         );
     }
 }

@@ -22,6 +22,7 @@ import { request, message } from "./api";
 import { HostConnectionError } from "./connectionErrors";
 import type { Request, QueuedMessage } from "./protocol";
 import { usePollingSnapshot, LIVE_POLL_MS } from "./usePollingSnapshot";
+import { wakeSessionPoll } from "./sessionEquality";
 import { useStatusIssues } from "./statusNotices";
 import { userMessageContent } from "./annotations";
 import { Button, IconButton, MenuRow, StatusSignal } from "./ui";
@@ -384,6 +385,13 @@ export function MessageQueue({
       }
       errorDispatch.current = null;
       setError("");
+      if (
+        sessionId &&
+        (command.method === "resume_message_queue" ||
+          command.method === "dispatch_queued_message")
+      ) {
+        wakeSessionPoll(hostId, sessionId);
+      }
       if (command.method === "dispatch_queued_message")
         setFeedback({
           id: command.request_id,

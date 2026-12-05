@@ -286,7 +286,7 @@ it("browses remote directories when editing an SSH project and returns to edit v
   );
 });
 
-it("disables Close Inactive Conversations on legacy servers without updated_at while keeping Close All enabled", async () => {
+it("disables Close Inactive Conversations on legacy servers without idle_ms while keeping Close All enabled", async () => {
   render(<ProjectActions {...props()} />);
   await screen.findByRole("menuitem", { name: "关闭全部对话（2）" });
   const inactiveItem = screen.getByRole("menuitem", {
@@ -298,13 +298,12 @@ it("disables Close Inactive Conversations on legacy servers without updated_at w
 
 it("opens Close Inactive Conversations submenu, shows 2h/12h/24h counts, supports keyboard navigation, and closes only matching idle sessions", async () => {
   const hour = 60 * 60 * 1000;
-  const now = Date.now();
   rows = [
-    { ...session("active-20m"), updated_at: now - 20 * 60 * 1000 },
-    { ...session("idle-3h"), updated_at: now - 3 * hour },
-    { ...session("idle-14h"), updated_at: now - 14 * hour },
-    { ...session("idle-30h"), updated_at: now - 30 * hour },
-    { ...session("busy-36h", true), updated_at: now - 36 * hour },
+    { ...session("active-20m"), idle_ms: 20 * 60 * 1000 },
+    { ...session("idle-3h"), idle_ms: 3 * hour },
+    { ...session("idle-14h"), idle_ms: 14 * hour },
+    { ...session("idle-30h"), idle_ms: 30 * hour },
+    { ...session("busy-36h", true), idle_ms: 36 * hour },
   ];
   const p = props();
   render(<ProjectActions {...p} />);

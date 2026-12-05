@@ -330,7 +330,10 @@ async fn serve(dir: &Path) -> Result<()> {
                 if bound_socket.is_some()
                     && socket_identity(&socket) != bound_socket
                     && active_connections.load(std::sync::atomic::Ordering::SeqCst) == 0
-                    && service.runs.lock().is_ok_and(|runs| runs.is_empty())
+                    && service.runs.lock().is_ok_and(|runs| {
+                        runs.values()
+                            .all(|run| run.safe_to_close.load(std::sync::atomic::Ordering::SeqCst))
+                    })
                     && service.terminals.lock().is_ok_and(|terminals| terminals.is_empty())
                     && agents::codex_jobs::registry().inventory().is_empty()
                 {

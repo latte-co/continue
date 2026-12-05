@@ -398,12 +398,6 @@ pub(crate) fn close_all(app: &tauri::AppHandle) {
     }
 }
 #[tauri::command]
-pub async fn browser_reset(view: Webview) -> Result<(), String> {
-    caller(&view)?;
-    close_all(view.app_handle());
-    Ok(())
-}
-#[tauri::command]
 pub async fn browser_close(view: Webview, id: String) -> Result<(), String> {
     caller(&view)?;
     let name = label(&id)?;

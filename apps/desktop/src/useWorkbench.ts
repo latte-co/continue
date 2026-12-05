@@ -55,8 +55,10 @@ import { appendEvents } from "./transcript";
 import { LIVE_POLL_MS } from "./usePollingSnapshot";
 import {
   replaceSessionIfChanged,
+  SESSION_POLL_WAKE_EVENT,
   sameSession,
   sameSessionList,
+  wakeSessionPoll,
 } from "./sessionEquality";
 import { HistoryCache } from "./historyCache";
 import {
@@ -1050,24 +1052,47 @@ export function useWorkbench() {
         }
       } finally {
         inFlight = false;
+        if (wakePending && !disposed) {
+          wakePending = false;
+          clearTimeout(timer);
+          idlePolls = 0;
+          void poll();
+        }
       }
     };
+    let wakePending = false;
+    const wake = () => {
+      if (disposed) return;
+      if (idlePolls === 0 && !inFlight) return;
+      idlePolls = 0;
+      clearTimeout(timer);
+      if (inFlight) {
+        wakePending = true;
+        return;
+      }
+      void poll();
+    };
     const onVisibilityChange = () => {
-      if (
-        document.visibilityState === "visible" &&
-        idlePolls > 6 &&
-        !inFlight
-      ) {
-        idlePolls = 0;
-        void poll();
+      if (document.visibilityState === "visible" && idlePolls > 6) {
+        wake();
+      }
+    };
+    const onSessionActivity = (event: globalThis.Event) => {
+      const detail = (
+        event as CustomEvent<{ hostId?: string; sessionId?: string }>
+      ).detail;
+      if (detail?.hostId === hostId && detail?.sessionId === sessionId) {
+        wake();
       }
     };
     document.addEventListener("visibilitychange", onVisibilityChange);
+    window.addEventListener(SESSION_POLL_WAKE_EVENT, onSessionActivity);
     void poll();
     return () => {
       disposed = true;
       clearTimeout(timer);
       document.removeEventListener("visibilitychange", onVisibilityChange);
+      window.removeEventListener(SESSION_POLL_WAKE_EVENT, onSessionActivity);
     };
   }, [sessionId, projectId, hostId, connected, hostConnectionVersions[hostId]]);
   useEffect(() => {
@@ -1315,6 +1340,15 @@ export function useWorkbench() {
     if (result.kind === "session") updateSession(targetHostId, result.session);
     else if (result.kind !== "ok" && result.kind !== "side_chat_closed")
       throw new Error("会话操作失败");
+    if (
+      "session_id" in action &&
+      typeof action.session_id === "string" &&
+      action.method !== "close_agent_session" &&
+      action.method !== "mark_session_unread" &&
+      !(action.method === "archive_session" && action.archived)
+    ) {
+      wakeSessionPoll(targetHostId, action.session_id);
+    }
     return result;
   }
   function openSession(target: HostedSession) {
@@ -1629,6 +1663,7 @@ export function useWorkbench() {
     sending.current = true;
     invalidatePrediction();
     let retireUnadmitted = () => {};
+    let wakeTargetId: string | null = null;
     try {
       const target =
         session ?? (await persistSession(navigationRevision.current));
@@ -1730,6 +1765,7 @@ export function useWorkbench() {
         ),
       );
       setError("");
+      wakeTargetId = target.id;
       return true;
     } catch (e) {
       if (e instanceof ServerRequestError && e.code === "send_not_admitted")
@@ -1738,6 +1774,7 @@ export function useWorkbench() {
       return false;
     } finally {
       sending.current = false;
+      if (wakeTargetId) wakeSessionPoll(hostId, wakeTargetId);
     }
   }
   async function addProject(e: React.FormEvent) {

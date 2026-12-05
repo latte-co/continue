@@ -54,14 +54,16 @@ export function supportsInactiveSessions(
   sessions: readonly Session[],
 ): boolean {
   return sessions.every(
-    (s) => typeof s.updated_at === "number" && Number.isFinite(s.updated_at),
+    (s) =>
+      typeof s.idle_ms === "number" &&
+      Number.isFinite(s.idle_ms) &&
+      s.idle_ms >= 0,
   );
 }
 
 export function inactiveProjectSessions(
   sessions: readonly Session[],
   minIdleMs: number,
-  now = Date.now(),
 ): Session[] {
   if (!supportsInactiveSessions(sessions)) return [];
   const childrenByParent = new Map<string, Session[]>();
@@ -80,11 +82,11 @@ export function inactiveProjectSessions(
       return false;
     const children = childrenByParent.get(session.id) ?? [];
     if (children.length && needsCloseConfirmation(children)) return false;
-    let lastActive = session.updated_at!;
+    let effectiveIdleMs = session.idle_ms!;
     for (const child of children) {
-      if (child.updated_at! > lastActive) lastActive = child.updated_at!;
+      if (child.idle_ms! < effectiveIdleMs) effectiveIdleMs = child.idle_ms!;
     }
-    return now - lastActive >= minIdleMs;
+    return effectiveIdleMs >= minIdleMs;
   });
 }
 

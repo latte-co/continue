@@ -1501,7 +1501,6 @@ fn main() {
             browser::browser_site_info,
             browser::browser_site_data,
             browser::browser_action,
-            browser::browser_reset,
             browser::browser_close,
             browser::browser_find,
             browser::browser_capture,

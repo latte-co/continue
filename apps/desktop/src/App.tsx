@@ -23,6 +23,7 @@ import { HostDialogs } from "./HostDialogs";
 import { SideChatRecoveryDialog } from "./SideChatRecoveryDialog";
 import { SshPasswordDialog } from "./SshPasswordDialog";
 import { useWorkbench } from "./useWorkbench";
+import { wakeSessionPoll } from "./sessionEquality";
 import { useSubagents } from "./useSubagents";
 import { IconButton, SplitHandle, StageIsland, Topbar } from "./ui";
 import { latestTurnChanges } from "./transcript";
@@ -510,6 +511,7 @@ export default function App() {
                     method: "cancel",
                     session_id: session.id,
                   });
+                  wakeSessionPoll(hostId, session.id);
                   return true;
                 } catch (e) {
                   setError(message(e));
@@ -525,6 +527,7 @@ export default function App() {
                     request_id: id,
                     answers,
                   });
+                  wakeSessionPoll(hostId, session.id);
                 } catch (e) {
                   setError(message(e));
                 }
@@ -538,6 +541,7 @@ export default function App() {
                     request_id: id,
                     allow,
                   });
+                  wakeSessionPoll(hostId, session.id);
                 } catch (e) {
                   setError(message(e));
                 }

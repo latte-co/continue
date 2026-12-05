@@ -960,7 +960,7 @@ impl Store {
             side_write_pending: None,
             agent_close_pending: None,
             agent_closed_by_confirmation: None,
-            updated_at: None,
+            idle_ms: None,
         };
         self.db.execute(
             "INSERT INTO sessions VALUES (?1,?2,?3)",
