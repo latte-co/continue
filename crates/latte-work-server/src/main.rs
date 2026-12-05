@@ -674,11 +674,12 @@ pub(crate) async fn deliver_caller_message(
     s: &Service,
     target_host_sel: Option<String>,
     target_session_id: String,
+    explicit_request_id: Option<String>,
     caller: latte_work_protocol::PeerSessionCaller,
     text: String,
 ) -> Result<latte_work_protocol::SessionSendOutcome> {
     let (self_id, self_name) = s.peer_hub.self_identity();
-    let request_id = uuid::Uuid::new_v4().to_string();
+    let request_id = explicit_request_id.unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
     let target_is_self = target_host_sel.as_deref().is_none_or(|sel| {
         sel.eq_ignore_ascii_case("self")
             || sel == self_id
@@ -1322,6 +1323,7 @@ async fn dispatch_admitted(
             query,
             limit,
             include_archived,
+            session_ids,
         } => {
             let (host_id, host_name) = s.peer_hub.self_identity();
             let redactor = peer_sessions::host_redactor(&s.providers);
@@ -1329,11 +1331,11 @@ async fn dispatch_admitted(
                 peer_sessions::local_catalog(
                     d,
                     &redactor,
-                    &host_id,
-                    &host_name,
+                    (&host_id, &host_name),
                     query.as_deref(),
                     limit,
                     include_archived,
+                    session_ids.as_deref(),
                 )
             })?;
             Response::SessionCatalog {
@@ -1386,25 +1388,23 @@ async fn dispatch_admitted(
         Request::LocalSessionSearch {
             query,
             session_id,
+            session_ids,
             limit,
         } => {
             let (host_id, host_name) = s.peer_hub.self_identity();
             let redactor = peer_sessions::host_redactor(&s.providers);
-            let hits = db(&s.database, |d| {
+            let (hits, warnings) = db(&s.database, |d| {
                 peer_sessions::local_search(
                     d,
                     &redactor,
-                    &host_id,
-                    &host_name,
+                    (&host_id, &host_name),
                     &query,
                     session_id.as_deref(),
+                    session_ids.as_deref(),
                     limit,
                 )
             })?;
-            Response::SessionSearch {
-                hits,
-                warnings: Vec::new(),
-            }
+            Response::SessionSearch { hits, warnings }
         }
         Request::LocalSessionSnapshot { session_id } => {
             let (host_id, host_name) = s.peer_hub.self_identity();

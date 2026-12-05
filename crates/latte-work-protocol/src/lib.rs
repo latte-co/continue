@@ -876,6 +876,9 @@ pub enum Request {
         limit: Option<u32>,
         #[serde(default)]
         include_archived: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        session_ids: Option<Vec<String>>,
     },
     /// Host-local conversation overview with paginated turn digests.
     LocalSessionOverview {
@@ -895,6 +898,9 @@ pub enum Request {
         query: String,
         #[serde(default)]
         session_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        session_ids: Option<Vec<String>>,
         #[serde(default)]
         limit: Option<u32>,
     },

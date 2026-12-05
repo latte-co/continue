@@ -16,11 +16,11 @@ use latte_work_protocol::{
 use rusqlite::{OptionalExtension, params};
 use serde_json::Value;
 use std::{
-    collections::{BTreeMap, HashMap, HashSet},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     sync::{Arc, Mutex, atomic::Ordering},
     time::Duration,
 };
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{Notify, mpsc, oneshot};
 use uuid::Uuid;
 
 /// Maximum automatic cross-session wakeup hops before `send` / `watch --mode wake`
@@ -42,6 +42,12 @@ const SUBAGENT_LIMIT: usize = 20;
 const SNAPSHOT_MAX_TURNS: usize = 24;
 const SNAPSHOT_WIRE_LIMIT: usize = 480 * 1024;
 const SNAPSHOT_RETENTION_LIMIT: i64 = 256;
+const GRANT_SCAN_PAGE: i64 = 512;
+const GRANT_EVENT_ROW_CAP: i64 = 2 * 1024 * 1024;
+const UNSCOPED_SEARCH_SESSION_LIMIT: usize = 500;
+const AUTHORIZED_SEARCH_SESSION_LIMIT: usize = 500;
+const WATCHER_SCAN_BATCH: i64 = 32;
+const WATCHER_TTL_MS: f64 = 24.0 * 3_600.0 * 1_000.0;
 
 const REF_MARKERS: [&str; 3] = [
     "\n\n引用（相对项目；绝对路径在当前主机，按现有权限读取）：\n",
@@ -69,6 +75,7 @@ struct HubState {
 #[derive(Clone, Default)]
 pub struct PeerHub {
     inner: Arc<Mutex<HubState>>,
+    reconnect_notify: Arc<Notify>,
 }
 
 /// Unregisters the bridge when its socket connection closes.
@@ -131,10 +138,16 @@ impl PeerHub {
             host_name: clean_name,
             writer,
         });
+        drop(guard);
+        self.reconnect_notify.notify_waiters();
         Ok(BridgeRegistration {
             hub: self.clone(),
             id,
         })
+    }
+
+    pub async fn wait_reconnected(&self) {
+        self.reconnect_notify.notified().await;
     }
 
     pub fn self_identity(&self) -> (String, String) {
@@ -649,20 +662,67 @@ fn enrich_subagents(
     subagents
 }
 
+fn is_side_chat_session(store: &Store, session_id: &str) -> bool {
+    store
+        .db
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM side_chats WHERE session_id = ?1)",
+            [session_id],
+            |row| row.get::<_, bool>(0),
+        )
+        .unwrap_or(false)
+}
+
 pub fn local_catalog(
     store: &Store,
     redactor: &Redactor,
-    host_id: &str,
-    host_name: &str,
+    (host_id, host_name): (&str, &str),
     query: Option<&str>,
     limit: Option<u32>,
     include_archived: bool,
+    session_ids: Option<&[String]>,
 ) -> Result<Vec<SessionSummaryItem>> {
     let cap = limit.unwrap_or(50).clamp(1, 200) as usize;
     let needle = query
         .map(str::trim)
         .filter(|q| !q.is_empty())
         .map(str::to_lowercase);
+
+    if let Some(ids) = session_ids {
+        let mut seen = HashSet::new();
+        let mut out = Vec::new();
+        for raw_id in ids.iter().take(AUTHORIZED_SEARCH_SESSION_LIMIT) {
+            let sid = raw_id.trim();
+            if sid.is_empty() || !seen.insert(sid) || is_side_chat_session(store, sid) {
+                continue;
+            }
+            let Ok((session, project, updated_at)) = verify_visible_session(store, sid) else {
+                continue;
+            };
+            if !include_archived && session.archived {
+                continue;
+            }
+            if let Some(ref q) = needle {
+                let matched = session.title.to_lowercase().contains(q)
+                    || project.name.to_lowercase().contains(q)
+                    || project.path.to_lowercase().contains(q);
+                if !matched {
+                    continue;
+                }
+            }
+            out.push(build_meta(
+                host_id, host_name, &session, &project, updated_at, redactor,
+            ));
+        }
+        out.sort_by(|a, b| {
+            b.updated_at
+                .total_cmp(&a.updated_at)
+                .then_with(|| b.session_id.cmp(&a.session_id))
+        });
+        out.truncate(cap);
+        return Ok(out);
+    }
+
     let scan_cap = if needle.is_some() { 500i64 } else { cap as i64 };
     let mut stmt = store.db.prepare(
         "WITH catalog AS (
@@ -826,30 +886,116 @@ fn excerpt_around(text: &str, needle_lower: &str, radius_chars: usize) -> Option
 pub fn local_search(
     store: &Store,
     redactor: &Redactor,
-    host_id: &str,
-    host_name: &str,
+    (host_id, host_name): (&str, &str),
     query: &str,
     session_id: Option<&str>,
+    session_ids: Option<&[String]>,
     limit: Option<u32>,
-) -> Result<Vec<SessionSearchHit>> {
+) -> Result<(Vec<SessionSearchHit>, Vec<String>)> {
     let trimmed = query.trim();
     if trimmed.is_empty() {
         bail!("搜索关键词不能为空");
     }
     let needle = trimmed.to_lowercase();
     let cap = limit.unwrap_or(20).clamp(1, 100) as usize;
+    let probe_cap = cap.saturating_add(1);
+    let mut warnings = Vec::new();
+
     let candidates: Vec<SessionSummaryItem> = if let Some(sid) = session_id {
         let (session, project, updated_at) = verify_visible_session(store, sid)?;
         vec![build_meta(
             host_id, host_name, &session, &project, updated_at, redactor,
         )]
+    } else if let Some(ids) = session_ids {
+        let mut seen = HashSet::new();
+        let mut items = Vec::new();
+        let mut unique_total = 0usize;
+        for raw_id in ids {
+            let sid = raw_id.trim();
+            if sid.is_empty() || !seen.insert(sid) {
+                continue;
+            }
+            unique_total = unique_total.saturating_add(1);
+            if items.len() >= AUTHORIZED_SEARCH_SESSION_LIMIT {
+                continue;
+            }
+            if is_side_chat_session(store, sid) {
+                continue;
+            }
+            let Ok((session, project, updated_at)) = verify_visible_session(store, sid) else {
+                continue;
+            };
+            items.push(build_meta(
+                host_id, host_name, &session, &project, updated_at, redactor,
+            ));
+        }
+        if unique_total > AUTHORIZED_SEARCH_SESSION_LIMIT {
+            warnings.push(format!(
+                "已授权对话超过单次搜索范围（上限 {AUTHORIZED_SEARCH_SESSION_LIMIT} 个），请通过 --session <REF> 指定对话检索"
+            ));
+        }
+        items.sort_by(|a, b| {
+            b.updated_at
+                .total_cmp(&a.updated_at)
+                .then_with(|| b.session_id.cmp(&a.session_id))
+        });
+        items
     } else {
-        local_catalog(store, redactor, host_id, host_name, None, Some(100), false)?
+        let scan_limit = (UNSCOPED_SEARCH_SESSION_LIMIT + 1) as i64;
+        let rows = store
+            .db
+            .prepare(
+                "WITH catalog AS (
+                    SELECT s.id, s.data, p.id AS pid, p.name AS pname, p.path AS ppath,
+                        COALESCE((SELECT e.at FROM events e WHERE e.session_id = s.id
+                            AND json_extract(e.data,'$.kind') IN ('user','queued_message_sent','text','tool','tool_result','approval','approval_resolved','subagent')
+                            ORDER BY e.seq DESC LIMIT 1), json_extract(s.data,'$.created_at')) AS updated_at
+                    FROM sessions s
+                    JOIN projects p ON p.id = s.project_id
+                    WHERE COALESCE(json_extract(s.data,'$.archived'), 0) = 0
+                      AND s.id NOT IN (SELECT session_id FROM side_chats)
+                      AND s.project_id NOT IN (SELECT project_id FROM hidden_projects)
+                )
+                SELECT data, pid, pname, ppath, updated_at FROM catalog
+                ORDER BY updated_at DESC, id DESC LIMIT ?1",
+            )?
+            .query_map([scan_limit], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, f64>(4)?,
+                ))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        if rows.len() > UNSCOPED_SEARCH_SESSION_LIMIT {
+            warnings.push(format!(
+                "主机 `{host_name}` 对话数量超过单次检索范围（最近 {UNSCOPED_SEARCH_SESSION_LIMIT} 个），更早对话未完整扫描；可通过 --session <REF> 指定对话检索"
+            ));
+        }
+        let mut items = Vec::new();
+        for (data, pid, pname, ppath, updated_at) in
+            rows.into_iter().take(UNSCOPED_SEARCH_SESSION_LIMIT)
+        {
+            let Ok(session) = serde_json::from_str::<Session>(&data) else {
+                continue;
+            };
+            let project = Project {
+                id: pid,
+                name: pname,
+                path: ppath,
+            };
+            items.push(build_meta(
+                host_id, host_name, &session, &project, updated_at, redactor,
+            ));
+        }
+        items
     };
 
     let mut hits = Vec::new();
     for meta in candidates {
-        if hits.len() >= cap {
+        if hits.len() >= probe_cap {
             break;
         }
         if session_id.is_none() && meta.title.to_lowercase().contains(&needle) {
@@ -860,7 +1006,7 @@ pub fn local_search(
                 match_kind: "title".into(),
                 cached_fallback: false,
             });
-            if hits.len() >= cap {
+            if hits.len() >= probe_cap {
                 break;
             }
         }
@@ -913,11 +1059,11 @@ pub fn local_search(
                     cached_fallback: false,
                 });
             }
-            if hits.len() >= cap {
+            if hits.len() >= probe_cap {
                 break;
             }
         }
-        if hits.len() < cap {
+        if hits.len() < probe_cap {
             let subs = enrich_subagents(
                 load_subagents(store, &meta.session_id, redactor),
                 &child_reports,
@@ -936,14 +1082,20 @@ pub fn local_search(
                         snippet,
                         cached_fallback: false,
                     });
-                    if hits.len() >= cap {
+                    if hits.len() >= probe_cap {
                         break;
                     }
                 }
             }
         }
     }
-    Ok(hits)
+    if hits.len() > cap {
+        hits.truncate(cap);
+        warnings.push(format!(
+            "搜索命中已达单次上限（{cap} 条），结果未完整展示；可提高 --limit 或使用 --session <REF> 缩小范围"
+        ));
+    }
+    Ok((hits, warnings))
 }
 
 pub fn local_snapshot(
@@ -1189,12 +1341,15 @@ pub fn list_cached_snapshots(
     exclude_host_id: Option<&str>,
     host_selector: Option<&str>,
     query: Option<&str>,
+    session_ids: Option<&[String]>,
     limit: usize,
 ) -> Result<Vec<SessionSummaryItem>> {
     let needle = query
         .map(str::trim)
         .filter(|q| !q.is_empty())
         .map(str::to_lowercase);
+    let allowed_ids: Option<HashSet<&str>> =
+        session_ids.map(|ids| ids.iter().map(String::as_str).collect());
     let rows = store
         .db
         .prepare("SELECT data FROM peer_session_snapshots ORDER BY updated_at DESC LIMIT 256")?
@@ -1206,6 +1361,11 @@ pub fn list_cached_snapshots(
             continue;
         };
         if exclude_host_id.is_some_and(|self_id| snap.meta.host_id == self_id) {
+            continue;
+        }
+        if let Some(ref ids) = allowed_ids
+            && !ids.contains(snap.meta.session_id.as_str())
+        {
             continue;
         }
         if let Some(sel) = host_selector.map(str::trim).filter(|s| !s.is_empty()) {
@@ -1241,6 +1401,7 @@ pub fn search_cached_snapshots(
     exclude_host_id: Option<&str>,
     host_selector: Option<&str>,
     session_id: Option<&str>,
+    session_ids: Option<&[String]>,
     query: &str,
     limit: usize,
 ) -> Result<Vec<SessionSearchHit>> {
@@ -1248,6 +1409,8 @@ pub fn search_cached_snapshots(
     if needle.is_empty() {
         return Ok(Vec::new());
     }
+    let allowed_ids: Option<HashSet<&str>> =
+        session_ids.map(|ids| ids.iter().map(String::as_str).collect());
     let rows = store
         .db
         .prepare("SELECT data FROM peer_session_snapshots ORDER BY updated_at DESC LIMIT 256")?
@@ -1266,6 +1429,11 @@ pub fn search_cached_snapshots(
         }
         if let Some(sid) = session_id
             && snap.meta.session_id != sid
+        {
+            continue;
+        }
+        if let Some(ref ids) = allowed_ids
+            && !ids.contains(snap.meta.session_id.as_str())
         {
             continue;
         }
@@ -1458,9 +1626,110 @@ fn extract_manifest_session_refs(text: &str) -> Vec<(Option<String>, String)> {
     found
 }
 
+fn sync_session_at_grants(store: &Store, caller_session_id: &str) -> Result<()> {
+    let mut last_seq: i64 = store
+        .db
+        .query_row(
+            "SELECT last_seq FROM peer_session_grant_cursors WHERE session_id = ?1",
+            [caller_session_id],
+            |row| row.get(0),
+        )
+        .optional()?
+        .unwrap_or(0);
+
+    let mut inter_turn_ids: Option<HashSet<String>> = None;
+
+    loop {
+        let page = store
+            .db
+            .prepare(
+                "SELECT seq, CASE WHEN length(data) <= ?3 THEN data ELSE NULL END
+                 FROM events
+                 WHERE session_id = ?1
+                   AND seq > ?2
+                   AND json_extract(data, '$.kind') IN ('user', 'queued_message_sent')
+                 ORDER BY seq ASC
+                 LIMIT ?4",
+            )?
+            .query_map(
+                params![
+                    caller_session_id,
+                    last_seq,
+                    GRANT_EVENT_ROW_CAP,
+                    GRANT_SCAN_PAGE
+                ],
+                |row| Ok((row.get::<_, i64>(0)?, row.get::<_, Option<String>>(1)?)),
+            )?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+
+        if page.is_empty() {
+            break;
+        }
+
+        let skip_ids = match &inter_turn_ids {
+            Some(ids) => ids,
+            None => {
+                let loaded = store
+                    .db
+                    .prepare("SELECT request_id FROM inter_session_turns WHERE session_id = ?1")?
+                    .query_map([caller_session_id], |row| row.get::<_, String>(0))?
+                    .collect::<rusqlite::Result<HashSet<_>>>()?;
+                inter_turn_ids.insert(loaded)
+            }
+        };
+
+        let ts = now();
+        let page_len = page.len();
+        for (seq, raw_opt) in page {
+            last_seq = seq;
+            let Some(raw) = raw_opt else {
+                continue;
+            };
+            let Ok(ev) = serde_json::from_str::<EventKind>(&raw) else {
+                continue;
+            };
+            let (text, req_id) = match ev {
+                EventKind::User { text, request_id }
+                | EventKind::QueuedMessageSent { text, request_id } => (text, request_id),
+                _ => continue,
+            };
+            if skip_ids.contains(&req_id) {
+                continue;
+            }
+            for (host_opt, target_sid) in extract_manifest_session_refs(&text) {
+                let target_sid = target_sid.trim();
+                if target_sid.is_empty() {
+                    continue;
+                }
+                let peer_host = host_opt.as_deref().map(str::trim).unwrap_or("");
+                store.db.execute(
+                    "INSERT INTO peer_session_grants(local_session_id, peer_host_id, peer_session_id, updated_at)
+                     VALUES (?1, ?2, ?3, ?4)
+                     ON CONFLICT(local_session_id, peer_host_id, peer_session_id)
+                     DO UPDATE SET updated_at = excluded.updated_at",
+                    params![caller_session_id, peer_host, target_sid, ts],
+                )?;
+            }
+        }
+
+        store.db.execute(
+            "INSERT INTO peer_session_grant_cursors(session_id, last_seq)
+             VALUES (?1, ?2)
+             ON CONFLICT(session_id) DO UPDATE SET last_seq = excluded.last_seq",
+            params![caller_session_id, last_seq],
+        )?;
+
+        if page_len < GRANT_SCAN_PAGE as usize {
+            break;
+        }
+    }
+    Ok(())
+}
+
 /// Collect all `(host_selector, session_id)` grants authorized for `caller_session_id`:
 /// 1. `caller_session_id` itself on `self_id`,
-/// 2. Explicit `@` session references in human-authored `User` / `QueuedMessageSent` events,
+/// 2. Explicit `@` session references in human-authored `User` / `QueuedMessageSent` events
+///    (indexed incrementally across full session history via `peer_session_grant_cursors`),
 /// 3. Inbound 1-hop return grants recorded when another authorized session interacted with `caller_session_id`.
 pub fn authorized_grants(
     store: &Store,
@@ -1468,6 +1737,8 @@ pub fn authorized_grants(
     self_name: &str,
     caller_session_id: &str,
 ) -> Result<Vec<(Option<String>, String)>> {
+    sync_session_at_grants(store, caller_session_id)?;
+
     let mut grants = vec![
         (Some(self_id.to_owned()), caller_session_id.to_owned()),
         (None, caller_session_id.to_owned()),
@@ -1476,41 +1747,7 @@ pub fn authorized_grants(
         grants.push((Some(self_name.to_owned()), caller_session_id.to_owned()));
     }
 
-    let inter_turn_ids: HashSet<String> = store
-        .db
-        .prepare("SELECT request_id FROM inter_session_turns WHERE session_id = ?1")?
-        .query_map([caller_session_id], |row| row.get::<_, String>(0))?
-        .collect::<rusqlite::Result<HashSet<_>>>()?;
-
-    let mut stmt = store.db.prepare(
-        "SELECT data FROM events
-         WHERE session_id = ?1
-           AND length(data) <= ?2
-           AND json_extract(data, '$.kind') IN ('user', 'queued_message_sent')
-         ORDER BY seq ASC LIMIT 1024",
-    )?;
-    let rows = stmt
-        .query_map(params![caller_session_id, EVENT_ROW_CAP], |row| {
-            row.get::<_, String>(0)
-        })?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
-
-    for raw in rows {
-        let Ok(ev) = serde_json::from_str::<EventKind>(&raw) else {
-            continue;
-        };
-        let (text, req_id) = match ev {
-            EventKind::User { text, request_id }
-            | EventKind::QueuedMessageSent { text, request_id } => (text, request_id),
-            _ => continue,
-        };
-        if inter_turn_ids.contains(&req_id) {
-            continue;
-        }
-        grants.extend(extract_manifest_session_refs(&text));
-    }
-
-    let inbound = store
+    let persisted = store
         .db
         .prepare(
             "SELECT peer_host_id, peer_session_id FROM peer_session_grants
@@ -1520,8 +1757,13 @@ pub fn authorized_grants(
             Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
-    for (peer_host, peer_sid) in inbound {
-        grants.push((Some(peer_host), peer_sid));
+    for (peer_host, peer_sid) in persisted {
+        let host_opt = if peer_host.trim().is_empty() {
+            None
+        } else {
+            Some(peer_host)
+        };
+        grants.push((host_opt, peer_sid));
     }
 
     // Expand host_id <-> host_name aliases known in staged snapshots so UUID vs display-name refs match.
@@ -1970,9 +2212,10 @@ pub fn register_local_watcher(
     store.db.execute(
         "INSERT INTO peer_session_watchers(
             id, target_session_id, subscriber_host_id, subscriber_host_name,
-            subscriber_session_id, subscriber_title, mode, note, hop, baseline_turns, retries, created_at
+            subscriber_session_id, subscriber_title, mode, note, hop, baseline_turns,
+            retries, next_retry_at, settled_at, created_at
          )
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 0, ?11)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 0, 0, NULL, ?11)
          ON CONFLICT(target_session_id, subscriber_host_id, subscriber_session_id) DO UPDATE SET
            id = excluded.id,
            subscriber_host_name = excluded.subscriber_host_name,
@@ -1982,6 +2225,8 @@ pub fn register_local_watcher(
            hop = excluded.hop,
            baseline_turns = excluded.baseline_turns,
            retries = 0,
+           next_retry_at = 0,
+           settled_at = NULL,
            created_at = excluded.created_at",
         params![
             watcher_id,
@@ -2016,55 +2261,159 @@ pub struct ReadyWatcherNotification {
     pub mode: PeerWatchMode,
     pub caller: PeerSessionCaller,
     pub summary_text: String,
+    pub retries: u32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WatcherDelivery {
+    Delivered,
+    PermanentFailure,
+    TransientFailure,
+}
+
+pub fn classify_delivery_error(code: Option<&str>, message: &str) -> WatcherDelivery {
+    if matches!(
+        code,
+        Some(
+            "host_offline"
+                | "bridge_disconnected"
+                | "unknown_host"
+                | "ambiguous_host"
+                | "provider_error"
+                | "protocol_mismatch"
+        )
+    ) {
+        return WatcherDelivery::TransientFailure;
+    }
+    let permanent = [
+        "会话不存在",
+        "当前主机未找到对话",
+        "所属项目已隐藏",
+        "已归档",
+        "侧边聊天不支持",
+        "内容不能为空",
+        "内容过长",
+    ]
+    .iter()
+    .any(|pat| message.contains(pat));
+    if permanent {
+        WatcherDelivery::PermanentFailure
+    } else {
+        WatcherDelivery::TransientFailure
+    }
+}
+
+struct WatcherScanRow {
+    id: String,
+    target_session_id: String,
+    subscriber_host_id: String,
+    subscriber_session_id: String,
+    mode: String,
+    note: Option<String>,
+    hop: u32,
+    baseline_turns: u32,
+    retries: u32,
+    next_retry_at: f64,
+    settled_at: Option<f64>,
+    created_at: f64,
+}
+
+fn query_watcher_page(
+    store: &Store,
+    cursor_at: f64,
+    cursor_id: &str,
+    limit: i64,
+) -> Result<Vec<WatcherScanRow>> {
+    let rows = store
+        .db
+        .prepare(
+            "SELECT id, target_session_id, subscriber_host_id, subscriber_session_id,
+                    mode, note, hop, baseline_turns, retries, next_retry_at, settled_at, created_at
+             FROM peer_session_watchers
+             WHERE (created_at > ?1 OR (created_at = ?1 AND id > ?2))
+             ORDER BY created_at ASC, id ASC
+             LIMIT ?3",
+        )?
+        .query_map(params![cursor_at, cursor_id, limit], |row| {
+            Ok(WatcherScanRow {
+                id: row.get(0)?,
+                target_session_id: row.get(1)?,
+                subscriber_host_id: row.get(2)?,
+                subscriber_session_id: row.get(3)?,
+                mode: row.get(4)?,
+                note: row.get(5)?,
+                hop: row.get(6)?,
+                baseline_turns: row.get(7)?,
+                retries: row.get(8)?,
+                next_retry_at: row.get(9)?,
+                settled_at: row.get(10)?,
+                created_at: row.get(11)?,
+            })
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(rows)
 }
 
 pub fn collect_ready_watchers(
     store: &Store,
     runs: &Runs,
     redactor: &Redactor,
-    self_id: &str,
-    self_name: &str,
+    (self_id, self_name): (&str, &str),
+    cursor: &mut (f64, String),
 ) -> Result<Vec<ReadyWatcherNotification>> {
-    let rows = store
-        .db
-        .prepare(
-            "SELECT id, target_session_id, subscriber_host_id, subscriber_session_id,
-                    mode, note, hop, baseline_turns
-             FROM peer_session_watchers
-             ORDER BY created_at ASC LIMIT 32",
-        )?
-        .query_map([], |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, String>(1)?,
-                row.get::<_, String>(2)?,
-                row.get::<_, String>(3)?,
-                row.get::<_, String>(4)?,
-                row.get::<_, Option<String>>(5)?,
-                row.get::<_, u32>(6)?,
-                row.get::<_, u32>(7)?,
-            ))
-        })?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let now_ts = now();
+    let _ = store.db.execute(
+        "DELETE FROM peer_session_watchers WHERE COALESCE(settled_at, created_at) < ?1",
+        [now_ts - WATCHER_TTL_MS],
+    );
+
+    let mut rows = query_watcher_page(store, cursor.0, &cursor.1, WATCHER_SCAN_BATCH)?;
+    if rows.is_empty() && (cursor.0 > 0.0 || !cursor.1.is_empty()) {
+        *cursor = (0.0, String::new());
+        rows = query_watcher_page(store, 0.0, "", WATCHER_SCAN_BATCH)?;
+    }
+
+    if rows.len() == WATCHER_SCAN_BATCH as usize
+        && let Some(last) = rows.last()
+    {
+        *cursor = (last.created_at, last.id.clone());
+    } else {
+        *cursor = (0.0, String::new());
+    }
 
     let mut ready = Vec::new();
-    for (id, target_sid, sub_host, sub_sid, mode_str, note, hop, baseline_turns) in rows {
-        let Ok(live) = local_live_status(store, runs, redactor, self_id, self_name, &target_sid)
-        else {
+    for row in rows {
+        let Ok(live) = local_live_status(
+            store,
+            runs,
+            redactor,
+            self_id,
+            self_name,
+            &row.target_session_id,
+        ) else {
             let _ = store
                 .db
-                .execute("DELETE FROM peer_session_watchers WHERE id = ?1", [&id]);
+                .execute("DELETE FROM peer_session_watchers WHERE id = ?1", [&row.id]);
             continue;
         };
         let settled = !live.meta.status.active()
             && !live.agent_session_busy
             && live.queued_messages == 0
-            && (live.total_turns > baseline_turns
+            && (live.total_turns > row.baseline_turns
                 || matches!(
                     live.meta.status,
                     Status::Completed | Status::Failed | Status::Stopped
                 ));
         if !settled {
+            continue;
+        }
+        if row.settled_at.is_none() {
+            let _ = store.db.execute(
+                "UPDATE peer_session_watchers SET settled_at = ?2 WHERE id = ?1",
+                params![row.id, now_ts],
+            );
+        }
+        if row.next_retry_at > now_ts {
             continue;
         }
         let status_label = match live.meta.status {
@@ -2077,7 +2426,7 @@ pub fn collect_ready_watchers(
             Status::Unknown => "状态待确认",
         };
         let mut summary_text = format!("所订阅对话当前轮次{status_label}。");
-        if let Some(note) = note.as_deref().filter(|s| !s.is_empty()) {
+        if let Some(note) = row.note.as_deref().filter(|s| !s.is_empty()) {
             summary_text.push_str(&format!("\n订阅备注：{note}"));
         }
         if let Some(err) = live.status_message.as_deref().filter(|s| !s.is_empty()) {
@@ -2091,10 +2440,10 @@ pub fn collect_ready_watchers(
             summary_text.push_str(&format!("\n最新回复摘要：\n{reply}"));
         }
         ready.push(ReadyWatcherNotification {
-            id,
-            subscriber_host_id: sub_host,
-            subscriber_session_id: sub_sid,
-            mode: if mode_str == "wake" {
+            id: row.id,
+            subscriber_host_id: row.subscriber_host_id,
+            subscriber_session_id: row.subscriber_session_id,
+            mode: if row.mode == "wake" {
                 PeerWatchMode::Wake
             } else {
                 PeerWatchMode::Notice
@@ -2102,32 +2451,49 @@ pub fn collect_ready_watchers(
             caller: PeerSessionCaller {
                 host_id: self_id.to_owned(),
                 host_name: self_name.to_owned(),
-                session_id: target_sid,
+                session_id: row.target_session_id,
                 title: live.meta.title,
-                hop,
+                hop: row.hop,
             },
             summary_text,
+            retries: row.retries,
         });
     }
     Ok(ready)
 }
 
-pub fn complete_or_retry_watcher(store: &Store, watcher_id: &str, delivered: bool) {
-    if delivered {
-        let _ = store.db.execute(
-            "DELETE FROM peer_session_watchers WHERE id = ?1",
-            [watcher_id],
-        );
-    } else {
-        let _ = store.db.execute(
-            "UPDATE peer_session_watchers SET retries = retries + 1 WHERE id = ?1",
-            [watcher_id],
-        );
-        let _ = store.db.execute(
-            "DELETE FROM peer_session_watchers WHERE id = ?1 AND retries >= 12",
-            [watcher_id],
-        );
+pub fn record_watcher_delivery(
+    store: &Store,
+    watcher_id: &str,
+    previous_retries: u32,
+    outcome: WatcherDelivery,
+) {
+    match outcome {
+        WatcherDelivery::Delivered | WatcherDelivery::PermanentFailure => {
+            let _ = store.db.execute(
+                "DELETE FROM peer_session_watchers WHERE id = ?1",
+                [watcher_id],
+            );
+        }
+        WatcherDelivery::TransientFailure => {
+            let shift = previous_retries.min(6);
+            let backoff_ms = (1_000u64 << shift).min(60_000) as f64;
+            let next_at = now() + backoff_ms;
+            let _ = store.db.execute(
+                "UPDATE peer_session_watchers
+                 SET retries = retries + 1, next_retry_at = ?2
+                 WHERE id = ?1",
+                params![watcher_id, next_at],
+            );
+        }
     }
+}
+
+pub fn reset_watcher_backoffs(store: &Store) {
+    let _ = store.db.execute(
+        "UPDATE peer_session_watchers SET next_retry_at = 0 WHERE next_retry_at > 0",
+        [],
+    );
 }
 
 fn is_self_selector(selector: &str, self_id: &str, self_name: &str) -> bool {
@@ -2257,6 +2623,32 @@ pub(crate) async fn federated_list(
     let (self_id, self_name) = peer_hub.self_identity();
     let redactor = host_redactor(providers);
 
+    let scoped_ids: Option<Vec<String>> =
+        if let Some(caller_id) = caller_session_id.map(str::trim).filter(|s| !s.is_empty()) {
+            let grants = db(database, |store| {
+                authorized_grants(store, &self_id, &self_name, caller_id)
+            })?;
+            let external: Vec<String> = grants
+                .into_iter()
+                .map(|(_, sid)| sid)
+                .filter(|sid| sid != caller_id)
+                .collect::<BTreeSet<_>>()
+                .into_iter()
+                .collect();
+            if external.is_empty() {
+                return Ok((
+                    Vec::new(),
+                    vec![
+                        "当前对话尚未由用户 @ 显式引用其他对话；仅已显式 @ 引用的对话可被检索与交互"
+                            .into(),
+                    ],
+                ));
+            }
+            Some(external)
+        } else {
+            None
+        };
+
     if let Some(ref sel) = host_selector
         && is_self_selector(sel, &self_id, &self_name)
     {
@@ -2264,11 +2656,11 @@ pub(crate) async fn federated_list(
             local_catalog(
                 store,
                 &redactor,
-                &self_id,
-                &self_name,
+                (&self_id, &self_name),
                 query.as_deref(),
                 Some(fetch_cap),
                 include_archived,
+                scoped_ids.as_deref(),
             )
         })?;
         let mut warnings = Vec::new();
@@ -2291,6 +2683,7 @@ pub(crate) async fn federated_list(
                 query: query.clone(),
                 limit: fetch_cap,
                 include_archived,
+                session_ids: scoped_ids.clone(),
             })
             .await
         {
@@ -2316,6 +2709,7 @@ pub(crate) async fn federated_list(
                         Some(&self_id),
                         host_selector.as_deref(),
                         query.as_deref(),
+                        scoped_ids.as_deref(),
                         fetch_cap as usize,
                     )
                 })?;
@@ -2349,11 +2743,11 @@ pub(crate) async fn federated_list(
             local_catalog(
                 store,
                 &redactor,
-                &self_id,
-                &self_name,
+                (&self_id, &self_name),
                 query.as_deref(),
                 Some(fetch_cap),
                 include_archived,
+                scoped_ids.as_deref(),
             )?
         } else {
             Vec::new()
@@ -2363,6 +2757,7 @@ pub(crate) async fn federated_list(
             Some(&self_id),
             host_selector.as_deref(),
             query.as_deref(),
+            scoped_ids.as_deref(),
             fetch_cap as usize,
         )?;
         let count = cached.len();
@@ -2376,7 +2771,7 @@ pub(crate) async fn federated_list(
         Ok((merged, count))
     })?;
     let mut warnings = Vec::new();
-    if host_selector.is_some() && items.is_empty() {
+    if host_selector.is_some() && items.is_empty() && scoped_ids.is_none() {
         bail!("当前未建立桌面端 SSH 桥接，且未找到目标主机的本地缓存对话");
     }
     if cached_count > 0 {
@@ -2423,21 +2818,38 @@ pub(crate) async fn federated_search(
     let (self_id, self_name) = peer_hub.self_identity();
     let redactor = host_redactor(providers);
 
+    let scoped_ids: Option<Vec<String>> = if session_id.is_none()
+        && let Some(caller_id) = caller_session_id.map(str::trim).filter(|s| !s.is_empty())
+    {
+        let grants = db(database, |store| {
+            authorized_grants(store, &self_id, &self_name, caller_id)
+        })?;
+        Some(
+            grants
+                .into_iter()
+                .map(|(_, sid)| sid)
+                .collect::<BTreeSet<_>>()
+                .into_iter()
+                .collect(),
+        )
+    } else {
+        None
+    };
+
     if let Some(ref sel) = host_selector
         && is_self_selector(sel, &self_id, &self_name)
     {
-        let hits = db(database, |store| {
+        let (hits, mut warnings) = db(database, |store| {
             local_search(
                 store,
                 &redactor,
-                &self_id,
-                &self_name,
+                (&self_id, &self_name),
                 &query,
                 session_id.as_deref(),
+                scoped_ids.as_deref(),
                 Some(fetch_cap),
             )
         })?;
-        let mut warnings = Vec::new();
         let mut filtered = filter_hits_by_grants(
             database,
             &self_id,
@@ -2446,7 +2858,12 @@ pub(crate) async fn federated_search(
             hits,
             &mut warnings,
         )?;
-        filtered.truncate(cap as usize);
+        if filtered.len() > cap as usize {
+            filtered.truncate(cap as usize);
+            warnings.push(format!(
+                "搜索命中已达单次上限（{cap} 条），结果未完整展示；可提高 --limit 或使用 --session <REF> 缩小范围"
+            ));
+        }
         return Ok((filtered, warnings));
     }
 
@@ -2455,6 +2872,7 @@ pub(crate) async fn federated_search(
             .query(Query::Search {
                 host_id: host_selector.clone(),
                 session_id: session_id.clone(),
+                session_ids: scoped_ids.clone(),
                 query: query.clone(),
                 limit: fetch_cap,
             })
@@ -2469,7 +2887,12 @@ pub(crate) async fn federated_search(
                     hits,
                     &mut warnings,
                 )?;
-                filtered.truncate(cap as usize);
+                if filtered.len() > cap as usize {
+                    filtered.truncate(cap as usize);
+                    warnings.push(format!(
+                        "搜索命中已达单次上限（{cap} 条），结果未完整展示；可提高 --limit 或使用 --session <REF> 缩小范围"
+                    ));
+                }
                 return Ok((filtered, warnings));
             }
             Ok(QueryResult::Error { code, message }) if code == "host_offline" => {
@@ -2479,6 +2902,7 @@ pub(crate) async fn federated_search(
                         Some(&self_id),
                         host_selector.as_deref(),
                         session_id.as_deref(),
+                        scoped_ids.as_deref(),
                         &query,
                         fetch_cap as usize,
                     )
@@ -2504,8 +2928,8 @@ pub(crate) async fn federated_search(
         }
     }
 
-    let (hits, had_cached) = db(database, |store| {
-        let mut merged = if host_selector.is_none()
+    let (hits, mut warnings, had_cached) = db(database, |store| {
+        let (mut merged, warnings) = if host_selector.is_none()
             || host_selector
                 .as_deref()
                 .is_some_and(|s| s.eq_ignore_ascii_case("all") || s == "*")
@@ -2513,29 +2937,29 @@ pub(crate) async fn federated_search(
             local_search(
                 store,
                 &redactor,
-                &self_id,
-                &self_name,
+                (&self_id, &self_name),
                 &query,
                 session_id.as_deref(),
+                scoped_ids.as_deref(),
                 Some(fetch_cap),
             )?
         } else {
-            Vec::new()
+            (Vec::new(), Vec::new())
         };
         let cached = search_cached_snapshots(
             store,
             Some(&self_id),
             host_selector.as_deref(),
             session_id.as_deref(),
+            scoped_ids.as_deref(),
             &query,
             fetch_cap as usize,
         )?;
         let had = !cached.is_empty();
         merged.extend(cached);
         merged.truncate(fetch_cap as usize);
-        Ok((merged, had))
+        Ok((merged, warnings, had))
     })?;
-    let mut warnings = Vec::new();
     if had_cached {
         warnings.push("桌面端 SSH 实时通道未连接，远端设备搜索结果来自缓存快照".into());
     }
@@ -2547,7 +2971,12 @@ pub(crate) async fn federated_search(
         hits,
         &mut warnings,
     )?;
-    filtered.truncate(cap as usize);
+    if filtered.len() > cap as usize {
+        filtered.truncate(cap as usize);
+        warnings.push(format!(
+            "搜索命中已达单次上限（{cap} 条），结果未完整展示；可提高 --limit 或使用 --session <REF> 缩小范围"
+        ));
+    }
     Ok((filtered, warnings))
 }
 
@@ -3191,5 +3620,337 @@ mod tests {
             !grant_matches(&after_smuggle, "local", "本机", None, &sess_c.id),
             "inter-session turn must never grant access to third-party sessions"
         );
+    }
+
+    #[test]
+    fn at_grants_beyond_1024_messages_are_indexed_incrementally_via_watermark() {
+        let dir = tempfile::tempdir().unwrap();
+        let proj_dir = dir.path().join("repo");
+        std::fs::create_dir_all(&proj_dir).unwrap();
+        let store = Store::open(&dir.path().join("state.sqlite")).unwrap();
+        let project = store
+            .add_named_project(&proj_dir, Some("LongChat"))
+            .unwrap();
+        let caller = store
+            .create_session(project.id.clone(), "claude".into())
+            .unwrap();
+        let target_late = store
+            .create_session(project.id.clone(), "claude".into())
+            .unwrap();
+        let target_incremental = store
+            .create_session(project.id.clone(), "claude".into())
+            .unwrap();
+
+        for idx in 1..=1_050 {
+            store
+                .event(
+                    &caller.id,
+                    EventKind::User {
+                        text: format!("ordinary turn #{idx}"),
+                        request_id: format!("req-{idx}"),
+                    },
+                )
+                .unwrap();
+        }
+        let late_mention = format!(
+            "inspect late target{}\n[{{\"path\":\"session://devbox/{}?h=Devbox\",\"type\":\"session\",\"session_id\":\"{}\",\"host_id\":\"devbox\",\"host_name\":\"Devbox\",\"offset\":0}}]",
+            REF_MARKERS[1], target_late.id, target_late.id
+        );
+        store
+            .event(
+                &caller.id,
+                EventKind::User {
+                    text: late_mention,
+                    request_id: "req-1051".into(),
+                },
+            )
+            .unwrap();
+
+        let grants = authorized_grants(&store, "local", "本机", &caller.id).unwrap();
+        assert!(
+            grant_matches(&grants, "local", "本机", Some("devbox"), &target_late.id),
+            "explicit @ mention after >1024 user messages must still receive authorization"
+        );
+
+        let cursor_seq: i64 = store
+            .db
+            .query_row(
+                "SELECT last_seq FROM peer_session_grant_cursors WHERE session_id = ?1",
+                [&caller.id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(cursor_seq >= 1_051);
+
+        let next_mention = format!(
+            "inspect follow-up{}\n[{{\"path\":\"session://local/{}\",\"type\":\"file\",\"name\":\"Next\",\"offset\":0}}]",
+            REF_MARKERS[1], target_incremental.id
+        );
+        store
+            .event(
+                &caller.id,
+                EventKind::QueuedMessageSent {
+                    text: next_mention,
+                    request_id: "req-1052".into(),
+                },
+            )
+            .unwrap();
+
+        let updated_grants = authorized_grants(&store, "local", "本机", &caller.id).unwrap();
+        assert!(grant_matches(
+            &updated_grants,
+            "local",
+            "本机",
+            None,
+            &target_incremental.id
+        ));
+    }
+
+    #[test]
+    fn scoped_catalog_and_search_cover_older_authorized_sessions_and_report_truncation() {
+        let dir = tempfile::tempdir().unwrap();
+        let proj_dir = dir.path().join("repo");
+        std::fs::create_dir_all(&proj_dir).unwrap();
+        let store = Store::open(&dir.path().join("state.sqlite")).unwrap();
+        let project = store.add_named_project(&proj_dir, Some("Archive")).unwrap();
+
+        let oldest = store
+            .create_session(project.id.clone(), "claude".into())
+            .unwrap();
+        store
+            .event(
+                &oldest.id,
+                EventKind::User {
+                    text: "investigate ra2_fog_of_war_marker".into(),
+                    request_id: "old-u1".into(),
+                },
+            )
+            .unwrap();
+        store
+            .event(
+                &oldest.id,
+                EventKind::Text {
+                    text: "resolved ra2_fog_of_war_marker in turno 1".into(),
+                },
+            )
+            .unwrap();
+        store
+            .event(
+                &oldest.id,
+                EventKind::User {
+                    text: "follow up on ra2_fog_of_war_marker".into(),
+                    request_id: "old-u2".into(),
+                },
+            )
+            .unwrap();
+        // Force oldest session activity timestamp well behind the 120 newer sessions.
+        store
+            .db
+            .execute(
+                "UPDATE events SET at = 1000.0 WHERE session_id = ?1",
+                [&oldest.id],
+            )
+            .unwrap();
+
+        for idx in 0..120 {
+            let s = store
+                .create_session(project.id.clone(), "claude".into())
+                .unwrap();
+            store
+                .event(
+                    &s.id,
+                    EventKind::User {
+                        text: format!("newer noise session {idx}"),
+                        request_id: format!("new-{idx}"),
+                    },
+                )
+                .unwrap();
+        }
+
+        let redactor = Redactor::new(std::iter::empty::<String>());
+        let scoped = vec![oldest.id.clone()];
+        let listed = local_catalog(
+            &store,
+            &redactor,
+            ("devbox", "Devbox"),
+            None,
+            Some(50),
+            false,
+            Some(&scoped),
+        )
+        .unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].session_id, oldest.id);
+
+        let (hits, warnings) = local_search(
+            &store,
+            &redactor,
+            ("devbox", "Devbox"),
+            "ra2_fog_of_war_marker",
+            None,
+            Some(&scoped),
+            Some(1),
+        )
+        .unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].meta.session_id, oldest.id);
+        assert!(
+            warnings.iter().any(|w| w.contains("上限")),
+            "expected hit-cap truncation warning, got {warnings:?}"
+        );
+    }
+
+    #[test]
+    fn watcher_cursor_rotates_past_running_sessions_and_retains_transient_failures_with_backoff() {
+        let dir = tempfile::tempdir().unwrap();
+        let proj_dir = dir.path().join("repo");
+        std::fs::create_dir_all(&proj_dir).unwrap();
+        let store = Store::open(&dir.path().join("state.sqlite")).unwrap();
+        let project = store
+            .add_named_project(&proj_dir, Some("Watchers"))
+            .unwrap();
+        let runs: Runs = Arc::default();
+        let redactor = Redactor::new(std::iter::empty::<String>());
+
+        let subscriber = store
+            .create_session(project.id.clone(), "claude".into())
+            .unwrap();
+        let caller = PeerSessionCaller {
+            host_id: "devbox".into(),
+            host_name: "Devbox".into(),
+            session_id: subscriber.id.clone(),
+            title: "Subscriber".into(),
+            hop: 0,
+        };
+
+        // Register 35 running targets (exceeding the 32-row scan batch) so oldest rows stay unsettled.
+        for idx in 0..35 {
+            let mut running = store
+                .create_session(project.id.clone(), "claude".into())
+                .unwrap();
+            running.status = Status::Running;
+            store.save(&running).unwrap();
+            let outcome = register_local_watcher(
+                &store,
+                &runs,
+                &redactor,
+                ("local", "本机"),
+                &running.id,
+                &caller,
+                (PeerWatchMode::Notice, Some(&format!("running-{idx}"))),
+            )
+            .unwrap();
+            assert!(!outcome.already_settled);
+        }
+
+        // Register a 36th watcher behind the 35 running ones, then mark its target Completed!
+        let mut target_done = store
+            .create_session(project.id.clone(), "claude".into())
+            .unwrap();
+        target_done.status = Status::Running;
+        store.save(&target_done).unwrap();
+        let watched = register_local_watcher(
+            &store,
+            &runs,
+            &redactor,
+            ("local", "本机"),
+            &target_done.id,
+            &caller,
+            (PeerWatchMode::Notice, Some("tail-watcher")),
+        )
+        .unwrap();
+        assert!(!watched.already_settled);
+
+        store
+            .event(
+                &target_done.id,
+                EventKind::User {
+                    text: "work".into(),
+                    request_id: "done-req".into(),
+                },
+            )
+            .unwrap();
+        store
+            .event(
+                &target_done.id,
+                EventKind::Text {
+                    text: "tail target settled cleanly".into(),
+                },
+            )
+            .unwrap();
+        target_done.status = Status::Completed;
+        store.save(&target_done).unwrap();
+
+        let mut cursor = (0.0f64, String::new());
+        let sweep_1 =
+            collect_ready_watchers(&store, &runs, &redactor, ("local", "本机"), &mut cursor)
+                .unwrap();
+        assert!(sweep_1.is_empty(), "first 32 rows are still running");
+        assert!(cursor.0 > 0.0, "cursor must advance past unfinished rows");
+
+        let sweep_2 =
+            collect_ready_watchers(&store, &runs, &redactor, ("local", "本机"), &mut cursor)
+                .unwrap();
+        assert_eq!(
+            sweep_2.len(),
+            1,
+            "second sweep must reach settled watcher #36"
+        );
+        assert_eq!(sweep_2[0].id, watched.watcher_id);
+        assert_eq!(cursor, (0.0, String::new()), "cursor wraps at table end");
+
+        // Simulate 20 transient bridge disconnects (> old 12-retry deletion threshold).
+        for retry in 0..20 {
+            record_watcher_delivery(
+                &store,
+                &watched.watcher_id,
+                retry,
+                WatcherDelivery::TransientFailure,
+            );
+        }
+        let (retries, next_retry_at): (u32, f64) = store
+            .db
+            .query_row(
+                "SELECT retries, next_retry_at FROM peer_session_watchers WHERE id = ?1",
+                [&watched.watcher_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .expect("transient failures must retain watcher with backoff");
+        assert_eq!(retries, 20);
+        assert!(next_retry_at > now());
+
+        // While in backoff, sweeps skip the watcher without deleting it; reconnect resets backoff immediately.
+        let _ = collect_ready_watchers(&store, &runs, &redactor, ("local", "本机"), &mut cursor)
+            .unwrap();
+        let backed_off =
+            collect_ready_watchers(&store, &runs, &redactor, ("local", "本机"), &mut cursor)
+                .unwrap();
+        assert!(backed_off.is_empty());
+
+        reset_watcher_backoffs(&store);
+        cursor = (0.0, String::new());
+        let _ = collect_ready_watchers(&store, &runs, &redactor, ("local", "本机"), &mut cursor)
+            .unwrap();
+        let after_reconnect =
+            collect_ready_watchers(&store, &runs, &redactor, ("local", "本机"), &mut cursor)
+                .unwrap();
+        assert_eq!(after_reconnect.len(), 1);
+        assert_eq!(after_reconnect[0].id, watched.watcher_id);
+
+        record_watcher_delivery(
+            &store,
+            &watched.watcher_id,
+            after_reconnect[0].retries,
+            WatcherDelivery::Delivered,
+        );
+        let remaining: u32 = store
+            .db
+            .query_row(
+                "SELECT COUNT(*) FROM peer_session_watchers WHERE id = ?1",
+                [&watched.watcher_id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(remaining, 0);
     }
 }

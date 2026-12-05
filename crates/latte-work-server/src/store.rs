@@ -299,7 +299,9 @@ impl Store {
         CREATE TABLE IF NOT EXISTS inter_session_turns(request_id TEXT PRIMARY KEY, session_id TEXT NOT NULL, from_host_id TEXT NOT NULL, from_session_id TEXT NOT NULL, from_title TEXT NOT NULL, hop INTEGER NOT NULL, created_at REAL NOT NULL);
         CREATE INDEX IF NOT EXISTS inter_session_turns_session ON inter_session_turns(session_id, created_at DESC);
         CREATE TABLE IF NOT EXISTS peer_session_grants(local_session_id TEXT NOT NULL, peer_host_id TEXT NOT NULL, peer_session_id TEXT NOT NULL, updated_at REAL NOT NULL, PRIMARY KEY(local_session_id, peer_host_id, peer_session_id));
-        CREATE TABLE IF NOT EXISTS peer_session_watchers(id TEXT PRIMARY KEY, target_session_id TEXT NOT NULL, subscriber_host_id TEXT NOT NULL, subscriber_host_name TEXT NOT NULL, subscriber_session_id TEXT NOT NULL, subscriber_title TEXT NOT NULL, mode TEXT NOT NULL, note TEXT, hop INTEGER NOT NULL, baseline_turns INTEGER NOT NULL, retries INTEGER NOT NULL DEFAULT 0, created_at REAL NOT NULL, UNIQUE(target_session_id, subscriber_host_id, subscriber_session_id));
+        CREATE TABLE IF NOT EXISTS peer_session_grant_cursors(session_id TEXT PRIMARY KEY, last_seq INTEGER NOT NULL);
+        CREATE TABLE IF NOT EXISTS peer_session_watchers(id TEXT PRIMARY KEY, target_session_id TEXT NOT NULL, subscriber_host_id TEXT NOT NULL, subscriber_host_name TEXT NOT NULL, subscriber_session_id TEXT NOT NULL, subscriber_title TEXT NOT NULL, mode TEXT NOT NULL, note TEXT, hop INTEGER NOT NULL, baseline_turns INTEGER NOT NULL, retries INTEGER NOT NULL DEFAULT 0, next_retry_at REAL NOT NULL DEFAULT 0, settled_at REAL, created_at REAL NOT NULL, UNIQUE(target_session_id, subscriber_host_id, subscriber_session_id));
+        CREATE INDEX IF NOT EXISTS peer_session_watchers_scan ON peer_session_watchers(created_at ASC, id ASC);
         CREATE TABLE IF NOT EXISTS requests(id TEXT PRIMARY KEY,session_id TEXT NOT NULL,text TEXT NOT NULL);")?;
         let migration =
             rusqlite::Transaction::new_unchecked(&db, rusqlite::TransactionBehavior::Immediate)?;
@@ -310,6 +312,26 @@ impl Store {
         )? {
             migration.execute(
                 "ALTER TABLE native_session_contexts ADD COLUMN environment_proof TEXT",
+                [],
+            )?;
+        }
+        if !migration.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('peer_session_watchers') WHERE name='next_retry_at')",
+            [],
+            |row| row.get::<_, bool>(0),
+        )? {
+            migration.execute(
+                "ALTER TABLE peer_session_watchers ADD COLUMN next_retry_at REAL NOT NULL DEFAULT 0",
+                [],
+            )?;
+        }
+        if !migration.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('peer_session_watchers') WHERE name='settled_at')",
+            [],
+            |row| row.get::<_, bool>(0),
+        )? {
+            migration.execute(
+                "ALTER TABLE peer_session_watchers ADD COLUMN settled_at REAL",
                 [],
             )?;
         }

@@ -371,14 +371,16 @@ async fn cross_host_peer_bridge_cli_redaction_and_offline_snapshot_fallback() {
     }
     wait(&mut devbox_ctl, &devbox_sess, Status::Completed).await;
 
-    // 8. Cross-host `watch`: start a slow turn on `local_sess`, subscribe from `devbox_sess`,
-    //    and verify completion automatically delivers a Notice with the reply summary back to `devbox_sess`!
+    // 8. Cross-host `watch` across a >4.5s bridge disconnect:
+    //    start a slow turn on `local_sess`, subscribe from `devbox_sess`, drop `local_bridge`
+    //    while `local_sess` finishes and keep the bridge down for 4.8s (exceeding the old 4.2s drop window),
+    //    then reconnect and verify the completion Notice still arrives immediately!
     assert!(matches!(
         send(
             &mut local_ctl,
             &local_sess,
             "slow-watched-turn",
-            "sleep-echo:1200:长耗时基准评测全部通过，得分 98.5"
+            "sleep-echo:800:长耗时基准评测全部通过，得分 98.5"
         )
         .await,
         Response::Accepted { duplicate: false }
@@ -397,7 +399,20 @@ async fn cross_host_peer_bridge_cli_redaction_and_offline_snapshot_fallback() {
     .expect("valid watch json");
     assert_eq!(watch_json["outcome"]["already_settled"], false);
 
+    drop(local_bridge);
     wait(&mut local_ctl, &local_sess, Status::Completed).await;
+    tokio::time::sleep(Duration::from_millis(4800)).await;
+
+    let mut local_bridge = local_host.client().await;
+    local_bridge
+        .enable_peer_bridge(
+            "local".into(),
+            "本机".into(),
+            hub.handler_for("local".into()),
+        )
+        .await
+        .expect("reconnect local peer bridge");
+
     let watch_deadline = tokio::time::Instant::now() + Duration::from_secs(10);
     loop {
         let dev_events = match ask(

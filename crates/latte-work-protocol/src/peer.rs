@@ -38,12 +38,16 @@ pub enum Query {
         limit: u32,
         #[serde(default)]
         include_archived: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        session_ids: Option<Vec<String>>,
     },
     Search {
         #[serde(default)]
         host_id: Option<String>,
         #[serde(default)]
         session_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        session_ids: Option<Vec<String>>,
         query: String,
         limit: u32,
     },

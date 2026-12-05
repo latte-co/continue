@@ -100,6 +100,7 @@ pub async fn execute_query(
             query,
             limit,
             include_archived,
+            session_ids,
         } => {
             let cap = limit.clamp(1, 200);
             let single = host_id
@@ -123,6 +124,7 @@ pub async fn execute_query(
                         query,
                         limit: Some(cap),
                         include_archived,
+                        session_ids,
                     },
                 )
                 .await
@@ -152,6 +154,7 @@ pub async fn execute_query(
             for desc in hosts {
                 if let Some(client) = desc.client.clone() {
                     let q = query.clone();
+                    let sids = session_ids.clone();
                     tasks.push(async move {
                         let res = host_rpc(
                             &client,
@@ -159,6 +162,7 @@ pub async fn execute_query(
                                 query: q,
                                 limit: Some(cap),
                                 include_archived,
+                                session_ids: sids,
                             },
                         )
                         .await;
@@ -209,6 +213,7 @@ pub async fn execute_query(
         Query::Search {
             host_id,
             session_id,
+            session_ids,
             query,
             limit,
         } => {
@@ -233,6 +238,7 @@ pub async fn execute_query(
                     Request::LocalSessionSearch {
                         query,
                         session_id,
+                        session_ids,
                         limit: Some(cap),
                     },
                 )
@@ -261,12 +267,14 @@ pub async fn execute_query(
                 if let Some(client) = desc.client.clone() {
                     let q = query.clone();
                     let sid = session_id.clone();
+                    let sids = session_ids.clone();
                     tasks.push(async move {
                         let res = host_rpc(
                             &client,
                             Request::LocalSessionSearch {
                                 query: q,
                                 session_id: sid,
+                                session_ids: sids,
                                 limit: Some(cap),
                             },
                         )
@@ -313,7 +321,12 @@ pub async fn execute_query(
                     .total_cmp(&a.meta.updated_at)
                     .then_with(|| b.meta.session_id.cmp(&a.meta.session_id))
             });
-            hits.truncate(cap as usize);
+            if hits.len() > cap as usize {
+                hits.truncate(cap as usize);
+                warnings.push(format!(
+                    "跨设备搜索命中已达单次上限（{cap} 条），结果未完整展示；可提高 --limit 或指定 --session <REF>"
+                ));
+            }
             QueryResult::Search { hits, warnings }
         }
         Query::Overview {

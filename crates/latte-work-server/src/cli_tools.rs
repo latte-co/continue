@@ -609,7 +609,8 @@ async fn dispatch_cli_command(
                 {
                     bail!("不能向当前对话自身发送跨会话消息");
                 }
-                crate::deliver_caller_message(service, host_sel, target_sid, caller, message).await
+                crate::deliver_caller_message(service, host_sel, target_sid, None, caller, message)
+                    .await
             }
             .await;
             match result {
@@ -669,8 +670,18 @@ async fn dispatch_cli_command(
 
 /// Background dispatcher that settles one-shot `peer_session_watchers` when target turns complete.
 pub(crate) async fn run_watcher_loop(service: crate::Service) {
+    let mut cursor = (0.0f64, String::new());
     loop {
-        tokio::time::sleep(Duration::from_millis(350)).await;
+        tokio::select! {
+            () = tokio::time::sleep(Duration::from_millis(350)) => {}
+            () = service.peer_hub.wait_reconnected() => {
+                cursor = (0.0, String::new());
+                let _ = db(&service.database, |store| {
+                    peer_sessions::reset_watcher_backoffs(store);
+                    Ok(())
+                });
+            }
+        }
         let (self_id, self_name) = service.peer_hub.self_identity();
         let redactor = peer_sessions::host_redactor(&service.providers);
         let ready = db(&service.database, |store| {
@@ -678,8 +689,8 @@ pub(crate) async fn run_watcher_loop(service: crate::Service) {
                 store,
                 &service.runs,
                 &redactor,
-                &self_id,
-                &self_name,
+                (&self_id, &self_name),
+                &mut cursor,
             )
         })
         .unwrap_or_default();
@@ -691,10 +702,10 @@ pub(crate) async fn run_watcher_loop(service: crate::Service) {
                     && (item.subscriber_host_id.eq_ignore_ascii_case("local")
                         || item.subscriber_host_id == "本机"));
 
-            let delivered = match item.mode {
+            let outcome = match item.mode {
                 PeerWatchMode::Notice => {
                     if sub_is_self {
-                        db(&service.database, |store| {
+                        match db(&service.database, |store| {
                             peer_sessions::deliver_local_notice(
                                 store,
                                 &redactor,
@@ -704,37 +715,51 @@ pub(crate) async fn run_watcher_loop(service: crate::Service) {
                                 &item.summary_text,
                                 false,
                             )
-                        })
-                        .is_ok()
+                        }) {
+                            Ok(_) => peer_sessions::WatcherDelivery::Delivered,
+                            Err(err) => {
+                                peer_sessions::classify_delivery_error(None, &format!("{err:#}"))
+                            }
+                        }
                     } else if service.peer_hub.has_bridge() {
-                        matches!(
-                            service
-                                .peer_hub
-                                .query(Query::DeliverNotice {
-                                    host_id: item.subscriber_host_id.clone(),
-                                    session_id: item.subscriber_session_id.clone(),
-                                    caller: item.caller.clone(),
-                                    text: item.summary_text.clone(),
-                                })
-                                .await,
-                            Ok(QueryResult::Delivered { .. })
-                        )
+                        match service
+                            .peer_hub
+                            .query(Query::DeliverNotice {
+                                host_id: item.subscriber_host_id.clone(),
+                                session_id: item.subscriber_session_id.clone(),
+                                caller: item.caller.clone(),
+                                text: item.summary_text.clone(),
+                            })
+                            .await
+                        {
+                            Ok(QueryResult::Delivered { .. }) => {
+                                peer_sessions::WatcherDelivery::Delivered
+                            }
+                            Ok(QueryResult::Error { code, message }) => {
+                                peer_sessions::classify_delivery_error(Some(&code), &message)
+                            }
+                            Ok(_) | Err(_) => peer_sessions::WatcherDelivery::TransientFailure,
+                        }
                     } else {
-                        false
+                        peer_sessions::WatcherDelivery::TransientFailure
                     }
                 }
-                PeerWatchMode::Wake => crate::deliver_caller_message(
+                PeerWatchMode::Wake => match crate::deliver_caller_message(
                     &service,
                     Some(item.subscriber_host_id.clone()),
                     item.subscriber_session_id.clone(),
+                    Some(format!("watcher-{}", item.id)),
                     item.caller.clone(),
                     item.summary_text.clone(),
                 )
                 .await
-                .is_ok(),
+                {
+                    Ok(_) => peer_sessions::WatcherDelivery::Delivered,
+                    Err(err) => peer_sessions::classify_delivery_error(None, &format!("{err:#}")),
+                },
             };
             let _ = db(&service.database, |store| {
-                peer_sessions::complete_or_retry_watcher(store, &item.id, delivered);
+                peer_sessions::record_watcher_delivery(store, &item.id, item.retries, outcome);
                 Ok(())
             });
         }

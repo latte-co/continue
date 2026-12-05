@@ -634,6 +634,7 @@ export type Request =
       query: string | null;
       limit: number | null;
       include_archived: boolean;
+      session_ids?: Array<string>;
     }
   | {
       method: "local_session_overview";
@@ -650,6 +651,7 @@ export type Request =
       method: "local_session_search";
       query: string;
       session_id: string | null;
+      session_ids?: Array<string>;
       limit: number | null;
     }
   | { method: "local_session_snapshot"; session_id: string }
