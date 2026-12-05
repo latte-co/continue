@@ -1976,14 +1976,7 @@ impl AgentAdapter for OpenCode {
             listener,
             _directory: directory,
         };
-        let mut instructions = crate::skills::platform_instructions(&config.settings_dir);
-        let internal = crate::cli_tools::internal_skill_instructions(&config.settings_dir);
-        if !internal.is_empty() {
-            if !instructions.is_empty() {
-                instructions.push_str("\n\n");
-            }
-            instructions.push_str(&internal);
-        }
+        let instructions = crate::skills::platform_instructions(&config.settings_dir);
         let (model, settings) =
             config::configure(&mut command, config, &instructions, Some(&sideband))?;
         self.model = model;

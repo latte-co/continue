@@ -19,6 +19,9 @@ pub fn lane(request: &Request) -> Lane {
         | Request::ArchiveSession { archived: true, .. }
         | Request::UpdateProject { .. }
         | Request::StagePeerSessionSnapshots { .. }
+        | Request::DeliverPeerSessionNotice { .. }
+        | Request::DeliverPeerSessionMessage { .. }
+        | Request::WatchPeerSession { .. }
         | Request::Send { .. }
         | Request::SendQueued { .. }
         | Request::ResumeMessageQueue { .. }
@@ -47,6 +50,7 @@ pub fn lane(request: &Request) -> Lane {
         | Request::LocalSessionTurnDetail { .. }
         | Request::LocalSessionSearch { .. }
         | Request::LocalSessionSnapshot { .. }
+        | Request::LocalSessionLiveStatus { .. }
         | Request::SubagentTranscript { .. }
         | Request::Diff { .. }
         | Request::Changes { .. }

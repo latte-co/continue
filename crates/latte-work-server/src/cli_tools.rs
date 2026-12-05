@@ -1,23 +1,26 @@
-//! Hidden internal `latte-continue` CLI runtime, read-only socket server, and internal skill injection.
-use crate::{peer_sessions, runtime::Database};
+//! Built-in `latte-continue` CLI runtime, authenticated socket server, and watcher dispatcher.
+use crate::{peer_sessions, runtime::db};
 use anyhow::{Context, Result, bail};
 use futures_util::StreamExt;
 use latte_work_protocol::{
-    MAX_FRAME, PeerHostInfo, SessionOverview, SessionSearchHit, SessionSummaryItem,
-    SessionTurnDetail,
+    MAX_FRAME, PeerHostInfo, PeerWatchMode, SessionLiveStatus, SessionOverview, SessionSearchHit,
+    SessionSendOutcome, SessionSummaryItem, SessionTurnDetail, SessionWatchOutcome,
+    peer::{Query, QueryResult},
 };
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::{
     collections::HashMap,
     ffi::OsString,
     os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex, OnceLock},
+    sync::{Mutex, OnceLock},
     time::Duration,
 };
 use tokio::{
     io::AsyncWriteExt,
     net::{UnixListener, UnixStream},
+    time::Instant,
 };
 use tokio_util::codec::{FramedRead, LinesCodec};
 use uuid::Uuid;
@@ -27,7 +30,6 @@ pub const ENV_TOKEN: &str = "LATTE_CONTINUE_TOKEN";
 const SOCKET_NAME: &str = "cli.sock";
 const BIN_DIR_NAME: &str = "bin";
 const CLI_BINARY_NAME: &str = "latte-continue";
-const INTERNAL_SKILL: &str = include_str!("../../../skills/latte-continue-internal/SKILL.md");
 
 static TOKENS: OnceLock<Mutex<HashMap<PathBuf, String>>> = OnceLock::new();
 
@@ -44,6 +46,30 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
         diff |= x ^ y;
     }
     diff == 0
+}
+
+fn hex_sha256(input: &str) -> String {
+    format!("{:x}", Sha256::digest(input.as_bytes()))
+}
+
+pub fn sign_session_token(daemon_secret: &str, session_id: &str) -> String {
+    let mac = hex_sha256(&format!("{daemon_secret}:session:{session_id}"));
+    format!("{session_id}:{mac}")
+}
+
+fn verify_caller_token(daemon_secret: &str, raw_token: &str) -> Option<Option<String>> {
+    if let Some((session_id, mac)) = raw_token.rsplit_once(':')
+        && !session_id.trim().is_empty()
+    {
+        let expected_mac = hex_sha256(&format!("{daemon_secret}:session:{session_id}"));
+        if constant_time_eq(mac.as_bytes(), expected_mac.as_bytes()) {
+            return Some(Some(session_id.to_owned()));
+        }
+    }
+    if constant_time_eq(raw_token.as_bytes(), daemon_secret.as_bytes()) {
+        return Some(None);
+    }
+    None
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -71,6 +97,36 @@ enum CliCommand {
         reference: String,
         turn_index: u32,
     },
+    Status {
+        reference: String,
+    },
+    Wait {
+        reference: String,
+        timeout_secs: u64,
+    },
+    Send {
+        reference: String,
+        message: String,
+    },
+    Event {
+        reference: String,
+        text: String,
+    },
+    Watch {
+        reference: String,
+        mode: PeerWatchMode,
+        note: Option<String>,
+    },
+}
+
+impl CliCommand {
+    fn client_timeout_secs(&self) -> u64 {
+        match self {
+            Self::Wait { timeout_secs, .. } => (*timeout_secs).clamp(1, 300).saturating_add(25),
+            Self::Send { .. } => 25,
+            _ => 15,
+        }
+    }
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -107,12 +163,24 @@ enum CliWireResponse {
         self_host_name: String,
         turn: Box<SessionTurnDetail>,
     },
+    Status {
+        self_host_id: String,
+        self_host_name: String,
+        status: Box<SessionLiveStatus>,
+        timed_out: bool,
+    },
+    Delivered {
+        outcome: Box<SessionSendOutcome>,
+    },
+    Watched {
+        outcome: Box<SessionWatchOutcome>,
+    },
     Error {
         message: String,
     },
 }
 
-/// Provision `state_dir/bin/latte-continue` and bind the read-only `state_dir/cli.sock`.
+/// Provision `state_dir/bin/latte-continue` and bind the authenticated `state_dir/cli.sock`.
 pub fn provision_and_bind(state_dir: &Path) -> Result<(UnixListener, PathBuf)> {
     let canonical = state_dir.canonicalize()?;
     let bin_dir = canonical.join(BIN_DIR_NAME);
@@ -142,11 +210,11 @@ pub fn provision_and_bind(state_dir: &Path) -> Result<(UnixListener, PathBuf)> {
     let listener = UnixListener::bind(&socket_path)?;
     std::fs::set_permissions(&socket_path, std::fs::Permissions::from_mode(0o600))?;
 
-    let token = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
+    let secret = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
     token_map()
         .lock()
         .map_err(|_| anyhow::anyhow!("内部 CLI 令牌锁异常"))?
-        .insert(canonical, token);
+        .insert(canonical, secret);
     Ok((listener, socket_path))
 }
 
@@ -159,7 +227,7 @@ pub fn cleanup_socket(state_dir: &Path) {
     }
 }
 
-/// Returns true only when `serve()` has provisioned internal CLI tools in `settings_dir`.
+/// Returns true only when `serve()` has provisioned CLI tools in `settings_dir`.
 pub fn is_provisioned(settings_dir: &Path) -> bool {
     if settings_dir.as_os_str().is_empty() {
         return false;
@@ -174,39 +242,50 @@ pub fn is_provisioned(settings_dir: &Path) -> bool {
         && canonical.join(BIN_DIR_NAME).join(CLI_BINARY_NAME).exists()
 }
 
-pub fn internal_skill_instructions(settings_dir: &Path) -> String {
-    if !is_provisioned(settings_dir) {
-        return String::new();
-    }
-    let body = INTERNAL_SKILL
-        .strip_prefix("---\n")
-        .and_then(|text| text.split_once("\n---\n"))
-        .map_or(INTERNAL_SKILL, |(_, body)| body.trim_start());
-    format!("Continue internal session-reference tools:\n{body}")
+/// Returns true when both `serve()` CLI tools are provisioned AND the built-in
+/// `Continue Sessions` platform skill is enabled on this host.
+pub fn is_sessions_tool_active(settings_dir: &Path) -> bool {
+    is_provisioned(settings_dir)
+        && crate::skills::is_platform_skill_enabled(
+            settings_dir,
+            crate::skills::BUILTIN_SESSIONS_ID,
+        )
 }
 
-/// Pre-allowed read-only `latte-continue` subcommands for Claude private launch settings.
+/// Pre-allowed `latte-continue` subcommands for Claude private launch settings.
+/// Actual session access remains strictly gated by per-session HMAC tokens and `@` grants.
 pub fn claude_allowed_tools() -> Vec<String> {
     vec![
         "Bash(latte-continue hosts*)".into(),
         "Bash(latte-continue list*)".into(),
+        "Bash(latte-continue ls*)".into(),
         "Bash(latte-continue search*)".into(),
         "Bash(latte-continue show*)".into(),
         "Bash(latte-continue overview*)".into(),
         "Bash(latte-continue turn*)".into(),
+        "Bash(latte-continue status*)".into(),
+        "Bash(latte-continue wait*)".into(),
+        "Bash(latte-continue send*)".into(),
+        "Bash(latte-continue event*)".into(),
+        "Bash(latte-continue notify*)".into(),
+        "Bash(latte-continue watch*)".into(),
     ]
 }
 
-/// Inject `PATH` (`state_dir/bin` prepended), `LATTE_CONTINUE_SOCKET`, and `LATTE_CONTINUE_TOKEN`
-/// into a supervised Agent child process when `serve()` has provisioned internal tools.
-pub fn configure_agent_command(command: &mut tokio::process::Command, settings_dir: &Path) {
-    if settings_dir.as_os_str().is_empty() {
+/// Inject `PATH` (`state_dir/bin` prepended), `LATTE_CONTINUE_SOCKET`, and a session-scoped
+/// `LATTE_CONTINUE_TOKEN` into a supervised Agent child process when `Continue Sessions` is enabled.
+pub fn configure_agent_command(
+    command: &mut tokio::process::Command,
+    settings_dir: &Path,
+    session_id: &str,
+) {
+    if !is_sessions_tool_active(settings_dir) {
         return;
     }
     let Ok(canonical) = settings_dir.canonicalize() else {
         return;
     };
-    let Some(token) = token_map()
+    let Some(secret) = token_map()
         .lock()
         .ok()
         .and_then(|guard| guard.get(&canonical).cloned())
@@ -231,40 +310,56 @@ pub fn configure_agent_command(command: &mut tokio::process::Command, settings_d
         joined.push(":");
         joined.push(rest);
     }
+    let session_token = if session_id.trim().is_empty() {
+        secret
+    } else {
+        sign_session_token(&secret, session_id.trim())
+    };
     command.env("PATH", joined);
     command.env(ENV_SOCKET, canonical.join(SOCKET_NAME));
-    command.env(ENV_TOKEN, token);
+    command.env(ENV_TOKEN, session_token);
 }
 
-pub async fn handle_cli_connection(
+pub(crate) async fn handle_cli_connection(
     stream: UnixStream,
     state_dir: PathBuf,
-    database: Database,
-    providers: Arc<Mutex<crate::providers::ProviderStore>>,
-    peer_hub: peer_sessions::PeerHub,
+    service: crate::Service,
 ) -> Result<()> {
-    let expected = token_map()
+    let secret = token_map()
         .lock()
         .ok()
         .and_then(|guard| guard.get(&state_dir).cloned())
         .context("内部 CLI 令牌未就绪")?;
 
     let (reader, mut writer) = stream.into_split();
-    let mut lines = FramedRead::new(reader, LinesCodec::new_with_max_length(64 * 1024));
+    let mut lines = FramedRead::new(reader, LinesCodec::new_with_max_length(128 * 1024));
     let Some(line) = tokio::time::timeout(Duration::from_secs(5), lines.next()).await? else {
         return Ok(());
     };
     let line = line?;
-    let response = match serde_json::from_str::<CliWireRequest>(&line) {
-        Ok(req) if constant_time_eq(req.token.as_bytes(), expected.as_bytes()) => {
-            dispatch_cli_command(req.command, &database, &providers, &peer_hub).await
+    let response = if !crate::skills::is_platform_skill_enabled(
+        &state_dir,
+        crate::skills::BUILTIN_SESSIONS_ID,
+    ) {
+        CliWireResponse::Error {
+            message:
+                "当前主机已在「技能 → 平台内置」中禁用 Continue Sessions，请重新启用后再调用对话工具"
+                    .into(),
         }
-        Ok(_) => CliWireResponse::Error {
-            message: "latte-continue 会话令牌无效或已过期".into(),
-        },
-        Err(error) => CliWireResponse::Error {
-            message: format!("latte-continue 请求格式无效：{error}"),
-        },
+    } else {
+        match serde_json::from_str::<CliWireRequest>(&line) {
+            Ok(req) => match verify_caller_token(&secret, &req.token) {
+                Some(caller_session_id) => {
+                    dispatch_cli_command(req.command, caller_session_id.as_deref(), &service).await
+                }
+                None => CliWireResponse::Error {
+                    message: "latte-continue 会话令牌无效或已过期".into(),
+                },
+            },
+            Err(error) => CliWireResponse::Error {
+                message: format!("latte-continue 请求格式无效：{error}"),
+            },
+        }
     };
     let mut bytes = serde_json::to_vec(&response)?;
     if bytes.len() > MAX_FRAME {
@@ -280,22 +375,23 @@ pub async fn handle_cli_connection(
 
 async fn dispatch_cli_command(
     command: CliCommand,
-    database: &Database,
-    providers: &Arc<Mutex<crate::providers::ProviderStore>>,
-    peer_hub: &peer_sessions::PeerHub,
+    caller_session_id: Option<&str>,
+    service: &crate::Service,
 ) -> CliWireResponse {
-    let (self_host_id, self_host_name) = peer_hub.self_identity();
+    let (self_host_id, self_host_name) = service.peer_hub.self_identity();
     match command {
-        CliCommand::Hosts => match peer_sessions::federated_hosts(database, peer_hub).await {
-            Ok(hosts) => CliWireResponse::Hosts {
-                self_host_id,
-                self_host_name,
-                hosts,
-            },
-            Err(error) => CliWireResponse::Error {
-                message: format!("{error:#}"),
-            },
-        },
+        CliCommand::Hosts => {
+            match peer_sessions::federated_hosts(&service.database, &service.peer_hub).await {
+                Ok(hosts) => CliWireResponse::Hosts {
+                    self_host_id,
+                    self_host_name,
+                    hosts,
+                },
+                Err(error) => CliWireResponse::Error {
+                    message: format!("{error:#}"),
+                },
+            }
+        }
         CliCommand::List {
             host,
             query,
@@ -303,9 +399,8 @@ async fn dispatch_cli_command(
             include_archived,
         } => {
             match peer_sessions::federated_list(
-                database,
-                providers,
-                peer_hub,
+                service,
+                caller_session_id,
                 host,
                 query,
                 limit,
@@ -342,9 +437,8 @@ async fn dispatch_cli_command(
                 (host, None)
             };
             match peer_sessions::federated_search(
-                database,
-                providers,
-                peer_hub,
+                service,
+                caller_session_id,
                 effective_host,
                 effective_session,
                 query,
@@ -368,9 +462,10 @@ async fn dispatch_cli_command(
             turn_limit,
         } => {
             match peer_sessions::federated_overview(
-                database,
-                providers,
-                peer_hub,
+                &service.database,
+                &service.providers,
+                &service.peer_hub,
+                caller_session_id,
                 &reference,
                 turn_offset,
                 turn_limit,
@@ -392,7 +487,12 @@ async fn dispatch_cli_command(
             turn_index,
         } => {
             match peer_sessions::federated_turn(
-                database, providers, peer_hub, &reference, turn_index,
+                &service.database,
+                &service.providers,
+                &service.peer_hub,
+                caller_session_id,
+                &reference,
+                turn_index,
             )
             .await
             {
@@ -405,6 +505,238 @@ async fn dispatch_cli_command(
                     message: format!("{error:#}"),
                 },
             }
+        }
+        CliCommand::Status { reference } => {
+            match peer_sessions::federated_status(
+                &service.database,
+                &service.runs,
+                &service.providers,
+                &service.peer_hub,
+                caller_session_id,
+                &reference,
+            )
+            .await
+            {
+                Ok(status) => CliWireResponse::Status {
+                    self_host_id,
+                    self_host_name,
+                    status: Box::new(status),
+                    timed_out: false,
+                },
+                Err(error) => CliWireResponse::Error {
+                    message: format!("{error:#}"),
+                },
+            }
+        }
+        CliCommand::Wait {
+            reference,
+            timeout_secs,
+        } => {
+            let deadline = Instant::now() + Duration::from_secs(timeout_secs.clamp(1, 300));
+            loop {
+                match peer_sessions::federated_status(
+                    &service.database,
+                    &service.runs,
+                    &service.providers,
+                    &service.peer_hub,
+                    caller_session_id,
+                    &reference,
+                )
+                .await
+                {
+                    Ok(status) => {
+                        let done = (!status.meta.status.active()
+                            && !status.agent_session_busy
+                            && status.queued_messages == 0)
+                            || status.pending_approval
+                            || status.pending_question;
+                        if done {
+                            return CliWireResponse::Status {
+                                self_host_id,
+                                self_host_name,
+                                status: Box::new(status),
+                                timed_out: false,
+                            };
+                        }
+                        if Instant::now() >= deadline {
+                            return CliWireResponse::Status {
+                                self_host_id,
+                                self_host_name,
+                                status: Box::new(status),
+                                timed_out: true,
+                            };
+                        }
+                    }
+                    Err(error) => {
+                        return CliWireResponse::Error {
+                            message: format!("{error:#}"),
+                        };
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(350)).await;
+            }
+        }
+        CliCommand::Send { reference, message } => {
+            let Some(caller_id) = caller_session_id else {
+                return CliWireResponse::Error {
+                    message: "当前调用缺少源对话身份，无法跨会话发送消息".into(),
+                };
+            };
+            let result = async {
+                let (host_sel, target_sid) = peer_sessions::parse_session_ref(&reference)?;
+                peer_sessions::require_session_grant(
+                    &service.database,
+                    &service.peer_hub,
+                    Some(caller_id),
+                    host_sel.as_deref(),
+                    &target_sid,
+                )?;
+                let redactor = peer_sessions::host_redactor(&service.providers);
+                let caller = db(&service.database, |store| {
+                    peer_sessions::caller_provenance(
+                        store,
+                        &redactor,
+                        &self_host_id,
+                        &self_host_name,
+                        caller_id,
+                    )
+                })?;
+                if host_sel.as_deref().is_none_or(|sel| {
+                    sel.eq_ignore_ascii_case("self")
+                        || sel == self_host_id
+                        || sel.eq_ignore_ascii_case(&self_host_name)
+                }) && target_sid == caller_id
+                {
+                    bail!("不能向当前对话自身发送跨会话消息");
+                }
+                crate::deliver_caller_message(service, host_sel, target_sid, caller, message).await
+            }
+            .await;
+            match result {
+                Ok(outcome) => CliWireResponse::Delivered {
+                    outcome: Box::new(outcome),
+                },
+                Err(error) => CliWireResponse::Error {
+                    message: format!("{error:#}"),
+                },
+            }
+        }
+        CliCommand::Event { reference, text } => {
+            let Some(caller_id) = caller_session_id else {
+                return CliWireResponse::Error {
+                    message: "当前调用缺少源对话身份，无法跨会话发送事件".into(),
+                };
+            };
+            match peer_sessions::federated_deliver_notice(
+                &service.database,
+                &service.providers,
+                &service.peer_hub,
+                caller_id,
+                &reference,
+                &text,
+            )
+            .await
+            {
+                Ok(outcome) => CliWireResponse::Delivered {
+                    outcome: Box::new(outcome),
+                },
+                Err(error) => CliWireResponse::Error {
+                    message: format!("{error:#}"),
+                },
+            }
+        }
+        CliCommand::Watch {
+            reference,
+            mode,
+            note,
+        } => {
+            let Some(caller_id) = caller_session_id else {
+                return CliWireResponse::Error {
+                    message: "当前调用缺少源对话身份，无法订阅完成通知".into(),
+                };
+            };
+            match peer_sessions::federated_watch(service, caller_id, &reference, mode, note).await {
+                Ok(outcome) => CliWireResponse::Watched {
+                    outcome: Box::new(outcome),
+                },
+                Err(error) => CliWireResponse::Error {
+                    message: format!("{error:#}"),
+                },
+            }
+        }
+    }
+}
+
+/// Background dispatcher that settles one-shot `peer_session_watchers` when target turns complete.
+pub(crate) async fn run_watcher_loop(service: crate::Service) {
+    loop {
+        tokio::time::sleep(Duration::from_millis(350)).await;
+        let (self_id, self_name) = service.peer_hub.self_identity();
+        let redactor = peer_sessions::host_redactor(&service.providers);
+        let ready = db(&service.database, |store| {
+            peer_sessions::collect_ready_watchers(
+                store,
+                &service.runs,
+                &redactor,
+                &self_id,
+                &self_name,
+            )
+        })
+        .unwrap_or_default();
+
+        for item in ready {
+            let sub_is_self = item.subscriber_host_id == self_id
+                || item.subscriber_host_id.eq_ignore_ascii_case("self")
+                || (self_id == "local"
+                    && (item.subscriber_host_id.eq_ignore_ascii_case("local")
+                        || item.subscriber_host_id == "本机"));
+
+            let delivered = match item.mode {
+                PeerWatchMode::Notice => {
+                    if sub_is_self {
+                        db(&service.database, |store| {
+                            peer_sessions::deliver_local_notice(
+                                store,
+                                &redactor,
+                                &self_id,
+                                &item.subscriber_session_id,
+                                &item.caller,
+                                &item.summary_text,
+                                false,
+                            )
+                        })
+                        .is_ok()
+                    } else if service.peer_hub.has_bridge() {
+                        matches!(
+                            service
+                                .peer_hub
+                                .query(Query::DeliverNotice {
+                                    host_id: item.subscriber_host_id.clone(),
+                                    session_id: item.subscriber_session_id.clone(),
+                                    caller: item.caller.clone(),
+                                    text: item.summary_text.clone(),
+                                })
+                                .await,
+                            Ok(QueryResult::Delivered { .. })
+                        )
+                    } else {
+                        false
+                    }
+                }
+                PeerWatchMode::Wake => crate::deliver_caller_message(
+                    &service,
+                    Some(item.subscriber_host_id.clone()),
+                    item.subscriber_session_id.clone(),
+                    item.caller.clone(),
+                    item.summary_text.clone(),
+                )
+                .await
+                .is_ok(),
+            };
+            let _ = db(&service.database, |store| {
+                peer_sessions::complete_or_retry_watcher(store, &item.id, delivered);
+                Ok(())
+            });
         }
     }
 }
@@ -419,12 +751,17 @@ fn neutralize_closing_tags(text: &str) -> String {
 fn print_usage() {
     println!(
         "Usage: latte-continue <command> [options]\n\n\
-         Read-only Continue conversation reference CLI:\n  \
+         Continue conversation tools (scoped to explicitly @-referenced conversations):\n  \
          hosts                                              List connected & cached hosts\n  \
-         list [--host <host|all>] [--query <q>] [--limit N] List recent conversations\n  \
-         search <query> [--host <host|all>] [--session REF] Search across or inside sessions\n  \
+         list [--host <host|all>] [--query <q>] [--limit N] List @-authorized conversations\n  \
+         search <query> [--host <host|all>] [--session REF] Search across @-authorized sessions\n  \
          show <REF> [--turn-offset N] [--turn-limit N]      Read session overview & turns\n  \
-         turn <REF> <turn_index>                            Inspect a 1-based turn's tools/changes/subagents\n\n\
+         turn <REF> <turn_index>                            Inspect a 1-based turn's tools/changes/subagents\n  \
+         status <REF>                                       Query live execution, queue, and prompt state\n  \
+         wait <REF> [--timeout <sec>]                       Wait for an active turn to finish or pause\n  \
+         send <REF> <message>                               Send a message (wakes idle or queues if running)\n  \
+         event <REF> <notice>                               Append a Notice event & mark unread without waking\n  \
+         watch <REF> [--mode notice|wake] [--note <text>]   Notify or wake this session when <REF> completes\n\n\
          <REF> accepts `session://<host>/<session_id>`, `<host>/<session_id>`, or `<session_id>`.\n\
          Pass `--json` to emit machine-readable JSON."
     );
@@ -611,6 +948,148 @@ fn parse_cli_args(args: &[String]) -> Result<(Option<CliCommand>, bool)> {
                 json_out,
             ))
         }
+        "status" => {
+            if filtered.len() != 2 || filtered[1].starts_with('-') {
+                bail!("用法：latte-continue status <REF>");
+            }
+            Ok((
+                Some(CliCommand::Status {
+                    reference: filtered[1].clone(),
+                }),
+                json_out,
+            ))
+        }
+        "wait" => {
+            let mut reference = None;
+            let mut timeout_secs = 60u64;
+            let mut i = 1;
+            while i < filtered.len() {
+                match filtered[i].as_str() {
+                    "--timeout" | "-t" => {
+                        i += 1;
+                        let raw = filtered.get(i).context("--timeout 缺少参数")?;
+                        let cleaned = raw.trim().trim_end_matches('s');
+                        timeout_secs = cleaned
+                            .parse()
+                            .context("--timeout 需为正整数秒（如 30 或 30s）")?;
+                    }
+                    other if other.starts_with('-') => {
+                        bail!("未知参数 `{other}`；运行 `latte-continue --help` 查看用法");
+                    }
+                    val if reference.is_none() => reference = Some(val.to_owned()),
+                    other => bail!("多余的位置参数 `{other}`"),
+                }
+                i += 1;
+            }
+            let reference =
+                reference.context("用法：latte-continue wait <REF> [--timeout <sec>]")?;
+            Ok((
+                Some(CliCommand::Wait {
+                    reference,
+                    timeout_secs,
+                }),
+                json_out,
+            ))
+        }
+        "send" => {
+            let mut reference = None;
+            let mut message_parts = Vec::new();
+            let mut i = 1;
+            while i < filtered.len() {
+                match filtered[i].as_str() {
+                    "--message" | "-m" => {
+                        i += 1;
+                        message_parts.push(filtered.get(i).context("--message 缺少参数")?.clone());
+                    }
+                    "--" => {
+                        message_parts.extend(filtered[i + 1..].iter().cloned());
+                        break;
+                    }
+                    other if other.starts_with('-') && reference.is_none() => {
+                        bail!("未知参数 `{other}`；运行 `latte-continue --help` 查看用法");
+                    }
+                    val if reference.is_none() => reference = Some(val.to_owned()),
+                    word => message_parts.push(word.to_owned()),
+                }
+                i += 1;
+            }
+            let reference = reference.context("用法：latte-continue send <REF> <message>")?;
+            let message = message_parts.join(" ");
+            if message.trim().is_empty() {
+                bail!("`latte-continue send` 需要提供要发送的消息正文");
+            }
+            Ok((Some(CliCommand::Send { reference, message }), json_out))
+        }
+        "event" | "notify" => {
+            let mut reference = None;
+            let mut text_parts = Vec::new();
+            let mut i = 1;
+            while i < filtered.len() {
+                match filtered[i].as_str() {
+                    "--message" | "-m" | "--text" => {
+                        i += 1;
+                        text_parts.push(filtered.get(i).context("--message 缺少参数")?.clone());
+                    }
+                    "--" => {
+                        text_parts.extend(filtered[i + 1..].iter().cloned());
+                        break;
+                    }
+                    other if other.starts_with('-') && reference.is_none() => {
+                        bail!("未知参数 `{other}`；运行 `latte-continue --help` 查看用法");
+                    }
+                    val if reference.is_none() => reference = Some(val.to_owned()),
+                    word => text_parts.push(word.to_owned()),
+                }
+                i += 1;
+            }
+            let reference = reference.context("用法：latte-continue event <REF> <notice>")?;
+            let text = text_parts.join(" ");
+            if text.trim().is_empty() {
+                bail!("`latte-continue event` 需要提供通知事件文本");
+            }
+            Ok((Some(CliCommand::Event { reference, text }), json_out))
+        }
+        "watch" => {
+            let mut reference = None;
+            let mut mode = PeerWatchMode::Notice;
+            let mut note = None;
+            let mut i = 1;
+            while i < filtered.len() {
+                match filtered[i].as_str() {
+                    "--mode" => {
+                        i += 1;
+                        let raw = filtered.get(i).context("--mode 缺少参数")?;
+                        mode = match raw.to_ascii_lowercase().as_str() {
+                            "notice" => PeerWatchMode::Notice,
+                            "wake" => PeerWatchMode::Wake,
+                            _ => bail!("`--mode` 仅支持 `notice` 或 `wake`"),
+                        };
+                    }
+                    "--wake" => mode = PeerWatchMode::Wake,
+                    "--notice" => mode = PeerWatchMode::Notice,
+                    "--note" | "-m" => {
+                        i += 1;
+                        note = Some(filtered.get(i).context("--note 缺少参数")?.clone());
+                    }
+                    other if other.starts_with('-') => {
+                        bail!("未知参数 `{other}`；运行 `latte-continue --help` 查看用法");
+                    }
+                    val if reference.is_none() => reference = Some(val.to_owned()),
+                    other => bail!("多余的位置参数 `{other}`"),
+                }
+                i += 1;
+            }
+            let reference = reference
+                .context("用法：latte-continue watch <REF> [--mode notice|wake] [--note <text>]")?;
+            Ok((
+                Some(CliCommand::Watch {
+                    reference,
+                    mode,
+                    note,
+                }),
+                json_out,
+            ))
+        }
         other => bail!("未知子命令 `{other}`；运行 `latte-continue --help` 查看用法"),
     }
 }
@@ -621,11 +1100,12 @@ pub async fn run_cli(args: Vec<String>) -> Result<()> {
         print_usage();
         return Ok(());
     };
+    let read_timeout = Duration::from_secs(command.client_timeout_secs());
     let socket = std::env::var_os(ENV_SOCKET)
         .map(PathBuf::from)
-        .context("当前环境未注入 LATTE_CONTINUE_SOCKET；此工具仅供 Continue 会话内部调用")?;
+        .context("当前环境未注入 LATTE_CONTINUE_SOCKET；此工具仅供 Continue 会话内部调用（或当前主机已禁用 Continue Sessions 技能）")?;
     let token = std::env::var(ENV_TOKEN)
-        .context("当前环境未注入 LATTE_CONTINUE_TOKEN；此工具仅供 Continue 会话内部调用")?;
+        .context("当前环境未注入 LATTE_CONTINUE_TOKEN；此工具仅供 Continue 会话内部调用（或当前主机已禁用 Continue Sessions 技能）")?;
 
     let stream = tokio::time::timeout(Duration::from_secs(5), UnixStream::connect(&socket))
         .await
@@ -638,9 +1118,9 @@ pub async fn run_cli(args: Vec<String>) -> Result<()> {
     writer.flush().await?;
 
     let mut lines = FramedRead::new(reader, LinesCodec::new_with_max_length(MAX_FRAME));
-    let line = tokio::time::timeout(Duration::from_secs(12), lines.next())
+    let line = tokio::time::timeout(read_timeout, lines.next())
         .await
-        .context("读取对话数据超时")?
+        .context("等待 Continue 会话服务响应超时")?
         .context("Continue 内部会话服务提前关闭连接")??;
     let resp: CliWireResponse = serde_json::from_str(&line)?;
 
@@ -682,7 +1162,7 @@ fn render_human(resp: CliWireResponse) {
                 eprintln!("Warning: {w}");
             }
             if sessions.is_empty() {
-                println!("No matching conversations found.");
+                println!("No authorized @-referenced conversations found.");
                 return;
             }
             for s in sessions {
@@ -888,6 +1368,155 @@ fn render_human(resp: CliWireResponse) {
             }
             println!("</continue-session-reference>");
         }
+        CliWireResponse::Status {
+            self_host_id,
+            self_host_name,
+            status,
+            timed_out,
+        } => {
+            let meta = &status.meta;
+            let cross_note = if meta.host_id != self_host_id {
+                format!(
+                    " [external host; current execution host is {self_host_name} ({self_host_id})]"
+                )
+            } else {
+                String::new()
+            };
+            println!(
+                "<continue-session-status\n  ref=\"session://{}/{}\"\n  title={:?}\n  origin_host=\"{} ({}){}\"\n  status=\"{:?}\"\n  open=\"{}\"\n  busy=\"{}\"\n  queued=\"{}\"\n  pending_approval=\"{}\"\n  pending_question=\"{}\"\n  active_subagents=\"{}\"\n  active_background_tasks=\"{}\"\n  total_turns=\"{}\"\n  timed_out=\"{}\">",
+                meta.host_id,
+                meta.session_id,
+                neutralize_closing_tags(&meta.title),
+                neutralize_closing_tags(&meta.host_name),
+                meta.host_id,
+                cross_note,
+                meta.status,
+                status.agent_session_open,
+                status.agent_session_busy,
+                status.queued_messages,
+                status.pending_approval,
+                status.pending_question,
+                status.active_subagents,
+                status.active_background_tasks,
+                status.total_turns,
+                timed_out,
+            );
+            if let Some(phase) = status.phase {
+                println!("Phase: {phase:?}");
+            }
+            if status.queue_paused {
+                println!(
+                    "Queue paused: {}",
+                    status.queue_pause_reason.as_deref().unwrap_or("paused")
+                );
+            }
+            if let Some(msg) = &status.status_message {
+                println!("Status message: {}", neutralize_closing_tags(msg));
+            }
+            if let Some(reply) = &status.last_assistant_text {
+                println!(
+                    "Latest assistant reply:\n{}",
+                    neutralize_closing_tags(reply)
+                );
+            }
+            println!("</continue-session-status>");
+        }
+        CliWireResponse::Delivered { outcome } => {
+            println!(
+                "Delivered ({:?}, hop={}) to {}/{} ({:?}): {}",
+                outcome.delivery,
+                outcome.hop,
+                outcome.target_host_id,
+                outcome.target_session_id,
+                outcome.target_title,
+                outcome.message
+            );
+        }
+        CliWireResponse::Watched { outcome } => {
+            if outcome.already_settled {
+                println!(
+                    "Target session {}/{} ({:?}) is already settled ({:?}).",
+                    outcome.target_host_id,
+                    outcome.target_session_id,
+                    outcome.target_title,
+                    outcome.settled_status
+                );
+                if let Some(summary) = &outcome.summary {
+                    println!("Summary:\n{}", neutralize_closing_tags(summary));
+                }
+            } else {
+                println!(
+                    "Registered {:?} completion watcher ({}) on {}/{} ({:?}).",
+                    outcome.mode,
+                    outcome.watcher_id,
+                    outcome.target_host_id,
+                    outcome.target_session_id,
+                    outcome.target_title
+                );
+            }
+        }
         CliWireResponse::Error { .. } => unreachable!(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cli_parser_supports_status_wait_send_event_and_watch_subcommands() {
+        let args = vec![
+            "send".into(),
+            "devbox/sess-1".into(),
+            "请跑一轮回归".into(),
+            "--json".into(),
+        ];
+        let (cmd, json_out) = parse_cli_args(&args).unwrap();
+        assert!(json_out);
+        assert!(matches!(
+            cmd,
+            Some(CliCommand::Send { reference, message })
+                if reference == "devbox/sess-1" && message == "请跑一轮回归"
+        ));
+
+        let watch_args = vec![
+            "watch".into(),
+            "session://local/s2?h=Local".into(),
+            "--mode".into(),
+            "wake".into(),
+            "--note".into(),
+            "notify me".into(),
+        ];
+        let (watch_cmd, _) = parse_cli_args(&watch_args).unwrap();
+        assert!(matches!(
+            watch_cmd,
+            Some(CliCommand::Watch {
+                mode: PeerWatchMode::Wake,
+                note: Some(n),
+                ..
+            }) if n == "notify me"
+        ));
+
+        let wait_args = vec!["wait".into(), "s3".into(), "--timeout".into(), "45s".into()];
+        let (wait_cmd, _) = parse_cli_args(&wait_args).unwrap();
+        assert!(matches!(
+            wait_cmd,
+            Some(CliCommand::Wait {
+                timeout_secs: 45,
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn session_scoped_tokens_verify_caller_identity_and_reject_tampering() {
+        let secret = "super-secret-daemon-key";
+        let tok_a = sign_session_token(secret, "sess-alpha");
+        assert_eq!(
+            verify_caller_token(secret, &tok_a),
+            Some(Some("sess-alpha".into()))
+        );
+        let forged = format!("sess-beta:{}", tok_a.rsplit_once(':').unwrap().1);
+        assert_eq!(verify_caller_token(secret, &forged), None);
     }
 }

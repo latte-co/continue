@@ -160,6 +160,51 @@ export type CachedSessionSnapshot = {
   subagents: Array<Subagent>;
   captured_at: number;
 };
+export type SessionLiveStatus = {
+  meta: SessionSummaryItem;
+  agent_session_open: boolean;
+  agent_session_busy: boolean;
+  phase?: ExecutionPhase;
+  queued_messages: number;
+  queue_paused: boolean;
+  queue_pause_reason?: string;
+  pending_approval: boolean;
+  pending_question: boolean;
+  active_subagents: number;
+  active_background_tasks: number;
+  total_turns: number;
+  last_assistant_text?: string;
+  status_message?: string;
+};
+export type PeerSessionCaller = {
+  host_id: string;
+  host_name: string;
+  session_id: string;
+  title: string;
+  hop: number;
+};
+export type PeerDeliveryKind =
+  "started" | "queued" | "notice" | "downgraded_to_notice";
+export type SessionSendOutcome = {
+  target_host_id: string;
+  target_session_id: string;
+  target_title: string;
+  request_id?: string;
+  delivery: PeerDeliveryKind;
+  hop: number;
+  message: string;
+};
+export type PeerWatchMode = "notice" | "wake";
+export type SessionWatchOutcome = {
+  watcher_id: string;
+  target_host_id: string;
+  target_session_id: string;
+  target_title: string;
+  mode: PeerWatchMode;
+  already_settled: boolean;
+  settled_status?: Status;
+  summary?: string;
+};
 export type ExecutionPhase = "waiting" | "thinking" | "replying";
 export type ContextUsage = {
   model: string;
@@ -612,6 +657,28 @@ export type Request =
       method: "stage_peer_session_snapshots";
       snapshots: Array<CachedSessionSnapshot>;
     }
+  | { method: "local_session_live_status"; session_id: string }
+  | {
+      method: "deliver_peer_session_notice";
+      session_id: string;
+      caller: PeerSessionCaller;
+      text: string;
+    }
+  | {
+      method: "deliver_peer_session_message";
+      session_id: string;
+      request_id: string;
+      caller: PeerSessionCaller;
+      text: string;
+      provider?: TurnProvider;
+    }
+  | {
+      method: "watch_peer_session";
+      session_id: string;
+      caller: PeerSessionCaller;
+      mode: PeerWatchMode;
+      note?: string;
+    }
   | {
       method: "rename_session";
       session_id: string;
@@ -880,6 +947,9 @@ export type Response =
       warnings: Array<string>;
     }
   | { kind: "session_snapshot"; snapshot: CachedSessionSnapshot }
+  | { kind: "session_live_status"; status: SessionLiveStatus }
+  | { kind: "peer_session_delivered"; outcome: SessionSendOutcome }
+  | { kind: "peer_session_watched"; outcome: SessionWatchOutcome }
   | { kind: "side_chat_history"; sessions: Array<Session>; next: string | null }
   | {
       kind: "project_agent_sessions";

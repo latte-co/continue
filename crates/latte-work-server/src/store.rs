@@ -296,6 +296,10 @@ impl Store {
         CREATE TABLE IF NOT EXISTS reference_access(project_id TEXT NOT NULL REFERENCES projects(id), path TEXT NOT NULL, directory INTEGER NOT NULL, PRIMARY KEY(project_id,path));
         CREATE TABLE IF NOT EXISTS peer_session_snapshots(host_id TEXT NOT NULL, session_id TEXT NOT NULL, host_name TEXT NOT NULL, updated_at REAL NOT NULL, captured_at REAL NOT NULL, data TEXT NOT NULL, PRIMARY KEY(host_id,session_id));
         CREATE INDEX IF NOT EXISTS peer_session_snapshots_captured ON peer_session_snapshots(captured_at DESC);
+        CREATE TABLE IF NOT EXISTS inter_session_turns(request_id TEXT PRIMARY KEY, session_id TEXT NOT NULL, from_host_id TEXT NOT NULL, from_session_id TEXT NOT NULL, from_title TEXT NOT NULL, hop INTEGER NOT NULL, created_at REAL NOT NULL);
+        CREATE INDEX IF NOT EXISTS inter_session_turns_session ON inter_session_turns(session_id, created_at DESC);
+        CREATE TABLE IF NOT EXISTS peer_session_grants(local_session_id TEXT NOT NULL, peer_host_id TEXT NOT NULL, peer_session_id TEXT NOT NULL, updated_at REAL NOT NULL, PRIMARY KEY(local_session_id, peer_host_id, peer_session_id));
+        CREATE TABLE IF NOT EXISTS peer_session_watchers(id TEXT PRIMARY KEY, target_session_id TEXT NOT NULL, subscriber_host_id TEXT NOT NULL, subscriber_host_name TEXT NOT NULL, subscriber_session_id TEXT NOT NULL, subscriber_title TEXT NOT NULL, mode TEXT NOT NULL, note TEXT, hop INTEGER NOT NULL, baseline_turns INTEGER NOT NULL, retries INTEGER NOT NULL DEFAULT 0, created_at REAL NOT NULL, UNIQUE(target_session_id, subscriber_host_id, subscriber_session_id));
         CREATE TABLE IF NOT EXISTS requests(id TEXT PRIMARY KEY,session_id TEXT NOT NULL,text TEXT NOT NULL);")?;
         let migration =
             rusqlite::Transaction::new_unchecked(&db, rusqlite::TransactionBehavior::Immediate)?;

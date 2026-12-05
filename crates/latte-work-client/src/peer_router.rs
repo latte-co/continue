@@ -1,12 +1,15 @@
-//! Hub-side 1-hop router for read-only cross-host session federation.
+//! Hub-side 1-hop router for cross-host session federation and authorized session coordination.
 use crate::Client;
 use futures_util::future::{BoxFuture, join_all};
 use latte_work_protocol::{
-    PeerHostInfo, Request, Response, SessionSearchHit, SessionSummaryItem,
+    PeerHostInfo, Request, Response, SessionSearchHit, SessionSummaryItem, TurnProvider,
     peer::{Query, QueryResult},
 };
 use std::{sync::Arc, time::Duration};
 use tokio::sync::Mutex;
+
+pub type LaunchConfigResolver =
+    Arc<dyn Fn(String) -> BoxFuture<'static, Result<TurnProvider, String>> + Send + Sync>;
 
 /// One known host in the peer hub (connected when `client` is `Some`).
 #[derive(Clone)]
@@ -14,6 +17,7 @@ pub struct PeerHostDescriptor {
     pub host_id: String,
     pub host_name: String,
     pub client: Option<Arc<Mutex<Client>>>,
+    pub launch_config: Option<LaunchConfigResolver>,
 }
 
 fn stamp_meta(meta: &mut SessionSummaryItem, host_id: &str, host_name: &str) {
@@ -418,6 +422,207 @@ pub async fn execute_query(
                 Ok(_) => QueryResult::Error {
                     code: "protocol_mismatch".into(),
                     message: "目标主机返回了不兼容的会话快照响应".into(),
+                },
+                Err(message) => QueryResult::Error {
+                    code: "host_offline".into(),
+                    message,
+                },
+            }
+        }
+        Query::Status {
+            host_id,
+            session_id,
+        } => {
+            let desc = match resolve_target(&hosts, origin_host_id, &host_id) {
+                Ok(desc) => desc,
+                Err(err) => return err,
+            };
+            let Some(client) = &desc.client else {
+                return QueryResult::Error {
+                    code: "host_offline".into(),
+                    message: format!("主机 `{}` ({}) 当前未连接", desc.host_name, desc.host_id),
+                };
+            };
+            match host_rpc(client, Request::LocalSessionLiveStatus { session_id }).await {
+                Ok(Response::SessionLiveStatus { mut status }) => {
+                    stamp_meta(&mut status.meta, &desc.host_id, &desc.host_name);
+                    QueryResult::Status { status }
+                }
+                Ok(Response::Error { code, message }) => QueryResult::Error { code, message },
+                Ok(_) => QueryResult::Error {
+                    code: "protocol_mismatch".into(),
+                    message: "目标主机返回了不兼容的会话状态响应".into(),
+                },
+                Err(message) => QueryResult::Error {
+                    code: "host_offline".into(),
+                    message,
+                },
+            }
+        }
+        Query::DeliverNotice {
+            host_id,
+            session_id,
+            caller,
+            text,
+        } => {
+            let desc = match resolve_target(&hosts, origin_host_id, &host_id) {
+                Ok(desc) => desc,
+                Err(err) => return err,
+            };
+            let Some(client) = &desc.client else {
+                return QueryResult::Error {
+                    code: "host_offline".into(),
+                    message: format!("主机 `{}` ({}) 当前未连接", desc.host_name, desc.host_id),
+                };
+            };
+            match host_rpc(
+                client,
+                Request::DeliverPeerSessionNotice {
+                    session_id,
+                    caller,
+                    text,
+                },
+            )
+            .await
+            {
+                Ok(Response::PeerSessionDelivered { mut outcome }) => {
+                    outcome.target_host_id.clone_from(&desc.host_id);
+                    QueryResult::Delivered { outcome }
+                }
+                Ok(Response::Error { code, message }) => QueryResult::Error { code, message },
+                Ok(_) => QueryResult::Error {
+                    code: "protocol_mismatch".into(),
+                    message: "目标主机返回了不兼容的事件投递响应".into(),
+                },
+                Err(message) => QueryResult::Error {
+                    code: "host_offline".into(),
+                    message,
+                },
+            }
+        }
+        Query::DeliverMessage {
+            host_id,
+            session_id,
+            request_id,
+            caller,
+            text,
+        } => {
+            let desc = match resolve_target(&hosts, origin_host_id, &host_id) {
+                Ok(desc) => desc,
+                Err(err) => return err,
+            };
+            let Some(client) = &desc.client else {
+                return QueryResult::Error {
+                    code: "host_offline".into(),
+                    message: format!("主机 `{}` ({}) 当前未连接", desc.host_name, desc.host_id),
+                };
+            };
+            let provider = if let Some(resolver) = &desc.launch_config {
+                let agent = match host_rpc(
+                    client,
+                    Request::Session {
+                        session_id: session_id.clone(),
+                    },
+                )
+                .await
+                {
+                    Ok(Response::Session { session }) => session.agent,
+                    Ok(Response::Error { code, message }) => {
+                        return QueryResult::Error { code, message };
+                    }
+                    Ok(_) => {
+                        return QueryResult::Error {
+                            code: "protocol_mismatch".into(),
+                            message: "目标主机会话读取响应异常".into(),
+                        };
+                    }
+                    Err(message) => {
+                        return QueryResult::Error {
+                            code: "host_offline".into(),
+                            message,
+                        };
+                    }
+                };
+                match resolver(agent).await {
+                    Ok(cfg) => Some(cfg),
+                    Err(message) => {
+                        return QueryResult::Error {
+                            code: "provider_error".into(),
+                            message,
+                        };
+                    }
+                }
+            } else {
+                Some(TurnProvider::Cli)
+            };
+            let rpc_result = tokio::time::timeout(Duration::from_secs(15), async {
+                let mut guard = client.lock().await;
+                guard
+                    .request(Request::DeliverPeerSessionMessage {
+                        session_id,
+                        request_id,
+                        caller,
+                        text,
+                        provider,
+                    })
+                    .await
+                    .map_err(|e| format!("{e:#}"))
+            })
+            .await
+            .map_err(|_| "目标主机消息投递超时".to_owned())
+            .and_then(|res| res);
+            match rpc_result {
+                Ok(Response::PeerSessionDelivered { mut outcome }) => {
+                    outcome.target_host_id.clone_from(&desc.host_id);
+                    QueryResult::Delivered { outcome }
+                }
+                Ok(Response::Error { code, message }) => QueryResult::Error { code, message },
+                Ok(_) => QueryResult::Error {
+                    code: "protocol_mismatch".into(),
+                    message: "目标主机返回了不兼容的消息投递响应".into(),
+                },
+                Err(message) => QueryResult::Error {
+                    code: "host_offline".into(),
+                    message,
+                },
+            }
+        }
+        Query::Watch {
+            host_id,
+            session_id,
+            caller,
+            mode,
+            note,
+        } => {
+            let desc = match resolve_target(&hosts, origin_host_id, &host_id) {
+                Ok(desc) => desc,
+                Err(err) => return err,
+            };
+            let Some(client) = &desc.client else {
+                return QueryResult::Error {
+                    code: "host_offline".into(),
+                    message: format!("主机 `{}` ({}) 当前未连接", desc.host_name, desc.host_id),
+                };
+            };
+            match host_rpc(
+                client,
+                Request::WatchPeerSession {
+                    session_id,
+                    caller,
+                    mode,
+                    note,
+                },
+            )
+            .await
+            {
+                Ok(Response::PeerSessionWatched { mut outcome }) => {
+                    outcome.target_host_id.clone_from(&desc.host_id);
+                    QueryResult::Watched { outcome }
+                }
+                Ok(Response::Error { code, message }) => QueryResult::Error { code, message },
+                Ok(_) => QueryResult::Error {
+                    code: "protocol_mismatch".into(),
+                    message: "目标主机返回了不兼容的完成订阅响应".into(),
                 },
                 Err(message) => QueryResult::Error {
                     code: "host_offline".into(),

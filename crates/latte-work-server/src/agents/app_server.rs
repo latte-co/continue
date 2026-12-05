@@ -1554,15 +1554,6 @@ impl AgentAdapter for AppServer {
             bail!("{} 不支持所选权限模式", self.name());
         }
         self.platform_instructions = crate::skills::platform_instructions(&config.settings_dir);
-        if !self.discovering {
-            let internal = crate::cli_tools::internal_skill_instructions(&config.settings_dir);
-            if !internal.is_empty() {
-                if !self.platform_instructions.is_empty() {
-                    self.platform_instructions.push_str("\n\n");
-                }
-                self.platform_instructions.push_str(&internal);
-            }
-        }
         self.cwd = cwd.into();
         self.resume = resume.map(str::to_owned);
         let mut resolved = config.clone();

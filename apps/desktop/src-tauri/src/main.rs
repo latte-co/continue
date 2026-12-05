@@ -487,10 +487,20 @@ fn peer_handler_for_host(
                 .map(|h| h.name.trim().to_owned())
                 .filter(|name| !name.is_empty())
                 .unwrap_or_else(|| "本机".to_owned());
+            let app_local = app.clone();
             descriptors.push(latte_work_client::peer_router::PeerHostDescriptor {
                 host_id: "local".into(),
                 host_name: local_name,
                 client: local_lane,
+                launch_config: Some(Arc::new(move |agent| {
+                    let app = app_local.clone();
+                    Box::pin(async move {
+                        providers::with_store(app, move |store| {
+                            store.launch_for_host("local", &agent)
+                        })
+                        .await
+                    })
+                })),
             });
             let mut known: std::collections::BTreeMap<String, String> =
                 std::collections::BTreeMap::new();
@@ -523,6 +533,8 @@ fn peer_handler_for_host(
                     },
                     None => None,
                 };
+                let app_remote = app.clone();
+                let provider_host = host_id.clone();
                 descriptors.push(latte_work_client::peer_router::PeerHostDescriptor {
                     host_id,
                     host_name: if host_name.trim().is_empty() {
@@ -531,6 +543,16 @@ fn peer_handler_for_host(
                         host_name
                     },
                     client: lane,
+                    launch_config: Some(Arc::new(move |agent| {
+                        let app = app_remote.clone();
+                        let provider_host = provider_host.clone();
+                        Box::pin(async move {
+                            providers::with_store(app, move |store| {
+                                store.launch_for_host(&provider_host, &agent)
+                            })
+                            .await
+                        })
+                    })),
                 });
             }
             latte_work_client::peer_router::execute_query(&origin, descriptors, query).await
@@ -661,6 +683,14 @@ async fn host_request(
             | Request::ModelsForProvider { .. }
     ) {
         return Err("Provider 配置由 App 管理，请使用 App 设置入口".into());
+    }
+    if matches!(
+        request,
+        Request::DeliverPeerSessionNotice { .. }
+            | Request::DeliverPeerSessionMessage { .. }
+            | Request::WatchPeerSession { .. }
+    ) {
+        return Err("此内部请求仅限后台服务桥接调用".into());
     }
     let client = state
         .clients

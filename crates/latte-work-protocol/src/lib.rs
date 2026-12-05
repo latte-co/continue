@@ -232,6 +232,86 @@ pub struct CachedSessionSnapshot {
     pub subagents: Vec<Subagent>,
     pub captured_at: f64,
 }
+/// Live execution, queue, and blocking-prompt status of a conversation.
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+pub struct SessionLiveStatus {
+    pub meta: SessionSummaryItem,
+    pub agent_session_open: bool,
+    pub agent_session_busy: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub phase: Option<ExecutionPhase>,
+    pub queued_messages: u32,
+    pub queue_paused: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub queue_pause_reason: Option<String>,
+    pub pending_approval: bool,
+    pub pending_question: bool,
+    pub active_subagents: u32,
+    pub active_background_tasks: u32,
+    pub total_turns: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub last_assistant_text: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub status_message: Option<String>,
+}
+/// Provenance identity of a calling session for authorized cross-session interactions.
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+pub struct PeerSessionCaller {
+    pub host_id: String,
+    pub host_name: String,
+    pub session_id: String,
+    pub title: String,
+    pub hop: u32,
+}
+/// How an inter-session message or event was delivered on the target host.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum PeerDeliveryKind {
+    Started,
+    Queued,
+    Notice,
+    DowngradedToNotice,
+}
+/// Outcome of delivering a message or notice to another conversation.
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+pub struct SessionSendOutcome {
+    pub target_host_id: String,
+    pub target_session_id: String,
+    pub target_title: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub request_id: Option<String>,
+    pub delivery: PeerDeliveryKind,
+    pub hop: u32,
+    pub message: String,
+}
+/// Completion callback delivery mode for `latte-continue watch`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum PeerWatchMode {
+    Notice,
+    Wake,
+}
+/// Outcome of registering a one-shot turn-completion watcher on another conversation.
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+pub struct SessionWatchOutcome {
+    pub watcher_id: String,
+    pub target_host_id: String,
+    pub target_session_id: String,
+    pub target_title: String,
+    pub mode: PeerWatchMode,
+    pub already_settled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub settled_status: Option<Status>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub summary: Option<String>,
+}
 impl Effort {
     pub const fn as_str(self) -> &'static str {
         match self {
@@ -826,6 +906,35 @@ pub enum Request {
     StagePeerSessionSnapshots {
         snapshots: Vec<CachedSessionSnapshot>,
     },
+    /// Host-local live execution, queue, and approval/question status for one session.
+    LocalSessionLiveStatus {
+        session_id: String,
+    },
+    /// Native/peer-only: append a provenance-tagged Notice event and mark unread on target session.
+    DeliverPeerSessionNotice {
+        session_id: String,
+        caller: PeerSessionCaller,
+        text: String,
+    },
+    /// Native/peer-only: admit a provenance-tagged turn or FIFO queued message on target session.
+    DeliverPeerSessionMessage {
+        session_id: String,
+        request_id: String,
+        caller: PeerSessionCaller,
+        text: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        provider: Option<TurnProvider>,
+    },
+    /// Native/peer-only: subscribe to target session's active turn completion.
+    WatchPeerSession {
+        session_id: String,
+        caller: PeerSessionCaller,
+        mode: PeerWatchMode,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        note: Option<String>,
+    },
     RenameSession {
         session_id: String,
         title: String,
@@ -1417,6 +1526,15 @@ pub enum Response {
     },
     SessionSnapshot {
         snapshot: Box<CachedSessionSnapshot>,
+    },
+    SessionLiveStatus {
+        status: Box<SessionLiveStatus>,
+    },
+    PeerSessionDelivered {
+        outcome: Box<SessionSendOutcome>,
+    },
+    PeerSessionWatched {
+        outcome: Box<SessionWatchOutcome>,
     },
     SideChatHistory {
         sessions: Vec<Session>,

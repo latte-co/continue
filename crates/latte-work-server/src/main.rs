@@ -48,22 +48,22 @@ use tokio_util::codec::{FramedRead, LinesCodec};
 use agents::CommandSkillCache;
 
 #[derive(Clone)]
-struct Service {
+pub(crate) struct Service {
     attachments: Arc<Mutex<attachments::Attachments>>,
     skills: Arc<skills::Skills>,
     skill_worker: skill_worker::Worker,
     lifecycle: Arc<upgrade::Lifecycle>,
     terminals: terminal::SharedTerminals,
-    database: Database,
-    runs: Runs,
+    pub(crate) database: Database,
+    pub(crate) runs: Runs,
     title_refresh: Arc<Mutex<runtime::TitleRefreshCache>>,
     command_skill_paths: Arc<Mutex<CommandSkillCache>>,
     command_probes: Arc<tokio::sync::Semaphore>,
     file_admission: Arc<tokio::sync::RwLock<()>>,
     agents: Vec<(String, AgentInfo)>,
     server_id: String,
-    providers: Arc<Mutex<providers::ProviderStore>>,
-    peer_hub: peer_sessions::PeerHub,
+    pub(crate) providers: Arc<Mutex<providers::ProviderStore>>,
+    pub(crate) peer_hub: peer_sessions::PeerHub,
 }
 impl Service {
     async fn resolve_native_model(
@@ -294,6 +294,7 @@ async fn serve(dir: &Path) -> Result<()> {
     };
     let (cli_listener, _) = cli_tools::provision_and_bind(dir)?;
     let canonical_dir = dir.canonicalize()?;
+    let watcher_task = tokio::spawn(cli_tools::run_watcher_loop(service.clone()));
     let listener = UnixListener::bind(&socket)?;
     std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o600))?;
     eprintln!(
@@ -308,11 +309,9 @@ async fn serve(dir: &Path) -> Result<()> {
             cli_res=cli_listener.accept()=>{
                 let (stream, _) = cli_res?;
                 let dir_clone = canonical_dir.clone();
-                let db_clone = service.database.clone();
-                let providers_clone = service.providers.clone();
-                let hub_clone = service.peer_hub.clone();
+                let srv_clone = service.clone();
                 tokio::spawn(async move {
-                    let _ = cli_tools::handle_cli_connection(stream, dir_clone, db_clone, providers_clone, hub_clone).await;
+                    let _ = cli_tools::handle_cli_connection(stream, dir_clone, srv_clone).await;
                 });
             },
             _=tokio::signal::ctrl_c()=>break,
@@ -320,6 +319,7 @@ async fn serve(dir: &Path) -> Result<()> {
         _=service.lifecycle.shutdown.notified()=>break,
         }
     }
+    watcher_task.abort();
     drain_service(&service).await?;
     cli_tools::cleanup_socket(dir);
     std::fs::remove_file(socket)?;
@@ -560,10 +560,184 @@ async fn connection(stream: UnixStream, service: Service) -> Result<()> {
 }
 fn reserve_send(database: &Database, request: &Request) -> Result<Option<admission::Guard>> {
     match request {
-        Request::Send { request_id, .. } | Request::SendQueued { request_id, .. } => {
+        Request::Send { request_id, .. }
+        | Request::SendQueued { request_id, .. }
+        | Request::DeliverPeerSessionMessage { request_id, .. } => {
             admission::Guard::reserve(database, request_id).map(Some)
         }
         _ => Ok(None),
+    }
+}
+
+pub(crate) async fn deliver_local_peer_message(
+    s: &Service,
+    session_id: String,
+    request_id: String,
+    caller: latte_work_protocol::PeerSessionCaller,
+    text: String,
+    provider: Option<latte_work_protocol::TurnProvider>,
+    admission: Option<admission::Guard>,
+) -> Result<latte_work_protocol::SessionSendOutcome> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        bail!("发送的消息内容不能为空");
+    }
+    if trimmed.len() > 64 * 1024 {
+        bail!("跨会话消息内容过长（上限 64 KiB）");
+    }
+    let (self_id, _) = s.peer_hub.self_identity();
+    let redactor = peer_sessions::host_redactor(&s.providers);
+    let (target_session, is_side_chat) = db(&s.database, |d| {
+        let sess = d.session(&session_id)?;
+        let hidden: bool = d.db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM hidden_projects WHERE project_id=?1)",
+            [&sess.project_id],
+            |row| row.get(0),
+        )?;
+        if hidden {
+            bail!("目标会话所属项目已隐藏或不可访问");
+        }
+        Ok((sess, d.side_parent(&session_id)?.is_some()))
+    })?;
+    if target_session.archived {
+        bail!("目标对话已归档，无法发送消息");
+    }
+    if is_side_chat {
+        bail!("侧边聊天不支持跨会话消息投递，请发送至主对话");
+    }
+    if caller.hop >= peer_sessions::MAX_AUTO_HOPS {
+        drop(admission);
+        return db(&s.database, |d| {
+            peer_sessions::deliver_local_notice(
+                d,
+                &redactor,
+                &self_id,
+                &session_id,
+                &caller,
+                trimmed,
+                true,
+            )
+        });
+    }
+    let next_hop = caller.hop.saturating_add(1);
+    db(&s.database, |d| {
+        peer_sessions::record_inbound_grant(d, &session_id, &caller)?;
+        peer_sessions::record_inter_session_turn(d, &session_id, &request_id, &caller, next_hop)
+    })?;
+    let formatted_prompt = peer_sessions::format_inter_session_prompt(&caller, trimmed);
+    let guard = match admission {
+        Some(g) => g,
+        None => admission::Guard::reserve(&s.database, &request_id)?,
+    };
+    let effective_provider = Some(provider.unwrap_or(latte_work_protocol::TurnProvider::Cli));
+    let mut claims = upgrade::ConnectionClaims::default();
+    let resp = Box::pin(dispatch_reserved(
+        s,
+        Request::SendQueued {
+            provider: effective_provider,
+            session_id: session_id.clone(),
+            request_id: request_id.clone(),
+            text: formatted_prompt,
+            model: target_session.model.clone(),
+            effort: target_session.effort,
+            permission_mode: target_session.permission_mode.clone(),
+        },
+        &mut claims,
+        Some(guard),
+    ))
+    .await?;
+    let _ = db(&s.database, |d| d.mark_session_unread(&session_id, true));
+    let (delivery, message) = match resp {
+        Response::Accepted { .. } => (
+            latte_work_protocol::PeerDeliveryKind::Started,
+            "目标对话空闲，已直接启动新一轮执行".to_owned(),
+        ),
+        Response::MessageQueued { .. } => (
+            latte_work_protocol::PeerDeliveryKind::Queued,
+            "目标对话正在执行中，消息已加入排队列表".to_owned(),
+        ),
+        Response::Error { message, .. } => bail!("{message}"),
+        _ => bail!("消息投递响应状态异常"),
+    };
+    Ok(latte_work_protocol::SessionSendOutcome {
+        target_host_id: self_id,
+        target_session_id: session_id,
+        target_title: target_session.title,
+        request_id: Some(request_id),
+        delivery,
+        hop: next_hop,
+        message,
+    })
+}
+
+pub(crate) async fn deliver_caller_message(
+    s: &Service,
+    target_host_sel: Option<String>,
+    target_session_id: String,
+    caller: latte_work_protocol::PeerSessionCaller,
+    text: String,
+) -> Result<latte_work_protocol::SessionSendOutcome> {
+    let (self_id, self_name) = s.peer_hub.self_identity();
+    let request_id = uuid::Uuid::new_v4().to_string();
+    let target_is_self = target_host_sel.as_deref().is_none_or(|sel| {
+        sel.eq_ignore_ascii_case("self")
+            || sel == self_id
+            || sel.eq_ignore_ascii_case(&self_name)
+            || (self_id == "local" && (sel.eq_ignore_ascii_case("local") || sel == "本机"))
+    });
+
+    if target_is_self {
+        let local_exists = db(&s.database, |d| Ok(d.session(&target_session_id).is_ok()))?;
+        if local_exists || target_host_sel.is_some() {
+            if s.peer_hub.has_bridge()
+                && let Ok(latte_work_protocol::peer::QueryResult::Delivered { outcome }) = s
+                    .peer_hub
+                    .query(latte_work_protocol::peer::Query::DeliverMessage {
+                        host_id: self_id.clone(),
+                        session_id: target_session_id.clone(),
+                        request_id: request_id.clone(),
+                        caller: caller.clone(),
+                        text: text.clone(),
+                    })
+                    .await
+            {
+                return Ok(*outcome);
+            }
+            return deliver_local_peer_message(
+                s,
+                target_session_id,
+                request_id,
+                caller,
+                text,
+                None,
+                None,
+            )
+            .await;
+        }
+    }
+
+    let Some(target_host) = target_host_sel else {
+        bail!(
+            "当前主机未找到对话 `{target_session_id}`；若为跨设备对话，请使用 `<host>/{target_session_id}`"
+        );
+    };
+    if !s.peer_hub.has_bridge() {
+        bail!("桌面端 SSH 桥接当前未连接，无法向主机 `{target_host}` 发送实时消息");
+    }
+    match s
+        .peer_hub
+        .query(latte_work_protocol::peer::Query::DeliverMessage {
+            host_id: target_host,
+            session_id: target_session_id,
+            request_id,
+            caller,
+            text,
+        })
+        .await?
+    {
+        latte_work_protocol::peer::QueryResult::Delivered { outcome } => Ok(*outcome),
+        latte_work_protocol::peer::QueryResult::Error { message, .. } => bail!("{message}"),
+        _ => bail!("跨设备消息投递响应格式不匹配"),
     }
 }
 #[cfg(test)]
@@ -581,6 +755,22 @@ async fn dispatch_reserved(
     claims: &mut upgrade::ConnectionClaims,
     admission: Option<admission::Guard>,
 ) -> Result<Response> {
+    if let Request::DeliverPeerSessionMessage {
+        session_id,
+        request_id,
+        caller,
+        text,
+        provider,
+    } = request
+    {
+        let outcome = deliver_local_peer_message(
+            s, session_id, request_id, caller, text, provider, admission,
+        )
+        .await?;
+        return Ok(Response::PeerSessionDelivered {
+            outcome: Box::new(outcome),
+        });
+    }
     let allow_queue = matches!(&request, Request::SendQueued { .. });
     let request = match request {
         Request::SendQueued {
@@ -1233,6 +1423,69 @@ async fn dispatch_admitted(
             })?;
             Response::Ok
         }
+        Request::LocalSessionLiveStatus { session_id } => {
+            let (host_id, host_name) = s.peer_hub.self_identity();
+            let redactor = peer_sessions::host_redactor(&s.providers);
+            let status = db(&s.database, |d| {
+                peer_sessions::local_live_status(
+                    d,
+                    &s.runs,
+                    &redactor,
+                    &host_id,
+                    &host_name,
+                    &session_id,
+                )
+            })?;
+            Response::SessionLiveStatus {
+                status: Box::new(status),
+            }
+        }
+        Request::DeliverPeerSessionNotice {
+            session_id,
+            caller,
+            text,
+        } => {
+            let (host_id, _) = s.peer_hub.self_identity();
+            let redactor = peer_sessions::host_redactor(&s.providers);
+            let outcome = db(&s.database, |d| {
+                peer_sessions::deliver_local_notice(
+                    d,
+                    &redactor,
+                    &host_id,
+                    &session_id,
+                    &caller,
+                    &text,
+                    false,
+                )
+            })?;
+            Response::PeerSessionDelivered {
+                outcome: Box::new(outcome),
+            }
+        }
+        Request::WatchPeerSession {
+            session_id,
+            caller,
+            mode,
+            note,
+        } => {
+            let (host_id, host_name) = s.peer_hub.self_identity();
+            let redactor = peer_sessions::host_redactor(&s.providers);
+            let outcome = db(&s.database, |d| {
+                peer_sessions::register_local_watcher(
+                    d,
+                    &s.runs,
+                    &redactor,
+                    (&host_id, &host_name),
+                    &session_id,
+                    &caller,
+                    (mode, note.as_deref()),
+                )
+            })?;
+            Response::PeerSessionWatched {
+                outcome: Box::new(outcome),
+            }
+        }
+        Request::DeliverPeerSessionMessage { .. } => unreachable!(),
         Request::RenameSession {
             session_id,
             title,

@@ -1,8 +1,9 @@
 //! Native-only bidirectional peer session federation frames over an existing host bridge.
 //! Excluded from the WebView protocol surface; routed exclusively by native clients.
 use crate::{
-    CachedSessionSnapshot, PeerHostInfo, SessionOverview, SessionSearchHit, SessionSummaryItem,
-    SessionTurnDetail,
+    CachedSessionSnapshot, PeerHostInfo, PeerSessionCaller, PeerWatchMode, SessionLiveStatus,
+    SessionOverview, SessionSearchHit, SessionSendOutcome, SessionSummaryItem, SessionTurnDetail,
+    SessionWatchOutcome,
 };
 use serde::{Deserialize, Serialize};
 
@@ -63,6 +64,31 @@ pub enum Query {
         host_id: String,
         session_id: String,
     },
+    Status {
+        host_id: String,
+        session_id: String,
+    },
+    DeliverNotice {
+        host_id: String,
+        session_id: String,
+        caller: PeerSessionCaller,
+        text: String,
+    },
+    DeliverMessage {
+        host_id: String,
+        session_id: String,
+        request_id: String,
+        caller: PeerSessionCaller,
+        text: String,
+    },
+    Watch {
+        host_id: String,
+        session_id: String,
+        caller: PeerSessionCaller,
+        mode: PeerWatchMode,
+        #[serde(default)]
+        note: Option<String>,
+    },
 }
 
 /// Read-only response returned from the native peer hub back to the requesting host daemon.
@@ -90,6 +116,15 @@ pub enum QueryResult {
     },
     Snapshot {
         snapshot: Box<CachedSessionSnapshot>,
+    },
+    Status {
+        status: Box<SessionLiveStatus>,
+    },
+    Delivered {
+        outcome: Box<SessionSendOutcome>,
+    },
+    Watched {
+        outcome: Box<SessionWatchOutcome>,
     },
     Error {
         code: String,

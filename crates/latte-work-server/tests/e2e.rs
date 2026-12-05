@@ -10487,7 +10487,14 @@ async fn skill_management_is_host_local_reversible_and_prompt_free() {
     };
     assert!(warnings.is_empty());
     assert!(!truncated);
-    assert_eq!(skills.len(), 2);
+    assert_eq!(skills.len(), 3);
+    assert_eq!(
+        skills
+            .iter()
+            .filter(|s| s.scope == SkillScope::Platform)
+            .count(),
+        2
+    );
     let system_id = skills
         .iter()
         .find(|s| s.scope == SkillScope::System)

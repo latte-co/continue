@@ -1,6 +1,7 @@
 use super::*;
 use latte_work_client::peer_router::{PeerHostDescriptor, StaticPeerHub};
-use std::sync::Arc;
+use latte_work_protocol::{SkillScope, SkillState};
+use std::{sync::Arc, time::Duration};
 use tokio::sync::Mutex;
 
 fn assistant_text(events: &[latte_work_protocol::Event]) -> String {
@@ -11,6 +12,18 @@ fn assistant_text(events: &[latte_work_protocol::Event]) -> String {
             _ => None,
         })
         .collect()
+}
+
+fn with_session_mention(prompt: &str, host_id: &str, host_name: &str, session_id: &str) -> String {
+    let manifest = serde_json::json!([
+        {
+            "path": format!("session://{host_id}/{session_id}?h={host_name}"),
+            "type": "file",
+            "name": "Referenced Session",
+            "offset": 0
+        }
+    ]);
+    format!("{prompt}\n\n引用（相对项目；绝对路径在当前主机，按现有权限读取）：\n{manifest}")
 }
 
 async fn run_turn(client: &mut Client, session_id: &str, req_id: &str, prompt: &str) -> String {
@@ -31,8 +44,23 @@ async fn run_turn(client: &mut Client, session_id: &str, req_id: &str, prompt: &
         Response::Accepted { duplicate: false }
     ));
     let all_events = wait(client, session_id, Status::Completed).await;
-    let delta: Vec<_> = all_events.into_iter().filter(|e| e.seq > cursor).collect();
-    assistant_text(&delta)
+    let mut turn_events = Vec::new();
+    let mut seen_own_user = false;
+    for ev in all_events.into_iter().filter(|e| e.seq > cursor) {
+        match &ev.event {
+            EventKind::User { request_id, .. }
+            | EventKind::QueuedMessageSent { request_id, .. } => {
+                if request_id == req_id {
+                    seen_own_user = true;
+                } else if seen_own_user {
+                    break;
+                }
+            }
+            _ if seen_own_user => turn_events.push(ev),
+            _ => {}
+        }
+    }
+    assistant_text(&turn_events)
 }
 
 #[tokio::test]
@@ -43,7 +71,7 @@ async fn cross_host_peer_bridge_cli_redaction_and_offline_snapshot_fallback() {
     let mut local_ctl = local_host.client().await;
     let mut devbox_ctl = devbox_host.client().await;
 
-    // 1. Verify Hello advertises `peer_sessions: true` and internal skill is hidden from user inventory.
+    // 1. Verify Hello advertises `peer_sessions: true` and `Continue Sessions` is exposed under Platform skills.
     assert!(matches!(
         ask(&mut devbox_ctl, Request::Hello { version: VERSION }).await,
         Response::Hello {
@@ -53,10 +81,13 @@ async fn cross_host_peer_bridge_cli_redaction_and_offline_snapshot_fallback() {
     ));
     match ask(&mut devbox_ctl, Request::Skills { project_id: None }).await {
         Response::Skills { skills, .. } => {
-            assert!(
-                skills.iter().all(|s| !s.name.contains("latte-continue")),
-                "internal CLI skill must not appear in user-facing Skills inventory"
-            );
+            let sessions_skill = skills
+                .iter()
+                .find(|s| s.id == "platform:latte-continue-sessions")
+                .expect("Continue Sessions must be exposed as a Platform built-in skill");
+            assert_eq!(sessions_skill.scope, SkillScope::Platform);
+            assert_eq!(sessions_skill.state, SkillState::Enabled);
+            assert_eq!(sessions_skill.name, "Continue Sessions");
         }
         other => panic!("expected Skills response, got {other:?}"),
     }
@@ -69,11 +100,13 @@ async fn cross_host_peer_bridge_cli_redaction_and_offline_snapshot_fallback() {
         host_id: "local".into(),
         host_name: "本机".into(),
         client: Some(local_meta.clone()),
+        launch_config: None,
     });
     hub.upsert(PeerHostDescriptor {
         host_id: "devbox".into(),
         host_name: "devbox".into(),
         client: Some(devbox_meta.clone()),
+        launch_config: None,
     });
 
     let mut local_bridge = local_host.client().await;
@@ -119,60 +152,31 @@ async fn cross_host_peer_bridge_cli_redaction_and_offline_snapshot_fallback() {
         Response::Session { .. }
     ));
 
-    // Hidden project on `local` must never leak across federated list/show.
-    let hidden_dir = tempfile::tempdir().unwrap();
-    let hidden_proj_id = match ask(
-        &mut local_ctl,
-        Request::AddProject {
-            path: hidden_dir.path().to_string_lossy().into_owned(),
-            name: Some("secret-proj".into()),
-        },
-    )
-    .await
-    {
-        Response::Project { project } => project.id,
-        other => panic!("{other:?}"),
-    };
-    let hidden_sess = match ask(
-        &mut local_ctl,
-        Request::CreateSession {
-            project_id: hidden_proj_id.clone(),
-            agent: "claude".into(),
-        },
-    )
-    .await
-    {
-        Response::Session { session } => session.id,
+    let unreferenced_sess = match ask(&mut local_ctl, Request::Projects).await {
+        Response::Projects { projects } => {
+            let pid = projects.into_iter().next().unwrap().id;
+            match ask(
+                &mut local_ctl,
+                Request::CreateSession {
+                    project_id: pid,
+                    agent: "claude".into(),
+                },
+            )
+            .await
+            {
+                Response::Session { session } => session.id,
+                other => panic!("{other:?}"),
+            }
+        }
         other => panic!("{other:?}"),
     };
     run_turn(
         &mut local_ctl,
-        &hidden_sess,
-        "hidden-turn-1",
-        "echo-reply:机密隐藏内容",
+        &unreferenced_sess,
+        "unref-turn-1",
+        "echo-reply:未被用户显式 @ 引用的普通对话。",
     )
     .await;
-    assert!(matches!(
-        ask(
-            &mut local_ctl,
-            Request::CloseAgentSession {
-                session_id: hidden_sess.clone(),
-                only_if_idle: None,
-            }
-        )
-        .await,
-        Response::Ok
-    ));
-    assert!(matches!(
-        ask(
-            &mut local_ctl,
-            Request::RemoveProject {
-                project_id: hidden_proj_id,
-            }
-        )
-        .await,
-        Response::Projects { .. }
-    ));
 
     let devbox_proj_dir = tempfile::tempdir().unwrap();
     let devbox_sess = session(&mut devbox_ctl, devbox_proj_dir.path()).await;
@@ -196,31 +200,57 @@ async fn cross_host_peer_bridge_cli_redaction_and_offline_snapshot_fallback() {
         Response::Session { .. }
     ));
 
-    // 4. From `devbox` Agent session, invoke `latte-continue` CLI over the reverse bridge to read `local`.
-    let hosts_json: serde_json::Value = serde_json::from_str(
-        &run_turn(
-            &mut devbox_ctl,
-            &devbox_sess,
-            "cli-hosts",
-            "latte-continue:hosts --json",
-        )
-        .await,
+    // 4. Before any user `@` mention, accessing or messaging `local_sess` from `devbox_sess` MUST be rejected!
+    let unauthorized_show = run_turn(
+        &mut devbox_ctl,
+        &devbox_sess,
+        "cli-unauth-show",
+        &format!("latte-continue:show local/{local_sess}"),
     )
-    .expect("valid hosts json");
-    let host_ids: Vec<&str> = hosts_json["hosts"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .filter_map(|h| h["host_id"].as_str())
-        .collect();
-    assert!(host_ids.contains(&"devbox") && host_ids.contains(&"local"));
+    .await;
+    assert!(
+        unauthorized_show.starts_with("ERR(") && unauthorized_show.contains("未获授权"),
+        "expected unauthorized error before @ mention, got: {unauthorized_show}"
+    );
+    let unauthorized_send = run_turn(
+        &mut devbox_ctl,
+        &devbox_sess,
+        "cli-unauth-send",
+        &format!("latte-continue:send local/{local_sess} '不应允许未引用发送'"),
+    )
+    .await;
+    assert!(
+        unauthorized_send.starts_with("ERR(") && unauthorized_send.contains("未获授权"),
+        "expected unauthorized send error before @ mention, got: {unauthorized_send}"
+    );
 
+    // 5. User explicitly `@`-mentions `local_sess` in `devbox_sess`, unlocking read/list/search/status!
+    let show_out = run_turn(
+        &mut devbox_ctl,
+        &devbox_sess,
+        "cli-show-live",
+        &with_session_mention(
+            &format!("latte-continue:show local/{local_sess}"),
+            "local",
+            "local",
+            &local_sess,
+        ),
+    )
+    .await;
+    assert!(show_out.contains("<continue-session-reference"));
+    assert!(show_out.contains("source=\"live\""));
+    assert!(show_out.contains("MR 1 评审结论：双工通道正常"));
+    assert!(show_out.contains("[redacted]"));
+    assert!(!show_out.contains("super-secret-jwt-token"));
+    assert!(!show_out.contains("sk-1234567890abcdefghijklmnop"));
+
+    // `list` only returns explicitly `@`-referenced conversations, NEVER `unreferenced_sess`.
     let list_json: serde_json::Value = serde_json::from_str(
         &run_turn(
             &mut devbox_ctl,
             &devbox_sess,
             "cli-list",
-            "latte-continue:list --query 深度 --json",
+            "latte-continue:list --json",
         )
         .await,
     )
@@ -232,67 +262,214 @@ async fn cross_host_peer_bridge_cli_redaction_and_offline_snapshot_fallback() {
         .filter_map(|s| s["session_id"].as_str())
         .collect();
     assert!(listed_ids.contains(&local_sess.as_str()));
-    assert!(listed_ids.contains(&devbox_sess.as_str()));
-    assert!(!listed_ids.contains(&hidden_sess.as_str()));
+    assert!(!listed_ids.contains(&unreferenced_sess.as_str()));
 
-    let search_json: serde_json::Value = serde_json::from_str(
+    // `status` queries live session state across hosts.
+    let status_json: serde_json::Value = serde_json::from_str(
         &run_turn(
             &mut devbox_ctl,
             &devbox_sess,
-            "cli-search",
-            "latte-continue:search 双工通道 --json",
+            "cli-status",
+            &format!("latte-continue:status local/{local_sess} --json"),
         )
         .await,
     )
-    .expect("valid search json");
-    assert!(
-        search_json["hits"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|hit| hit["meta"]["host_id"] == "local" && hit["meta"]["session_id"] == local_sess)
-    );
+    .expect("valid status json");
+    assert_eq!(status_json["status"]["meta"]["status"], "completed");
+    assert_eq!(status_json["status"]["total_turns"], 1);
 
-    let show_out = run_turn(
-        &mut devbox_ctl,
-        &devbox_sess,
-        "cli-show-live",
-        &format!("latte-continue:show local/{local_sess}"),
+    // 6. Cross-host `event` writes a durable `Notice` and marks `local_sess` unread without spawning a turn.
+    let event_json: serde_json::Value = serde_json::from_str(
+        &run_turn(
+            &mut devbox_ctl,
+            &devbox_sess,
+            "cli-event",
+            &format!("latte-continue:event local/{local_sess} '压测基线已对齐' --json"),
+        )
+        .await,
     )
-    .await;
-    assert!(show_out.contains("<continue-session-reference"));
-    assert!(show_out.contains("source=\"live\""));
-    assert!(
-        show_out.contains("MR 1 评审结论：双工通道正常"),
-        "unexpected show_out:\n{show_out}"
-    );
-    assert!(show_out.contains("[redacted]"));
-    assert!(!show_out.contains("super-secret-jwt-token"));
-    assert!(!show_out.contains("sk-1234567890abcdefghijklmnop"));
-
-    let hidden_attempt = run_turn(
-        &mut devbox_ctl,
-        &devbox_sess,
-        "cli-show-hidden",
-        &format!("latte-continue:show local/{hidden_sess}"),
-    )
-    .await;
-    assert!(hidden_attempt.starts_with("ERR("));
-
-    // 5. Verify reverse direction (`local` Agent session reading `devbox/<devbox_sess>`).
-    let reverse_show = run_turn(
+    .expect("valid event json");
+    assert_eq!(event_json["outcome"]["delivery"], "notice");
+    match ask(
         &mut local_ctl,
-        &local_sess,
-        "cli-reverse-show",
-        &format!("latte-continue:show devbox/{devbox_sess}"),
+        Request::Poll {
+            session_id: local_sess.clone(),
+            after: 0.0,
+        },
+    )
+    .await
+    {
+        Response::Events {
+            session, events, ..
+        } => {
+            assert!(session.unread);
+            assert!(events.iter().any(|ev| matches!(
+                &ev.event,
+                EventKind::Notice { text } if text.contains("压测基线已对齐") && text.contains("Always-On Agents")
+            )));
+        }
+        other => panic!("{other:?}"),
+    }
+
+    // 7. Cross-host `send` wakes `local_sess` (hop=1), grants `local_sess` a 1-hop return channel back
+    //    to `devbox_sess` (hop=2), and automatically downgrades a 3rd automatic bounce to a Notice!
+    assert!(matches!(
+        ask(
+            &mut devbox_ctl,
+            Request::CloseAgentSession {
+                session_id: devbox_sess.clone(),
+                only_if_idle: None,
+            }
+        )
+        .await,
+        Response::Ok
+    ));
+    let bounce_cmd = format!(
+        "latte-continue:send local/{local_sess} \"latte-continue:send devbox/{devbox_sess} \\\"latte-continue:send local/{local_sess} 'echo-reply:不应触发第三跳'\\\"\" --json"
+    );
+    let send_out: serde_json::Value = serde_json::from_str(
+        &run_turn(&mut devbox_ctl, &devbox_sess, "cli-send-chain", &bounce_cmd).await,
+    )
+    .expect("valid send json");
+    assert_eq!(send_out["outcome"]["delivery"], "started");
+    assert_eq!(send_out["outcome"]["hop"], 1);
+
+    // Wait for both `local_sess` (hop 1) and `devbox_sess` (hop 2 reply) to settle, and verify the 3rd hop downgraded to Notice!
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+    loop {
+        let local_events = match ask(
+            &mut local_ctl,
+            Request::Poll {
+                session_id: local_sess.clone(),
+                after: 0.0,
+            },
+        )
+        .await
+        {
+            Response::Events { events, .. } => events,
+            other => panic!("{other:?}"),
+        };
+        let downgraded_found = local_events.iter().any(|ev| matches!(
+            &ev.event,
+            EventKind::Notice { text } if text.contains("自动交互已达") && text.contains("转为通知")
+        ));
+        if downgraded_found {
+            assert!(
+                !local_events.iter().any(|ev| matches!(
+                    &ev.event,
+                    EventKind::Text { text } if text == "不应触发第三跳"
+                )),
+                "hop limit must prevent spawning a 3rd automatic turn"
+            );
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for 2-hop chain and 3rd-hop notice downgrade"
+        );
+        tokio::time::sleep(Duration::from_millis(150)).await;
+    }
+    wait(&mut devbox_ctl, &devbox_sess, Status::Completed).await;
+
+    // 8. Cross-host `watch`: start a slow turn on `local_sess`, subscribe from `devbox_sess`,
+    //    and verify completion automatically delivers a Notice with the reply summary back to `devbox_sess`!
+    assert!(matches!(
+        send(
+            &mut local_ctl,
+            &local_sess,
+            "slow-watched-turn",
+            "sleep-echo:1200:长耗时基准评测全部通过，得分 98.5"
+        )
+        .await,
+        Response::Accepted { duplicate: false }
+    ));
+    let watch_json: serde_json::Value = serde_json::from_str(
+        &run_turn(
+            &mut devbox_ctl,
+            &devbox_sess,
+            "cli-watch",
+            &format!(
+                "latte-continue:watch local/{local_sess} --mode notice --note '等待基准结果' --json"
+            ),
+        )
+        .await,
+    )
+    .expect("valid watch json");
+    assert_eq!(watch_json["outcome"]["already_settled"], false);
+
+    wait(&mut local_ctl, &local_sess, Status::Completed).await;
+    let watch_deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let dev_events = match ask(
+            &mut devbox_ctl,
+            Request::Poll {
+                session_id: devbox_sess.clone(),
+                after: 0.0,
+            },
+        )
+        .await
+        {
+            Response::Events { events, .. } => events,
+            other => panic!("{other:?}"),
+        };
+        if dev_events.iter().any(|ev| {
+            matches!(
+                &ev.event,
+                EventKind::Notice { text }
+                    if text.contains("长耗时基准评测全部通过，得分 98.5")
+                        && text.contains("等待基准结果")
+            )
+        }) {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < watch_deadline,
+            "timed out waiting for cross-host watcher completion notice"
+        );
+        tokio::time::sleep(Duration::from_millis(150)).await;
+    }
+
+    // 9. Disabling `Continue Sessions` under Platform skills immediately gates `latte-continue`!
+    assert!(matches!(
+        ask(
+            &mut devbox_ctl,
+            Request::SetSkillState {
+                project_id: None,
+                id: "platform:latte-continue-sessions".into(),
+                state: SkillState::Disabled,
+                expected_state: SkillState::Enabled,
+            }
+        )
+        .await,
+        Response::Skills { .. }
+    ));
+    let disabled_attempt = run_turn(
+        &mut devbox_ctl,
+        &devbox_sess,
+        "cli-skill-disabled",
+        &format!("latte-continue:status local/{local_sess}"),
     )
     .await;
-    assert!(reverse_show.contains("ref=\"session://devbox/"));
-    assert!(reverse_show.contains("origin_host=\"devbox (devbox)"));
-    assert!(reverse_show.contains("Always-On Agents 架构要点已整理完成"));
+    assert!(
+        disabled_attempt.starts_with("ERR(") && disabled_attempt.contains("Continue Sessions"),
+        "disabling Continue Sessions skill must block CLI socket calls, got: {disabled_attempt}"
+    );
+    assert!(matches!(
+        ask(
+            &mut devbox_ctl,
+            Request::SetSkillState {
+                project_id: None,
+                id: "platform:latte-continue-sessions".into(),
+                state: SkillState::Enabled,
+                expected_state: SkillState::Disabled,
+            }
+        )
+        .await,
+        Response::Skills { .. }
+    ));
 
-    // 6. Stage a snapshot of a brand-new `local` session onto `devbox`, take `local` completely offline,
-    //    and verify `devbox` still reads overview + turn detail from `cached-snapshot`.
+    // 10. Stage a snapshot of a `local` session onto `devbox`, user `@`-mentions it, take `local` offline,
+    //     and verify `devbox` still reads overview + turn detail from `cached-snapshot`.
     let visible_proj_id = match ask(&mut local_ctl, Request::Projects).await {
         Response::Projects { projects } => projects.into_iter().next().unwrap().id,
         other => panic!("{other:?}"),
@@ -350,7 +527,12 @@ async fn cross_host_peer_bridge_cli_redaction_and_offline_snapshot_fallback() {
         &mut devbox_ctl,
         &devbox_sess,
         "cli-show-cached",
-        &format!("latte-continue:show local/{offline_sess}"),
+        &with_session_mention(
+            &format!("latte-continue:show local/{offline_sess}"),
+            "local",
+            "本机",
+            &offline_sess,
+        ),
     )
     .await;
     assert!(cached_overview.contains("source=\"cached-snapshot\""));

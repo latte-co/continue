@@ -1681,7 +1681,7 @@ impl Process {
                 Ok(None)
             }
         })?;
-        let spawned = Transport::spawn(prepared, frame_limit, config, lifetime);
+        let spawned = Transport::spawn(id, prepared, frame_limit, config, lifetime);
         if let Err(error) = &spawned
             && let Some(failure) = error.downcast_ref::<transport::SpawnNotStarted>()
         {
