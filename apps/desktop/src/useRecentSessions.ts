@@ -1,7 +1,13 @@
 import { useEffect, useRef, useState } from "react";
 import { message, request } from "./api";
+import { supportsIncrementalSync } from "./hostCapabilities";
 import type { RecentCursor, RecentSession } from "./protocol";
 import { sameSession } from "./sessionEquality";
+import {
+  applyStatesToRecentSessions,
+  HOST_SESSION_STATES_EVENT,
+  type HostSessionStatesDetail,
+} from "./sessionStateSync";
 
 function sameRecentSessions(
   a: readonly RecentSession[] | undefined,
@@ -39,6 +45,7 @@ export function useRecentSessions(
   readyHostIds: string[],
   active: boolean,
   connectionVersions: Record<string, number> = {},
+  supportsIncremental?: (hostId: string) => boolean,
 ) {
   const [hosts, setHosts] = useState<Record<string, RecentHost>>({});
   const readers = useRef(new Map<string, (more?: boolean) => Promise<void>>());
@@ -167,7 +174,13 @@ export function useRecentSessions(
             if (reloadQueued) {
               reloadQueued = false;
               void read();
-            } else if (retryAutomatically)
+            } else if (
+              retryAutomatically &&
+              !(
+                supportsIncremental?.(hostId) === true ||
+                supportsIncrementalSync(hostId)
+              )
+            )
               timers.set(
                 hostId,
                 setTimeout(() => void read(false, true), 5000),
@@ -178,8 +191,36 @@ export function useRecentSessions(
       readers.current.set(hostId, read);
       void read();
     }
+    const onHostStates = (event: globalThis.Event) => {
+      const detail = (event as CustomEvent<HostSessionStatesDetail>).detail;
+      if (!detail || !targets.includes(detail.hostId)) return;
+      setHosts((previous) => {
+        const existing = previous[detail.hostId];
+        if (!existing?.loaded) return previous;
+        const updated = applyStatesToRecentSessions(
+          existing.sessions,
+          detail.frame,
+        );
+        if (updated === existing.sessions) return previous;
+        return {
+          ...previous,
+          [detail.hostId]: {
+            ...existing,
+            sessions: updated,
+          },
+        };
+      });
+    };
+    window.addEventListener(
+      HOST_SESSION_STATES_EVENT,
+      onHostStates as EventListener,
+    );
     return () => {
       disposed = true;
+      window.removeEventListener(
+        HOST_SESSION_STATES_EVENT,
+        onHostStates as EventListener,
+      );
       timers.forEach(clearTimeout);
       targets.forEach((hostId) => readers.current.delete(hostId));
     };

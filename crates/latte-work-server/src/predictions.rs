@@ -340,7 +340,11 @@ pub(crate) fn schedule(
                 .unwrap_or(Ok(None))
         });
         if result.is_err() {
-            eprintln!("composer prediction failed (no transcript or credentials logged)");
+            tracing::warn!(
+                target: "latte_work_server::predictions",
+                session_id = %session,
+                "composer prediction failed (no transcript or credentials logged)"
+            );
         }
         if let Ok(mut cache) = cache().lock() {
             cache.finish(&session, &generation, result);

@@ -62,6 +62,11 @@ import {
 } from "./sessionEquality";
 import { HistoryCache } from "./historyCache";
 import {
+  applyStatesToPinnedSessions,
+  applyStatesToProjectSessions,
+  HOST_SESSION_STATES_EVENT,
+} from "./sessionStateSync";
+import {
   clearSubagentHostCache,
   clearSubagentSessionCache,
 } from "./subagentTranscriptCache";
@@ -277,6 +282,7 @@ export function useWorkbench() {
   }
   const selectedSessionId = useRef(sessionId);
   selectedSessionId.current = sessionId;
+  const foregroundCursors = useRef(new Map<string, number>());
   const [pinCache, setPinCache] = useState(readPinnedCache);
   const pendingSession = useRef<{
     hostId: string;
@@ -320,6 +326,114 @@ export function useWorkbench() {
     const timers = new Map<string, ReturnType<typeof setTimeout>>();
     const targets: { id: string }[] = JSON.parse(pinnedHosts);
     for (const target of targets) {
+      const hello = hostHellos.current.get(target.id);
+      if (hello?.incremental_sync === true) {
+        let srvId = hello.server_id;
+        let stateSeq = 0;
+        let runtimeSeq = 0;
+        const syncStates = async () => {
+          if (disposed) return;
+          const activeSid =
+            selection.current.hostId === target.id && selectedSessionId.current
+              ? selectedSessionId.current
+              : undefined;
+          const waitMs =
+            stateSeq > 0 && hello.long_poll === true
+              ? document.visibilityState === "hidden"
+                ? 8000
+                : 4000
+              : undefined;
+          let nextDelay =
+            hello.long_poll === true
+              ? document.visibilityState === "hidden"
+                ? 1500
+                : 250
+              : 3000;
+          try {
+            const result = await request(target.id, {
+              method: "sync_session_states",
+              server_id: srvId,
+              after_state_seq: stateSeq,
+              after_runtime_seq: runtimeSeq,
+              ...(activeSid ? { active_session_id: activeSid } : {}),
+              ...(waitMs !== undefined ? { wait_ms: waitMs } : {}),
+            });
+            if (disposed) return;
+            if (result.kind === "session_states") {
+              srvId = result.server_id;
+              stateSeq = result.state_seq;
+              runtimeSeq = result.runtime_seq;
+              setPinCache((old) => {
+                const updated = applyStatesToPinnedSessions(
+                  old[target.id],
+                  result,
+                );
+                return sameSessionList(old[target.id], updated)
+                  ? old
+                  : { ...old, [target.id]: updated };
+              });
+              if (
+                selection.current.hostId === target.id &&
+                selection.current.projectId
+              ) {
+                const pid = selection.current.projectId;
+                setSessions((old) => {
+                  const updated = applyStatesToProjectSessions(
+                    old,
+                    pid,
+                    result,
+                    selectedSessionId.current || undefined,
+                  );
+                  return sameSessionList(old, updated) ? old : updated;
+                });
+              }
+              if (
+                selection.current.hostId === target.id &&
+                selectedSessionId.current
+              ) {
+                const sid = selectedSessionId.current;
+                const knownSeq =
+                  foregroundCursors.current.get(
+                    JSON.stringify([target.id, sid]),
+                  ) ?? 0;
+                const matchedPatch = result.patches.find((p) => p.id === sid);
+                const matchedUpsert = result.upserts.find(
+                  (u) => u.session.id === sid,
+                );
+                const remoteSeq =
+                  matchedPatch?.last_event_seq ??
+                  matchedUpsert?.last_event_seq ??
+                  0;
+                const remoteActive =
+                  matchedPatch?.status === "running" ||
+                  matchedPatch?.status === "waiting" ||
+                  matchedUpsert?.session.status === "running" ||
+                  matchedUpsert?.session.status === "waiting" ||
+                  matchedPatch?.agent_session_busy === true ||
+                  matchedUpsert?.session.agent_session_busy === true;
+                if (remoteSeq > knownSeq || remoteActive) {
+                  wakeSessionPoll(target.id, sid);
+                }
+              }
+              window.dispatchEvent(
+                new CustomEvent(HOST_SESSION_STATES_EVENT, {
+                  detail: { hostId: target.id, frame: result },
+                }),
+              );
+            }
+          } catch {
+            nextDelay = 5000;
+          }
+          if (!disposed) {
+            timers.set(
+              target.id,
+              setTimeout(() => void syncStates(), nextDelay),
+            );
+          }
+        };
+        void syncStates();
+        continue;
+      }
       const pollPins = async () => {
         try {
           const result = await request(target.id, {
@@ -785,7 +899,11 @@ export function useWorkbench() {
         if (!disposed && !(e instanceof HostConnectionError))
           setError(message(e));
       }
-      if (!disposed) timer = setTimeout(() => void refresh(), 5000);
+      if (
+        !disposed &&
+        hostHellos.current.get(hostId)?.incremental_sync !== true
+      )
+        timer = setTimeout(() => void refresh(), 5000);
     };
     void refresh();
     return () => {
@@ -800,6 +918,9 @@ export function useWorkbench() {
     const scope = JSON.stringify([hostId, sessionId]);
     const cached = historyCache.get(scope);
     let cursor = cached?.at(-1)?.seq ?? 0;
+    foregroundCursors.current.set(scope, cursor);
+    let lastSessionRev: string | undefined;
+    let lastPredictionKey: string | undefined;
     let replaying = cached === undefined;
     let replay: Event[] = [];
     setPrediction(null);
@@ -861,6 +982,13 @@ export function useWorkbench() {
       if (observed !== previous)
         setPrediction((old) => (old?.scope === predictionScope ? null : old));
       if (epoch !== predictionEpoch.current) return;
+      if (
+        frame.kind === "events" &&
+        frame.prediction_unchanged === true &&
+        frame.events.length === 0
+      ) {
+        return;
+      }
       const afterSend = predictionAfterSend(
         predictionSends.current.get(predictionSendScope),
         frame.events,
@@ -917,6 +1045,9 @@ export function useWorkbench() {
         // Capture before transport starts: Send may finish while this frame is in flight.
         const epoch = predictionEpoch.current;
         const livePredictionFrame = !initialWindow || before === null;
+        const activeHello = hostHellos.current.get(hostId);
+        const usePollSync =
+          !initialWindow && activeHello?.incremental_sync === true;
         const r = await request(
           hostId,
           initialWindow
@@ -925,11 +1056,29 @@ export function useWorkbench() {
                 session_id: sessionId,
                 before,
               }
-            : {
-                method: "poll",
-                session_id: sessionId,
-                after: cursor,
-              },
+            : usePollSync
+              ? {
+                  method: "poll_sync",
+                  session_id: sessionId,
+                  after: cursor,
+                  ...(lastSessionRev
+                    ? { ack_session_rev: lastSessionRev }
+                    : {}),
+                  ...(lastPredictionKey
+                    ? { ack_prediction_id: lastPredictionKey }
+                    : {}),
+                  ...(!replaying &&
+                  activeHello?.long_poll === true &&
+                  idlePolls === 0 &&
+                  document.visibilityState === "visible"
+                    ? { wait_ms: 2500 }
+                    : {}),
+                }
+              : {
+                  method: "poll",
+                  session_id: sessionId,
+                  after: cursor,
+                },
         );
         if (disposed) return;
         if (
@@ -953,6 +1102,12 @@ export function useWorkbench() {
             return;
           }
           cursor = replay.at(-1)?.seq ?? 0;
+          foregroundCursors.current.set(scope, cursor);
+          if (r.composer_prediction) {
+            lastPredictionKey = `${r.composer_prediction.status}:${r.composer_prediction.source_request_id ?? ""}:${r.composer_prediction.generation_id ?? ""}`;
+          } else {
+            lastPredictionKey = undefined;
+          }
           historyCache.set(scope, replay, r.has_more, r.before);
           setEvents(replay);
           setHasEarlierHistory(r.has_more);
@@ -970,6 +1125,13 @@ export function useWorkbench() {
         if (r.kind === "events") {
           consumePrediction(r, epoch);
           cursor = r.events.at(-1)?.seq ?? cursor;
+          foregroundCursors.current.set(scope, cursor);
+          if (r.session_rev) lastSessionRev = r.session_rev;
+          if (!r.prediction_unchanged) {
+            lastPredictionKey = r.composer_prediction
+              ? `${r.composer_prediction.status}:${r.composer_prediction.source_request_id ?? ""}:${r.composer_prediction.generation_id ?? ""}`
+              : undefined;
+          }
           if (replaying) {
             replay = appendEvents(replay, r.events);
             if (!r.has_more) {
@@ -1027,21 +1189,32 @@ export function useWorkbench() {
               sending.current;
             if (sessionActive || r.events.length > 0) {
               idlePolls = 0;
-              timer = setTimeout(() => void poll(), LIVE_POLL_MS);
+              timer = setTimeout(
+                () => void poll(),
+                usePollSync && activeHello?.long_poll === true
+                  ? 80
+                  : LIVE_POLL_MS,
+              );
             } else {
               idlePolls += 1;
-              // Keep 650ms responsiveness right after turn settlement for async
-              // title/prediction updates, then back off while completely idle.
-              const hidden = document.visibilityState === "hidden";
-              const delay =
-                idlePolls <= 6 && !hidden
-                  ? LIVE_POLL_MS
-                  : Math.min(
-                      LIVE_POLL_MS *
-                        2 ** Math.min(Math.max(0, idlePolls - 6), 3),
-                      hidden ? 10_000 : 5000,
-                    );
-              timer = setTimeout(() => void poll(), delay);
+              if (usePollSync && idlePolls >= 2) {
+                // Settled inactive foreground conversation: `SyncSessionStates` keeps
+                // `active_session_id` alive and wakes `poll` via `SESSION_POLL_WAKE_EVENT`
+                // whenever `last_event_seq` or `status` advances.
+              } else {
+                // Keep 650ms responsiveness right after turn settlement for async
+                // title/prediction updates, then back off while completely idle.
+                const hidden = document.visibilityState === "hidden";
+                const delay =
+                  idlePolls <= 6 && !hidden
+                    ? LIVE_POLL_MS
+                    : Math.min(
+                        LIVE_POLL_MS *
+                          2 ** Math.min(Math.max(0, idlePolls - 6), 3),
+                        hidden ? 10_000 : 5000,
+                      );
+                timer = setTimeout(() => void poll(), delay);
+              }
             }
           }
         }
@@ -1090,6 +1263,7 @@ export function useWorkbench() {
     void poll();
     return () => {
       disposed = true;
+      foregroundCursors.current.delete(scope);
       clearTimeout(timer);
       document.removeEventListener("visibilitychange", onVisibilityChange);
       window.removeEventListener(SESSION_POLL_WAKE_EVENT, onSessionActivity);
@@ -2282,6 +2456,8 @@ export function useWorkbench() {
     selectProject,
     resize,
     setRetry,
+    supportsIncrementalSync: (id: string) =>
+      hostHellos.current.get(id)?.incremental_sync === true,
   };
 }
 export type Workbench = ReturnType<typeof useWorkbench>;

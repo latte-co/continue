@@ -40,6 +40,7 @@ struct Connections {
     owned_instances: Mutex<HashMap<(String, latte_work_protocol::lifecycle::Resource), String>>,
     passwords: Mutex<HashMap<String, CachedPassword>>,
     turns: Mutex<HashMap<(String, String), String>>,
+    session_agents: Mutex<HashMap<(String, String), String>>,
     terminals: Mutex<HashSet<(String, String)>>,
     admission: RwLock<()>,
     agent_admission: Mutex<()>,
@@ -143,7 +144,18 @@ async fn connect_host(
     if state.quitting.load(Ordering::SeqCst) {
         return Err("正在停止任务并退出，请稍候".into());
     }
-    let client = open_host_client(&app, &state, &host, password.as_deref()).await?;
+    let client = open_host_client(&app, &state, &host, password.as_deref())
+        .await
+        .inspect_err(|err| {
+            if err != "SSH_PASSWORD_REQUIRED" {
+                tracing::error!(
+                    target: "latte_work_desktop::connect",
+                    host_id = %host.id,
+                    ssh = ?host.ssh,
+                    "failed to open host client: {err}"
+                );
+            }
+        })?;
     let mut client = client;
     state
         .host_targets
@@ -156,17 +168,19 @@ async fn connect_host(
         Vec::new()
     };
     let server_id = client.server_id().to_owned();
-    state
+    let prev_server_id = state
         .server_ids
         .lock()
         .await
         .insert(host.id.clone(), server_id.clone());
-    let response = client
-        .request(Request::Hello {
-            version: latte_work_protocol::VERSION,
-        })
-        .await
-        .map_err(|e| e.to_string())?;
+    if prev_server_id.as_deref() != Some(server_id.as_str()) {
+        state
+            .session_agents
+            .lock()
+            .await
+            .retain(|(hid, _), _| hid != &host.id);
+    }
+    let response = client.hello_response().clone();
     state
         .host_targets
         .lock()
@@ -196,8 +210,16 @@ async fn connect_host(
             .await;
             match result {
                 Ok(Ok(())) => {}
-                Ok(Err(error)) => eprintln!("恢复本机关闭记录失败：{error}"),
-                Err(_) => eprintln!("恢复本机关闭记录超时，待下次连接处理"),
+                Ok(Err(error)) => tracing::error!(
+                    target: "latte_work_desktop::recovery",
+                    host_id = %host.id,
+                    "failed recovering local close journal: {error}"
+                ),
+                Err(_) => tracing::warn!(
+                    target: "latte_work_desktop::recovery",
+                    host_id = %host.id,
+                    "local close journal recovery timed out after 6s; deferred to next connect"
+                ),
             }
         });
     }
@@ -274,23 +296,32 @@ async fn connect_host(
                 break;
             }
             let target = host.id.clone();
+            let known_agent = state.session_agents.lock().await.get(&key).cloned();
             // Open is idempotent and contains no prompt. A surviving daemon keeps
             // the exact process; a restarted daemon resumes the persisted native ID.
-            let _ = latte_work_client::request_with_app_agent_config(
+            if let Ok((_, Some((sid, agent)))) = latte_work_client::request_with_known_agent_config(
                 &client,
+                known_agent,
                 Request::OpenAgentSession {
                     session_id: key.1,
                     provider: None,
                 },
                 |agent| async {
-                    providers::with_store(app.clone(), move |store| {
+                    providers::with_readonly_store(app.clone(), move |store| {
                         store.launch_for_host(&target, &agent)
                     })
                     .await
                     .map_err(anyhow::Error::msg)
                 },
             )
-            .await;
+            .await
+            {
+                state
+                    .session_agents
+                    .lock()
+                    .await
+                    .insert((host.id.clone(), sid), agent);
+            }
         }
     });
     Ok(response)
@@ -481,10 +512,21 @@ async fn request_client(
         hosts.get(host_id).unwrap().clone()
     };
     let expected = state.server_ids.lock().await.get(host_id).cloned();
+    let mux_clone = primary.lock().await.try_clone_multiplexed();
     let client = channels
         .client(lane, || async {
+            if let Some(cloned) = mux_clone {
+                return Ok(cloned);
+            }
             let client = reconnect_for_cleanup(app, state, host_id).await?;
             if expected.as_deref() != Some(client.server_id()) {
+                tracing::warn!(
+                    target: "latte_work_desktop::channels",
+                    host_id = host_id,
+                    expected_server_id = ?expected,
+                    observed_server_id = %client.server_id(),
+                    "host server_id changed while initializing auxiliary lane"
+                );
                 return Err("HOST_CONNECTION_LOST:后台实例已变化，请重新连接".to_owned());
             }
             Ok(client)
@@ -501,13 +543,61 @@ async fn request_client(
     }
     Ok(client)
 }
+#[derive(Serialize)]
+#[serde(untagged)]
+enum HostIpcResponse {
+    Parsed(Box<Response>),
+    Raw(Box<serde_json::value::RawValue>),
+}
+
+async fn remember_session_agents(state: &Connections, host_id: &str, response: &Response) {
+    let mut cache = state.session_agents.lock().await;
+    match response {
+        Response::Session { session }
+        | Response::Events { session, .. }
+        | Response::History { session, .. } => {
+            cache.insert(
+                (host_id.to_owned(), session.id.clone()),
+                session.agent.clone(),
+            );
+        }
+        Response::Sessions { sessions }
+        | Response::SideChatHistory { sessions, .. }
+        | Response::ProjectAgentSessions { sessions, .. } => {
+            for session in sessions {
+                cache.insert(
+                    (host_id.to_owned(), session.id.clone()),
+                    session.agent.clone(),
+                );
+            }
+        }
+        Response::RecentSessions { sessions, .. } => {
+            for entry in sessions {
+                cache.insert(
+                    (host_id.to_owned(), entry.session.id.clone()),
+                    entry.session.agent.clone(),
+                );
+            }
+        }
+        Response::SessionStates { upserts, .. } => {
+            for entry in upserts {
+                cache.insert(
+                    (host_id.to_owned(), entry.session.id.clone()),
+                    entry.session.agent.clone(),
+                );
+            }
+        }
+        _ => {}
+    }
+}
+
 #[tauri::command]
 async fn host_request(
     app: tauri::AppHandle,
     state: State<'_, Connections>,
     host_id: String,
     request: Request,
-) -> Result<Response, String> {
+) -> Result<HostIpcResponse, String> {
     let _admission = state.admission.read().await;
     if state.quitting.load(Ordering::SeqCst) && !matches!(request, Request::CloseTerminal { .. }) {
         return Err("正在停止任务并退出，请稍候".into());
@@ -531,7 +621,7 @@ async fn host_request(
             host_id,
             latte_work_protocol::lifecycle::Resource::Terminal(terminal_id),
         ));
-        return Ok(Response::Ok);
+        return Ok(HostIpcResponse::Parsed(Box::new(Response::Ok)));
     }
     if matches!(
         request,
@@ -663,6 +753,72 @@ async fn host_request(
     } else {
         None
     };
+    let can_passthrough_raw = match &request {
+        Request::EventContent { .. }
+        | Request::ReadTerminal { .. }
+        | Request::ReadFile { .. }
+        | Request::Diff { .. }
+        | Request::ChangeDiff { .. }
+        | Request::TurnChangeDiff { .. }
+        | Request::TaskChangeDiff { .. }
+        | Request::GitReview { .. }
+        | Request::GitReviewDiff { .. }
+        | Request::GitCommits { .. }
+        | Request::GitInfo { .. }
+        | Request::GitRepositories { .. }
+        | Request::Changes { .. }
+        | Request::ChangeSummary { .. }
+        | Request::LastTurnChanges { .. }
+        | Request::TurnChangeSummary { .. }
+        | Request::Subagents { .. }
+        | Request::SubagentTranscript { .. }
+        | Request::PreviewChange { .. }
+        | Request::PreviewSource { .. }
+        | Request::PreviewMessageImage { .. }
+        | Request::Files { .. }
+        | Request::BrowseDirectories { .. }
+        | Request::MessageQueue { .. } => true,
+        Request::Poll { session_id, .. }
+        | Request::PollSync { session_id, .. }
+        | Request::History { session_id, .. } => state
+            .session_agents
+            .lock()
+            .await
+            .contains_key(&(host_id.clone(), session_id.clone())),
+        _ => false,
+    };
+    if can_passthrough_raw {
+        let raw_result = client.lock().await.request_raw(request).await;
+        let raw = match raw_result {
+            Ok(raw) => raw,
+            Err(error) => {
+                let detail = format!("{error:#}");
+                let broken = client.lock().await.is_broken();
+                tracing::error!(
+                    target: "latte_work_desktop::rpc",
+                    host_id = %host_id,
+                    broken = broken,
+                    "host_request failed: {detail}"
+                );
+                return Err(if broken {
+                    format!("HOST_CONNECTION_LOST:{detail}")
+                } else {
+                    detail
+                });
+            }
+        };
+        if !state
+            .clients
+            .lock()
+            .await
+            .get(&host_id)
+            .is_some_and(|current| Arc::ptr_eq(current, &primary))
+        {
+            return Err("HOST_CONNECTION_LOST:连接已更新；请求结果待确认，任务不会自动重发".into());
+        }
+        return ui_raw_response(raw);
+    }
+
     let response = if matches!(
         request,
         Request::AgentCommands { .. }
@@ -676,15 +832,49 @@ async fn host_request(
             | Request::SubagentHistory { .. }
             | Request::RenameSession { .. }
     ) {
+        let known_agent = match &request {
+            Request::Send { session_id, .. }
+            | Request::SendQueued { session_id, .. }
+            | Request::DispatchQueuedMessage { session_id, .. }
+            | Request::ResumeMessageQueue { session_id, .. }
+            | Request::OpenAgentSession { session_id, .. }
+            | Request::SkillInfo { session_id, .. }
+            | Request::RenameSession { session_id, .. }
+            | Request::SubagentHistory { session_id, .. } => state
+                .session_agents
+                .lock()
+                .await
+                .get(&(host_id.clone(), session_id.clone()))
+                .cloned(),
+            _ => None,
+        };
         let provider_host = host_id.clone();
-        latte_work_client::request_with_app_agent_config(&client, request, |agent| async move {
-            providers::with_store(app, move |store| {
-                store.launch_for_host(&provider_host, &agent)
-            })
-            .await
-            .map_err(anyhow::Error::msg)
-        })
-        .await
+        let outcome = latte_work_client::request_with_known_agent_config(
+            &client,
+            known_agent,
+            request,
+            |agent| async move {
+                providers::with_readonly_store(app, move |store| {
+                    store.launch_for_host(&provider_host, &agent)
+                })
+                .await
+                .map_err(anyhow::Error::msg)
+            },
+        )
+        .await;
+        match outcome {
+            Ok((resp, learned)) => {
+                if let Some((sid, agent)) = learned {
+                    state
+                        .session_agents
+                        .lock()
+                        .await
+                        .insert((host_id.clone(), sid), agent);
+                }
+                Ok(resp)
+            }
+            Err(err) => Err(err),
+        }
     } else {
         client.lock().await.request(request).await
     };
@@ -692,7 +882,14 @@ async fn host_request(
         Ok(response) => response,
         Err(error) => {
             let detail = format!("{error:#}");
-            return Err(if client.lock().await.is_broken() {
+            let broken = client.lock().await.is_broken();
+            tracing::error!(
+                target: "latte_work_desktop::rpc",
+                host_id = %host_id,
+                broken = broken,
+                "host_request failed: {detail}"
+            );
+            return Err(if broken {
                 format!("HOST_CONNECTION_LOST:{detail}")
             } else {
                 detail
@@ -750,7 +947,8 @@ async fn host_request(
         forget_project_update_resources(&state, &host_id, closed_session_ids, closed_terminal_ids)
             .await;
     }
-    ui_response(response)
+    remember_session_agents(&state, &host_id, &response).await;
+    ui_response(response).map(|r| HostIpcResponse::Parsed(Box::new(r)))
 }
 async fn archive_targets(client: &Arc<Mutex<Client>>, parent: &str) -> Result<Vec<String>, String> {
     tokio::time::timeout(std::time::Duration::from_secs(10), async {
@@ -842,11 +1040,32 @@ fn ui_response(response: Response) -> Result<Response, String> {
     }
     Ok(response)
 }
+fn ui_raw_response(raw: Box<serde_json::value::RawValue>) -> Result<HostIpcResponse, String> {
+    #[derive(Deserialize)]
+    struct KindProbe<'a> {
+        #[serde(borrow)]
+        kind: Option<std::borrow::Cow<'a, str>>,
+    }
+    if serde_json::from_str::<KindProbe<'_>>(raw.get())
+        .ok()
+        .and_then(|p| p.kind)
+        .as_deref()
+        == Some("provider_snapshot")
+    {
+        return Err("Provider 凭据不能返回界面".into());
+    }
+    Ok(HostIpcResponse::Raw(raw))
+}
 #[tauri::command]
 async fn disconnect_host(state: State<'_, Connections>, host_id: String) -> Result<(), String> {
     state.clients.lock().await.remove(&host_id);
     state.request_channels.lock().await.remove(&host_id);
     state.passwords.lock().await.remove(&host_id);
+    state
+        .session_agents
+        .lock()
+        .await
+        .retain(|(hid, _), _| hid != &host_id);
     Ok(())
 }
 pub(crate) fn ensure_private_dir(path: &std::path::Path, label: &str) -> Result<(), String> {
@@ -887,6 +1106,78 @@ pub(crate) fn app_cache_dir(app: &tauri::AppHandle) -> Result<PathBuf, String> {
     ensure_private_dir(&dir, "应用缓存目录")?;
     Ok(dir)
 }
+pub(crate) fn app_log_dir(app: &tauri::AppHandle) -> Result<PathBuf, String> {
+    let dir = storage_root(app)?.join("logs");
+    ensure_private_dir(&dir, "应用日志目录")?;
+    Ok(dir)
+}
+
+#[derive(Default)]
+struct FrontendLogLimiter {
+    window: std::sync::Mutex<Option<(std::time::Instant, u32)>>,
+}
+
+impl FrontendLogLimiter {
+    fn allow(&self) -> bool {
+        let now = std::time::Instant::now();
+        let Ok(mut state) = self.window.lock() else {
+            return false;
+        };
+        let Some((started, count)) = state.as_mut() else {
+            *state = Some((now, 1));
+            return true;
+        };
+        if now.duration_since(*started) >= std::time::Duration::from_secs(10) {
+            *started = now;
+            *count = 1;
+            return true;
+        }
+        if *count >= 30 {
+            return false;
+        }
+        *count += 1;
+        true
+    }
+}
+
+#[tauri::command]
+fn log_frontend_error(
+    view: tauri::Webview,
+    limiter: State<'_, FrontendLogLimiter>,
+    level: String,
+    source: String,
+    message: String,
+    stack: Option<String>,
+) -> Result<(), String> {
+    if view.label() != "main" {
+        return Err("日志仅接受主工作台界面上报".into());
+    }
+    if !limiter.allow() {
+        return Ok(());
+    }
+    let clean_source = latte_work_log::clip_utf8(&latte_work_log::redact_secrets(&source), 128);
+    let clean_msg = latte_work_log::clip_utf8(&latte_work_log::redact_secrets(&message), 2048);
+    let clean_stack = stack
+        .as_deref()
+        .map(|s| latte_work_log::clip_utf8(&latte_work_log::redact_secrets(s), 4096));
+    if level.eq_ignore_ascii_case("warn") {
+        tracing::warn!(
+            target: "webview",
+            source = %clean_source,
+            stack = ?clean_stack,
+            "{clean_msg}"
+        );
+    } else {
+        tracing::error!(
+            target: "webview",
+            source = %clean_source,
+            stack = ?clean_stack,
+            "{clean_msg}"
+        );
+    }
+    Ok(())
+}
+
 fn host_file(app: &tauri::AppHandle) -> Result<PathBuf, String> {
     Ok(app_config_dir(app)?.join("hosts.json"))
 }
@@ -1428,8 +1719,19 @@ fn main() {
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .manage(Connections::default())
+        .manage(FrontendLogLimiter::default())
         .manage(browser::Tools::default())
         .manage(browser_downloads::Downloads::default())
+        .setup(|app| {
+            if let Ok(log_dir) = app_log_dir(app.handle()) {
+                let mut cfg = latte_work_log::LogConfig::new(log_dir, "desktop.log");
+                cfg.mirror_stderr = cfg!(debug_assertions)
+                    || std::env::var("LATTE_WORK_LOG_STDERR").as_deref() == Ok("1");
+                let _ = latte_work_log::init_global(cfg, "continue-desktop");
+                tracing::info!(target: "latte_work_desktop", "Continue desktop initialized");
+            }
+            Ok(())
+        })
         .menu(|app| {
             let menu = tauri::menu::Menu::default(app)?;
             #[cfg(target_os = "macos")]
@@ -1513,6 +1815,7 @@ fn main() {
             connect_host,
             disconnect_host,
             host_request,
+            log_frontend_error,
             providers::provider_request,
             providers::agent_environments,
             providers::save_agent_environment,

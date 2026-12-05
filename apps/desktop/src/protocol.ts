@@ -90,6 +90,29 @@ export type Session = {
 };
 export type RecentCursor = { updated_at: number; id: string };
 export type RecentSession = { session: Session; updated_at: number };
+export type SessionStatePatch = {
+  id: string;
+  project_id: string;
+  status: Status;
+  unread: boolean;
+  archived: boolean;
+  pinned_at?: number;
+  updated_at: number;
+  last_event_seq: number;
+  native_id?: string;
+  parent_session_id?: string;
+  side_chat_status?: Status;
+  agent_session_open?: boolean;
+  agent_session_busy?: boolean;
+  side_write_pending?: string;
+  agent_close_pending?: string;
+  idle_ms?: number;
+};
+export type SessionStateUpsert = {
+  session: Session;
+  updated_at: number;
+  last_event_seq: number;
+};
 export type ExecutionPhase = "waiting" | "thinking" | "replying";
 export type ContextUsage = {
   model: string;
@@ -234,6 +257,7 @@ export type ChangePreviewTarget =
   | { kind: "turn"; session_id: string; request_id: string };
 export type ImagePreviewChunk = {
   data: Array<number>;
+  data_base64?: string;
   mime_type: string;
   size: number;
   next: number;
@@ -281,6 +305,7 @@ export type GitReviewFile = {
   removed: number | null;
   binary: boolean;
   untracked: boolean;
+  diff_key?: string;
 };
 export type GitReview = {
   /**
@@ -292,12 +317,15 @@ export type GitReview = {
   added: number;
   removed: number;
   truncated: boolean;
+  rev?: string;
+  unchanged?: boolean;
 };
 export type TaskChange = {
   path: string;
   status: string;
   added: number | null;
   removed: number | null;
+  diff_key?: string;
 };
 export type ChangeSummary = {
   entries: Array<TaskChange>;
@@ -313,6 +341,8 @@ export type ChangeSummary = {
   truncated: boolean;
   baseline_at: number | null;
   unavailable: string | null;
+  rev?: string;
+  unchanged?: boolean;
 };
 export type TurnUndoStatus = "ready" | "reverted" | "unknown";
 export type TurnChanges = {
@@ -434,7 +464,8 @@ export type TurnProvider =
         provider: ProviderSnapshot | null;
         environment: AgentEnvironment;
       };
-    };
+    }
+  | { kind: "cached"; snapshot: { digest: string } };
 export type Request =
   | { method: "hello"; version: number }
   | { method: "composer_prediction"; session_id: string }
@@ -514,6 +545,14 @@ export type Request =
   | { method: "sessions"; project_id: string }
   | { method: "pinned_sessions" }
   | { method: "recent_sessions"; before: RecentCursor | null }
+  | {
+      method: "sync_session_states";
+      server_id: string;
+      after_state_seq: number;
+      after_runtime_seq?: number;
+      active_session_id?: string;
+      wait_ms?: number;
+    }
   | {
       method: "rename_session";
       session_id: string;
@@ -616,6 +655,14 @@ export type Request =
     }
   | { method: "history"; session_id: string; before: number | null }
   | { method: "poll"; session_id: string; after: number }
+  | {
+      method: "poll_sync";
+      session_id: string;
+      after: number;
+      ack_session_rev?: string;
+      ack_prediction_id?: string;
+      wait_ms?: number;
+    }
   | { method: "event_content"; session_id: string; seq: number; offset: number }
   | { method: "subagents"; session_id: string; offset?: number }
   | { method: "subagent_transcript"; session_id: string; task_id: string }
@@ -648,6 +695,12 @@ export type Request =
       offset: number;
       data: Array<number>;
     }
+  | {
+      method: "attachment_chunk_base64";
+      id: string;
+      offset: number;
+      data_base64: string;
+    }
   | { method: "finish_attachment"; id: string }
   | { method: "abort_attachment"; id: string }
   | { method: "resolve_reference"; project_id: string; path: string }
@@ -671,6 +724,7 @@ export type Request =
       scope: GitReviewScope;
       base: string | null;
       repo_path?: string;
+      ack_rev?: string;
     }
   | {
       method: "git_review_diff";
@@ -688,6 +742,7 @@ export type Request =
       session_id: string | null;
       path?: string | null;
       offset?: number | null;
+      ack_rev?: string;
     }
   | { method: "undo_turn_changes"; session_id: string; request_id: string }
   | {
@@ -769,6 +824,15 @@ export type Response =
       sessions: Array<RecentSession>;
       next: RecentCursor | null;
     }
+  | {
+      kind: "session_states";
+      server_id: string;
+      state_seq: number;
+      runtime_seq: number;
+      reset: boolean;
+      patches: Array<SessionStatePatch>;
+      upserts: Array<SessionStateUpsert>;
+    }
   | { kind: "side_chat_history"; sessions: Array<Session>; next: string | null }
   | {
       kind: "project_agent_sessions";
@@ -790,6 +854,7 @@ export type Response =
   | {
       kind: "source_preview";
       data: Array<number>;
+      data_base64?: string;
       mime_type: string;
       size: number;
       next: number;
@@ -844,6 +909,7 @@ export type Response =
       kind: "terminal_output";
       terminal: TerminalInfo;
       data: Array<number>;
+      data_base64?: string;
       next: number;
       has_more: boolean;
       truncated: boolean;
@@ -896,6 +962,10 @@ export type Response =
       side_chat_controls: boolean;
       claude_side_chat: boolean;
       side_chat_inherit_permission: boolean;
+      incremental_sync: boolean;
+      binary_base64: boolean;
+      multiplexed_rpc: boolean;
+      long_poll: boolean;
     }
   | { kind: "projects"; projects: Array<Project> }
   | { kind: "project"; project: Project }
@@ -940,6 +1010,8 @@ export type Response =
       session: Session;
       has_more: boolean;
       composer_prediction?: ComposerPredictionSnapshot;
+      session_rev?: string;
+      prediction_unchanged?: boolean;
     }
   | {
       kind: "event_content";

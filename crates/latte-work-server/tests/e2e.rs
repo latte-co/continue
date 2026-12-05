@@ -6473,6 +6473,7 @@ async fn task_baselines_and_sources_integrate_with_real_process_reconnect_and_bo
         offset: None,
         project_id: task.project_id.clone(),
         session_id: Some(id.clone()),
+        ack_rev: None,
     };
     let Response::ChangeSummary { summary } = ask(&mut client, summary_request()).await else {
         panic!()
@@ -7068,6 +7069,7 @@ async fn git_review_wire_preserves_scope_and_branch_snapshot_after_reconnect() {
             scope: GitReviewScope::Branch,
             base: None,
             repo_path: None,
+            ack_rev: None,
         },
     )
     .await
@@ -7102,6 +7104,7 @@ async fn git_review_wire_preserves_scope_and_branch_snapshot_after_reconnect() {
             scope: GitReviewScope::Commit,
             base: Some(commits[0].oid.clone()),
             repo_path: None,
+            ack_rev: None,
         },
     )
     .await
@@ -7118,6 +7121,7 @@ async fn git_review_wire_preserves_scope_and_branch_snapshot_after_reconnect() {
             scope: GitReviewScope::Commit,
             base: Some(commits[1].oid.clone()),
             repo_path: None,
+            ack_rev: None,
         },
     )
     .await
@@ -7153,6 +7157,7 @@ async fn git_review_wire_preserves_scope_and_branch_snapshot_after_reconnect() {
             scope: GitReviewScope::Worktree,
             base: None,
             repo_path: None,
+            ack_rev: None,
         },
     )
     .await
@@ -7168,6 +7173,7 @@ async fn git_review_wire_preserves_scope_and_branch_snapshot_after_reconnect() {
                 scope: GitReviewScope::Branch,
                 base: Some("--output=/tmp/escape".into()),
                 repo_path: None,
+                ack_rev: None,
             }
         )
         .await,
@@ -7551,6 +7557,7 @@ async fn message_image_preview_reads_without_persisting_reference_grants() {
         size,
         next,
         has_more,
+        ..
     } = ask(
         &mut client,
         preview(image.to_string_lossy().into_owned(), 0),
@@ -9969,6 +9976,7 @@ async fn non_git_summary_error_is_typed_without_disabling_project_reads() {
                 scope: GitReviewScope::Branch,
                 base: None,
                 repo_path: None,
+                ack_rev: None,
             },
         )
         .await
@@ -9998,6 +10006,7 @@ async fn non_git_summary_error_is_typed_without_disabling_project_reads() {
             scope: GitReviewScope::Branch,
             base: None,
             repo_path: None,
+            ack_rev: None,
         },
     )
     .await
@@ -10103,6 +10112,7 @@ async fn non_git_summary_error_is_typed_without_disabling_project_reads() {
             scope: GitReviewScope::Branch,
             base: Some("refs/heads/main".into()),
             repo_path: wt_path.clone(),
+            ack_rev: None,
         },
     )
     .await

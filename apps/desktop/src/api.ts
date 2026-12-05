@@ -10,6 +10,10 @@ import {
   bumpModelConfigVersion,
 } from "./modelConfigVersion";
 import type { AgentProviderBinding, Request, Response } from "./protocol";
+import {
+  clearHostCapabilities as clearExtraCapabilities,
+  recordHostHelloCapabilities,
+} from "./hostCapabilities";
 export interface Host {
   id: string;
   name: string;
@@ -28,6 +32,11 @@ export const localHost: Host = {
 export const native = "__TAURI_INTERNALS__" in window;
 const connectionGenerations = new Map<string, number>();
 const changePreviewSupport = new Map<string, boolean>();
+
+function clearHostCapabilities(hostId: string) {
+  changePreviewSupport.delete(hostId);
+  clearExtraCapabilities(hostId);
+}
 const connections = new Map<
   string,
   { signature: string; promise: Promise<Response> }
@@ -43,14 +52,16 @@ export function connect(host: Host, password?: string): Promise<Response> {
       (connectionGenerations.get(host.id) ?? 0) + 1,
     );
     const generation = connectionGenerations.get(host.id);
-    changePreviewSupport.delete(host.id);
+    clearHostCapabilities(host.id);
     return invoke<Response>("connect_host", { host, password }).then(
       (response) => {
         if (
           generation === connectionGenerations.get(host.id) &&
           response.kind === "hello"
-        )
+        ) {
           changePreviewSupport.set(host.id, response.change_preview === true);
+          recordHostHelloCapabilities(host.id, response);
+        }
         return response;
       },
     );
@@ -67,7 +78,7 @@ export function connect(host: Host, password?: string): Promise<Response> {
   return promise;
 }
 export function disconnect(hostId: string): Promise<void> {
-  changePreviewSupport.delete(hostId);
+  clearHostCapabilities(hostId);
   connectionGenerations.set(
     hostId,
     (connectionGenerations.get(hostId) ?? 0) + 1,
@@ -118,7 +129,7 @@ export async function request(
       detail.slice(HOST_CONNECTION_PREFIX.length),
     );
     if (generation === connectionGenerations.get(hostId)) {
-      changePreviewSupport.delete(hostId);
+      clearHostCapabilities(hostId);
       window.dispatchEvent(
         new CustomEvent(HOST_DISCONNECTED_EVENT, { detail: error }),
       );
