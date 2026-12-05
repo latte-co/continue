@@ -1,4 +1,7 @@
+import type { ComposerReference } from "./pasteAttachments";
 import { referenceMessage } from "./referenceMessage";
+
+export type ForwardedQuoteSource = "main" | "side";
 
 export interface Annotation {
   id: string;
@@ -122,6 +125,131 @@ export function userMessageContent(text: string) {
         )
       : content.references;
   return { ...content, ...annotated, references };
+}
+
+function parseQuoteParagraph(block: string): string | null {
+  const lines = block.split("\n");
+  if (!lines.length) return null;
+  const unquoted: string[] = [];
+  for (const line of lines) {
+    const match = line.match(/^>(?: ?(.*))?$/);
+    if (!match) return null;
+    unquoted.push(match[1] ?? "");
+  }
+  const joined = unquoted.join("\n");
+  return joined.trim() ? joined : null;
+}
+
+/**
+ * Extracts cross-conversation `> ` quote blocks generated when forwarding snippets
+ * between Main Chat and Side Chat, adjusting inline `@` reference offsets to match
+ * the remaining user prose while leaving standalone or mid-message user quotes intact.
+ */
+export function extractForwardedQuotes(
+  text: string,
+  references: ComposerReference[] = [],
+  hasContextMetadata = false,
+): {
+  text: string;
+  quotes: string[];
+  references: ComposerReference[];
+} {
+  const blocks: {
+    raw: string;
+    start: number;
+    end: number;
+    quote: string | null;
+  }[] = [];
+  let cursor = 0;
+  const separator = /\n{2,}/g;
+  for (let match = separator.exec(text); match; match = separator.exec(text)) {
+    const raw = text.slice(cursor, match.index);
+    blocks.push({
+      raw,
+      start: cursor,
+      end: match.index,
+      quote: parseQuoteParagraph(raw),
+    });
+    cursor = match.index + match[0].length;
+  }
+  const tail = text.slice(cursor);
+  if (tail.length > 0 || blocks.length > 0) {
+    blocks.push({
+      raw: tail,
+      start: cursor,
+      end: text.length,
+      quote: parseQuoteParagraph(tail),
+    });
+  }
+  if (!blocks.length) return { text, quotes: [], references };
+
+  let leadingCount = 0;
+  while (leadingCount < blocks.length && blocks[leadingCount].quote !== null) {
+    leadingCount++;
+  }
+
+  if (
+    leadingCount > 0 &&
+    (leadingCount < blocks.length ||
+      hasContextMetadata ||
+      references.length > 0)
+  ) {
+    const quotes = blocks.slice(0, leadingCount).map((b) => b.quote!);
+    if (leadingCount < blocks.length) {
+      const bodyStart = blocks[leadingCount].start;
+      const remaining = text.slice(bodyStart);
+      return {
+        text: remaining,
+        quotes,
+        references: references.map((ref) =>
+          ref.inlineOffset !== undefined
+            ? {
+                ...ref,
+                inlineOffset: Math.max(
+                  0,
+                  Math.min(remaining.length, ref.inlineOffset - bodyStart),
+                ),
+              }
+            : ref,
+        ),
+      };
+    }
+    return {
+      text: "",
+      quotes,
+      references: references.map((ref) =>
+        ref.inlineOffset !== undefined ? { ...ref, inlineOffset: 0 } : ref,
+      ),
+    };
+  }
+
+  if (
+    blocks.length >= 2 &&
+    /^\/[A-Za-z0-9_:-]+/.test(blocks[0].raw.trimStart())
+  ) {
+    let trailingStart = blocks.length;
+    while (trailingStart > 1 && blocks[trailingStart - 1].quote !== null) {
+      trailingStart--;
+    }
+    if (trailingStart < blocks.length) {
+      const quotes = blocks.slice(trailingStart).map((b) => b.quote!);
+      const remaining = text.slice(0, blocks[trailingStart - 1].end);
+      return {
+        text: remaining,
+        quotes,
+        references: references.map((ref) =>
+          ref.inlineOffset !== undefined
+            ? {
+                ...ref,
+                inlineOffset: Math.min(remaining.length, ref.inlineOffset),
+              }
+            : ref,
+        ),
+      };
+    }
+  }
+
+  return { text, quotes: [], references };
 }
 
 export function annotationRange(

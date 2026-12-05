@@ -4,8 +4,10 @@ import { toolOutput, type ToolImage } from "./toolOutput";
 
 export interface ToolActivity {
   key: number;
+  id?: string;
   type: "tool";
   name: string;
+  background?: boolean;
   input?: JsonValue;
   output?: JsonValue;
   /** Present when `output` is a size-bounded preview of a larger payload. */
@@ -123,10 +125,18 @@ export function activityTranscript(
     }
     const value = item.value;
     if (value.kind === "tool") {
+      const isBackground =
+        value.name.toLowerCase() === "monitor" ||
+        (typeof value.input === "object" &&
+          value.input !== null &&
+          !Array.isArray(value.input) &&
+          value.input.run_in_background === true);
       const tool: ToolActivity = {
         key: item.key,
+        ...(value.id ? { id: value.id } : {}),
         type: "tool",
         name: value.name,
+        ...(isBackground ? { background: true } : {}),
         input: value.input,
         status: "pending",
       };
@@ -859,17 +869,21 @@ export function toolDisplayParts(
           }
         : { verb: "写入文件", target: "", diff: toolInputDiffStat(tool) };
     case "bash":
+    case "monitor": {
+      const isBg = tool.background || kind === "monitor";
+      const verb = isBg ? "后台运行" : "运行";
       if (description) {
-        const cleaned = description.replace(/^运行\s*/, "");
-        return { verb: "运行", target: cleaned || description };
+        const cleaned = description.replace(/^(?:后台)?运行\s*/, "");
+        return { verb, target: cleaned || description };
       }
       if (command)
         return {
-          verb: "运行",
+          verb,
           target: command.replace(/\s+/g, " "),
           monoTarget: true,
         };
-      return { verb: "运行命令", target: "" };
+      return { verb: isBg ? "后台运行命令" : "运行命令", target: "" };
+    }
     case "glob":
       return pattern
         ? { verb: "查找", target: pattern, monoTarget: true }
@@ -912,7 +926,15 @@ export function toolLabel(tool: ToolActivity, compact = false): string {
     case "write":
       return path ? `写入 ${path}` : "写入文件";
     case "bash":
-      return description || (command ? `运行 ${command}` : "运行命令");
+    case "monitor": {
+      const prefix =
+        tool.background || tool.name.toLowerCase() === "monitor"
+          ? "后台运行"
+          : "运行";
+      return (
+        description || (command ? `${prefix} ${command}` : `${prefix}命令`)
+      );
+    }
     case "glob":
       return pattern ? `查找文件 ${pattern}` : "查找文件";
     case "grep":
@@ -929,6 +951,7 @@ function summarizeCompletedTools(tools: ToolActivity[]): string {
   let searchCount = 0;
   let editCount = 0;
   let bashCount = 0;
+  let bgBashCount = 0;
   let agentCount = 0;
   let otherCount = 0;
   const editedPaths = new Set<string>();
@@ -941,18 +964,21 @@ function summarizeCompletedTools(tools: ToolActivity[]): string {
     else if (kind === "edit" || kind === "multiedit" || kind === "write") {
       editCount++;
       if (path) editedPaths.add(path);
-    } else if (kind === "bash") bashCount++;
+    } else if (kind === "monitor" || (kind === "bash" && tool.background))
+      bgBashCount++;
+    else if (kind === "bash") bashCount++;
     else if (kind === "task" || kind === "agent" || kind === "subagent")
       agentCount++;
     else otherCount++;
   }
 
   const exploreCount = readCount + searchCount;
+  const totalBashCount = bashCount + bgBashCount;
   const editedFileCount = editedPaths.size || editCount;
   const clauses: string[] = [];
 
   if (exploreCount > 0) {
-    if (editCount === 0 && bashCount === 0 && agentCount === 0) {
+    if (editCount === 0 && totalBashCount === 0 && agentCount === 0) {
       if (readCount > 0 && searchCount > 0)
         clauses.push(`探索了 ${readCount} 个文件并搜索代码`);
       else if (readCount > 0) clauses.push(`探索了 ${readCount} 个文件`);
@@ -963,7 +989,7 @@ function summarizeCompletedTools(tools: ToolActivity[]): string {
   }
   if (editCount > 0) {
     clauses.push(
-      clauses.length === 0 && bashCount === 0
+      clauses.length === 0 && totalBashCount === 0
         ? `编辑了 ${editedFileCount} 个文件`
         : editedFileCount > 1
           ? `编辑了 ${editedFileCount} 个文件`
@@ -974,6 +1000,9 @@ function summarizeCompletedTools(tools: ToolActivity[]): string {
     clauses.push(
       clauses.length === 0 ? `运行了 ${bashCount} 条命令` : "运行了命令",
     );
+  }
+  if (bgBashCount > 0) {
+    clauses.push(`后台运行了 ${bgBashCount} 条命令`);
   }
   if (agentCount > 0) {
     clauses.push(
@@ -1008,7 +1037,7 @@ function summarizeUnconfirmedTools(tools: ToolActivity[]): string {
     else if (kind === "glob" || kind === "grep") searchCount++;
     else if (kind === "write") writeCount++;
     else if (kind === "edit" || kind === "multiedit") editCount++;
-    else if (kind === "bash") bashCount++;
+    else if (kind === "bash" || kind === "monitor") bashCount++;
     else if (kind === "task" || kind === "agent" || kind === "subagent")
       agentCount++;
     else otherCount++;

@@ -7,7 +7,7 @@ import {
 } from "react";
 import { ChevronDown, ChevronUp, LoaderCircle } from "lucide-react";
 import type { TranscriptTurn } from "./TurnTranscript";
-import { userMessageContent } from "./annotations";
+import { extractForwardedQuotes, userMessageContent } from "./annotations";
 
 export const TURN_PAGE_SIZE = 12;
 
@@ -17,6 +17,11 @@ export function turnNavigationEntries(turns: TranscriptTurn[]) {
     // and must not acquire a fabricated navigation marker.
     if (turn.user?.type !== "user") return [];
     const content = userMessageContent(turn.user.text);
+    const forwarded = extractForwardedQuotes(
+      content.text,
+      content.references,
+      content.annotations.length > 0,
+    );
     const reply = [...turn.visible]
       .reverse()
       .find((item) => item.type === "assistant");
@@ -24,7 +29,8 @@ export function turnNavigationEntries(turns: TranscriptTurn[]) {
       {
         key: turn.key,
         prompt: excerpt(
-          content.text ||
+          forwarded.text ||
+            forwarded.quotes[0] ||
             content.references.map((reference) => reference.name).join("、"),
           240,
         ),

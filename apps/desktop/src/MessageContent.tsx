@@ -21,7 +21,10 @@ import ReactMarkdown, {
   defaultUrlTransform,
   type ExtraProps,
 } from "react-markdown";
-import remarkGfm from "remark-gfm";
+import {
+  REMARK_GFM_PLUGIN,
+  remarkCjkFriendlyAttention,
+} from "./remarkCjkFriendly";
 import {
   Check,
   Code2,
@@ -1401,7 +1404,13 @@ function MarkdownTableCell({
   );
 }
 
-const ASSISTANT_REMARK_PLUGINS = [remarkGfm, remarkBreakTags];
+const ASSISTANT_REMARK_PLUGINS: ComponentPropsWithoutRef<
+  typeof ReactMarkdown
+>["remarkPlugins"] = [
+  REMARK_GFM_PLUGIN,
+  remarkCjkFriendlyAttention,
+  remarkBreakTags,
+];
 const ASSISTANT_MARKDOWN_COMPONENTS = {
   pre: CodeBlock,
   a: MarkdownLink,
@@ -1448,7 +1457,8 @@ export function UserMessageMarkdown({
   return (
     <ReactMarkdown
       remarkPlugins={[
-        remarkGfm,
+        REMARK_GFM_PLUGIN,
+        remarkCjkFriendlyAttention,
         remarkBreakTags,
         createRemarkUserLinksAndBreaks(source, inlineReferences),
       ]}

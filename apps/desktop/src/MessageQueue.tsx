@@ -24,7 +24,7 @@ import type { Request, QueuedMessage } from "./protocol";
 import { usePollingSnapshot, LIVE_POLL_MS } from "./usePollingSnapshot";
 import { wakeSessionPoll } from "./sessionEquality";
 import { useStatusIssues } from "./statusNotices";
-import { userMessageContent } from "./annotations";
+import { extractForwardedQuotes, userMessageContent } from "./annotations";
 import { Button, IconButton, MenuRow, StatusSignal } from "./ui";
 const initial = {
   entries: [] as QueuedMessage[],
@@ -492,7 +492,15 @@ export function MessageQueue({
       ? feedback.id
       : undefined;
   const nextPreview = entries[0]
-    ? userMessageContent(entries[0].text).text
+    ? (() => {
+        const parsed = userMessageContent(entries[0].text);
+        const forwarded = extractForwardedQuotes(
+          parsed.text,
+          parsed.references,
+          parsed.annotations.length > 0,
+        );
+        return forwarded.text || forwarded.quotes[0] || "";
+      })()
     : "";
   function reorder(
     expected: string[],
@@ -596,7 +604,17 @@ export function MessageQueue({
       {!collapsed && (
         <ol>
           {entries.map((entry, index) => {
-            const content = userMessageContent(entry.text);
+            const parsed = userMessageContent(entry.text);
+            const forwarded = extractForwardedQuotes(
+              parsed.text,
+              parsed.references,
+              parsed.annotations.length > 0,
+            );
+            const content = {
+              ...parsed,
+              text: forwarded.text || forwarded.quotes[0] || "",
+              quotes: forwarded.quotes,
+            };
             const rowPending =
               feedback?.id === entry.request_id && feedback.kind === "pending";
             return (
@@ -742,6 +760,7 @@ export function MessageQueue({
                 )}
                 <span className="message-queue-text" title={content.text}>
                   {content.text}
+                  {content.quotes.length > 0 && <small> · 来自侧边对话</small>}
                   {content.references.length > 0 && (
                     <small> · {content.references.length} 个引用</small>
                   )}

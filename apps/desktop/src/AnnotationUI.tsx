@@ -7,7 +7,14 @@ import {
   type ReactNode,
 } from "react";
 import { createPortal } from "react-dom";
-import { ArrowUp, MessageSquareText, Pencil, Trash2, X } from "lucide-react";
+import {
+  ArrowUp,
+  MessageSquareText,
+  Pencil,
+  Quote,
+  Trash2,
+  X,
+} from "lucide-react";
 import { isHiddenOrInert, Modal } from "./Modal";
 import { MessageContent } from "./MessageContent";
 import {
@@ -16,6 +23,7 @@ import {
   MAX_COMMENT,
   MAX_QUOTE,
   type Annotation,
+  type ForwardedQuoteSource,
 } from "./annotations";
 import "./annotations.css";
 
@@ -508,6 +516,76 @@ export function AnnotationSummary({
                 </li>
               );
             })}
+          </ol>
+        </AnnotationPopover>
+      )}
+    </div>
+  );
+}
+
+export function ForwardedQuoteSummary({
+  quotes,
+  source,
+  active = true,
+}: {
+  quotes: readonly string[];
+  source: ForwardedQuoteSource;
+  active?: boolean;
+}) {
+  const [anchor, setAnchor] = useState<Rect | null>(null);
+  const trigger = useRef<HTMLButtonElement>(null);
+  useEffect(() => {
+    if (!active || !quotes.length) setAnchor(null);
+  }, [active, quotes.length]);
+  const close = () => {
+    setAnchor(null);
+    trigger.current?.focus({ preventScroll: true });
+  };
+  if (!quotes.length) return null;
+  const originLabel = source === "side" ? "来自侧边对话" : "来自主对话";
+  const chipLabel =
+    quotes.length > 1 ? `${originLabel} · ${quotes.length} 条` : originLabel;
+  const dialogLabel =
+    source === "side" ? "来自侧边对话的引用" : "来自主对话的引用";
+  return (
+    <div className="annotation-summary">
+      <div className="annotation-chip">
+        <button
+          type="button"
+          ref={trigger}
+          className="annotation-chip-trigger"
+          aria-expanded={!!anchor}
+          aria-haspopup="dialog"
+          onClick={() => {
+            trigger.current?.focus({ preventScroll: true });
+            setAnchor(trigger.current!.getBoundingClientRect());
+          }}
+        >
+          <Quote size={13} />
+          <span>{chipLabel}</span>
+        </button>
+      </div>
+      {anchor && active && (
+        <AnnotationPopover
+          anchor={anchor}
+          label={dialogLabel}
+          maxWidth={460}
+          gap={8}
+          className="annotation-list-popover"
+          close={close}
+        >
+          <ol className="annotation-list">
+            {quotes.map((quote, index) => (
+              <li key={index}>
+                {quotes.length > 1 && (
+                  <span className="annotation-index">{index + 1}</span>
+                )}
+                <div className="annotation-copy">
+                  <span>{originLabel}：</span>
+                  <blockquote>{quote}</blockquote>
+                </div>
+              </li>
+            ))}
           </ol>
         </AnnotationPopover>
       )}
