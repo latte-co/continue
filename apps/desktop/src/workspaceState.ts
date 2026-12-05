@@ -420,7 +420,14 @@ export function setSideChatDraft(
     tabs: state.tabs.map((tab) =>
       tab.kind === "sideChat" && tab.id === id
         ? draft
-          ? { id: tab.id, kind: "sideChat", draft: true }
+          ? {
+              id: tab.id,
+              kind: "sideChat",
+              draft: true,
+              ...(tab.customTitle && tab.title
+                ? { title: tab.title, customTitle: true }
+                : {}),
+            }
           : { ...tab, draft: false }
         : tab,
     ),

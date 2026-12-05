@@ -7,7 +7,6 @@ import sys,json,time,os,subprocess,threading,pathlib,re
 managed_hook_root = os.environ.get('LATTE_FIXTURE_MANAGED_HOOK_ROOT')
 prediction_process = '--system-prompt' in sys.argv and 'Predict one short' in sys.argv[sys.argv.index('--system-prompt') + 1]
 side_process = '--append-system-prompt' in sys.argv and 'This is a side conversation.' in sys.argv[sys.argv.index('--append-system-prompt') + 1]
-no_persistence = '--no-session-persistence' in sys.argv
 
 def managed_record(file: str, value: dict) -> None:
     if managed_hook_root:
@@ -15,10 +14,10 @@ def managed_record(file: str, value: dict) -> None:
             record.write(json.dumps(value, ensure_ascii=False) + '\n')
 
 def managed_user_prompt(text: str) -> None:
-    managed_record('UserPromptSubmit' if False else 'managed-hook-inputs', {'event': 'UserPromptSubmit', 'prompt': text})
+    managed_record('managed-hook-inputs', {'event': 'UserPromptSubmit', 'prompt': text})
 
 managed_record('claude-invocations', {
-    'kind': 'prediction' if prediction_process else 'probe' if any(a.startswith('--permission-mode=latteWorkPermissionProbe') for a in sys.argv) else 'help' if '--help' in sys.argv else 'version' if '--version' in sys.argv else 'ephemeral' if no_persistence else 'main',
+    'kind': 'prediction' if prediction_process else 'probe' if any(a.startswith('--permission-mode=latteWorkPermissionProbe') for a in sys.argv) else 'help' if '--help' in sys.argv else 'version' if '--version' in sys.argv else 'main',
     'pid': os.getpid(),
 })
 if '--version' in sys.argv:
@@ -75,7 +74,7 @@ store=project_store/(native_id+'.jsonl')
 if '--fork-session' in sys.argv or (resume_id and side_process):
     parent_store=project_store/(resume_id+'.jsonl')
     assert parent_store.is_file()
-    if '--fork-session' in sys.argv and not no_persistence and not store.exists():
+    if '--fork-session' in sys.argv and '--no-session-persistence' not in sys.argv and not store.exists():
         # Real Claude `--fork-session` copies the parent transcript and rewrites
         # `sessionId` on every record (including `ai-title` and `custom-title`).
         store.parent.mkdir(parents=True,exist_ok=True)
@@ -100,7 +99,7 @@ if readonly:
 name=next((arg.split('=',1)[1] for arg in sys.argv if arg.startswith('--name=')),None)
 persisted_ai_title=None
 persisted_custom_title=None
-if not no_persistence and store.is_file():
+if '--no-session-persistence' not in sys.argv and store.is_file():
     for raw_line in store.read_text().splitlines():
         if not raw_line.strip():
             continue
@@ -112,7 +111,7 @@ if not no_persistence and store.is_file():
 if name is None and persisted_custom_title:
     name=persisted_custom_title
 def metadata(value):
-    if no_persistence:
+    if '--no-session-persistence' in sys.argv:
         return
     store.parent.mkdir(parents=True,exist_ok=True)
     with store.open('a') as f:f.write(json.dumps(value)+'\n')
@@ -169,6 +168,8 @@ for line in sys.stdin:
                 sys.exit(1)
             break
         if value['request']['subtype']=='generate_session_title':
+            if side_process:
+                assert value['request'].get('persist') is False
             description=value['request']['description'].split('\n\nAssistant reply:', 1)[0]
             if description.startswith('native-auto-title'):
                 pathlib.Path('fixture-title-context').write_text(value['request']['description'])
@@ -181,21 +182,15 @@ for line in sys.stdin:
                 if description=='native-auto-title-unsupported':
                     emit({'type':'control_response','response':{'subtype':'error','request_id':request['request_id'],'error':'unsupported generate_session_title'}})
                     return
-                if not no_persistence and (name or persisted_ai_title):
-                    # Real Claude CLI short-circuits `generate_session_title` when
-                    # the session already carries an `atis-latch`, `ai-title` or
-                    # `custom-title` (including records inherited on `--fork-session`).
-                    title=name or persisted_ai_title
-                else:
-                    title=(
-                        'Side generated title'
-                        if description == 'native-auto-title-side'
-                        else 'Friendly generated title'
-                        if description.startswith('native-auto-title') and description != 'native-auto-title-empty'
-                        else None
-                    )
-                    if description in ('native-auto-title-credential', 'native-auto-title-side-credential'):
-                        title='Fix '+os.environ['ANTHROPIC_AUTH_TOKEN']
+                title=(
+                    'Side generated title'
+                    if description == 'native-auto-title-side'
+                    else 'Friendly generated title'
+                    if description.startswith('native-auto-title') and description != 'native-auto-title-empty'
+                    else None
+                )
+                if description=='native-auto-title-credential':
+                    title='Fix '+os.environ['ANTHROPIC_AUTH_TOKEN']
                 if title and request['request'].get('persist'):
                     metadata({'type':'ai-title','aiTitle':title,'sessionId':native_id})
                     if description=='native-auto-title-credential':

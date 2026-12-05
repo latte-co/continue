@@ -2127,28 +2127,20 @@ impl Claude {
                         context.reply(reply);
                     }
                     let description = context.description();
-                    if self.side_parent.is_some() {
-                        // `--fork-session` inherits the parent's `atis-latch` /
-                        // `ai-title` / `custom-title`, causing in-process
-                        // `generate_session_title` to return the parent's title.
-                        // Run an isolated ephemeral title request instead.
-                        output.push(Action::GenerateTitle {
-                            native_session_id,
-                            description,
-                            model: self.accounting_model.clone(),
-                            native_provider: None,
-                        });
-                    } else {
-                        self.generating_title_for = Some(native_session_id);
-                        let Action::Write(bytes) = write_action(json!({
-                            "type": "control_request", "request_id": "latte-generate-title",
-                            "request": {"subtype": "generate_session_title", "description": description, "persist": true}
-                        }))?
-                        else {
-                            unreachable!()
-                        };
-                        output.push(Action::MetadataWrite(bytes));
-                    }
+                    // Keep `persist: false` on `--fork-session` side chats so
+                    // title generation stays inside the Turn 1 Claude process
+                    // (pinned to its original Provider) without writing `ai-title`
+                    // metadata to the forked transcript.
+                    let persist = self.side_parent.is_none();
+                    self.generating_title_for = Some(native_session_id);
+                    let Action::Write(bytes) = write_action(json!({
+                        "type": "control_request", "request_id": "latte-generate-title",
+                        "request": {"subtype": "generate_session_title", "description": description, "persist": persist}
+                    }))?
+                    else {
+                        unreachable!()
+                    };
+                    output.push(Action::MetadataWrite(bytes));
                 }
                 output.push(Action::Finished { failed, message });
                 self.last_result = m["result"].as_str().map(str::to_owned);
@@ -2887,189 +2879,6 @@ fn provider_settings(
         json!({"env":{}})
     };
     Ok(settings)
-}
-
-pub(crate) fn start_side_title(
-    session_id: &str,
-    binary: &str,
-    cwd: &str,
-    config: &LaunchConfig,
-    description: &str,
-) -> Result<super::codex_jobs::JobHandle<String>> {
-    let (binary, cwd, config, description) = (
-        binary.to_owned(),
-        cwd.to_owned(),
-        config.clone(),
-        description.to_owned(),
-    );
-    super::codex_jobs::registry().start(
-        super::codex_jobs::JobScope::session(session_id),
-        super::codex_jobs::JobKind::Title,
-        move |owner| {
-            Box::pin(
-                async move { run_side_title(owner, &binary, &cwd, &config, &description).await },
-            )
-        },
-    )
-}
-
-async fn run_side_title(
-    owner: &mut super::codex_jobs::ChildOwner,
-    binary: &str,
-    cwd: &str,
-    config: &LaunchConfig,
-    description: &str,
-) -> Result<String> {
-    use futures_util::StreamExt;
-    use tokio::io::AsyncWriteExt;
-    use tokio_util::codec::{FramedRead, LinesCodec};
-
-    let mut command = crate::agent_environment::command(binary);
-    command.envs(&config.environment.0);
-    command.args([
-        "-p",
-        "--no-session-persistence",
-        "--permission-mode=plan",
-        "--safe-mode",
-        "--strict-mcp-config",
-        "--no-chrome",
-        "--tools",
-        "Read,Glob,Grep,Skill",
-        "--input-format",
-        "stream-json",
-        "--output-format",
-        "stream-json",
-        "--verbose",
-    ]);
-    command
-        .current_dir(cwd)
-        .env_remove("CLAUDECODE")
-        .env("CLAUDE_CODE_SDK_READS_SESSION_STATE", "1");
-    if let Some(level) = config.effort {
-        command.env("CLAUDE_CODE_EFFORT_LEVEL", level.as_str());
-        command.arg(format!("--effort={}", level.as_str()));
-    }
-    let mut settings = provider_settings(&mut command, config, false)?;
-    if let Some(level) = config.effort {
-        settings["env"]["CLAUDE_CODE_EFFORT_LEVEL"] = json!(level.as_str());
-    }
-    settings["disableAllHooks"] = json!(true);
-    let mut settings_file = tempfile::Builder::new()
-        .prefix("claude-side-title-")
-        .suffix(".json")
-        .tempfile_in(&config.settings_dir)?;
-    settings_file.write_all(&serde_json::to_vec(&settings)?)?;
-    settings_file.flush()?;
-    command.arg("--settings").arg(settings_file.path());
-    command
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null());
-    let child = owner.spawn(command)?;
-    let _settings_file = settings_file;
-    let mut stdin = child.stdin.take().context("Claude 标题 stdin 缺失")?;
-    let mut stdout = FramedRead::new(
-        child.stdout.take().context("Claude 标题 stdout 缺失")?,
-        LinesCodec::new_with_max_length(256 * 1024),
-    );
-    let mut total_bytes = 0usize;
-    let mut total_messages = 0usize;
-
-    let send_frame = async |input: &mut tokio::process::ChildStdin, value: Value| -> Result<()> {
-        let mut bytes = serde_json::to_vec(&value)?;
-        bytes.push(b'\n');
-        input.write_all(&bytes).await?;
-        input.flush().await?;
-        Ok(())
-    };
-    let next_frame = async |output: &mut FramedRead<tokio::process::ChildStdout, LinesCodec>,
-                            bytes: &mut usize,
-                            messages: &mut usize|
-           -> Result<Value> {
-        let line = output.next().await.context("Claude 标题请求提前结束")??;
-        *bytes += line.len();
-        *messages += 1;
-        if *bytes > 1024 * 1024 || *messages > 512 {
-            bail!("Claude 标题响应超出限制");
-        }
-        let message: Value = serde_json::from_str(&line)?;
-        if message["type"] == "control_request" {
-            bail!("Claude 标题请求不能执行工具或请求交互");
-        }
-        Ok(message)
-    };
-
-    send_frame(
-        &mut stdin,
-        json!({
-            "type": "control_request",
-            "request_id": "latte-init",
-            "request": {"subtype": "initialize"}
-        }),
-    )
-    .await?;
-    loop {
-        let message = next_frame(&mut stdout, &mut total_bytes, &mut total_messages).await?;
-        if message["type"] == "control_response"
-            && message["response"]["request_id"] == "latte-init"
-        {
-            if message["response"]["subtype"] != "success" {
-                bail!(
-                    "Claude 标题初始化失败：{}",
-                    bounded_field(&message["response"], "error", 300)
-                        .unwrap_or_else(|| "初始化被拒绝".into())
-                );
-            }
-            break;
-        }
-    }
-
-    send_frame(
-        &mut stdin,
-        json!({
-            "type": "control_request",
-            "request_id": "latte-generate-title",
-            "request": {
-                "subtype": "generate_session_title",
-                "description": description,
-                "persist": false
-            }
-        }),
-    )
-    .await?;
-    loop {
-        let message = next_frame(&mut stdout, &mut total_bytes, &mut total_messages).await?;
-        if message["type"] == "control_response"
-            && message["response"]["request_id"] == "latte-generate-title"
-        {
-            let _ = send_frame(
-                &mut stdin,
-                json!({
-                    "type": "control_request",
-                    "request_id": "latte-end-session",
-                    "request": {"subtype": "end_session", "reason": "client_quit"}
-                }),
-            )
-            .await;
-            if message["response"]["subtype"] != "success" {
-                bail!(
-                    "{}",
-                    bounded_field(&message["response"], "error", 300)
-                        .unwrap_or_else(|| "当前 Agent 不支持此操作".into())
-                );
-            }
-            let title = message["response"]["response"]["title"]
-                .as_str()
-                .map(str::trim)
-                .filter(|title| {
-                    !title.is_empty()
-                        && title.chars().count() <= 200
-                        && !title.chars().any(char::is_control)
-                })
-                .context("未返回有效标题")?;
-            return Ok(title.to_owned());
-        }
-    }
 }
 
 #[cfg(test)]
@@ -5968,24 +5777,56 @@ mod tests {
         assert!(
             !completed
                 .iter()
-                .any(|action| matches!(action, Action::MetadataWrite(_))),
-            "side chats must not use in-process generate_session_title"
+                .any(|action| matches!(action, Action::GenerateTitle { .. })),
+            "Claude side chats must keep title generation in-process on the Turn 1 Provider"
         );
-        let generated = completed.iter().find_map(|action| match action {
-            Action::GenerateTitle {
-                native_session_id,
-                description,
-                ..
-            } => Some((native_session_id.as_str(), description.as_str())),
-            _ => None,
-        });
+        let metadata_request = completed
+            .iter()
+            .find_map(|action| match action {
+                Action::MetadataWrite(bytes) => {
+                    Some(serde_json::from_slice::<Value>(bytes).unwrap())
+                }
+                _ => None,
+            })
+            .expect("in-process generate_session_title MetadataWrite");
         assert_eq!(
-            generated,
-            Some((
-                child_id.as_str(),
-                "分析侧边对话第一轮问题\n\nAssistant reply:\n第一轮侧聊结论"
-            ))
+            metadata_request,
+            json!({
+                "type": "control_request",
+                "request_id": "latte-generate-title",
+                "request": {
+                    "subtype": "generate_session_title",
+                    "description": "分析侧边对话第一轮问题\n\nAssistant reply:\n第一轮侧聊结论",
+                    "persist": false
+                }
+            })
         );
+        assert_eq!(
+            side.generating_title_for.as_deref(),
+            Some(child_id.as_str())
+        );
+
+        let generated = side
+            .advance(Input::Message(
+                &json!({
+                    "type": "control_response",
+                    "response": {
+                        "subtype": "success",
+                        "request_id": "latte-generate-title",
+                        "response": {
+                            "title": "第一轮侧聊自动标题"
+                        }
+                    }
+                })
+                .to_string(),
+            ))
+            .unwrap();
+        assert!(matches!(
+            generated.as_slice(),
+            [Action::GeneratedTitle { native_session_id, title }]
+                if native_session_id == &child_id && title == "第一轮侧聊自动标题"
+        ));
+        assert!(side.generating_title_for.is_none());
 
         // Explicit host rename on the live side chat remains authoritative.
         let _ = side

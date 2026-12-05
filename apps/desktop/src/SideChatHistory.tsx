@@ -18,7 +18,8 @@ export function settledSideChatTitle(
   hasCompletedTurn = false,
 ): string | undefined {
   const title = session.title?.trim();
-  if (!title || title === "侧边聊天") return undefined;
+  if (!title || (title === "侧边聊天" && !session.custom_title))
+    return undefined;
   if (
     session.custom_title ||
     session.title_requested ||

@@ -1808,20 +1808,15 @@ impl Process {
                 let path = self.path.clone();
                 let mut config = self.config.clone();
                 config.model = model;
-                let job = match session.agent.as_str() {
-                    "claude" => {
-                        agents::claude::start_side_title(&id, &binary, &path, &config, &description)
-                    }
-                    _ => agents::codex_title::start_generate(
-                        &session.agent,
-                        &id,
-                        &binary,
-                        &path,
-                        &config,
-                        &description,
-                        native_provider.as_ref(),
-                    ),
-                };
+                let job = agents::codex_title::start_generate(
+                    &session.agent,
+                    &id,
+                    &binary,
+                    &path,
+                    &config,
+                    &description,
+                    native_provider.as_ref(),
+                );
                 self.title_job = Some(tokio::spawn(async move {
                     let result = match job {
                         Ok(job) => job.wait().await,

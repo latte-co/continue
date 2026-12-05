@@ -2,10 +2,15 @@ import type { Session } from "./protocol";
 import { setSideChatTitle, workspaceKey } from "./workspaceState";
 
 type Listener = (hostId: string, parentId: string, session: Session) => void;
+type RenameFence = {
+  version: number;
+  session: Session;
+};
 
 const listeners = new Set<Listener>();
-const latestSessions = new Map<string, Session>();
-const MAX_LATEST_SESSIONS = 128;
+const renameFences = new Map<string, RenameFence>();
+const MAX_RENAME_FENCES = 128;
+let nextRenameVersion = 0;
 
 function sessionSyncKey(hostId: string, parentId: string, sideId: string) {
   return JSON.stringify([hostId, parentId, sideId]);
@@ -17,12 +22,13 @@ export function publishSideChatSession(
   session: Session,
 ) {
   const key = sessionSyncKey(hostId, parentId, session.id);
-  latestSessions.delete(key);
-  latestSessions.set(key, session);
-  while (latestSessions.size > MAX_LATEST_SESSIONS) {
-    const oldest = latestSessions.keys().next().value;
+  nextRenameVersion += 1;
+  renameFences.delete(key);
+  renameFences.set(key, { version: nextRenameVersion, session });
+  while (renameFences.size > MAX_RENAME_FENCES) {
+    const oldest = renameFences.keys().next().value;
     if (oldest === undefined) break;
-    latestSessions.delete(oldest);
+    renameFences.delete(oldest);
   }
   setSideChatTitle(
     workspaceKey(parentId),
@@ -35,12 +41,12 @@ export function publishSideChatSession(
   }
 }
 
-export function readPublishedSideChatSession(
+export function sideChatRenameState(
   hostId: string,
   parentId: string,
   sideId: string,
-): Session | undefined {
-  return latestSessions.get(sessionSyncKey(hostId, parentId, sideId));
+): RenameFence | undefined {
+  return renameFences.get(sessionSyncKey(hostId, parentId, sideId));
 }
 
 export function subscribeSideChatSession(listener: Listener): () => void {

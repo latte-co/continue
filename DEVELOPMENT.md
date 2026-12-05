@@ -2205,9 +2205,12 @@ their first turn (stripping inherited parent quotes and attachment/annotation
 manifests) without adopting copied parent `.jsonl` title records or startup
 `session_title_changed` frames, and retain bounded in-memory transcript and
 reading-position state per App run (invalidated when the host daemon identity
-changes). Claude Code and Traex side chats run supervised ephemeral title jobs
-over only the side chat's first turn so native fork transcripts cannot leak or
-short-circuit to the parent's title. Users can also manually rename an open
+changes). Claude Code side chats run non-persistent `generate_session_title`
+in-process on the live first-turn session (keeping its original Provider pinned
+without spawning an auxiliary process), while Codex and Traex side chats run
+`NativeProvider`-verified ephemeral structured title jobs over only the side
+chat's first turn so native fork transcripts never leak or inherit the parent's
+title. Users can also manually rename an open
 side-chat tab (draft, running, or reopened from `SideChatHistory`) via the
 workspace header `...` actions menu; `SideChatHistory` rows remain click-to-open
 only, closed Codex and Traex side chats persist manual names in Latte's
