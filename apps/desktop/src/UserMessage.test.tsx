@@ -251,3 +251,48 @@ it("renders @ file and directory references inline inside the user message bubbl
       ?.querySelectorAll(".user-inline-reference"),
   ).toHaveLength(1);
 });
+
+it("collapses forwarded quotes from side chat and main chat into an annotation-style origin chip", async () => {
+  const longQuote =
+    "上轮的同一行冒号反例已修复；还剩 1 个 Must fix。\n\n准入建议: Request changes。";
+  const mainMessage = `${longQuote
+    .split("\n")
+    .map((line) => `> ${line}`)
+    .join("\n")}\n\n继续修复`;
+
+  const mainView = render(
+    <UserMessage text={mainMessage} at={1} quoteSource="side" />,
+  );
+  expect(mainView.container.querySelector(".user-message")?.textContent).toBe(
+    "继续修复",
+  );
+  expect(mainView.container.querySelector("blockquote")).toBeNull();
+
+  const sideChip = screen.getByRole("button", { name: "来自侧边对话" });
+  fireEvent.click(sideChip);
+  const sideDialog = await screen.findByRole("dialog", {
+    name: "来自侧边对话的引用",
+  });
+  expect(sideDialog.textContent).toContain("上轮的同一行冒号反例已修复");
+  fireEvent.keyDown(sideDialog, { key: "Escape" });
+  expect(
+    screen.queryByRole("dialog", { name: "来自侧边对话的引用" }),
+  ).toBeNull();
+  cleanup();
+
+  const sideMessage =
+    "> 第一处主对话上下文\n\n> 第二处主对话上下文\n\n为什么这里会触发超时？";
+  const sideView = render(
+    <UserMessage text={sideMessage} at={2} quoteSource="main" />,
+  );
+  expect(sideView.container.querySelector(".user-message")?.textContent).toBe(
+    "为什么这里会触发超时？",
+  );
+  const mainChip = screen.getByRole("button", { name: "来自主对话 · 2 条" });
+  fireEvent.click(mainChip);
+  const mainDialog = await screen.findByRole("dialog", {
+    name: "来自主对话的引用",
+  });
+  expect(mainDialog.textContent).toContain("第一处主对话上下文");
+  expect(mainDialog.textContent).toContain("第二处主对话上下文");
+});

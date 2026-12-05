@@ -2,6 +2,7 @@ import { ImageGallery } from "./ImageGallery";
 import { Select } from "./Select";
 import {
   annotationError,
+  extractForwardedQuotes,
   userMessageContent,
   type Annotation,
 } from "./annotations";
@@ -351,7 +352,30 @@ export function Conversation({
     connected &&
     (liveSessionState === "opening" || liveSessionState === "restoring");
   const [away, setAway] = useState(false);
-  const turns = useMemo(() => turnTranscript(events), [events]);
+  const liveTurnTasks = useMemo(
+    () =>
+      connected &&
+      session &&
+      session.status !== "stopped" &&
+      session.status !== "unknown" &&
+      !subagents?.error
+        ? {
+            tasks: subagents?.tasks,
+            backgroundTasks: subagents?.backgroundTasks,
+          }
+        : undefined,
+    [
+      connected,
+      session,
+      subagents?.error,
+      subagents?.tasks,
+      subagents?.backgroundTasks,
+    ],
+  );
+  const turns = useMemo(
+    () => turnTranscript(events, liveTurnTasks),
+    [events, liveTurnTasks],
+  );
   const latestTurnRequestId = useMemo(() => latestRequestId(events), [events]);
   const { dispatchedReceipts, latestEventSeq } = useMemo(() => {
     const receipts = new Map<
@@ -971,6 +995,7 @@ export function Conversation({
                           sessionId={session?.id}
                           connected={connected}
                           active={!settingsOpen && !preparingHistory}
+                          quoteSource="side"
                         />
                       ) : item.type === "assistant" ? (
                         <AnnotatedMessage
@@ -1166,6 +1191,14 @@ export function Conversation({
                                   key={item.key}
                                   message={v.message}
                                   action={recoveryAction}
+                                  duration={
+                                    turn.durationCompact &&
+                                    turn.durationCompact !== "0s"
+                                      ? turn.durationCompact
+                                      : undefined
+                                  }
+                                  stepCount={turn.stepCount}
+                                  usage={turn.usage}
                                 />
                               );
                             }
@@ -1229,15 +1262,17 @@ export function Conversation({
         )}
       </div>
       <div className="composer-wrap">
-        {session && (
-          <ComposerTaskDrawer
-            dock={taskDock}
-            onOpenSubagents={openSubagents}
-            onOpenSubagent={openSubagent}
-          />
-        )}
         <div className="composer-context">
-          {session && <ComposerTaskTriggers dock={taskDock} />}
+          {session && (
+            <>
+              <ComposerTaskTriggers dock={taskDock} />
+              <ComposerTaskDrawer
+                dock={taskDock}
+                onOpenSubagents={openSubagents}
+                onOpenSubagent={openSubagent}
+              />
+            </>
+          )}
           {!connected && (connecting || !connectionError) && text.trim() && (
             <WorkingStatus label="正在准备…" animated />
           )}
@@ -1392,7 +1427,22 @@ export function Conversation({
           }
           onEdit={(entry) => {
             const current = drafts.get(draftKey);
-            const restored = userMessageContent(entry.text);
+            const rawRestored = userMessageContent(entry.text);
+            const forwarded = extractForwardedQuotes(
+              rawRestored.text,
+              rawRestored.references,
+              rawRestored.annotations.length > 0,
+            );
+            const restoredText =
+              forwarded.quotes.length > 0 &&
+              forwarded.text === "请结合以上侧边聊天内容继续。"
+                ? ""
+                : forwarded.text;
+            const restored = {
+              ...rawRestored,
+              text: restoredText,
+              references: forwarded.references,
+            };
             const scope = composerReferenceScope(
               hostId,
               projectId,
@@ -1433,8 +1483,14 @@ export function Conversation({
                 id: crypto.randomUUID(),
               })),
             ];
+            const combinedQuotes = [
+              ...(current.quotes ?? []),
+              ...forwarded.quotes,
+            ];
             const canRestore =
-              combined.length <= 20 && !annotationError(combinedAnnotations);
+              combined.length <= 20 &&
+              combinedQuotes.length <= 20 &&
+              !annotationError(combinedAnnotations);
             drafts.update(draftKey, {
               text: [current.text, canRestore ? restored.text : entry.text]
                 .filter(Boolean)
@@ -1446,6 +1502,10 @@ export function Conversation({
               annotations: canRestore
                 ? combinedAnnotations
                 : current.annotations,
+              quotes:
+                canRestore && combinedQuotes.length > 0
+                  ? combinedQuotes
+                  : current.quotes,
             });
             if (editingScope.current === draftKey)
               setComposerFocus((v) => v + 1);

@@ -6,6 +6,7 @@ import {
   annotationMessage,
   annotationPrompt,
   annotationRange,
+  extractForwardedQuotes,
   selectedAnnotation,
   userMessageContent,
   type Annotation,
@@ -152,4 +153,73 @@ it("rejects collapsed, cross-message, UI controls and oversized selections", () 
   range.selectNodeContents(root);
   selection.addRange(range);
   expect(selectedAnnotation(root, 1)).toBeNull();
+});
+
+it("extracts multi-paragraph and multi-item cross-conversation quotes while realigning inline @ offsets and preserving standalone quotes", () => {
+  const multiParagraphQuote = [
+    "上轮的同一行冒号反例已修复；还剩 1 个 Must fix。",
+    "",
+    "上期：",
+    "沿用 BOD-DISC-2026Q3-OK 发布。",
+    "",
+    "准入建议: Request changes，仅针对上述本地补丁。",
+  ].join("\n");
+  const serialized = `${multiParagraphQuote
+    .split("\n")
+    .map((line) => `> ${line}`)
+    .join("\n")}\n\n继续修复`;
+
+  expect(extractForwardedQuotes(serialized)).toEqual({
+    text: "继续修复",
+    quotes: [multiParagraphQuote],
+    references: [],
+  });
+
+  // Multiple forwarded quotes + inline @file offset adjustment
+  const withRefs = extractForwardedQuotes(
+    "> 第一段\n\n> 第二段\n\n请检查  逻辑",
+    [
+      {
+        name: "app.ts",
+        path: "src/app.ts",
+        directory: false,
+        inlineOffset: "> 第一段\n\n> 第二段\n\n请检查 ".length,
+      },
+    ],
+  );
+  expect(withRefs).toEqual({
+    text: "请检查  逻辑",
+    quotes: ["第一段", "第二段"],
+    references: [
+      {
+        name: "app.ts",
+        path: "src/app.ts",
+        directory: false,
+        inlineOffset: "请检查 ".length,
+      },
+    ],
+  });
+
+  // Leading /skill with trailing quote block
+  expect(
+    extractForwardedQuotes(
+      "/review-code-changes 评审下\n\n> MR 编号与链接：!3",
+    ),
+  ).toEqual({
+    text: "/review-code-changes 评审下",
+    quotes: ["MR 编号与链接：!3"],
+    references: [],
+  });
+
+  // Standalone or mid-message user-typed blockquotes stay untouched
+  expect(extractForwardedQuotes("> 用户自己单独输入的引用")).toEqual({
+    text: "> 用户自己单独输入的引用",
+    quotes: [],
+    references: [],
+  });
+  expect(extractForwardedQuotes("前文说明：\n\n> 中间引用段落")).toEqual({
+    text: "前文说明：\n\n> 中间引用段落",
+    quotes: [],
+    references: [],
+  });
 });

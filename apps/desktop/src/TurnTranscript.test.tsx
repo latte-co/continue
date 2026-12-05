@@ -5,6 +5,7 @@ import type { Event, EventKind, Status } from "./protocol";
 import {
   TurnTranscript,
   turnTranscript,
+  formatCompactDuration,
   formatElapsed,
 } from "./TurnTranscript";
 import { MessageContent } from "./MessageContent";
@@ -446,7 +447,7 @@ it("folds commentary and tools together on completion while retaining the final 
       )}
     </TurnTranscript>,
   );
-  const details = screen.getByText("用时 0秒").closest("details")!;
+  const details = screen.getByText("探索 1 处").closest("details")!;
   expect(details.open).toBe(false);
   expect(screen.queryByText("progress")).toBeNull();
   expect(details.contains(screen.getByText("final"))).toBe(false);
@@ -485,7 +486,7 @@ it("moves streamed commentary into one collapsed process only after completion",
   );
   expect(screen.queryByText("progress")).toBeNull();
   expect(screen.getByText("final").closest("details")).toBeNull();
-  expect(screen.getByText("用时 0秒").closest("details")!.open).toBe(false);
+  expect(screen.getByText("探索 1 处").closest("details")!.open).toBe(false);
 });
 it.each(["completion", "session"])(
   "preserves expansion across a %s refresh and scopes it to the conversation",
@@ -508,7 +509,7 @@ it.each(["completion", "session"])(
       </TurnTranscript>
     );
     const view = render(content(rows));
-    const details = screen.getByText("用时 0秒").closest("details")!;
+    const details = screen.getByText("探索 1 处").closest("details")!;
     details.open = true;
     fireEvent(details, new window.Event("toggle"));
     view.rerender(content([...rows]));
@@ -527,7 +528,7 @@ it.each(["completion", "session"])(
             },
           ];
     view.rerender(content(next));
-    expect(screen.getByText("用时 0秒").closest("details")!.open).toBe(
+    expect(screen.getByText("探索 1 处").closest("details")!.open).toBe(
       change === "completion",
     );
     if (change === "completion")
@@ -587,6 +588,9 @@ it("hides model metadata, preserves other notices and copies only the final answ
   expect(screen.getAllByRole("button", { name: "复制回复" })).toHaveLength(1);
   expect(screen.getByRole("button", { name: "复制回复" }).textContent).toBe("");
   expect(formatElapsed(285000)).toBe("用时 4分 45秒");
+  expect(formatCompactDuration(86000)).toBe("1m 26s");
+  expect(formatCompactDuration(788000)).toBe("13m 08s");
+  expect(formatCompactDuration(3840000)).toBe("1h 04m");
   expect(formatElapsed(-1)).toBe("执行过程");
 });
 it("keeps copy for a completed direct answer without a process", () => {
@@ -671,7 +675,7 @@ it("summarizes confirmed stops, folds tools but preserves prose and rejected app
   );
   rows.at(-1)!.at = 13000;
   const turn = turnTranscript(rows)[0];
-  expect(turn.elapsed).toBe("已停止 · 用时 13秒");
+  expect(turn.elapsed).toBe("已停止 · 13s");
   expect(turn.finalKey).toBeUndefined();
   expect(turn.process.map((i) => i.type)).toEqual(["tool"]);
   expect(
@@ -696,9 +700,18 @@ it("summarizes confirmed stops, folds tools but preserves prose and rejected app
       )}
     </TurnTranscript>,
   );
-  expect(screen.getByText("已停止 · 用时 13秒").closest("details")!.open).toBe(
-    false,
-  );
+  const stoppedDetails = screen.getByText("探索 1 处").closest("details")!;
+  expect(stoppedDetails.open).toBe(false);
+  expect(
+    stoppedDetails.querySelector("svg.turn-process-icon--warning"),
+  ).not.toBeNull();
+  expect(stoppedDetails.querySelector("svg.ui-terminal-prompt")).toBeNull();
+  expect(
+    stoppedDetails.querySelector(".turn-process-duration")?.textContent,
+  ).toBe("13s");
+  expect(
+    stoppedDetails.querySelector(".activity-status.warning")?.textContent,
+  ).toBe("已停止");
   expect(screen.getByText("已有输出").closest("details")).toBeNull();
 });
 it("shows only a non-expandable stopped summary when stopped immediately", () => {
@@ -749,4 +762,266 @@ it("preserves stopped prose order around multiple folded tool segments and shows
     parts[1].compareDocumentPosition(last) & Node.DOCUMENT_POSITION_FOLLOWING,
   ).toBeTruthy();
   expect(screen.getAllByText("已停止")).toHaveLength(1);
+  expect(
+    view.container.querySelector(".turn-stop-summary")?.textContent,
+  ).toContain("共 2 步");
+});
+
+it("includes failed step count in stopped or completed semantic process summary", () => {
+  const rows: Event[] = [
+    { seq: 0, session_id: "s", at: 1000, event: user("build") },
+    {
+      seq: 1,
+      session_id: "s",
+      at: 2000,
+      event: {
+        kind: "tool",
+        id: "e1",
+        name: "Edit",
+        input: {
+          file_path: "x.ts",
+          old_string: "old",
+          new_string: "new1\nnew2",
+        },
+      },
+    },
+    {
+      seq: 2,
+      session_id: "s",
+      at: 3000,
+      event: { kind: "tool_result", id: "e1", content: "ok", is_error: false },
+    },
+    {
+      seq: 3,
+      session_id: "s",
+      at: 4000,
+      event: {
+        kind: "tool",
+        id: "b1",
+        name: "Bash",
+        input: { command: "npm test" },
+      },
+    },
+    {
+      seq: 4,
+      session_id: "s",
+      at: 5000,
+      event: {
+        kind: "tool_result",
+        id: "b1",
+        content: "exit 1",
+        is_error: true,
+      },
+    },
+    { seq: 5, session_id: "s", at: 1732000, event: state("stopped") },
+  ];
+
+  const { container } = render(
+    <TurnTranscript events={rows}>{() => <p>step</p>}</TurnTranscript>,
+  );
+  const summary = container.querySelector(".turn-process > summary")!;
+  expect(summary.querySelector(".turn-process-narrative")?.textContent).toBe(
+    "编辑 1 个文件 · 1 项失败",
+  );
+  expect(summary.querySelector(".ui-diff-stat-add")?.textContent).toBe("+2");
+  expect(summary.querySelector(".ui-diff-stat-del")?.textContent).toBe("-1");
+  expect(summary.querySelector(".turn-process-duration")?.textContent).toBe(
+    "28m 51s",
+  );
+  expect(summary.querySelector(".activity-status.warning")?.textContent).toBe(
+    "已停止",
+  );
+});
+
+it("reconciles launch-receipt background calls and appends active subagent/earlier background tasks into the unfolded tool group", () => {
+  const rows = events(
+    user("run suite"),
+    {
+      kind: "tool",
+      id: "main-bg-1",
+      name: "Bash",
+      input: {
+        description: "Main background build",
+        command: "make build",
+        run_in_background: true,
+      },
+    },
+    {
+      kind: "tool_result",
+      id: "main-bg-1",
+      content: "Command running in background with ID: bg-1",
+      is_error: false,
+    },
+    {
+      kind: "tool",
+      id: "sub-1",
+      name: "Agent",
+      input: { description: "Replay etcd", run_in_background: true },
+    },
+    {
+      kind: "tool_result",
+      id: "sub-1",
+      content: "Async agent launched",
+      is_error: false,
+    },
+    state("running"),
+  );
+
+  const turns = turnTranscript(rows, {
+    tasks: [
+      {
+        id: "agent-1",
+        native_id: "agent-1",
+        tool_use_id: "sub-1",
+        title: "Replay etcd",
+        agent_type: "general-purpose",
+        status: "running",
+        summary: null,
+        last_tool: "Bash",
+        started_at: 1000,
+        updated_at: 2000,
+      },
+    ],
+    backgroundTasks: [
+      {
+        id: "bg-1",
+        native_id: "bg-1",
+        tool_use_id: "main-bg-1",
+        title: "Main background build",
+        command: "make build",
+        status: "running",
+        summary: null,
+        started_at: 1000,
+        updated_at: 2000,
+      },
+      {
+        id: "bg-sub-2",
+        native_id: "bg-sub-2",
+        tool_use_id: "child-bash-99",
+        title: "Run perf_stall 4 times",
+        command: "python3 run_perf_stall.py",
+        status: "running",
+        summary: null,
+        started_at: 1500,
+        updated_at: 2500,
+      },
+    ],
+  });
+
+  expect(turns).toHaveLength(1);
+  expect(turns[0].visible).toHaveLength(1);
+  const group = turns[0].visible[0];
+  expect(group.type).toBe("tools");
+  if (group.type === "tools") {
+    expect(group.tools).toHaveLength(3);
+    expect(group.tools.map((t) => [t.name, t.background, t.status])).toEqual([
+      ["Bash", true, "pending"],
+      ["Agent", true, "pending"],
+      ["Bash", true, "pending"],
+    ]);
+  }
+});
+
+it("renders semantic >_ process summary with action counts, diff stats, compact duration, and usage tooltip", () => {
+  const rows: Event[] = [
+    { seq: 0, session_id: "s", at: 1000, event: user("fix bug") },
+    {
+      seq: 1,
+      session_id: "s",
+      at: 2000,
+      event: {
+        kind: "tool",
+        id: "r1",
+        name: "Read",
+        input: { file_path: "a.ts" },
+      },
+    },
+    {
+      seq: 2,
+      session_id: "s",
+      at: 3000,
+      event: { kind: "tool_result", id: "r1", content: "ok", is_error: false },
+    },
+    {
+      seq: 3,
+      session_id: "s",
+      at: 4000,
+      event: {
+        kind: "tool",
+        id: "e1",
+        name: "Edit",
+        input: { file_path: "a.ts", old_string: "a\nb", new_string: "a\nc\nd" },
+      },
+    },
+    {
+      seq: 4,
+      session_id: "s",
+      at: 5000,
+      event: {
+        kind: "tool_result",
+        id: "e1",
+        content: "edited",
+        is_error: false,
+      },
+    },
+    {
+      seq: 5,
+      session_id: "s",
+      at: 6000,
+      event: {
+        kind: "tool",
+        id: "b1",
+        name: "Bash",
+        input: { command: "npm test" },
+      },
+    },
+    {
+      seq: 6,
+      session_id: "s",
+      at: 7000,
+      event: {
+        kind: "tool_result",
+        id: "b1",
+        content: "pass",
+        is_error: false,
+      },
+    },
+    {
+      seq: 7,
+      session_id: "s",
+      at: 8000,
+      event: {
+        kind: "usage",
+        context: null,
+        totals: {
+          input_tokens: 500,
+          cache_read_tokens: 1000,
+          cache_write_tokens: 0,
+          output_tokens: 2140,
+          model_time_ms: 4000,
+          steps: 3,
+        },
+      },
+    },
+    { seq: 8, session_id: "s", at: 9000, event: text("Fixed and verified.") },
+    { seq: 9, session_id: "s", at: 87000, event: state("completed") },
+  ];
+
+  const { container } = render(
+    <TurnTranscript events={rows}>
+      {(item) => (item.type === "assistant" ? <p>{item.text}</p> : <p>step</p>)}
+    </TurnTranscript>,
+  );
+  const summary = container.querySelector(".turn-process > summary")!;
+  expect(summary.querySelector("svg.ui-terminal-prompt")).not.toBeNull();
+  expect(summary.querySelector(".turn-process-narrative")?.textContent).toBe(
+    "探索 1 处 · 编辑 1 个文件 · 运行 1 条命令",
+  );
+  expect(summary.querySelector(".ui-diff-stat-add")?.textContent).toBe("+2");
+  expect(summary.querySelector(".ui-diff-stat-del")?.textContent).toBe("-1");
+  expect(summary.querySelector(".turn-process-duration")?.textContent).toBe(
+    "1m 26s",
+  );
+  expect(summary.getAttribute("title")).toContain("共 3 步");
+  expect(summary.getAttribute("title")).toContain("2,140 tokens");
 });
