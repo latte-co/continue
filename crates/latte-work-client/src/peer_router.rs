@@ -68,13 +68,14 @@ fn resolve_target<'a>(
     }
 }
 
+/// Bound only mutex contention before entering `Client::request`; cancelling an
+/// in-flight framed exchange would leave an unread response frame and permanently
+/// mark a shared `Client` transport broken.
 async fn host_rpc(client: &Arc<Mutex<Client>>, request: Request) -> Result<Response, String> {
-    tokio::time::timeout(Duration::from_secs(6), async {
-        let mut guard = client.lock().await;
-        guard.request(request).await.map_err(|e| format!("{e:#}"))
-    })
-    .await
-    .map_err(|_| "目标主机读取超时".to_owned())?
+    let mut guard = tokio::time::timeout(Duration::from_secs(6), client.lock())
+        .await
+        .map_err(|_| "目标主机连接繁忙，请稍后重试".to_owned())?;
+    guard.request(request).await.map_err(|e| format!("{e:#}"))
 }
 
 /// Execute a 1-hop read-only peer query across registered host connections.
@@ -574,22 +575,20 @@ pub async fn execute_query(
             } else {
                 Some(TurnProvider::Cli)
             };
-            let rpc_result = tokio::time::timeout(Duration::from_secs(15), async {
-                let mut guard = client.lock().await;
-                guard
-                    .request(Request::DeliverPeerSessionMessage {
-                        session_id,
-                        request_id,
-                        caller,
-                        text,
-                        provider,
-                    })
-                    .await
-                    .map_err(|e| format!("{e:#}"))
-            })
-            .await
-            .map_err(|_| "目标主机消息投递超时".to_owned())
-            .and_then(|res| res);
+            let rpc_result =
+                match tokio::time::timeout(Duration::from_secs(10), client.lock()).await {
+                    Ok(mut guard) => guard
+                        .request(Request::DeliverPeerSessionMessage {
+                            session_id,
+                            request_id,
+                            caller,
+                            text,
+                            provider,
+                        })
+                        .await
+                        .map_err(|e| format!("{e:#}")),
+                    Err(_) => Err("目标主机连接繁忙，请稍后重试".to_owned()),
+                };
             match rpc_result {
                 Ok(Response::PeerSessionDelivered { mut outcome }) => {
                     outcome.target_host_id.clone_from(&desc.host_id);

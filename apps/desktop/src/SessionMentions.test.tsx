@@ -10,8 +10,10 @@ import {
 } from "@testing-library/react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { Composer } from "./Composer";
-import { SessionMentionsProvider } from "./SessionMentions";
+import { SessionMentionsProvider, useSessionMentions } from "./SessionMentions";
+import type { Request } from "./protocol";
 import { UserMessage } from "./UserMessage";
+import type { ComposerReference } from "./pasteAttachments";
 import { referenceMessage, referencePrompt } from "./referenceMessage";
 import type { Workbench } from "./useWorkbench";
 
@@ -464,4 +466,71 @@ it("renders leading offset-0 session references cleanly inside sent UserMessage 
   expect(bubble.textContent).toContain("RA2 RTS 游戏Task");
   expect(bubble.textContent).toContain("这会对话在做什么");
   expect(screen.getByRole("button", { name: /RA2 RTS 游戏Task/ })).toBeTruthy();
+});
+
+it("stages multiple cross-host session snapshots in bounded batches without blocking send", async () => {
+  const workbench = makeWorkbench("local");
+  const stagedBatches: number[] = [];
+  mocks.request.mockImplementation(async (host: string, req: Request) => {
+    if (req.method === "local_session_snapshot" && host === "devbox") {
+      return {
+        kind: "session_snapshot",
+        snapshot: {
+          meta: {
+            host_id: "devbox",
+            host_name: "devbox",
+            session_id: req.session_id,
+            project_id: "proj-dev",
+            project_name: "dot-bench",
+            project_path: "/srv/dot-bench",
+            title: `Session ${req.session_id}`,
+            agent: "claude",
+            status: "completed",
+            created_at: 1800,
+            updated_at: 2500,
+            archived: false,
+          },
+          turns: [],
+          subagents: [],
+          captured_at: 2600,
+        },
+      };
+    }
+    if (req.method === "stage_peer_session_snapshots") {
+      stagedBatches.push(req.snapshots.length);
+      return { kind: "ok" };
+    }
+    return { kind: "ok" };
+  });
+
+  let capturedStage:
+    | ((targetHostId: string, refs: ComposerReference[]) => Promise<void>)
+    | null = null;
+  function Probe() {
+    const ctx = useSessionMentions();
+    capturedStage = ctx?.stageSessionSnapshots ?? null;
+    return null;
+  }
+
+  render(
+    <SessionMentionsProvider workbench={workbench}>
+      <Probe />
+    </SessionMentionsProvider>,
+  );
+
+  const refs: ComposerReference[] = Array.from({ length: 5 }, (_, idx) => ({
+    name: `Sess ${idx + 1}`,
+    path: `session://devbox/sess-${idx + 1}`,
+    directory: false,
+    sessionRef: {
+      hostId: "devbox",
+      hostName: "devbox",
+      projectId: "proj-dev",
+      sessionId: `sess-${idx + 1}`,
+    },
+  }));
+  await act(async () => {
+    await capturedStage!("local", refs);
+  });
+  expect(stagedBatches).toEqual([2, 2, 1]);
 });

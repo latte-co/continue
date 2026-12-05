@@ -382,18 +382,25 @@ export function SessionMentionsProvider({
       );
 
       if (!snapshots.length) return;
-      try {
-        await Promise.race([
-          request(targetHostId, {
-            method: "stage_peer_session_snapshots",
-            snapshots,
-          }),
-          new Promise<never>((_, reject) =>
-            setTimeout(() => reject(new Error("timeout")), 3000),
-          ),
-        ]);
-      } catch {
-        // Legacy target server without snapshot staging: live SSH bridge or explicit CLI notice still works.
+      const capped = snapshots.slice(0, 20);
+      const deadline = Date.now() + 3000;
+      for (let i = 0; i < capped.length; i += 2) {
+        const remaining = deadline - Date.now();
+        if (remaining <= 0) break;
+        const batch = capped.slice(i, i + 2);
+        try {
+          await Promise.race([
+            request(targetHostId, {
+              method: "stage_peer_session_snapshots",
+              snapshots: batch,
+            }),
+            new Promise<never>((_, reject) =>
+              setTimeout(() => reject(new Error("timeout")), remaining),
+            ),
+          ]);
+        } catch {
+          // Legacy target server or transient failure: keep Send non-blocking.
+        }
       }
     },
     [hostConnected],

@@ -16,11 +16,14 @@ use latte_work_protocol::{
 use rusqlite::{OptionalExtension, params};
 use serde_json::Value;
 use std::{
-    collections::{BTreeMap, HashMap, HashSet},
-    sync::{Arc, Mutex, atomic::Ordering},
+    collections::{BTreeMap, HashMap, HashSet, VecDeque},
+    sync::{
+        Arc, Mutex, OnceLock,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Duration,
 };
-use tokio::sync::{mpsc, oneshot, watch};
+use tokio::sync::{Notify, mpsc, oneshot, watch};
 use uuid::Uuid;
 
 /// Maximum automatic cross-session wakeup hops before `send` / `watch --mode wake`
@@ -62,11 +65,13 @@ const REF_MARKERS: [&str; 3] = [
 ];
 const ANNOTATION_MARKER: &str = "\n\n会话注释（所选原文与用户评论）：\n";
 
+pub type BridgeWriter = mpsc::Sender<(Vec<u8>, Option<oneshot::Sender<()>>)>;
+
 struct ActiveBridge {
     id: u64,
     host_id: String,
     host_name: String,
-    writer: mpsc::Sender<Vec<u8>>,
+    writer: BridgeWriter,
 }
 
 #[derive(Default)]
@@ -90,6 +95,8 @@ impl Default for ReconnectWatch {
 pub struct PeerHub {
     inner: Arc<Mutex<HubState>>,
     reconnect: Arc<ReconnectWatch>,
+    watchers_active: Arc<AtomicBool>,
+    watcher_wake: Arc<Notify>,
 }
 
 /// Unregisters the bridge when its socket connection closes.
@@ -125,7 +132,7 @@ impl PeerHub {
         &self,
         host_id: String,
         host_name: String,
-        writer: mpsc::Sender<Vec<u8>>,
+        writer: BridgeWriter,
     ) -> Result<BridgeRegistration> {
         let host_id = host_id.trim();
         if host_id.is_empty() || host_id.len() > 128 {
@@ -185,6 +192,28 @@ impl PeerHub {
             .is_some_and(|guard| !guard.links.is_empty())
     }
 
+    pub fn activate_watchers(&self) {
+        self.watchers_active.store(true, Ordering::SeqCst);
+        self.watcher_wake.notify_one();
+    }
+
+    pub fn set_watchers_active(&self, active: bool) {
+        self.watchers_active.store(active, Ordering::SeqCst);
+        if active {
+            self.watcher_wake.notify_one();
+        }
+    }
+
+    pub fn has_active_watchers(&self) -> bool {
+        self.watchers_active.load(Ordering::SeqCst)
+    }
+
+    pub async fn wait_watchers_activated(&self) {
+        while !self.has_active_watchers() {
+            self.watcher_wake.notified().await;
+        }
+    }
+
     pub fn complete_reply(&self, reply: WireReply) {
         if let Ok(mut guard) = self.inner.lock()
             && let Some((_, waiter)) = guard.pending.remove(&reply.peer_reply_id)
@@ -219,7 +248,7 @@ impl PeerHub {
             bail!("跨设备查询请求过大");
         }
         frame.push(b'\n');
-        if writer.send(frame).await.is_err() {
+        if writer.send((frame, None)).await.is_err() {
             self.remove_pending(&peer_request_id, link_id);
             bail!("跨设备桥接通道已关闭");
         }
@@ -268,11 +297,35 @@ fn looks_like_env_credential(name: &str, value: &str) -> bool {
         .any(|part| upper.contains(part))
 }
 
+static EPHEMERAL_SECRETS: OnceLock<Mutex<VecDeque<String>>> = OnceLock::new();
+
+pub fn remember_ephemeral_secrets(values: &[String]) {
+    let guard = EPHEMERAL_SECRETS.get_or_init(|| Mutex::new(VecDeque::new()));
+    let Ok(mut ring) = guard.lock() else {
+        return;
+    };
+    for raw in values {
+        let trimmed = raw.trim();
+        if trimmed.len() < 4 || ring.iter().any(|existing| existing == trimmed) {
+            continue;
+        }
+        if ring.len() >= 256 {
+            ring.pop_front();
+        }
+        ring.push_back(trimmed.to_owned());
+    }
+}
+
 pub fn host_redactor(providers: &Arc<Mutex<ProviderStore>>) -> Redactor {
     let mut secrets = providers
         .lock()
         .map(|store| store.secret_values())
         .unwrap_or_default();
+    if let Some(ring) = EPHEMERAL_SECRETS.get()
+        && let Ok(guard) = ring.lock()
+    {
+        secrets.extend(guard.iter().cloned());
+    }
     let command = crate::agent_environment::command("unused");
     for (k, v) in std::env::vars_os() {
         let name = k.to_string_lossy();
@@ -336,8 +389,12 @@ fn scrub_inline_tokens(input: &str) -> String {
     out
 }
 
+pub fn redact_outbound_text(redactor: &Redactor, text: &str) -> String {
+    redactor.text(&scrub_inline_tokens(text))
+}
+
 fn clean_text(redactor: &Redactor, text: &str, max_chars: usize) -> String {
-    let redacted = redactor.text(&scrub_inline_tokens(text));
+    let redacted = redact_outbound_text(redactor, text);
     let end = redacted
         .char_indices()
         .nth(max_chars)
@@ -2783,9 +2840,9 @@ pub fn register_local_watcher(
         "INSERT INTO peer_session_watchers(
             id, target_session_id, subscriber_host_id, subscriber_host_name,
             subscriber_session_id, subscriber_title, mode, note, hop, baseline_turns,
-            retries, next_retry_at, settled_at, created_at
+            retries, next_retry_at, settled_at, settled_summary, settled_title, created_at
          )
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 0, 0, NULL, ?11)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 0, 0, NULL, NULL, NULL, ?11)
          ON CONFLICT(target_session_id, subscriber_host_id, subscriber_session_id) DO UPDATE SET
            id = excluded.id,
            subscriber_host_name = excluded.subscriber_host_name,
@@ -2797,6 +2854,8 @@ pub fn register_local_watcher(
            retries = 0,
            next_retry_at = 0,
            settled_at = NULL,
+           settled_summary = NULL,
+           settled_title = NULL,
            created_at = excluded.created_at",
         params![
             watcher_id,
@@ -2888,7 +2947,17 @@ struct WatcherScanRow {
     retries: u32,
     next_retry_at: f64,
     settled_at: Option<f64>,
+    settled_summary: Option<String>,
+    settled_title: Option<String>,
     created_at: f64,
+}
+
+pub fn has_any_watchers(store: &mut Store) -> Result<bool> {
+    Ok(store.db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM peer_session_watchers)",
+        [],
+        |row| row.get(0),
+    )?)
 }
 
 fn query_watcher_page(
@@ -2901,7 +2970,8 @@ fn query_watcher_page(
         .db
         .prepare(
             "SELECT id, target_session_id, subscriber_host_id, subscriber_session_id,
-                    mode, note, hop, baseline_turns, retries, next_retry_at, settled_at, created_at
+                    mode, note, hop, baseline_turns, retries, next_retry_at,
+                    settled_at, settled_summary, settled_title, created_at
              FROM peer_session_watchers
              WHERE (created_at > ?1 OR (created_at = ?1 AND id > ?2))
              ORDER BY created_at ASC, id ASC
@@ -2920,7 +2990,9 @@ fn query_watcher_page(
                 retries: row.get(8)?,
                 next_retry_at: row.get(9)?,
                 settled_at: row.get(10)?,
-                created_at: row.get(11)?,
+                settled_summary: row.get(11)?,
+                settled_title: row.get(12)?,
+                created_at: row.get(13)?,
             })
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -2933,17 +3005,33 @@ pub fn collect_ready_watchers(
     redactor: &Redactor,
     (self_id, self_name): (&str, &str),
     cursor: &mut (f64, String),
-) -> Result<Vec<ReadyWatcherNotification>> {
+) -> Result<(Vec<ReadyWatcherNotification>, bool)> {
     let now_ts = now();
-    let _ = store.db.execute(
-        "DELETE FROM peer_session_watchers WHERE COALESCE(settled_at, created_at) < ?1",
-        [now_ts - WATCHER_TTL_MS],
-    );
+    let expiry_cutoff = now_ts - WATCHER_TTL_MS;
+    let has_expired: bool = store
+        .db
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM peer_session_watchers WHERE COALESCE(settled_at, created_at) < ?1)",
+            [expiry_cutoff],
+            |row| row.get(0),
+        )
+        .unwrap_or(false);
+    if has_expired {
+        let _ = store.db.execute(
+            "DELETE FROM peer_session_watchers WHERE COALESCE(settled_at, created_at) < ?1",
+            [expiry_cutoff],
+        );
+    }
 
     let mut rows = query_watcher_page(store, cursor.0, &cursor.1, WATCHER_SCAN_BATCH)?;
     if rows.is_empty() && (cursor.0 > 0.0 || !cursor.1.is_empty()) {
         *cursor = (0.0, String::new());
         rows = query_watcher_page(store, 0.0, "", WATCHER_SCAN_BATCH)?;
+    }
+
+    if rows.is_empty() {
+        *cursor = (0.0, String::new());
+        return Ok((Vec::new(), false));
     }
 
     if rows.len() == WATCHER_SCAN_BATCH as usize
@@ -2956,6 +3044,46 @@ pub fn collect_ready_watchers(
 
     let mut ready = Vec::new();
     for row in rows {
+        if row.settled_at.is_some()
+            && let Some(frozen_summary) = row.settled_summary.as_ref()
+        {
+            let Ok((target_sess, _, _)) = verify_visible_session(store, &row.target_session_id)
+            else {
+                let _ = store
+                    .db
+                    .execute("DELETE FROM peer_session_watchers WHERE id = ?1", [&row.id]);
+                continue;
+            };
+            if row.next_retry_at > now_ts {
+                continue;
+            }
+            let frozen_title = row
+                .settled_title
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .unwrap_or(&target_sess.title);
+            ready.push(ReadyWatcherNotification {
+                id: row.id,
+                subscriber_host_id: row.subscriber_host_id,
+                subscriber_session_id: row.subscriber_session_id,
+                mode: if row.mode == "wake" {
+                    PeerWatchMode::Wake
+                } else {
+                    PeerWatchMode::Notice
+                },
+                caller: PeerSessionCaller {
+                    host_id: self_id.to_owned(),
+                    host_name: self_name.to_owned(),
+                    session_id: row.target_session_id,
+                    title: clean_text(redactor, frozen_title, 128),
+                    hop: row.hop,
+                },
+                summary_text: redact_outbound_text(redactor, frozen_summary),
+                retries: row.retries,
+            });
+            continue;
+        }
+
         let Ok(live) = local_live_status(
             store,
             runs,
@@ -2979,15 +3107,6 @@ pub fn collect_ready_watchers(
                     Status::Completed | Status::Failed | Status::Stopped
                 ));
         if !settled {
-            continue;
-        }
-        if row.settled_at.is_none() {
-            let _ = store.db.execute(
-                "UPDATE peer_session_watchers SET settled_at = ?2 WHERE id = ?1",
-                params![row.id, now_ts],
-            );
-        }
-        if row.next_retry_at > now_ts {
             continue;
         }
         let status_label = match live.meta.status {
@@ -3016,6 +3135,17 @@ pub fn collect_ready_watchers(
                 summary_text.push_str(&format!("\n最新回复摘要：\n{details}"));
             }
         }
+        let _ = store.db.execute(
+            "UPDATE peer_session_watchers
+             SET settled_at = COALESCE(settled_at, ?2),
+                 settled_summary = ?3,
+                 settled_title = ?4
+             WHERE id = ?1",
+            params![row.id, now_ts, &summary_text, &live.meta.title],
+        );
+        if row.next_retry_at > now_ts {
+            continue;
+        }
         ready.push(ReadyWatcherNotification {
             id: row.id,
             subscriber_host_id: row.subscriber_host_id,
@@ -3036,7 +3166,7 @@ pub fn collect_ready_watchers(
             retries: row.retries,
         });
     }
-    Ok(ready)
+    Ok((ready, true))
 }
 
 pub fn record_watcher_delivery(
@@ -3067,10 +3197,20 @@ pub fn record_watcher_delivery(
 }
 
 pub fn reset_watcher_backoffs(store: &Store) {
-    let _ = store.db.execute(
-        "UPDATE peer_session_watchers SET next_retry_at = 0 WHERE next_retry_at > 0",
-        [],
-    );
+    let has_backed_off: bool = store
+        .db
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM peer_session_watchers WHERE next_retry_at > 0)",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap_or(false);
+    if has_backed_off {
+        let _ = store.db.execute(
+            "UPDATE peer_session_watchers SET next_retry_at = 0 WHERE next_retry_at > 0",
+            [],
+        );
+    }
 }
 
 fn is_self_selector(selector: &str, self_id: &str, self_name: &str) -> bool {
@@ -3967,6 +4107,11 @@ pub(crate) async fn federated_watch(
             ))
         })?;
         if local_try.is_ok() || host_sel.is_some() || local_exists {
+            if let Ok(ref outcome) = local_try
+                && !outcome.already_settled
+            {
+                peer_hub.activate_watchers();
+            }
             return local_try;
         }
     }
@@ -4522,13 +4667,14 @@ mod tests {
         store.save(&target_done).unwrap();
 
         let mut cursor = (0.0f64, String::new());
-        let sweep_1 =
+        let (sweep_1, has_more_1) =
             collect_ready_watchers(&store, &runs, &redactor, ("local", "本机"), &mut cursor)
                 .unwrap();
+        assert!(has_more_1);
         assert!(sweep_1.is_empty(), "first 32 rows are still running");
         assert!(cursor.0 > 0.0, "cursor must advance past unfinished rows");
 
-        let sweep_2 =
+        let (sweep_2, _) =
             collect_ready_watchers(&store, &runs, &redactor, ("local", "本机"), &mut cursor)
                 .unwrap();
         assert_eq!(
@@ -4559,10 +4705,32 @@ mod tests {
         assert_eq!(retries, 20);
         assert!(next_retry_at > now());
 
+        // Even if the target session later starts and finishes Turn 2 (or stays Running!) while the
+        // subscriber is offline, reconnecting must deliver the frozen Turn 1 summary, NEVER Turn 2!
+        store
+            .event(
+                &target_done.id,
+                EventKind::User {
+                    text: "turn 2 unrelated work".into(),
+                    request_id: "turn-2-req".into(),
+                },
+            )
+            .unwrap();
+        store
+            .event(
+                &target_done.id,
+                EventKind::Text {
+                    text: "TURN_2_UNRELATED_SECRET_RESULT".into(),
+                },
+            )
+            .unwrap();
+        target_done.status = Status::Running;
+        store.save(&target_done).unwrap();
+
         // While in backoff, sweeps skip the watcher without deleting it; reconnect resets backoff immediately.
         let _ = collect_ready_watchers(&store, &runs, &redactor, ("local", "本机"), &mut cursor)
             .unwrap();
-        let backed_off =
+        let (backed_off, _) =
             collect_ready_watchers(&store, &runs, &redactor, ("local", "本机"), &mut cursor)
                 .unwrap();
         assert!(backed_off.is_empty());
@@ -4571,11 +4739,21 @@ mod tests {
         cursor = (0.0, String::new());
         let _ = collect_ready_watchers(&store, &runs, &redactor, ("local", "本机"), &mut cursor)
             .unwrap();
-        let after_reconnect =
+        let (after_reconnect, _) =
             collect_ready_watchers(&store, &runs, &redactor, ("local", "本机"), &mut cursor)
                 .unwrap();
         assert_eq!(after_reconnect.len(), 1);
         assert_eq!(after_reconnect[0].id, watched.watcher_id);
+        assert!(
+            after_reconnect[0]
+                .summary_text
+                .contains("tail target settled cleanly")
+                && !after_reconnect[0]
+                    .summary_text
+                    .contains("TURN_2_UNRELATED_SECRET_RESULT"),
+            "offline watcher retry must report frozen Turn 1 summary rather than Turn 2: {}",
+            after_reconnect[0].summary_text
+        );
 
         record_watcher_delivery(
             &store,
@@ -4674,6 +4852,22 @@ mod tests {
                 && immediate_summary.contains("partial deploy output"),
             "immediate settled watch summary must include status message, paused queue details, and reply: {immediate_summary}"
         );
+        // Verify idle watcher sweeps and backoff resets acquire ZERO SQLite write locks when
+        // another connection holds `BEGIN IMMEDIATE`!
+        store
+            .db
+            .execute("DELETE FROM peer_session_watchers", [])
+            .unwrap();
+        store.db.busy_timeout(Duration::from_millis(0)).unwrap();
+        let writer_conn = rusqlite::Connection::open(dir.path().join("state.sqlite")).unwrap();
+        writer_conn.execute_batch("BEGIN IMMEDIATE;").unwrap();
+        let (idle_ready, idle_has_more) =
+            collect_ready_watchers(&store, &runs, &redactor, ("local", "本机"), &mut cursor)
+                .unwrap();
+        assert!(idle_ready.is_empty());
+        assert!(!idle_has_more);
+        reset_watcher_backoffs(&store);
+        writer_conn.execute_batch("ROLLBACK;").unwrap();
     }
 
     #[tokio::test]

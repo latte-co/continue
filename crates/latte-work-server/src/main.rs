@@ -319,6 +319,9 @@ async fn serve(dir: &Path) -> Result<()> {
     let (cli_listener, cli_socket) = cli_tools::provision_and_bind(dir)?;
     let bound_cli_socket = socket_identity(&cli_socket);
     let canonical_dir = dir.canonicalize()?;
+    if db(&service.database, peer_sessions::has_any_watchers).unwrap_or(false) {
+        service.peer_hub.activate_watchers();
+    }
     let watcher_task = tokio::spawn(cli_tools::run_watcher_loop(service.clone()));
     let listener = UnixListener::bind(&socket)?;
     std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o600))?;
@@ -436,13 +439,17 @@ async fn drain_service(service: &Service) -> Result<()> {
 async fn connection(stream: UnixStream, service: Service) -> Result<()> {
     let (reader, mut writer) = stream.into_split();
     let mut lines = FramedRead::new(reader, LinesCodec::new_with_max_length(MAX_FRAME));
-    let (out_tx, mut out_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(64);
+    let (out_tx, mut out_rx) =
+        tokio::sync::mpsc::channel::<(Vec<u8>, Option<oneshot::Sender<()>>)>(64);
     let (req_tx, mut req_rx) = tokio::sync::mpsc::channel::<String>(32);
 
     let writer_task = tokio::spawn(async move {
-        while let Some(bytes) = out_rx.recv().await {
+        while let Some((bytes, flushed)) = out_rx.recv().await {
             tokio::time::timeout(Duration::from_secs(15), writer.write_all(&bytes)).await??;
             writer.flush().await?;
+            if let Some(ack) = flushed {
+                let _ = ack.send(());
+            }
         }
         Ok::<_, anyhow::Error>(())
     });
@@ -458,10 +465,18 @@ async fn connection(stream: UnixStream, service: Service) -> Result<()> {
                 let mut bytes = serde_json::to_vec(&response)?;
                 bytes.push(b'\n');
                 let is_upgrade_ready = matches!(response, upgrade::Response::UpgradeReady);
-                if dispatch_out.send(bytes).await.is_err() {
+                let (ack_tx, ack_rx) = if is_upgrade_ready {
+                    let (tx, rx) = oneshot::channel();
+                    (Some(tx), Some(rx))
+                } else {
+                    (None, None)
+                };
+                if dispatch_out.send((bytes, ack_tx)).await.is_err() {
                     break;
                 }
-                if is_upgrade_ready {
+                if let Some(rx) = ack_rx
+                    && rx.await.is_ok()
+                {
                     dispatch_service.lifecycle.shutdown.notify_one();
                 }
                 continue;
@@ -560,7 +575,7 @@ async fn connection(stream: UnixStream, service: Service) -> Result<()> {
                 })?;
             }
             bytes.push(b'\n');
-            if dispatch_out.send(bytes).await.is_err() {
+            if dispatch_out.send((bytes, None)).await.is_err() {
                 break;
             }
         }
@@ -601,7 +616,7 @@ async fn connection(stream: UnixStream, service: Service) -> Result<()> {
             };
             let mut bytes = serde_json::to_vec(&reply)?;
             bytes.push(b'\n');
-            if out_tx.send(bytes).await.is_err() {
+            if out_tx.send((bytes, None)).await.is_err() {
                 break;
             }
             continue;
@@ -683,6 +698,67 @@ pub(crate) async fn deliver_local_peer_message(
             )
         });
     }
+    let effective_provider = match provider {
+        Some(explicit) => Some(explicit),
+        None => {
+            let candidate = {
+                let store = s
+                    .providers
+                    .lock()
+                    .map_err(|_| anyhow::anyhow!("Provider 配置锁异常"))?;
+                let host_cfg = store.launch_config(&target_session.agent);
+                let snapshot = host_cfg.provider.map(|resolved| {
+                    Box::new(latte_work_protocol::ProviderSnapshot {
+                        provider: resolved.metadata,
+                        credential: resolved.credential,
+                    })
+                });
+                if host_cfg.environment.is_empty() {
+                    snapshot
+                        .map(latte_work_protocol::TurnProvider::Snapshot)
+                        .unwrap_or(latte_work_protocol::TurnProvider::Cli)
+                } else {
+                    latte_work_protocol::TurnProvider::Configured {
+                        provider: snapshot,
+                        environment: host_cfg.environment,
+                    }
+                }
+            };
+            let candidate_fp = providers::turn_fingerprint(Some(&candidate))?;
+            let historical_fp: Option<String> = db(&s.database, |d| {
+                if let Some(ref native_id) = target_session.native_id
+                    && let Some(fp) = d
+                        .db
+                        .query_row(
+                            "SELECT fingerprint FROM native_session_contexts WHERE session_id=?1 AND native_id=?2",
+                            rusqlite::params![&session_id, native_id],
+                            |row| row.get::<_, Option<String>>(0),
+                        )
+                        .ok()
+                        .flatten()
+                {
+                    return Ok(Some(fp));
+                }
+                Ok(d.db
+                    .query_row(
+                        "SELECT provider_fingerprint FROM requests WHERE session_id=?1 ORDER BY rowid DESC LIMIT 1",
+                        [&session_id],
+                        |row| row.get::<_, Option<String>>(0),
+                    )
+                    .ok()
+                    .flatten())
+            })?;
+            if let Some(ref expected_fp) = historical_fp
+                && candidate_fp.as_deref() != Some(expected_fp.as_str())
+            {
+                drop(admission);
+                bail!(
+                    "桌面端桥接未连接，无法获取目标对话绑定的自定义 Provider 或执行环境配置；拒绝降级为默认 CLI 执行"
+                );
+            }
+            Some(candidate)
+        }
+    };
     let next_hop = caller.hop.saturating_add(1);
     db(&s.database, |d| {
         peer_sessions::record_inbound_grant(d, &session_id, &caller)?;
@@ -693,7 +769,6 @@ pub(crate) async fn deliver_local_peer_message(
         Some(g) => g,
         None => admission::Guard::reserve(&s.database, &request_id)?,
     };
-    let effective_provider = Some(provider.unwrap_or(latte_work_protocol::TurnProvider::Cli));
     let mut claims = upgrade::ConnectionClaims::default();
     let resp = Box::pin(dispatch_reserved(
         s,
@@ -743,6 +818,10 @@ pub(crate) async fn deliver_caller_message(
     text: String,
 ) -> Result<latte_work_protocol::SessionSendOutcome> {
     let (self_id, self_name) = s.peer_hub.self_identity();
+    let redactor = peer_sessions::host_redactor(&s.providers);
+    let text = peer_sessions::redact_outbound_text(&redactor, &text);
+    let mut caller = caller;
+    caller.title = peer_sessions::redact_outbound_text(&redactor, &caller.title);
     let request_id = explicit_request_id.unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
     let target_is_self = target_host_sel.as_deref().is_none_or(|sel| {
         sel.eq_ignore_ascii_case("self")
@@ -754,19 +833,24 @@ pub(crate) async fn deliver_caller_message(
     if target_is_self {
         let local_exists = db(&s.database, |d| Ok(d.session(&target_session_id).is_ok()))?;
         if local_exists || target_host_sel.is_some() {
-            if s.peer_hub.has_bridge()
-                && let Ok(latte_work_protocol::peer::QueryResult::Delivered { outcome }) = s
+            if s.peer_hub.has_bridge() {
+                return match s
                     .peer_hub
                     .query(latte_work_protocol::peer::Query::DeliverMessage {
-                        host_id: self_id.clone(),
-                        session_id: target_session_id.clone(),
-                        request_id: request_id.clone(),
-                        caller: caller.clone(),
-                        text: text.clone(),
+                        host_id: self_id,
+                        session_id: target_session_id,
+                        request_id,
+                        caller,
+                        text,
                     })
-                    .await
-            {
-                return Ok(*outcome);
+                    .await?
+                {
+                    latte_work_protocol::peer::QueryResult::Delivered { outcome } => Ok(*outcome),
+                    latte_work_protocol::peer::QueryResult::Error { message, .. } => {
+                        bail!("{message}")
+                    }
+                    _ => bail!("跨会话消息投递响应格式不匹配"),
+                };
             }
             return deliver_local_peer_message(
                 s,
@@ -1542,6 +1626,9 @@ async fn dispatch_admitted(
                     (mode, note.as_deref()),
                 )
             })?;
+            if !outcome.already_settled {
+                s.peer_hub.activate_watchers();
+            }
             Response::PeerSessionWatched {
                 outcome: Box::new(outcome),
             }

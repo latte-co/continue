@@ -172,13 +172,6 @@ async fn connect_host(
     } else {
         host.name.clone()
     };
-    let _ = client
-        .enable_peer_bridge(
-            host.id.clone(),
-            host_label,
-            peer_handler_for_host(app.clone(), host.id.clone()),
-        )
-        .await;
     state
         .host_targets
         .lock()
@@ -191,6 +184,15 @@ async fn connect_host(
         .lock()
         .await
         .insert(host.id.clone(), client.clone());
+    let _ = client
+        .lock()
+        .await
+        .enable_peer_bridge(
+            host.id.clone(),
+            host_label,
+            peer_handler_for_host(app.clone(), host.id.clone()),
+        )
+        .await;
     if host.ssh.is_none() {
         let app = app.clone();
         let host = host.clone();
@@ -423,25 +425,39 @@ async fn local_client(
     app: &tauri::AppHandle,
     state: &Connections,
 ) -> Result<Arc<Mutex<Client>>, String> {
-    if let Some(client) = state.clients.lock().await.get("local").cloned() {
+    let existing = state.clients.lock().await.get("local").cloned();
+    if let Some(client) = existing {
         return Ok(client);
     }
-    let mut raw = connect_local(app).await?;
-    let _ = raw
-        .enable_peer_bridge(
-            "local".into(),
-            "本机".into(),
-            peer_handler_for_host(app.clone(), "local".into()),
-        )
-        .await;
-    let client = Arc::new(Mutex::new(raw));
-    Ok(state
-        .clients
-        .lock()
-        .await
-        .entry("local".into())
-        .or_insert(client)
-        .clone())
+    let raw = connect_local(app).await?;
+    let server_id = raw.server_id().to_owned();
+    let candidate = Arc::new(Mutex::new(raw));
+    let (client, inserted_new) = {
+        let mut clients = state.clients.lock().await;
+        if let Some(existing) = clients.get("local").cloned() {
+            (existing, false)
+        } else {
+            clients.insert("local".into(), candidate.clone());
+            (candidate, true)
+        }
+    };
+    if inserted_new {
+        state
+            .server_ids
+            .lock()
+            .await
+            .insert("local".into(), server_id);
+        let _ = client
+            .lock()
+            .await
+            .enable_peer_bridge(
+                "local".into(),
+                "本机".into(),
+                peer_handler_for_host(app.clone(), "local".into()),
+            )
+            .await;
+    }
+    Ok(client)
 }
 
 fn peer_handler_for_host(
@@ -460,23 +476,13 @@ fn peer_handler_for_host(
                 };
             }
             let mut descriptors = Vec::new();
-            let local_primary = match state.clients.lock().await.get("local").cloned() {
-                Some(client) => Some(client),
-                None => local_client(&app, &state).await.ok(),
-            };
+            let local_primary = state.clients.lock().await.get("local").cloned();
             let local_lane = match local_primary {
-                Some(primary) => match request_client(
-                    &app,
-                    &state,
-                    "local",
-                    primary.clone(),
-                    request_channels::Lane::Metadata,
-                )
-                .await
-                {
-                    Ok(lane) => Some(lane),
-                    Err(_) => Some(primary),
-                },
+                Some(primary) => {
+                    request_client(&app, &state, "local", primary, request_channels::Lane::Peer)
+                        .await
+                        .ok()
+                }
                 None => None,
             };
             let local_name = state
@@ -519,18 +525,15 @@ fn peer_handler_for_host(
             for (host_id, host_name) in known {
                 let primary = state.clients.lock().await.get(&host_id).cloned();
                 let lane = match primary {
-                    Some(primary) => match request_client(
+                    Some(primary) => request_client(
                         &app,
                         &state,
                         &host_id,
-                        primary.clone(),
-                        request_channels::Lane::Metadata,
+                        primary,
+                        request_channels::Lane::Peer,
                     )
                     .await
-                    {
-                        Ok(lane) => Some(lane),
-                        Err(_) => Some(primary),
-                    },
+                    .ok(),
                     None => None,
                 };
                 let app_remote = app.clone();
@@ -618,13 +621,17 @@ async fn request_client(
     };
     let expected = state.server_ids.lock().await.get(host_id).cloned();
     let client = channels
-        .client(lane, || async {
-            let client = reconnect_for_cleanup(app, state, host_id).await?;
-            if expected.as_deref() != Some(client.server_id()) {
-                return Err("HOST_CONNECTION_LOST:后台实例已变化，请重新连接".to_owned());
-            }
-            Ok(client)
-        })
+        .client_checked(
+            lane,
+            |c| !c.is_broken(),
+            || async {
+                let client = reconnect_for_cleanup(app, state, host_id).await?;
+                if expected.as_deref() != Some(client.server_id()) {
+                    return Err("HOST_CONNECTION_LOST:后台实例已变化，请重新连接".to_owned());
+                }
+                Ok(client)
+            },
+        )
         .await?;
     if !state
         .clients

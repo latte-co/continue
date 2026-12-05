@@ -117,20 +117,7 @@ impl DuplexTransport {
                                 Ok(permit) => {
                                     tokio::spawn(async move {
                                         let _permit = permit;
-                                        let result = match tokio::time::timeout(
-                                            Duration::from_secs(8),
-                                            handler(wire.query),
-                                        )
-                                        .await
-                                        {
-                                            Ok(result) => result,
-                                            Err(_) => {
-                                                latte_work_protocol::peer::QueryResult::Error {
-                                                    code: "peer_timeout".into(),
-                                                    message: "跨设备会话读取超时".into(),
-                                                }
-                                            }
-                                        };
+                                        let result = handler(wire.query).await;
                                         send_peer_reply(&writer, wire.peer_request_id, result)
                                             .await;
                                     });
@@ -516,15 +503,15 @@ impl Client {
         if self.broken {
             bail!("连接已失效，请重新连接；任务不会自动重发");
         }
-        // If this future is dropped (for example by a quit deadline), its response
-        // may still arrive. Never reuse a transport with an ambiguous frame boundary.
+        let mut data = serde_json::to_vec(request)?;
+        if data.len() > MAX_FRAME {
+            bail!("请求过大");
+        }
+        data.push(b'\n');
+        // If this future is dropped after writing (for example by a quit deadline),
+        // its response may still arrive. Never reuse a transport with an ambiguous frame boundary.
         self.broken = true;
         let result = tokio::time::timeout(Duration::from_secs(25), async {
-            let mut data = serde_json::to_vec(request)?;
-            if data.len() > MAX_FRAME {
-                bail!("请求过大");
-            }
-            data.push(b'\n');
             let line = match &mut self.transport {
                 Transport::Direct { input, output } => {
                     input.write_all(&data).await?;

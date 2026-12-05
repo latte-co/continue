@@ -87,7 +87,7 @@ impl LaunchConfig {
             Sha256::digest(serde_json::to_vec(&self.environment)?)
         ))
     }
-    pub fn redactor(&self) -> crate::redaction::Redactor {
+    pub fn secret_values(&self) -> Vec<String> {
         let credentials = self.provider.iter().map(|p| p.credential.clone());
         let environment = self
             .environment
@@ -101,7 +101,10 @@ impl LaunchConfig {
                     || (value.contains("://") && value.contains('@'))
             })
             .map(|(_, value)| value.clone());
-        crate::redaction::Redactor::new(credentials.chain(environment))
+        credentials.chain(environment).collect()
+    }
+    pub fn redactor(&self) -> crate::redaction::Redactor {
+        crate::redaction::Redactor::new(self.secret_values())
     }
     pub fn redact(&self, text: &str) -> String {
         self.redactor().text(text)
@@ -487,6 +490,7 @@ impl ProviderStore {
         }
         let mut config = self.launch_config(agent);
         config.model = model.map(str::to_owned);
+        crate::peer_sessions::remember_ephemeral_secrets(&config.secret_values());
         Ok(config)
     }
     pub fn open_config(
@@ -559,6 +563,7 @@ impl ProviderStore {
             bail!("模型不在当前 Provider 的可选列表中，请刷新模型列表");
         }
         config.model = model.map(str::to_owned);
+        crate::peer_sessions::remember_ephemeral_secrets(&config.secret_values());
         Ok(config)
     }
     pub fn launch_config(&self, agent: &str) -> LaunchConfig {

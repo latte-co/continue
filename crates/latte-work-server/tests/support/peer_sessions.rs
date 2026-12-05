@@ -371,6 +371,107 @@ async fn cross_host_peer_bridge_cli_redaction_and_offline_snapshot_fallback() {
     }
     wait(&mut devbox_ctl, &devbox_sess, Status::Completed).await;
 
+    // 7b. Cross-host `send` scrubs source-host provider credentials and inline tokens before leaving
+    //     the source host, and same-host `send` fails explicitly on Provider errors without falling back to default CLI!
+    assert!(matches!(
+        ask(
+            &mut devbox_ctl,
+            Request::SaveProvider {
+                provider: latte_work_protocol::ProviderDraft {
+                    id: None,
+                    name: "DevboxGateway".into(),
+                    protocol: latte_work_protocol::ProviderProtocol::AnthropicMessages,
+                    base_url: "https://api.example.com".into(),
+                    auth: latte_work_protocol::ProviderAuth::ApiKey,
+                    credential: Some("devbox-source-only-secret-key-998877".into()),
+                    model: "claude-sonnet-4-5".into(),
+                    models: vec!["claude-sonnet-4-5".into()],
+                    model_labels: Default::default(),
+                    models_1m: Vec::new(),
+                },
+            }
+        )
+        .await,
+        Response::Providers { .. }
+    ));
+    let secret_send: serde_json::Value = serde_json::from_str(
+        &run_turn(
+            &mut devbox_ctl,
+            &devbox_sess,
+            "cli-send-secret-scrub",
+            &format!(
+                "latte-continue:send local/{local_sess} 'echo-reply:携带源端凭据 devbox-source-only-secret-key-998877 与 Bearer inline-secret-token-abcdef' --json"
+            ),
+        )
+        .await,
+    )
+    .expect("valid secret send json");
+    assert_eq!(secret_send["outcome"]["delivery"], "started");
+    let local_after_secret = wait(&mut local_ctl, &local_sess, Status::Completed).await;
+    assert!(
+        local_after_secret.iter().all(|ev| match &ev.event {
+            EventKind::User { text, .. } | EventKind::Text { text } => {
+                !text.contains("devbox-source-only-secret-key-998877")
+                    && !text.contains("inline-secret-token-abcdef")
+            }
+            _ => true,
+        }),
+        "cross-host send must redact source-host provider credentials before leaving source host"
+    );
+
+    hub.upsert(PeerHostDescriptor {
+        host_id: "local".into(),
+        host_name: "本机".into(),
+        client: Some(local_meta.clone()),
+        launch_config: Some(Arc::new(|_| {
+            Box::pin(async { Err("自定义 Provider 凭据不可用".into()) })
+        })),
+    });
+    let provider_err_attempt = run_turn(
+        &mut local_ctl,
+        &local_sess,
+        "cli-same-host-provider-err",
+        &with_session_mention(
+            &format!(
+                "latte-continue:send local/{unreferenced_sess} 'echo-reply:绝不能降级到默认CLI'"
+            ),
+            "local",
+            "本机",
+            &unreferenced_sess,
+        ),
+    )
+    .await;
+    assert!(
+        provider_err_attempt.starts_with("ERR(")
+            && provider_err_attempt.contains("自定义 Provider 凭据不可用"),
+        "same-host send must fail explicitly on provider error rather than falling back to default CLI, got: {provider_err_attempt}"
+    );
+    let unref_events = match ask(
+        &mut local_ctl,
+        Request::Poll {
+            session_id: unreferenced_sess.clone(),
+            after: 0.0,
+        },
+    )
+    .await
+    {
+        Response::Events { events, .. } => events,
+        other => panic!("{other:?}"),
+    };
+    assert!(
+        !unref_events.iter().any(|ev| matches!(
+            &ev.event,
+            EventKind::User { text, .. } if text.contains("绝不能降级到默认CLI")
+        )),
+        "target session must not receive or run turn when provider resolution failed"
+    );
+    hub.upsert(PeerHostDescriptor {
+        host_id: "local".into(),
+        host_name: "本机".into(),
+        client: Some(local_meta.clone()),
+        launch_config: None,
+    });
+
     // 8. Cross-host `watch` across a >4.5s bridge disconnect:
     //    start a slow turn on `local_sess`, subscribe from `devbox_sess`, drop `local_bridge`
     //    while `local_sess` finishes and keep the bridge down for 4.8s (exceeding the old 4.2s drop window),

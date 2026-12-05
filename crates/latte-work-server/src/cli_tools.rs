@@ -610,8 +610,16 @@ async fn dispatch_cli_command(
                 {
                     bail!("不能向当前对话自身发送跨会话消息");
                 }
-                crate::deliver_caller_message(service, host_sel, target_sid, None, caller, message)
-                    .await
+                let redacted_message = peer_sessions::redact_outbound_text(&redactor, &message);
+                crate::deliver_caller_message(
+                    service,
+                    host_sel,
+                    target_sid,
+                    None,
+                    caller,
+                    redacted_message,
+                )
+                .await
             }
             .await;
             match result {
@@ -675,28 +683,33 @@ pub(crate) async fn run_watcher_loop(service: crate::Service) {
     let mut reconnect_rx = service.peer_hub.subscribe_reconnect();
     let _ = *reconnect_rx.borrow_and_update();
     loop {
-        let reconnected = if reconnect_rx.has_changed().unwrap_or(false) {
-            let _ = *reconnect_rx.borrow_and_update();
-            true
-        } else {
-            tokio::select! {
-                () = tokio::time::sleep(Duration::from_millis(350)) => false,
-                changed = reconnect_rx.changed() => {
-                    let _ = *reconnect_rx.borrow_and_update();
-                    changed.is_ok()
-                }
-            }
-        };
-        if reconnected {
+        if !service.peer_hub.has_active_watchers() {
+            service.peer_hub.wait_watchers_activated().await;
             cursor = (0.0, String::new());
-            let _ = db(&service.database, |store| {
-                peer_sessions::reset_watcher_backoffs(store);
-                Ok(())
-            });
+        } else {
+            let reconnected = if reconnect_rx.has_changed().unwrap_or(false) {
+                let _ = *reconnect_rx.borrow_and_update();
+                true
+            } else {
+                tokio::select! {
+                    () = tokio::time::sleep(Duration::from_millis(350)) => false,
+                    changed = reconnect_rx.changed() => {
+                        let _ = *reconnect_rx.borrow_and_update();
+                        changed.is_ok()
+                    }
+                }
+            };
+            if reconnected {
+                cursor = (0.0, String::new());
+                let _ = db(&service.database, |store| {
+                    peer_sessions::reset_watcher_backoffs(store);
+                    Ok(())
+                });
+            }
         }
         let (self_id, self_name) = service.peer_hub.self_identity();
         let redactor = peer_sessions::host_redactor(&service.providers);
-        let ready = db(&service.database, |store| {
+        let (ready, has_remaining) = db(&service.database, |store| {
             peer_sessions::collect_ready_watchers(
                 store,
                 &service.runs,
@@ -705,7 +718,15 @@ pub(crate) async fn run_watcher_loop(service: crate::Service) {
                 &mut cursor,
             )
         })
-        .unwrap_or_default();
+        .unwrap_or_else(|_| (Vec::new(), true));
+
+        if !has_remaining && ready.is_empty() {
+            service.peer_hub.set_watchers_active(false);
+            if db(&service.database, peer_sessions::has_any_watchers).unwrap_or(false) {
+                service.peer_hub.activate_watchers();
+            }
+            continue;
+        }
 
         for item in ready {
             let sub_is_self = item.subscriber_host_id == self_id
