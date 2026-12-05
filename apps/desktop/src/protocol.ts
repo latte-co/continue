@@ -207,6 +207,9 @@ export type SessionWatchOutcome = {
   mode: PeerWatchMode;
   already_settled: boolean;
   settled_status?: Status;
+  queued_messages?: number;
+  queue_paused?: boolean;
+  queue_pause_reason?: string;
   summary?: string;
 };
 export type ExecutionPhase = "waiting" | "thinking" | "replying";

@@ -2673,6 +2673,52 @@ pub fn deliver_local_notice(
     })
 }
 
+fn format_paused_queue_line(live: &SessionLiveStatus) -> Option<String> {
+    if !live.queue_paused || live.queued_messages == 0 {
+        return None;
+    }
+    Some(
+        if let Some(reason) = live.queue_pause_reason.as_deref().filter(|s| !s.is_empty()) {
+            format!(
+                "队列状态：已暂停（剩余 {} 条待发消息：{reason}）",
+                live.queued_messages
+            )
+        } else {
+            format!(
+                "队列状态：已暂停（剩余 {} 条待发消息）",
+                live.queued_messages
+            )
+        },
+    )
+}
+
+fn format_settled_watch_summary(live: &SessionLiveStatus) -> Option<String> {
+    let status_line = live
+        .status_message
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .map(|err| format!("状态说明：{err}"));
+    let queue_line = format_paused_queue_line(live);
+    let reply = live
+        .last_assistant_text
+        .as_deref()
+        .filter(|s| !s.is_empty());
+    if status_line.is_none() && queue_line.is_none() {
+        return reply.map(str::to_owned);
+    }
+    let mut parts = Vec::new();
+    if let Some(line) = status_line {
+        parts.push(line);
+    }
+    if let Some(line) = queue_line {
+        parts.push(line);
+    }
+    if let Some(reply) = reply {
+        parts.push(format!("最新回复摘要：\n{reply}"));
+    }
+    Some(parts.join("\n"))
+}
+
 pub fn register_local_watcher(
     store: &Store,
     runs: &Runs,
@@ -2698,6 +2744,7 @@ pub fn register_local_watcher(
         && queue_settled
         && status.total_turns > 0
     {
+        let summary = format_settled_watch_summary(&status);
         return Ok(SessionWatchOutcome {
             watcher_id: String::new(),
             target_host_id: self_id.to_owned(),
@@ -2706,7 +2753,10 @@ pub fn register_local_watcher(
             mode: effective_mode,
             already_settled: true,
             settled_status: Some(status.meta.status),
-            summary: status.last_assistant_text,
+            queued_messages: Some(status.queued_messages),
+            queue_paused: Some(status.queue_paused),
+            queue_pause_reason: status.queue_pause_reason,
+            summary,
         });
     }
     let count: u32 = store
@@ -2770,6 +2820,9 @@ pub fn register_local_watcher(
         mode: effective_mode,
         already_settled: false,
         settled_status: None,
+        queued_messages: None,
+        queue_paused: None,
+        queue_pause_reason: None,
         summary: None,
     })
 }
@@ -2950,28 +3003,18 @@ pub fn collect_ready_watchers(
         if let Some(note) = row.note.as_deref().filter(|s| !s.is_empty()) {
             summary_text.push_str(&format!("\n订阅备注：{note}"));
         }
-        if let Some(err) = live.status_message.as_deref().filter(|s| !s.is_empty()) {
-            summary_text.push_str(&format!("\n状态说明：{err}"));
-        }
-        if live.queue_paused && live.queued_messages > 0 {
-            if let Some(reason) = live.queue_pause_reason.as_deref().filter(|s| !s.is_empty()) {
-                summary_text.push_str(&format!(
-                    "\n队列状态：已暂停（剩余 {} 条待发消息：{reason}）",
-                    live.queued_messages
-                ));
+        if let Some(details) = format_settled_watch_summary(&live) {
+            if live
+                .status_message
+                .as_deref()
+                .is_some_and(|s| !s.is_empty())
+                || (live.queue_paused && live.queued_messages > 0)
+            {
+                summary_text.push('\n');
+                summary_text.push_str(&details);
             } else {
-                summary_text.push_str(&format!(
-                    "\n队列状态：已暂停（剩余 {} 条待发消息）",
-                    live.queued_messages
-                ));
+                summary_text.push_str(&format!("\n最新回复摘要：\n{details}"));
             }
-        }
-        if let Some(reply) = live
-            .last_assistant_text
-            .as_deref()
-            .filter(|s| !s.is_empty())
-        {
-            summary_text.push_str(&format!("\n最新回复摘要：\n{reply}"));
         }
         ready.push(ReadyWatcherNotification {
             id: row.id,
@@ -4402,7 +4445,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let proj_dir = dir.path().join("repo");
         std::fs::create_dir_all(&proj_dir).unwrap();
-        let store = Store::open(&dir.path().join("state.sqlite")).unwrap();
+        let mut store = Store::open(&dir.path().join("state.sqlite")).unwrap();
         let project = store
             .add_named_project(&proj_dir, Some("Watchers"))
             .unwrap();
@@ -4549,6 +4592,88 @@ mod tests {
             )
             .unwrap();
         assert_eq!(remaining, 0);
+
+        // Immediate `already_settled` watch outcomes on failed/stopped sessions with a
+        // paused non-empty queue must disclose remaining queue count, pause reason, and status message.
+        let mut failed_paused = store
+            .create_session(project.id.clone(), "claude".into())
+            .unwrap();
+        failed_paused.title = "Failed With Paused Queue".into();
+        failed_paused.status = Status::Failed;
+        store.save(&failed_paused).unwrap();
+        store
+            .event(
+                &failed_paused.id,
+                EventKind::User {
+                    text: "run deploy".into(),
+                    request_id: "fp-u1".into(),
+                },
+            )
+            .unwrap();
+        store
+            .event(
+                &failed_paused.id,
+                EventKind::Text {
+                    text: "partial deploy output".into(),
+                },
+            )
+            .unwrap();
+        store
+            .state(
+                &failed_paused.id,
+                Status::Failed,
+                Some("构建步骤退出码 1".into()),
+            )
+            .unwrap();
+        store
+            .enqueue(
+                &failed_paused.id,
+                &crate::runtime::SendTurn {
+                    request_id: "fp-q1".into(),
+                    text: "queued follow-up".into(),
+                    model: None,
+                    fingerprint: None,
+                    config: crate::providers::LaunchConfig {
+                        environment: Default::default(),
+                        traex_model: None,
+                        provider: None,
+                        model: None,
+                        effort: None,
+                        permission_mode: None,
+                        settings_dir: Default::default(),
+                    },
+                },
+            )
+            .unwrap();
+        store
+            .pause_queue(&failed_paused.id, Some("当前执行未完成，队列已暂停"))
+            .unwrap();
+
+        let immediate = register_local_watcher(
+            &store,
+            &runs,
+            &redactor,
+            ("local", "本机"),
+            &failed_paused.id,
+            &caller,
+            (PeerWatchMode::Wake, None),
+        )
+        .unwrap();
+        assert!(immediate.already_settled);
+        assert_eq!(immediate.settled_status, Some(Status::Failed));
+        assert_eq!(immediate.queued_messages, Some(1));
+        assert_eq!(immediate.queue_paused, Some(true));
+        assert_eq!(
+            immediate.queue_pause_reason.as_deref(),
+            Some("当前执行未完成，队列已暂停")
+        );
+        let immediate_summary = immediate.summary.as_deref().unwrap_or_default();
+        assert!(
+            immediate_summary.contains("构建步骤退出码 1")
+                && immediate_summary.contains("剩余 1 条待发消息：当前执行未完成，队列已暂停")
+                && immediate_summary.contains("partial deploy output"),
+            "immediate settled watch summary must include status message, paused queue details, and reply: {immediate_summary}"
+        );
     }
 
     #[tokio::test]

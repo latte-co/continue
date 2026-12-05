@@ -1478,6 +1478,21 @@ fn render_human(resp: CliWireResponse) {
                     outcome.target_title,
                     outcome.settled_status
                 );
+                if outcome.queue_paused == Some(true)
+                    && outcome.queued_messages.unwrap_or(0) > 0
+                    && !outcome
+                        .summary
+                        .as_deref()
+                        .is_some_and(|s| s.contains("队列状态：已暂停"))
+                {
+                    println!(
+                        "Queue paused ({} queued): {}",
+                        outcome.queued_messages.unwrap_or(0),
+                        neutralize_closing_tags(
+                            outcome.queue_pause_reason.as_deref().unwrap_or("paused")
+                        )
+                    );
+                }
                 if let Some(summary) = &outcome.summary {
                     println!("Summary:\n{}", neutralize_closing_tags(summary));
                 }
