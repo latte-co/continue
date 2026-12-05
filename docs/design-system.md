@@ -46,7 +46,7 @@ The composer trigger combines `<model label> + <effort>` with a single chevron. 
 
 In **Connections & Agents** (`连接与 Agent`), each Agent card provides a host-isolated monospace `NAME=value` editor with dirty/validity/capability-gated save and in-memory draft retention across tab/host switches and reconnects.
 
-In **Settings → Appearance** (`设置 → 外观`), `System / Light / Dark` modes maintain independent palettes, fonts, weights, sidebar translucency (in-app blend/blur, distinct from macOS desktop vibrancy), and contrast sliders (warning on low text contrast). Editing the inactive polarity updates only the live preview card. Appearance persists solely in WebView `localStorage` (`latte-work.appearance.v1`); **Restore Defaults** (`恢复默认`) resets only the currently edited polarity. Theme JSON (`version: 1`, `≤ 32 KiB`) validates completely before atomic application via **Import / Copy Theme** (`导入 / 复制主题`; see [Theme Import and Copy](themes.md)).
+In **Settings → Appearance** (`设置 → 外观`), `System / Light / Dark` modes maintain independent palettes, fonts, weights, sidebar translucency (in-app blend/blur, distinct from macOS desktop vibrancy), and contrast sliders (warning on low text contrast). Editing the inactive polarity updates only the live preview card. Appearance persists solely in WebView `localStorage` (`continue.appearance.v1`); **Restore Defaults** (`恢复默认`) resets only the currently edited polarity. Theme JSON (`version: 1`, `≤ 32 KiB`) validates completely before atomic application via **Import / Copy Theme** (`导入 / 复制主题`; see [Theme Import and Copy](themes.md)).
 
 ## Workbench & File Viewer Layout
 

@@ -60,7 +60,7 @@ beforeEach(() => {
   localStorage.clear();
   // Existing cases isolate project/pinned rows; recent navigation is covered below.
   localStorage.setItem(
-    "latte-work.sidebar-sections.v1",
+    "continue.sidebar-sections.v1",
     JSON.stringify({ recent: false }),
   );
   vi.clearAllMocks();
@@ -374,7 +374,7 @@ it.each(["project", "pinned", "recent"])(
     const failed = session("failed", true);
     if (list === "recent")
       localStorage.setItem(
-        "latte-work.sidebar-sections.v1",
+        "continue.sidebar-sections.v1",
         JSON.stringify({ recent: true }),
       );
     mocks.request.mockImplementation(async (_, request) =>
@@ -489,7 +489,7 @@ it("opens recent history across projects and hosts without selecting on startup"
   fireEvent.click(recent.getByRole("button", { name: "最近" }));
   expect(recent.queryByRole("button", { name: "Remote history" })).toBeNull();
   expect(
-    JSON.parse(localStorage.getItem("latte-work.sidebar-sections.v1")!).recent,
+    JSON.parse(localStorage.getItem("continue.sidebar-sections.v1")!).recent,
   ).toBe(false);
 });
 it("keeps loaded recent history visible through a failed refresh and retry", async () => {

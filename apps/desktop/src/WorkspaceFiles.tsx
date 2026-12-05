@@ -22,7 +22,7 @@ import {
   Subbar,
 } from "./ui";
 
-const WRAP_STORAGE_KEY = "latte-work.file-wrap.v1";
+const WRAP_STORAGE_KEY = "continue.file-wrap.v1";
 
 function savedWrap() {
   try {

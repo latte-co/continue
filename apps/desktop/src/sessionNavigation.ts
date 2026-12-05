@@ -96,7 +96,7 @@ export function pinnedSessions(
 export function readPinnedCache(): Record<string, Session[]> {
   try {
     const data: unknown = JSON.parse(
-      localStorage.getItem("latte-work.pinned-sessions.v1") ?? "{}",
+      localStorage.getItem("continue.pinned-sessions.v1") ?? "{}",
     );
     if (!data || typeof data !== "object" || Array.isArray(data)) return {};
     return Object.fromEntries(

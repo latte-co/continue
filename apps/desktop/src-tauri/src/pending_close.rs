@@ -1,8 +1,8 @@
 //! Explicit quit residual resources: finish local closes, reattach remote sessions.
 //! No passwords, prompts or Provider secrets.
 use crate::{Connections, Host};
-use latte_work_client::{Client, CloseReceipt};
-use latte_work_protocol::lifecycle::{RESOURCE_BATCH_LIMIT, Resource};
+use continue_client::{Client, CloseReceipt};
+use continue_protocol::lifecycle::{RESOURCE_BATCH_LIMIT, Resource};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeSet, HashSet},
@@ -471,13 +471,13 @@ async fn has_unconfirmed_close(client: &mut Client, resource: &Resource) -> Resu
         return Ok(false);
     };
     let response = client
-        .request(latte_work_protocol::Request::Session {
+        .request(continue_protocol::Request::Session {
             session_id: id.clone(),
         })
         .await
         .map_err(|e| format!("{e:#}"))?;
     Ok(
-        matches!(response, latte_work_protocol::Response::Session { session }
+        matches!(response, continue_protocol::Response::Session { session }
         if session.id == *id && session.agent_close_pending.is_some()),
     )
 }
@@ -1175,13 +1175,13 @@ for line in sys.stdin:
         assert!(!client.is_broken());
         assert!(matches!(
             client
-                .request(latte_work_protocol::Request::Hello { version: 1 })
+                .request(continue_protocol::Request::Hello { version: 1 })
                 .await
                 .unwrap(),
-            latte_work_protocol::Response::Hello { .. }
+            continue_protocol::Response::Hello { .. }
         ));
         client
-            .request(latte_work_protocol::Request::ConfirmAgentClosed {
+            .request(continue_protocol::Request::ConfirmAgentClosed {
                 session_id: "session".into(),
                 close_id: "verify-1".into(),
             })

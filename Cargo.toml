@@ -1,7 +1,7 @@
 [workspace]
 resolver = "2"
-members = ["crates/latte-work-protocol", "crates/latte-work-client", "crates/latte-work-config", "crates/latte-work-server", "apps/desktop/src-tauri"]
-default-members = ["crates/latte-work-protocol", "crates/latte-work-client", "crates/latte-work-config", "crates/latte-work-server"]
+members = ["crates/continue-protocol", "crates/continue-client", "crates/continue-config", "crates/continue-server", "apps/desktop/src-tauri"]
+default-members = ["crates/continue-protocol", "crates/continue-client", "crates/continue-config", "crates/continue-server"]
 
 [workspace.package]
 version = "0.1.0"
@@ -9,9 +9,9 @@ edition = "2024"
 rust-version = "1.97"
 
 [workspace.dependencies]
-latte-work-config = { path = "crates/latte-work-config" }
-latte-work-protocol = { path = "crates/latte-work-protocol" }
-latte-work-client = { path = "crates/latte-work-client" }
+continue-config = { path = "crates/continue-config" }
+continue-protocol = { path = "crates/continue-protocol" }
+continue-client = { path = "crates/continue-client" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 anyhow = "1"

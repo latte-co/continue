@@ -1,7 +1,7 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import type { KeyboardEvent, PointerEvent } from "react";
 
-const STORAGE_KEY = "latte-work.file-tree-width.v1";
+const STORAGE_KEY = "continue.file-tree-width.v1";
 const DEFAULT_WIDTH = 240;
 
 function savedWidth() {

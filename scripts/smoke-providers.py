@@ -82,7 +82,7 @@ with tempfile.TemporaryDirectory(prefix='lw-p-', dir='/tmp') as directory:
     httpd = http.server.ThreadingHTTPServer(('127.0.0.1', 0), Handler)
     threading.Thread(target=httpd.serve_forever, daemon=True).start()
     env = {k: v for k, v in os.environ.items() if not k.startswith(('ANTHROPIC_', 'CLAUDE_', 'CLAUDECODE'))}
-    env.update(CLAUDE_CONFIG_DIR=str(root / 'claude'), LATTE_WORK_CLAUDE=claude, CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC='1')
+    env.update(CLAUDE_CONFIG_DIR=str(root / 'claude'), CONTINUE_CLAUDE=claude, CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC='1')
     server = subprocess.Popen([binary, 'serve', '--state-dir', str(root / 'state')], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     try:
         deadline = time.monotonic() + 15

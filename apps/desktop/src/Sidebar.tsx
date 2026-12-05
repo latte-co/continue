@@ -47,7 +47,7 @@ import type { Session } from "./protocol";
 import type { Workbench } from "./useWorkbench";
 import type { SidebarPreview } from "./useSidebarPreview";
 const PROJECT_SESSION_LIMIT = 5;
-const PROJECT_EXPANSION_KEY = "latte-work.project-expansion.v1";
+const PROJECT_EXPANSION_KEY = "continue.project-expansion.v1";
 
 function readProjectExpansion(): Record<string, boolean> {
   try {
@@ -129,7 +129,7 @@ export function Sidebar({
     const defaults = { pinned: true, projects: true, recent: true };
     try {
       const value: unknown = JSON.parse(
-        localStorage.getItem("latte-work.sidebar-sections.v1") ?? "null",
+        localStorage.getItem("continue.sidebar-sections.v1") ?? "null",
       );
       if (!value || typeof value !== "object") return defaults;
       return {
@@ -153,7 +153,7 @@ export function Sidebar({
   useEffect(() => {
     try {
       localStorage.setItem(
-        "latte-work.sidebar-sections.v1",
+        "continue.sidebar-sections.v1",
         JSON.stringify(sections),
       );
     } catch {

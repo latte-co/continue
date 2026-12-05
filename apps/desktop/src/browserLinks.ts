@@ -1,6 +1,6 @@
 import { useSyncExternalStore } from "react";
 export type LinkTarget = "internal" | "system";
-const key = "latte-work.link-target.v1";
+const key = "continue.link-target.v1";
 const listeners = new Set<() => void>();
 export function readLinkTarget(): LinkTarget {
   try {

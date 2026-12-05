@@ -2,7 +2,7 @@ import type { Project } from "./protocol";
 
 export type ProjectCatalog = Record<string, Project[]>;
 export type HostedProject = Project & { hostId: string };
-const key = "latte-work.projects.v1";
+const key = "continue.projects.v1";
 
 // A display cache keeps offline projects reachable. The server remains authoritative.
 export function readCatalog(): ProjectCatalog {

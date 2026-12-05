@@ -92,7 +92,7 @@ export function clampWorkspaceWidth(
     stageAvailableWidth(windowWidth, sidebarWidth),
   );
 }
-const prefix = "latte-work.conversation-workspace.v1:";
+const prefix = "continue.conversation-workspace.v1:";
 const cache = new Map<string, WorkspaceState>();
 const listeners = new Set<() => void>();
 let nextMarkdownPreviewRequest = 0;

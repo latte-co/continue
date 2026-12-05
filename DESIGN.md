@@ -624,7 +624,7 @@ var(--color-border)`) `.activity-well` containers:
   - **Lazy Theme-Synced `mermaid` Diagrams**: Splits `mermaid` into an on-demand
     async chunk, enforces `securityLevel: "strict"` + pure SVG `<text>`
     (`htmlLabels: false`) + DOM SVG sanitization, and re-renders live on
-    `latte-work:appearance` theme switches.
+    `continue:appearance` theme switches.
 - **Shadow-Isolated Dot-Grid Canvas & Fullscreen Lightbox**:
   - Mounts rendered SVGs inside an open `ShadowRoot` while keeping `<pre hidden>`
     in the light DOM so CSS `<style>` rules stay isolated and `annotations.ts`
