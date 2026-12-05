@@ -329,7 +329,10 @@ impl Claude {
             && !prompt.trim().is_empty()
             && !prompt.trim_start().starts_with('/')
         {
-            self.title_description = Some(super::titles::Context::new(prompt));
+            self.title_description = Some(super::titles::Context::with_mode(
+                prompt,
+                self.side_parent.is_some(),
+            ));
         }
     }
     fn set_accounting_model(&mut self, model: Option<String>) {
@@ -1452,6 +1455,12 @@ impl Claude {
             && m["subtype"] == "session_title_changed"
             && m["parent_tool_use_id"].is_null()
         {
+            // `--fork-session` replays the parent's `custom-title` at startup
+            // under the child's `session_id`, and side chats block `/rename`.
+            // Only an explicit host `RenameTitle` is authoritative here.
+            if self.side_parent.is_some() && self.renaming.is_none() {
+                return Ok(output);
+            }
             // This event carries the explicit session name, not aiTitle. An
             // external native rename must supersede an earlier host rename.
             if let Some(title) = bounded_field(&m, "title", 800) {
@@ -2114,19 +2123,32 @@ impl Claude {
                 {
                     self.title_attempted = true;
                     output.push(Action::TitleRequested);
-                    self.generating_title_for = Some(native_session_id);
                     if let Some(reply) = m["result"].as_str() {
                         context.reply(reply);
                     }
                     let description = context.description();
-                    let Action::Write(bytes) = write_action(json!({
-                        "type": "control_request", "request_id": "latte-generate-title",
-                        "request": {"subtype": "generate_session_title", "description": description, "persist": true}
-                    }))?
-                    else {
-                        unreachable!()
-                    };
-                    output.push(Action::MetadataWrite(bytes));
+                    if self.side_parent.is_some() {
+                        // `--fork-session` inherits the parent's `atis-latch` /
+                        // `ai-title` / `custom-title`, causing in-process
+                        // `generate_session_title` to return the parent's title.
+                        // Run an isolated ephemeral title request instead.
+                        output.push(Action::GenerateTitle {
+                            native_session_id,
+                            description,
+                            model: self.accounting_model.clone(),
+                            native_provider: None,
+                        });
+                    } else {
+                        self.generating_title_for = Some(native_session_id);
+                        let Action::Write(bytes) = write_action(json!({
+                            "type": "control_request", "request_id": "latte-generate-title",
+                            "request": {"subtype": "generate_session_title", "description": description, "persist": true}
+                        }))?
+                        else {
+                            unreachable!()
+                        };
+                        output.push(Action::MetadataWrite(bytes));
+                    }
                 }
                 output.push(Action::Finished { failed, message });
                 self.last_result = m["result"].as_str().map(str::to_owned);
@@ -2865,6 +2887,189 @@ fn provider_settings(
         json!({"env":{}})
     };
     Ok(settings)
+}
+
+pub(crate) fn start_side_title(
+    session_id: &str,
+    binary: &str,
+    cwd: &str,
+    config: &LaunchConfig,
+    description: &str,
+) -> Result<super::codex_jobs::JobHandle<String>> {
+    let (binary, cwd, config, description) = (
+        binary.to_owned(),
+        cwd.to_owned(),
+        config.clone(),
+        description.to_owned(),
+    );
+    super::codex_jobs::registry().start(
+        super::codex_jobs::JobScope::session(session_id),
+        super::codex_jobs::JobKind::Title,
+        move |owner| {
+            Box::pin(
+                async move { run_side_title(owner, &binary, &cwd, &config, &description).await },
+            )
+        },
+    )
+}
+
+async fn run_side_title(
+    owner: &mut super::codex_jobs::ChildOwner,
+    binary: &str,
+    cwd: &str,
+    config: &LaunchConfig,
+    description: &str,
+) -> Result<String> {
+    use futures_util::StreamExt;
+    use tokio::io::AsyncWriteExt;
+    use tokio_util::codec::{FramedRead, LinesCodec};
+
+    let mut command = crate::agent_environment::command(binary);
+    command.envs(&config.environment.0);
+    command.args([
+        "-p",
+        "--no-session-persistence",
+        "--permission-mode=plan",
+        "--safe-mode",
+        "--strict-mcp-config",
+        "--no-chrome",
+        "--tools",
+        "Read,Glob,Grep,Skill",
+        "--input-format",
+        "stream-json",
+        "--output-format",
+        "stream-json",
+        "--verbose",
+    ]);
+    command
+        .current_dir(cwd)
+        .env_remove("CLAUDECODE")
+        .env("CLAUDE_CODE_SDK_READS_SESSION_STATE", "1");
+    if let Some(level) = config.effort {
+        command.env("CLAUDE_CODE_EFFORT_LEVEL", level.as_str());
+        command.arg(format!("--effort={}", level.as_str()));
+    }
+    let mut settings = provider_settings(&mut command, config, false)?;
+    if let Some(level) = config.effort {
+        settings["env"]["CLAUDE_CODE_EFFORT_LEVEL"] = json!(level.as_str());
+    }
+    settings["disableAllHooks"] = json!(true);
+    let mut settings_file = tempfile::Builder::new()
+        .prefix("claude-side-title-")
+        .suffix(".json")
+        .tempfile_in(&config.settings_dir)?;
+    settings_file.write_all(&serde_json::to_vec(&settings)?)?;
+    settings_file.flush()?;
+    command.arg("--settings").arg(settings_file.path());
+    command
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    let child = owner.spawn(command)?;
+    let _settings_file = settings_file;
+    let mut stdin = child.stdin.take().context("Claude 标题 stdin 缺失")?;
+    let mut stdout = FramedRead::new(
+        child.stdout.take().context("Claude 标题 stdout 缺失")?,
+        LinesCodec::new_with_max_length(256 * 1024),
+    );
+    let mut total_bytes = 0usize;
+    let mut total_messages = 0usize;
+
+    let send_frame = async |input: &mut tokio::process::ChildStdin, value: Value| -> Result<()> {
+        let mut bytes = serde_json::to_vec(&value)?;
+        bytes.push(b'\n');
+        input.write_all(&bytes).await?;
+        input.flush().await?;
+        Ok(())
+    };
+    let next_frame = async |output: &mut FramedRead<tokio::process::ChildStdout, LinesCodec>,
+                            bytes: &mut usize,
+                            messages: &mut usize|
+           -> Result<Value> {
+        let line = output.next().await.context("Claude 标题请求提前结束")??;
+        *bytes += line.len();
+        *messages += 1;
+        if *bytes > 1024 * 1024 || *messages > 512 {
+            bail!("Claude 标题响应超出限制");
+        }
+        let message: Value = serde_json::from_str(&line)?;
+        if message["type"] == "control_request" {
+            bail!("Claude 标题请求不能执行工具或请求交互");
+        }
+        Ok(message)
+    };
+
+    send_frame(
+        &mut stdin,
+        json!({
+            "type": "control_request",
+            "request_id": "latte-init",
+            "request": {"subtype": "initialize"}
+        }),
+    )
+    .await?;
+    loop {
+        let message = next_frame(&mut stdout, &mut total_bytes, &mut total_messages).await?;
+        if message["type"] == "control_response"
+            && message["response"]["request_id"] == "latte-init"
+        {
+            if message["response"]["subtype"] != "success" {
+                bail!(
+                    "Claude 标题初始化失败：{}",
+                    bounded_field(&message["response"], "error", 300)
+                        .unwrap_or_else(|| "初始化被拒绝".into())
+                );
+            }
+            break;
+        }
+    }
+
+    send_frame(
+        &mut stdin,
+        json!({
+            "type": "control_request",
+            "request_id": "latte-generate-title",
+            "request": {
+                "subtype": "generate_session_title",
+                "description": description,
+                "persist": false
+            }
+        }),
+    )
+    .await?;
+    loop {
+        let message = next_frame(&mut stdout, &mut total_bytes, &mut total_messages).await?;
+        if message["type"] == "control_response"
+            && message["response"]["request_id"] == "latte-generate-title"
+        {
+            let _ = send_frame(
+                &mut stdin,
+                json!({
+                    "type": "control_request",
+                    "request_id": "latte-end-session",
+                    "request": {"subtype": "end_session", "reason": "client_quit"}
+                }),
+            )
+            .await;
+            if message["response"]["subtype"] != "success" {
+                bail!(
+                    "{}",
+                    bounded_field(&message["response"], "error", 300)
+                        .unwrap_or_else(|| "当前 Agent 不支持此操作".into())
+                );
+            }
+            let title = message["response"]["response"]["title"]
+                .as_str()
+                .map(str::trim)
+                .filter(|title| {
+                    !title.is_empty()
+                        && title.chars().count() <= 200
+                        && !title.chars().any(char::is_control)
+                })
+                .context("未返回有效标题")?;
+            return Ok(title.to_owned());
+        }
+    }
 }
 
 #[cfg(test)]
@@ -5652,5 +5857,169 @@ mod tests {
         .unwrap();
         assert!(a.background_close_complete());
         assert!(!a.has_background_work());
+    }
+
+    #[test]
+    fn side_chat_ignores_inherited_title_event_and_requests_isolated_title_generation() {
+        use super::*;
+        let settings_dir = tempfile::tempdir().unwrap();
+        let config = LaunchConfig {
+            environment: latte_work_protocol::AgentEnvironment::default(),
+            provider: None,
+            settings_dir: settings_dir.path().to_path_buf(),
+            model: None,
+            traex_model: None,
+            effort: None,
+            permission_mode: None,
+        };
+        let mut side = Claude::default();
+        side.set_side_parent("11111111-1111-4111-8111-111111111111".into())
+            .unwrap();
+        let _ = side
+            .command(
+                "claude",
+                settings_dir.path().to_str().unwrap(),
+                None,
+                &config,
+            )
+            .unwrap();
+        let child_id = side.expected_side_id.unwrap().to_string();
+
+        let _ = side
+            .advance(Input::Start {
+                prompt: "> 父会话引用\n\n分析侧边对话第一轮问题",
+            })
+            .unwrap();
+
+        // `--fork-session` replays the parent's `custom-title` at startup under the child ID.
+        let startup_title = side
+            .advance(Input::Message(
+                &json!({
+                    "type": "system",
+                    "subtype": "session_title_changed",
+                    "session_id": child_id,
+                    "title": "Inherited Parent Manual Title"
+                })
+                .to_string(),
+            ))
+            .unwrap();
+        assert!(
+            !startup_title
+                .iter()
+                .any(|action| matches!(action, Action::NativeName(_)))
+        );
+        assert!(!side.native_named);
+
+        let _ = side
+            .advance(Input::Message(
+                &json!({
+                    "type": "control_response",
+                    "response": {
+                        "subtype": "success",
+                        "request_id": "latte-init",
+                        "response": {
+                            "current_permission_mode": "plan",
+                            "commands": []
+                        }
+                    }
+                })
+                .to_string(),
+            ))
+            .unwrap();
+        let _ = side
+            .advance(Input::Message(
+                &json!({
+                    "type": "system",
+                    "subtype": "init",
+                    "session_id": child_id,
+                    "tools": ["Read", "Glob", "Grep", "Skill"],
+                    "mcp_servers": []
+                })
+                .to_string(),
+            ))
+            .unwrap();
+        let _ = side
+            .advance(Input::Message(
+                &json!({
+                    "type": "assistant",
+                    "message": {
+                        "content": [{"type": "text", "text": "第一轮侧聊结论"}]
+                    }
+                })
+                .to_string(),
+            ))
+            .unwrap();
+        let completed = side
+            .advance(Input::Message(
+                &json!({
+                    "type": "result",
+                    "subtype": "success",
+                    "is_error": false
+                })
+                .to_string(),
+            ))
+            .unwrap();
+
+        assert!(
+            completed
+                .iter()
+                .any(|action| matches!(action, Action::TitleRequested))
+        );
+        assert!(
+            !completed
+                .iter()
+                .any(|action| matches!(action, Action::MetadataWrite(_))),
+            "side chats must not use in-process generate_session_title"
+        );
+        let generated = completed.iter().find_map(|action| match action {
+            Action::GenerateTitle {
+                native_session_id,
+                description,
+                ..
+            } => Some((native_session_id.as_str(), description.as_str())),
+            _ => None,
+        });
+        assert_eq!(
+            generated,
+            Some((
+                child_id.as_str(),
+                "分析侧边对话第一轮问题\n\nAssistant reply:\n第一轮侧聊结论"
+            ))
+        );
+
+        // Explicit host rename on the live side chat remains authoritative.
+        let _ = side
+            .advance(Input::RenameTitle {
+                id: "host-rename-1",
+                title: "用户重命名侧聊",
+            })
+            .unwrap();
+        let _ = side
+            .advance(Input::Message(
+                &json!({
+                    "type": "system",
+                    "subtype": "session_title_changed",
+                    "session_id": child_id,
+                    "title": "用户重命名侧聊"
+                })
+                .to_string(),
+            ))
+            .unwrap();
+        let renamed = side
+            .advance(Input::Message(
+                &json!({
+                    "type": "control_response",
+                    "response": {
+                        "subtype": "success",
+                        "request_id": "host-rename-1"
+                    }
+                })
+                .to_string(),
+            ))
+            .unwrap();
+        assert!(matches!(
+            renamed.as_slice(),
+            [Action::TitleRenamed(Ok(title))] if title == "用户重命名侧聊"
+        ));
     }
 }

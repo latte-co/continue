@@ -49,16 +49,29 @@ impl ConfirmedNotStarted {
 }
 
 fn initial_prompt_title(text: &str, is_side_chat: bool) -> String {
+    let visible = crate::predictions::visible_prompt(text);
     if is_side_chat {
-        text.lines()
+        visible
+            .lines()
             .map(str::trim)
             .find(|line| !line.is_empty() && !line.starts_with('>'))
-            .unwrap_or(text.trim())
+            .or_else(|| {
+                visible
+                    .lines()
+                    .map(|line| line.trim_start_matches('>').trim())
+                    .find(|line| !line.is_empty())
+            })
+            .unwrap_or("侧边聊天")
             .chars()
             .take(48)
             .collect()
     } else {
-        text.chars().take(48).collect()
+        let base = if visible.trim().is_empty() {
+            text
+        } else {
+            visible
+        };
+        base.chars().take(48).collect()
     }
 }
 
@@ -6938,5 +6951,45 @@ mod legacy_snapshot_compatibility {
                 .unwrap()
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn side_chat_initial_title_ignores_quotes_and_manifests_and_respects_manual_rename() {
+        assert_eq!(
+            initial_prompt_title(
+                "> 父对话摘录\n\n定位缓存击穿原因\n\n引用（相对项目；绝对路径在当前主机，按现有权限读取）：\n[{\"path\":\"a.rs\"}]",
+                true
+            ),
+            "定位缓存击穿原因"
+        );
+        assert_eq!(
+            initial_prompt_title("> 仅包含引用行的问题", true),
+            "仅包含引用行的问题"
+        );
+        assert_eq!(
+            initial_prompt_title(
+                "\n\n会话注释（所选原文与用户评论）：\n{\"version\":1}",
+                true
+            ),
+            "侧边聊天"
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let project_dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("state.sqlite")).unwrap();
+        let project = store.add_project(project_dir.path()).unwrap();
+        let mut parent = store.create_session(project.id, "claude".into()).unwrap();
+        parent.native_id = Some("11111111-1111-4111-8111-111111111111".into());
+        parent.title = "主会话标题".into();
+        parent.custom_title = true;
+        store.save(&parent).unwrap();
+
+        let side = store.open_side_chat(&parent.id, None).unwrap();
+        assert_eq!(side.title, "侧边聊天");
+        assert!(!side.custom_title);
+
+        let renamed = store.rename_session(&side.id, "手动命名的侧聊").unwrap();
+        assert_eq!(renamed.title, "手动命名的侧聊");
+        assert!(renamed.custom_title);
     }
 }

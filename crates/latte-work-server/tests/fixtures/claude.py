@@ -7,6 +7,7 @@ import sys,json,time,os,subprocess,threading,pathlib,re
 managed_hook_root = os.environ.get('LATTE_FIXTURE_MANAGED_HOOK_ROOT')
 prediction_process = '--system-prompt' in sys.argv and 'Predict one short' in sys.argv[sys.argv.index('--system-prompt') + 1]
 side_process = '--append-system-prompt' in sys.argv and 'This is a side conversation.' in sys.argv[sys.argv.index('--append-system-prompt') + 1]
+no_persistence = '--no-session-persistence' in sys.argv
 
 def managed_record(file: str, value: dict) -> None:
     if managed_hook_root:
@@ -14,10 +15,10 @@ def managed_record(file: str, value: dict) -> None:
             record.write(json.dumps(value, ensure_ascii=False) + '\n')
 
 def managed_user_prompt(text: str) -> None:
-    managed_record('managed-hook-inputs', {'event': 'UserPromptSubmit', 'prompt': text})
+    managed_record('UserPromptSubmit' if False else 'managed-hook-inputs', {'event': 'UserPromptSubmit', 'prompt': text})
 
 managed_record('claude-invocations', {
-    'kind': 'prediction' if prediction_process else 'probe' if any(a.startswith('--permission-mode=latteWorkPermissionProbe') for a in sys.argv) else 'help' if '--help' in sys.argv else 'version' if '--version' in sys.argv else 'main',
+    'kind': 'prediction' if prediction_process else 'probe' if any(a.startswith('--permission-mode=latteWorkPermissionProbe') for a in sys.argv) else 'help' if '--help' in sys.argv else 'version' if '--version' in sys.argv else 'ephemeral' if no_persistence else 'main',
     'pid': os.getpid(),
 })
 if '--version' in sys.argv:
@@ -72,7 +73,21 @@ elif resume_id:
 project_store=pathlib.Path(os.environ['CLAUDE_CONFIG_DIR'])/'projects'/re.sub(r'[^a-zA-Z0-9]','-',os.path.realpath(os.getcwd()))
 store=project_store/(native_id+'.jsonl')
 if '--fork-session' in sys.argv or (resume_id and side_process):
-    assert (project_store/(resume_id+'.jsonl')).is_file()
+    parent_store=project_store/(resume_id+'.jsonl')
+    assert parent_store.is_file()
+    if '--fork-session' in sys.argv and not no_persistence and not store.exists():
+        # Real Claude `--fork-session` copies the parent transcript and rewrites
+        # `sessionId` on every record (including `ai-title` and `custom-title`).
+        store.parent.mkdir(parents=True,exist_ok=True)
+        rewritten=[]
+        for raw_line in parent_store.read_text().splitlines():
+            if not raw_line.strip():
+                continue
+            entry=json.loads(raw_line)
+            if isinstance(entry,dict) and 'sessionId' in entry:
+                entry['sessionId']=native_id
+            rewritten.append(json.dumps(entry))
+        store.write_text('\n'.join(rewritten)+('\n' if rewritten else ''))
 readonly='--safe-mode' in sys.argv
 if resume_id and '--fork-session' not in sys.argv and side_process and not readonly and pathlib.Path('side-resume-hook-enabled').exists():
     # Model a SessionStart resume hook: initialization can write without a prompt.
@@ -83,7 +98,22 @@ if readonly:
     assert '--permission-mode=plan' in sys.argv
     assert json.loads(pathlib.Path(sys.argv[sys.argv.index('--settings')+1]).read_text())['disableAllHooks']
 name=next((arg.split('=',1)[1] for arg in sys.argv if arg.startswith('--name=')),None)
+persisted_ai_title=None
+persisted_custom_title=None
+if not no_persistence and store.is_file():
+    for raw_line in store.read_text().splitlines():
+        if not raw_line.strip():
+            continue
+        entry=json.loads(raw_line)
+        if entry.get('type')=='ai-title' and entry.get('aiTitle'):
+            persisted_ai_title=entry['aiTitle']
+        elif entry.get('type')=='custom-title' and entry.get('customTitle'):
+            persisted_custom_title=entry['customTitle']
+if name is None and persisted_custom_title:
+    name=persisted_custom_title
 def metadata(value):
+    if no_persistence:
+        return
     store.parent.mkdir(parents=True,exist_ok=True)
     with store.open('a') as f:f.write(json.dumps(value)+'\n')
 turns=0
@@ -151,15 +181,21 @@ for line in sys.stdin:
                 if description=='native-auto-title-unsupported':
                     emit({'type':'control_response','response':{'subtype':'error','request_id':request['request_id'],'error':'unsupported generate_session_title'}})
                     return
-                title=(
-                    'Side generated title'
-                    if description == 'native-auto-title-side'
-                    else 'Friendly generated title'
-                    if description.startswith('native-auto-title') and description != 'native-auto-title-empty'
-                    else None
-                )
-                if description=='native-auto-title-credential':
-                    title='Fix '+os.environ['ANTHROPIC_AUTH_TOKEN']
+                if not no_persistence and (name or persisted_ai_title):
+                    # Real Claude CLI short-circuits `generate_session_title` when
+                    # the session already carries an `atis-latch`, `ai-title` or
+                    # `custom-title` (including records inherited on `--fork-session`).
+                    title=name or persisted_ai_title
+                else:
+                    title=(
+                        'Side generated title'
+                        if description == 'native-auto-title-side'
+                        else 'Friendly generated title'
+                        if description.startswith('native-auto-title') and description != 'native-auto-title-empty'
+                        else None
+                    )
+                    if description in ('native-auto-title-credential', 'native-auto-title-side-credential'):
+                        title='Fix '+os.environ['ANTHROPIC_AUTH_TOKEN']
                 if title and request['request'].get('persist'):
                     metadata({'type':'ai-title','aiTitle':title,'sessionId':native_id})
                     if description=='native-auto-title-credential':
@@ -208,6 +244,10 @@ for line in sys.stdin:
             continue
         if '--no-session-persistence' not in sys.argv and not side_process:
             with open('fixture-agent-pid','w') as f:f.write(str(os.getpid()))
+        if '--fork-session' in sys.argv and persisted_custom_title:
+            # Real Claude `--fork-session` replays the inherited `custom-title`
+            # as a `session_title_changed` system frame under the child ID.
+            emit({'type':'system','subtype':'session_title_changed','title':persisted_custom_title,'session_id':native_id})
         discovered_commands=[{'name':'compact','description':'Compact history','argumentHint':'[instructions]','builtin':True},{'name':'project:check','description':os.path.basename(os.getcwd()),'argumentHint':'<target>'},{'name':'agents','description':'Native child agents','argumentHint':'','builtin':True}]
         for skills_dir in [pathlib.Path(os.environ['CLAUDE_CONFIG_DIR'])/'skills', pathlib.Path(os.getcwd())/'.claude'/'skills']:
             if skills_dir.is_dir():
@@ -221,6 +261,7 @@ for line in sys.stdin:
         resumed=resumed or turns>0
         turns+=1
         metadata({'type':'user','message':{'content':text},'sessionId':native_id})
+        if persisted_ai_title: metadata({'type':'ai-title','aiTitle':persisted_ai_title,'sessionId':native_id})
         if name: metadata({'type':'custom-title','customTitle':name,'sessionId':native_id})
         emit({'type':'system','subtype':'init','session_id':native_id,'tools':['Read','Glob','Grep','Skill'] if readonly else [],'mcp_servers':[]})
         if text=='model-skill-call':

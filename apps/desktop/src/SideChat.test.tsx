@@ -13,7 +13,11 @@ import type { ModelPicker } from "./ModelPicker";
 import { modelSelectionScope } from "./modelSelectionScope";
 import { DraftStore } from "./drafts";
 import { closeSideChat, SideChat, sideDraftKey } from "./SideChat";
-import { openSideChatTab, useWorkspaceState } from "./workspaceState";
+import {
+  openSideChatTab,
+  setSideChatTitle,
+  useWorkspaceState,
+} from "./workspaceState";
 import type { Event, Request, Session } from "./protocol";
 import { ServerRequestError } from "./api";
 import { annotationPrompt, userMessageContent } from "./annotations";
@@ -2107,4 +2111,127 @@ it("keeps existing side-chat links anchored to site/README.md when an earlier pa
 
   fireEvent.click(chip);
   await waitFor(() => expect(openFile).toHaveBeenCalledWith("site/README.md"));
+});
+
+it("persists draft custom title before first send and keeps external renames synced", async () => {
+  const drafts = new DraftStore();
+  const workspaceId = crypto.randomUUID();
+  const sideId = crypto.randomUUID();
+  openSideChatTab(workspaceId, sideId, true, "草稿预设侧聊名", true);
+  const { publishSideChatSession } = await import("./sideChatSessionSync");
+
+  const calls: string[] = [];
+  let serverSession: Session = {
+    ...child,
+    id: sideId,
+    title: "侧边聊天",
+    custom_title: false,
+    title_requested: false,
+  };
+  let events: Event[] = [];
+
+  request.mockImplementation(async (_host, action: Request) => {
+    calls.push(action.method);
+    if (action.method === "agent_permissions")
+      return { kind: "agent_permissions", modes: [] };
+    if (action.method === "agent_commands")
+      return { kind: "agent_commands", commands: [] };
+    if (action.method === "open_side_chat") {
+      return { kind: "session", session: serverSession };
+    }
+    if (action.method === "rename_session") {
+      serverSession = {
+        ...serverSession,
+        title: action.title,
+        custom_title: true,
+      };
+      return { kind: "session", session: serverSession };
+    }
+    if (action.method === "send") {
+      events = [
+        {
+          seq: 1,
+          at: 1,
+          session_id: sideId,
+          event: {
+            kind: "user",
+            request_id: action.request_id,
+            text: action.text,
+          },
+        },
+        {
+          seq: 2,
+          at: 2,
+          session_id: sideId,
+          event: { kind: "state", status: "completed", message: null },
+        },
+      ];
+      serverSession = { ...serverSession, status: "completed" };
+      return { kind: "accepted", duplicate: false };
+    }
+    if (action.method === "poll") {
+      return {
+        kind: "events",
+        session: serverSession,
+        events: action.after === 0 ? events : [],
+        has_more: false,
+      };
+    }
+    throw new Error(`unexpected ${action.method}`);
+  });
+
+  render(
+    <ChatTab
+      parent={parent}
+      sideId={sideId}
+      workspaceId={workspaceId}
+      hostId="local"
+      drafts={drafts}
+      active
+      connected
+      supported
+    />,
+  );
+
+  const input = screen.getByRole<HTMLTextAreaElement>("textbox", {
+    name: "侧边聊天输入",
+  });
+  fireEvent.change(input, { target: { value: "第一轮问题" } });
+  const send = screen.getByRole<HTMLButtonElement>("button", {
+    name: "发送侧边聊天消息",
+  });
+  await waitFor(() => expect(send.disabled).toBe(false));
+  fireEvent.click(send);
+
+  await waitFor(() =>
+    expect(calls).toEqual(
+      expect.arrayContaining(["open_side_chat", "rename_session", "send"]),
+    ),
+  );
+  expect(calls.indexOf("open_side_chat")).toBeLessThan(
+    calls.indexOf("rename_session"),
+  );
+  expect(calls.indexOf("rename_session")).toBeLessThan(calls.indexOf("send"));
+  expect(readWorkspace(workspaceId).tabs[0]).toMatchObject({
+    title: "草稿预设侧聊名",
+    customTitle: true,
+  });
+
+  act(() => {
+    serverSession = {
+      ...serverSession,
+      title: "外部重命名后的侧聊",
+      custom_title: true,
+    };
+    publishSideChatSession(
+      parent.project_id ? "local" : "local",
+      parent.id,
+      serverSession,
+    );
+    setSideChatTitle(workspaceId, sideId, "外部重命名后的侧聊", true);
+  });
+  expect(readWorkspace(workspaceId).tabs[0]).toMatchObject({
+    title: "外部重命名后的侧聊",
+    customTitle: true,
+  });
 });
