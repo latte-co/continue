@@ -49,29 +49,40 @@ impl ConfirmedNotStarted {
 }
 
 fn initial_prompt_title(text: &str, is_side_chat: bool) -> String {
-    let mut clean = text;
-    for marker in [
-        "\n\n引用（相对项目；绝对路径在当前主机，按现有权限读取）：\n",
-        "\n\n文件引用（相对路径基于当前项目根目录；绝对路径位于当前执行主机。仅引用路径，按当前权限读取）：\n",
-        "\n\n会话注释（所选原文与用户评论）：\n",
-    ] {
-        if let Some(idx) = clean.rfind(marker)
-            && idx > 0
-        {
-            clean = &clean[..idx];
-        }
-    }
+    let visible = crate::predictions::visible_prompt(text);
     if is_side_chat {
-        clean
+        visible
             .lines()
             .map(str::trim)
             .find(|line| !line.is_empty() && !line.starts_with('>'))
-            .unwrap_or(clean.trim())
+            .or_else(|| {
+                visible
+                    .lines()
+                    .map(|line| line.trim_start_matches('>').trim())
+                    .find(|line| !line.is_empty())
+            })
+            .unwrap_or("侧边聊天")
+            .chars()
+            .take(48)
+            .collect()
+    } else if visible.trim().is_empty() {
+        "新任务".into()
+    } else {
+        visible.chars().take(48).collect()
+    }
+}
+
+fn legacy_initial_prompt_title(text: &str, is_side_chat: bool) -> String {
+    if is_side_chat {
+        text.lines()
+            .map(str::trim)
+            .find(|line| !line.is_empty() && !line.starts_with('>'))
+            .unwrap_or(text.trim())
             .chars()
             .take(48)
             .collect()
     } else {
-        clean.chars().take(48).collect()
+        text.chars().take(48).collect()
     }
 }
 
@@ -547,7 +558,6 @@ impl Store {
                 match first_prompt
                     .query_row(params![id], |row| row.get::<_, String>(0))
                     .optional()?
-                    .map(|text| initial_prompt_title(&text, is_side_chat))
                 {
                     // Opening a native session alone already records its id, so
                     // only a title that moved past the placeholder proves a
@@ -556,9 +566,15 @@ impl Store {
                     // and a moved-away title is still never regenerated over.
                     None => session.title != "新任务" && session.title != "侧边聊天",
                     // A manual rename is not a generated title; only an
-                    // un-customized title that left the prompt prefix behind
-                    // is that proof.
-                    Some(prefix) => !session.custom_title && session.title != prefix,
+                    // un-customized title that left both legacy and current
+                    // prompt prefixes behind is that proof.
+                    Some(text) => {
+                        let prefix = initial_prompt_title(&text, is_side_chat);
+                        let legacy_prefix = legacy_initial_prompt_title(&text, is_side_chat);
+                        !session.custom_title
+                            && session.title != prefix
+                            && session.title != legacy_prefix
+                    }
                 }
             } else {
                 false
@@ -957,6 +973,19 @@ impl Store {
             .context("会话不存在")?;
         Ok(serde_json::from_str(&data)?)
     }
+    pub fn session_updated_at(&self, id: &str, created_at: f64) -> Result<f64> {
+        let updated: Option<f64> = self
+            .db
+            .query_row(
+                "SELECT e.at FROM events e WHERE e.session_id=?1
+                 AND json_extract(e.data,'$.kind') IN ('user','queued_message_sent','text','tool','tool_result','approval','approval_resolved','subagent')
+                 ORDER BY e.seq DESC LIMIT 1",
+                [id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(updated.unwrap_or(created_at))
+    }
     pub fn create_session(&self, project_id: String, agent: String) -> Result<Session> {
         self.create_session_with_id(project_id, agent, Uuid::new_v4())
     }
@@ -990,6 +1019,7 @@ impl Store {
             side_write_pending: None,
             agent_close_pending: None,
             agent_closed_by_confirmation: None,
+            idle_ms: None,
         };
         self.db.execute(
             "INSERT INTO sessions VALUES (?1,?2,?3)",
@@ -6980,6 +7010,118 @@ mod legacy_snapshot_compatibility {
                 .active_background_tasks(&session.id)
                 .unwrap()
                 .is_empty()
+        );
+    }
+
+    #[test]
+    fn side_chat_initial_title_ignores_quotes_and_manifests_and_respects_manual_rename() {
+        assert_eq!(
+            initial_prompt_title(
+                "> 父对话摘录\n\n定位缓存击穿原因\n\n引用（相对项目；绝对路径在当前主机，按现有权限读取）：\n[{\"path\":\"a.rs\"}]",
+                true
+            ),
+            "定位缓存击穿原因"
+        );
+        assert_eq!(
+            initial_prompt_title("> 仅包含引用行的问题", true),
+            "仅包含引用行的问题"
+        );
+        assert_eq!(
+            initial_prompt_title(
+                "\n\n会话注释（所选原文与用户评论）：\n{\"version\":1}",
+                true
+            ),
+            "侧边聊天"
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let project_dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("state.sqlite")).unwrap();
+        let project = store.add_project(project_dir.path()).unwrap();
+        let mut parent = store.create_session(project.id, "claude".into()).unwrap();
+        parent.native_id = Some("11111111-1111-4111-8111-111111111111".into());
+        parent.title = "主会话标题".into();
+        parent.custom_title = true;
+        store.save(&parent).unwrap();
+
+        let side = store.open_side_chat(&parent.id, None).unwrap();
+        assert_eq!(side.title, "侧边聊天");
+        assert!(!side.custom_title);
+
+        let renamed = store.rename_session(&side.id, "手动命名的侧聊").unwrap();
+        assert_eq!(renamed.title, "手动命名的侧聊");
+        assert!(renamed.custom_title);
+    }
+
+    #[test]
+    fn upgrade_backfill_preserves_auto_naming_for_legacy_manifest_and_whitespace_prompts() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("state.sqlite");
+        let project_dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&db_path).unwrap();
+        let project = store.add_project(project_dir.path()).unwrap();
+
+        let main_prompt = "  检查配置\n\n引用（相对项目；绝对路径在当前主机，按现有权限读取）：\n[{\"path\":\"a.rs\"}]";
+        let mut legacy_main = store
+            .create_session(project.id.clone(), "claude".into())
+            .unwrap();
+        legacy_main.native_id = Some("11111111-1111-4111-8111-111111111111".into());
+        legacy_main.title = legacy_initial_prompt_title(main_prompt, false);
+        store.save(&legacy_main).unwrap();
+        store
+            .db
+            .execute(
+                "INSERT INTO requests(id,session_id,text) VALUES (?1,?2,?3)",
+                params!["req-main", legacy_main.id, main_prompt],
+            )
+            .unwrap();
+
+        let side_prompt = "> 父引用\n\n会话注释（所选原文与用户评论）：\n{\"version\":1}";
+        let mut legacy_side = store.open_side_chat(&legacy_main.id, None).unwrap();
+        legacy_side.native_id = Some("22222222-2222-4222-8222-222222222222".into());
+        legacy_side.title = legacy_initial_prompt_title(side_prompt, true);
+        store.save(&legacy_side).unwrap();
+        store
+            .db
+            .execute(
+                "INSERT INTO requests(id,session_id,text) VALUES (?1,?2,?3)",
+                params!["req-side", legacy_side.id, side_prompt],
+            )
+            .unwrap();
+
+        let mut already_named = store.create_session(project.id, "claude".into()).unwrap();
+        already_named.native_id = Some("33333333-3333-4333-8333-333333333333".into());
+        already_named.title = "已完成的自动标题".into();
+        store.save(&already_named).unwrap();
+        store
+            .db
+            .execute(
+                "INSERT INTO requests(id,session_id,text) VALUES (?1,?2,?3)",
+                params!["req-named", already_named.id, main_prompt],
+            )
+            .unwrap();
+
+        store
+            .db
+            .execute(
+                "UPDATE sessions SET data = json_remove(data, '$.title_requested')",
+                [],
+            )
+            .unwrap();
+        drop(store);
+
+        let upgraded = Store::open(&db_path).unwrap();
+        assert!(
+            !upgraded.session(&legacy_main.id).unwrap().title_requested,
+            "legacy main session still holding raw prompt prefix must retain auto-naming"
+        );
+        assert!(
+            !upgraded.session(&legacy_side.id).unwrap().title_requested,
+            "legacy side session still holding legacy prompt prefix must retain auto-naming"
+        );
+        assert!(
+            upgraded.session(&already_named.id).unwrap().title_requested,
+            "legacy session whose title already moved past prompt prefix marks title_requested"
         );
     }
 }
