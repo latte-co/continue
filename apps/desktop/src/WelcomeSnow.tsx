@@ -320,8 +320,10 @@ export function WelcomeSnowStage({
     let dpr = 1;
     let palette = resolveEffectPalette();
     let rafId: number | null = null;
+    let resumeRafId: number | null = null;
     let exitTimer: ReturnType<typeof setTimeout> | null = null;
     let fadingOut = false;
+    let observingResize = false;
     let lastFrameTime = 0;
     let lastSimTime = 0;
     let composerBounds = { left: 0, right: 0, top: 0 };
@@ -533,8 +535,26 @@ export function WelcomeSnowStage({
       }
     }
 
+    function releaseCanvas() {
+      if (!canvas) return;
+      if (canvas.width !== 0) canvas.width = 0;
+      if (canvas.height !== 0) canvas.height = 0;
+      width = 0;
+      height = 0;
+    }
+
+    function cancelPendingResume() {
+      if (resumeRafId !== null) {
+        if (typeof cancelAnimationFrame === "function") {
+          cancelAnimationFrame(resumeRafId);
+        }
+        resumeRafId = null;
+      }
+    }
+
     function syncMetrics() {
       if (!canvas || !stage || !ctx) return;
+      if (!activeRef.current && !fadingOut) return;
       const rect = canvas.getBoundingClientRect();
       dpr = Math.min(window.devicePixelRatio || 1, 2);
       width = Math.max(0, rect.width);
@@ -573,14 +593,17 @@ export function WelcomeSnowStage({
       }
     }
 
-    function stopLoop(clearCanvas: boolean) {
+    function stopLoop(releaseBackingStore: boolean) {
+      cancelPendingResume();
       if (rafId !== null) {
         if (typeof cancelAnimationFrame === "function") {
           cancelAnimationFrame(rafId);
         }
         rafId = null;
       }
-      if (clearCanvas && ctx && width > 0 && height > 0) {
+      if (releaseBackingStore) {
+        releaseCanvas();
+      } else if (ctx && width > 0 && height > 0) {
         ctx.clearRect(0, 0, width, height);
       }
     }
@@ -1286,17 +1309,53 @@ export function WelcomeSnowStage({
       }
     }
 
+    let ro: ResizeObserver | null = null;
+    if (typeof ResizeObserver !== "undefined") {
+      ro = new ResizeObserver(() => {
+        if (!activeRef.current && !fadingOut) return;
+        syncMetrics();
+        reconcileLoop();
+      });
+    }
+
+    function syncResizeObserver(shouldObserve: boolean) {
+      if (!ro || !stage) return;
+      if (shouldObserve && !observingResize) {
+        ro.observe(stage);
+        const composer = stage.querySelector(".composer");
+        if (composer) ro.observe(composer);
+        observingResize = true;
+      } else if (!shouldObserve && observingResize) {
+        ro.disconnect();
+        observingResize = false;
+      }
+    }
+
     function reconcileLoop() {
+      const wantsStage = activeRef.current || fadingOut;
+      syncResizeObserver(wantsStage);
       const shouldRun =
-        (activeRef.current || fadingOut) &&
+        wantsStage &&
         !pausedRef.current &&
         !document.hidden &&
-        !prefersReducedMotion() &&
-        width > 1 &&
-        height > 1;
+        !prefersReducedMotion();
 
       if (!shouldRun) {
-        stopLoop(!activeRef.current && !fadingOut);
+        stopLoop(!wantsStage || prefersReducedMotion());
+        return;
+      }
+
+      if (width <= 1 || height <= 1) {
+        syncMetrics();
+      }
+      if (width <= 1 || height <= 1) {
+        if (resumeRafId === null) {
+          resumeRafId = requestAnimationFrame(() => {
+            resumeRafId = null;
+            syncMetrics();
+            reconcileLoop();
+          });
+        }
         return;
       }
 
@@ -1317,7 +1376,10 @@ export function WelcomeSnowStage({
 
     syncAll();
 
-    const onVisibility = () => reconcileLoop();
+    const onVisibility = () => {
+      if (!document.hidden) syncMetrics();
+      reconcileLoop();
+    };
     const onAppearance = () => {
       palette = resolveEffectPalette();
       reconcileLoop();
@@ -1327,22 +1389,14 @@ export function WelcomeSnowStage({
       typeof window.matchMedia === "function"
         ? window.matchMedia("(prefers-reduced-motion: reduce)")
         : null;
-    const onMotionChange = () => reconcileLoop();
+    const onMotionChange = () => {
+      if (!prefersReducedMotion()) syncMetrics();
+      reconcileLoop();
+    };
 
     document.addEventListener("visibilitychange", onVisibility);
     window.addEventListener(APPEARANCE_EVENT, onAppearance);
     motionQuery?.addEventListener("change", onMotionChange);
-
-    let ro: ResizeObserver | null = null;
-    if (typeof ResizeObserver !== "undefined") {
-      ro = new ResizeObserver(() => {
-        syncMetrics();
-        reconcileLoop();
-      });
-      ro.observe(stage);
-      const composer = stage.querySelector(".composer");
-      if (composer) ro.observe(composer);
-    }
 
     const handleStateTransition = (
       nextActive: boolean,
@@ -1374,11 +1428,13 @@ export function WelcomeSnowStage({
         exitTimer = setTimeout(() => {
           fadingOut = false;
           resetAllSimulations();
+          syncResizeObserver(false);
           stopLoop(true);
         }, EXIT_FADE_MS);
       } else {
         fadingOut = false;
         resetAllSimulations();
+        syncResizeObserver(false);
         stopLoop(true);
       }
     };
@@ -1396,7 +1452,8 @@ export function WelcomeSnowStage({
 
     return () => {
       if (exitTimer !== null) clearTimeout(exitTimer);
-      stopLoop(false);
+      stopLoop(true);
+      syncResizeObserver(false);
       ro?.disconnect();
       document.removeEventListener("visibilitychange", onVisibility);
       window.removeEventListener(APPEARANCE_EVENT, onAppearance);
@@ -1447,7 +1504,12 @@ export function WelcomeSnowStage({
         aria-hidden="true"
       >
         <div className="welcome-snow-dither" />
-        <canvas ref={canvasRef} className="welcome-snow-canvas" />
+        <canvas
+          ref={canvasRef}
+          width={0}
+          height={0}
+          className="welcome-snow-canvas"
+        />
       </div>
       {effectActive && (
         <FloatingPill

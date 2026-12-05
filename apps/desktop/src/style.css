@@ -1653,7 +1653,6 @@ button.recent-notice {
 }
 .composer {
   position: relative;
-  isolation: isolate;
   border: 0;
   background: var(--color-composer);
   border-radius: var(--radius-island);
@@ -1665,13 +1664,14 @@ button.recent-notice {
   box-shadow: var(--shadow-composer-focus);
 }
 .composer-snow-crest {
+  display: block;
   position: absolute;
   top: -3.5px;
   left: 11px;
-  right: 11px;
+  width: calc(100% - 22px);
   height: 7px;
   pointer-events: none;
-  z-index: 2;
+  z-index: 1;
   opacity: 0;
   transition: opacity 520ms var(--ease-out-expo);
 }
@@ -1684,7 +1684,7 @@ button.recent-notice {
   border-radius: inherit;
   overflow: hidden;
   pointer-events: none;
-  z-index: -1;
+  z-index: 0;
   opacity: 0;
   transition: opacity 420ms var(--ease-out-expo);
 }

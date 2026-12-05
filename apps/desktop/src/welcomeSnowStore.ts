@@ -140,36 +140,34 @@ function parseStoredSettings(raw: string): AmbientMotionSettings | null {
 }
 
 export function readAmbientMotion(): AmbientMotionSettings {
+  if (fallbackSettings !== null) {
+    return setSnapshot(fallbackSettings);
+  }
   try {
     const rawV2 = localStorage.getItem(AMBIENT_MOTION_KEY);
     if (rawV2 !== null) {
       const parsed = parseStoredSettings(rawV2);
       if (parsed) {
-        fallbackSettings = null;
         return setSnapshot(parsed);
       }
     }
     const rawV1 = localStorage.getItem(WELCOME_EFFECT_KEY);
     if (rawV1 === "none") {
-      fallbackSettings = null;
       return setSnapshot({ enabled: false, style: "auto" });
     }
     if (isWelcomeEffectVisual(rawV1)) {
-      fallbackSettings = null;
       return setSnapshot({ enabled: true, style: rawV1 });
     }
     const legacy = localStorage.getItem(LEGACY_WELCOME_SNOW_KEY);
     if (legacy === "false") {
-      fallbackSettings = null;
       return setSnapshot({ enabled: false, style: "auto" });
     }
     if (legacy === "true") {
-      fallbackSettings = null;
       return setSnapshot({ enabled: true, style: "rime-snow" });
     }
-    return setSnapshot(fallbackSettings ?? DEFAULT_SETTINGS);
+    return setSnapshot(DEFAULT_SETTINGS);
   } catch {
-    return setSnapshot(fallbackSettings ?? DEFAULT_SETTINGS);
+    return setSnapshot(DEFAULT_SETTINGS);
   }
 }
 

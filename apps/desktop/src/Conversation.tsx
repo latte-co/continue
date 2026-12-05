@@ -853,38 +853,53 @@ export function Conversation({
     !preparingHistory &&
     !sending &&
     !concealSubmitted;
-  const runStartedAt = useRef<{ sessionId: string; startedAt: number } | null>(
+  const runStartedAtMap = useRef<Map<string, number>>(new Map());
+  const prevSessionStatus = useRef<{ key: string; status: string } | null>(
     null,
   );
   const [completionGlint, setCompletionGlint] = useState(0);
   useEffect(() => {
     const sid = session?.id;
     const status = session?.status;
-    if (!sid || historyLoading) {
-      runStartedAt.current = null;
+    if (!sid || !status || historyLoading) {
       return;
     }
+    const runKey = `${hostId}:${sid}`;
+    const prev = prevSessionStatus.current;
+    prevSessionStatus.current = { key: runKey, status };
+
     if (status === "running") {
-      if (runStartedAt.current?.sessionId !== sid) {
-        runStartedAt.current = { sessionId: sid, startedAt: Date.now() };
+      if (!runStartedAtMap.current.has(runKey)) {
+        if (runStartedAtMap.current.size >= 64) {
+          const oldest = runStartedAtMap.current.keys().next().value;
+          if (oldest !== undefined) runStartedAtMap.current.delete(oldest);
+        }
+        runStartedAtMap.current.set(runKey, Date.now());
       }
       return;
     }
-    if (
-      status === "completed" &&
-      runStartedAt.current?.sessionId === sid &&
-      ambientMotion.enabled &&
-      !settingsOpen &&
-      Date.now() - runStartedAt.current.startedAt >= 15_000
-    ) {
-      runStartedAt.current = null;
-      setCompletionGlint((count) => count + 1);
+    if (status === "completed") {
+      const startedAt = runStartedAtMap.current.get(runKey);
+      runStartedAtMap.current.delete(runKey);
+      const transitionedLive =
+        prev?.key === runKey &&
+        (prev.status === "running" || prev.status === "waiting");
+      if (
+        transitionedLive &&
+        startedAt !== undefined &&
+        ambientMotion.enabled &&
+        !settingsOpen &&
+        Date.now() - startedAt >= 15_000
+      ) {
+        setCompletionGlint((count) => count + 1);
+      }
       return;
     }
     if (status !== "waiting") {
-      runStartedAt.current = null;
+      runStartedAtMap.current.delete(runKey);
     }
   }, [
+    hostId,
     session?.id,
     session?.status,
     historyLoading,

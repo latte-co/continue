@@ -1919,7 +1919,7 @@
 
 .ui-badge--brand {
   background: var(--color-brand-soft);
-  color: var(--color-primary);
+  color: var(--color-brand-text, var(--color-primary));
 }
 .ui-badge--success {
   background: color-mix(in srgb, var(--color-success) 13%, transparent);

@@ -90,7 +90,7 @@ export const presets: Record<
       foreground: "#E6E1CF",
     },
     Solarized: {
-      accent: "#3B9AE1",
+      accent: "#55B2F5",
       background: "#002B36",
       foreground: "#EEE8D5",
     },
@@ -598,6 +598,26 @@ export function themeTokens(theme: ThemeConfig): Record<string, string> {
   const btnElevatedHover = dark
     ? shiftLightness(bg, 0.088 * scale, 0.72)
     : shiftLightness(bg, -0.024 * scale, 0.85);
+  const brandSoftAlpha = dark ? 0x24 / 255 : 0x1c / 255;
+  const accentRgb = rgb(accent);
+  const brandSoftSurfaces = [bg, sidebarBase, surface, card, elevated].map(
+    (s) => {
+      const baseRgb = rgb(s);
+      const r = Math.round(
+        baseRgb[0] * (1 - brandSoftAlpha) + accentRgb[0] * brandSoftAlpha,
+      );
+      const g = Math.round(
+        baseRgb[1] * (1 - brandSoftAlpha) + accentRgb[1] * brandSoftAlpha,
+      );
+      const b = Math.round(
+        baseRgb[2] * (1 - brandSoftAlpha) + accentRgb[2] * brandSoftAlpha,
+      );
+      return (
+        "#" + [r, g, b].map((v) => v.toString(16).padStart(2, "0")).join("")
+      );
+    },
+  );
+  const brandText = ensureContrast(accent, brandSoftSurfaces, fg, 4.65);
 
   return {
     "--color-shell": shell,
@@ -633,6 +653,7 @@ export function themeTokens(theme: ThemeConfig): Record<string, string> {
         : "#121212",
     "--color-brand": accent,
     "--color-brand-soft": accent + (dark ? "24" : "1c"),
+    "--color-brand-text": brandText,
     "--color-action": action,
     "--color-action-hover": actionHover,
     "--color-on-action":

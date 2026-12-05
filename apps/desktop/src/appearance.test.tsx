@@ -705,6 +705,42 @@ it("derives a cohesive monotonic border and focus-ring ramp without stark white 
         expect(tokens["--focus-ring-inset"]).toContain(
           tokens["--color-focus-ring"],
         );
+
+        // Brand badge text (--color-brand-text) must clear WCAG AA >= 4.5:1 over sRGB-composited --color-brand-soft.
+        const soft = tokens["--color-brand-soft"];
+        const softAlpha = parseInt(soft.slice(7, 9), 16) / 255;
+        const softRgb = [
+          parseInt(soft.slice(1, 3), 16),
+          parseInt(soft.slice(3, 5), 16),
+          parseInt(soft.slice(5, 7), 16),
+        ];
+        for (const baseHex of [
+          tokens["--color-canvas"],
+          tokens["--color-sidebar"].slice(0, 7),
+          tokens["--color-surface"],
+          tokens["--color-card"],
+          tokens["--color-elevated"],
+        ]) {
+          const baseRgb = [
+            parseInt(baseHex.slice(1, 3), 16),
+            parseInt(baseHex.slice(3, 5), 16),
+            parseInt(baseHex.slice(5, 7), 16),
+          ];
+          const composited =
+            "#" +
+            [0, 1, 2]
+              .map((i) =>
+                Math.round(
+                  baseRgb[i] * (1 - softAlpha) + softRgb[i] * softAlpha,
+                )
+                  .toString(16)
+                  .padStart(2, "0"),
+              )
+              .join("");
+          expect(
+            contrastRatio(tokens["--color-brand-text"], composited),
+          ).toBeGreaterThanOrEqual(4.5);
+        }
       }
     }
   }

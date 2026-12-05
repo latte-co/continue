@@ -17,6 +17,7 @@ import {
   AMBIENT_MOTION_KEY,
   readAmbientMotion,
   resolveAdaptiveEffect,
+  saveAmbientMotion,
   setAmbientMotionEnabled,
   setAmbientMotionStyle,
   WELCOME_EFFECT_KEY,
@@ -357,6 +358,43 @@ it("triggers a short completion glint only after long-running tasks (>= 15s) whe
       view.container.querySelector(".conversation-completion-glint"),
     ).toBeNull();
 
+    // Switching away to another session and back preserves the running timer (does not reset to 0)
+    const sessionA = makeSession({ id: "s-switch-a", status: "running" });
+    const sessionB = makeSession({ id: "s-switch-b", status: "completed" });
+    view.rerender(
+      <Conversation {...base} session={sessionA} events={events} />,
+    );
+    act(() => {
+      vi.advanceTimersByTime(10_000);
+    });
+    // Switch away to completed Session B for 6s -> must NOT trigger glint on B
+    view.rerender(
+      <Conversation {...base} session={sessionB} events={events} />,
+    );
+    expect(
+      view.container.querySelector(".conversation-completion-glint"),
+    ).toBeNull();
+    act(() => {
+      vi.advanceTimersByTime(6_000);
+    });
+    // Return to still-running Session A, wait 1s, then complete (17s total >= 15s) -> triggers glint
+    view.rerender(
+      <Conversation {...base} session={sessionA} events={events} />,
+    );
+    act(() => {
+      vi.advanceTimersByTime(1_000);
+    });
+    view.rerender(
+      <Conversation
+        {...base}
+        session={makeSession({ id: "s-switch-a", status: "completed" })}
+        events={events}
+      />,
+    );
+    expect(
+      view.container.querySelector(".conversation-completion-glint"),
+    ).toBeTruthy();
+
     // Short run (< 15s) must NOT trigger completion glint
     view.rerender(
       <Conversation
@@ -550,12 +588,18 @@ it("suppresses welcome effect during historical session backfill and halts reque
         events={[]}
       />,
     );
+    const canvas = view.container.querySelector(
+      ".welcome-snow-canvas",
+    ) as HTMLCanvasElement;
     expect(
       view.container
         .querySelector(".welcome-snow-stage")!
         .getAttribute("data-active"),
     ).toBe("false");
     expect(rafCallbacks.size).toBe(0);
+    // Inactive/historical conversations must NOT allocate a full-size canvas backing store
+    expect(canvas.width).toBe(0);
+    expect(canvas.height).toBe(0);
 
     view.rerender(<Conversation {...base} />);
     for (let step = 0; step < 3; step++) {
@@ -566,6 +610,7 @@ it("suppresses welcome effect during historical session backfill and halts reque
       });
     }
     expect(ctxStub.clearRect).toHaveBeenCalled();
+    expect(canvas.width).toBeGreaterThan(0);
     expect(rafCallbacks.size).toBe(1);
 
     view.rerender(<Conversation {...base} settingsOpen={true} />);
@@ -600,6 +645,8 @@ it("suppresses welcome effect during historical session backfill and halts reque
         .getAttribute("data-instant"),
     ).toBe("true");
     expect(rafCallbacks.size).toBe(0);
+    expect(canvas.width).toBe(0);
+    expect(canvas.height).toBe(0);
 
     let resolveSend!: (ok: boolean) => void;
     const sendPromise = new Promise<boolean>((resolve) => {
@@ -665,13 +712,87 @@ it("suppresses welcome effect during historical session backfill and halts reque
       vi.advanceTimersByTime(600);
     });
     expect(rafCallbacks.size).toBe(0);
+    expect(canvas.width).toBe(0);
+    expect(canvas.height).toBe(0);
   } finally {
     cleanup();
     vi.useRealTimers();
   }
 });
 
-it("migrates legacy v1/boolean storage and keeps in-session switch/style responsive if localStorage write fails", () => {
+it("resumes welcome animation immediately when OS prefers-reduced-motion turns off after mounting at 0x0", () => {
+  reducedMotion = true;
+  let nextRaf = 1;
+  const rafCallbacks = new Map<number, FrameRequestCallback>();
+  vi.stubGlobal("requestAnimationFrame", (cb: FrameRequestCallback) => {
+    const id = nextRaf++;
+    rafCallbacks.set(id, cb);
+    return id;
+  });
+  vi.stubGlobal("cancelAnimationFrame", (id: number) => {
+    rafCallbacks.delete(id);
+  });
+
+  const ctxStub = createCanvasCtxStub();
+  vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockReturnValue(
+    ctxStub as unknown as RenderingContext,
+  );
+  // While reduced-motion is active, CSS `display: none` makes the canvas report 0x0 on mount
+  let visibleLayout = false;
+  vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(
+    () =>
+      visibleLayout
+        ? {
+            x: 0,
+            y: 0,
+            top: 0,
+            left: 0,
+            right: 800,
+            bottom: 600,
+            width: 800,
+            height: 600,
+            toJSON: () => ({}),
+          }
+        : {
+            x: 0,
+            y: 0,
+            top: 0,
+            left: 0,
+            right: 0,
+            bottom: 0,
+            width: 0,
+            height: 0,
+            toJSON: () => ({}),
+          },
+  );
+
+  const view = renderWithStatus(<Conversation {...conversationProps()} />);
+  const canvas = view.container.querySelector(
+    ".welcome-snow-canvas",
+  ) as HTMLCanvasElement;
+  // Flush Conversation's mount-time scroll-init RAF; WelcomeSnowStage must NOT schedule any RAF while reduced-motion is true
+  for (let step = 0; step < 3; step++) {
+    const pending = Array.from(rafCallbacks.entries());
+    rafCallbacks.clear();
+    act(() => {
+      pending.forEach(([, cb]) => cb(step * 40));
+    });
+  }
+  expect(rafCallbacks.size).toBe(0);
+  expect(canvas.width).toBe(0);
+  expect(ctxStub.clearRect).not.toHaveBeenCalled();
+
+  // User turns off OS Reduce Motion -> layout becomes visible and motion query fires
+  visibleLayout = true;
+  act(() => {
+    reducedMotion = false;
+    motionListeners.forEach((cb) => cb());
+  });
+  expect(canvas.width).toBeGreaterThan(0);
+  expect(rafCallbacks.size).toBe(1);
+});
+
+it("migrates legacy v1/boolean storage and keeps in-session switch/style responsive even when localStorage already holds an older value and is full", () => {
   localStorage.setItem(WELCOME_EFFECT_KEY, "gentle-rain");
   expect(readAmbientMotion()).toEqual({ enabled: true, style: "gentle-rain" });
   localStorage.setItem(WELCOME_EFFECT_KEY, "none");
@@ -681,22 +802,39 @@ it("migrates legacy v1/boolean storage and keeps in-session switch/style respons
   expect(readAmbientMotion()).toEqual({ enabled: false, style: "auto" });
   localStorage.clear();
 
-  vi.spyOn(Storage.prototype, "setItem").mockImplementation(() => {
-    throw new Error("quota");
-  });
-  const view = render(
-    <AppearanceProvider>
-      <AppearanceSettings />
-    </AppearanceProvider>,
+  // Pre-seed a previously persisted v2 value BEFORE storage hits quota
+  localStorage.setItem(
+    AMBIENT_MOTION_KEY,
+    JSON.stringify({ enabled: true, style: "rime-snow" }),
   );
-  const masterSwitch = screen.getByRole("switch", { name: "界面动效" });
-  fireEvent.click(masterSwitch);
-  expect(masterSwitch.getAttribute("aria-checked")).toBe("false");
-  expect(readAmbientMotion().enabled).toBe(false);
-  expect(view.container.textContent).toContain("无法保存到本机");
+  const setItemSpy = vi
+    .spyOn(Storage.prototype, "setItem")
+    .mockImplementation(() => {
+      throw new Error("quota");
+    });
+  try {
+    const view = render(
+      <AppearanceProvider>
+        <AppearanceSettings />
+      </AppearanceProvider>,
+    );
+    const masterSwitch = screen.getByRole("switch", { name: "界面动效" });
+    expect(masterSwitch.getAttribute("aria-checked")).toBe("true");
+    fireEvent.click(masterSwitch);
+    // Must stay OFF in-session rather than snapping back to the stale persisted "true"
+    expect(masterSwitch.getAttribute("aria-checked")).toBe("false");
+    expect(readAmbientMotion()).toEqual({ enabled: false, style: "rime-snow" });
+    expect(view.container.textContent).toContain("无法保存到本机");
 
-  expect(setAmbientMotionStyle("aurora-veil")).toContain("无法保存到本机");
-  expect(setAmbientMotionEnabled(true)).toContain("无法保存到本机");
-  expect(readAmbientMotion()).toEqual({ enabled: true, style: "aurora-veil" });
-  expect(localStorage.getItem(AMBIENT_MOTION_KEY)).toBeNull();
+    expect(setAmbientMotionStyle("aurora-veil")).toContain("无法保存到本机");
+    expect(setAmbientMotionEnabled(true)).toContain("无法保存到本机");
+    expect(readAmbientMotion()).toEqual({
+      enabled: true,
+      style: "aurora-veil",
+    });
+  } finally {
+    setItemSpy.mockRestore();
+    saveAmbientMotion({ enabled: true, style: "auto" });
+    localStorage.clear();
+  }
 });
