@@ -5,9 +5,10 @@ Continue is a Tauri desktop client (`continue`) and a standalone Rust host servi
 DEVELOPMENT.md before changing build or runtime contracts.
 
 ## Boundaries
-- Rust 2024 workspace: protocol (wire types), client (transport), server (state,
-  filesystem, process supervision, internal agent adapters), desktop (Tauri shell).
-- React/TypeScript owns presentation only. Never execute agents from the UI.
+- Rust 2024 workspace: `continue-protocol` (wire types), `continue-client` (transport),
+  `continue-config` (App-owned Provider/ENV store), `continue-server` (state, filesystem,
+  process supervision, internal agent adapters), `continue-desktop` (Tauri shell).
+- React/TypeScript (`@continue/desktop`) owns presentation only. Never execute agents from the UI.
 - Local and SSH hosts use the same server protocol. Server has no GUI dependency.
 - Native agent wire details belong only in their respective `server/agents/*` adapters
   (`claude`, `codex`, `traex`, `opencode`, `cursor`); Runtime consumes common actions only.
@@ -18,7 +19,8 @@ DEVELOPMENT.md before changing build or runtime contracts.
 ## Verification commands
 - `make setup`: install locked frontend dependencies (npm ci once lock exists).
 - `make fmt`, `make fmt-check`, `make lint`, `make test-unit`,
-  `make test-e2e`, `make test-doc`, `make test`, `make web-build`.
+  `make test-e2e` (and modular `make test-e2e-{protocol,config,client,server,app,web}`),
+  `make test-doc`, `make test`, `make web-build`.
 - `make ci`: formatting, Clippy, Rust unit/final-binary E2E tests,
   frontend typecheck/tests/build, and Rust documentation.
 - `make build`: server and native desktop debug build.

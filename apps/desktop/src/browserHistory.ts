@@ -6,8 +6,8 @@ export type BrowserVisit = {
   title: string;
   at: number;
 };
-const key = "latte-work.browser-history.v1";
-const changed = "latte-work-browser-history";
+const key = "continue.browser-history.v1";
+const changed = "continue-browser-history";
 const limit = 500;
 export function readBrowserHistory(): BrowserVisit[] {
   const raw = localStorage.getItem(key);

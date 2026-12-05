@@ -49,7 +49,7 @@ with tempfile.TemporaryDirectory(prefix='lw-codex-', dir='/tmp') as directory:
     root = Path(directory)
     project = root / 'project'
     project.mkdir()
-    env = {**os.environ, 'LATTE_WORK_AGENT_ENV': 'inherit', 'LATTE_WORK_CODEX': codex}
+    env = {**os.environ, 'CONTINUE_AGENT_ENV': 'inherit', 'CONTINUE_CODEX': codex}
     server = subprocess.Popen([binary, 'serve', '--state-dir', str(root / 'state')], env=env,
                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
     connection = None

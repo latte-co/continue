@@ -21,7 +21,7 @@ import {
 } from "./ui";
 
 const setupCommands =
-  'cargo build --release -p latte-work-server --locked\nmkdir -p "$HOME/.local/bin"\ninstall -m 755 target/release/latte-continue-server "$HOME/.local/bin/latte-continue-server"';
+  'cargo build --release -p continue-server --locked\nmkdir -p "$HOME/.local/bin"\ninstall -m 755 target/release/latte-continue-server "$HOME/.local/bin/latte-continue-server"';
 
 type Auth = NonNullable<Host["auth"]>;
 type Draft = {

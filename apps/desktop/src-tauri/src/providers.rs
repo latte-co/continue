@@ -1,14 +1,14 @@
 //! The native App owns provider configuration; never route management through a host.
 use crate::Connections;
-use latte_work_config::ProviderStore;
-use latte_work_protocol::{Request, Response};
+use continue_config::ProviderStore;
+use continue_protocol::{Request, Response};
 use tauri::State;
 
 #[tauri::command]
 pub async fn agent_environments(
     app: tauri::AppHandle,
     host_id: String,
-) -> Result<std::collections::BTreeMap<String, latte_work_protocol::AgentEnvironment>, String> {
+) -> Result<std::collections::BTreeMap<String, continue_protocol::AgentEnvironment>, String> {
     with_store(app, move |store| store.environments_for_host(&host_id)).await
 }
 
@@ -17,8 +17,8 @@ pub async fn save_agent_environment(
     app: tauri::AppHandle,
     host_id: String,
     agent: String,
-    environment: latte_work_protocol::AgentEnvironment,
-) -> Result<latte_work_protocol::AgentEnvironment, String> {
+    environment: continue_protocol::AgentEnvironment,
+) -> Result<continue_protocol::AgentEnvironment, String> {
     with_store(app, move |store| {
         store.save_environment(&host_id, &agent, environment)
     })
@@ -77,7 +77,7 @@ pub async fn bind_agent_provider(
             .lock()
             .await
             .request(Request::Hello {
-                version: latte_work_protocol::VERSION,
+                version: continue_protocol::VERSION,
             })
             .await
             .map_err(|e| e.to_string())?;
@@ -116,8 +116,8 @@ pub async fn bind_agent_provider(
 #[tauri::command]
 pub async fn fetch_provider_models(
     app: tauri::AppHandle,
-    provider: latte_work_protocol::ProviderDraft,
-) -> Result<Vec<latte_work_config::discovery::DiscoveredModel>, String> {
+    provider: continue_protocol::ProviderDraft,
+) -> Result<Vec<continue_config::discovery::DiscoveredModel>, String> {
     let endpoint = with_store(app, move |store| store.model_endpoint(provider)).await?;
     tokio::task::spawn_blocking(move || endpoint.fetch())
         .await

@@ -1,6 +1,6 @@
 //! Persistent, independent lanes for UI reads, Agent control and slow CLI metadata.
 //! Identical routing for local and SSH hosts. No requests are retried here.
-use latte_work_protocol::Request;
+use continue_protocol::Request;
 use std::{future::Future, sync::Arc};
 use tokio::sync::{Mutex, OnceCell};
 

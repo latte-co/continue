@@ -21,10 +21,10 @@ export interface Appearance {
   light: ThemeConfig;
   dark: ThemeConfig;
 }
-export const APPEARANCE_KEY = "latte-work.appearance.v1";
-export const APPEARANCE_MIGRATED_KEY = "latte-work.appearance.migrated-v1";
-const INTERIM_EDITORIAL_SERIF_KEY = "latte-work.appearance.editorial-v2";
-export const APPEARANCE_EVENT = "latte-work:appearance";
+export const APPEARANCE_KEY = "continue.appearance.v1";
+export const APPEARANCE_MIGRATED_KEY = "continue.appearance.migrated-v1";
+const INTERIM_EDITORIAL_SERIF_KEY = "continue.appearance.editorial-v2";
+export const APPEARANCE_EVENT = "continue:appearance";
 export const MAX_THEME_BYTES = 32 * 1024;
 export const fonts = {
   system:

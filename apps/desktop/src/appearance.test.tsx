@@ -262,7 +262,7 @@ it("migrates untouched legacy Latte palettes while preserving explicit serif cho
   });
 
   // Interim editorial-v2 dev sessions reset default serif back to inherit once.
-  localStorage.setItem("latte-work.appearance.editorial-v2", "1");
+  localStorage.setItem("continue.appearance.editorial-v2", "1");
   const fromInterim = readAppearance().settings;
   expect(fromInterim.dark.contentFont).toBe("inherit");
   expect(fromInterim.light.contentFont).toBe("inherit");
@@ -282,7 +282,7 @@ it("migrates untouched legacy Latte palettes while preserving explicit serif cho
   expect(themeTokens(fromInterim.dark)["--font-code"]).toContain("PingFang SC");
 
   // Previous interim amber Latte defaults also migrate cleanly to Glacier Slate Blue.
-  localStorage.removeItem("latte-work.appearance.editorial-v2");
+  localStorage.removeItem("continue.appearance.editorial-v2");
   const interim = defaultAppearance();
   interim.dark = {
     ...interim.dark,

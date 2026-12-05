@@ -395,6 +395,86 @@ dependencies = [
 ]
 
 [[package]]
+name = "continue-client"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "continue-protocol",
+ "futures-util",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tokio-util",
+]
+
+[[package]]
+name = "continue-config"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "continue-protocol",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "url",
+ "uuid",
+]
+
+[[package]]
+name = "continue-desktop"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "cc",
+ "continue-client",
+ "continue-config",
+ "continue-protocol",
+ "objc2-app-kit",
+ "objc2-foundation",
+ "serde",
+ "serde_json",
+ "tauri",
+ "tauri-build",
+ "tauri-plugin-dialog",
+ "tokio",
+ "uuid",
+]
+
+[[package]]
+name = "continue-protocol"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "ts-rs",
+]
+
+[[package]]
+name = "continue-server"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "continue-client",
+ "continue-config",
+ "continue-protocol",
+ "filedescriptor",
+ "futures-util",
+ "jsonc-parser",
+ "nix 0.30.1",
+ "portable-pty",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "tokio",
+ "tokio-util",
+ "url",
+ "uuid",
+]
+
+[[package]]
 name = "cookie"
 version = "0.18.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1846,86 +1926,6 @@ dependencies = [
  "bitflags 2.13.2",
  "serde",
  "unicode-segmentation",
-]
-
-[[package]]
-name = "latte-work-client"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "futures-util",
- "latte-work-protocol",
- "serde",
- "serde_json",
- "tokio",
- "tokio-util",
-]
-
-[[package]]
-name = "latte-work-config"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "latte-work-protocol",
- "reqwest",
- "serde",
- "serde_json",
- "tempfile",
- "url",
- "uuid",
-]
-
-[[package]]
-name = "latte-work-desktop"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "cc",
- "latte-work-client",
- "latte-work-config",
- "latte-work-protocol",
- "objc2-app-kit",
- "objc2-foundation",
- "serde",
- "serde_json",
- "tauri",
- "tauri-build",
- "tauri-plugin-dialog",
- "tokio",
- "uuid",
-]
-
-[[package]]
-name = "latte-work-protocol"
-version = "0.1.0"
-dependencies = [
- "serde",
- "serde_json",
- "ts-rs",
-]
-
-[[package]]
-name = "latte-work-server"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "filedescriptor",
- "futures-util",
- "jsonc-parser",
- "latte-work-client",
- "latte-work-config",
- "latte-work-protocol",
- "nix 0.30.1",
- "portable-pty",
- "rusqlite",
- "serde",
- "serde_json",
- "sha2",
- "tempfile",
- "tokio",
- "tokio-util",
- "url",
- "uuid",
 ]
 
 [[package]]

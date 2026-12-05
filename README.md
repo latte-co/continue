@@ -27,7 +27,7 @@ The React frontend never spawns processes or executes shell commands. Every host
 | **OpenCode 2.x** (`opencode`) | Persistent ACP | Anthropic · OpenAI Chat & Responses | — | ✓ | ✓ |
 | **Cursor Agent** (`cursor-agent`) | Per-turn `--resume` | Native CLI login only | — | ✓ | — |
 
-When no App Provider is bound to an agent on a given host, Continue uses that host's native CLI login and configuration. Executable paths can be overridden on the host via `LATTE_WORK_{CLAUDE,CODEX,OPENCODE,CURSOR}`. Codex sessions also support isolated next-turn input suggestions (`Tab` to insert).
+When no App Provider is bound to an agent on a given host, Continue uses that host's native CLI login and configuration. Executable paths can be overridden on the host via `CONTINUE_{CLAUDE,CODEX,OPENCODE,CURSOR}`. Codex sessions also support isolated next-turn input suggestions (`Tab` to insert).
 
 ## Quick Start
 
@@ -55,7 +55,7 @@ make ci           # formatting, generated types, Clippy, unit/E2E/native tests, 
 Build and install the matching `latte-continue-server` revision on the remote Linux or macOS machine, verify host-key trust once in your terminal, and add the host in **Settings → SSH**:
 
 ```sh
-cargo build --release -p latte-work-server --locked
+cargo build --release -p continue-server --locked
 install -m 755 target/release/latte-continue-server "$HOME/.local/bin/latte-continue-server"
 ```
 
@@ -74,10 +74,10 @@ The desktop's OpenSSH `connect` bridge starts the remote daemon on demand. See [
 
 | Path | Responsibility |
 | --- | --- |
-| `crates/latte-work-protocol` | Versioned serde wire types, lifecycle handshakes, and TypeScript contract generation |
-| `crates/latte-work-client` | Bounded line-framed client transport over local Unix sockets and OpenSSH bridges |
-| `crates/latte-work-config` | App-owned Provider catalog, per-host bindings, and environment variable validation |
-| `crates/latte-work-server` | Singleton `latte-continue-server` daemon: SQLite/WAL store, agent adapters, snapshots, Git review, PTYs, and skills |
+| `crates/continue-protocol` | Versioned serde wire types, lifecycle handshakes, and TypeScript contract generation |
+| `crates/continue-client` | Bounded line-framed client transport over local Unix sockets and OpenSSH bridges |
+| `crates/continue-config` | App-owned Provider catalog, per-host bindings, and environment variable validation |
+| `crates/continue-server` | Singleton `latte-continue-server` daemon: SQLite/WAL store, agent adapters, snapshots, Git review, PTYs, and skills |
 | `apps/desktop` | Tauri 2 native shell and React/TypeScript workbench (`src/ui/` design system, OKLCH themes, files/diff/terminal/browser panes) |
 
 ## Documentation

@@ -25,7 +25,7 @@ const empty: Selection = { model: null, effort: null, permissionMode: null };
 const levels = new Set(["low", "medium", "high", "xhigh", "max"]);
 const MAX_TRANSIENT_SCOPES = 64;
 const key = (host: string, agent: string) =>
-  `latte-work.agent-selection.v1:${JSON.stringify([host, agent])}`;
+  `continue.agent-selection.v1:${JSON.stringify([host, agent])}`;
 
 function read(host: string, agent: string): Selection {
   try {

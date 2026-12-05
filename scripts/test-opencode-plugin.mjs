@@ -5,7 +5,7 @@ import { createServer } from "node:net";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import plugin from "../crates/latte-work-server/src/agents/opencode/index.mjs";
+import plugin from "../crates/continue-server/src/agents/opencode/index.mjs";
 const step = {
   type: "session.step.started",
   data: { sessionID: "root", model: { providerID: "p", id: "m" } },

@@ -28,7 +28,7 @@ with tempfile.TemporaryDirectory(prefix='lw-traex-', dir='/tmp') as directory:
     root = Path(directory)
     project = root / 'project'
     project.mkdir()
-    env = {**os.environ, 'LATTE_WORK_AGENT_ENV': 'inherit', 'LATTE_WORK_TRAEX': traex}
+    env = {**os.environ, 'CONTINUE_AGENT_ENV': 'inherit', 'CONTINUE_TRAEX': traex}
     server = subprocess.Popen([binary, 'serve', '--state-dir', str(root / 'state')], env=env,
                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     connection = None

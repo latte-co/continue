@@ -124,7 +124,7 @@ type HostInitialization = {
 function readSidebarPreference(): { open: boolean; width: number } {
   try {
     const value = JSON.parse(
-      localStorage.getItem("latte-work.sidebar.v1") ?? "null",
+      localStorage.getItem("continue.sidebar.v1") ?? "null",
     );
     return {
       open: typeof value?.open === "boolean" ? value.open : true,
@@ -307,7 +307,7 @@ export function useWorkbench() {
   useEffect(() => {
     try {
       localStorage.setItem(
-        "latte-work.pinned-sessions.v1",
+        "continue.pinned-sessions.v1",
         JSON.stringify(pinCache),
       );
     } catch {
@@ -455,7 +455,7 @@ export function useWorkbench() {
   useEffect(() => {
     try {
       localStorage.setItem(
-        "latte-work.sidebar.v1",
+        "continue.sidebar.v1",
         JSON.stringify({ open: sidebarOpen, width: leftWidth }),
       );
     } catch {
