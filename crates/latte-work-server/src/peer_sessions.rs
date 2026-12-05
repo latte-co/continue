@@ -30,7 +30,8 @@ pub const MAX_AUTO_HOPS: u32 = 2;
 const EVENT_ROW_CAP: i64 = 512 * 1024;
 const EVENT_STREAM_PAGE: i64 = 1_024;
 const PER_TURN_EVENT_CAP: usize = 8_192;
-const LIVE_STATUS_EVENT_CAP: usize = 32_768;
+const LIVE_STATUS_TEXT_EVENT_CAP: i64 = 2_048;
+const LIVE_STATUS_CONTROL_EVENT_CAP: usize = 8_192;
 const SEARCH_SESSION_EVENT_BUDGET: usize = 32_768;
 const SEARCH_REPLY_CHARS: usize = 64_000;
 const MAX_INDEXED_TURNS: usize = 32_768;
@@ -1030,7 +1031,16 @@ pub fn local_overview(
         .unwrap_or(OVERVIEW_TURN_DEFAULT)
         .clamp(1, OVERVIEW_TURN_MAX) as usize;
     let start = match turn_offset {
-        Some(off) if off > 0 => (off.saturating_sub(1) as usize).min(bounds.total_turns),
+        Some(off) if off > 0 => {
+            let requested = off.saturating_sub(1) as usize;
+            if requested < bounds.base_turn {
+                bail!(
+                    "会话共有 {total_turns} 轮，请求起始第 {off} 轮超出单次可索引历史范围（仅保留最近 {MAX_INDEXED_TURNS} 轮，即第 {}–{total_turns} 轮）",
+                    bounds.base_turn + 1
+                );
+            }
+            requested.min(bounds.total_turns)
+        }
         _ => bounds.total_turns.saturating_sub(limit),
     };
     let end = (start + limit).min(bounds.total_turns);
@@ -2330,82 +2340,119 @@ pub fn local_live_status(
     )?;
 
     let mut last_assistant = String::new();
+    let text_rows = store
+        .db
+        .prepare(
+            "SELECT CASE WHEN length(data) <= ?3 THEN data ELSE NULL END
+             FROM events
+             WHERE session_id = ?1
+               AND seq >= ?2
+               AND json_extract(data, '$.kind') = 'text'
+               AND length(COALESCE(json_extract(data, '$.text'), '')) > 0
+             ORDER BY seq ASC
+             LIMIT ?4",
+        )?
+        .query_map(
+            params![
+                session_id,
+                last_turn_seq,
+                EVENT_ROW_CAP,
+                LIVE_STATUS_TEXT_EVENT_CAP
+            ],
+            |r| r.get::<_, Option<String>>(0),
+        )?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    for raw in text_rows.into_iter().flatten() {
+        if let Ok(EventKind::Text { text }) = serde_json::from_str::<EventKind>(&raw) {
+            last_assistant.push_str(&text);
+            if last_assistant.len() >= 16_384 {
+                break;
+            }
+        }
+    }
+
+    let mut control_rows = store
+        .db
+        .prepare(
+            "SELECT CASE WHEN length(data) <= ?3 THEN data ELSE NULL END
+             FROM events
+             WHERE session_id = ?1
+               AND seq >= ?2
+               AND json_extract(data, '$.kind') IN (
+                   'progress', 'approval', 'approval_resolved',
+                   'question', 'question_resolved', 'state'
+               )
+             ORDER BY seq DESC
+             LIMIT ?4",
+        )?
+        .query_map(
+            params![
+                session_id,
+                last_turn_seq,
+                EVENT_ROW_CAP,
+                (LIVE_STATUS_CONTROL_EVENT_CAP + 1) as i64
+            ],
+            |r| r.get::<_, Option<String>>(0),
+        )?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let control_truncated = control_rows.len() > LIVE_STATUS_CONTROL_EVENT_CAP;
+    if control_truncated {
+        control_rows.truncate(LIVE_STATUS_CONTROL_EVENT_CAP);
+    }
+    control_rows.reverse();
+
     let mut status_message: Option<String> = None;
     let mut latest_phase: Option<ExecutionPhase> = None;
     let mut open_approvals: HashSet<String> = HashSet::new();
     let mut open_questions: HashSet<String> = HashSet::new();
-    let mut cursor_seq = last_turn_seq.saturating_sub(1);
-    let mut scanned = 0usize;
-
-    while scanned < LIVE_STATUS_EVENT_CAP {
-        let batch_limit = ((LIVE_STATUS_EVENT_CAP - scanned) as i64).min(EVENT_STREAM_PAGE);
-        let rows = store
-            .db
-            .prepare(
-                "SELECT seq, CASE WHEN length(data) <= ?3 THEN data ELSE NULL END
-                 FROM events
-                 WHERE session_id = ?1
-                   AND seq > ?2
-                   AND json_extract(data, '$.kind') IN (
-                       'text', 'progress', 'approval', 'approval_resolved',
-                       'question', 'question_resolved', 'state'
-                   )
-                 ORDER BY seq ASC
-                 LIMIT ?4",
-            )?
-            .query_map(
-                params![session_id, cursor_seq, EVENT_ROW_CAP, batch_limit],
-                |r| Ok((r.get::<_, i64>(0)?, r.get::<_, Option<String>>(1)?)),
-            )?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        if rows.is_empty() {
-            break;
-        }
-        let count = rows.len();
-        scanned = scanned.saturating_add(count);
-        for (seq, raw_opt) in rows {
-            cursor_seq = seq;
-            let Some(raw) = raw_opt else {
-                continue;
-            };
-            let Ok(ev) = serde_json::from_str::<EventKind>(&raw) else {
-                continue;
-            };
-            match ev {
-                EventKind::Text { text } => {
-                    if last_assistant.len() < 16_384 {
-                        last_assistant.push_str(&text);
-                    }
-                }
-                EventKind::Progress { phase } => {
-                    latest_phase = Some(phase);
-                }
-                EventKind::Approval { request_id, .. } => {
-                    open_approvals.insert(request_id);
-                }
-                EventKind::ApprovalResolved { request_id, .. } => {
-                    open_approvals.remove(&request_id);
-                }
-                EventKind::Question { request_id, .. } => {
-                    open_questions.insert(request_id);
-                }
-                EventKind::QuestionResolved { request_id, .. } => {
-                    open_questions.remove(&request_id);
-                }
-                EventKind::State { message, .. } => {
-                    status_message = message;
-                }
-                _ => {}
+    for raw in control_rows.into_iter().flatten() {
+        let Ok(ev) = serde_json::from_str::<EventKind>(&raw) else {
+            continue;
+        };
+        match ev {
+            EventKind::Progress { phase } => {
+                latest_phase = Some(phase);
             }
-        }
-        if count < batch_limit as usize {
-            break;
+            EventKind::Approval { request_id, .. } => {
+                open_approvals.insert(request_id);
+            }
+            EventKind::ApprovalResolved { request_id, .. } => {
+                open_approvals.remove(&request_id);
+            }
+            EventKind::Question { request_id, .. } => {
+                open_questions.insert(request_id);
+            }
+            EventKind::QuestionResolved { request_id, .. } => {
+                open_questions.remove(&request_id);
+            }
+            EventKind::State { message, .. } => {
+                status_message = message;
+            }
+            _ => {}
         }
     }
 
     let last_assistant_text = {
         let trimmed = last_assistant.trim();
         (!trimmed.is_empty()).then(|| clean_text(redactor, trimmed, 1_200))
+    };
+    let final_status_message = match (
+        status_message.map(|m| clean_text(redactor, &m, 512)),
+        control_truncated,
+    ) {
+        (Some(mut msg), true) => {
+            if !msg.is_empty() {
+                msg.push('；');
+            }
+            msg.push_str(&format!(
+                "[提示：当前轮次控制事件超过 {LIVE_STATUS_CONTROL_EVENT_CAP} 条上限，仅基于最新 {LIVE_STATUS_CONTROL_EVENT_CAP} 条控制事件汇总]"
+            ));
+            Some(msg)
+        }
+        (None, true) => Some(format!(
+            "[提示：当前轮次控制事件超过 {LIVE_STATUS_CONTROL_EVENT_CAP} 条上限，仅基于最新 {LIVE_STATUS_CONTROL_EVENT_CAP} 条控制事件汇总]"
+        )),
+        (other, false) => other,
     };
 
     Ok(SessionLiveStatus {
@@ -2422,7 +2469,7 @@ pub fn local_live_status(
         active_background_tasks,
         total_turns,
         last_assistant_text,
-        status_message: status_message.map(|m| clean_text(redactor, &m, 512)),
+        status_message: final_status_message,
     })
 }
 
@@ -4625,5 +4672,195 @@ mod tests {
                 .any(|w| w.contains("超过单次搜索上限")),
             "expected search event-cap truncation warning, got {trunc_warnings:?}"
         );
+    }
+
+    #[test]
+    fn overview_rejects_offsets_outside_indexed_window_and_live_status_tracks_tail_control_events()
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let proj_dir = dir.path().join("repo");
+        std::fs::create_dir_all(&proj_dir).unwrap();
+        let mut store = Store::open(&dir.path().join("state.sqlite")).unwrap();
+        let project = store
+            .add_named_project(&proj_dir, Some("BoundaryChecks"))
+            .unwrap();
+        let runs: Runs = Arc::default();
+        let redactor = Redactor::new(std::iter::empty::<String>());
+
+        // 1. LiveStatus: >33,000 text chunks in a single active turn must NOT hide a subsequent Approval,
+        //    and >8,192 control events must explicitly disclose control-event truncation in status_message.
+        let mut busy = store
+            .create_session(project.id.clone(), "claude".into())
+            .unwrap();
+        busy.status = Status::Running;
+        store.save(&busy).unwrap();
+        {
+            let tx = store.db.transaction().unwrap();
+            tx.execute(
+                "INSERT INTO events(session_id, at, data) VALUES (?1, ?2, ?3)",
+                params![
+                    &busy.id,
+                    1_000.0,
+                    serde_json::to_string(&EventKind::User {
+                        text: "long streaming turn".into(),
+                        request_id: "busy-1".into(),
+                    })
+                    .unwrap()
+                ],
+            )
+            .unwrap();
+            let text_chunk = serde_json::to_string(&EventKind::Text {
+                text: "stream ".into(),
+            })
+            .unwrap();
+            {
+                let mut stmt = tx
+                    .prepare("INSERT INTO events(session_id, at, data) VALUES (?1, ?2, ?3)")
+                    .unwrap();
+                for i in 0..33_000 {
+                    stmt.execute(params![
+                        &busy.id,
+                        1_001.0 + f64::from(i) * 0.0001,
+                        &text_chunk
+                    ])
+                    .unwrap();
+                }
+            }
+            tx.execute(
+                "INSERT INTO events(session_id, at, data) VALUES (?1, ?2, ?3)",
+                params![
+                    &busy.id,
+                    1_010.0,
+                    serde_json::to_string(&EventKind::Progress {
+                        phase: ExecutionPhase::Waiting,
+                    })
+                    .unwrap()
+                ],
+            )
+            .unwrap();
+            tx.execute(
+                "INSERT INTO events(session_id, at, data) VALUES (?1, ?2, ?3)",
+                params![
+                    &busy.id,
+                    1_011.0,
+                    serde_json::to_string(&EventKind::Approval {
+                        request_id: "apr-after-33k".into(),
+                        tool_use_id: None,
+                        tool: "Bash".into(),
+                        input: serde_json::json!({"command": "echo hi"}),
+                    })
+                    .unwrap()
+                ],
+            )
+            .unwrap();
+            tx.commit().unwrap();
+        }
+
+        let live = local_live_status(&store, &runs, &redactor, "local", "本机", &busy.id).unwrap();
+        assert!(
+            live.pending_approval,
+            "Approval after >33,000 text chunks must still be reported"
+        );
+        assert_eq!(live.phase, Some(ExecutionPhase::Waiting));
+        assert!(live.status_message.is_none());
+
+        // Push >8,192 control events in the same turn and verify tail phase + explicit truncation warning.
+        {
+            let tx = store.db.transaction().unwrap();
+            let prog = serde_json::to_string(&EventKind::Progress {
+                phase: ExecutionPhase::Thinking,
+            })
+            .unwrap();
+            {
+                let mut stmt = tx
+                    .prepare("INSERT INTO events(session_id, at, data) VALUES (?1, ?2, ?3)")
+                    .unwrap();
+                for i in 0..8_210 {
+                    stmt.execute(params![&busy.id, 2_000.0 + f64::from(i) * 0.0001, &prog])
+                        .unwrap();
+                }
+            }
+            tx.execute(
+                "INSERT INTO events(session_id, at, data) VALUES (?1, ?2, ?3)",
+                params![
+                    &busy.id,
+                    2_010.0,
+                    serde_json::to_string(&EventKind::Progress {
+                        phase: ExecutionPhase::Replying,
+                    })
+                    .unwrap()
+                ],
+            )
+            .unwrap();
+            tx.commit().unwrap();
+        }
+        let capped_live =
+            local_live_status(&store, &runs, &redactor, "local", "本机", &busy.id).unwrap();
+        assert_eq!(capped_live.phase, Some(ExecutionPhase::Replying));
+        assert!(
+            capped_live
+                .status_message
+                .as_deref()
+                .is_some_and(|m| m.contains("8192")),
+            "expected explicit control-event cap notice in status_message, got {:?}",
+            capped_live.status_message
+        );
+
+        // 2. Overview: >32,768 turns rejects `--turn-offset` outside the retained window explicitly.
+        let many_turns = store
+            .create_session(project.id.clone(), "claude".into())
+            .unwrap();
+        {
+            let tx = store.db.transaction().unwrap();
+            let user_ev = serde_json::to_string(&EventKind::User {
+                text: "u".into(),
+                request_id: "r".into(),
+            })
+            .unwrap();
+            {
+                let mut stmt = tx
+                    .prepare("INSERT INTO events(session_id, at, data) VALUES (?1, ?2, ?3)")
+                    .unwrap();
+                for i in 0..32_770 {
+                    stmt.execute(params![
+                        &many_turns.id,
+                        10_000.0 + f64::from(i) * 0.001,
+                        &user_ev
+                    ])
+                    .unwrap();
+                }
+            }
+            tx.commit().unwrap();
+        }
+        let Err(err) = local_overview(
+            &store,
+            &redactor,
+            "local",
+            "本机",
+            &many_turns.id,
+            Some(1),
+            Some(10),
+        ) else {
+            panic!("turn_offset before retained 32,768-turn window must return an explicit error");
+        };
+        let out_of_window = err.to_string();
+        assert!(
+            out_of_window.contains("32770") && out_of_window.contains("32768"),
+            "unexpected out-of-window error: {out_of_window}"
+        );
+
+        let tail_page = local_overview(
+            &store,
+            &redactor,
+            "local",
+            "本机",
+            &many_turns.id,
+            None,
+            Some(5),
+        )
+        .unwrap();
+        assert_eq!(tail_page.total_turns, 32_770);
+        assert_eq!(tail_page.turns.len(), 5);
+        assert_eq!(tail_page.turns[4].turn_index, 32_770);
     }
 }
