@@ -1,8 +1,11 @@
 import { beforeEach, expect, it, vi } from "vitest";
 import {
+  INACTIVE_SESSION_THRESHOLDS,
   openProjectSessions,
+  inactiveProjectSessions,
   needsCloseConfirmation,
   closeProjectSessions,
+  supportsInactiveSessions,
 } from "./projectSessions";
 import type { Session } from "./protocol";
 const mocks = vi.hoisted(() => ({ request: vi.fn() }));
@@ -150,4 +153,54 @@ it("requires an updated server rather than claiming a capped history is complete
     "更新 Server",
   );
   expect(mocks.request).toHaveBeenCalledTimes(1);
+});
+
+it("filters inactive sessions across 2h/12h/24h thresholds while protecting busy sessions and active side-chat families", () => {
+  const hour = 60 * 60 * 1000;
+  const now = 1_700_100_000_000;
+  expect(supportsInactiveSessions([session("legacy")])).toBe(false);
+  expect(
+    inactiveProjectSessions([session("legacy")], 2 * hour, now),
+  ).toHaveLength(0);
+
+  const sessions: Session[] = [
+    session("recent-30m", { updated_at: now - 30 * 60 * 1000 }),
+    session("idle-3h", { updated_at: now - 3 * hour }),
+    session("idle-15h", { updated_at: now - 15 * hour }),
+    session("idle-30h", { updated_at: now - 30 * hour }),
+    session("busy-40h", {
+      updated_at: now - 40 * hour,
+      agent_session_busy: true,
+    }),
+    session("waiting-40h", {
+      updated_at: now - 40 * hour,
+      status: "waiting",
+    }),
+    session("parent-old-with-fresh-side", {
+      updated_at: now - 28 * hour,
+    }),
+    session("fresh-side", {
+      parent_session_id: "parent-old-with-fresh-side",
+      updated_at: now - 20 * 60 * 1000,
+    }),
+    session("parent-fresh-with-old-side", {
+      updated_at: now - 15 * 60 * 1000,
+    }),
+    session("old-side", {
+      parent_session_id: "parent-fresh-with-old-side",
+      updated_at: now - 14 * hour,
+    }),
+  ];
+
+  expect(supportsInactiveSessions(sessions)).toBe(true);
+  const [t2h, t12h, t24h] = INACTIVE_SESSION_THRESHOLDS;
+  expect(
+    inactiveProjectSessions(sessions, t2h.ms, now).map((s) => s.id),
+  ).toEqual(["idle-3h", "idle-15h", "idle-30h", "old-side"]);
+  expect(
+    inactiveProjectSessions(sessions, t12h.ms, now).map((s) => s.id),
+  ).toEqual(["idle-15h", "idle-30h", "old-side"]);
+  expect(
+    inactiveProjectSessions(sessions, t24h.ms, now).map((s) => s.id),
+  ).toEqual(["idle-30h"]);
 });

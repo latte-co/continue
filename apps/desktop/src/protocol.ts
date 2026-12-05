@@ -83,6 +83,10 @@ export type Session = {
    * Close acknowledgement carried only on a side-write confirmation response.
    */
   agent_closed_by_confirmation?: boolean;
+  /**
+   * Last durable conversation activity timestamp (epoch ms); live server projection.
+   */
+  updated_at?: number;
 };
 export type RecentCursor = { updated_at: number; id: string };
 export type RecentSession = { session: Session; updated_at: number };

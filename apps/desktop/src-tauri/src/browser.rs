@@ -93,9 +93,9 @@ pub async fn browser_create(
         .keys()
         .filter(|key| key.starts_with("browser-"))
         .count()
-        >= 32
+        >= 16
     {
-        return Err("最多打开 32 个浏览器标签".into());
+        return Err("最多同时激活 16 个浏览器标签".into());
     }
     let dev = app.config().build.dev_url.clone();
     let initial = if url.is_empty() {
@@ -385,6 +385,22 @@ pub async fn browser_clear_data(view: Webview, id: String) -> Result<(), String>
             browser.reload().map_err(|e| e.to_string())?;
         }
     }
+    Ok(())
+}
+pub(crate) fn close_all(app: &tauri::AppHandle) {
+    if let Ok(mut ignored) = app.state::<Tools>().suppressed.lock() {
+        ignored.clear();
+    }
+    for (name, browser) in app.webviews() {
+        if name.starts_with("browser-") {
+            let _ = browser.close();
+        }
+    }
+}
+#[tauri::command]
+pub async fn browser_reset(view: Webview) -> Result<(), String> {
+    caller(&view)?;
+    close_all(view.app_handle());
     Ok(())
 }
 #[tauri::command]

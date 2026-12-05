@@ -44,6 +44,50 @@ export async function openProjectSessions(
     throw new Error("当前 Server 未提供会话状态，请更新 Server 后重试");
   return all;
 }
+export const INACTIVE_SESSION_THRESHOLDS = [
+  { hours: 2, ms: 2 * 60 * 60 * 1000, label: "2 小时以上" },
+  { hours: 12, ms: 12 * 60 * 60 * 1000, label: "12 小时以上" },
+  { hours: 24, ms: 24 * 60 * 60 * 1000, label: "24 小时以上" },
+] as const;
+
+export function supportsInactiveSessions(
+  sessions: readonly Session[],
+): boolean {
+  return sessions.every(
+    (s) => typeof s.updated_at === "number" && Number.isFinite(s.updated_at),
+  );
+}
+
+export function inactiveProjectSessions(
+  sessions: readonly Session[],
+  minIdleMs: number,
+  now = Date.now(),
+): Session[] {
+  if (!supportsInactiveSessions(sessions)) return [];
+  const childrenByParent = new Map<string, Session[]>();
+  for (const session of sessions) {
+    if (!session.parent_session_id) continue;
+    const list = childrenByParent.get(session.parent_session_id) ?? [];
+    list.push(session);
+    childrenByParent.set(session.parent_session_id, list);
+  }
+  return sessions.filter((session) => {
+    if (needsCloseConfirmation([session])) return false;
+    if (
+      session.side_chat_status === "running" ||
+      session.side_chat_status === "waiting"
+    )
+      return false;
+    const children = childrenByParent.get(session.id) ?? [];
+    if (children.length && needsCloseConfirmation(children)) return false;
+    let lastActive = session.updated_at!;
+    for (const child of children) {
+      if (child.updated_at! > lastActive) lastActive = child.updated_at!;
+    }
+    return now - lastActive >= minIdleMs;
+  });
+}
+
 export function needsCloseConfirmation(sessions: Session[]): boolean {
   return sessions.some(
     (s) =>

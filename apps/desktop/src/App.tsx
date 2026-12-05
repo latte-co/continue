@@ -269,6 +269,11 @@ export default function App() {
     openSideChatTab(owner, sideId, true);
     return true;
   };
+  const showSideRef = useRef(showSide);
+  showSideRef.current = showSide;
+  const quoteInSide = useCallback((text: string) => {
+    void showSideRef.current(text, true);
+  }, []);
   const addToMainChat =
     session && !session.archived
       ? (quote: string) => {
@@ -424,9 +429,7 @@ export default function App() {
                   ? (sideId) => workbench.openSideChatSession(hostId, sideId)
                   : undefined
               }
-              quoteInSideChat={
-                canOpenSide ? (text) => void showSide(text, true) : undefined
-              }
+              quoteInSideChat={canOpenSide ? quoteInSide : undefined}
               focusRequest={mainComposerFocus}
               openTurnChanges={(changes, path) => {
                 if (session)

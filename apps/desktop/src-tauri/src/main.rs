@@ -1474,6 +1474,14 @@ fn main() {
                 let _ = app.emit_to("main", "browser-shortcut", action);
             }
         })
+        .on_page_load(|webview, payload| {
+            if webview.label() == "main"
+                && matches!(payload.event(), tauri::webview::PageLoadEvent::Started)
+            {
+                // Reclaim any child browser WKWebViews orphaned by a main WebView reload or crash.
+                browser::close_all(webview.app_handle());
+            }
+        })
         .on_window_event(|window, event| {
             #[cfg(target_os = "macos")]
             if let tauri::WindowEvent::CloseRequested { api, .. } = event {
@@ -1493,6 +1501,7 @@ fn main() {
             browser::browser_site_info,
             browser::browser_site_data,
             browser::browser_action,
+            browser::browser_reset,
             browser::browser_close,
             browser::browser_find,
             browser::browser_capture,
