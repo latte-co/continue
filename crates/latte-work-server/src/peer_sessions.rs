@@ -31,7 +31,6 @@ const EVENT_ROW_CAP: i64 = 512 * 1024;
 const EVENT_STREAM_PAGE: i64 = 1_024;
 const PER_TURN_EVENT_CAP: usize = 8_192;
 const LIVE_STATUS_TEXT_EVENT_CAP: i64 = 2_048;
-const LIVE_STATUS_CONTROL_EVENT_CAP: usize = 8_192;
 const SEARCH_SESSION_EVENT_BUDGET: usize = 32_768;
 const SEARCH_REPLY_CHARS: usize = 64_000;
 const MAX_INDEXED_TURNS: usize = 32_768;
@@ -582,6 +581,7 @@ struct SingleTurnParse {
     turn: ParsedTurn,
     events_scanned: usize,
     truncated: bool,
+    payload_clipped: bool,
 }
 
 fn apply_turn_tail_metadata(
@@ -596,9 +596,12 @@ fn apply_turn_tail_metadata(
         .prepare(
             "SELECT CASE WHEN length(data) <= ?4 THEN data ELSE NULL END
              FROM events
-             WHERE session_id = ?1 AND seq > ?2 AND seq < ?3
+             WHERE session_id = ?1
+               AND seq > ?2
+               AND seq < ?3
+               AND json_extract(data, '$.kind') IN ('turn_changes', 'state')
              ORDER BY seq DESC
-             LIMIT 64",
+             LIMIT 16",
         )?
         .query_map(
             params![session_id, after_seq, seq_end_exclusive, EVENT_ROW_CAP],
@@ -642,6 +645,7 @@ fn parse_single_turn(
     let mut raw_tools: HashMap<String, EventKind> = HashMap::new();
     let mut scanned = 0usize;
     let mut truncated = false;
+    let mut payload_clipped = false;
     let raw_reply_byte_cap = reply_char_cap.saturating_mul(4).max(65_536);
 
     loop {
@@ -692,6 +696,7 @@ fn parse_single_turn(
         for (seq, at, raw_json, byte_len) in rows {
             cursor_seq = seq;
             let Some(raw_json) = raw_json else {
+                payload_clipped = true;
                 if let Some(ref mut turn) = current
                     && turn.assistant_text.is_empty()
                 {
@@ -708,6 +713,9 @@ fn parse_single_turn(
                 | EventKind::QueuedMessageSent { text, request_id } => {
                     if current.is_none() {
                         let stripped = strip_user_manifests(&text);
+                        if stripped.chars().count() > DETAIL_USER_CHARS {
+                            payload_clipped = true;
+                        }
                         current = Some(ParsedTurn {
                             request_id,
                             at,
@@ -723,10 +731,12 @@ fn parse_single_turn(
                     }
                 }
                 EventKind::Text { text } => {
-                    if let Some(ref mut turn) = current
-                        && turn.assistant_text.len() < raw_reply_byte_cap
-                    {
-                        turn.assistant_text.push_str(&text);
+                    if let Some(ref mut turn) = current {
+                        if turn.assistant_text.len() < raw_reply_byte_cap {
+                            turn.assistant_text.push_str(&text);
+                        } else {
+                            payload_clipped = true;
+                        }
                     }
                 }
                 EventKind::Tool { id, name, input } => {
@@ -810,6 +820,9 @@ fn parse_single_turn(
     let Some(mut turn) = current else {
         return Ok(None);
     };
+    if turn.assistant_text.trim().chars().count() > reply_char_cap {
+        payload_clipped = true;
+    }
     turn.assistant_text = clean_text(redactor, turn.assistant_text.trim(), reply_char_cap);
     turn.events_truncated = truncated;
     if turn.changed_files.is_empty()
@@ -824,6 +837,7 @@ fn parse_single_turn(
         turn,
         events_scanned: scanned,
         truncated,
+        payload_clipped,
     }))
 }
 
@@ -1306,7 +1320,7 @@ pub fn local_search(
                 continue;
             };
             session_events_scanned = session_events_scanned.saturating_add(parsed.events_scanned);
-            if parsed.truncated {
+            if parsed.truncated || parsed.payload_clipped {
                 session_truncated = true;
             }
             let turn = parsed.turn;
@@ -1577,7 +1591,7 @@ pub fn cached_overview_from_snapshot(
     snapshot: CachedSessionSnapshot,
     turn_offset: Option<u32>,
     turn_limit: Option<u32>,
-) -> SessionOverview {
+) -> Result<SessionOverview> {
     let total_turns = snapshot
         .turns
         .last()
@@ -1585,6 +1599,18 @@ pub fn cached_overview_from_snapshot(
     let limit = turn_limit
         .unwrap_or(OVERVIEW_TURN_DEFAULT)
         .clamp(1, OVERVIEW_TURN_MAX) as usize;
+    if let Some(off) = turn_offset.filter(|&o| o > 0) {
+        if let Some(first) = snapshot.turns.first() {
+            if off < first.turn_index {
+                bail!(
+                    "离线快照仅缓存最近轮次（第 {}–{total_turns} 轮），未包含请求起始第 {off} 轮",
+                    first.turn_index
+                );
+            }
+        } else if total_turns > 0 {
+            bail!("离线快照未包含第 {off} 轮记录");
+        }
+    }
     let filtered: Vec<&SessionTurnDetail> = match turn_offset {
         Some(off) if off > 0 => snapshot
             .turns
@@ -1619,14 +1645,14 @@ pub fn cached_overview_from_snapshot(
             status: turn.status.clone(),
         })
         .collect();
-    SessionOverview {
+    Ok(SessionOverview {
         meta: snapshot.meta,
         total_turns,
         turns,
         subagents: snapshot.subagents,
         cached_fallback: true,
         snapshot_at: Some(snapshot.captured_at),
-    }
+    })
 }
 
 pub fn cached_turn_from_snapshot(
@@ -2343,7 +2369,7 @@ pub fn local_live_status(
     let text_rows = store
         .db
         .prepare(
-            "SELECT CASE WHEN length(data) <= ?3 THEN data ELSE NULL END
+            "SELECT CASE WHEN length(data) <= ?3 THEN data ELSE NULL END, length(data)
              FROM events
              WHERE session_id = ?1
                AND seq >= ?2
@@ -2359,100 +2385,129 @@ pub fn local_live_status(
                 EVENT_ROW_CAP,
                 LIVE_STATUS_TEXT_EVENT_CAP
             ],
-            |r| r.get::<_, Option<String>>(0),
+            |r| Ok((r.get::<_, Option<String>>(0)?, r.get::<_, i64>(1)?)),
         )?
         .collect::<rusqlite::Result<Vec<_>>>()?;
-    for raw in text_rows.into_iter().flatten() {
-        if let Ok(EventKind::Text { text }) = serde_json::from_str::<EventKind>(&raw) {
-            last_assistant.push_str(&text);
-            if last_assistant.len() >= 16_384 {
-                break;
+    for (raw_opt, byte_len) in text_rows {
+        match raw_opt {
+            Some(raw) => {
+                if let Ok(EventKind::Text { text }) = serde_json::from_str::<EventKind>(&raw) {
+                    last_assistant.push_str(&text);
+                    if last_assistant.len() >= 16_384 {
+                        break;
+                    }
+                }
             }
+            None if last_assistant.is_empty() => {
+                last_assistant = format!("[包含超大事件记录（{byte_len} 字节），已省略原始负载]");
+            }
+            None => {}
         }
     }
 
-    let mut control_rows = store
+    let latest_phase: Option<ExecutionPhase> = store
         .db
-        .prepare(
+        .query_row(
             "SELECT CASE WHEN length(data) <= ?3 THEN data ELSE NULL END
              FROM events
              WHERE session_id = ?1
                AND seq >= ?2
-               AND json_extract(data, '$.kind') IN (
-                   'progress', 'approval', 'approval_resolved',
-                   'question', 'question_resolved', 'state'
-               )
+               AND json_extract(data,'$.kind') IN ('progress','approval','approval_resolved','question','question_resolved','state')
+               AND json_extract(data,'$.kind') = 'progress'
              ORDER BY seq DESC
-             LIMIT ?4",
-        )?
-        .query_map(
-            params![
-                session_id,
-                last_turn_seq,
-                EVENT_ROW_CAP,
-                (LIVE_STATUS_CONTROL_EVENT_CAP + 1) as i64
-            ],
+             LIMIT 1",
+            params![session_id, last_turn_seq, EVENT_ROW_CAP],
             |r| r.get::<_, Option<String>>(0),
-        )?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
-    let control_truncated = control_rows.len() > LIVE_STATUS_CONTROL_EVENT_CAP;
-    if control_truncated {
-        control_rows.truncate(LIVE_STATUS_CONTROL_EVENT_CAP);
-    }
-    control_rows.reverse();
+        )
+        .optional()?
+        .flatten()
+        .and_then(|raw| match serde_json::from_str::<EventKind>(&raw) {
+            Ok(EventKind::Progress { phase }) => Some(phase),
+            _ => None,
+        });
 
-    let mut status_message: Option<String> = None;
-    let mut latest_phase: Option<ExecutionPhase> = None;
-    let mut open_approvals: HashSet<String> = HashSet::new();
-    let mut open_questions: HashSet<String> = HashSet::new();
-    for raw in control_rows.into_iter().flatten() {
-        let Ok(ev) = serde_json::from_str::<EventKind>(&raw) else {
-            continue;
-        };
-        match ev {
-            EventKind::Progress { phase } => {
-                latest_phase = Some(phase);
-            }
-            EventKind::Approval { request_id, .. } => {
-                open_approvals.insert(request_id);
-            }
-            EventKind::ApprovalResolved { request_id, .. } => {
-                open_approvals.remove(&request_id);
-            }
-            EventKind::Question { request_id, .. } => {
-                open_questions.insert(request_id);
-            }
-            EventKind::QuestionResolved { request_id, .. } => {
-                open_questions.remove(&request_id);
-            }
-            EventKind::State { message, .. } => {
-                status_message = message;
-            }
-            _ => {}
-        }
-    }
+    let status_message: Option<String> = store
+        .db
+        .query_row(
+            "SELECT CASE WHEN length(data) <= ?3 THEN data ELSE NULL END
+             FROM events
+             WHERE session_id = ?1
+               AND seq >= ?2
+               AND json_extract(data,'$.kind') IN ('progress','approval','approval_resolved','question','question_resolved','state')
+               AND json_extract(data,'$.kind') = 'state'
+             ORDER BY seq DESC
+             LIMIT 1",
+            params![session_id, last_turn_seq, EVENT_ROW_CAP],
+            |r| r.get::<_, Option<String>>(0),
+        )
+        .optional()?
+        .flatten()
+        .and_then(|raw| match serde_json::from_str::<EventKind>(&raw) {
+            Ok(EventKind::State { message, .. }) => message,
+            _ => None,
+        });
+
+    let (raw_pending_approval, raw_pending_question): (bool, bool) = if session.status.active()
+        || agent_session_busy
+    {
+        store.db.query_row(
+            "SELECT
+                EXISTS(
+                    SELECT 1 FROM events a
+                    WHERE a.session_id = ?1
+                      AND a.seq >= ?2
+                      AND json_extract(a.data,'$.kind') IN ('progress','approval','approval_resolved','question','question_resolved','state')
+                      AND json_extract(a.data,'$.kind') = 'approval'
+                      AND NOT EXISTS (
+                          SELECT 1 FROM events e
+                          WHERE e.session_id = a.session_id
+                            AND e.seq > a.seq
+                            AND json_extract(e.data,'$.kind') IN ('progress','approval','approval_resolved','question','question_resolved','state')
+                            AND json_extract(e.data,'$.kind') = 'state'
+                            AND json_extract(e.data,'$.status') NOT IN ('running', 'waiting')
+                      )
+                      AND NOT EXISTS (
+                          SELECT 1 FROM events r
+                          WHERE r.session_id = a.session_id
+                            AND r.seq > a.seq
+                            AND json_extract(r.data,'$.kind') IN ('progress','approval','approval_resolved','question','question_resolved','state')
+                            AND json_extract(r.data,'$.kind') = 'approval_resolved'
+                            AND json_extract(r.data,'$.request_id') = json_extract(a.data,'$.request_id')
+                      )
+                ),
+                EXISTS(
+                    SELECT 1 FROM events q
+                    WHERE q.session_id = ?1
+                      AND q.seq >= ?2
+                      AND json_extract(q.data,'$.kind') IN ('progress','approval','approval_resolved','question','question_resolved','state')
+                      AND json_extract(q.data,'$.kind') = 'question'
+                      AND NOT EXISTS (
+                          SELECT 1 FROM events e
+                          WHERE e.session_id = q.session_id
+                            AND e.seq > q.seq
+                            AND json_extract(e.data,'$.kind') IN ('progress','approval','approval_resolved','question','question_resolved','state')
+                            AND json_extract(e.data,'$.kind') = 'state'
+                            AND json_extract(e.data,'$.status') NOT IN ('running', 'waiting')
+                      )
+                      AND NOT EXISTS (
+                          SELECT 1 FROM events r
+                          WHERE r.session_id = q.session_id
+                            AND r.seq > q.seq
+                            AND json_extract(r.data,'$.kind') IN ('progress','approval','approval_resolved','question','question_resolved','state')
+                            AND json_extract(r.data,'$.kind') = 'question_resolved'
+                            AND json_extract(r.data,'$.request_id') = json_extract(q.data,'$.request_id')
+                      )
+                )",
+            params![session_id, last_turn_seq],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?
+    } else {
+        (false, false)
+    };
 
     let last_assistant_text = {
         let trimmed = last_assistant.trim();
         (!trimmed.is_empty()).then(|| clean_text(redactor, trimmed, 1_200))
-    };
-    let final_status_message = match (
-        status_message.map(|m| clean_text(redactor, &m, 512)),
-        control_truncated,
-    ) {
-        (Some(mut msg), true) => {
-            if !msg.is_empty() {
-                msg.push('；');
-            }
-            msg.push_str(&format!(
-                "[提示：当前轮次控制事件超过 {LIVE_STATUS_CONTROL_EVENT_CAP} 条上限，仅基于最新 {LIVE_STATUS_CONTROL_EVENT_CAP} 条控制事件汇总]"
-            ));
-            Some(msg)
-        }
-        (None, true) => Some(format!(
-            "[提示：当前轮次控制事件超过 {LIVE_STATUS_CONTROL_EVENT_CAP} 条上限，仅基于最新 {LIVE_STATUS_CONTROL_EVENT_CAP} 条控制事件汇总]"
-        )),
-        (other, false) => other,
     };
 
     Ok(SessionLiveStatus {
@@ -2463,13 +2518,13 @@ pub fn local_live_status(
         queued_messages,
         queue_paused,
         queue_pause_reason: queue_pause_reason.map(|r| clean_text(redactor, &r, 256)),
-        pending_approval: !open_approvals.is_empty(),
-        pending_question: !open_questions.is_empty(),
+        pending_approval: raw_pending_approval,
+        pending_question: raw_pending_question,
         active_subagents,
         active_background_tasks,
         total_turns,
         last_assistant_text,
-        status_message: final_status_message,
+        status_message: status_message.map(|m| clean_text(redactor, &m, 512)),
     })
 }
 
@@ -3437,21 +3492,22 @@ pub async fn federated_overview(
         .as_deref()
         .is_none_or(|sel| is_self_selector(sel, &self_id, &self_name))
     {
-        let local_try = db(database, |store| {
-            local_overview(
-                store,
-                &redactor,
-                &self_id,
-                &self_name,
-                &session_id,
-                turn_offset,
-                turn_limit,
-            )
-        });
-        if let Ok(overview) = local_try {
-            return Ok(overview);
-        }
-        if host_sel.is_some() {
+        let (local_exists, local_try) = db(database, |store| {
+            let exists = store.session(&session_id).is_ok();
+            Ok((
+                exists,
+                local_overview(
+                    store,
+                    &redactor,
+                    &self_id,
+                    &self_name,
+                    &session_id,
+                    turn_offset,
+                    turn_limit,
+                ),
+            ))
+        })?;
+        if local_try.is_ok() || host_sel.is_some() || local_exists {
             return local_try;
         }
     }
@@ -3493,11 +3549,7 @@ pub async fn federated_overview(
     if let Some(snapshot) = db(database, |store| {
         load_cached_snapshot(store, host_sel.as_deref(), &session_id)
     })? {
-        return Ok(cached_overview_from_snapshot(
-            snapshot,
-            turn_offset,
-            turn_limit,
-        ));
+        return cached_overview_from_snapshot(snapshot, turn_offset, turn_limit);
     }
 
     match host_sel {
@@ -3533,20 +3585,21 @@ pub async fn federated_turn(
         .as_deref()
         .is_none_or(|sel| is_self_selector(sel, &self_id, &self_name))
     {
-        let local_try = db(database, |store| {
-            local_turn_detail(
-                store,
-                &redactor,
-                &self_id,
-                &self_name,
-                &session_id,
-                turn_index,
-            )
-        });
-        if let Ok(turn) = local_try {
-            return Ok(turn);
-        }
-        if host_sel.is_some() {
+        let (local_exists, local_try) = db(database, |store| {
+            let exists = store.session(&session_id).is_ok();
+            Ok((
+                exists,
+                local_turn_detail(
+                    store,
+                    &redactor,
+                    &self_id,
+                    &self_name,
+                    &session_id,
+                    turn_index,
+                ),
+            ))
+        })?;
+        if local_try.is_ok() || host_sel.is_some() || local_exists {
             return local_try;
         }
     }
@@ -3609,13 +3662,14 @@ pub async fn federated_status(
         .as_deref()
         .is_none_or(|sel| is_self_selector(sel, &self_id, &self_name))
     {
-        let local_try = db(database, |store| {
-            local_live_status(store, runs, &redactor, &self_id, &self_name, &session_id)
-        });
-        if let Ok(status) = local_try {
-            return Ok(status);
-        }
-        if host_sel.is_some() {
+        let (local_exists, local_try) = db(database, |store| {
+            let exists = store.session(&session_id).is_ok();
+            Ok((
+                exists,
+                local_live_status(store, runs, &redactor, &self_id, &self_name, &session_id),
+            ))
+        })?;
+        if local_try.is_ok() || host_sel.is_some() || local_exists {
             return local_try;
         }
     }
@@ -3675,18 +3729,22 @@ pub async fn federated_deliver_notice(
         if session_id == caller_session_id {
             bail!("不能向当前对话自身发送跨会话通知");
         }
-        let local_try = db(database, |store| {
-            deliver_local_notice(
-                store,
-                &redactor,
-                &self_id,
-                &session_id,
-                &caller,
-                &sanitized_text,
-                false,
-            )
-        });
-        if local_try.is_ok() || host_sel.is_some() {
+        let (local_exists, local_try) = db(database, |store| {
+            let exists = store.session(&session_id).is_ok();
+            Ok((
+                exists,
+                deliver_local_notice(
+                    store,
+                    &redactor,
+                    &self_id,
+                    &session_id,
+                    &caller,
+                    &sanitized_text,
+                    false,
+                ),
+            ))
+        })?;
+        if local_try.is_ok() || host_sel.is_some() || local_exists {
             return local_try;
         }
     }
@@ -3749,18 +3807,22 @@ pub(crate) async fn federated_watch(
         if session_id == caller_session_id {
             bail!("不能订阅当前对话自身的完成事件");
         }
-        let local_try = db(database, |store| {
-            register_local_watcher(
-                store,
-                runs,
-                &redactor,
-                (&self_id, &self_name),
-                &session_id,
-                &caller,
-                (mode, clean_note.as_deref()),
-            )
-        });
-        if local_try.is_ok() || host_sel.is_some() {
+        let (local_exists, local_try) = db(database, |store| {
+            let exists = store.session(&session_id).is_ok();
+            Ok((
+                exists,
+                register_local_watcher(
+                    store,
+                    runs,
+                    &redactor,
+                    (&self_id, &self_name),
+                    &session_id,
+                    &caller,
+                    (mode, clean_note.as_deref()),
+                ),
+            ))
+        })?;
+        if local_try.is_ok() || host_sel.is_some() || local_exists {
             return local_try;
         }
     }
@@ -4764,9 +4826,24 @@ mod tests {
         assert_eq!(live.phase, Some(ExecutionPhase::Waiting));
         assert!(live.status_message.is_none());
 
-        // Push >8,192 control events in the same turn and verify tail phase + explicit truncation warning.
+        // Push >8,200 Progress events AFTER the unresolved Approval and an unresolved Question,
+        // and verify BOTH pending_approval and pending_question stay accurately true!
         {
             let tx = store.db.transaction().unwrap();
+            tx.execute(
+                "INSERT INTO events(session_id, at, data) VALUES (?1, ?2, ?3)",
+                params![
+                    &busy.id,
+                    1_999.0,
+                    serde_json::to_string(&EventKind::Question {
+                        request_id: "q-early".into(),
+                        tool_use_id: None,
+                        questions: Vec::new(),
+                    })
+                    .unwrap()
+                ],
+            )
+            .unwrap();
             let prog = serde_json::to_string(&EventKind::Progress {
                 phase: ExecutionPhase::Thinking,
             })
@@ -4794,17 +4871,42 @@ mod tests {
             .unwrap();
             tx.commit().unwrap();
         }
-        let capped_live =
+        let after_8k_progress =
             local_live_status(&store, &runs, &redactor, "local", "本机", &busy.id).unwrap();
-        assert_eq!(capped_live.phase, Some(ExecutionPhase::Replying));
+        assert_eq!(after_8k_progress.phase, Some(ExecutionPhase::Replying));
         assert!(
-            capped_live
-                .status_message
-                .as_deref()
-                .is_some_and(|m| m.contains("8192")),
-            "expected explicit control-event cap notice in status_message, got {:?}",
-            capped_live.status_message
+            after_8k_progress.pending_approval,
+            "unresolved Approval earlier than >8,192 Progress events must still report pending_approval = true"
         );
+        assert!(
+            after_8k_progress.pending_question,
+            "unresolved Question earlier than >8,192 Progress events must still report pending_question = true"
+        );
+
+        // Resolving the approval clears pending_approval while keeping pending_question true;
+        // stopping the turn clears pending_question as well.
+        store
+            .event(
+                &busy.id,
+                EventKind::ApprovalResolved {
+                    request_id: "apr-after-33k".into(),
+                    allow: true,
+                },
+            )
+            .unwrap();
+        let after_approval_resolved =
+            local_live_status(&store, &runs, &redactor, "local", "本机", &busy.id).unwrap();
+        assert!(!after_approval_resolved.pending_approval);
+        assert!(after_approval_resolved.pending_question);
+
+        store
+            .state(&busy.id, Status::Stopped, Some("用户已停止".into()))
+            .unwrap();
+        let after_stopped =
+            local_live_status(&store, &runs, &redactor, "local", "本机", &busy.id).unwrap();
+        assert!(!after_stopped.pending_approval);
+        assert!(!after_stopped.pending_question);
+        assert_eq!(after_stopped.status_message.as_deref(), Some("用户已停止"));
 
         // 2. Overview: >32,768 turns rejects `--turn-offset` outside the retained window explicitly.
         let many_turns = store
@@ -4862,5 +4964,13 @@ mod tests {
         assert_eq!(tail_page.total_turns, 32_770);
         assert_eq!(tail_page.turns.len(), 5);
         assert_eq!(tail_page.turns[4].turn_index, 32_770);
+
+        // Snapshot of the 32,770-turn session only caches the latest 24 turns;
+        // requesting --turn-offset 1 on the cached snapshot must also fail explicitly!
+        let snap = local_snapshot(&store, &redactor, "devbox", "Devbox", &many_turns.id).unwrap();
+        let Err(snap_err) = cached_overview_from_snapshot(snap, Some(1), Some(5)) else {
+            panic!("cached snapshot must reject turn_offset outside cached tail window");
+        };
+        assert!(snap_err.to_string().contains("离线快照仅缓存最近轮次"));
     }
 }
