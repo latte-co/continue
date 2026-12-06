@@ -13009,3 +13009,350 @@ async fn terminal_tracks_live_cwd_changes_resolves_workdir_and_supports_explicit
     )
     .await;
 }
+
+#[tokio::test]
+async fn terminal_bash_login_profile_and_overridden_prompt_hooks_never_leak_idle_writes() {
+    use std::os::unix::fs::PermissionsExt;
+
+    if !Path::new("/bin/bash").exists() {
+        return;
+    }
+
+    let fake_home = tempfile::tempdir().unwrap();
+    let login_bin = fake_home.path().join("login-bin");
+    std::fs::create_dir_all(&login_bin).unwrap();
+    let login_tool = login_bin.join("latte-login-only-tool");
+    std::fs::write(&login_tool, "#!/bin/sh\nprintf 'LOGIN_TOOL_OK\\n'\n").unwrap();
+    std::fs::set_permissions(&login_tool, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let logout_marker = fake_home.path().join("bash_logout_marker.txt");
+    // User `.bash_profile` adds a login-only PATH entry AND overwrites `PROMPT_COMMAND`, `PS1`, and `PS2`.
+    std::fs::write(
+        fake_home.path().join(".bash_profile"),
+        format!(
+            "export PATH=\"{}:$PATH\"\nPROMPT_COMMAND=':'\nPS1='custom-prompt$ '\nPS2='custom-more> '\n",
+            login_bin.to_string_lossy()
+        ),
+    )
+    .unwrap();
+    std::fs::write(
+        fake_home.path().join(".bash_logout"),
+        format!(
+            "printf 'LOGOUT_RAN\\n' > \"{}\"\n",
+            logout_marker.to_string_lossy()
+        ),
+    )
+    .unwrap();
+
+    let host = Host::start_with_environment(&[
+        ("HOME", fake_home.path().as_os_str()),
+        ("SHELL", std::ffi::OsStr::new("/bin/bash")),
+    ])
+    .await;
+    let mut client = host.client().await;
+    let project_dir = tempfile::tempdir().unwrap();
+    let project_id = terminal_project(&mut client, project_dir.path()).await;
+    let term_id = uuid::Uuid::new_v4().to_string();
+    assert!(matches!(
+        ask(
+            &mut client,
+            Request::CreateTerminal {
+                project_id: project_id.clone(),
+                terminal_id: term_id.clone(),
+                cols: 80,
+                rows: 24,
+                session_id: None,
+                repo_path: None,
+                cwd: None,
+            },
+        )
+        .await,
+        Response::Terminal { .. }
+    ));
+
+    let mut cursor = 0.0;
+    terminal_write(&mut client, &term_id, b"latte-login-only-tool\n").await;
+    let _ = terminal_until(&mut client, &term_id, &mut cursor, "LOGIN_TOOL_OK\r\n").await;
+
+    // With `PROMPT_COMMAND` overwritten, even an unsubmitted command being edited on `PS1` must
+    // reject `only_if_idle` (`foreground_busy: None`) rather than clearing/overwriting the line.
+    terminal_write(&mut client, &term_id, b"printf 'PS1_EDIT:%s\\n' keep-").await;
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    let guarded_ps1 = ask(
+        &mut client,
+        Request::WriteTerminal {
+            terminal_id: term_id.clone(),
+            data: b"\x05\x15cd -- '/tmp'\r".to_vec(),
+            only_if_idle: Some(true),
+        },
+    )
+    .await;
+    assert!(
+        matches!(&guarded_ps1, Response::Error { message, .. } if message.contains("TERMINAL_FOREGROUND_BUSY:")),
+        "expected overridden-hook PS1 edit rejection, got {guarded_ps1:?}"
+    );
+    terminal_write(&mut client, &term_id, b"me\n").await;
+    let _ = terminal_until(&mut client, &term_id, &mut cursor, "PS1_EDIT:keep-me\r\n").await;
+
+    // Even with `PROMPT_COMMAND` / `PS1` / `PS2` overwritten, in-progress `read -e` editing must
+    // reject `only_if_idle` without killing (`\x15`) or appending (`cd`) to the user's buffer.
+    let read_e_out = project_dir.path().join("overridden_read_e.txt");
+    let start_read_e = format!(
+        "printf 'CUSTOM_READ_E_READY\\n'; IFS= read -e -r user_buf; printf '%s\\n' \"$user_buf\" > \"{}\"\n",
+        read_e_out.to_string_lossy()
+    );
+    terminal_write(&mut client, &term_id, start_read_e.as_bytes()).await;
+    let _ = terminal_until(
+        &mut client,
+        &term_id,
+        &mut cursor,
+        "CUSTOM_READ_E_READY\r\n",
+    )
+    .await;
+    terminal_write(&mut client, &term_id, b"editing-prefix-").await;
+    tokio::time::sleep(Duration::from_millis(80)).await;
+
+    let guarded_read_e = ask(
+        &mut client,
+        Request::WriteTerminal {
+            terminal_id: term_id.clone(),
+            data: b"\x05\x15cd -- '/tmp'\r".to_vec(),
+            only_if_idle: Some(true),
+        },
+    )
+    .await;
+    assert!(
+        matches!(&guarded_read_e, Response::Error { message, .. } if message.contains("TERMINAL_FOREGROUND_BUSY:")),
+        "expected overridden-hook read -e rejection, got {guarded_read_e:?}"
+    );
+    terminal_write(&mut client, &term_id, b"intact\n").await;
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        if let Ok(text) = std::fs::read_to_string(&read_e_out)
+            && !text.is_empty()
+        {
+            assert_eq!(text, "editing-prefix-intact\n");
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "overridden read -e did not finish"
+        );
+        tokio::time::sleep(Duration::from_millis(40)).await;
+    }
+
+    // Same guarantee for `PS2` heredoc editing when `PS2` was customized.
+    let heredoc_out = project_dir.path().join("overridden_heredoc.txt");
+    let start_heredoc = format!(
+        "cat <<'CUSTOM_EOF' > \"{}\"\n",
+        heredoc_out.to_string_lossy()
+    );
+    terminal_write(&mut client, &term_id, start_heredoc.as_bytes()).await;
+    terminal_write(&mut client, &term_id, b"heredoc-prefix-").await;
+    tokio::time::sleep(Duration::from_millis(80)).await;
+
+    let guarded_heredoc = ask(
+        &mut client,
+        Request::WriteTerminal {
+            terminal_id: term_id.clone(),
+            data: b"\x05\x15cd -- '/tmp'\r".to_vec(),
+            only_if_idle: Some(true),
+        },
+    )
+    .await;
+    assert!(
+        matches!(&guarded_heredoc, Response::Error { message, .. } if message.contains("TERMINAL_FOREGROUND_BUSY:")),
+        "expected overridden-hook PS2 rejection, got {guarded_heredoc:?}"
+    );
+    terminal_write(&mut client, &term_id, b"kept\nCUSTOM_EOF\n").await;
+    let hd_deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        if let Ok(text) = std::fs::read_to_string(&heredoc_out)
+            && !text.is_empty()
+        {
+            assert_eq!(text, "heredoc-prefix-kept\n");
+            break;
+        }
+        assert!(
+            Instant::now() < hd_deadline,
+            "overridden heredoc did not finish"
+        );
+        tokio::time::sleep(Duration::from_millis(40)).await;
+    }
+
+    // `logout` exits the login Bash shell cleanly and executes `~/.bash_logout`.
+    terminal_write(&mut client, &term_id, b"logout\n").await;
+    let exit_deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        let Response::TerminalOutput { terminal, next, .. } = ask(
+            &mut client,
+            Request::ReadTerminal {
+                terminal_id: term_id.clone(),
+                after: cursor,
+            },
+        )
+        .await
+        else {
+            panic!("read_terminal");
+        };
+        cursor = next;
+        if terminal.exited {
+            break;
+        }
+        assert!(
+            Instant::now() < exit_deadline,
+            "login bash did not exit on logout"
+        );
+        tokio::time::sleep(Duration::from_millis(40)).await;
+    }
+    assert_eq!(
+        std::fs::read_to_string(&logout_marker).unwrap_or_default(),
+        "LOGOUT_RAN\n"
+    );
+
+    ask(
+        &mut client,
+        Request::CloseTerminal {
+            terminal_id: term_id,
+        },
+    )
+    .await;
+
+    // When `.bash_profile` customizes `PS1` and `PS2` without wiping `PROMPT_COMMAND`,
+    // idle `only_if_idle` directory switching still works AND `PS2` busy tracking self-heals.
+    let target_sub = project_dir.path().join("custom-ps1-sub");
+    std::fs::create_dir_all(&target_sub).unwrap();
+    let canonical_sub = target_sub.canonicalize().unwrap();
+    std::fs::write(
+        fake_home.path().join(".bash_profile"),
+        "PS1='custom-ps1$ '\nPS2='custom-ps2> '\n",
+    )
+    .unwrap();
+    let term2_id = uuid::Uuid::new_v4().to_string();
+    assert!(matches!(
+        ask(
+            &mut client,
+            Request::CreateTerminal {
+                project_id: project_id.clone(),
+                terminal_id: term2_id.clone(),
+                cols: 80,
+                rows: 24,
+                session_id: None,
+                repo_path: None,
+                cwd: None,
+            },
+        )
+        .await,
+        Response::Terminal { .. }
+    ));
+    let mut cursor2 = 0.0;
+    let _ = terminal_until(&mut client, &term2_id, &mut cursor2, "custom-ps1$ ").await;
+    let idle_deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        let Response::Terminals { terminals } = ask(
+            &mut client,
+            Request::Terminals {
+                project_id: project_id.clone(),
+            },
+        )
+        .await
+        else {
+            panic!("terminals");
+        };
+        if terminals
+            .iter()
+            .find(|t| t.id == term2_id)
+            .and_then(|t| t.foreground_busy)
+            == Some(false)
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < idle_deadline,
+            "custom PS1 bash did not settle idle"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let switch_cmd = format!("\x05\x15cd -- '{}'\r", canonical_sub.to_string_lossy());
+    assert!(matches!(
+        ask(
+            &mut client,
+            Request::WriteTerminal {
+                terminal_id: term2_id.clone(),
+                data: switch_cmd.into_bytes(),
+                only_if_idle: Some(true),
+            },
+        )
+        .await,
+        Response::Ok
+    ));
+    let cwd_deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        let Response::TerminalOutput { terminal, next, .. } = ask(
+            &mut client,
+            Request::ReadTerminal {
+                terminal_id: term2_id.clone(),
+                after: cursor2,
+            },
+        )
+        .await
+        else {
+            panic!("read_terminal");
+        };
+        cursor2 = next;
+        if terminal.cwd.as_deref() == canonical_sub.to_str()
+            && terminal.foreground_busy == Some(false)
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < cwd_deadline,
+            "custom PS1 in-place cd did not settle"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    let ps2_out = project_dir.path().join("custom_ps2_selfheal.txt");
+    let multi_paste = format!(
+        "true\ncat <<'PS2_EOF' > \"{}\"\npasted-prefix-",
+        ps2_out.to_string_lossy()
+    );
+    terminal_write(&mut client, &term2_id, multi_paste.as_bytes()).await;
+    let _ = terminal_until(&mut client, &term2_id, &mut cursor2, "custom-ps2> ").await;
+    let guarded_ps2 = ask(
+        &mut client,
+        Request::WriteTerminal {
+            terminal_id: term2_id.clone(),
+            data: b"\x05\x15cd -- '/tmp'\r".to_vec(),
+            only_if_idle: Some(true),
+        },
+    )
+    .await;
+    assert!(
+        matches!(&guarded_ps2, Response::Error { message, .. } if message.contains("TERMINAL_FOREGROUND_BUSY:")),
+        "expected self-healed PS2 busy rejection, got {guarded_ps2:?}"
+    );
+    terminal_write(&mut client, &term2_id, b"done\nPS2_EOF\n").await;
+    let ps2_deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        if let Ok(text) = std::fs::read_to_string(&ps2_out)
+            && !text.is_empty()
+        {
+            assert_eq!(text, "pasted-prefix-done\n");
+            break;
+        }
+        assert!(
+            Instant::now() < ps2_deadline,
+            "self-healed PS2 heredoc did not finish"
+        );
+        tokio::time::sleep(Duration::from_millis(40)).await;
+    }
+
+    ask(
+        &mut client,
+        Request::CloseTerminal {
+            terminal_id: term2_id,
+        },
+    )
+    .await;
+}

@@ -157,7 +157,8 @@ serialized PTY writer thread after verifying PTY `termios` line-editor flags
 and POSIX `sh`), and process-group membership (blocking builtin `read`, `PS2`
 continuations, `exec` replacements, and same-group foreground children), spawns a
 fresh terminal tab via `create_terminal` (`cwd`) whenever a foreground job owns
-the PTY or idle ownership cannot be confirmed, and surfaces an explicit error
+the PTY or idle ownership cannot be confirmed (including when user shell startup
+overrides prompt hooks), and surfaces an explicit error
 notice if a legacy host ignores `create_terminal.cwd`.
 
 ## Agent adapter development

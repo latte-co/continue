@@ -30,7 +30,6 @@ pub type SharedTerminals = Arc<Mutex<Terminals>>;
 struct PromptTracker {
     expected_comm: Option<String>,
     uses_line_editor: bool,
-    has_prompt_shim: bool,
     observed_raw_prompt: AtomicBool,
     integration_seen: AtomicBool,
     prompt_idle: AtomicBool,
@@ -547,12 +546,7 @@ fn comm_uses_line_editor(comm: Option<&str>) -> bool {
 fn prepare_shell_command(
     cwd: &Path,
     nonce: &str,
-) -> (
-    CommandBuilder,
-    Option<String>,
-    bool,
-    Option<tempfile::TempDir>,
-) {
+) -> (CommandBuilder, Option<String>, Option<tempfile::TempDir>) {
     let probe = CommandBuilder::new_default_prog();
     let shell_path = probe.get_shell();
     let expected_comm =
@@ -603,7 +597,7 @@ preexec_functions+=(__latte_preexec)\n"
                     }
                     cmd.env("LATTE_WORK_SHIM_ZDOTDIR", shim_dir.path());
                     cmd.env("ZDOTDIR", shim_dir.path());
-                    return (cmd, expected_comm, true, Some(shim_dir));
+                    return (cmd, expected_comm, Some(shim_dir));
                 }
             }
         }
@@ -647,7 +641,10 @@ preexec_functions+=(__latte_preexec)\n"
                 format!("export -n {} 2>/dev/null || true; ", unexport.join(" "))
             };
             let hook = format!(
-                "__latte_prompt() {{ local __latte_ec=$?; {unexport_clause}builtin printf '\\e]7;file://localhost%s\\a\\e]777;latte-state;{nonce};idle\\a' \"${{PWD//'%'/%25}}\"; return $__latte_ec; }}; __latte_prompt"
+                "__latte_prompt() {{ local __latte_ec=$?; {unexport_clause}\
+case \"${{PS2:-}}\" in *\"latte-state;{nonce};busy\"*) ;; *) PS2=\"\\[\\e]777;latte-state;{nonce};busy\\a\\]${{PS2:-> }}\" ;; esac; \
+case \"${{PS0:-}}\" in *\"latte-state;{nonce};busy\"*) ;; *) PS0=\"\\e]777;latte-state;{nonce};busy\\a${{PS0:-}}\" ;; esac; \
+builtin printf '\\e]7;file://localhost%s\\a\\e]777;latte-state;{nonce};idle\\a' \"${{PWD//'%'/%25}}\"; return $__latte_ec; }}; __latte_prompt"
             );
             let combined_prompt = match orig_prompt {
                 Some(existing) => format!("{hook}; {existing}"),
@@ -668,7 +665,7 @@ preexec_functions+=(__latte_preexec)\n"
                     orig_ps0.as_deref().unwrap_or("")
                 ),
             );
-            return (cmd, expected_comm, false, None);
+            return (cmd, expected_comm, None);
         }
         Some("sh" | "dash" | "ash" | "ksh") => {
             if let Ok(shim_dir) = tempfile::tempdir() {
@@ -700,7 +697,7 @@ fi\n"
                         cmd.env_remove("LATTE_WORK_ORIG_ENV");
                     }
                     cmd.env("ENV", &shinit_path);
-                    return (cmd, expected_comm, false, Some(shim_dir));
+                    return (cmd, expected_comm, Some(shim_dir));
                 }
             }
         }
@@ -711,16 +708,14 @@ fi\n"
     cmd.cwd(cwd);
     cmd.env("TERM", "xterm-256color");
     cmd.env("COLORTERM", "truecolor");
-    (cmd, expected_comm, false, None)
+    (cmd, expected_comm, None)
 }
 
-#[allow(clippy::too_many_arguments)]
 fn evaluate_shell_idle(
     shell_pid: u32,
     leader_pgid: i32,
     require_raw_prompt: bool,
     raw_line_editor: Option<bool>,
-    has_prompt_shim: bool,
     integration_seen: bool,
     prompt_idle: bool,
     sole_shell: Option<bool>,
@@ -728,26 +723,31 @@ fn evaluate_shell_idle(
     if leader_pgid != shell_pid as i32 {
         return Some(false);
     }
-    if require_raw_prompt {
-        match raw_line_editor {
-            Some(true) => {}
-            Some(false) => return Some(false),
-            None => return None,
-        }
-    }
-    if (has_prompt_shim || integration_seen) && !prompt_idle {
+    if sole_shell == Some(false) {
         return Some(false);
+    }
+    if require_raw_prompt && raw_line_editor == Some(false) {
+        return Some(false);
+    }
+    if integration_seen && !prompt_idle {
+        return Some(false);
+    }
+    // Positive idle confirmation (`Some(true)`) always requires verified `PS1`
+    // prompt integration (`integration_seen && prompt_idle`). If user startup
+    // files overwrote `PROMPT_COMMAND` / `PS1` hooks (`!integration_seen`), kernel
+    // `termios` and `pgid` alone cannot distinguish `PS1` from `read -e` or `PS2`
+    // continuations, so return `None` (`foreground_busy: None`) to fail closed and
+    // open a new terminal tab rather than risking input corruption.
+    if !integration_seen || !prompt_idle {
+        return None;
+    }
+    if require_raw_prompt && raw_line_editor != Some(true) {
+        return None;
     }
     match sole_shell {
         Some(true) => Some(true),
         Some(false) => Some(false),
-        None => {
-            if integration_seen && prompt_idle && raw_line_editor == Some(true) {
-                Some(true)
-            } else {
-                None
-            }
-        }
+        None => (raw_line_editor == Some(true)).then_some(true),
     }
 }
 
@@ -799,7 +799,6 @@ impl PromptTracker {
             leader,
             require_raw,
             raw_line_editor,
-            self.has_prompt_shim,
             integration_seen,
             prompt_idle,
             sole_shell,
@@ -916,8 +915,7 @@ impl Terminals {
         let cwd_string = cwd.to_string_lossy().into_owned();
         let pair = native_pty_system().openpty(dimensions)?;
         let prompt_nonce = uuid::Uuid::new_v4().simple().to_string();
-        let (command, expected_comm, has_prompt_shim, shim_dir) =
-            prepare_shell_command(&cwd, &prompt_nonce);
+        let (command, expected_comm, shim_dir) = prepare_shell_command(&cwd, &prompt_nonce);
         // Duplicates share O_NONBLOCK. Safe descriptor APIs avoid uninterruptible
         // I/O threads when a detached/background job retains the slave PTY.
         let fd = pair.master.as_raw_fd().context("Host 不支持 Unix PTY")?;
@@ -932,7 +930,6 @@ impl Terminals {
         let tracker = Arc::new(PromptTracker {
             uses_line_editor: comm_uses_line_editor(expected_comm.as_deref()),
             expected_comm,
-            has_prompt_shim,
             observed_raw_prompt: AtomicBool::new(false),
             integration_seen: AtomicBool::new(false),
             prompt_idle: AtomicBool::new(false),
@@ -1401,43 +1398,40 @@ mod tests {
     fn idle_evaluator_rejects_canonical_read_and_unsettled_prompt_states() {
         // Idle interactive shell at PS1 (`!ICANON && !ECHO`, `prompt_idle == true`, `sole_shell == true`).
         assert_eq!(
-            evaluate_shell_idle(1200, 1200, true, Some(true), true, true, true, Some(true)),
+            evaluate_shell_idle(1200, 1200, true, Some(true), true, true, Some(true)),
             Some(true)
         );
         // Shell builtin `read x` / `read -s` / `select` (`ICANON == true`, or `read -k`/`-n` with `ECHO == true`):
         // even though `sole_shell == Some(true)`, `raw_line_editor == Some(false)` marks it busy.
         assert_eq!(
-            evaluate_shell_idle(
-                1200,
-                1200,
-                true,
-                Some(false),
-                false,
-                false,
-                false,
-                Some(true)
-            ),
+            evaluate_shell_idle(1200, 1200, true, Some(false), false, false, Some(true)),
             Some(false)
         );
         // `read -e` / `vared` / `PS2` heredoc (`raw_line_editor == Some(true)` and `sole_shell == Some(true)`,
         // but `prompt_idle == false` since no `PS1` prompt marker arrived after line submission): busy.
         assert_eq!(
-            evaluate_shell_idle(1200, 1200, true, Some(true), true, true, false, Some(true)),
+            evaluate_shell_idle(1200, 1200, true, Some(true), true, false, Some(true)),
             Some(false)
+        );
+        // Overridden `PROMPT_COMMAND` / `PS1` hooks (`integration_seen == false`, even when `sole_shell == Some(true)`
+        // and `raw_line_editor == Some(true)`): returns `None` so `only_if_idle` fails closed instead of writing into `read -e` / `PS2`.
+        assert_eq!(
+            evaluate_shell_idle(1200, 1200, true, Some(true), false, false, Some(true)),
+            None
         );
         // Sandboxed macOS host where `/bin/ps` is blocked (`sole_shell == None`):
         // verified per-terminal prompt nonce + raw line editor confirms idle, while `prompt_idle == false` stays busy.
         assert_eq!(
-            evaluate_shell_idle(1200, 1200, true, Some(true), true, true, true, None),
+            evaluate_shell_idle(1200, 1200, true, Some(true), true, true, None),
             Some(true)
         );
         assert_eq!(
-            evaluate_shell_idle(1200, 1200, true, Some(true), true, true, false, None),
+            evaluate_shell_idle(1200, 1200, true, Some(true), true, false, None),
             Some(false)
         );
         // Without prompt integration, missing `ps` observation stays unconfirmed (`None`).
         assert_eq!(
-            evaluate_shell_idle(1200, 1200, true, Some(true), false, false, false, None),
+            evaluate_shell_idle(1200, 1200, true, Some(true), false, false, None),
             None
         );
 
