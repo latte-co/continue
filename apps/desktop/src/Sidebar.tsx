@@ -390,7 +390,7 @@ export function Sidebar({
       s,
       state.isHostConnected?.(s.hostId) ?? (s.hostId === hostId && connected),
     );
-  const activeSessionTaskState: "running" | "waiting" | "idle" | undefined =
+  const activeSessionTaskState: "running" | "waiting" | undefined =
     subagents && !subagents.loading && !subagents.error
       ? subagents.tasks.some((t) => t.status === "running") ||
         (subagents.backgroundTasks ?? []).some((t) => t.status === "running")
@@ -398,9 +398,7 @@ export function Sidebar({
         : subagents.tasks.some((t) => t.status === "paused") ||
             (subagents.backgroundTasks ?? []).some((t) => t.status === "paused")
           ? "waiting"
-          : subagents.backgroundTasks !== undefined
-            ? "idle"
-            : undefined
+          : undefined
       : undefined;
   const resolveSessionActivity = (s: HostedSession) => {
     const sConnected =
@@ -464,9 +462,11 @@ export function Sidebar({
       : pendingAgent
         ? liveLabel
         : null;
+    const sConnected =
+      state.isHostConnected?.(s.hostId) ?? (s.hostId === hostId && connected);
     const activity = resolveSessionActivity(s);
     const mainActive = ["running", "waiting"].includes(s.status);
-    const sideActive = hasActiveSideChat(s);
+    const sideActive = hasActiveSideChat(s, sConnected);
     const taskStatusLabel =
       activity.kind === "background"
         ? `${statusNames[s.status]} · ${

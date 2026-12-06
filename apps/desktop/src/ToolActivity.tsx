@@ -12,6 +12,7 @@ import {
 } from "lucide-react";
 import {
   diffStringLines,
+  netToolsDiffStat,
   toolDisplayParts,
   toolGroupLabel,
   toolInputDiffStat,
@@ -951,22 +952,7 @@ export function ToolGroup({
         : showMutedFailedCount
           ? `· ${failedCount} 项失败`
           : null;
-  let diffAdded = 0;
-  let diffRemoved = 0;
-  if (!pending) {
-    for (const tool of tools) {
-      if (tool.status !== "completed") continue;
-      const stat = toolInputDiffStat(tool);
-      if (stat && !stat.approximate) {
-        diffAdded += stat.added;
-        diffRemoved += stat.removed;
-      }
-    }
-  }
-  const groupDiff =
-    diffAdded > 0 || diffRemoved > 0
-      ? { added: diffAdded, removed: diffRemoved }
-      : null;
+  const groupDiff = !pending ? (netToolsDiffStat(tools) ?? null) : null;
 
   return (
     <details className="activity-group" data-status={status}>

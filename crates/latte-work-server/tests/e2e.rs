@@ -2485,7 +2485,8 @@ async fn terminal_write(client: &mut Client, id: &str, data: &[u8]) {
             client,
             Request::WriteTerminal {
                 terminal_id: id.into(),
-                data: data.to_vec()
+                data: data.to_vec(),
+                only_if_idle: None,
             }
         )
         .await,
@@ -2784,7 +2785,8 @@ async fn terminal_limits_project_isolation_and_close_foreground_process() {
             &mut client,
             Request::WriteTerminal {
                 terminal_id: id.clone(),
-                data: vec![0; 16385]
+                data: vec![0; 16385],
+                only_if_idle: None,
             }
         )
         .await,
@@ -2921,7 +2923,8 @@ async fn terminal_daemon_shutdown_cleans_up_and_restart_never_replays() {
             &mut client,
             Request::WriteTerminal {
                 terminal_id: id,
-                data: b"touch replayed\n".to_vec()
+                data: b"touch replayed\n".to_vec(),
+                only_if_idle: None,
             }
         )
         .await,
@@ -12695,7 +12698,7 @@ async fn terminal_tracks_live_cwd_changes_resolves_workdir_and_supports_explicit
 
     let expected_sub = subdir.to_str().unwrap();
     let deadline = Instant::now() + Duration::from_secs(3);
-    let observed = loop {
+    let (observed, observed_idle) = loop {
         let Response::TerminalOutput { terminal, .. } = ask(
             &mut client,
             Request::ReadTerminal {
@@ -12707,15 +12710,104 @@ async fn terminal_tracks_live_cwd_changes_resolves_workdir_and_supports_explicit
         else {
             panic!("read_terminal");
         };
-        if terminal.cwd.as_deref() == Some(expected_sub) {
-            break terminal.cwd;
+        if terminal.cwd.as_deref() == Some(expected_sub) && terminal.foreground_busy == Some(false)
+        {
+            break (terminal.cwd, terminal.foreground_busy);
         }
         if Instant::now() >= deadline {
-            break terminal.cwd;
+            break (terminal.cwd, terminal.foreground_busy);
         }
         tokio::time::sleep(Duration::from_millis(80)).await;
     };
     assert_eq!(observed.as_deref(), Some(expected_sub));
+    assert_eq!(observed_idle, Some(false));
+
+    // Launch a foreground program that records stdin to a file; `only_if_idle: Some(true)`
+    // must reject without writing bytes to the foreground process or killing the shell.
+    let leaked_file = canonical_root.join("leaked_stdin.txt");
+    let fg_cmd = format!(
+        "sh -c 'printf FG_READY\\\\n; IFS= read -r line; printf \"%s\\\\n\" \"$line\" > \"{}\"' \n",
+        leaked_file.to_string_lossy()
+    );
+    terminal_write(&mut client, &term_id, fg_cmd.as_bytes()).await;
+    let _ = terminal_until(&mut client, &term_id, &mut cursor, "FG_READY\r\n").await;
+
+    let busy_deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        let Response::Terminals { terminals } = ask(
+            &mut client,
+            Request::Terminals {
+                project_id: project_id.clone(),
+            },
+        )
+        .await
+        else {
+            panic!("terminals");
+        };
+        let snap = terminals.iter().find(|t| t.id == term_id).unwrap();
+        if snap.foreground_busy == Some(true) || Instant::now() >= busy_deadline {
+            assert_eq!(snap.foreground_busy, Some(true));
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    let guarded = ask(
+        &mut client,
+        Request::WriteTerminal {
+            terminal_id: term_id.clone(),
+            data: b"SHOULD_NOT_ARRIVE\n".to_vec(),
+            only_if_idle: Some(true),
+        },
+    )
+    .await;
+    assert!(
+        matches!(&guarded, Response::Error { message, .. } if message.contains("TERMINAL_FOREGROUND_BUSY:")),
+        "expected foreground busy rejection, got {guarded:?}"
+    );
+
+    // Finish the foreground `head -n 1` cleanly and confirm our guarded write never reached it.
+    terminal_write(&mut client, &term_id, b"SAFE_EOF\n").await;
+    let idle_deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        let Response::Terminals { terminals } = ask(
+            &mut client,
+            Request::Terminals {
+                project_id: project_id.clone(),
+            },
+        )
+        .await
+        else {
+            panic!("terminals");
+        };
+        let snap = terminals.iter().find(|t| t.id == term_id).unwrap();
+        if snap.foreground_busy == Some(false) {
+            assert!(!snap.exited);
+            break;
+        }
+        assert!(
+            Instant::now() < idle_deadline,
+            "terminal never returned to idle"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let recorded = std::fs::read_to_string(&leaked_file).unwrap_or_default();
+    assert!(!recorded.contains("SHOULD_NOT_ARRIVE"));
+    assert!(recorded.contains("SAFE_EOF"));
+
+    assert!(matches!(
+        ask(
+            &mut client,
+            Request::WriteTerminal {
+                terminal_id: term_id.clone(),
+                data: b"printf 'IDLE_OK\\n'\n".to_vec(),
+                only_if_idle: Some(true),
+            },
+        )
+        .await,
+        Response::Ok
+    ));
+    let _ = terminal_until(&mut client, &term_id, &mut cursor, "IDLE_OK\r\n").await;
 
     ask(
         &mut client,

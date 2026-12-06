@@ -306,14 +306,25 @@ impl Terminal {
         {
             info.cwd = Some(cwd.clone());
         }
-        let shell_pid = control.child.process_id().map(|p| p as i32);
-        let busy = !exited
-            && control.closing.is_none()
-            && control
-                .master
-                .process_group_leader()
-                .is_some_and(|pgid| pgid > 1 && Some(pgid) != shell_pid);
-        info.foreground_busy = busy.then_some(true);
+        let shell_pid = control
+            .child
+            .process_id()
+            .filter(|p| *p > 1)
+            .map(|p| p as i32);
+        info.foreground_busy = if !exited && control.closing.is_none() {
+            match (
+                shell_pid,
+                control
+                    .master
+                    .process_group_leader()
+                    .filter(|pgid| *pgid > 1),
+            ) {
+                (Some(pid), Some(pgid)) => Some(pgid != pid),
+                _ => None,
+            }
+        } else {
+            None
+        };
         Ok(info)
     }
 }
@@ -643,7 +654,12 @@ impl Terminals {
         self.entries.clear();
     }
 }
-pub async fn write(terminals: &SharedTerminals, id: &str, data: Vec<u8>) -> Result<Response> {
+pub async fn write(
+    terminals: &SharedTerminals,
+    id: &str,
+    data: Vec<u8>,
+    only_if_idle: bool,
+) -> Result<Response> {
     if data.is_empty() || data.len() > INPUT_LIMIT {
         bail!("终端输入必须为 1–16384 字节");
     }
@@ -652,13 +668,21 @@ pub async fn write(terminals: &SharedTerminals, id: &str, data: Vec<u8>) -> Resu
             .lock()
             .map_err(|_| anyhow::anyhow!("终端锁异常"))?;
         let t = terminals.get(id)?;
-        if t.control
+        let c = t
+            .control
             .lock()
-            .map_err(|_| anyhow::anyhow!("终端锁异常"))?
-            .exited
-        {
+            .map_err(|_| anyhow::anyhow!("终端锁异常"))?;
+        if c.exited || c.closing.is_some() {
             bail!("终端已退出");
         }
+        if only_if_idle {
+            let shell_pid = c.child.process_id().filter(|p| *p > 1).map(|p| p as i32);
+            let leader = c.master.process_group_leader().filter(|pgid| *pgid > 1);
+            if !matches!((shell_pid, leader), (Some(pid), Some(pgid)) if pgid == pid) {
+                bail!("TERMINAL_FOREGROUND_BUSY: 终端当前正在运行前台程序");
+            }
+        }
+        drop(c);
         (t.input.clone(), t.control.clone())
     };
     let (reply, receive) = oneshot::channel();

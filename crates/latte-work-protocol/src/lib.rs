@@ -801,6 +801,10 @@ pub enum Request {
     WriteTerminal {
         terminal_id: String,
         data: Vec<u8>,
+        /// Reject without writing or stopping the PTY when a foreground job owns the terminal.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        only_if_idle: Option<bool>,
     },
     ResizeTerminal {
         terminal_id: String,

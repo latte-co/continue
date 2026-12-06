@@ -43,9 +43,9 @@ export function TerminalPane({
   const sendBytesRef = useRef<((data: Uint8Array) => boolean) | null>(null);
   const onTerminalChangeRef = useRef(onTerminalChange);
   onTerminalChangeRef.current = onTerminalChange;
-  const lastServerSnapshotRef = useRef<{ cwd?: string; busy: boolean }>({
+  const lastServerSnapshotRef = useRef<{ cwd?: string; busy?: boolean }>({
     cwd: terminal.cwd,
-    busy: Boolean(terminal.foreground_busy),
+    busy: terminal.foreground_busy,
   });
   const [error, setError] = useState("");
   const [revision, retry] = useState(0);
@@ -286,7 +286,7 @@ export function TerminalPane({
           );
         // Finish this batch even if the tab was hidden while xterm parsed it.
         cursor.current = response.next;
-        const nextBusy = Boolean(response.terminal.foreground_busy);
+        const nextBusy = response.terminal.foreground_busy;
         if (
           response.terminal.cwd !== lastServerSnapshotRef.current.cwd ||
           nextBusy !== lastServerSnapshotRef.current.busy

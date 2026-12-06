@@ -3,13 +3,21 @@ import { ChevronRight, CircleStop } from "lucide-react";
 import { ImageGalleryItem } from "./ImageGallery";
 import { MessageTurnContext } from "./messageActions";
 import { ReplyActions } from "./ReplyActions";
-import type { BackgroundTask, Event, Subagent, TurnUsage } from "./protocol";
+import type {
+  BackgroundTask,
+  Event,
+  Session,
+  Subagent,
+  SubagentStatus,
+  TurnChanges,
+  TurnUsage,
+} from "./protocol";
 import {
   activityTranscript,
   activitySegments,
   isProcessActivity,
   finalReplyItems,
-  toolInputDiffStat,
+  netToolsDiffStat,
   type ActivityItem,
   type ToolActivity,
 } from "./activity";
@@ -19,6 +27,59 @@ import { DiffStat, TerminalPromptIcon } from "./ui";
 export interface LiveTurnTasks {
   tasks?: readonly Subagent[];
   backgroundTasks?: readonly BackgroundTask[];
+  confirmed?: boolean;
+  sessionStatus?: Session["status"];
+}
+
+function toolOutputPlainText(output: unknown): string {
+  if (typeof output === "string") return output;
+  if (Array.isArray(output)) {
+    return output
+      .map((item) =>
+        typeof item === "string"
+          ? item
+          : item &&
+              typeof item === "object" &&
+              typeof (item as { text?: unknown }).text === "string"
+            ? (item as { text: string }).text
+            : "",
+      )
+      .filter(Boolean)
+      .join("\n");
+  }
+  return "";
+}
+
+function extractLaunchReceiptTaskId(output: unknown): string | undefined {
+  const text = toolOutputPlainText(output).trimStart();
+  const bgMatch = text.match(
+    /^(?:Command )?running in background with ID:\s*([A-Za-z0-9_-]+)/i,
+  );
+  if (bgMatch?.[1]) return bgMatch[1];
+  const monitorMatch = text.match(
+    /^Monitor started \(task\s+([A-Za-z0-9_-]+)/i,
+  );
+  return monitorMatch?.[1];
+}
+
+function isBackgroundLaunchReceipt(
+  tool: ToolActivity,
+  noticeBgToolIds: ReadonlySet<string>,
+): boolean {
+  if (tool.id && noticeBgToolIds.has(tool.id)) return true;
+  const kind = tool.name.toLowerCase();
+  const out = toolOutputPlainText(tool.output).trimStart();
+  if (kind === "bash" || kind === "monitor") {
+    return (
+      tool.background === true ||
+      /^(?:Command )?running in background with ID:/i.test(out) ||
+      /^Monitor started \(task\s+/i.test(out)
+    );
+  }
+  if (kind === "agent" || kind === "task" || kind === "subagent") {
+    return tool.background === true && /^Async agent launched\b/i.test(out);
+  }
+  return false;
 }
 
 function stableSyntheticToolKey(id: string, used: Set<number>): number {
@@ -53,17 +114,59 @@ export function turnTranscript(events: Event[], liveTasks?: LiveTurnTasks) {
     groups.at(-1)!.push(event);
   }
   const bgByToolId = new Map<string, BackgroundTask>();
+  const bgByTaskId = new Map<string, BackgroundTask>();
   for (const bg of liveTasks?.backgroundTasks ?? []) {
     if (bg.tool_use_id) bgByToolId.set(bg.tool_use_id, bg);
+    bgByTaskId.set(bg.id, bg);
+    bgByTaskId.set(bg.native_id, bg);
   }
   const subagentByToolId = new Map<string, Subagent>();
   for (const sub of liveTasks?.tasks ?? []) {
     if (sub.tool_use_id) subagentByToolId.set(sub.tool_use_id, sub);
   }
-  const activeBackgroundTasks = (liveTasks?.backgroundTasks ?? []).filter(
-    (bg) => bg.status === "running" || bg.status === "paused",
+  const persistedSubagentById = new Map<
+    string,
+    { toolUseId?: string; status?: SubagentStatus }
+  >();
+  const persistedSubagentByToolId = new Map<string, SubagentStatus>();
+  const noticeBgToolIds = new Set<string>();
+  let lastSeenToolId: string | undefined;
+  for (const entry of events) {
+    const ev = entry.event;
+    if (ev.kind === "tool") {
+      lastSeenToolId = ev.id;
+    } else if (ev.kind === "tool_result") {
+      if (lastSeenToolId === ev.id) lastSeenToolId = undefined;
+    } else if (ev.kind === "notice") {
+      if (
+        /^命令已(?:在后台运行|转入后台(?:继续运行)?)，结果待确认/.test(ev.text)
+      ) {
+        const toolMatch = ev.text.match(/工具 ID：([^，）\s]+)/);
+        const targetId = toolMatch?.[1] ?? lastSeenToolId;
+        if (targetId) noticeBgToolIds.add(targetId);
+      }
+    } else if (ev.kind === "subagent") {
+      const prev = persistedSubagentById.get(ev.update.id);
+      const toolUseId = ev.update.tool_use_id ?? prev?.toolUseId;
+      const status = ev.update.status ?? prev?.status;
+      persistedSubagentById.set(ev.update.id, { toolUseId, status });
+      if (toolUseId && status) {
+        persistedSubagentByToolId.set(toolUseId, status);
+      }
+    }
+  }
+  const confirmedLive =
+    liveTasks !== undefined &&
+    liveTasks.confirmed !== false &&
+    liveTasks.sessionStatus !== "unknown";
+  const unresolvedBackgroundTasks = (liveTasks?.backgroundTasks ?? []).filter(
+    (bg) =>
+      bg.status === "running" ||
+      bg.status === "paused" ||
+      bg.status === "unknown",
   );
   const matchedToolIdsAcrossTurns = new Set<string>();
+  const matchedBgIdsAcrossTurns = new Set<string>();
   const usedSyntheticKeys = new Set<number>();
 
   return groups.map((events, groupIndex) => {
@@ -81,39 +184,6 @@ export function turnTranscript(events: Event[], liveTasks?: LiveTurnTasks) {
     const user = first?.type === "user" && !first.handoff ? first : undefined;
     if (user) items.shift();
 
-    const turnTools = collectTurnTools(items);
-    const latestTurnToolIds = new Set<string>();
-    for (const tool of turnTools) {
-      if (!tool.id) continue;
-      latestTurnToolIds.add(tool.id);
-      matchedToolIdsAcrossTurns.add(tool.id);
-      const bg = bgByToolId.get(tool.id);
-      if (bg) {
-        tool.background = true;
-        if (bg.status === "running" || bg.status === "paused") {
-          tool.status = "pending";
-        } else if (bg.status === "failed") {
-          tool.status = "failed";
-        } else if (bg.status === "unknown") {
-          tool.status = "unconfirmed";
-        }
-        if (bg.summary?.trim() && tool.output === undefined) {
-          tool.output = bg.summary;
-        }
-        continue;
-      }
-      const sub = subagentByToolId.get(tool.id);
-      if (sub) {
-        if (sub.status === "running" || sub.status === "paused") {
-          tool.status = "pending";
-        } else if (sub.status === "failed") {
-          tool.status = "failed";
-        } else if (sub.status === "unknown") {
-          tool.status = "unconfirmed";
-        }
-      }
-    }
-
     let end: Event | undefined;
     for (let i = events.length - 1; i >= 0; i--) {
       if (events[i].event.kind === "state") {
@@ -121,6 +191,101 @@ export function turnTranscript(events: Event[], liveTasks?: LiveTurnTasks) {
         break;
       }
     }
+    let latestTurnChanges: TurnChanges | undefined;
+    for (const ev of events) {
+      if (ev.event.kind === "turn_changes") {
+        latestTurnChanges = ev.event.changes;
+      }
+    }
+    let laterGroupInterrupted = false;
+    for (let g = groupIndex + 1; g < groups.length; g++) {
+      if (
+        groups[g].some(
+          (e) =>
+            (e.event.kind === "state" &&
+              (e.event.status === "unknown" || e.event.status === "stopped")) ||
+            (e.event.kind === "turn_changes" && e.event.changes.interrupted),
+        )
+      ) {
+        laterGroupInterrupted = true;
+        break;
+      }
+    }
+    const turnInterrupted =
+      (end?.event.kind === "state" &&
+        (end.event.status === "unknown" || end.event.status === "stopped")) ||
+      latestTurnChanges?.interrupted === true ||
+      laterGroupInterrupted ||
+      liveTasks?.sessionStatus === "unknown" ||
+      (isLatestGroup && liveTasks?.sessionStatus === "stopped");
+
+    const turnTools = collectTurnTools(items);
+    const latestTurnToolIds = new Set<string>();
+    const latestTurnBgIds = new Set<string>();
+    for (const tool of turnTools) {
+      const receiptTaskId = extractLaunchReceiptTaskId(tool.output);
+      if (tool.id) {
+        latestTurnToolIds.add(tool.id);
+        matchedToolIdsAcrossTurns.add(tool.id);
+      }
+      const bg =
+        (tool.id ? bgByToolId.get(tool.id) : undefined) ??
+        (receiptTaskId ? bgByTaskId.get(receiptTaskId) : undefined);
+      if (bg) {
+        latestTurnBgIds.add(bg.id);
+        matchedBgIdsAcrossTurns.add(bg.id);
+        tool.background = true;
+        if (bg.status === "failed") {
+          tool.status = "failed";
+        } else if (bg.status === "unknown" || bg.status === "stopped") {
+          tool.status = "unconfirmed";
+        } else if (bg.status === "running" || bg.status === "paused") {
+          tool.status =
+            !confirmedLive || turnInterrupted ? "unconfirmed" : "pending";
+        } else if (bg.status === "completed") {
+          tool.status = !confirmedLive ? "unconfirmed" : "completed";
+        }
+        if (bg.summary?.trim() && tool.output === undefined) {
+          tool.output = bg.summary;
+        }
+        continue;
+      }
+      const sub = tool.id ? subagentByToolId.get(tool.id) : undefined;
+      const persistedSubStatus = tool.id
+        ? persistedSubagentByToolId.get(tool.id)
+        : undefined;
+      const subStatus = sub?.status ?? persistedSubStatus;
+      if (subStatus) {
+        if (subStatus === "failed") {
+          tool.status = "failed";
+        } else if (subStatus === "unknown" || subStatus === "stopped") {
+          tool.status = "unconfirmed";
+        } else if (subStatus === "running" || subStatus === "paused") {
+          tool.status =
+            !confirmedLive || turnInterrupted ? "unconfirmed" : "pending";
+        } else if (subStatus === "completed") {
+          tool.status =
+            persistedSubStatus === "completed" || confirmedLive
+              ? "completed"
+              : "unconfirmed";
+        }
+        continue;
+      }
+      if (
+        tool.status === "completed" &&
+        isBackgroundLaunchReceipt(tool, noticeBgToolIds)
+      ) {
+        tool.background = true;
+        const settledOnLiveServer =
+          confirmedLive &&
+          liveTasks?.backgroundTasks !== undefined &&
+          !turnInterrupted;
+        if (!settledOnLiveServer) {
+          tool.status = "unconfirmed";
+        }
+      }
+    }
+
     const completed =
       end?.event.kind === "state" && end.event.status === "completed";
     const stopped =
@@ -168,11 +333,13 @@ export function turnTranscript(events: Event[], liveTasks?: LiveTurnTasks) {
           !item.resolved,
       );
 
-    if (isLatestGroup && !stopped && activeBackgroundTasks.length > 0) {
-      const unmatched = activeBackgroundTasks.filter((bg) =>
+    if (isLatestGroup && !stopped && unresolvedBackgroundTasks.length > 0) {
+      const unmatched = unresolvedBackgroundTasks.filter((bg) =>
         hasFinal
-          ? !bg.tool_use_id || !matchedToolIdsAcrossTurns.has(bg.tool_use_id)
-          : !bg.tool_use_id || !latestTurnToolIds.has(bg.tool_use_id),
+          ? !matchedBgIdsAcrossTurns.has(bg.id) &&
+            (!bg.tool_use_id || !matchedToolIdsAcrossTurns.has(bg.tool_use_id))
+          : !latestTurnBgIds.has(bg.id) &&
+            (!bg.tool_use_id || !latestTurnToolIds.has(bg.tool_use_id)),
       );
       if (unmatched.length > 0) {
         const searchLimit = hasFinal ? finalIndex : items.length;
@@ -203,7 +370,10 @@ export function turnTranscript(events: Event[], liveTasks?: LiveTurnTasks) {
               run_in_background: true,
             },
             ...(bg.summary?.trim() ? { output: bg.summary } : {}),
-            status: "pending",
+            status:
+              bg.status === "unknown" || !confirmedLive || turnInterrupted
+                ? "unconfirmed"
+                : "pending",
           }));
           const existing = items[targetIdx];
           if (existing.type === "tools") {
@@ -225,6 +395,30 @@ export function turnTranscript(events: Event[], liveTasks?: LiveTurnTasks) {
         : hasFinal && index < finalIndex && isProcessActivity(item),
     );
     const turnStats = summarizeProcessItems(items, stopped);
+    const authoritativeTurnDiff:
+      | { known: true; diff: { added: number; removed: number } | undefined }
+      | undefined = latestTurnChanges
+      ? latestTurnChanges.undo === "reverted"
+        ? { known: true, diff: undefined }
+        : !latestTurnChanges.interrupted &&
+            !latestTurnChanges.summary.unavailable &&
+            !latestTurnChanges.summary.truncated
+          ? {
+              known: true,
+              diff:
+                latestTurnChanges.summary.added > 0 ||
+                latestTurnChanges.summary.removed > 0
+                  ? {
+                      added: latestTurnChanges.summary.added,
+                      removed: latestTurnChanges.summary.removed,
+                    }
+                  : undefined,
+            }
+          : undefined
+      : undefined;
+    const confirmedDiff = authoritativeTurnDiff
+      ? authoritativeTurnDiff.diff
+      : turnStats.diff;
     return {
       key: `${events[0].session_id}:${events[0].seq}`,
       user,
@@ -239,7 +433,8 @@ export function turnTranscript(events: Event[], liveTasks?: LiveTurnTasks) {
       durationCompact,
       usage: turnUsage,
       stepCount: turnStats.stepCount,
-      confirmedDiff: turnStats.diff,
+      confirmedDiff,
+      authoritativeTurnDiff,
       segments,
       processCount: segments.filter((part) => part.process).length,
       process: segments
@@ -356,6 +551,11 @@ export function TurnTranscript({
                         : turn.durationCompact || undefined
                       : undefined
                   }
+                  diffOverride={
+                    turn.processCount === 1
+                      ? turn.authoritativeTurnDiff
+                      : undefined
+                  }
                   stopped={turn.stopped && turn.processCount === 1}
                   usage={turn.processCount === 1 ? turn.usage : null}
                   title={
@@ -400,6 +600,7 @@ export interface ProcessSummaryStats {
   narrative: string;
   diff?: { added: number; removed: number };
   pending: boolean;
+  unconfirmed: boolean;
   stepCount: number;
 }
 
@@ -423,8 +624,6 @@ export function summarizeProcessItems(
   let pendingCount = 0;
   let failedCount = 0;
   let unconfirmedCount = 0;
-  let diffAdded = 0;
-  let diffRemoved = 0;
   const editedPaths = new Set<string>();
 
   for (const tool of tools) {
@@ -454,11 +653,6 @@ export function summarizeProcessItems(
       const p =
         fieldStr(tool.input, "file_path") || fieldStr(tool.input, "path");
       if (p) editedPaths.add(p);
-      const stat = toolInputDiffStat(tool);
-      if (stat && !stat.approximate) {
-        diffAdded += stat.added;
-        diffRemoved += stat.removed;
-      }
     } else if (kind === "monitor" || (kind === "bash" && tool.background)) {
       bgBashCount++;
     } else if (kind === "bash") {
@@ -469,6 +663,8 @@ export function summarizeProcessItems(
       otherCount++;
     }
   }
+
+  const netDiff = netToolsDiffStat(tools);
 
   const clauses: string[] = [];
   if (exploreCount > 0) clauses.push(`探索 ${exploreCount} 处`);
@@ -485,6 +681,9 @@ export function summarizeProcessItems(
   if (failedCount > 0 && clauses.length > 0) {
     clauses.push(`${failedCount} 项失败`);
   }
+  if (unconfirmedCount > 0 && clauses.length > 0) {
+    clauses.push(`${unconfirmedCount} 项待确认`);
+  }
   if (clauses.length === 0) {
     if (tools.length === 0) {
       clauses.push(stopped ? "执行已中断" : "思考推理");
@@ -499,11 +698,9 @@ export function summarizeProcessItems(
 
   return {
     narrative: clauses.join(" · "),
-    diff:
-      diffAdded > 0 || diffRemoved > 0
-        ? { added: diffAdded, removed: diffRemoved }
-        : undefined,
+    diff: netDiff,
     pending: pendingCount > 0,
+    unconfirmed: unconfirmedCount > 0,
     stepCount: tools.length,
   };
 }
@@ -512,6 +709,7 @@ export function ProcessSummary({
   label,
   items,
   duration,
+  diffOverride,
   stopped = false,
   usage,
   title,
@@ -519,11 +717,16 @@ export function ProcessSummary({
   label?: string;
   items?: readonly ActivityItem[];
   duration?: string;
+  diffOverride?: {
+    known: true;
+    diff: { added: number; removed: number } | undefined;
+  };
   stopped?: boolean;
   usage?: TurnUsage | null;
   title?: string;
 }) {
   const stats = items ? summarizeProcessItems(items, stopped) : null;
+  const effectiveDiff = diffOverride ? diffOverride.diff : stats?.diff;
   const narrative = stats ? stats.narrative : (label ?? "执行过程");
   const tooltipParts = [title ?? "展开查看完整过程"];
   if (stats && stats.stepCount > 0)
@@ -549,12 +752,15 @@ export function ProcessSummary({
         />
       )}
       <span className="turn-process-narrative">{narrative}</span>
-      {stats?.diff && (
+      {effectiveDiff && (
         <>
           <span className="turn-process-sep" aria-hidden="true">
             ·
           </span>
-          <DiffStat added={stats.diff.added} removed={stats.diff.removed} />
+          <DiffStat
+            added={effectiveDiff.added}
+            removed={effectiveDiff.removed}
+          />
         </>
       )}
       {duration && (

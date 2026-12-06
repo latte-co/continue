@@ -1025,3 +1025,208 @@ it("renders semantic >_ process summary with action counts, diff stats, compact 
   expect(summary.getAttribute("title")).toContain("共 3 步");
   expect(summary.getAttribute("title")).toContain("2,140 tokens");
 });
+
+it("downgrades launch-receipt background tasks and async subagents to unconfirmed when host disconnects or restarts", () => {
+  const rows = events(
+    user("run background checks"),
+    {
+      kind: "tool",
+      id: "main-bg-1",
+      name: "Bash",
+      input: {
+        description: "Main background build",
+        command: "make build",
+        run_in_background: true,
+      },
+    },
+    {
+      kind: "tool_result",
+      id: "main-bg-1",
+      content: "Command running in background with ID: bg-1",
+      is_error: false,
+    },
+    {
+      kind: "tool",
+      id: "sub-1",
+      name: "Agent",
+      input: { description: "Replay etcd", run_in_background: true },
+    },
+    {
+      kind: "tool_result",
+      id: "sub-1",
+      content: "Async agent launched",
+      is_error: false,
+    },
+    text("Launched background verification."),
+    state("completed"),
+  );
+
+  // Disconnected snapshot: `confirmed: false` and tasks transitioned to `unknown` (including `tool_use_id: null`).
+  const disconnectedTurns = turnTranscript(rows, {
+    confirmed: false,
+    tasks: [
+      {
+        id: "agent-1",
+        native_id: "agent-1",
+        tool_use_id: "sub-1",
+        title: "Replay etcd",
+        status: "unknown",
+        summary: null,
+        last_tool: null,
+        started_at: 1000,
+        updated_at: 2000,
+      },
+    ],
+    backgroundTasks: [
+      {
+        id: "bg-1",
+        native_id: "bg-1",
+        tool_use_id: null,
+        title: "Main background build",
+        command: "make build",
+        status: "unknown",
+        summary: null,
+        started_at: 1000,
+        updated_at: 2000,
+      },
+      {
+        id: "bg-child-2",
+        native_id: "bg-child-2",
+        tool_use_id: null,
+        title: "Child stress loop",
+        command: "python3 stress.py",
+        status: "unknown",
+        summary: null,
+        started_at: 1200,
+        updated_at: 2000,
+      },
+    ],
+  });
+
+  const processGroup = disconnectedTurns[0].process[0];
+  expect(processGroup.type).toBe("tools");
+  if (processGroup.type === "tools") {
+    expect(processGroup.tools.map((t) => [t.name, t.status])).toEqual([
+      ["Bash", "unconfirmed"],
+      ["Agent", "unconfirmed"],
+      ["Bash", "unconfirmed"],
+    ]);
+  }
+
+  // Standalone call without liveTasks (e.g. before first poll or after daemon restart into `unknown`) also stays unconfirmed.
+  const standaloneTurns = turnTranscript(rows);
+  const standaloneGroup = standaloneTurns[0].process[0];
+  expect(standaloneGroup.type).toBe("tools");
+  if (standaloneGroup.type === "tools") {
+    expect(standaloneGroup.tools.map((t) => t.status)).toEqual([
+      "unconfirmed",
+      "unconfirmed",
+    ]);
+  }
+
+  const { container } = render(
+    <TurnTranscript events={rows} turns={disconnectedTurns}>
+      {(item) => (item.type === "assistant" ? <p>{item.text}</p> : <p>step</p>)}
+    </TurnTranscript>,
+  );
+  const summary = container.querySelector(".turn-process > summary")!;
+  expect(summary.querySelector(".turn-process-narrative")?.textContent).toBe(
+    "发起 3 项操作",
+  );
+});
+
+it("folds sequential file edits so reverting a file back to its original content shows no net diff", () => {
+  const revertedRows: Event[] = [
+    { seq: 0, session_id: "s", at: 1000, event: user("try edit and revert") },
+    {
+      seq: 1,
+      session_id: "s",
+      at: 2000,
+      event: {
+        kind: "tool",
+        id: "e1",
+        name: "Edit",
+        input: {
+          file_path: "src/app.ts",
+          old_string: "const count = 1;",
+          new_string: "const count = 2;\nconsole.log(count);",
+        },
+      },
+    },
+    {
+      seq: 2,
+      session_id: "s",
+      at: 3000,
+      event: { kind: "tool_result", id: "e1", content: "ok", is_error: false },
+    },
+    {
+      seq: 3,
+      session_id: "s",
+      at: 4000,
+      event: {
+        kind: "tool",
+        id: "e2",
+        name: "Edit",
+        input: {
+          file_path: "src/app.ts",
+          old_string:
+            "// header\nconst count = 2;\nconsole.log(count);\n// footer",
+          new_string: "// header\nconst count = 1;\n// footer",
+        },
+      },
+    },
+    {
+      seq: 4,
+      session_id: "s",
+      at: 5000,
+      event: { kind: "tool_result", id: "e2", content: "ok", is_error: false },
+    },
+    { seq: 5, session_id: "s", at: 6000, event: text("Reverted cleanly.") },
+    { seq: 6, session_id: "s", at: 7000, event: state("completed") },
+  ];
+
+  const turns = turnTranscript(revertedRows);
+  expect(turns[0].confirmedDiff).toBeUndefined();
+
+  const { container } = render(
+    <TurnTranscript events={revertedRows} turns={turns}>
+      {(item) => (item.type === "assistant" ? <p>{item.text}</p> : <p>step</p>)}
+    </TurnTranscript>,
+  );
+  const summary = container.querySelector(".turn-process > summary")!;
+  expect(summary.querySelector(".ui-diff-stat")).toBeNull();
+
+  // Authoritative `turn_changes` with `undo: "reverted"` also clears any residual diff stat.
+  const undoneRows: Event[] = [
+    ...revertedRows.slice(0, 3),
+    {
+      seq: 5,
+      session_id: "s",
+      at: 5500,
+      event: {
+        kind: "turn_changes",
+        changes: {
+          request_id: "r",
+          interrupted: false,
+          background_pending: false,
+          undo: "reverted",
+          summary: {
+            total_files: 0,
+            next_offset: null,
+            offset: null,
+            entries: [],
+            added: 2,
+            removed: 1,
+            binary_files: 0,
+            truncated: false,
+            baseline_at: 1000,
+            unavailable: null,
+          },
+        },
+      },
+    },
+    { seq: 6, session_id: "s", at: 6000, event: text("Undone.") },
+    { seq: 7, session_id: "s", at: 7000, event: state("completed") },
+  ];
+  expect(turnTranscript(undoneRows)[0].confirmedDiff).toBeUndefined();
+});

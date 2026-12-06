@@ -555,10 +555,31 @@ const WorkspacePage = memo(function WorkspacePage({
     targetHostId: string,
     targetHostName: string,
     targetProject: Project,
-    options?: { explicitCwd?: string; omitSessionContext?: boolean },
+    options?: {
+      explicitCwd?: string;
+      omitSessionContext?: boolean;
+      sessionId?: string;
+    },
   ) {
     setBusy(true);
     setError("");
+    const contextSessionId =
+      options?.sessionId ??
+      (!conversationActive
+        ? (() => {
+            const currentTab = tabs.find((tab) => tab.id === current);
+            if (currentTab?.kind === "sideChat") {
+              return sideChatId(currentTab.id);
+            }
+            if (currentTab?.kind === "terminal" && currentTab.sessionId) {
+              return currentTab.sessionId;
+            }
+            return sessionId;
+          })()
+        : sessionId);
+    const targetSessionId = options?.omitSessionContext
+      ? undefined
+      : contextSessionId;
     const terminalId = crypto.randomUUID();
     update((state) => ({
       tabs: [
@@ -569,6 +590,7 @@ const WorkspacePage = memo(function WorkspacePage({
           hostId: targetHostId,
           hostName: targetHostName,
           project: targetProject,
+          ...(contextSessionId ? { sessionId: contextSessionId } : {}),
           terminal: {
             id: terminalId,
             project_id: targetProject.id,
@@ -583,12 +605,6 @@ const WorkspacePage = memo(function WorkspacePage({
       conversationActive: false,
     }));
     try {
-      const targetSessionId = options?.omitSessionContext
-        ? undefined
-        : !conversationActive &&
-            tabs.some((tab) => tab.kind === "sideChat" && tab.id === current)
-          ? sideChatId(current)
-          : sessionId;
       const selectedRepo = options?.omitSessionContext
         ? undefined
         : normalizeGitRepoPath(
@@ -622,7 +638,7 @@ const WorkspacePage = memo(function WorkspacePage({
         const workdirScope = JSON.stringify([
           targetHostId,
           targetProject.id,
-          targetSessionId ?? "",
+          contextSessionId ?? "",
         ]);
         setResolvedWorkdirs((prev) => ({
           ...prev,
@@ -639,22 +655,6 @@ const WorkspacePage = memo(function WorkspacePage({
             : tab,
         ),
       );
-      // Fallback for older remote servers that ignore additive `create_terminal.cwd`.
-      if (
-        options?.explicitCwd &&
-        response.terminal.cwd &&
-        normalizeTerminalPath(response.terminal.cwd) !==
-          normalizeTerminalPath(options.explicitCwd)
-      ) {
-        const bytes = Array.from(
-          new TextEncoder().encode(shellCdCommand(options.explicitCwd)),
-        );
-        await request(targetHostId, {
-          method: "write_terminal",
-          terminal_id: terminalId,
-          data: bytes,
-        });
-      }
     } catch (e) {
       setError(message(e));
       // Recover a creation whose reply was lost by listing, never blindly respawn.
@@ -742,13 +742,42 @@ const WorkspacePage = memo(function WorkspacePage({
       ? project
       : (activeTerminalTab.project ?? project)
     : undefined;
+  const activeTerminalSessionId = activeTerminalTab
+    ? (activeTerminalTab.sessionId ?? sessionId)
+    : sessionId;
   const activeWorkdirScope = activeTerminalProject
     ? JSON.stringify([
         activeTerminalHostId,
         activeTerminalProject.id,
-        sessionId ?? "",
+        activeTerminalSessionId ?? "",
       ])
     : "";
+
+  async function refreshTerminalSnapshot(
+    ownerHost: string,
+    projectId: string,
+    terminalId: string,
+  ): Promise<TerminalInfo | undefined> {
+    try {
+      const res = await request(ownerHost, {
+        method: "terminals",
+        project_id: projectId,
+      });
+      if (!res || res.kind !== "terminals") return undefined;
+      const byId = new Map(res.terminals.map((item) => [item.id, item]));
+      setTabs((prev) =>
+        prev.map((item) => {
+          if (item.kind !== "terminal" || (item.hostId ?? hostId) !== ownerHost)
+            return item;
+          const fresh = byId.get(item.id);
+          return fresh ? { ...item, terminal: fresh } : item;
+        }),
+      );
+      return byId.get(terminalId);
+    } catch {
+      return undefined;
+    }
+  }
 
   useEffect(() => {
     if (
@@ -759,13 +788,20 @@ const WorkspacePage = memo(function WorkspacePage({
     )
       return;
     let disposed = false;
+    void refreshTerminalSnapshot(
+      activeTerminalHostId,
+      activeTerminalProject.id,
+      activeTerminalTab.id,
+    );
     const selectedRepo = normalizeGitRepoPath(
       getSelectedGitRepository(activeTerminalHostId, activeTerminalProject),
     );
     void request(activeTerminalHostId, {
       method: "terminal_workdir",
       project_id: activeTerminalProject.id,
-      ...(sessionId ? { session_id: sessionId } : {}),
+      ...(activeTerminalSessionId
+        ? { session_id: activeTerminalSessionId }
+        : {}),
       ...(selectedRepo ? { repo_path: selectedRepo } : {}),
     })
       .then((res) => {
@@ -789,31 +825,34 @@ const WorkspacePage = memo(function WorkspacePage({
     connected,
     activeTerminalHostId,
     activeTerminalProject,
-    activeTerminalTab,
+    activeTerminalTab?.id,
     activeWorkdirScope,
-    sessionId,
+    activeTerminalSessionId,
     lastTurnVersion,
   ]);
 
-  async function sendTerminalCommand(
+  async function writeIdleTerminalCommand(
     tab: TerminalTab,
     rawCommand: string,
-  ): Promise<void> {
+  ): Promise<"sent" | "busy" | "failed"> {
     const ownerHost = tab.hostId ?? hostId;
-    const handle = terminalHandles.current.get(tab.id);
-    if (handle?.sendInput(rawCommand)) {
-      return;
-    }
     const bytes = Array.from(new TextEncoder().encode(rawCommand));
     try {
       await request(ownerHost, {
         method: "write_terminal",
         terminal_id: tab.id,
         data: bytes,
+        only_if_idle: true,
       });
-      handle?.focus();
+      terminalHandles.current.get(tab.id)?.focus();
+      return "sent";
     } catch (e) {
-      setError(message(e));
+      const detail = message(e);
+      if (detail.includes("TERMINAL_FOREGROUND_BUSY:")) {
+        return "busy";
+      }
+      setError(detail);
+      return "failed";
     }
   }
 
@@ -825,23 +864,55 @@ const WorkspacePage = memo(function WorkspacePage({
   ) {
     const ownerHost = tab.hostId ?? hostId;
     const ownerHostName = tab.hostName ?? hostName;
+    const tabSessionId = tab.sessionId ?? sessionId;
     setDirMenuOpen(false);
-    if (tab.terminal.foreground_busy) {
+    if (tab.terminal.foreground_busy === true) {
       await spawnTerminalTab(ownerHost, ownerHostName, targetProject, {
         explicitCwd: targetPath,
         omitSessionContext: options?.forceRoot,
+        sessionId: tabSessionId,
       });
       return;
     }
-    noteTerminalDirectory(
+    const liveTerminal = await refreshTerminalSnapshot(
       ownerHost,
       targetProject.id,
       tab.id,
-      tab.terminal.cwd,
-      targetPath,
     );
-    bumpDirHistory((v) => v + 1);
-    await sendTerminalCommand(tab, shellCdCommand(targetPath));
+    if (
+      !liveTerminal ||
+      liveTerminal.exited ||
+      liveTerminal.foreground_busy !== false
+    ) {
+      await spawnTerminalTab(ownerHost, ownerHostName, targetProject, {
+        explicitCwd: targetPath,
+        omitSessionContext: options?.forceRoot,
+        sessionId: tabSessionId,
+      });
+      return;
+    }
+    const outcome = await writeIdleTerminalCommand(
+      tab,
+      shellCdCommand(targetPath),
+    );
+    if (outcome === "busy") {
+      await spawnTerminalTab(ownerHost, ownerHostName, targetProject, {
+        explicitCwd: targetPath,
+        omitSessionContext: options?.forceRoot,
+        sessionId: tabSessionId,
+      });
+      return;
+    }
+    if (outcome === "sent") {
+      noteTerminalDirectory(
+        ownerHost,
+        targetProject.id,
+        tab.id,
+        liveTerminal.cwd ?? tab.terminal.cwd,
+        targetPath,
+      );
+      bumpDirHistory((v) => v + 1);
+    }
   }
 
   async function returnToPreviousTerminalDirectory(
@@ -850,27 +921,59 @@ const WorkspacePage = memo(function WorkspacePage({
   ) {
     const ownerHost = tab.hostId ?? hostId;
     const ownerHostName = tab.hostName ?? hostName;
+    const tabSessionId = tab.sessionId ?? sessionId;
     const prevPath = previousCwds.current.get(tab.id);
     setDirMenuOpen(false);
-    if (tab.terminal.foreground_busy) {
+    if (tab.terminal.foreground_busy === true) {
       if (prevPath) {
         await spawnTerminalTab(ownerHost, ownerHostName, targetProject, {
           explicitCwd: prevPath,
+          sessionId: tabSessionId,
         });
       }
       return;
     }
-    if (prevPath) {
+    const liveTerminal = await refreshTerminalSnapshot(
+      ownerHost,
+      targetProject.id,
+      tab.id,
+    );
+    if (
+      !liveTerminal ||
+      liveTerminal.exited ||
+      liveTerminal.foreground_busy !== false
+    ) {
+      if (prevPath) {
+        await spawnTerminalTab(ownerHost, ownerHostName, targetProject, {
+          explicitCwd: prevPath,
+          sessionId: tabSessionId,
+        });
+      }
+      return;
+    }
+    const outcome = await writeIdleTerminalCommand(
+      tab,
+      shellCdPreviousCommand(),
+    );
+    if (outcome === "busy") {
+      if (prevPath) {
+        await spawnTerminalTab(ownerHost, ownerHostName, targetProject, {
+          explicitCwd: prevPath,
+          sessionId: tabSessionId,
+        });
+      }
+      return;
+    }
+    if (outcome === "sent" && prevPath) {
       noteTerminalDirectory(
         ownerHost,
         targetProject.id,
         tab.id,
-        tab.terminal.cwd,
+        liveTerminal.cwd ?? tab.terminal.cwd,
         prevPath,
       );
       bumpDirHistory((v) => v + 1);
     }
-    await sendTerminalCommand(tab, shellCdPreviousCommand());
   }
 
   const resolvedWorkdir = activeWorkdirScope
@@ -1131,9 +1234,11 @@ const WorkspacePage = memo(function WorkspacePage({
             if (restoreFocus) dirMenuTrigger.current?.focus();
           }}
         >
-          {activeTerminalTab.terminal.foreground_busy && (
+          {activeTerminalTab.terminal.foreground_busy !== false && (
             <div className="terminal-dir-busy-hint">
-              当前终端正在运行命令，点击目录将自动新建终端标签
+              {activeTerminalTab.terminal.foreground_busy
+                ? "当前终端正在运行命令，点击目录将自动新建终端标签"
+                : "当前终端空闲状态待确认，点击目录将自动新建终端标签"}
             </div>
           )}
           <div className="terminal-dir-row">
@@ -1330,7 +1435,8 @@ const WorkspacePage = memo(function WorkspacePage({
               </div>
             </>
           )}
-          {(!activeTerminalTab.terminal.foreground_busy || !!menuPrevCwd) && (
+          {(activeTerminalTab.terminal.foreground_busy === false ||
+            !!menuPrevCwd) && (
             <>
               <div className="terminal-dir-divider" aria-hidden="true" />
               <button

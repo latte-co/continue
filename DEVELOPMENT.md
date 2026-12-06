@@ -151,8 +151,10 @@ Active terminals also track live `cwd` changes (via OSC 7 sequences and non-bloc
 host process `cwd` checks) and PTY foreground-job occupancy (`foreground_busy`);
 the workspace topbar directory menu resolves the project root and active Agent
 working directory via `terminal_workdir`, retains up to 12 MRU recent directories
-per host/project, sends line-cleared `cd` commands when idle, and spawns a fresh
-terminal tab via `create_terminal` (`cwd`) whenever a foreground job owns the PTY.
+per host/project, sends line-cleared `cd` commands (`only_if_idle`) only after confirming
+the foreground PTY is owned by an idle shell (`foreground_busy: false`), and spawns a fresh
+terminal tab via `create_terminal` (`cwd`) whenever a foreground job owns the PTY or idle
+ownership cannot be confirmed.
 
 ## Agent adapter development
 

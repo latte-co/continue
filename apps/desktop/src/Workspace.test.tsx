@@ -1186,9 +1186,18 @@ it("switches idle terminal directory via topbar menu, persists recent directorie
   recordTerminalDirectory("local", project.id, "/one/benchmarks/game-policy");
 
   const agentWt = "/one/.oh-my-code/worktree/continue/feat-dir";
-  let nextBusy = false;
+  let nextBusy: boolean | undefined = false;
+  let rejectNextIdleWrite = false;
+  const liveTerminals = new Map<string, TerminalInfo>();
   mocks.request.mockImplementation(async (_host: string, req: Request) => {
-    if (req.method === "terminals") return { kind: "terminals", terminals: [] };
+    if (req.method === "terminals") {
+      return {
+        kind: "terminals",
+        terminals: [...liveTerminals.values()].filter(
+          (t) => t.project_id === req.project_id,
+        ),
+      };
+    }
     if (req.method === "terminal_workdir") {
       return {
         kind: "terminal_workdir",
@@ -1197,18 +1206,24 @@ it("switches idle terminal directory via topbar menu, persists recent directorie
       };
     }
     if (req.method === "create_terminal") {
+      const created: TerminalInfo = {
+        id: req.terminal_id,
+        project_id: req.project_id,
+        title: "zsh",
+        exited: false,
+        exit_code: null,
+        cwd: req.cwd ?? agentWt,
+        foreground_busy: nextBusy,
+      };
+      liveTerminals.set(created.id, created);
       return {
         kind: "terminal",
-        terminal: {
-          id: req.terminal_id,
-          project_id: req.project_id,
-          title: "zsh",
-          exited: false,
-          exit_code: null,
-          cwd: req.cwd ?? agentWt,
-          foreground_busy: nextBusy ? true : undefined,
-        },
+        terminal: created,
       };
+    }
+    if (req.method === "write_terminal" && rejectNextIdleWrite) {
+      rejectNextIdleWrite = false;
+      throw new Error("TERMINAL_FOREGROUND_BUSY: 终端当前正在运行前台程序");
     }
     return { kind: "ok" };
   });
@@ -1218,6 +1233,7 @@ it("switches idle terminal directory via topbar menu, persists recent directorie
   await act(async () => {
     fireEvent.click(screen.getByRole("button", { name: "终端" }));
   });
+  const initialId = [...liveTerminals.keys()][0]!;
 
   const trigger = await screen.findByRole("button", { name: "切换终端目录" });
   expect(trigger.textContent).toContain("continue/feat-dir");
@@ -1231,7 +1247,7 @@ it("switches idle terminal directory via topbar menu, persists recent directorie
   expect(menu.textContent).toContain("最近目录 · 2");
   expect(menu.textContent).toContain("logs");
 
-  // Idle terminal: clicking Workspace Root writes safe cd into the active terminal
+  // Idle terminal: clicking Workspace Root writes safe cd with only_if_idle=true
   await act(async () => {
     fireEvent.click(screen.getByRole("menuitem", { name: /工作区主目录/ }));
   });
@@ -1239,12 +1255,57 @@ it("switches idle terminal directory via topbar menu, persists recent directorie
     "local",
     expect.objectContaining({
       method: "write_terminal",
+      terminal_id: initialId,
+      only_if_idle: true,
       data: Array.from(new TextEncoder().encode("\x05\x15cd -- '/one'\r")),
     }),
   );
 
-  // Spawn a busy terminal via the explicit + button on Agent directory, then click a recent directory
-  nextBusy = true;
+  // Foreground program starts AFTER menu opens (cached tab state still says idle):
+  // selecting a directory re-checks live Host `terminals` and spawns a new tab instead of sending keystrokes.
+  await act(async () => {
+    fireEvent.click(screen.getByRole("button", { name: "切换终端目录" }));
+  });
+  liveTerminals.set(initialId, {
+    ...liveTerminals.get(initialId)!,
+    foreground_busy: true,
+  });
+  const writeCountBeforeLateBusy = mocks.request.mock.calls.filter(
+    ([, r]) => r.method === "write_terminal",
+  ).length;
+  await act(async () => {
+    fireEvent.click(screen.getByRole("menuitem", { name: /logs/ }));
+  });
+  expect(
+    mocks.request.mock.calls.filter(([, r]) => r.method === "write_terminal"),
+  ).toHaveLength(writeCountBeforeLateBusy);
+  expect(mocks.request).toHaveBeenCalledWith(
+    "local",
+    expect.objectContaining({
+      method: "create_terminal",
+      cwd: "/tmp/logs",
+    }),
+  );
+
+  // TOCTOU race: `terminals` reports idle (`false`), then a foreground job starts right before `write_terminal`:
+  // server rejects `only_if_idle: true` with `TERMINAL_FOREGROUND_BUSY:` and Workspace spawns a fresh tab cleanly.
+  rejectNextIdleWrite = true;
+  await act(async () => {
+    fireEvent.click(screen.getByRole("button", { name: "切换终端目录" }));
+  });
+  await act(async () => {
+    fireEvent.click(screen.getByRole("menuitem", { name: /game-policy/ }));
+  });
+  expect(mocks.request).toHaveBeenCalledWith(
+    "local",
+    expect.objectContaining({
+      method: "create_terminal",
+      cwd: "/one/benchmarks/game-policy",
+    }),
+  );
+
+  // Legacy/unconfirmed Host (`foreground_busy: undefined`) never injects cd keystrokes into an unconfirmed PTY.
+  nextBusy = undefined;
   await act(async () => {
     fireEvent.click(screen.getByRole("button", { name: "切换终端目录" }));
   });
@@ -1253,35 +1314,102 @@ it("switches idle terminal directory via topbar menu, persists recent directorie
       screen.getByRole("button", { name: "在 Agent 工作目录新建终端" }),
     );
   });
-  expect(mocks.request).toHaveBeenCalledWith(
-    "local",
-    expect.objectContaining({
-      method: "create_terminal",
-      cwd: agentWt,
-    }),
-  );
-
-  // Active tab now has foreground_busy=true: clicking a recent directory spawns a new tab instead of writing cd
-  const writeCountBefore = mocks.request.mock.calls.filter(
+  const writeCountBeforeUnconfirmed = mocks.request.mock.calls.filter(
     ([, r]) => r.method === "write_terminal",
   ).length;
   await act(async () => {
     fireEvent.click(screen.getByRole("button", { name: "切换终端目录" }));
   });
-  expect(
-    screen.getByText("当前终端正在运行命令，点击目录将自动新建终端标签"),
-  ).toBeTruthy();
   await act(async () => {
-    fireEvent.click(screen.getByRole("menuitem", { name: /logs/ }));
+    fireEvent.click(screen.getByRole("menuitem", { name: /工作区主目录/ }));
   });
   expect(
     mocks.request.mock.calls.filter(([, r]) => r.method === "write_terminal"),
-  ).toHaveLength(writeCountBefore);
+  ).toHaveLength(writeCountBeforeUnconfirmed);
   expect(mocks.request).toHaveBeenCalledWith(
     "local",
     expect.objectContaining({
       method: "create_terminal",
-      cwd: "/tmp/logs",
+      cwd: "/one",
     }),
   );
+});
+
+it("resolves Agent working directory against the owning Side Chat session rather than the main conversation", async () => {
+  const mainWt = "/one/.oh-my-code/worktree/continue/main-wt";
+  const sideWt = "/one/.oh-my-code/worktree/continue/side-wt";
+  const liveTerminals = new Map<string, TerminalInfo>();
+
+  mocks.request.mockImplementation(async (_host: string, req: Request) => {
+    if (req.method === "terminals") {
+      return { kind: "terminals", terminals: [...liveTerminals.values()] };
+    }
+    if (req.method === "terminal_workdir") {
+      return {
+        kind: "terminal_workdir",
+        project_cwd: project.path,
+        agent_cwd:
+          req.session_id && req.session_id !== "main-sess" ? sideWt : mainWt,
+      };
+    }
+    if (req.method === "create_terminal") {
+      const created: TerminalInfo = {
+        id: req.terminal_id,
+        project_id: req.project_id,
+        title: "zsh",
+        exited: false,
+        exit_code: null,
+        cwd: req.cwd ?? project.path,
+        foreground_busy: false,
+      };
+      liveTerminals.set(created.id, created);
+      return { kind: "terminal", terminal: created };
+    }
+    return { kind: "ok" };
+  });
+
+  render(
+    <Workspace
+      {...props}
+      sessionId="main-sess"
+      canOpenSideChat
+      renderSideChat={(tab) => <div>Side {tab.id}</div>}
+    />,
+  );
+  await act(async () => {});
+
+  // Open a Side Chat tab first, then add a Terminal tab while Side Chat is active.
+  await act(async () => {
+    fireEvent.click(screen.getByRole("button", { name: "侧边聊天" }));
+  });
+  await act(async () => {
+    fireEvent.click(screen.getByRole("button", { name: "添加工作区标签" }));
+  });
+  await act(async () => {
+    fireEvent.click(screen.getByRole("menuitem", { name: /终端/ }));
+  });
+
+  const createCall = mocks.request.mock.calls.find(
+    ([, r]) => r.method === "create_terminal",
+  )?.[1] as Extract<Request, { method: "create_terminal" }>;
+  expect(createCall.session_id).toBeTruthy();
+  expect(createCall.session_id).not.toBe("main-sess");
+
+  await act(async () => {
+    fireEvent.click(
+      await screen.findByRole("button", { name: "切换终端目录" }),
+    );
+  });
+
+  expect(mocks.request).toHaveBeenCalledWith(
+    "local",
+    expect.objectContaining({
+      method: "terminal_workdir",
+      project_id: project.id,
+      session_id: createCall.session_id,
+    }),
+  );
+  const menu = await screen.findByRole("menu", { name: "切换终端目录" });
+  expect(menu.textContent).toContain("continue/side-wt");
+  expect(menu.textContent).not.toContain("continue/main-wt");
 });

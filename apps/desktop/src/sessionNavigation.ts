@@ -22,11 +22,13 @@ export function sessionSidebarActivity(
 ): SessionSidebarActivity {
   if (session.status === "running") return { kind: "running" };
   if (session.status === "waiting") return { kind: "waiting", reason: "main" };
-  if (session.side_chat_status === "running") {
-    return { kind: "background", reason: "sideChat" };
-  }
-  if (session.side_chat_status === "waiting") {
-    return { kind: "waiting", reason: "sideChat" };
+  if (options?.hostConnected !== false) {
+    if (session.side_chat_status === "running") {
+      return { kind: "background", reason: "sideChat" };
+    }
+    if (session.side_chat_status === "waiting") {
+      return { kind: "waiting", reason: "sideChat" };
+    }
   }
   if (options?.hostConnected && !session.agent_close_pending) {
     if (options.activeTasks === "running") {
@@ -37,7 +39,7 @@ export function sessionSidebarActivity(
     }
     if (
       options.agentOpen &&
-      options.activeTasks === undefined &&
+      options.activeTasks !== "idle" &&
       session.agent_session_busy === true
     ) {
       return { kind: "background", reason: "tasks" };
@@ -48,16 +50,27 @@ export function sessionSidebarActivity(
 
 export function effectiveSessionActivityStatus(
   session: Session,
+  hostConnected = true,
 ): Session["status"] {
-  if (session.status === "running" || session.side_chat_status === "running") {
+  if (
+    session.status === "running" ||
+    (hostConnected && session.side_chat_status === "running")
+  ) {
     return "running";
   }
-  if (session.status === "waiting" || session.side_chat_status === "waiting") {
+  if (
+    session.status === "waiting" ||
+    (hostConnected && session.side_chat_status === "waiting")
+  ) {
     return "waiting";
   }
   return session.status;
 }
-export function hasActiveSideChat(session: Session): boolean {
+export function hasActiveSideChat(
+  session: Session,
+  hostConnected = true,
+): boolean {
+  if (!hostConnected) return false;
   return (
     session.side_chat_status === "running" ||
     session.side_chat_status === "waiting"

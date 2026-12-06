@@ -197,6 +197,16 @@ export function extractForwardedQuotes(
     const quotes = blocks.slice(0, leadingCount).map((b) => b.quote!);
     if (leadingCount < blocks.length) {
       const bodyStart = blocks[leadingCount].start;
+      if (
+        references.some(
+          (ref) =>
+            !ref.attachmentKind &&
+            ref.inlineOffset !== undefined &&
+            ref.inlineOffset < bodyStart,
+        )
+      ) {
+        return { text, quotes: [], references };
+      }
       const remaining = text.slice(bodyStart);
       return {
         text: remaining,
@@ -213,6 +223,16 @@ export function extractForwardedQuotes(
             : ref,
         ),
       };
+    }
+    if (
+      references.some(
+        (ref) =>
+          !ref.attachmentKind &&
+          ref.inlineOffset !== undefined &&
+          ref.inlineOffset < text.length,
+      )
+    ) {
+      return { text, quotes: [], references };
     }
     return {
       text: "",
@@ -234,6 +254,16 @@ export function extractForwardedQuotes(
     if (trailingStart < blocks.length) {
       const quotes = blocks.slice(trailingStart).map((b) => b.quote!);
       const remaining = text.slice(0, blocks[trailingStart - 1].end);
+      if (
+        references.some(
+          (ref) =>
+            !ref.attachmentKind &&
+            ref.inlineOffset !== undefined &&
+            ref.inlineOffset > remaining.length,
+        )
+      ) {
+        return { text, quotes: [], references };
+      }
       return {
         text: remaining,
         quotes,

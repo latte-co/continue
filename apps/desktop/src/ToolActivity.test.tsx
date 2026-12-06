@@ -832,4 +832,35 @@ describe("ToolRow and ToolGroup semantic presentation", () => {
       "失败",
     );
   });
+
+  it("omits ToolGroup diff stat when sequential confirmed edits revert a file back to its original text", () => {
+    const firstEdit: ToolActivity = {
+      key: 401,
+      type: "tool",
+      name: "Edit",
+      input: {
+        file_path: "src/config.ts",
+        old_string: "export const port = 3000;",
+        new_string: "export const port = 8080;",
+      },
+      output: "ok",
+      status: "completed",
+    };
+    const revertEdit: ToolActivity = {
+      key: 402,
+      type: "tool",
+      name: "Edit",
+      input: {
+        file_path: "src/config.ts",
+        old_string: "export const port = 8080;",
+        new_string: "export const port = 3000;",
+      },
+      output: "ok",
+      status: "completed",
+    };
+
+    const { container } = render(<ToolGroup tools={[firstEdit, revertEdit]} />);
+    const summary = container.querySelector(".activity-group > summary")!;
+    expect(summary.querySelector(".ui-diff-stat")).toBeNull();
+  });
 });

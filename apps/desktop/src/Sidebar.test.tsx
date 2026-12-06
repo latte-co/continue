@@ -1350,4 +1350,49 @@ it("shows background-running and waiting indicators on conversations and collaps
     (screen.getByRole("button", { name: "归档 Task" }) as HTMLButtonElement)
       .disabled,
   ).toBe(false);
+
+  // Selected Codex session with `agent_session_busy: true` and empty `subagents` keeps `>_` visible
+  const codexBusy: Session = {
+    ...session("completed"),
+    agent: "codex",
+    agent_session_open: true,
+    agent_session_busy: true,
+  };
+  view.rerender(
+    <Sidebar
+      state={state([codexBusy])}
+      subagents={{
+        tasks: [],
+        backgroundTasks: [],
+        loading: false,
+        error: "",
+        truncated: false,
+      }}
+    />,
+  );
+  expect(
+    within(screen.getByRole("button", { name: "Task" })).getByRole("img", {
+      name: "后台执行中",
+    }),
+  ).toBeTruthy();
+
+  // Disconnecting clears side-chat running indicators on both row and collapsed folder
+  view.rerender(
+    <Sidebar state={{ ...state([sideRunning]), connected: false }} />,
+  );
+  expect(
+    within(screen.getByRole("button", { name: "Task" })).queryByRole("img", {
+      name: "后台执行中",
+    }),
+  ).toBeNull();
+  expect(
+    (screen.getByRole("button", { name: "归档 Task" }) as HTMLButtonElement)
+      .title,
+  ).not.toContain("侧边聊天仍在执行");
+  fireEvent.click(projectButton);
+  expect(
+    within(projectButton).queryByRole("img", {
+      name: "项目中有后台任务执行中",
+    }),
+  ).toBeNull();
 });

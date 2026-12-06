@@ -222,4 +222,24 @@ it("extracts multi-paragraph and multi-item cross-conversation quotes while real
     quotes: [],
     references: [],
   });
+
+  // User-authored blockquote containing an inline @file reference keeps prose and offsets untouched
+  const inlineInsideQuote = [
+    {
+      name: "README.md",
+      path: "README.md",
+      directory: false,
+      inlineOffset: "> 请核对 ".length,
+    },
+  ];
+  expect(
+    extractForwardedQuotes(
+      "> 请核对  里的配置\n\n再补充说明",
+      inlineInsideQuote,
+    ),
+  ).toEqual({
+    text: "> 请核对  里的配置\n\n再补充说明",
+    quotes: [],
+    references: inlineInsideQuote,
+  });
 });

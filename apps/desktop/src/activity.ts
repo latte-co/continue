@@ -826,6 +826,182 @@ export function toolInputDiffStat(
   return undefined;
 }
 
+/**
+ * Compute net line-level +/- counts across sequential confirmed Edit/MultiEdit/Write
+ * calls by folding consecutive patches per file path, so editing a file and reverting
+ * it back to its original contents yields zero net diff instead of summing intermediate hunks.
+ */
+export function netToolsDiffStat(
+  tools: readonly ToolActivity[],
+): { added: number; removed: number } | undefined {
+  interface FilePatchState {
+    startedFromWrite: boolean;
+    ambiguous: boolean;
+    regions: Array<{ before: string; after: string }>;
+  }
+
+  const byFile = new Map<string, FilePatchState>();
+  let anonymousAdded = 0;
+  let anonymousRemoved = 0;
+
+  const applyEdit = (
+    state: FilePatchState,
+    oldStr: string,
+    newStr: string,
+    replaceAll: boolean,
+  ) => {
+    if ((!oldStr && !newStr) || oldStr === newStr) return;
+    if (replaceAll && oldStr.length > 0) {
+      let matchedAny = false;
+      for (const region of state.regions) {
+        if (region.after.includes(oldStr)) {
+          region.after = region.after.split(oldStr).join(newStr);
+          matchedAny = true;
+        }
+      }
+      if (matchedAny) return;
+    }
+    if (oldStr.length > 0) {
+      for (const region of state.regions) {
+        const idx = region.after.indexOf(oldStr);
+        if (idx >= 0) {
+          region.after =
+            region.after.slice(0, idx) +
+            newStr +
+            region.after.slice(idx + oldStr.length);
+          return;
+        }
+      }
+      // Handle subsequent edits whose `old_string` wraps one or more prior hunks with surrounding context.
+      const wrapped: Array<{
+        regionIdx: number;
+        start: number;
+        end: number;
+      }> = [];
+      let searchFrom = 0;
+      for (let i = 0; i < state.regions.length; i++) {
+        const candidate = state.regions[i].after;
+        if (!candidate) continue;
+        const pos = oldStr.indexOf(candidate, searchFrom);
+        if (pos >= 0) {
+          wrapped.push({
+            regionIdx: i,
+            start: pos,
+            end: pos + candidate.length,
+          });
+          searchFrom = pos + candidate.length;
+        }
+      }
+      if (wrapped.length > 0) {
+        let mergedBefore = "";
+        let cursor = 0;
+        const absorbed = new Set<number>();
+        for (const match of wrapped) {
+          mergedBefore += oldStr.slice(cursor, match.start);
+          mergedBefore += state.regions[match.regionIdx].before;
+          cursor = match.end;
+          absorbed.add(match.regionIdx);
+        }
+        mergedBefore += oldStr.slice(cursor);
+        const firstIdx = wrapped[0].regionIdx;
+        const remaining = state.regions.filter((_, idx) => !absorbed.has(idx));
+        remaining.splice(Math.min(firstIdx, remaining.length), 0, {
+          before: mergedBefore,
+          after: newStr,
+        });
+        state.regions = remaining;
+        return;
+      }
+    }
+    if (state.startedFromWrite) {
+      state.ambiguous = true;
+      return;
+    }
+    state.regions.push({ before: oldStr, after: newStr });
+  };
+
+  for (const tool of tools) {
+    if (tool.status !== "completed") continue;
+    const kind = tool.name.toLowerCase();
+    if (kind !== "write" && kind !== "edit" && kind !== "multiedit") continue;
+    const input = tool.input;
+    if (!input || typeof input !== "object" || Array.isArray(input)) continue;
+    const rawPath =
+      field(input, "file_path") ||
+      field(input, "path") ||
+      field(input, "target_file");
+    if (!rawPath) {
+      const stat = toolInputDiffStat(tool);
+      if (stat && !stat.approximate) {
+        anonymousAdded += stat.added;
+        anonymousRemoved += stat.removed;
+      }
+      continue;
+    }
+
+    let state = byFile.get(rawPath);
+    if (!state) {
+      state = { startedFromWrite: false, ambiguous: false, regions: [] };
+      byFile.set(rawPath, state);
+    }
+    if (state.ambiguous) continue;
+
+    if (kind === "write" && typeof input.content === "string") {
+      if (state.regions.length > 0 && !state.startedFromWrite) {
+        state.ambiguous = true;
+      } else {
+        state.startedFromWrite = true;
+        state.regions = [{ before: "", after: input.content }];
+      }
+      continue;
+    }
+
+    if (kind === "edit") {
+      const oldStr =
+        typeof input.old_string === "string" ? input.old_string : "";
+      const newStr =
+        typeof input.new_string === "string" ? input.new_string : "";
+      applyEdit(state, oldStr, newStr, input.replace_all === true);
+      continue;
+    }
+
+    if (kind === "multiedit" && Array.isArray(input.edits)) {
+      for (const entry of input.edits) {
+        if (entry && typeof entry === "object" && !Array.isArray(entry)) {
+          const oldStr =
+            typeof entry.old_string === "string" ? entry.old_string : "";
+          const newStr =
+            typeof entry.new_string === "string" ? entry.new_string : "";
+          applyEdit(state, oldStr, newStr, entry.replace_all === true);
+        }
+      }
+    }
+  }
+
+  let added = anonymousAdded;
+  let removed = anonymousRemoved;
+  for (const state of byFile.values()) {
+    if (state.ambiguous) continue;
+    if (state.startedFromWrite && state.regions.length === 1) {
+      const finalContent = state.regions[0].after;
+      if (finalContent.length > 0) {
+        added += finalContent.split("\n").length;
+      }
+      continue;
+    }
+    for (const region of state.regions) {
+      if (region.before === region.after) continue;
+      const hunk = diffStringLines(region.before, region.after);
+      if (!hunk.approximate) {
+        added += hunk.added;
+        removed += hunk.removed;
+      }
+    }
+  }
+
+  return added > 0 || removed > 0 ? { added, removed } : undefined;
+}
+
 /** Structured two-tone verb + target parts for calm scannable tool rows. */
 export function toolDisplayParts(
   tool: ToolActivity,

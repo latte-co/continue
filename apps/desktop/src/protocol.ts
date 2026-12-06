@@ -583,7 +583,15 @@ export type Request =
       repo_path?: string;
     }
   | { method: "read_terminal"; terminal_id: string; after: number }
-  | { method: "write_terminal"; terminal_id: string; data: Array<number> }
+  | {
+      method: "write_terminal";
+      terminal_id: string;
+      data: Array<number>;
+      /**
+       * Reject without writing or stopping the PTY when a foreground job owns the terminal.
+       */
+      only_if_idle?: boolean;
+    }
   | {
       method: "resize_terminal";
       terminal_id: string;

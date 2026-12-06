@@ -256,6 +256,42 @@ it("classifies main running vs background tasks and side chats without inferring
       side_chat_status: "running",
     }),
   ).toEqual({ kind: "background", reason: "sideChat" });
+
+  // Offline host never claims side chat is still running or waiting.
+  expect(
+    sessionSidebarActivity(
+      {
+        ...session("side-offline"),
+        status: "completed",
+        side_chat_status: "running",
+      },
+      { hostConnected: false, agentOpen: false },
+    ),
+  ).toEqual({ kind: "idle" });
+  expect(
+    sessionSidebarActivity(
+      {
+        ...session("side-wait-offline"),
+        status: "completed",
+        side_chat_status: "waiting",
+      },
+      { hostConnected: false, agentOpen: false },
+    ),
+  ).toEqual({ kind: "idle" });
+
+  // Selected Codex/non-Claude session with empty `subagents` still preserves `agent_session_busy`.
+  expect(
+    sessionSidebarActivity(
+      {
+        ...session("codex-busy"),
+        agent: "codex",
+        status: "completed",
+        agent_session_open: true,
+        agent_session_busy: true,
+      },
+      { hostConnected: true, agentOpen: true, activeTasks: undefined },
+    ),
+  ).toEqual({ kind: "background", reason: "tasks" });
 });
 
 it("clears stale recent side_chat_status when live session omits the field", () => {

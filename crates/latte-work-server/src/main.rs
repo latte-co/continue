@@ -1556,8 +1556,18 @@ async fn dispatch_admitted(
             .lock()
             .map_err(|_| anyhow::anyhow!("Provider 配置锁异常"))?
             .sync(&agent, snapshot)?,
-        Request::WriteTerminal { terminal_id, data } => {
-            terminal::write(&s.terminals, &terminal_id, data).await?
+        Request::WriteTerminal {
+            terminal_id,
+            data,
+            only_if_idle,
+        } => {
+            terminal::write(
+                &s.terminals,
+                &terminal_id,
+                data,
+                only_if_idle.unwrap_or(false),
+            )
+            .await?
         }
         Request::CreateTerminal {
             project_id,

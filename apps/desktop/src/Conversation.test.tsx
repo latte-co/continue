@@ -3043,3 +3043,184 @@ it("keeps scrollTop anchored when adding or clearing annotations resizes the vie
     vi.unstubAllGlobals();
   }
 });
+
+it("preserves exact user prose order when taking back a queued message with blockquotes alongside existing draft text", async () => {
+  const p = props();
+  const entry = {
+    request_id: "queued-quote-order",
+    text: "> Error: connection reset by peer\n\n为什么这段日志会报错？",
+    model: null,
+    effort: null,
+    permission_mode: null,
+    revision: 0,
+    created_at: 1,
+  };
+  let pending = [entry];
+  mocks.request.mockImplementation(async (_, command) => {
+    if (command.method === "message_queue") {
+      return {
+        kind: "message_queue",
+        entries: pending,
+        paused: false,
+        reason: null,
+      };
+    }
+    if (command.method === "take_queued_message") {
+      pending = [];
+      return { kind: "queued_message_taken", entry };
+    }
+    return { kind: "files", entries: [] };
+  });
+
+  const draftKey = JSON.stringify(["local", "s"]);
+  p.drafts.update(draftKey, { text: "先补充一个背景前提：" });
+
+  render(
+    <Conversation {...p} session={{ ...session("s"), status: "running" }} />,
+  );
+  fireEvent.click(
+    await screen.findByRole("button", {
+      name: "排队消息更多操作：为什么这段日志会报错？",
+    }),
+  );
+  fireEvent.click(screen.getByRole("menuitem", { name: "编辑消息" }));
+
+  await waitFor(() =>
+    expect(p.drafts.get(draftKey)).toMatchObject({
+      text: "先补充一个背景前提：\n\n> Error: connection reset by peer\n\n为什么这段日志会报错？",
+      quotes: undefined,
+    }),
+  );
+  expect(screen.queryByLabelText("引用的文本片段")).toBeNull();
+});
+
+it("marks launch-receipt background tasks as unconfirmed instead of completed when Conversation disconnects", async () => {
+  const p = props();
+  const bgEvents = [
+    {
+      seq: 1,
+      session_id: "s",
+      at: 1000,
+      event: { kind: "user" as const, text: "run suite", request_id: "r1" },
+    },
+    {
+      seq: 1.5,
+      session_id: "s",
+      at: 1500,
+      event: {
+        kind: "tool" as const,
+        id: "read-1",
+        name: "Read",
+        input: { file_path: "README.md" },
+      },
+    },
+    {
+      seq: 1.6,
+      session_id: "s",
+      at: 1600,
+      event: {
+        kind: "tool_result" as const,
+        id: "read-1",
+        content: "ok",
+        is_error: false,
+      },
+    },
+    {
+      seq: 2,
+      session_id: "s",
+      at: 2000,
+      event: {
+        kind: "tool" as const,
+        id: "bg-tool-1",
+        name: "Bash",
+        input: {
+          description: "Run long benchmark",
+          command: "python3 bench.py",
+          run_in_background: true,
+        },
+      },
+    },
+    {
+      seq: 3,
+      session_id: "s",
+      at: 3000,
+      event: {
+        kind: "tool_result" as const,
+        id: "bg-tool-1",
+        content: "Command running in background with ID: bg-bench-1",
+        is_error: false,
+      },
+    },
+    {
+      seq: 4,
+      session_id: "s",
+      at: 4000,
+      event: {
+        kind: "state" as const,
+        status: "running" as const,
+        message: null,
+      },
+    },
+  ];
+
+  const view = render(
+    <Conversation
+      {...p}
+      connected={true}
+      session={{ ...session("s"), status: "running" }}
+      events={bgEvents}
+      subagents={{
+        tasks: [],
+        backgroundTasks: [
+          {
+            id: "bg-bench-1",
+            native_id: "bg-bench-1",
+            tool_use_id: "bg-tool-1",
+            title: "Run long benchmark",
+            command: "python3 bench.py",
+            status: "running",
+            summary: null,
+            started_at: 2000,
+            updated_at: 3000,
+          },
+        ],
+        loading: false,
+        error: "",
+        truncated: false,
+      }}
+    />,
+  );
+  expect(screen.getByText(/正在探索文件并后台运行 1 条命令/)).toBeTruthy();
+
+  // Host disconnects: `useSubagents` downgrades running background task to `unknown`;
+  // `Conversation` must render the unconfirmed status rather than dropping `liveTurnTasks` and showing completed.
+  view.rerender(
+    <Conversation
+      {...p}
+      connected={false}
+      session={{ ...session("s"), status: "running" }}
+      events={bgEvents}
+      subagents={{
+        tasks: [],
+        backgroundTasks: [
+          {
+            id: "bg-bench-1",
+            native_id: "bg-bench-1",
+            tool_use_id: "bg-tool-1",
+            title: "Run long benchmark",
+            command: "python3 bench.py",
+            status: "unknown",
+            summary: null,
+            started_at: 2000,
+            updated_at: 3000,
+          },
+        ],
+        loading: false,
+        error: "",
+        truncated: false,
+      }}
+    />,
+  );
+  expect(screen.getAllByText("结果待确认").length).toBeGreaterThan(0);
+  expect(screen.queryByText(/后台运行了 1 条命令/)).toBeNull();
+});
