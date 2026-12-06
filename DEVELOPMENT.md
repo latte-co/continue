@@ -331,8 +331,9 @@ separate grouped sections. Remote conversations display a muted trailing host ba
 same-host local conversations omit the badge. Selected conversations render as inline
 speech-bubble chips with a 350ms hover card (title, project, host, status) and
 click-to-jump navigation in both the composer and rendered user transcripts. Sent
-user messages also collapse side-chat and reply `> ...` quote blocks into a compact
-disclosure chip (`QuoteSummary`) matching `AnnotationSummary`.
+user messages also collapse cross-chat forwarded `> ...` quote blocks (marked with
+`latte-work-quotes:v1`) into a compact disclosure chip (`ForwardedQuoteSummary`)
+matching `AnnotationSummary`.
 
 Prompts serialize session references as backward-compatible `type: "file"` `session://`
 URIs (`session://<host_id>/<session_id>?h=...&p=...&cli=...`, while also accepting

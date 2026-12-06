@@ -614,6 +614,7 @@ export function MessageQueue({
               ...parsed,
               text: forwarded.text || forwarded.quotes[0] || "",
               quotes: forwarded.quotes,
+              references: forwarded.references,
             };
             const rowPending =
               feedback?.id === entry.request_id && feedback.kind === "pending";
