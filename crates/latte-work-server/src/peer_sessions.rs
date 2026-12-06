@@ -351,18 +351,239 @@ struct EphemeralSecretStore {
     historical_env_secrets: VecDeque<String>,
 }
 
+fn insert_explicit_secret_variants(raw: &str, mut push: impl FnMut(String)) {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    push(raw.to_owned());
+    if trimmed.len() != raw.len() {
+        push(trimmed.to_owned());
+    }
+}
+
 impl EphemeralSecretStore {
-    fn push_bounded(ring: &mut VecDeque<String>, raw: &str, cap: usize) {
-        let trimmed = raw.trim();
-        if trimmed.len() < 4 {
-            return;
-        }
-        if let Some(pos) = ring.iter().position(|existing| existing == trimmed) {
+    fn push_one_bounded(ring: &mut VecDeque<String>, candidate: String, cap: usize) {
+        if let Some(pos) = ring.iter().position(|existing| existing == &candidate) {
             ring.remove(pos);
         } else if ring.len() >= cap {
             ring.pop_front();
         }
-        ring.push_back(trimmed.to_owned());
+        ring.push_back(candidate);
+    }
+
+    fn push_bounded(ring: &mut VecDeque<String>, raw: &str, cap: usize) {
+        insert_explicit_secret_variants(raw, |candidate| {
+            Self::push_one_bounded(ring, candidate, cap);
+        });
+    }
+}
+
+/// Tracks whether a Unix-socket caller has already closed its connection (for example after
+/// hitting a client-side timeout) without misclassifying a half-closed (`SHUT_WR`) writer
+/// that is still waiting to read its response.
+#[derive(Clone, Default)]
+pub struct CallerLiveness {
+    closed: Arc<AtomicBool>,
+    probe: Option<Arc<Mutex<Option<std::os::unix::net::UnixStream>>>>,
+}
+
+impl CallerLiveness {
+    pub fn none() -> Self {
+        Self::default()
+    }
+
+    pub fn from_std_clone(stream: Option<std::os::unix::net::UnixStream>) -> Self {
+        if let Some(ref s) = stream {
+            let _ = s.set_nonblocking(true);
+        }
+        Self {
+            closed: Arc::new(AtomicBool::new(false)),
+            probe: stream.map(|s| Arc::new(Mutex::new(Some(s)))),
+        }
+    }
+
+    pub fn mark_closed_and_release(&self) {
+        self.closed.store(true, Ordering::SeqCst);
+        if let Some(ref probe) = self.probe
+            && let Ok(mut guard) = probe.lock()
+        {
+            guard.take();
+        }
+    }
+
+    pub fn is_disconnected(&self) -> bool {
+        if self.closed.load(Ordering::SeqCst) {
+            return true;
+        }
+        let Some(ref probe) = self.probe else {
+            return false;
+        };
+        let Ok(mut guard) = probe.lock() else {
+            return false;
+        };
+        let Some(ref mut stream) = *guard else {
+            return self.closed.load(Ordering::SeqCst);
+        };
+        match std::io::Write::write(stream, &[]) {
+            Ok(_) => false,
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted
+                ) =>
+            {
+                false
+            }
+            Err(_) => {
+                self.closed.store(true, Ordering::SeqCst);
+                guard.take();
+                true
+            }
+        }
+    }
+}
+
+pub struct ReleaseCallerLiveness(pub CallerLiveness);
+
+impl Drop for ReleaseCallerLiveness {
+    fn drop(&mut self) {
+        self.0.mark_closed_and_release();
+    }
+}
+
+/// Acquires SQLite's `BEGIN IMMEDIATE` write lock within the caller's remaining start budget,
+/// re-verifies both `deadline` and `caller_liveness` after acquiring the lock and again before
+/// `COMMIT`, and rolls back cleanly if the caller timed out or disconnected while waiting.
+pub fn with_guarded_sqlite_write<T>(
+    store: &Store,
+    deadline: Option<tokio::time::Instant>,
+    caller_liveness: &CallerLiveness,
+    timeout_message: &str,
+    f: impl FnOnce(&Store) -> Result<T>,
+) -> Result<T> {
+    const DEFAULT_BUSY_TIMEOUT: Duration = Duration::from_secs(5);
+    if caller_liveness.is_disconnected() {
+        bail!("{timeout_message}");
+    }
+    let busy_budget = if let Some(dl) = deadline {
+        let Some(rem) = dl
+            .checked_duration_since(tokio::time::Instant::now())
+            .filter(|d| !d.is_zero())
+        else {
+            bail!("{timeout_message}");
+        };
+        rem.min(DEFAULT_BUSY_TIMEOUT)
+    } else {
+        DEFAULT_BUSY_TIMEOUT
+    };
+
+    struct SqliteWriteTxGuard<'a> {
+        db: &'a rusqlite::Connection,
+        in_tx: bool,
+        default_timeout: Duration,
+    }
+    impl Drop for SqliteWriteTxGuard<'_> {
+        fn drop(&mut self) {
+            if self.in_tx {
+                let _ = self.db.execute_batch("ROLLBACK");
+            }
+            let _ = self.db.busy_timeout(self.default_timeout);
+        }
+    }
+
+    let _ = store.db.busy_timeout(busy_budget);
+    let mut guard = SqliteWriteTxGuard {
+        db: &store.db,
+        in_tx: false,
+        default_timeout: DEFAULT_BUSY_TIMEOUT,
+    };
+    match guard.db.execute_batch("BEGIN IMMEDIATE") {
+        Ok(()) => {
+            guard.in_tx = true;
+        }
+        Err(rusqlite::Error::SqliteFailure(err, _))
+            if matches!(
+                err.code,
+                rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked
+            ) && (deadline.is_some_and(|dl| tokio::time::Instant::now() >= dl)
+                || caller_liveness.is_disconnected()) =>
+        {
+            bail!("{timeout_message}");
+        }
+        Err(err) => return Err(err.into()),
+    }
+    if caller_liveness.is_disconnected()
+        || deadline.is_some_and(|dl| tokio::time::Instant::now() >= dl)
+    {
+        bail!("{timeout_message}");
+    }
+    let value = f(store)?;
+    if caller_liveness.is_disconnected()
+        || deadline.is_some_and(|dl| tokio::time::Instant::now() >= dl)
+    {
+        bail!("{timeout_message}");
+    }
+    guard.db.execute_batch("COMMIT")?;
+    guard.in_tx = false;
+    Ok(value)
+}
+
+/// Clamps SQLite `busy_timeout` for operations that manage their own `rusqlite::Transaction`
+/// and supplies a pre-commit check that aborts (rolling back the transaction) if the caller
+/// timed out or disconnected while waiting for SQLite's write lock.
+pub fn with_sqlite_write_budget<T>(
+    store: &mut Store,
+    deadline: Option<tokio::time::Instant>,
+    caller_liveness: &CallerLiveness,
+    timeout_message: &str,
+    f: impl FnOnce(&mut Store, &dyn Fn() -> Result<()>) -> Result<T>,
+) -> Result<T> {
+    const DEFAULT_BUSY_TIMEOUT: Duration = Duration::from_secs(5);
+    if caller_liveness.is_disconnected() {
+        bail!("{timeout_message}");
+    }
+    let busy_budget = if let Some(dl) = deadline {
+        let Some(rem) = dl
+            .checked_duration_since(tokio::time::Instant::now())
+            .filter(|d| !d.is_zero())
+        else {
+            bail!("{timeout_message}");
+        };
+        rem.min(DEFAULT_BUSY_TIMEOUT)
+    } else {
+        DEFAULT_BUSY_TIMEOUT
+    };
+    let _ = store.db.busy_timeout(busy_budget);
+    let check = || -> Result<()> {
+        if caller_liveness.is_disconnected()
+            || deadline.is_some_and(|dl| tokio::time::Instant::now() >= dl)
+        {
+            bail!("{timeout_message}");
+        }
+        Ok(())
+    };
+    let res = f(store, &check);
+    let _ = store.db.busy_timeout(DEFAULT_BUSY_TIMEOUT);
+    match res {
+        Err(err)
+            if (deadline.is_some_and(|dl| tokio::time::Instant::now() >= dl)
+                || caller_liveness.is_disconnected())
+                && err.downcast_ref::<rusqlite::Error>().is_some_and(|sqle| {
+                    matches!(
+                        sqle,
+                        rusqlite::Error::SqliteFailure(code, _)
+                            if matches!(
+                                code.code,
+                                rusqlite::ErrorCode::DatabaseBusy
+                                    | rusqlite::ErrorCode::DatabaseLocked
+                            )
+                    )
+                }) =>
+        {
+            bail!("{timeout_message}");
+        }
+        other => other,
     }
 }
 
@@ -405,10 +626,9 @@ impl ActiveSecretLease {
         };
         let entry = store.active_leases.entry(self.id).or_default();
         for raw in values {
-            let trimmed = raw.trim();
-            if trimmed.len() >= 4 {
-                entry.live.insert(trimmed.to_owned());
-            }
+            insert_explicit_secret_variants(raw, |candidate| {
+                entry.live.insert(candidate);
+            });
         }
     }
 
@@ -426,10 +646,9 @@ impl ActiveSecretLease {
         }
         let entry = store.active_leases.entry(self.id).or_default();
         for raw in values {
-            let trimmed = raw.trim();
-            if trimmed.len() >= 4 {
-                entry.live.insert(trimmed.to_owned());
-            }
+            insert_explicit_secret_variants(&raw, |candidate| {
+                entry.live.insert(candidate);
+            });
         }
     }
 
@@ -444,10 +663,9 @@ impl ActiveSecretLease {
                 creds.push(p.credential.clone());
             }
             for raw in cfg.secret_values() {
-                let trimmed = raw.trim();
-                if trimmed.len() >= 4 {
-                    new_live.insert(trimmed.to_owned());
-                }
+                insert_explicit_secret_variants(&raw, |candidate| {
+                    new_live.insert(candidate);
+                });
             }
         }
         let Ok(mut store) = secret_store().lock() else {
@@ -502,9 +720,9 @@ pub fn remember_ephemeral_config(config: &crate::providers::LaunchConfig) {
             256,
         );
     }
-    let cred_trimmed = config.provider.as_ref().map(|p| p.credential.trim());
+    let cred_raw = config.provider.as_ref().map(|p| p.credential.as_str());
     for raw in &values {
-        if cred_trimmed.is_some_and(|c| c == raw.trim()) {
+        if cred_raw == Some(raw.as_str()) {
             continue;
         }
         EphemeralSecretStore::push_bounded(&mut store.historical_env_secrets, raw, 512);
@@ -2312,10 +2530,10 @@ fn sync_session_at_grants(store: &Store, caller_session_id: &str) -> Result<()> 
                 }
                 let peer_host = host_opt.as_deref().map(str::trim).unwrap_or("");
                 store.db.execute(
-                    "INSERT INTO peer_session_grants(local_session_id, peer_host_id, peer_session_id, updated_at)
-                     VALUES (?1, ?2, ?3, ?4)
+                    "INSERT INTO peer_session_grants(local_session_id, peer_host_id, peer_session_id, updated_at, confirmed, provisional_count)
+                     VALUES (?1, ?2, ?3, ?4, 1, 0)
                      ON CONFLICT(local_session_id, peer_host_id, peer_session_id)
-                     DO UPDATE SET updated_at = excluded.updated_at",
+                     DO UPDATE SET updated_at = excluded.updated_at, confirmed = 1",
                     params![caller_session_id, peer_host, target_sid, ts],
                 )?;
             }
@@ -2361,6 +2579,7 @@ pub fn authorized_grants(
         .prepare(
             "SELECT peer_host_id, peer_session_id FROM peer_session_grants
              WHERE local_session_id = ?1
+               AND (confirmed != 0 OR provisional_count > 0)
              ORDER BY updated_at DESC",
         )?
         .query_map([caller_session_id], |row| {
@@ -2505,32 +2724,98 @@ pub fn caller_provenance(
     })
 }
 
+fn inbound_grant_hosts(caller: &PeerSessionCaller) -> Vec<&str> {
+    let host_id = caller.host_id.trim();
+    let session_id = caller.session_id.trim();
+    if host_id.is_empty() || session_id.is_empty() {
+        return Vec::new();
+    }
+    let mut hosts = vec![host_id];
+    let host_name = caller.host_name.trim();
+    if !host_name.is_empty() && !host_name.eq_ignore_ascii_case(host_id) {
+        hosts.push(host_name);
+    }
+    hosts
+}
+
 pub fn record_inbound_grant(
     store: &Store,
     local_session_id: &str,
     caller: &PeerSessionCaller,
 ) -> Result<()> {
     let ts = now();
-    let host_id = caller.host_id.trim();
     let session_id = caller.session_id.trim();
-    if host_id.is_empty() || session_id.is_empty() {
-        return Ok(());
-    }
-    store.db.execute(
-        "INSERT INTO peer_session_grants(local_session_id, peer_host_id, peer_session_id, updated_at)
-         VALUES (?1, ?2, ?3, ?4)
-         ON CONFLICT(local_session_id, peer_host_id, peer_session_id)
-         DO UPDATE SET updated_at = excluded.updated_at",
-        params![local_session_id, host_id, session_id, ts],
-    )?;
-    let host_name = caller.host_name.trim();
-    if !host_name.is_empty() && !host_name.eq_ignore_ascii_case(host_id) {
+    for peer_host in inbound_grant_hosts(caller) {
         store.db.execute(
-            "INSERT INTO peer_session_grants(local_session_id, peer_host_id, peer_session_id, updated_at)
-             VALUES (?1, ?2, ?3, ?4)
+            "INSERT INTO peer_session_grants(local_session_id, peer_host_id, peer_session_id, updated_at, confirmed, provisional_count)
+             VALUES (?1, ?2, ?3, ?4, 1, 0)
              ON CONFLICT(local_session_id, peer_host_id, peer_session_id)
-             DO UPDATE SET updated_at = excluded.updated_at",
-            params![local_session_id, host_name, session_id, ts],
+             DO UPDATE SET updated_at = excluded.updated_at, confirmed = 1",
+            params![local_session_id, peer_host, session_id, ts],
+        )?;
+    }
+    Ok(())
+}
+
+pub fn record_provisional_inbound_grant(
+    store: &Store,
+    local_session_id: &str,
+    caller: &PeerSessionCaller,
+) -> Result<()> {
+    let ts = now();
+    let session_id = caller.session_id.trim();
+    for peer_host in inbound_grant_hosts(caller) {
+        store.db.execute(
+            "INSERT INTO peer_session_grants(local_session_id, peer_host_id, peer_session_id, updated_at, confirmed, provisional_count)
+             VALUES (?1, ?2, ?3, ?4, 0, 1)
+             ON CONFLICT(local_session_id, peer_host_id, peer_session_id)
+             DO UPDATE SET updated_at = excluded.updated_at, provisional_count = peer_session_grants.provisional_count + 1",
+            params![local_session_id, peer_host, session_id, ts],
+        )?;
+    }
+    Ok(())
+}
+
+pub fn confirm_provisional_inbound_grant(
+    store: &Store,
+    local_session_id: &str,
+    caller: &PeerSessionCaller,
+) -> Result<()> {
+    let ts = now();
+    let session_id = caller.session_id.trim();
+    for peer_host in inbound_grant_hosts(caller) {
+        store.db.execute(
+            "INSERT INTO peer_session_grants(local_session_id, peer_host_id, peer_session_id, updated_at, confirmed, provisional_count)
+             VALUES (?1, ?2, ?3, ?4, 1, 0)
+             ON CONFLICT(local_session_id, peer_host_id, peer_session_id)
+             DO UPDATE SET updated_at = excluded.updated_at, confirmed = 1, provisional_count = MAX(peer_session_grants.provisional_count - 1, 0)",
+            params![local_session_id, peer_host, session_id, ts],
+        )?;
+    }
+    Ok(())
+}
+
+pub fn rollback_provisional_inbound_grant(
+    store: &Store,
+    local_session_id: &str,
+    caller: &PeerSessionCaller,
+) -> Result<()> {
+    let session_id = caller.session_id.trim();
+    for peer_host in inbound_grant_hosts(caller) {
+        store.db.execute(
+            "UPDATE peer_session_grants
+             SET provisional_count = MAX(provisional_count - 1, 0)
+             WHERE local_session_id = ?1 AND peer_host_id = ?2 AND peer_session_id = ?3",
+            params![local_session_id, peer_host, session_id],
+        )?;
+        store.db.execute(
+            "DELETE FROM peer_session_grants
+             WHERE local_session_id = ?1
+               AND peer_host_id = ?2
+               AND peer_session_id = ?3
+               AND confirmed = 0
+               AND provisional_count <= 0",
+            params![local_session_id, peer_host, session_id],
         )?;
     }
     Ok(())
@@ -2923,8 +3208,19 @@ pub fn deliver_local_notice(
             caller.host_name
         )
     };
-    store.event(session_id, EventKind::Notice { text: notice_text })?;
-    let _ = store.mark_session_unread(session_id, true);
+    let event = EventKind::Notice { text: notice_text };
+    if store.db.is_autocommit() {
+        store.event(session_id, event)?;
+        let _ = store.mark_session_unread(session_id, true);
+    } else {
+        store.db.execute(
+            "INSERT INTO events(session_id,at,data) VALUES (?1,?2,?3)",
+            params![session_id, now(), serde_json::to_string(&event)?],
+        )?;
+        let mut updated = session.clone();
+        updated.unread = true;
+        store.save(&updated)?;
+    }
     Ok(SessionSendOutcome {
         target_host_id: self_id.to_owned(),
         target_session_id: session.id,
@@ -2963,17 +3259,15 @@ fn format_paused_queue_line(live: &SessionLiveStatus) -> Option<String> {
     )
 }
 
-fn format_settled_watch_summary(live: &SessionLiveStatus) -> Option<String> {
-    let status_line = live
-        .status_message
-        .as_deref()
+fn format_watch_details(
+    status_message: Option<&str>,
+    queue_line: Option<String>,
+    last_assistant_text: Option<&str>,
+) -> Option<String> {
+    let status_line = status_message
         .filter(|s| !s.is_empty())
         .map(|err| format!("状态说明：{err}"));
-    let queue_line = format_paused_queue_line(live);
-    let reply = live
-        .last_assistant_text
-        .as_deref()
-        .filter(|s| !s.is_empty());
+    let reply = last_assistant_text.filter(|s| !s.is_empty());
     if status_line.is_none() && queue_line.is_none() {
         return reply.map(str::to_owned);
     }
@@ -2988,6 +3282,124 @@ fn format_settled_watch_summary(live: &SessionLiveStatus) -> Option<String> {
         parts.push(format!("最新回复摘要：\n{reply}"));
     }
     Some(parts.join("\n"))
+}
+
+fn format_settled_watch_summary(live: &SessionLiveStatus) -> Option<String> {
+    format_watch_details(
+        live.status_message.as_deref(),
+        format_paused_queue_line(live),
+        live.last_assistant_text.as_deref(),
+    )
+}
+
+fn max_session_event_seq(store: &Store, session_id: &str) -> Result<i64> {
+    Ok(store.db.query_row(
+        "SELECT COALESCE(MAX(seq), 0) FROM events WHERE session_id = ?1",
+        [session_id],
+        |row| row.get(0),
+    )?)
+}
+
+fn latest_user_event_seq(store: &Store, session_id: &str) -> Result<Option<i64>> {
+    Ok(store
+        .db
+        .query_row(
+            "SELECT seq FROM events
+             WHERE session_id = ?1
+               AND json_extract(data, '$.kind') IN ('user', 'queued_message_sent')
+               AND json_extract(data, '$.kind') = 'user'
+             ORDER BY seq DESC
+             LIMIT 1",
+            [session_id],
+            |row| row.get(0),
+        )
+        .optional()?)
+}
+
+fn first_user_event_after(store: &Store, session_id: &str, after_seq: i64) -> Result<Option<i64>> {
+    Ok(store
+        .db
+        .query_row(
+            "SELECT seq FROM events
+             WHERE session_id = ?1
+               AND seq > ?2
+               AND json_extract(data, '$.kind') IN ('user', 'queued_message_sent')
+               AND json_extract(data, '$.kind') = 'user'
+             ORDER BY seq ASC
+             LIMIT 1",
+            params![session_id, after_seq],
+            |row| row.get(0),
+        )
+        .optional()?)
+}
+
+fn read_bounded_turn_settlement(
+    store: &Store,
+    redactor: &Redactor,
+    session_id: &str,
+    turn_user_seq: i64,
+    next_user_seq: i64,
+) -> Result<(Status, Option<String>, Option<String>)> {
+    let terminal_state = store
+        .db
+        .query_row(
+            "SELECT CASE WHEN length(data) <= ?4 THEN data ELSE NULL END
+             FROM events
+             WHERE session_id = ?1
+               AND seq >= ?2
+               AND seq < ?3
+               AND json_extract(data,'$.kind') IN ('progress','approval','approval_resolved','question','question_resolved','state')
+               AND json_extract(data,'$.kind') = 'state'
+               AND json_extract(data,'$.status') NOT IN ('running', 'waiting')
+             ORDER BY seq DESC
+             LIMIT 1",
+            params![session_id, turn_user_seq, next_user_seq, EVENT_ROW_CAP],
+            |r| r.get::<_, Option<String>>(0),
+        )
+        .optional()?
+        .flatten()
+        .and_then(|raw| match serde_json::from_str::<EventKind>(&raw) {
+            Ok(EventKind::State { status, message }) => Some((status, message)),
+            _ => None,
+        });
+    let (turn_status, raw_message) = terminal_state.unwrap_or((Status::Completed, None));
+    let clean_message = raw_message.map(|m| clean_text(redactor, &m, 512));
+
+    let recent_starts = store
+        .db
+        .prepare(
+            "SELECT seq
+             FROM events
+             WHERE session_id = ?1
+               AND seq >= ?2
+               AND seq < ?3
+               AND json_extract(data, '$.kind') IN ('user', 'queued_message_sent')
+             ORDER BY seq DESC
+             LIMIT 17",
+        )?
+        .query_map(params![session_id, turn_user_seq, next_user_seq], |r| {
+            r.get::<_, i64>(0)
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+
+    let mut reply = String::new();
+    let mut upper = next_user_seq;
+    for &start_seq in &recent_starts {
+        let candidate = read_turn_assistant_text(store, session_id, start_seq, Some(upper))?;
+        if !candidate.trim().is_empty() {
+            reply = candidate;
+            break;
+        }
+        upper = start_seq;
+    }
+    if reply.trim().is_empty() && upper > turn_user_seq {
+        reply = read_turn_assistant_text(store, session_id, turn_user_seq, Some(upper))?;
+    }
+    let clean_reply = {
+        let trimmed = reply.trim();
+        (!trimmed.is_empty()).then(|| clean_text(redactor, trimmed, 1_200))
+    };
+    Ok((turn_status, clean_message, clean_reply))
 }
 
 pub fn register_local_watcher(
@@ -3050,13 +3462,20 @@ pub fn register_local_watcher(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(|s| clean_text(redactor, s, 500));
+    let after_event_seq = max_session_event_seq(store, session_id)?;
+    let target_user_seq = if status.meta.status.active() || status.agent_session_busy {
+        latest_user_event_seq(store, session_id)?
+    } else {
+        None
+    };
     store.db.execute(
         "INSERT INTO peer_session_watchers(
             id, target_session_id, subscriber_host_id, subscriber_host_name,
             subscriber_session_id, subscriber_title, mode, note, hop, baseline_turns,
+            target_user_seq, after_event_seq,
             retries, next_retry_at, settled_at, settled_summary, settled_title, created_at
          )
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 0, 0, NULL, NULL, NULL, ?11)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, 0, 0, NULL, NULL, NULL, ?13)
          ON CONFLICT(target_session_id, subscriber_host_id, subscriber_session_id) DO UPDATE SET
            id = excluded.id,
            subscriber_host_name = excluded.subscriber_host_name,
@@ -3065,6 +3484,8 @@ pub fn register_local_watcher(
            note = excluded.note,
            hop = excluded.hop,
            baseline_turns = excluded.baseline_turns,
+           target_user_seq = excluded.target_user_seq,
+           after_event_seq = excluded.after_event_seq,
            retries = 0,
            next_retry_at = 0,
            settled_at = NULL,
@@ -3082,6 +3503,8 @@ pub fn register_local_watcher(
             clean_note,
             caller.hop,
             status.total_turns,
+            target_user_seq,
+            after_event_seq,
             now(),
         ],
     )?;
@@ -3159,6 +3582,8 @@ struct WatcherScanRow {
     note: Option<String>,
     hop: u32,
     baseline_turns: u32,
+    target_user_seq: Option<i64>,
+    after_event_seq: Option<i64>,
     retries: u32,
     next_retry_at: f64,
     settled_at: Option<f64>,
@@ -3185,8 +3610,8 @@ fn query_watcher_page(
         .db
         .prepare(
             "SELECT id, target_session_id, subscriber_host_id, subscriber_session_id,
-                    mode, note, hop, baseline_turns, retries, next_retry_at,
-                    settled_at, settled_summary, settled_title, created_at
+                    mode, note, hop, baseline_turns, target_user_seq, after_event_seq,
+                    retries, next_retry_at, settled_at, settled_summary, settled_title, created_at
              FROM peer_session_watchers
              WHERE (created_at > ?1 OR (created_at = ?1 AND id > ?2))
              ORDER BY created_at ASC, id ASC
@@ -3202,12 +3627,14 @@ fn query_watcher_page(
                 note: row.get(5)?,
                 hop: row.get(6)?,
                 baseline_turns: row.get(7)?,
-                retries: row.get(8)?,
-                next_retry_at: row.get(9)?,
-                settled_at: row.get(10)?,
-                settled_summary: row.get(11)?,
-                settled_title: row.get(12)?,
-                created_at: row.get(13)?,
+                target_user_seq: row.get(8)?,
+                after_event_seq: row.get(9)?,
+                retries: row.get(10)?,
+                next_retry_at: row.get(11)?,
+                settled_at: row.get(12)?,
+                settled_summary: row.get(13)?,
+                settled_title: row.get(14)?,
+                created_at: row.get(15)?,
             })
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -3366,19 +3793,80 @@ pub fn collect_ready_watchers(
                     continue;
                 }
             };
-            let queue_settled = live.queued_messages == 0 || live.queue_paused;
-            let settled = !live.meta.status.active()
-                && !live.agent_session_busy
-                && queue_settled
-                && (live.total_turns > row.baseline_turns
-                    || matches!(
-                        live.meta.status,
-                        Status::Completed | Status::Failed | Status::Stopped
-                    ));
-            if !settled {
-                continue;
-            }
-            let status_label = match live.meta.status {
+            let resolved_turn_a_seq = match row.target_user_seq {
+                Some(seq) => Some(seq),
+                None => match row.after_event_seq {
+                    Some(after_seq) => {
+                        first_user_event_after(store, &row.target_session_id, after_seq)?
+                    }
+                    None => None,
+                },
+            };
+
+            let (settled_status, status_message, queue_line, reply_text) = if let Some(seq_a) =
+                resolved_turn_a_seq
+            {
+                if let Some(seq_b) = first_user_event_after(store, &row.target_session_id, seq_a)? {
+                    let (turn_status, turn_msg, turn_reply) = read_bounded_turn_settlement(
+                        store,
+                        redactor,
+                        &row.target_session_id,
+                        seq_a,
+                        seq_b,
+                    )?;
+                    (turn_status, turn_msg, None, turn_reply)
+                } else {
+                    let turn_settled = !live.meta.status.active()
+                        && !live.agent_session_busy
+                        && matches!(
+                            live.meta.status,
+                            Status::Completed | Status::Failed | Status::Stopped
+                        );
+                    if !turn_settled {
+                        continue;
+                    }
+                    let queue_line = format_paused_queue_line(&live);
+                    (
+                        live.meta.status.clone(),
+                        live.status_message.clone(),
+                        queue_line,
+                        live.last_assistant_text.clone(),
+                    )
+                }
+            } else {
+                let queue_settled = live.queued_messages == 0 || live.queue_paused;
+                let settled = !live.meta.status.active()
+                    && !live.agent_session_busy
+                    && queue_settled
+                    && if row.after_event_seq.is_some() {
+                        if row.baseline_turns > 0 {
+                            true
+                        } else {
+                            matches!(
+                                live.meta.status,
+                                Status::Completed | Status::Failed | Status::Stopped
+                            )
+                        }
+                    } else {
+                        live.total_turns > row.baseline_turns
+                            || matches!(
+                                live.meta.status,
+                                Status::Completed | Status::Failed | Status::Stopped
+                            )
+                    };
+                if !settled {
+                    continue;
+                }
+                let queue_line = format_paused_queue_line(&live);
+                (
+                    live.meta.status.clone(),
+                    live.status_message.clone(),
+                    queue_line,
+                    live.last_assistant_text.clone(),
+                )
+            };
+
+            let status_label = match settled_status {
                 Status::Completed => "已完成",
                 Status::Failed => "执行失败",
                 Status::Stopped => "已停止",
@@ -3391,13 +3879,12 @@ pub fn collect_ready_watchers(
             if let Some(note) = row.note.as_deref().filter(|s| !s.is_empty()) {
                 summary_text.push_str(&format!("\n订阅备注：{note}"));
             }
-            if let Some(details) = format_settled_watch_summary(&live) {
-                if live
-                    .status_message
-                    .as_deref()
-                    .is_some_and(|s| !s.is_empty())
-                    || (live.queue_paused && live.queued_messages > 0)
-                {
+            let has_meta_line =
+                status_message.as_deref().is_some_and(|s| !s.is_empty()) || queue_line.is_some();
+            if let Some(details) =
+                format_watch_details(status_message.as_deref(), queue_line, reply_text.as_deref())
+            {
+                if has_meta_line {
                     summary_text.push('\n');
                     summary_text.push_str(&details);
                 } else {
@@ -4289,7 +4776,7 @@ pub async fn federated_deliver_notice(
     caller_session_id: &str,
     reference: &str,
     text: &str,
-    start_deadline: Option<tokio::time::Instant>,
+    (start_deadline, caller_liveness): (Option<tokio::time::Instant>, &CallerLiveness),
 ) -> Result<SessionSendOutcome> {
     let effective_deadline = start_deadline
         .unwrap_or_else(|| tokio::time::Instant::now() + PeerHub::MUTATION_START_BUDGET);
@@ -4307,7 +4794,7 @@ pub async fn federated_deliver_notice(
         caller_provenance(store, &redactor, &self_id, &self_name, caller_session_id)
     })?;
     let sanitized_text = clean_text(&redactor, text, 4_000);
-    if tokio::time::Instant::now() >= effective_deadline {
+    if caller_liveness.is_disconnected() || tokio::time::Instant::now() >= effective_deadline {
         bail!("跨会话通知准备超时，通知未发送；请稍后重试");
     }
 
@@ -4320,19 +4807,27 @@ pub async fn federated_deliver_notice(
         }
         let (local_exists, local_try) = db(database, |store| {
             let exists = store.session(&session_id).is_ok();
-            if tokio::time::Instant::now() >= effective_deadline {
-                bail!("目标对话繁忙，跨会话通知准入超时，通知未发送；请稍后重试");
+            if !exists && host_sel.is_none() {
+                return Ok((false, Err(anyhow::anyhow!("当前主机未找到对话"))));
             }
             Ok((
                 exists,
-                deliver_local_notice(
+                with_guarded_sqlite_write(
                     store,
-                    &redactor,
-                    &self_id,
-                    &session_id,
-                    &caller,
-                    &sanitized_text,
-                    false,
+                    Some(effective_deadline),
+                    caller_liveness,
+                    "目标对话繁忙，跨会话通知准入超时，通知未发送；请稍后重试",
+                    |store| {
+                        deliver_local_notice(
+                            store,
+                            &redactor,
+                            &self_id,
+                            &session_id,
+                            &caller,
+                            &sanitized_text,
+                            false,
+                        )
+                    },
                 ),
             ))
         })?;
@@ -4371,7 +4866,7 @@ pub(crate) async fn federated_watch(
     reference: &str,
     mode: PeerWatchMode,
     note: Option<String>,
-    start_deadline: Option<tokio::time::Instant>,
+    (start_deadline, caller_liveness): (Option<tokio::time::Instant>, &CallerLiveness),
 ) -> Result<SessionWatchOutcome> {
     let effective_deadline = start_deadline
         .unwrap_or_else(|| tokio::time::Instant::now() + PeerHub::MUTATION_START_BUDGET);
@@ -4397,7 +4892,7 @@ pub(crate) async fn federated_watch(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(|s| clean_text(&redactor, s, 500));
-    if tokio::time::Instant::now() >= effective_deadline {
+    if caller_liveness.is_disconnected() || tokio::time::Instant::now() >= effective_deadline {
         bail!("跨会话完成订阅准备超时，请求未生效；请稍后重试");
     }
 
@@ -4410,19 +4905,27 @@ pub(crate) async fn federated_watch(
         }
         let (local_exists, local_try) = db(database, |store| {
             let exists = store.session(&session_id).is_ok();
-            if tokio::time::Instant::now() >= effective_deadline {
-                bail!("目标对话繁忙，完成订阅准入超时，请求未生效；请稍后重试");
+            if !exists && host_sel.is_none() {
+                return Ok((false, Err(anyhow::anyhow!("当前主机未找到对话"))));
             }
             Ok((
                 exists,
-                register_local_watcher(
+                with_guarded_sqlite_write(
                     store,
-                    runs,
-                    &redactor,
-                    (&self_id, &self_name),
-                    &session_id,
-                    &caller,
-                    (mode, clean_note.as_deref()),
+                    Some(effective_deadline),
+                    caller_liveness,
+                    "目标对话繁忙，完成订阅准入超时，请求未生效；请稍后重试",
+                    |store| {
+                        register_local_watcher(
+                            store,
+                            runs,
+                            &redactor,
+                            (&self_id, &self_name),
+                            &session_id,
+                            &caller,
+                            (mode, clean_note.as_deref()),
+                        )
+                    },
                 ),
             ))
         })?;
@@ -5953,5 +6456,301 @@ mod tests {
             "retry after failed initial SQLite write must still report Turn 1 summary, got: {}",
             ready_after_unlock[0].summary_text
         );
+    }
+
+    #[test]
+    fn watch_settles_subscribed_turn_a_even_when_turn_b_starts_or_completes_before_poll() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::open(&dir.path().join("state.sqlite")).unwrap();
+        let runs: Runs = Arc::default();
+        let redactor = Redactor::new(std::iter::empty::<String>());
+        let project = store.add_project(dir.path()).unwrap();
+        let subscriber = store
+            .create_session(project.id.clone(), "claude".into())
+            .unwrap();
+        let caller = PeerSessionCaller {
+            host_id: "local".into(),
+            host_name: "本机".into(),
+            session_id: subscriber.id.clone(),
+            title: "Subscriber".into(),
+            hop: 0,
+        };
+
+        // Case 1: Subscribed while Turn A is Running; Turn A finishes AND Turn B starts (stays Running)
+        // before the first watcher sweep runs.
+        let target_ab_running = store
+            .create_session(project.id.clone(), "claude".into())
+            .unwrap();
+        store
+            .state(&target_ab_running.id, Status::Running, None)
+            .unwrap();
+        store
+            .event(
+                &target_ab_running.id,
+                EventKind::User {
+                    text: "turn A prompt".into(),
+                    request_id: "ab-run-a".into(),
+                },
+            )
+            .unwrap();
+        let w1 = register_local_watcher(
+            &store,
+            &runs,
+            &redactor,
+            ("local", "本机"),
+            &target_ab_running.id,
+            &caller,
+            (PeerWatchMode::Notice, Some("turn-a-only")),
+        )
+        .unwrap();
+        assert!(!w1.already_settled);
+        store
+            .event(
+                &target_ab_running.id,
+                EventKind::Text {
+                    text: "Reply from Turn A (running B)".into(),
+                },
+            )
+            .unwrap();
+        store
+            .state(&target_ab_running.id, Status::Completed, None)
+            .unwrap();
+        // Turn B immediately starts before collect_ready_watchers polls!
+        store
+            .state(&target_ab_running.id, Status::Running, None)
+            .unwrap();
+        store
+            .event(
+                &target_ab_running.id,
+                EventKind::User {
+                    text: "turn B prompt".into(),
+                    request_id: "ab-run-b".into(),
+                },
+            )
+            .unwrap();
+        store
+            .event(
+                &target_ab_running.id,
+                EventKind::Text {
+                    text: "Partial streaming text from Turn B".into(),
+                },
+            )
+            .unwrap();
+
+        let mut cursor = (0.0, String::new());
+        let (ready_1, _) =
+            collect_ready_watchers(&store, &runs, &redactor, ("local", "本机"), &mut cursor)
+                .unwrap();
+        assert_eq!(ready_1.len(), 1);
+        assert!(
+            ready_1[0]
+                .summary_text
+                .contains("Reply from Turn A (running B)")
+                && !ready_1[0]
+                    .summary_text
+                    .contains("Partial streaming text from Turn B"),
+            "watcher subscribed to Turn A must settle immediately with Turn A reply even while Turn B is running: {}",
+            ready_1[0].summary_text
+        );
+        record_watcher_delivery(&store, &ready_1[0].id, 0, WatcherDelivery::Delivered);
+
+        // Case 2: Subscribed while Turn A is Running; BOTH Turn A and Turn B complete before first sweep!
+        let target_ab_done = store
+            .create_session(project.id.clone(), "claude".into())
+            .unwrap();
+        store
+            .state(&target_ab_done.id, Status::Running, None)
+            .unwrap();
+        store
+            .event(
+                &target_ab_done.id,
+                EventKind::User {
+                    text: "turn A prompt".into(),
+                    request_id: "ab-done-a".into(),
+                },
+            )
+            .unwrap();
+        let w2 = register_local_watcher(
+            &store,
+            &runs,
+            &redactor,
+            ("local", "本机"),
+            &target_ab_done.id,
+            &caller,
+            (PeerWatchMode::Notice, None),
+        )
+        .unwrap();
+        assert!(!w2.already_settled);
+        store
+            .event(
+                &target_ab_done.id,
+                EventKind::Text {
+                    text: "Exact Reply A".into(),
+                },
+            )
+            .unwrap();
+        store
+            .state(&target_ab_done.id, Status::Completed, None)
+            .unwrap();
+        store
+            .state(&target_ab_done.id, Status::Running, None)
+            .unwrap();
+        store
+            .event(
+                &target_ab_done.id,
+                EventKind::User {
+                    text: "turn B prompt".into(),
+                    request_id: "ab-done-b".into(),
+                },
+            )
+            .unwrap();
+        store
+            .event(
+                &target_ab_done.id,
+                EventKind::Text {
+                    text: "Later Reply B".into(),
+                },
+            )
+            .unwrap();
+        store
+            .state(&target_ab_done.id, Status::Completed, None)
+            .unwrap();
+
+        cursor = (0.0, String::new());
+        let (ready_2, _) =
+            collect_ready_watchers(&store, &runs, &redactor, ("local", "本机"), &mut cursor)
+                .unwrap();
+        assert_eq!(ready_2.len(), 1);
+        assert!(
+            ready_2[0].summary_text.contains("Exact Reply A")
+                && !ready_2[0].summary_text.contains("Later Reply B"),
+            "watcher subscribed to Turn A must never deliver Turn B reply: {}",
+            ready_2[0].summary_text
+        );
+        record_watcher_delivery(&store, &ready_2[0].id, 0, WatcherDelivery::Delivered);
+
+        // Case 3: Subscribed on a draft session before Turn A starts; both Turn A and Turn B complete
+        // before the first watcher sweep!
+        let target_draft = store.create_session(project.id, "claude".into()).unwrap();
+        let w3 = register_local_watcher(
+            &store,
+            &runs,
+            &redactor,
+            ("local", "本机"),
+            &target_draft.id,
+            &caller,
+            (PeerWatchMode::Notice, None),
+        )
+        .unwrap();
+        assert!(!w3.already_settled);
+        store
+            .state(&target_draft.id, Status::Running, None)
+            .unwrap();
+        store
+            .event(
+                &target_draft.id,
+                EventKind::User {
+                    text: "first turn A".into(),
+                    request_id: "draft-a".into(),
+                },
+            )
+            .unwrap();
+        store
+            .event(
+                &target_draft.id,
+                EventKind::Text {
+                    text: "First Turn A Result".into(),
+                },
+            )
+            .unwrap();
+        store
+            .state(&target_draft.id, Status::Completed, None)
+            .unwrap();
+        store
+            .state(&target_draft.id, Status::Running, None)
+            .unwrap();
+        store
+            .event(
+                &target_draft.id,
+                EventKind::User {
+                    text: "second turn B".into(),
+                    request_id: "draft-b".into(),
+                },
+            )
+            .unwrap();
+        store
+            .event(
+                &target_draft.id,
+                EventKind::Text {
+                    text: "Second Turn B Result".into(),
+                },
+            )
+            .unwrap();
+        store
+            .state(&target_draft.id, Status::Completed, None)
+            .unwrap();
+
+        cursor = (0.0, String::new());
+        let (ready_3, _) =
+            collect_ready_watchers(&store, &runs, &redactor, ("local", "本机"), &mut cursor)
+                .unwrap();
+        assert_eq!(ready_3.len(), 1);
+        assert!(
+            ready_3[0].summary_text.contains("First Turn A Result")
+                && !ready_3[0].summary_text.contains("Second Turn B Result"),
+            "pre-turn watcher must report first turn A rather than turn B: {}",
+            ready_3[0].summary_text
+        );
+    }
+
+    #[test]
+    fn explicit_short_credentials_are_redacted_while_whitespace_only_values_are_ignored() {
+        let dir = tempfile::tempdir().unwrap();
+        let providers = Arc::new(Mutex::new(ProviderStore::open(dir.path()).unwrap()));
+        let mut env_map = std::collections::BTreeMap::new();
+        env_map.insert("CUSTOM_API_KEY".to_owned(), "z7".to_owned());
+        env_map.insert("BLANK_SECRET".to_owned(), "   ".to_owned());
+        let cfg = crate::providers::LaunchConfig {
+            environment: latte_work_protocol::AgentEnvironment(env_map),
+            provider: Some(crate::providers::ResolvedProvider {
+                metadata: latte_work_protocol::Provider {
+                    id: "short-prov".into(),
+                    name: "Short".into(),
+                    protocol: latte_work_protocol::ProviderProtocol::AnthropicMessages,
+                    base_url: "https://api.example.test".into(),
+                    auth: latte_work_protocol::ProviderAuth::ApiKey,
+                    model: "claude-sonnet".into(),
+                    models: vec!["claude-sonnet".into()],
+                    model_labels: Default::default(),
+                    models_1m: vec![],
+                    has_credential: true,
+                    revision: "rev-short".into(),
+                },
+                credential: "k9!".into(),
+            }),
+            settings_dir: dir.path().to_path_buf(),
+            model: None,
+            traex_model: None,
+            effort: None,
+            permission_mode: None,
+        };
+
+        let lease = ActiveSecretLease::new();
+        lease.pin_config(&cfg);
+        let redactor_live = host_redactor(&providers);
+        let scrubbed_live = redact_outbound_text(&redactor_live, "key is k9! and env is z7 ok");
+        assert!(!scrubbed_live.contains("k9!"), "got: {scrubbed_live}");
+        assert!(!scrubbed_live.contains("z7"), "got: {scrubbed_live}");
+        assert!(
+            scrubbed_live.contains("key is ") && scrubbed_live.contains(" ok"),
+            "whitespace-only secrets must not corrupt ordinary spaces: {scrubbed_live}"
+        );
+
+        drop(lease);
+        remember_ephemeral_config(&cfg);
+        let redactor_after = host_redactor(&providers);
+        let scrubbed_after = redact_outbound_text(&redactor_after, "after close: k9! / z7");
+        assert!(!scrubbed_after.contains("k9!"), "got: {scrubbed_after}");
+        assert!(!scrubbed_after.contains("z7"), "got: {scrubbed_after}");
     }
 }

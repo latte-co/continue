@@ -437,6 +437,11 @@ async fn drain_service(service: &Service) -> Result<()> {
     Ok(())
 }
 async fn connection(stream: UnixStream, service: Service) -> Result<()> {
+    let std_stream = stream.into_std()?;
+    let caller_liveness =
+        peer_sessions::CallerLiveness::from_std_clone(std_stream.try_clone().ok());
+    let _release_liveness = peer_sessions::ReleaseCallerLiveness(caller_liveness.clone());
+    let stream = UnixStream::from_std(std_stream)?;
     let (reader, mut writer) = stream.into_split();
     let mut lines = FramedRead::new(reader, LinesCodec::new_with_max_length(MAX_FRAME));
     let (out_tx, mut out_rx) =
@@ -459,6 +464,7 @@ async fn connection(stream: UnixStream, service: Service) -> Result<()> {
 
     let dispatch_service = service.clone();
     let dispatch_out = out_tx.clone();
+    let dispatch_liveness = caller_liveness.clone();
     let dispatch_task = tokio::spawn(async move {
         let mut ready = false;
         let mut claims = upgrade::ConnectionClaims::default();
@@ -550,8 +556,7 @@ async fn connection(stream: UnixStream, service: Service) -> Result<()> {
                                     request,
                                     &mut claims,
                                     admission,
-                                    received_at,
-                                    None,
+                                    (received_at, None, &dispatch_liveness),
                                 )
                                 .await
                             }
@@ -599,51 +604,94 @@ async fn connection(stream: UnixStream, service: Service) -> Result<()> {
         Ok::<_, anyhow::Error>(())
     });
 
+    const MAX_PREBUFFERED_FRAMES: usize = 256;
+    const MAX_PREBUFFERED_BYTES: usize = 4 * MAX_FRAME;
     let mut _peer_registration: Option<peer_sessions::BridgeRegistration> = None;
     let mut read_error: Option<anyhow::Error> = None;
-    while let Some(line) = lines.next().await {
-        let line = match line {
-            Ok(line) => line,
-            Err(error) => {
+    let mut pending_requests = std::collections::VecDeque::<(String, tokio::time::Instant)>::new();
+    let mut pending_bytes = 0usize;
+    let mut reader_eof = false;
+    loop {
+        if reader_eof && pending_requests.is_empty() {
+            break;
+        }
+        let can_read = !reader_eof
+            && pending_requests.len() < MAX_PREBUFFERED_FRAMES
+            && pending_bytes < MAX_PREBUFFERED_BYTES;
+        enum Step {
+            Read(Option<Result<String, tokio_util::codec::LinesCodecError>>),
+            Sent(bool),
+        }
+        let step = match (can_read, pending_requests.front()) {
+            (true, Some((front_line, front_at))) => {
+                let send_item = (front_line.clone(), *front_at);
+                tokio::select! {
+                    biased;
+                    res = req_tx.send(send_item) => Step::Sent(res.is_ok()),
+                    next = lines.next() => Step::Read(next),
+                }
+            }
+            (true, None) => Step::Read(lines.next().await),
+            (false, Some((front_line, front_at))) => {
+                let send_item = (front_line.clone(), *front_at);
+                Step::Sent(req_tx.send(send_item).await.is_ok())
+            }
+            (false, None) => break,
+        };
+        match step {
+            Step::Sent(true) => {
+                if let Some((popped, _)) = pending_requests.pop_front() {
+                    pending_bytes = pending_bytes.saturating_sub(popped.len());
+                }
+            }
+            Step::Sent(false) => break,
+            Step::Read(None) => {
+                reader_eof = true;
+            }
+            Step::Read(Some(Err(error))) => {
                 read_error = Some(error.into());
                 break;
             }
-        };
-        if let Ok(reply) = serde_json::from_str::<latte_work_protocol::peer::WireReply>(&line) {
-            service.peer_hub.complete_reply(reply);
-            continue;
-        }
-        if let Ok(peer_req) = serde_json::from_str::<latte_work_protocol::peer::Request>(&line) {
-            let reply = match peer_req {
-                latte_work_protocol::peer::Request::RegisterPeerBridge { host_id, host_name } => {
-                    match service
-                        .peer_hub
-                        .register_bridge(host_id, host_name, out_tx.clone())
-                    {
-                        Ok(guard) => {
-                            _peer_registration = Some(guard);
-                            latte_work_protocol::peer::Response::PeerBridgeRegistered
-                        }
-                        Err(error) => latte_work_protocol::peer::Response::Error {
-                            code: "invalid_bridge".into(),
-                            message: error.to_string(),
-                        },
-                    }
+            Step::Read(Some(Ok(line))) => {
+                let arrived_at = tokio::time::Instant::now();
+                if let Ok(reply) =
+                    serde_json::from_str::<latte_work_protocol::peer::WireReply>(&line)
+                {
+                    service.peer_hub.complete_reply(reply);
+                    continue;
                 }
-            };
-            let mut bytes = serde_json::to_vec(&reply)?;
-            bytes.push(b'\n');
-            if out_tx.send((bytes, None)).await.is_err() {
-                break;
+                if let Ok(peer_req) =
+                    serde_json::from_str::<latte_work_protocol::peer::Request>(&line)
+                {
+                    let reply = match peer_req {
+                        latte_work_protocol::peer::Request::RegisterPeerBridge {
+                            host_id,
+                            host_name,
+                        } => match service.peer_hub.register_bridge(
+                            host_id,
+                            host_name,
+                            out_tx.clone(),
+                        ) {
+                            Ok(guard) => {
+                                _peer_registration = Some(guard);
+                                latte_work_protocol::peer::Response::PeerBridgeRegistered
+                            }
+                            Err(error) => latte_work_protocol::peer::Response::Error {
+                                code: "invalid_bridge".into(),
+                                message: error.to_string(),
+                            },
+                        },
+                    };
+                    let mut bytes = serde_json::to_vec(&reply)?;
+                    bytes.push(b'\n');
+                    if out_tx.send((bytes, None)).await.is_err() {
+                        break;
+                    }
+                    continue;
+                }
+                pending_bytes = pending_bytes.saturating_add(line.len());
+                pending_requests.push_back((line, arrived_at));
             }
-            continue;
-        }
-        if req_tx
-            .send((line, tokio::time::Instant::now()))
-            .await
-            .is_err()
-        {
-            break;
         }
     }
     drop(req_tx);
@@ -676,9 +724,15 @@ pub(crate) async fn deliver_local_peer_message(
     caller: latte_work_protocol::PeerSessionCaller,
     text: String,
     provider: Option<latte_work_protocol::TurnProvider>,
-    (admission, start_deadline): (Option<admission::Guard>, Option<tokio::time::Instant>),
+    (admission, start_deadline, caller_liveness): (
+        Option<admission::Guard>,
+        Option<tokio::time::Instant>,
+        &peer_sessions::CallerLiveness,
+    ),
 ) -> Result<latte_work_protocol::SessionSendOutcome> {
-    if start_deadline.is_some_and(|dl| tokio::time::Instant::now() >= dl) {
+    if caller_liveness.is_disconnected()
+        || start_deadline.is_some_and(|dl| tokio::time::Instant::now() >= dl)
+    {
         drop(admission);
         bail!("目标主机准入等待超时，消息未投递；请稍后重试");
     }
@@ -712,14 +766,22 @@ pub(crate) async fn deliver_local_peer_message(
     if caller.hop >= peer_sessions::MAX_AUTO_HOPS {
         drop(admission);
         return db(&s.database, |d| {
-            peer_sessions::deliver_local_notice(
+            peer_sessions::with_guarded_sqlite_write(
                 d,
-                &redactor,
-                &self_id,
-                &session_id,
-                &caller,
-                trimmed,
-                true,
+                start_deadline,
+                caller_liveness,
+                "目标主机准入等待超时，消息未投递；请稍后重试",
+                |d| {
+                    peer_sessions::deliver_local_notice(
+                        d,
+                        &redactor,
+                        &self_id,
+                        &session_id,
+                        &caller,
+                        trimmed,
+                        true,
+                    )
+                },
             )
         });
     }
@@ -730,20 +792,16 @@ pub(crate) async fn deliver_local_peer_message(
         );
     };
     let effective_provider = Some(explicit_provider);
-    if start_deadline.is_some_and(|dl| tokio::time::Instant::now() >= dl) {
+    if caller_liveness.is_disconnected()
+        || start_deadline.is_some_and(|dl| tokio::time::Instant::now() >= dl)
+    {
         drop(admission);
         bail!("目标主机准入等待超时，消息未投递；请稍后重试");
     }
     let next_hop = caller.hop.saturating_add(1);
-    let had_prior_grant: bool = db(&s.database, |d| {
-        let existed: bool = d.db.query_row(
-            "SELECT EXISTS(SELECT 1 FROM peer_session_grants WHERE local_session_id=?1 AND peer_host_id=?2 AND peer_session_id=?3)",
-            rusqlite::params![&session_id, caller.host_id.trim(), caller.session_id.trim()],
-            |row| row.get(0),
-        )?;
-        peer_sessions::record_inbound_grant(d, &session_id, &caller)?;
-        peer_sessions::record_inter_session_turn(d, &session_id, &request_id, &caller, next_hop)?;
-        Ok(existed)
+    db(&s.database, |d| {
+        peer_sessions::record_provisional_inbound_grant(d, &session_id, &caller)?;
+        peer_sessions::record_inter_session_turn(d, &session_id, &request_id, &caller, next_hop)
     })?;
     let formatted_prompt = peer_sessions::format_inter_session_prompt(&caller, trimmed);
     let guard = match admission {
@@ -764,8 +822,7 @@ pub(crate) async fn deliver_local_peer_message(
         },
         &mut claims,
         Some(guard),
-        tokio::time::Instant::now(),
-        start_deadline,
+        (tokio::time::Instant::now(), start_deadline, caller_liveness),
     ))
     .await
     {
@@ -777,24 +834,22 @@ pub(crate) async fn deliver_local_peer_message(
                         "DELETE FROM inter_session_turns WHERE request_id = ?1",
                         [&request_id],
                     );
-                    if !had_prior_grant {
-                        let _ = d.db.execute(
-                            "DELETE FROM peer_session_grants WHERE local_session_id = ?1 AND peer_session_id = ?2 AND (peer_host_id = ?3 OR peer_host_id = ?4)",
-                            rusqlite::params![
-                                &session_id,
-                                caller.session_id.trim(),
-                                caller.host_id.trim(),
-                                caller.host_name.trim()
-                            ],
-                        );
-                    }
+                    let _ =
+                        peer_sessions::rollback_provisional_inbound_grant(d, &session_id, &caller);
                     Ok(())
+                });
+            } else {
+                let _ = db(&s.database, |d| {
+                    peer_sessions::confirm_provisional_inbound_grant(d, &session_id, &caller)
                 });
             }
             return Err(error);
         }
     };
-    let _ = db(&s.database, |d| d.mark_session_unread(&session_id, true));
+    let _ = db(&s.database, |d| {
+        let _ = peer_sessions::confirm_provisional_inbound_grant(d, &session_id, &caller);
+        d.mark_session_unread(&session_id, true)
+    });
     let (delivery, message) = match resp {
         Response::Accepted { .. } => (
             latte_work_protocol::PeerDeliveryKind::Started,
@@ -825,11 +880,17 @@ pub(crate) async fn deliver_caller_message(
     explicit_request_id: Option<String>,
     caller: latte_work_protocol::PeerSessionCaller,
     text: String,
-    start_deadline: Option<tokio::time::Instant>,
+    (start_deadline, caller_liveness): (
+        Option<tokio::time::Instant>,
+        &peer_sessions::CallerLiveness,
+    ),
 ) -> Result<latte_work_protocol::SessionSendOutcome> {
     let effective_deadline = start_deadline.unwrap_or_else(|| {
         tokio::time::Instant::now() + peer_sessions::PeerHub::MUTATION_START_BUDGET
     });
+    if caller_liveness.is_disconnected() || tokio::time::Instant::now() >= effective_deadline {
+        bail!("跨会话消息投递准备超时，消息未发送；请稍后重试");
+    }
     let (self_id, self_name) = s.peer_hub.self_identity();
     let redactor = peer_sessions::host_redactor(&s.providers);
     let text = peer_sessions::redact_outbound_text(&redactor, &text);
@@ -875,7 +936,7 @@ pub(crate) async fn deliver_caller_message(
                 caller,
                 text,
                 None,
-                (None, Some(effective_deadline)),
+                (None, Some(effective_deadline), caller_liveness),
             )
             .await;
         }
@@ -915,13 +976,13 @@ async fn dispatch(
     claims: &mut upgrade::ConnectionClaims,
 ) -> Result<Response> {
     let admission = reserve_send(&s.database, &request)?;
+    let liveness = peer_sessions::CallerLiveness::none();
     dispatch_reserved_at(
         s,
         request,
         claims,
         admission,
-        tokio::time::Instant::now(),
-        None,
+        (tokio::time::Instant::now(), None, &liveness),
     )
     .await
 }
@@ -930,8 +991,11 @@ async fn dispatch_reserved_at(
     request: Request,
     claims: &mut upgrade::ConnectionClaims,
     admission: Option<admission::Guard>,
-    received_at: tokio::time::Instant,
-    send_start_deadline: Option<tokio::time::Instant>,
+    (received_at, send_start_deadline, caller_liveness): (
+        tokio::time::Instant,
+        Option<tokio::time::Instant>,
+        &peer_sessions::CallerLiveness,
+    ),
 ) -> Result<Response> {
     if let Request::DeliverPeerSessionMessage {
         session_id,
@@ -943,10 +1007,12 @@ async fn dispatch_reserved_at(
     } = request
     {
         let deadline = send_start_deadline.or_else(|| {
-            start_budget_ms.map(|ms| {
+            Some(
                 received_at
-                    + Duration::from_millis(ms).min(peer_sessions::PeerHub::MUTATION_START_BUDGET)
-            })
+                    + start_budget_ms.map_or(peer_sessions::PeerHub::MUTATION_START_BUDGET, |ms| {
+                        Duration::from_millis(ms).min(peer_sessions::PeerHub::MUTATION_START_BUDGET)
+                    }),
+            )
         });
         let outcome = deliver_local_peer_message(
             s,
@@ -955,7 +1021,7 @@ async fn dispatch_reserved_at(
             caller,
             text,
             provider,
-            (admission, deadline),
+            (admission, deadline, caller_liveness),
         )
         .await?;
         return Ok(Response::PeerSessionDelivered {
@@ -1075,7 +1141,12 @@ async fn dispatch_reserved_at(
         s,
         request,
         claims,
-        (allow_queue, received_at, send_start_deadline),
+        (
+            allow_queue,
+            received_at,
+            send_start_deadline,
+            caller_liveness,
+        ),
         admission,
         closed_resource,
         closing_claim,
@@ -1091,10 +1162,11 @@ async fn dispatch_admitted(
     s: &Service,
     request: Request,
     claims: &mut upgrade::ConnectionClaims,
-    (allow_queue, received_at, send_start_deadline): (
+    (allow_queue, received_at, send_start_deadline, caller_liveness): (
         bool,
         tokio::time::Instant,
         Option<tokio::time::Instant>,
+        &peer_sessions::CallerLiveness,
     ),
     admission: Option<admission::Guard>,
     mut closed_resource: Option<upgrade::Resource>,
@@ -1637,32 +1709,32 @@ async fn dispatch_admitted(
             text,
             start_budget_ms,
         } => {
-            if let Some(ms) = start_budget_ms {
-                let dl = received_at
-                    + Duration::from_millis(ms).min(peer_sessions::PeerHub::MUTATION_START_BUDGET);
-                if tokio::time::Instant::now() >= dl {
-                    bail!("目标主机准入等待超时，通知未投递；请稍后重试");
-                }
+            let dl = received_at
+                + start_budget_ms.map_or(peer_sessions::PeerHub::MUTATION_START_BUDGET, |ms| {
+                    Duration::from_millis(ms).min(peer_sessions::PeerHub::MUTATION_START_BUDGET)
+                });
+            if caller_liveness.is_disconnected() || tokio::time::Instant::now() >= dl {
+                bail!("目标主机准入等待超时，通知未投递；请稍后重试");
             }
             let (host_id, _) = s.peer_hub.self_identity();
             let redactor = peer_sessions::host_redactor(&s.providers);
             let outcome = db(&s.database, |d| {
-                if let Some(ms) = start_budget_ms {
-                    let dl = received_at
-                        + Duration::from_millis(ms)
-                            .min(peer_sessions::PeerHub::MUTATION_START_BUDGET);
-                    if tokio::time::Instant::now() >= dl {
-                        bail!("目标主机准入等待超时，通知未投递；请稍后重试");
-                    }
-                }
-                peer_sessions::deliver_local_notice(
+                peer_sessions::with_guarded_sqlite_write(
                     d,
-                    &redactor,
-                    &host_id,
-                    &session_id,
-                    &caller,
-                    &text,
-                    false,
+                    Some(dl),
+                    caller_liveness,
+                    "目标主机准入等待超时，通知未投递；请稍后重试",
+                    |d| {
+                        peer_sessions::deliver_local_notice(
+                            d,
+                            &redactor,
+                            &host_id,
+                            &session_id,
+                            &caller,
+                            &text,
+                            false,
+                        )
+                    },
                 )
             })?;
             Response::PeerSessionDelivered {
@@ -1676,32 +1748,32 @@ async fn dispatch_admitted(
             note,
             start_budget_ms,
         } => {
-            if let Some(ms) = start_budget_ms {
-                let dl = received_at
-                    + Duration::from_millis(ms).min(peer_sessions::PeerHub::MUTATION_START_BUDGET);
-                if tokio::time::Instant::now() >= dl {
-                    bail!("目标主机准入等待超时，完成订阅未生效；请稍后重试");
-                }
+            let dl = received_at
+                + start_budget_ms.map_or(peer_sessions::PeerHub::MUTATION_START_BUDGET, |ms| {
+                    Duration::from_millis(ms).min(peer_sessions::PeerHub::MUTATION_START_BUDGET)
+                });
+            if caller_liveness.is_disconnected() || tokio::time::Instant::now() >= dl {
+                bail!("目标主机准入等待超时，完成订阅未生效；请稍后重试");
             }
             let (host_id, host_name) = s.peer_hub.self_identity();
             let redactor = peer_sessions::host_redactor(&s.providers);
             let outcome = db(&s.database, |d| {
-                if let Some(ms) = start_budget_ms {
-                    let dl = received_at
-                        + Duration::from_millis(ms)
-                            .min(peer_sessions::PeerHub::MUTATION_START_BUDGET);
-                    if tokio::time::Instant::now() >= dl {
-                        bail!("目标主机准入等待超时，完成订阅未生效；请稍后重试");
-                    }
-                }
-                peer_sessions::register_local_watcher(
+                peer_sessions::with_guarded_sqlite_write(
                     d,
-                    &s.runs,
-                    &redactor,
-                    (&host_id, &host_name),
-                    &session_id,
-                    &caller,
-                    (mode, note.as_deref()),
+                    Some(dl),
+                    caller_liveness,
+                    "目标主机准入等待超时，完成订阅未生效；请稍后重试",
+                    |d| {
+                        peer_sessions::register_local_watcher(
+                            d,
+                            &s.runs,
+                            &redactor,
+                            (&host_id, &host_name),
+                            &session_id,
+                            &caller,
+                            (mode, note.as_deref()),
+                        )
+                    },
                 )
             })?;
             if !outcome.already_settled {
@@ -2081,6 +2153,13 @@ async fn dispatch_admitted(
                 let path = d.project(&session.project_id)?.path;
                 Ok((session, path))
             })?;
+            if send_start_deadline.is_some() && caller_liveness.is_disconnected() {
+                return Err(runtime::reject_send(
+                    &admission,
+                    &request_id,
+                    "目标主机准入等待超时，消息未投递；请稍后重试".into(),
+                ));
+            }
             match send_start_deadline {
                 Some(dl) => tokio::time::timeout_at(
                     dl,
@@ -2121,6 +2200,11 @@ async fn dispatch_admitted(
                     allow_queue,
                     admission,
                     start_deadline: send_start_deadline,
+                    caller_liveness: if send_start_deadline.is_some() {
+                        caller_liveness.clone()
+                    } else {
+                        peer_sessions::CallerLiveness::none()
+                    },
                 },
             )
             .await?
@@ -3996,5 +4080,307 @@ mod skill_admission_tests {
         let link = home.path().join(".latte/continue-link");
         std::os::unix::fs::symlink(&prepared, &link).unwrap();
         assert!(prepare_dir(&link).is_err());
+    }
+
+    fn build_fixture_service(dir: &Path) -> Service {
+        Service {
+            attachments: Arc::new(Mutex::new(attachments::Attachments::new(dir).unwrap())),
+            skills: Arc::new(skills::Skills::new(dir).unwrap()),
+            skill_worker: skill_worker::Worker::new(),
+            lifecycle: Arc::new(upgrade::Lifecycle::new().unwrap()),
+            terminals: Arc::new(Mutex::new(terminal::Terminals::default())),
+            database: Arc::new(Mutex::new(
+                store::Store::open(&dir.join("state.sqlite")).unwrap(),
+            )),
+            runs: Arc::new(Mutex::new(HashMap::new())),
+            title_refresh: Arc::new(Mutex::new(runtime::TitleRefreshCache::default())),
+            command_skill_paths: Arc::new(Mutex::new(CommandSkillCache::default())),
+            command_probes: Arc::new(tokio::sync::Semaphore::new(2)),
+            file_admission: Arc::new(tokio::sync::RwLock::new(())),
+            agents: vec![(
+                PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                    .join("tests/fixtures/claude.py")
+                    .to_string_lossy()
+                    .into(),
+                AgentInfo {
+                    id: "claude".into(),
+                    name: "Fixture".into(),
+                    available: true,
+                    provider_protocols: vec![],
+                    detail: "fixture".into(),
+                },
+            )],
+            server_id: "fixture".into(),
+            providers: Arc::new(Mutex::new(providers::ProviderStore::open(dir).unwrap())),
+            peer_hub: peer_sessions::PeerHub::default(),
+        }
+    }
+
+    #[tokio::test]
+    async fn peer_notice_aborts_without_first_write_after_budget_timeout_or_socket_disconnect() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path();
+        let service = build_fixture_service(dir);
+        let (target_id, caller_id) = db(&service.database, |d| {
+            let proj = d.add_project(dir)?;
+            let target = d.create_session(proj.id.clone(), "claude".into())?;
+            let caller = d.create_session(proj.id, "claude".into())?;
+            Ok((target.id, caller.id))
+        })
+        .unwrap();
+        let caller = latte_work_protocol::PeerSessionCaller {
+            host_id: "devbox".into(),
+            host_name: "Devbox".into(),
+            session_id: caller_id.clone(),
+            title: "Origin".into(),
+            hop: 0,
+        };
+
+        // 1. Hold SQLite write lock (`BEGIN IMMEDIATE`) past `start_budget_ms` (60ms vs 220ms lock):
+        //    caller receives timeout error and target NEVER writes Notice after lock releases!
+        let db_path = dir.join("state.sqlite");
+        let (locked_tx, locked_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+        let lock_thread = std::thread::spawn(move || {
+            let conn = rusqlite::Connection::open(&db_path).unwrap();
+            conn.execute_batch("BEGIN IMMEDIATE;").unwrap();
+            locked_tx.send(()).unwrap();
+            let _ = release_rx.blocking_recv();
+            conn.execute_batch("ROLLBACK;").unwrap();
+        });
+        locked_rx.await.unwrap();
+
+        let (mut client_a, server_a) = UnixStream::pair().unwrap();
+        let svc_a = service.clone();
+        let server_task_a = tokio::spawn(async move { connection(server_a, svc_a).await });
+        let hello = serde_json::to_vec(&Request::Hello { version: VERSION }).unwrap();
+        client_a.write_all(&hello).await.unwrap();
+        client_a.write_all(b"\n").await.unwrap();
+        let notice_req_a = serde_json::to_vec(&Request::DeliverPeerSessionNotice {
+            session_id: target_id.clone(),
+            caller: caller.clone(),
+            text: "late-after-budget".into(),
+            start_budget_ms: Some(60),
+        })
+        .unwrap();
+        client_a.write_all(&notice_req_a).await.unwrap();
+        client_a.write_all(b"\n").await.unwrap();
+        client_a.flush().await.unwrap();
+
+        let (read_a, write_a) = client_a.into_split();
+        let mut lines_a = FramedRead::new(read_a, LinesCodec::new_with_max_length(MAX_FRAME));
+        let _hello_resp: Response =
+            serde_json::from_str(&lines_a.next().await.unwrap().unwrap()).unwrap();
+        let resp_a: Response = tokio::time::timeout(Duration::from_millis(500), lines_a.next())
+            .await
+            .expect("budget-bounded notice must return promptly without waiting 5s busy_timeout")
+            .unwrap()
+            .map(|line| serde_json::from_str(&line).unwrap())
+            .unwrap();
+        assert!(
+            matches!(resp_a, Response::Error { ref message, .. } if message.contains("超时")),
+            "expected timeout error, got: {resp_a:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(180)).await;
+        release_tx.send(()).unwrap();
+        lock_thread.join().unwrap();
+        drop(write_a);
+        drop(lines_a);
+        let _ = server_task_a.await;
+
+        let (events_after_a, grant_ok_a) = db(&service.database, |d| {
+            let (evs, _) = d.events(&target_id, 0.0)?;
+            let grants = peer_sessions::authorized_grants(d, "local", "本机", &target_id)?;
+            let has_grant = grants.iter().any(|(_, sid)| sid == &caller_id);
+            Ok((evs.len(), has_grant))
+        })
+        .unwrap();
+        assert_eq!(
+            events_after_a, 0,
+            "target must not write notice after start_budget_ms expired"
+        );
+        assert!(
+            !grant_ok_a,
+            "target must not persist inbound grant after timed-out notice"
+        );
+
+        // 2. Hold SQLite write lock with `start_budget_ms: None`, and have the Unix-socket caller
+        //    time out and drop its socket at 60ms before the SQLite lock releases at 200ms!
+        let db_path_b = dir.join("state.sqlite");
+        let (locked_tx_b, locked_rx_b) = tokio::sync::oneshot::channel();
+        let (release_tx_b, release_rx_b) = tokio::sync::oneshot::channel();
+        let lock_thread_b = std::thread::spawn(move || {
+            let conn = rusqlite::Connection::open(&db_path_b).unwrap();
+            conn.execute_batch("BEGIN IMMEDIATE;").unwrap();
+            locked_tx_b.send(()).unwrap();
+            let _ = release_rx_b.blocking_recv();
+            conn.execute_batch("ROLLBACK;").unwrap();
+        });
+        locked_rx_b.await.unwrap();
+
+        let (mut client_b, server_b) = UnixStream::pair().unwrap();
+        let svc_b = service.clone();
+        let server_task_b = tokio::spawn(async move { connection(server_b, svc_b).await });
+        client_b.write_all(&hello).await.unwrap();
+        client_b.write_all(b"\n").await.unwrap();
+        let notice_req_b = serde_json::to_vec(&Request::DeliverPeerSessionNotice {
+            session_id: target_id.clone(),
+            caller: caller.clone(),
+            text: "late-after-socket-drop".into(),
+            start_budget_ms: None,
+        })
+        .unwrap();
+        client_b.write_all(&notice_req_b).await.unwrap();
+        client_b.write_all(b"\n").await.unwrap();
+        client_b.flush().await.unwrap();
+
+        // Wait briefly so server enters BEGIN IMMEDIATE wait, then drop client socket (caller timeout)!
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        drop(client_b);
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        release_tx_b.send(()).unwrap();
+        lock_thread_b.join().unwrap();
+        let _ = server_task_b.await;
+
+        let events_after_b = db(&service.database, |d| {
+            Ok(d.events(&target_id, 0.0)?.0.len())
+        })
+        .unwrap();
+        assert_eq!(
+            events_after_b, 0,
+            "target must roll back and never commit notice when caller socket closed on timeout"
+        );
+
+        // 3. Half-closed (`SHUT_WR`) caller that is still reading its response MUST succeed!
+        let (mut client_c, server_c) = UnixStream::pair().unwrap();
+        let svc_c = service.clone();
+        let server_task_c = tokio::spawn(async move { connection(server_c, svc_c).await });
+        client_c.write_all(&hello).await.unwrap();
+        client_c.write_all(b"\n").await.unwrap();
+        let notice_req_c = serde_json::to_vec(&Request::DeliverPeerSessionNotice {
+            session_id: target_id.clone(),
+            caller,
+            text: "valid-half-closed-notice".into(),
+            start_budget_ms: Some(2_000),
+        })
+        .unwrap();
+        client_c.write_all(&notice_req_c).await.unwrap();
+        client_c.write_all(b"\n").await.unwrap();
+        client_c.shutdown().await.unwrap();
+        let mut lines_c = FramedRead::new(client_c, LinesCodec::new_with_max_length(MAX_FRAME));
+        let _hello_c: Response =
+            serde_json::from_str(&lines_c.next().await.unwrap().unwrap()).unwrap();
+        let resp_c: Response =
+            serde_json::from_str(&lines_c.next().await.unwrap().unwrap()).unwrap();
+        assert!(matches!(resp_c, Response::PeerSessionDelivered { .. }));
+        let _ = server_task_c.await;
+        let events_after_c = db(&service.database, |d| {
+            Ok(d.events(&target_id, 0.0)?.0.len())
+        })
+        .unwrap();
+        assert_eq!(events_after_c, 1);
+    }
+
+    #[tokio::test]
+    async fn rejected_peer_send_preserves_concurrent_event_return_grant_and_cleans_isolated_failure()
+     {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path();
+        let service = build_fixture_service(dir);
+        let (target_id, caller_id) = db(&service.database, |d| {
+            let proj = d.add_project(dir)?;
+            let mut target = d.create_session(proj.id.clone(), "claude".into())?;
+            // Force `SendQueued` to reject deterministically with `SendNotAdmitted`!
+            target.permission_mode = Some("unsupported-mode-for-test".into());
+            d.save(&target)?;
+            let caller = d.create_session(proj.id, "claude".into())?;
+            Ok((target.id, caller.id))
+        })
+        .unwrap();
+        let caller = latte_work_protocol::PeerSessionCaller {
+            host_id: "devbox".into(),
+            host_name: "Devbox".into(),
+            session_id: caller_id.clone(),
+            title: "Peer Caller".into(),
+            hop: 0,
+        };
+        let liveness = peer_sessions::CallerLiveness::none();
+
+        // 1. Isolated rejected `send` with no prior or concurrent grant must roll back cleanly.
+        let err_isolated = deliver_local_peer_message(
+            &service,
+            target_id.clone(),
+            "rej-send-isolated".into(),
+            caller.clone(),
+            "hello".into(),
+            Some(latte_work_protocol::TurnProvider::Cli),
+            (None, None, &liveness),
+        )
+        .await
+        .unwrap_err();
+        assert!(err_isolated.is::<runtime::SendNotAdmitted>());
+        assert!(
+            peer_sessions::require_session_grant(
+                &service.database,
+                &service.peer_hub,
+                Some(&target_id),
+                Some("devbox"),
+                &caller_id,
+            )
+            .is_err(),
+            "isolated rejected send must not leave behind a return grant"
+        );
+
+        // 2. Simulate an in-flight `send` that recorded its provisional grant before a concurrent
+        //    `event` (`deliver_local_notice`) succeeded, followed by the `send` rejecting with
+        //    `SendNotAdmitted`!
+        let redactor = peer_sessions::host_redactor(&service.providers);
+        db(&service.database, |d| {
+            peer_sessions::record_provisional_inbound_grant(d, &target_id, &caller)?;
+            // Concurrent `event` succeeds while `send` #1 is in flight!
+            peer_sessions::deliver_local_notice(
+                d,
+                &redactor,
+                "local",
+                &target_id,
+                &caller,
+                "concurrent event notice",
+                false,
+            )?;
+            // Now `send` #1 rejects with SendNotAdmitted and rolls back its provisional grant!
+            peer_sessions::rollback_provisional_inbound_grant(d, &target_id, &caller)
+        })
+        .unwrap();
+
+        // Also run a full end-to-end rejected `deliver_local_peer_message` AFTER `event` succeeded!
+        let err_after_event = deliver_local_peer_message(
+            &service,
+            target_id.clone(),
+            "rej-send-after-event".into(),
+            caller.clone(),
+            "second rejected send".into(),
+            Some(latte_work_protocol::TurnProvider::Cli),
+            (None, None, &liveness),
+        )
+        .await
+        .unwrap_err();
+        assert!(err_after_event.is::<runtime::SendNotAdmitted>());
+
+        peer_sessions::require_session_grant(
+            &service.database,
+            &service.peer_hub,
+            Some(&target_id),
+            Some("devbox"),
+            &caller_id,
+        )
+        .expect("return grant established by concurrent event must survive rejected send rollback");
+        peer_sessions::require_session_grant(
+            &service.database,
+            &service.peer_hub,
+            Some(&target_id),
+            Some("Devbox"),
+            &caller_id,
+        )
+        .expect("host_name return grant established by concurrent event must also survive");
     }
 }

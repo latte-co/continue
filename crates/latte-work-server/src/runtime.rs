@@ -193,6 +193,7 @@ pub(crate) struct Submission {
     pub allow_queue: bool,
     pub admission: Guard,
     pub start_deadline: Option<tokio::time::Instant>,
+    pub caller_liveness: crate::peer_sessions::CallerLiveness,
 }
 pub enum QueueAction {
     Take {
@@ -260,6 +261,7 @@ pub enum Control {
         allow_queue: bool,
         admission: Guard,
         start_deadline: Option<tokio::time::Instant>,
+        caller_liveness: crate::peer_sessions::CallerLiveness,
         reply: oneshot::Sender<Result<Response>>,
     },
     Cancel {
@@ -382,6 +384,7 @@ pub async fn submit(
             allow_queue,
             admission,
             start_deadline: None,
+            caller_liveness: crate::peer_sessions::CallerLiveness::none(),
         },
     )
     .await
@@ -401,11 +404,15 @@ pub(crate) async fn submit_reserved(
         allow_queue,
         admission,
         start_deadline,
+        caller_liveness,
     } = submission;
     if !admission.matches(&database, &turn.request_id) {
         bail!("消息准入所有权不匹配，请使用原请求 ID 核对");
     }
-    if start_deadline.is_some_and(|dl| tokio::time::Instant::now() >= dl) {
+    if start_deadline.is_some()
+        && (caller_liveness.is_disconnected()
+            || start_deadline.is_some_and(|dl| tokio::time::Instant::now() >= dl))
+    {
         return Err(reject_send(
             &admission,
             &turn.request_id,
@@ -423,6 +430,7 @@ pub(crate) async fn submit_reserved(
         allow_queue,
         admission,
         start_deadline,
+        caller_liveness,
         reply,
     }) {
         let Control::Send {
@@ -2479,6 +2487,34 @@ async fn accept_turn(
     admission: Option<&Guard>,
     on_admitted: impl FnOnce(),
 ) -> Result<bool> {
+    accept_turn_with_peer_guard(
+        process,
+        database,
+        binary,
+        session,
+        path,
+        turn,
+        session_open,
+        admission,
+        None,
+        on_admitted,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn accept_turn_with_peer_guard(
+    process: &mut Option<Process>,
+    database: &Database,
+    binary: &str,
+    session: &Session,
+    path: &str,
+    turn: SendTurn,
+    session_open: &Arc<AtomicBool>,
+    admission: Option<&Guard>,
+    peer_guard: Option<(tokio::time::Instant, &crate::peer_sessions::CallerLiveness)>,
+    on_admitted: impl FnOnce(),
+) -> Result<bool> {
     let config = turn.config.clone();
     if db(database, |s| {
         s.already_accepted(
@@ -2552,19 +2588,51 @@ async fn accept_turn(
         closed?;
     }
     let promote_close = process.is_none();
-    let Some(source_user_seq) = db(database, |s| {
-        s.begin_with_source_and_promote(
-            &session.id,
-            &turn.request_id,
-            &turn.text,
-            turn.model.as_deref(),
-            config.effort,
-            turn.fingerprint.as_deref(),
-            config.permission_mode.as_deref(),
-            promote_close,
-        )
-    })?
-    else {
+    let begin_res = if let Some((dl, liveness)) = peer_guard {
+        const TIMEOUT_MSG: &str = "目标对话繁忙，跨会话投递准入超时，消息未投递；请稍后重试";
+        db(database, |s| {
+            crate::peer_sessions::with_sqlite_write_budget(
+                s,
+                Some(dl),
+                liveness,
+                TIMEOUT_MSG,
+                |s, check| {
+                    s.begin_with_source_and_promote_checked(
+                        &session.id,
+                        &turn.request_id,
+                        &turn.text,
+                        turn.model.as_deref(),
+                        config.effort,
+                        turn.fingerprint.as_deref(),
+                        config.permission_mode.as_deref(),
+                        promote_close,
+                        check,
+                    )
+                },
+            )
+        })
+        .map_err(|err| {
+            if err.to_string() == TIMEOUT_MSG {
+                reject_turn(admission, &turn.request_id, TIMEOUT_MSG.into())
+            } else {
+                err
+            }
+        })
+    } else {
+        db(database, |s| {
+            s.begin_with_source_and_promote(
+                &session.id,
+                &turn.request_id,
+                &turn.text,
+                turn.model.as_deref(),
+                config.effort,
+                turn.fingerprint.as_deref(),
+                config.permission_mode.as_deref(),
+                promote_close,
+            )
+        })
+    };
+    let Some(source_user_seq) = begin_res? else {
         return Ok(false);
     };
     crate::predictions::invalidate(&session.id);
@@ -2686,6 +2754,7 @@ async fn accept_turn(
     }
     Ok(true)
 }
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 async fn receive_turn(
     process: &mut Option<Process>,
@@ -2699,6 +2768,40 @@ async fn receive_turn(
     pending_inputs: bool,
     configs: &mut HashMap<String, LaunchConfig>,
     admission: &Guard,
+    on_admitted: impl FnOnce(),
+) -> Result<Response> {
+    receive_turn_with_peer_guard(
+        process,
+        database,
+        binary,
+        session,
+        path,
+        turn,
+        session_open,
+        allow_queue,
+        pending_inputs,
+        configs,
+        admission,
+        None,
+        on_admitted,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn receive_turn_with_peer_guard(
+    process: &mut Option<Process>,
+    database: &Database,
+    binary: &str,
+    session: &Session,
+    path: &str,
+    turn: SendTurn,
+    session_open: &Arc<AtomicBool>,
+    allow_queue: bool,
+    pending_inputs: bool,
+    configs: &mut HashMap<String, LaunchConfig>,
+    admission: &Guard,
+    peer_guard: Option<(tokio::time::Instant, &crate::peer_sessions::CallerLiveness)>,
     on_admitted: impl FnOnce(),
 ) -> Result<Response> {
     {
@@ -2750,11 +2853,29 @@ async fn receive_turn(
         }
         if busy || !queued.is_empty() {
             let promote_close = process.is_none();
-            if let Err(error) = db(database, |d| {
-                d.enqueue_and_promote(&session.id, &turn, promote_close)
-            }) {
+            const TIMEOUT_MSG: &str = "目标对话繁忙，跨会话投递准入超时，消息未投递；请稍后重试";
+            let enqueue_res = if let Some((dl, liveness)) = peer_guard {
+                db(database, |d| {
+                    crate::peer_sessions::with_sqlite_write_budget(
+                        d,
+                        Some(dl),
+                        liveness,
+                        TIMEOUT_MSG,
+                        |d, check| {
+                            d.enqueue_and_promote_checked(&session.id, &turn, promote_close, check)
+                        },
+                    )
+                })
+            } else {
+                db(database, |d| {
+                    d.enqueue_and_promote(&session.id, &turn, promote_close)
+                })
+            };
+            if let Err(error) = enqueue_res {
                 return Err(
-                    if error.is::<crate::message_queue::QueueCapacityExceeded>() {
+                    if error.is::<crate::message_queue::QueueCapacityExceeded>()
+                        || error.to_string() == TIMEOUT_MSG
+                    {
                         reject_send(admission, &turn.request_id, error.to_string())
                     } else {
                         error
@@ -2768,7 +2889,7 @@ async fn receive_turn(
     if allow_queue {
         db(database, |d| d.pause_queue(&session.id, None))?;
     }
-    let new = accept_turn(
+    let new = accept_turn_with_peer_guard(
         process,
         database,
         binary,
@@ -2777,6 +2898,7 @@ async fn receive_turn(
         turn,
         session_open,
         Some(admission),
+        peer_guard,
         on_admitted,
     )
     .await?;
@@ -3243,8 +3365,11 @@ async fn actor(
                     let _=reply.send(result.map_err(|e|e.to_string()));
                     Ok(())
                 }
-                Some(Control::Send { turn, allow_queue, admission, start_deadline, reply }) => {
-                    if start_deadline.is_some_and(|dl| tokio::time::Instant::now() >= dl) {
+                Some(Control::Send { turn, allow_queue, admission, start_deadline, caller_liveness, reply }) => {
+                    if start_deadline.is_some()
+                        && (caller_liveness.is_disconnected()
+                            || start_deadline.is_some_and(|dl| tokio::time::Instant::now() >= dl))
+                    {
                         let err = reject_turn(
                             Some(&admission),
                             &turn.request_id,
@@ -3257,7 +3382,8 @@ async fn actor(
                     safe_to_close.store(false, Ordering::SeqCst);
                     secret_lease.pin_config(&turn.config);
                     let mut reply = Some(reply);
-                    let result = receive_turn(&mut process, &database, &binary, &session, &path, turn, &session_open, allow_queue, !forwarded.is_empty() || immediate.is_some(), &mut queued_configs, &admission, || {
+                    let peer_guard = start_deadline.map(|dl| (dl, &caller_liveness));
+                    let result = receive_turn_with_peer_guard(&mut process, &database, &binary, &session, &path, turn, &session_open, allow_queue, !forwarded.is_empty() || immediate.is_some(), &mut queued_configs, &admission, peer_guard, || {
                         if let Some(reply) = reply.take() {
                             let _ = reply.send(Ok(Response::Accepted { duplicate: false }));
                         }

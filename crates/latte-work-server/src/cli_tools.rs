@@ -331,6 +331,11 @@ pub(crate) async fn handle_cli_connection(
         .and_then(|guard| guard.get(&state_dir).cloned())
         .context("内部 CLI 令牌未就绪")?;
 
+    let std_stream = stream.into_std()?;
+    let caller_liveness =
+        peer_sessions::CallerLiveness::from_std_clone(std_stream.try_clone().ok());
+    let _release_liveness = peer_sessions::ReleaseCallerLiveness(caller_liveness.clone());
+    let stream = UnixStream::from_std(std_stream)?;
     let (reader, mut writer) = stream.into_split();
     let mut lines = FramedRead::new(reader, LinesCodec::new_with_max_length(128 * 1024));
     let Some(line) = tokio::time::timeout(Duration::from_secs(5), lines.next()).await? else {
@@ -350,7 +355,13 @@ pub(crate) async fn handle_cli_connection(
         match serde_json::from_str::<CliWireRequest>(&line) {
             Ok(req) => match verify_caller_token(&secret, &req.token) {
                 Some(caller_session_id) => {
-                    dispatch_cli_command(req.command, caller_session_id.as_deref(), &service).await
+                    dispatch_cli_command(
+                        req.command,
+                        caller_session_id.as_deref(),
+                        &service,
+                        &caller_liveness,
+                    )
+                    .await
                 }
                 None => CliWireResponse::Error {
                     message: "latte-continue 会话令牌无效或已过期".into(),
@@ -377,6 +388,7 @@ async fn dispatch_cli_command(
     command: CliCommand,
     caller_session_id: Option<&str>,
     service: &crate::Service,
+    caller_liveness: &peer_sessions::CallerLiveness,
 ) -> CliWireResponse {
     let (self_host_id, self_host_name) = service.peer_hub.self_identity();
     match command {
@@ -612,7 +624,9 @@ async fn dispatch_cli_command(
                 {
                     bail!("不能向当前对话自身发送跨会话消息");
                 }
-                if tokio::time::Instant::now() >= start_deadline {
+                if caller_liveness.is_disconnected()
+                    || tokio::time::Instant::now() >= start_deadline
+                {
                     bail!("跨会话消息投递准备超时，消息未发送；请稍后重试");
                 }
                 let redacted_message = peer_sessions::redact_outbound_text(&redactor, &message);
@@ -623,7 +637,7 @@ async fn dispatch_cli_command(
                     None,
                     caller,
                     redacted_message,
-                    Some(start_deadline),
+                    (Some(start_deadline), caller_liveness),
                 )
                 .await
             }
@@ -652,7 +666,7 @@ async fn dispatch_cli_command(
                 caller_id,
                 &reference,
                 &text,
-                Some(start_deadline),
+                (Some(start_deadline), caller_liveness),
             )
             .await
             {
@@ -682,7 +696,7 @@ async fn dispatch_cli_command(
                 &reference,
                 mode,
                 note,
-                Some(start_deadline),
+                (Some(start_deadline), caller_liveness),
             )
             .await
             {
@@ -804,7 +818,7 @@ pub(crate) async fn run_watcher_loop(service: crate::Service) {
                     Some(format!("watcher-{}", item.id)),
                     item.caller.clone(),
                     item.summary_text.clone(),
-                    None,
+                    (None, &peer_sessions::CallerLiveness::none()),
                 )
                 .await
                 {
