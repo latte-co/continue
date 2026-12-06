@@ -5,6 +5,7 @@ import {
   applyStatesToPinnedSessions,
   applyStatesToProjectSessions,
   applyStatesToRecentSessions,
+  SESSION_STATES_RESET_LIMIT,
 } from "./sessionStateSync";
 
 function makeSession(overrides: Partial<Session> = {}): Session {
@@ -144,6 +145,63 @@ describe("sessionStateSync incremental reducers", () => {
     expect(recent.map((r) => r.session.id)).toEqual([
       "s-other-client-pin",
       "s1",
+    ]);
+  });
+
+  it("prunes absent archived sessions on complete reset snapshots while preserving older sessions when truncated", () => {
+    const sA = makeSession({ id: "s-archived-a", status: "completed" });
+    const sB = makeSession({ id: "s-live-b", status: "running" });
+    const sSel = makeSession({ id: "s-selected", status: "completed" });
+
+    // Complete baseline (< 200 rows): s-archived-a is omitted -> pruned,
+    // while currently selected s-selected stays open.
+    const completeReset: Extract<Response, { kind: "session_states" }> = {
+      kind: "session_states",
+      server_id: "srv-1",
+      state_seq: 10,
+      runtime_seq: 1,
+      reset: true,
+      patches: [],
+      upserts: [{ session: sB, updated_at: 10, last_event_seq: 5 }],
+    };
+    const afterComplete = applyStatesToProjectSessions(
+      [sA, sB, sSel],
+      "p1",
+      completeReset,
+      "s-selected",
+    );
+    expect(afterComplete.map((s) => s.id)).toEqual(["s-live-b", "s-selected"]);
+
+    // Truncated baseline (>= 200 rows): older unarchived sessions in this project
+    // outside the global top-200 window remain preserved until reconciled.
+    const truncatedUpserts = Array.from(
+      { length: SESSION_STATES_RESET_LIMIT },
+      (_, idx) => ({
+        session: makeSession({
+          id: idx === 0 ? "s-live-b" : `other-${idx}`,
+          project_id: idx === 0 ? "p1" : "p-other",
+        }),
+        updated_at: 1000 - idx,
+        last_event_seq: 1,
+      }),
+    );
+    const truncatedReset: Extract<Response, { kind: "session_states" }> = {
+      kind: "session_states",
+      server_id: "srv-1",
+      state_seq: 20,
+      runtime_seq: 1,
+      reset: true,
+      patches: [],
+      upserts: truncatedUpserts,
+    };
+    const afterTruncated = applyStatesToProjectSessions(
+      [sA, sB],
+      "p1",
+      truncatedReset,
+    );
+    expect(afterTruncated.map((s) => s.id)).toEqual([
+      "s-live-b",
+      "s-archived-a",
     ]);
   });
 });

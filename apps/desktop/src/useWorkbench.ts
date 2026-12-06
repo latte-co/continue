@@ -69,6 +69,7 @@ import {
   applyStatesToPinnedSessions,
   applyStatesToProjectSessions,
   HOST_SESSION_STATES_EVENT,
+  SESSION_STATES_RESET_LIMIT,
 } from "./sessionStateSync";
 import {
   clearSubagentHostCache,
@@ -146,7 +147,6 @@ type SessionSyncWatermark = {
 type HostCompensationOptions = {
   afterStateSeq?: number;
   afterRuntimeSeq?: number;
-  forceReset?: boolean;
 };
 
 type KnownSessionMeta = {
@@ -497,6 +497,72 @@ export function useWorkbench() {
       sameServer &&
       (frame.state_seq < prev.stateSeq || frame.runtime_seq < prev.runtimeSeq);
     let effectiveFrame = frame;
+    const reconcileProjectAfterReset = () => {
+      if (
+        !frame.reset ||
+        prev === undefined ||
+        (!isStaleReset && frame.upserts.length < SESSION_STATES_RESET_LIMIT) ||
+        selection.current.hostId !== targetHostId ||
+        !selection.current.projectId
+      ) {
+        return;
+      }
+      const pid = selection.current.projectId;
+      const serverId = frame.server_id;
+      const snapWm = hostSyncWatermarks.current.get(targetHostId);
+      const snapStateSeq = snapWm?.stateSeq ?? 0;
+      const snapRuntimeSeq = snapWm?.runtimeSeq ?? 0;
+      void request(targetHostId, { method: "sessions", project_id: pid })
+        .then((r) => {
+          if (
+            r.kind !== "sessions" ||
+            !liveHosts.current.has(targetHostId) ||
+            hostHellos.current.get(targetHostId)?.server_id !== serverId ||
+            selection.current.hostId !== targetHostId ||
+            selection.current.projectId !== pid
+          ) {
+            return;
+          }
+          setSessions((old) => {
+            const oldById = new Map(old.map((s) => [s.id, s]));
+            const merged = r.sessions.map((freshSession) => {
+              const existing = oldById.get(freshSession.id);
+              const sWm = sessionSyncWatermarks.current.get(
+                JSON.stringify([targetHostId, freshSession.id]),
+              );
+              if (
+                existing &&
+                sWm &&
+                (sWm.stateSeq > snapStateSeq || sWm.runtimeSeq > snapRuntimeSeq)
+              ) {
+                return existing;
+              }
+              return freshSession;
+            });
+            const mergedIds = new Set(merged.map((s) => s.id));
+            for (const existing of old) {
+              if (mergedIds.has(existing.id)) continue;
+              const sWm = sessionSyncWatermarks.current.get(
+                JSON.stringify([targetHostId, existing.id]),
+              );
+              const pushedDuringRefresh =
+                sWm !== undefined &&
+                (sWm.stateSeq > snapStateSeq ||
+                  sWm.runtimeSeq > snapRuntimeSeq);
+              if (
+                existing.id === selectedSessionId.current ||
+                (pushedDuringRefresh && !existing.archived)
+              ) {
+                merged.push(existing);
+              }
+            }
+            return sameSessionList(old, merged) ? old : merged;
+          });
+        })
+        .catch(() => {
+          /* Subsequent compensation cycles will reconcile if this refresh fails. */
+        });
+    };
     if ((frame.reset && !isStaleReset) || !sameServer) {
       if (prev && prev.serverId !== frame.server_id) {
         clearHostHistory(targetHostId);
@@ -598,6 +664,7 @@ export function useWorkbench() {
         });
       }
       if (keptUpserts.length === 0 && keptPatches.length === 0) {
+        reconcileProjectAfterReset();
         return;
       }
       effectiveFrame = {
@@ -607,6 +674,7 @@ export function useWorkbench() {
         patches: keptPatches,
       };
     }
+    reconcileProjectAfterReset();
     for (const upsert of effectiveFrame.upserts) {
       knownSessionMeta.current.set(
         JSON.stringify([targetHostId, upsert.session.id]),
@@ -718,9 +786,10 @@ export function useWorkbench() {
       }
       if (event.kind === "session_resync_required") {
         if (!event.session_id) {
-          hostCompensationTriggers.current.get(targetHostId)?.({
-            forceReset: true,
-          });
+          // Preserve the pre-drop cursor (clamped to any in-flight sync) so the
+          // server serves an incremental delta that includes archived sessions
+          // rather than dropping to a baseline snapshot that omits archived rows.
+          hostCompensationTriggers.current.get(targetHostId)?.();
           if (
             selection.current.hostId === targetHostId &&
             selectedSessionId.current
@@ -807,9 +876,6 @@ export function useWorkbench() {
         const resolveAfter = (
           options?: HostCompensationOptions,
         ): SessionSyncWatermark => {
-          if (options?.forceReset) {
-            return { stateSeq: 0, runtimeSeq: 0 };
-          }
           const wm = hostSyncWatermarks.current.get(target.id);
           const current: SessionSyncWatermark =
             wm && wm.serverId === hello.server_id

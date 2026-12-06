@@ -518,6 +518,7 @@ fn patience_anchors(
 }
 
 const MAX_MIDDLE_SNAKE_SUM: usize = 16_384;
+const MAX_MINIMAL_PATCH_SUM: usize = 65_536;
 const MAX_DIFF_WORK_SPLITS: usize = 2_048;
 
 fn downsample_positions(positions: Vec<usize>, limit: usize) -> Vec<usize> {
@@ -1002,6 +1003,62 @@ fn trim_common_ends<'a>(old: &'a [u64], new: &'a [u64]) -> (&'a [u64], &'a [u64]
     (&old[start..old_end], &new[start..new_end])
 }
 
+fn strip_disjoint_slices(
+    a: &[u64],
+    b: &[u64],
+    counts_a: &std::collections::HashMap<u64, (u32, usize)>,
+    counts_b: &std::collections::HashMap<u64, (u32, usize)>,
+) -> Option<(Vec<u64>, Vec<u64>)> {
+    let has_disjoint_a = counts_a.keys().any(|h| !counts_b.contains_key(h));
+    let has_disjoint_b = counts_b.keys().any(|h| !counts_a.contains_key(h));
+    if !has_disjoint_a && !has_disjoint_b {
+        return None;
+    }
+    let shared_a = a
+        .iter()
+        .copied()
+        .filter(|h| counts_b.contains_key(h))
+        .collect();
+    let shared_b = b
+        .iter()
+        .copied()
+        .filter(|h| counts_a.contains_key(h))
+        .collect();
+    Some((shared_a, shared_b))
+}
+
+fn reduced_diff_core_len(old: &[u64], new: &[u64]) -> usize {
+    let (a, b) = trim_common_ends(old, new);
+    if a.is_empty() || b.is_empty() {
+        return 0;
+    }
+    if a.len() + b.len() <= MAX_MIDDLE_SNAKE_SUM {
+        return a.len() + b.len();
+    }
+    let mut counts_a: std::collections::HashMap<u64, (u32, usize)> =
+        std::collections::HashMap::with_capacity(a.len().min(65_536));
+    for (i, &h) in a.iter().enumerate() {
+        counts_a
+            .entry(h)
+            .and_modify(|(c, _)| *c = c.saturating_add(1))
+            .or_insert((1, i));
+    }
+    let mut counts_b: std::collections::HashMap<u64, (u32, usize)> =
+        std::collections::HashMap::with_capacity(b.len().min(65_536));
+    for (i, &h) in b.iter().enumerate() {
+        counts_b
+            .entry(h)
+            .and_modify(|(c, _)| *c = c.saturating_add(1))
+            .or_insert((1, i));
+    }
+    if let Some((shared_a, shared_b)) = strip_disjoint_slices(a, b, &counts_a, &counts_b) {
+        let (ta, tb) = trim_common_ends(&shared_a, &shared_b);
+        ta.len() + tb.len()
+    } else {
+        a.len() + b.len()
+    }
+}
+
 fn diff_counts_with_distance(old: &[u64], new: &[u64], max_myers: usize) -> (usize, usize) {
     let mut total_added = 0usize;
     let mut total_removed = 0usize;
@@ -1049,19 +1106,7 @@ fn diff_counts_with_distance(old: &[u64], new: &[u64], max_myers: usize) -> (usi
                 .or_insert((1, i));
         }
 
-        let has_disjoint_a = counts_a.keys().any(|h| !counts_b.contains_key(h));
-        let has_disjoint_b = counts_b.keys().any(|h| !counts_a.contains_key(h));
-        if has_disjoint_a || has_disjoint_b {
-            let shared_a: Vec<u64> = a
-                .iter()
-                .copied()
-                .filter(|h| counts_b.contains_key(h))
-                .collect();
-            let shared_b: Vec<u64> = b
-                .iter()
-                .copied()
-                .filter(|h| counts_a.contains_key(h))
-                .collect();
+        if let Some((shared_a, shared_b)) = strip_disjoint_slices(a, b, &counts_a, &counts_b) {
             total_removed = total_removed.saturating_add(n.saturating_sub(shared_a.len()));
             total_added = total_added.saturating_add(m.saturating_sub(shared_b.len()));
             if !shared_a.is_empty() && !shared_b.is_empty() {
@@ -2548,7 +2593,7 @@ impl FrozenTurn {
     }
 }
 async fn within_minimal_diff_budget(before: &Path, after: &Path) -> bool {
-    const MAX_MINIMAL_BYTES: u64 = 2 * 1024 * 1024;
+    const MAX_MINIMAL_BYTES: u64 = 32 * 1024 * 1024;
     let Ok(meta_a) = tokio::fs::metadata(before).await else {
         return false;
     };
@@ -2558,35 +2603,30 @@ async fn within_minimal_diff_budget(before: &Path, after: &Path) -> bool {
     if meta_a.len().saturating_add(meta_b.len()) > MAX_MINIMAL_BYTES {
         return false;
     }
-    let mut total_lines = 0usize;
-    let mut buf = vec![0u8; 64 * 1024];
-    for path in [before, after] {
-        let Ok(mut file) = tokio::fs::File::open(path).await else {
-            return false;
-        };
-        let mut last_byte = None;
-        loop {
-            let Ok(n) = file.read(&mut buf).await else {
-                return false;
-            };
-            if n == 0 {
-                break;
-            }
-            total_lines =
-                total_lines.saturating_add(buf[..n].iter().filter(|&&b| b == b'\n').count());
-            if total_lines > MAX_MIDDLE_SNAKE_SUM {
-                return false;
-            }
-            last_byte = Some(buf[n - 1]);
-        }
-        if matches!(last_byte, Some(b) if b != b'\n') {
-            total_lines = total_lines.saturating_add(1);
-            if total_lines > MAX_MIDDLE_SNAKE_SUM {
-                return false;
-            }
-        }
+    let Ok(file_a) = tokio::fs::File::open(before).await else {
+        return false;
+    };
+    let Ok(file_b) = tokio::fs::File::open(after).await else {
+        return false;
+    };
+    let Ok((sum_a, sum_b)) = tokio::try_join!(
+        stream_disk_file_summary(file_a, true),
+        stream_disk_file_summary(file_b, true),
+    ) else {
+        return false;
+    };
+    if sum_a.is_binary || sum_b.is_binary {
+        return false;
     }
-    true
+    let (Some(lines_a), Some(lines_b)) =
+        (sum_a.line_hashes.as_deref(), sum_b.line_hashes.as_deref())
+    else {
+        return false;
+    };
+    // Measure the reduced shared core (after trimming common prefix/suffix and
+    // stripping disjoint lines) to match both `diff_counts_with_distance` and
+    // libxdiff's pre-Myers reduction.
+    reduced_diff_core_len(lines_a, lines_b) <= MAX_MINIMAL_PATCH_SUM
 }
 
 async fn no_index(before: &Path, after: &Path, stats: bool) -> Result<(String, bool)> {
@@ -3808,26 +3848,60 @@ mod tests {
         let f_c = make_block("blockC", 1_000);
         let f_d = make_block("blockD", 1_000);
 
+        // Common prefix pushing raw combined lines to 16,386 (> MAX_MIDDLE_SNAKE_SUM)
+        // while the trimmed core remains 13,200 (<= MAX_MIDDLE_SNAKE_SUM).
+        let mut prefix_1593 = String::new();
+        for i in 0..1_593 {
+            prefix_1593.push_str(&format!("shared-prefix-{i}\n"));
+        }
+        let p_a = make_block("prefA", 2_100);
+        let p_b = make_block("prefB", 1_500);
+        let p_c = make_block("prefC", 1_500);
+        let p_d = make_block("prefD", 1_500);
+
+        // Larger 4-block reorder whose reduced core (30,000) exceeds MAX_MIDDLE_SNAKE_SUM
+        // so summary uses `histogram_best_chain` while patch uses `--minimal`.
+        let l_a = make_block("bigA", 4_500);
+        let l_b = make_block("bigB", 3_500);
+        let l_c = make_block("bigC", 3_500);
+        let l_d = make_block("bigD", 3_500);
+
         let swapped_file = repo.join("swapped.txt");
         let four_bdca_file = repo.join("four_blocks_bdca.txt");
         let four_bcda_file = repo.join("four_blocks_bcda.txt");
+        let prefixed_four_file = repo.join("prefixed_four_blocks_bdca.txt");
+        let large_four_file = repo.join("large_four_blocks_bdca.txt");
         std::fs::write(&swapped_file, format!("{a_text}{mid_text}{b_text}")).unwrap();
         std::fs::write(&four_bdca_file, format!("{f_a}{f_b}{f_c}{f_d}")).unwrap();
         std::fs::write(&four_bcda_file, format!("{f_a}{f_b}{f_c}{f_d}")).unwrap();
+        std::fs::write(
+            &prefixed_four_file,
+            format!("{prefix_1593}{p_a}{p_b}{p_c}{p_d}"),
+        )
+        .unwrap();
+        std::fs::write(&large_four_file, format!("{l_a}{l_b}{l_c}{l_d}")).unwrap();
 
         let base = Snapshot::capture_stored(repo, &storage).await.unwrap();
 
         std::fs::write(&swapped_file, format!("{b_text}{mid_text}{a_text}")).unwrap();
         std::fs::write(&four_bdca_file, format!("{f_b}{f_d}{f_c}{f_a}")).unwrap();
         std::fs::write(&four_bcda_file, format!("{f_b}{f_c}{f_d}{f_a}")).unwrap();
+        std::fs::write(
+            &prefixed_four_file,
+            format!("{prefix_1593}{p_b}{p_d}{p_c}{p_a}"),
+        )
+        .unwrap();
+        std::fs::write(&large_four_file, format!("{l_b}{l_d}{l_c}{l_a}")).unwrap();
 
         let summary = base.summary(repo).await.unwrap();
-        assert_eq!(summary.entries.len(), 3);
+        assert_eq!(summary.entries.len(), 5);
 
         for (name, expected) in [
             ("swapped.txt", 3_020u32),
             ("four_blocks_bdca.txt", 2_500u32),
             ("four_blocks_bcda.txt", 1_500u32),
+            ("prefixed_four_blocks_bdca.txt", 3_600u32),
+            ("large_four_blocks_bdca.txt", 8_000u32),
         ] {
             let entry = summary
                 .entries
