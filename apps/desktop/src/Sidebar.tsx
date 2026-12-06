@@ -35,6 +35,11 @@ import {
   type HostedSession,
 } from "./sessionNavigation";
 import { sameSessionList } from "./sessionEquality";
+import {
+  applyStatesToProjectSessions,
+  HOST_SESSION_STATES_EVENT,
+  type HostSessionStatesDetail,
+} from "./sessionStateSync";
 import { useRecentSessions } from "./useRecentSessions";
 import { useStatusIssues, type StatusIssue } from "./statusNotices";
 import { ProjectActions } from "./ProjectActions";
@@ -237,6 +242,7 @@ export function Sidebar({
       .map((host) => host.id),
     sections.recent && visible,
     state.hostConnectionVersions,
+    state.supportsIncrementalSync,
   );
   const recentRows = recentSessions(
     Object.fromEntries(
@@ -277,8 +283,11 @@ export function Sidebar({
       }
       const targets: { hostId: string; id: string }[] =
         JSON.parse(backgroundProjects);
+      const legacyTargets = targets.filter(
+        (p) => !fromTimer || state.supportsIncrementalSync?.(p.hostId) !== true,
+      );
       const updates = new Map<string, typeof sessions>();
-      for (const project of targets) {
+      for (const project of legacyTargets) {
         if (disposed) return;
         const key = `${project.hostId}:${project.id}`;
         try {
@@ -305,11 +314,49 @@ export function Sidebar({
           return next ?? old;
         });
       }
-      if (!disposed) timer = setTimeout(() => void refresh(true), 5000);
+      if (!disposed) {
+        const anyLegacy = (
+          JSON.parse(backgroundProjects) as { hostId: string }[]
+        ).some((p) => state.supportsIncrementalSync?.(p.hostId) !== true);
+        if (anyLegacy) timer = setTimeout(() => void refresh(true), 5000);
+      }
     };
+    const onHostStates = (event: globalThis.Event) => {
+      const detail = (event as CustomEvent<HostSessionStatesDetail>).detail;
+      if (!detail) return;
+      const targets: { hostId: string; id: string }[] =
+        JSON.parse(backgroundProjects);
+      const matching = targets.filter((p) => p.hostId === detail.hostId);
+      if (matching.length === 0) return;
+      setSessionCache((old) => {
+        let next: typeof old | null = null;
+        for (const project of matching) {
+          const key = `${project.hostId}:${project.id}`;
+          const prevList = old[key] ?? [];
+          const updatedList = applyStatesToProjectSessions(
+            prevList,
+            project.id,
+            detail.frame,
+          );
+          if (!sameSessionList(prevList, updatedList)) {
+            next ??= { ...old };
+            next[key] = updatedList;
+          }
+        }
+        return next ?? old;
+      });
+    };
+    window.addEventListener(
+      HOST_SESSION_STATES_EVENT,
+      onHostStates as EventListener,
+    );
     void refresh(false);
     return () => {
       disposed = true;
+      window.removeEventListener(
+        HOST_SESSION_STATES_EVENT,
+        onHostStates as EventListener,
+      );
       clearTimeout(timer);
     };
   }, [backgroundProjects, connected, state.modal]);
