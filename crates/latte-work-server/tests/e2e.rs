@@ -13001,6 +13001,19 @@ async fn terminal_tracks_live_cwd_changes_resolves_workdir_and_supports_explicit
         tokio::time::sleep(Duration::from_millis(40)).await;
     }
 
+    // Redirected stdout/stderr files must never receive internal OSC prompt/busy markers.
+    let redir_out = canonical_root.join("redir_pure_stdout.txt");
+    let redir_both = canonical_root.join("redir_pure_both.txt");
+    let redir_cmd = format!(
+        "printf 'PURE_REDIR_OUT\\n' > \"{}\" && printf 'PURE_REDIR_BOTH\\n' > \"{}\" 2>&1 && printf 'REDIR_DONE\\n'\n",
+        redir_out.to_string_lossy(),
+        redir_both.to_string_lossy()
+    );
+    terminal_write(&mut client, &term_id, redir_cmd.as_bytes()).await;
+    let _ = terminal_until(&mut client, &term_id, &mut cursor, "REDIR_DONE\r\n").await;
+    assert_eq!(std::fs::read(&redir_out).unwrap(), b"PURE_REDIR_OUT\n");
+    assert_eq!(std::fs::read(&redir_both).unwrap(), b"PURE_REDIR_BOTH\n");
+
     ask(
         &mut client,
         Request::CloseTerminal {
@@ -13218,14 +13231,20 @@ async fn terminal_bash_login_profile_and_overridden_prompt_hooks_never_leak_idle
     )
     .await;
 
-    // When `.bash_profile` customizes `PS1` and `PS2` without wiping `PROMPT_COMMAND`,
-    // idle `only_if_idle` directory switching still works AND `PS2` busy tracking self-heals.
+    // When `.bash_profile` customizes `PS1`/`PS2` AND installs an existing `DEBUG` trap
+    // without wiping `PROMPT_COMMAND`, idle `only_if_idle` directory switching still works,
+    // redirected files stay 100% pure, user `DEBUG` trap keeps running, AND `read -e` stays guarded.
     let target_sub = project_dir.path().join("custom-ps1-sub");
     std::fs::create_dir_all(&target_sub).unwrap();
     let canonical_sub = target_sub.canonicalize().unwrap();
+    let user_dbg_log = project_dir.path().join("user_debug_trap.log");
+    let user_dbg2_log = project_dir.path().join("user_debug_trap_replaced.log");
     std::fs::write(
         fake_home.path().join(".bash_profile"),
-        "PS1='custom-ps1$ '\nPS2='custom-ps2> '\n",
+        format!(
+            "PS1='custom-ps1$ '\nPS2='custom-ps2> '\ntrap 'printf \"USR_DBG:%s:%d\\n\" \"$BASH_COMMAND\" \"$?\" >> \"{}\"' DEBUG\n",
+            user_dbg_log.to_string_lossy()
+        ),
     )
     .unwrap();
     let term2_id = uuid::Uuid::new_v4().to_string();
@@ -13348,16 +13367,51 @@ async fn terminal_bash_login_profile_and_overridden_prompt_hooks_never_leak_idle
         tokio::time::sleep(Duration::from_millis(40)).await;
     }
 
-    // Verify `$?` is preserved across prompt hooks and Bash 3.2 `DEBUG` trap.
+    // Verify redirected files (`>`, `2>`, `&>`, and `set -T` command substitution) contain zero OSC bytes,
+    // and `$?` is preserved both at the prompt and inside the user's chained `DEBUG` trap.
+    let redir_stdout = project_dir.path().join("bash_redir_stdout.txt");
+    let redir_stderr = project_dir.path().join("bash_redir_stderr.txt");
+    let redir_amp = project_dir.path().join("bash_redir_amp.txt");
+    let redir_sub = project_dir.path().join("bash_redir_sub.txt");
+    let redir_suite = format!(
+        "printf 'EXACT_STDOUT\\n' > \"{}\" 2> \"{}\" && echo EXACT_AMP &> \"{}\" && set -T && __v=$(printf 'EXACT_SUB') && set +T && printf '%s\\n' \"$__v\" > \"{}\" && printf 'BASH_REDIR_OK\\n'\n",
+        redir_stdout.to_string_lossy(),
+        redir_stderr.to_string_lossy(),
+        redir_amp.to_string_lossy(),
+        redir_sub.to_string_lossy()
+    );
+    terminal_write(&mut client, &term2_id, redir_suite.as_bytes()).await;
+    let _ = terminal_until(&mut client, &term2_id, &mut cursor2, "BASH_REDIR_OK\r\n").await;
+    assert_eq!(std::fs::read(&redir_stdout).unwrap(), b"EXACT_STDOUT\n");
+    assert_eq!(std::fs::read(&redir_stderr).unwrap(), b"");
+    assert_eq!(std::fs::read(&redir_amp).unwrap(), b"EXACT_AMP\n");
+    assert_eq!(std::fs::read(&redir_sub).unwrap(), b"EXACT_SUB\n");
+
     terminal_write(&mut client, &term2_id, b"(exit 42)\n").await;
     let _ = terminal_until(&mut client, &term2_id, &mut cursor2, "custom-ps1$ ").await;
     terminal_write(&mut client, &term2_id, b"printf 'EXIT_CODE:%d\\n' $?\n").await;
     let _ = terminal_until(&mut client, &term2_id, &mut cursor2, "EXIT_CODE:42\r\n").await;
+    let dbg_text = std::fs::read_to_string(&user_dbg_log).unwrap_or_default();
+    assert!(
+        dbg_text.contains("USR_DBG:printf 'EXIT_CODE:%d\\n' $?:42\n"),
+        "expected chained user DEBUG trap to observe command and $?=42, got:\n{dbg_text}"
+    );
 
     // Stress back-to-back ordinary `read` immediately followed by `read -e` on macOS Bash 3.2
-    // (where `PS0` does not exist): an earlier prompt's `idle` marker must never let `only_if_idle`
-    // write `cd -- ...` into `read -e`.
+    // with BOTH a `.bash_profile` `DEBUG` trap (rounds 0..4) and a mid-session replaced `DEBUG` trap (rounds 4..8).
     for round in 0..8 {
+        if round == 4 {
+            let replace_trap = format!(
+                "trap 'printf \"USR_DBG2:%s\\n\" \"$BASH_COMMAND\" >> \"{}\"' DEBUG && printf 'TRAP_REPLACED\\n'\n",
+                user_dbg2_log.to_string_lossy()
+            );
+            terminal_write(&mut client, &term2_id, replace_trap.as_bytes()).await;
+            let trap_out =
+                terminal_until(&mut client, &term2_id, &mut cursor2, "TRAP_REPLACED\r\n").await;
+            if !trap_out.contains("custom-ps1$ ") {
+                let _ = terminal_until(&mut client, &term2_id, &mut cursor2, "custom-ps1$ ").await;
+            }
+        }
         let plain_out = project_dir.path().join(format!("plain_read_{round}.txt"));
         let rle_out = project_dir
             .path()
@@ -13430,6 +13484,11 @@ async fn terminal_bash_login_profile_and_overridden_prompt_hooks_never_leak_idle
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
     }
+    let dbg2_text = std::fs::read_to_string(&user_dbg2_log).unwrap_or_default();
+    assert!(
+        dbg2_text.contains("IFS= read -e -r rle_val"),
+        "expected mid-session replaced DEBUG trap to remain active, got:\n{dbg2_text}"
+    );
 
     ask(
         &mut client,
