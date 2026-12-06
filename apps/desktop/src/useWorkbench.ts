@@ -9,6 +9,8 @@ import {
   copyWorkspace,
   openSideChatTab,
   openSubagents,
+  pruneDraftWorkspaces,
+  removeWorkspace,
   SIDEBAR_HANDLE_WIDTH,
   STAGE_ISLAND_INSET,
   stageAvailableWidth,
@@ -35,6 +37,7 @@ import {
   loadHosts,
   saveHosts,
   request,
+  subscribeHostEvents,
   localHost,
   native,
   message,
@@ -48,6 +51,7 @@ import type {
   Event,
   Project,
   Session,
+  ServerEvent,
   Request,
   Response,
 } from "./protocol";
@@ -61,6 +65,11 @@ import {
   wakeSessionPoll,
 } from "./sessionEquality";
 import { HistoryCache } from "./historyCache";
+import {
+  applyStatesToPinnedSessions,
+  applyStatesToProjectSessions,
+  HOST_SESSION_STATES_EVENT,
+} from "./sessionStateSync";
 import {
   clearSubagentHostCache,
   clearSubagentSessionCache,
@@ -120,6 +129,84 @@ type HostInitialization = {
   projects: Project[];
   reused: boolean;
 };
+
+type HostSyncWatermark = {
+  serverId: string;
+  stateSeq: number;
+  runtimeSeq: number;
+  resetStateSeq: number;
+  resetRuntimeSeq: number;
+};
+
+type SessionSyncWatermark = {
+  stateSeq: number;
+  runtimeSeq: number;
+};
+
+type HostCompensationOptions = {
+  afterStateSeq?: number;
+  afterRuntimeSeq?: number;
+  forceReset?: boolean;
+};
+
+type KnownSessionMeta = {
+  lastEventSeq?: number;
+  active: boolean;
+  unread: boolean;
+};
+
+type FocusedStreamHandler = {
+  onSessionEvents: (
+    frame: Extract<ServerEvent, { kind: "session_events" }>,
+  ) => void;
+  onStateHint: (remoteSeq: number, remoteActive: boolean) => void;
+  onResyncRequired: () => void;
+};
+
+const HOST_STATE_COMPENSATION_VISIBLE_MS = 30_000;
+const HOST_STATE_COMPENSATION_HIDDEN_MS = 60_000;
+const FOCUSED_EVENTS_COMPENSATION_MS = 10_000;
+const FOCUSED_PUSH_GRACE_MS = 1_500;
+const EVENT_STREAM_RECONNECT_INITIAL_MS = 1_500;
+const EVENT_STREAM_RECONNECT_MAX_MS = 15_000;
+const MAX_READING_POSITIONS = 64;
+const MAX_PREDICTION_SCOPES = 64;
+const MAX_SESSION_META_ENTRIES = 512;
+const MAX_EVIDENCE_ENTRIES = 256;
+
+class BoundedMap<K, V> extends Map<K, V> {
+  constructor(
+    private readonly maxEntries: number,
+    entries?: Iterable<readonly [K, V]>,
+  ) {
+    super();
+    if (entries) {
+      for (const [key, value] of entries) {
+        this.set(key, value);
+      }
+    }
+  }
+  override set(key: K, value: V): this {
+    super.delete(key);
+    super.set(key, value);
+    while (this.size > this.maxEntries) {
+      const oldest = this.keys().next().value;
+      if (oldest === undefined) break;
+      super.delete(oldest);
+    }
+    return this;
+  }
+}
+
+function isSessionStatusActive(
+  value: Pick<Session, "status" | "agent_session_busy">,
+): boolean {
+  return (
+    value.status === "running" ||
+    value.status === "waiting" ||
+    value.agent_session_busy === true
+  );
+}
 
 function readSidebarPreference(): { open: boolean; width: number } {
   try {
@@ -227,9 +314,13 @@ export function useWorkbench() {
   const [restoreVersions, setRestoreVersions] = useState<
     Record<string, number>
   >({});
-  const closedVersions = useRef(new Map<string, number>());
+  const closedVersions = useRef(
+    new BoundedMap<string, number>(MAX_EVIDENCE_ENTRIES),
+  );
   const readingPositions = useRef(
-    new Map<string, { top: number; follow: boolean }>(),
+    new BoundedMap<string, { top: number; follow: boolean }>(
+      MAX_READING_POSITIONS,
+    ),
   );
   const [connecting, setConnecting] = useState(false);
   const [serverId, setServerId] = useState("");
@@ -266,6 +357,11 @@ export function useWorkbench() {
   );
   const workspaceId = workspaceKey(sessionId || `draft:${draftWorkspaceId}`);
   const [workspace, setWorkspace] = useWorkspaceState(workspaceId);
+  useEffect(() => {
+    pruneDraftWorkspaces(workspaceId);
+    // Clean up orphaned draft:* workspace keys from prior app runs once on mount.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
   const draft = useRef(true);
   const navigationRevision = useRef(0);
   const [viewRevision, setViewRevision] = useState(0);
@@ -277,6 +373,376 @@ export function useWorkbench() {
   }
   const selectedSessionId = useRef(sessionId);
   selectedSessionId.current = sessionId;
+  const activeEventsRef = useRef<{ scope: string; events: Event[] }>({
+    scope: "",
+    events: [],
+  });
+  const activeEarlierRef = useRef<{
+    scope: string;
+    hasEarlier: boolean;
+    before: number | null;
+  } | null>(null);
+  const foregroundCursors = useRef(new Map<string, number>());
+  const hostSyncWatermarks = useRef(new Map<string, HostSyncWatermark>());
+  const hostCrossedWatermarks = useRef(new Map<string, string>());
+  const sessionSyncWatermarks = useRef(
+    new BoundedMap<string, SessionSyncWatermark>(MAX_SESSION_META_ENTRIES),
+  );
+  const knownSessionMeta = useRef(
+    new BoundedMap<string, KnownSessionMeta>(MAX_SESSION_META_ENTRIES),
+  );
+  const lastSyncedConnectionVersions = useRef(
+    new BoundedMap<string, number>(MAX_SESSION_META_ENTRIES),
+  );
+  const focusedStreamHandlers = useRef(new Map<string, FocusedStreamHandler>());
+  const hostCompensationTriggers = useRef(
+    new Map<string, (options?: HostCompensationOptions) => void>(),
+  );
+  const focusQueues = useRef(new Map<string, Promise<void>>());
+  const reconnectTriggers = useRef(
+    new Map<string, (immediate: boolean) => void>(),
+  );
+  function clearHostHistory(targetHostId: string) {
+    historyCache.clearHost(targetHostId);
+    const prefix = `[${JSON.stringify(targetHostId)},`;
+    if (activeEventsRef.current.scope.startsWith(prefix)) {
+      activeEventsRef.current = { scope: "", events: [] };
+    }
+    if (activeEarlierRef.current?.scope.startsWith(prefix)) {
+      activeEarlierRef.current = null;
+    }
+  }
+  function clearHostSessionMeta(
+    targetHostId: string,
+    clearSyncedVersions = true,
+  ) {
+    const prefix = `[${JSON.stringify(targetHostId)},`;
+    for (const key of Array.from(knownSessionMeta.current.keys())) {
+      if (key.startsWith(prefix)) knownSessionMeta.current.delete(key);
+    }
+    for (const key of Array.from(sessionSyncWatermarks.current.keys())) {
+      if (key.startsWith(prefix)) sessionSyncWatermarks.current.delete(key);
+    }
+    if (clearSyncedVersions) {
+      for (const key of Array.from(
+        lastSyncedConnectionVersions.current.keys(),
+      )) {
+        if (key.startsWith(prefix))
+          lastSyncedConnectionVersions.current.delete(key);
+      }
+    }
+  }
+  function queueFocusSession(
+    targetHostId: string,
+    targetSessionId: string | null,
+    afterSeq: number | null,
+  ) {
+    if (!liveHosts.current.has(targetHostId)) return;
+    if (hostHellos.current.get(targetHostId)?.event_stream !== true) return;
+    const prev = focusQueues.current.get(targetHostId) ?? Promise.resolve();
+    const next = prev
+      .catch(() => undefined)
+      .then(async () => {
+        if (!liveHosts.current.has(targetHostId)) return;
+        const currentTarget =
+          selection.current.hostId === targetHostId && selectedSessionId.current
+            ? selectedSessionId.current
+            : null;
+        if (currentTarget !== targetSessionId) return;
+        try {
+          await request(targetHostId, {
+            method: "set_focus_session",
+            session_id: targetSessionId,
+            ...(afterSeq !== null ? { after_seq: afterSeq } : {}),
+          });
+        } catch (cause) {
+          if (
+            targetSessionId !== null &&
+            !(cause instanceof HostConnectionError) &&
+            liveHosts.current.has(targetHostId) &&
+            selection.current.hostId === targetHostId &&
+            selectedSessionId.current === targetSessionId
+          ) {
+            focusedStreamHandlers.current
+              .get(JSON.stringify([targetHostId, targetSessionId]))
+              ?.onResyncRequired();
+          }
+        }
+      });
+    focusQueues.current.set(targetHostId, next);
+  }
+  function applyHostStateFrame(
+    targetHostId: string,
+    frame: Extract<Response, { kind: "session_states" }>,
+  ) {
+    const expectedServer = hostHellos.current.get(targetHostId)?.server_id;
+    if (expectedServer && frame.server_id !== expectedServer) return;
+    const prev = hostSyncWatermarks.current.get(targetHostId);
+    const triggerUnifiedResync = (
+      afterStateSeq: number,
+      afterRuntimeSeq: number,
+    ) => {
+      if (!prev) return;
+      const key = `${frame.server_id}:${prev.stateSeq}:${prev.runtimeSeq}->${frame.state_seq}:${frame.runtime_seq}@${afterStateSeq}:${afterRuntimeSeq}`;
+      if (hostCrossedWatermarks.current.get(targetHostId) === key) return;
+      hostCrossedWatermarks.current.set(targetHostId, key);
+      hostCompensationTriggers.current.get(targetHostId)?.({
+        afterStateSeq,
+        afterRuntimeSeq,
+      });
+    };
+    const sameServer = prev !== undefined && prev.serverId === frame.server_id;
+    const isStaleReset =
+      frame.reset &&
+      sameServer &&
+      (frame.state_seq < prev.stateSeq || frame.runtime_seq < prev.runtimeSeq);
+    let effectiveFrame = frame;
+    if ((frame.reset && !isStaleReset) || !sameServer) {
+      if (prev && prev.serverId !== frame.server_id) {
+        clearHostHistory(targetHostId);
+      }
+      clearHostSessionMeta(targetHostId, prev !== undefined);
+      hostCrossedWatermarks.current.delete(targetHostId);
+      hostSyncWatermarks.current.set(targetHostId, {
+        serverId: frame.server_id,
+        stateSeq: frame.state_seq,
+        runtimeSeq: frame.runtime_seq,
+        resetStateSeq: frame.state_seq,
+        resetRuntimeSeq: frame.runtime_seq,
+      });
+      for (const upsert of frame.upserts) {
+        sessionSyncWatermarks.current.set(
+          JSON.stringify([targetHostId, upsert.session.id]),
+          { stateSeq: frame.state_seq, runtimeSeq: frame.runtime_seq },
+        );
+      }
+      for (const patch of frame.patches) {
+        sessionSyncWatermarks.current.set(
+          JSON.stringify([targetHostId, patch.id]),
+          { stateSeq: frame.state_seq, runtimeSeq: frame.runtime_seq },
+        );
+      }
+    } else {
+      // Compare each session against its own last-applied watermark rather than
+      // dropping the whole frame on host-level `prev`: a newer push for session B
+      // advances host `stateSeq`, so a concurrent compensation frame carrying an
+      // earlier completion for session A must still apply A while filtering out B.
+      let resyncStateSeq = Math.min(prev.stateSeq, frame.state_seq);
+      let resyncRuntimeSeq = Math.min(prev.runtimeSeq, frame.runtime_seq);
+      const classifySession = (
+        sessionId: string,
+      ): "apply" | "stale" | "crossed" => {
+        const wm = sessionSyncWatermarks.current.get(
+          JSON.stringify([targetHostId, sessionId]),
+        ) ?? {
+          stateSeq: prev.resetStateSeq,
+          runtimeSeq: prev.resetRuntimeSeq,
+        };
+        if (
+          frame.state_seq <= wm.stateSeq &&
+          frame.runtime_seq <= wm.runtimeSeq
+        ) {
+          return "stale";
+        }
+        if (
+          frame.state_seq < wm.stateSeq ||
+          frame.runtime_seq < wm.runtimeSeq
+        ) {
+          resyncStateSeq = Math.min(resyncStateSeq, wm.stateSeq);
+          resyncRuntimeSeq = Math.min(resyncRuntimeSeq, wm.runtimeSeq);
+          return "crossed";
+        }
+        return "apply";
+      };
+      let sawCrossed = false;
+      const keptUpserts = frame.upserts.filter((upsert) => {
+        const verdict = classifySession(upsert.session.id);
+        if (verdict === "crossed") sawCrossed = true;
+        return verdict === "apply";
+      });
+      const keptPatches = frame.patches.filter((patch) => {
+        const verdict = classifySession(patch.id);
+        if (verdict === "crossed") sawCrossed = true;
+        return verdict === "apply";
+      });
+      for (const upsert of keptUpserts) {
+        sessionSyncWatermarks.current.set(
+          JSON.stringify([targetHostId, upsert.session.id]),
+          { stateSeq: frame.state_seq, runtimeSeq: frame.runtime_seq },
+        );
+      }
+      for (const patch of keptPatches) {
+        sessionSyncWatermarks.current.set(
+          JSON.stringify([targetHostId, patch.id]),
+          { stateSeq: frame.state_seq, runtimeSeq: frame.runtime_seq },
+        );
+      }
+      const hostCrossed =
+        (frame.state_seq < prev.stateSeq &&
+          frame.runtime_seq > prev.runtimeSeq) ||
+        (frame.runtime_seq < prev.runtimeSeq &&
+          frame.state_seq > prev.stateSeq);
+      if (sawCrossed || hostCrossed) {
+        triggerUnifiedResync(resyncStateSeq, resyncRuntimeSeq);
+      }
+      if (
+        frame.state_seq >= prev.stateSeq &&
+        frame.runtime_seq >= prev.runtimeSeq &&
+        (frame.state_seq > prev.stateSeq || frame.runtime_seq > prev.runtimeSeq)
+      ) {
+        hostCrossedWatermarks.current.delete(targetHostId);
+        hostSyncWatermarks.current.set(targetHostId, {
+          ...prev,
+          stateSeq: frame.state_seq,
+          runtimeSeq: frame.runtime_seq,
+        });
+      }
+      if (keptUpserts.length === 0 && keptPatches.length === 0) {
+        return;
+      }
+      effectiveFrame = {
+        ...frame,
+        reset: false,
+        upserts: keptUpserts,
+        patches: keptPatches,
+      };
+    }
+    for (const upsert of effectiveFrame.upserts) {
+      knownSessionMeta.current.set(
+        JSON.stringify([targetHostId, upsert.session.id]),
+        {
+          lastEventSeq: upsert.last_event_seq,
+          active: isSessionStatusActive(upsert.session),
+          unread: upsert.session.unread,
+        },
+      );
+    }
+    for (const patch of effectiveFrame.patches) {
+      knownSessionMeta.current.set(JSON.stringify([targetHostId, patch.id]), {
+        lastEventSeq: patch.last_event_seq,
+        active:
+          patch.status === "running" ||
+          patch.status === "waiting" ||
+          patch.agent_session_busy === true,
+        unread: patch.unread,
+      });
+    }
+    setPinCache((old) => {
+      const updated = applyStatesToPinnedSessions(
+        old[targetHostId],
+        effectiveFrame,
+      );
+      return sameSessionList(old[targetHostId], updated)
+        ? old
+        : { ...old, [targetHostId]: updated };
+    });
+    if (
+      selection.current.hostId === targetHostId &&
+      selection.current.projectId
+    ) {
+      const pid = selection.current.projectId;
+      setSessions((old) => {
+        const updated = applyStatesToProjectSessions(
+          old,
+          pid,
+          effectiveFrame,
+          selectedSessionId.current || undefined,
+        );
+        return sameSessionList(old, updated) ? old : updated;
+      });
+    }
+    if (
+      selection.current.hostId === targetHostId &&
+      selectedSessionId.current
+    ) {
+      const sid = selectedSessionId.current;
+      const scope = JSON.stringify([targetHostId, sid]);
+      const knownSeq = foregroundCursors.current.get(scope) ?? 0;
+      const matchedPatch = effectiveFrame.patches.find((p) => p.id === sid);
+      const matchedUpsert = effectiveFrame.upserts.find(
+        (u) => u.session.id === sid,
+      );
+      const remoteSeq =
+        matchedPatch?.last_event_seq ?? matchedUpsert?.last_event_seq ?? 0;
+      const remoteActive =
+        matchedPatch?.status === "running" ||
+        matchedPatch?.status === "waiting" ||
+        matchedUpsert?.session.status === "running" ||
+        matchedUpsert?.session.status === "waiting" ||
+        matchedPatch?.agent_session_busy === true ||
+        matchedUpsert?.session.agent_session_busy === true;
+      if (hostHellos.current.get(targetHostId)?.event_stream === true) {
+        if (remoteSeq > knownSeq || remoteActive) {
+          focusedStreamHandlers.current
+            .get(scope)
+            ?.onStateHint(remoteSeq, remoteActive);
+        }
+      } else if (
+        remoteSeq > knownSeq ||
+        remoteActive ||
+        (!effectiveFrame.reset && (matchedPatch || matchedUpsert))
+      ) {
+        wakeSessionPoll(targetHostId, sid);
+      }
+    }
+    window.dispatchEvent(
+      new CustomEvent(HOST_SESSION_STATES_EVENT, {
+        detail: { hostId: targetHostId, frame: effectiveFrame },
+      }),
+    );
+  }
+  const applyHostStateFrameRef = useRef(applyHostStateFrame);
+  applyHostStateFrameRef.current = applyHostStateFrame;
+  useEffect(() => {
+    if (!native) return;
+    return subscribeHostEvents((payload) => {
+      const {
+        host_id: targetHostId,
+        server_id: payloadServerId,
+        event,
+      } = payload;
+      if (!liveHosts.current.has(targetHostId)) return;
+      const hello = hostHellos.current.get(targetHostId);
+      if (!hello || hello.server_id !== payloadServerId) return;
+      if (event.kind === "session_states") {
+        applyHostStateFrameRef.current(targetHostId, {
+          kind: "session_states",
+          server_id: event.server_id,
+          state_seq: event.state_seq,
+          runtime_seq: event.runtime_seq,
+          reset: event.reset,
+          patches: event.patches,
+          upserts: event.upserts,
+        });
+        return;
+      }
+      if (event.kind === "session_resync_required") {
+        if (!event.session_id) {
+          hostCompensationTriggers.current.get(targetHostId)?.({
+            forceReset: true,
+          });
+          if (
+            selection.current.hostId === targetHostId &&
+            selectedSessionId.current
+          ) {
+            focusedStreamHandlers.current
+              .get(JSON.stringify([targetHostId, selectedSessionId.current]))
+              ?.onResyncRequired();
+          }
+        } else {
+          focusedStreamHandlers.current
+            .get(JSON.stringify([targetHostId, event.session_id]))
+            ?.onResyncRequired();
+        }
+        return;
+      }
+      if (event.kind === "session_events") {
+        focusedStreamHandlers.current
+          .get(JSON.stringify([targetHostId, event.session_id]))
+          ?.onSessionEvents(event);
+      }
+    });
+  }, []);
   const [pinCache, setPinCache] = useState(readPinnedCache);
   const pendingSession = useRef<{
     hostId: string;
@@ -319,7 +785,232 @@ export function useWorkbench() {
     let disposed = false;
     const timers = new Map<string, ReturnType<typeof setTimeout>>();
     const targets: { id: string }[] = JSON.parse(pinnedHosts);
+    const eventStreamTargetIds: string[] = [];
     for (const target of targets) {
+      const hello = hostHellos.current.get(target.id);
+      if (hello?.event_stream === true) {
+        eventStreamTargetIds.push(target.id);
+        let syncInFlight = false;
+        let inFlightAfter: SessionSyncWatermark | null = null;
+        let queuedAfter: SessionSyncWatermark | null = null;
+        let subscribed = false;
+        const mergeQueuedAfter = (next: SessionSyncWatermark) => {
+          if (queuedAfter === null) {
+            queuedAfter = next;
+          } else {
+            queuedAfter = {
+              stateSeq: Math.min(queuedAfter.stateSeq, next.stateSeq),
+              runtimeSeq: Math.min(queuedAfter.runtimeSeq, next.runtimeSeq),
+            };
+          }
+        };
+        const resolveAfter = (
+          options?: HostCompensationOptions,
+        ): SessionSyncWatermark => {
+          if (options?.forceReset) {
+            return { stateSeq: 0, runtimeSeq: 0 };
+          }
+          const wm = hostSyncWatermarks.current.get(target.id);
+          const current: SessionSyncWatermark =
+            wm && wm.serverId === hello.server_id
+              ? { stateSeq: wm.stateSeq, runtimeSeq: wm.runtimeSeq }
+              : { stateSeq: 0, runtimeSeq: 0 };
+          let stateSeq =
+            options?.afterStateSeq !== undefined
+              ? Math.min(current.stateSeq, options.afterStateSeq)
+              : current.stateSeq;
+          let runtimeSeq =
+            options?.afterRuntimeSeq !== undefined
+              ? Math.min(current.runtimeSeq, options.afterRuntimeSeq)
+              : current.runtimeSeq;
+          if (inFlightAfter !== null) {
+            stateSeq = Math.min(inFlightAfter.stateSeq, stateSeq);
+            runtimeSeq = Math.min(inFlightAfter.runtimeSeq, runtimeSeq);
+          }
+          return { stateSeq, runtimeSeq };
+        };
+        const scheduleCompensation = (
+          delayMs?: number,
+          explicitAfter?: SessionSyncWatermark,
+        ) => {
+          if (disposed) return;
+          if (explicitAfter) {
+            mergeQueuedAfter(explicitAfter);
+          }
+          clearTimeout(timers.get(target.id));
+          const ms =
+            delayMs ??
+            (document.visibilityState === "hidden"
+              ? HOST_STATE_COMPENSATION_HIDDEN_MS
+              : HOST_STATE_COMPENSATION_VISIBLE_MS);
+          timers.set(
+            target.id,
+            setTimeout(() => void runCompensationSync(), ms),
+          );
+        };
+        const runCompensationSync = async (
+          explicitAfter?: SessionSyncWatermark,
+        ) => {
+          if (explicitAfter) {
+            mergeQueuedAfter(explicitAfter);
+          }
+          if (disposed || syncInFlight) return;
+          if (!subscribed) {
+            await subscribeHost();
+            return;
+          }
+          const after =
+            queuedAfter !== null
+              ? (() => {
+                  const next = queuedAfter;
+                  queuedAfter = null;
+                  return next;
+                })()
+              : resolveAfter();
+          syncInFlight = true;
+          inFlightAfter = after;
+          clearTimeout(timers.get(target.id));
+          let nextDelay: number | undefined;
+          let retryAfter: SessionSyncWatermark | undefined;
+          try {
+            const activeSid =
+              selection.current.hostId === target.id &&
+              selectedSessionId.current
+                ? selectedSessionId.current
+                : undefined;
+            const result = await request(target.id, {
+              method: "sync_session_states",
+              server_id: hello.server_id,
+              after_state_seq: after.stateSeq,
+              after_runtime_seq: after.runtimeSeq,
+              ...(activeSid ? { active_session_id: activeSid } : {}),
+            });
+            if (!disposed && result.kind === "session_states") {
+              applyHostStateFrameRef.current(target.id, result);
+            }
+          } catch (cause) {
+            if (!(cause instanceof HostConnectionError)) {
+              nextDelay = 10_000;
+              retryAfter = after;
+            }
+          } finally {
+            syncInFlight = false;
+            inFlightAfter = null;
+            const hadQueued = queuedAfter !== null;
+            if (retryAfter) {
+              mergeQueuedAfter(retryAfter);
+            }
+            if (!disposed && liveHosts.current.has(target.id)) {
+              if (hadQueued) {
+                scheduleCompensation(0);
+              } else {
+                scheduleCompensation(nextDelay);
+              }
+            }
+          }
+        };
+        const subscribeHost = async () => {
+          if (disposed || syncInFlight) return;
+          const wm = hostSyncWatermarks.current.get(target.id);
+          const sameServer = wm && wm.serverId === hello.server_id;
+          const after: SessionSyncWatermark = sameServer
+            ? { stateSeq: wm.stateSeq, runtimeSeq: wm.runtimeSeq }
+            : { stateSeq: 0, runtimeSeq: 0 };
+          syncInFlight = true;
+          inFlightAfter = after;
+          clearTimeout(timers.get(target.id));
+          try {
+            const result = await request(target.id, {
+              method: "subscribe_host",
+              server_id: sameServer ? wm.serverId : hello.server_id,
+              after_state_seq: after.stateSeq,
+              after_runtime_seq: after.runtimeSeq,
+            });
+            if (!disposed && result.kind === "session_states") {
+              subscribed = true;
+              applyHostStateFrameRef.current(target.id, result);
+            }
+          } catch (cause) {
+            if (!disposed && !(cause instanceof HostConnectionError)) {
+              timers.set(
+                target.id,
+                setTimeout(() => void subscribeHost(), 5000),
+              );
+            }
+          } finally {
+            syncInFlight = false;
+            inFlightAfter = null;
+            if (!disposed && subscribed && liveHosts.current.has(target.id)) {
+              if (queuedAfter !== null) {
+                scheduleCompensation(0);
+              } else {
+                scheduleCompensation();
+              }
+            }
+          }
+        };
+        hostCompensationTriggers.current.set(target.id, (options) => {
+          const after = resolveAfter(options);
+          if (syncInFlight) {
+            mergeQueuedAfter(after);
+            return;
+          }
+          void runCompensationSync(after);
+        });
+        void subscribeHost();
+        continue;
+      }
+      if (hello?.incremental_sync === true) {
+        let srvId = hello.server_id;
+        let stateSeq = 0;
+        let runtimeSeq = 0;
+        const syncStates = async () => {
+          if (disposed) return;
+          const activeSid =
+            selection.current.hostId === target.id && selectedSessionId.current
+              ? selectedSessionId.current
+              : undefined;
+          const waitMs =
+            stateSeq > 0 && hello.long_poll === true
+              ? document.visibilityState === "hidden"
+                ? 8000
+                : 4000
+              : undefined;
+          let nextDelay =
+            hello.long_poll === true
+              ? document.visibilityState === "hidden"
+                ? 1500
+                : 250
+              : 3000;
+          try {
+            const result = await request(target.id, {
+              method: "sync_session_states",
+              server_id: srvId,
+              after_state_seq: stateSeq,
+              after_runtime_seq: runtimeSeq,
+              ...(activeSid ? { active_session_id: activeSid } : {}),
+              ...(waitMs !== undefined ? { wait_ms: waitMs } : {}),
+            });
+            if (disposed) return;
+            if (result.kind === "session_states") {
+              srvId = result.server_id;
+              stateSeq = result.state_seq;
+              runtimeSeq = result.runtime_seq;
+              applyHostStateFrameRef.current(target.id, result);
+            }
+          } catch {
+            nextDelay = 5000;
+          }
+          if (!disposed) {
+            timers.set(
+              target.id,
+              setTimeout(() => void syncStates(), nextDelay),
+            );
+          }
+        };
+        void syncStates();
+        continue;
+      }
       const pollPins = async () => {
         try {
           const result = await request(target.id, {
@@ -343,9 +1034,29 @@ export function useWorkbench() {
       };
       void pollPins();
     }
+    const triggerAllCompensations = () => {
+      if (disposed) return;
+      for (const id of eventStreamTargetIds) {
+        hostCompensationTriggers.current.get(id)?.();
+      }
+    };
+    const onVisibility = () => {
+      if (document.visibilityState === "visible") triggerAllCompensations();
+    };
+    if (eventStreamTargetIds.length > 0) {
+      window.addEventListener("online", triggerAllCompensations);
+      document.addEventListener("visibilitychange", onVisibility);
+    }
     return () => {
       disposed = true;
       timers.forEach((timer) => clearTimeout(timer));
+      for (const id of eventStreamTargetIds) {
+        hostCompensationTriggers.current.delete(id);
+      }
+      if (eventStreamTargetIds.length > 0) {
+        window.removeEventListener("online", triggerAllCompensations);
+        document.removeEventListener("visibilitychange", onVisibility);
+      }
     };
   }, [pinnedHosts]);
   const [events, setEvents] = useState<Event[]>([]);
@@ -353,8 +1064,12 @@ export function useWorkbench() {
   const predictionVisibility = useRef(predictionVisible);
   predictionVisibility.current = predictionVisible;
   const predictionEpoch = useRef(0);
-  const predictionSources = useRef(new Map<string, PredictionSource>());
-  const predictionSends = useRef(new Map<string, PredictionSend>());
+  const predictionSources = useRef(
+    new BoundedMap<string, PredictionSource>(MAX_PREDICTION_SCOPES),
+  );
+  const predictionSends = useRef(
+    new BoundedMap<string, PredictionSend>(MAX_PREDICTION_SCOPES),
+  );
   const [prediction, setPrediction] = useState<{
     scope: string;
     sendScope: string;
@@ -416,8 +1131,12 @@ export function useWorkbench() {
   >({});
   // Native-open evidence is reserved for a live Agent process. Cursor Open
   // prepares only its Host actor; idle per-turn sessions have no native process.
-  const openedEvidence = useRef(new Map<string, string>());
-  const preparedEvidence = useRef(new Map<string, string>());
+  const openedEvidence = useRef(
+    new BoundedMap<string, string>(MAX_EVIDENCE_ENTRIES),
+  );
+  const preparedEvidence = useRef(
+    new BoundedMap<string, string>(MAX_EVIDENCE_ENTRIES),
+  );
   const currentRestoreVersions = useRef(restoreVersions);
   currentRestoreVersions.current = restoreVersions;
   const [modal, setModal] = useState<"project" | "settings" | "skills" | null>(
@@ -523,6 +1242,9 @@ export function useWorkbench() {
         invalidatePrediction();
         setError(failure.message);
         setConnected(false);
+      }
+      if (hostHellos.current.get(failure.hostId)?.event_stream === true) {
+        reconnectTriggers.current.get(failure.hostId)?.(false);
       }
     };
     window.addEventListener(
@@ -660,8 +1382,9 @@ export function useWorkbench() {
         if (disposed) return;
         const oldServer = seenServers.current.get(host.id);
         if (oldServer && oldServer !== r.server_id) {
-          historyCache.clearHost(host.id);
+          clearHostHistory(host.id);
           clearSubagentHostCache(host.id, r.server_id);
+          clearHostSessionMeta(host.id);
         }
         if (
           lostHosts.current.delete(host.id) ||
@@ -715,28 +1438,69 @@ export function useWorkbench() {
     if (!native) return;
     let disposed = false;
     const timers = new Map<string, ReturnType<typeof setTimeout>>();
+    const backoffs = new Map<string, number>();
     for (const target of hosts) {
+      const schedule = (delayMs: number) => {
+        if (disposed) return;
+        clearTimeout(timers.get(target.id));
+        timers.set(
+          target.id,
+          setTimeout(() => void recover(), delayMs),
+        );
+      };
       const recover = async () => {
         if (disposed) return;
+        const usesEventStream =
+          hostHellos.current.get(target.id)?.event_stream === true;
         if (
           !cachedHello(target) &&
-          !initializingHosts.current.has(JSON.stringify(target))
-        )
+          !initializingHosts.current.has(JSON.stringify(target)) &&
+          !passwordChallenges.current.some((c) => c.host.id === target.id)
+        ) {
           await refreshHost(target, false);
-        if (!disposed)
-          timers.set(
-            target.id,
-            setTimeout(() => void recover(), 5000),
-          );
+        }
+        if (disposed) return;
+        if (cachedHello(target)) {
+          backoffs.delete(target.id);
+          schedule(5000);
+        } else if (usesEventStream) {
+          const prev =
+            backoffs.get(target.id) ?? EVENT_STREAM_RECONNECT_INITIAL_MS;
+          const next = Math.min(prev * 2, EVENT_STREAM_RECONNECT_MAX_MS);
+          backoffs.set(target.id, next);
+          schedule(prev);
+        } else {
+          schedule(5000);
+        }
       };
-      timers.set(
-        target.id,
-        setTimeout(() => void recover(), 5000),
-      );
+      reconnectTriggers.current.set(target.id, (immediate) => {
+        if (disposed) return;
+        backoffs.set(target.id, EVENT_STREAM_RECONNECT_INITIAL_MS);
+        schedule(immediate ? 0 : EVENT_STREAM_RECONNECT_INITIAL_MS);
+      });
+      schedule(5000);
     }
+    const onNetworkWake = () => {
+      if (disposed) return;
+      for (const target of hosts) {
+        if (!cachedHello(target)) {
+          reconnectTriggers.current.get(target.id)?.(true);
+        }
+      }
+    };
+    const onVisibilityWake = () => {
+      if (document.visibilityState === "visible") onNetworkWake();
+    };
+    window.addEventListener("online", onNetworkWake);
+    document.addEventListener("visibilitychange", onVisibilityWake);
     return () => {
       disposed = true;
+      window.removeEventListener("online", onNetworkWake);
+      document.removeEventListener("visibilitychange", onVisibilityWake);
       timers.forEach((timer) => clearTimeout(timer));
+      for (const target of hosts) {
+        reconnectTriggers.current.delete(target.id);
+      }
     };
   }, [hosts]);
   useEffect(() => {
@@ -785,7 +1549,11 @@ export function useWorkbench() {
         if (!disposed && !(e instanceof HostConnectionError))
           setError(message(e));
       }
-      if (!disposed) timer = setTimeout(() => void refresh(), 5000);
+      if (
+        !disposed &&
+        hostHellos.current.get(hostId)?.incremental_sync !== true
+      )
+        timer = setTimeout(() => void refresh(), 5000);
     };
     void refresh();
     return () => {
@@ -796,22 +1564,41 @@ export function useWorkbench() {
   useEffect(() => {
     if (!sessionId || !connected) return;
     let disposed = false;
-    let timer: ReturnType<typeof setTimeout>;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let graceTimer: ReturnType<typeof setTimeout> | undefined;
+    let pendingGraceSeq = 0;
     const scope = JSON.stringify([hostId, sessionId]);
     const cached = historyCache.get(scope);
+    const cachedHasEarlier = historyCache.hasEarlier(scope);
+    const cachedBefore = historyCache.before(scope);
     let cursor = cached?.at(-1)?.seq ?? 0;
+    foregroundCursors.current.set(scope, cursor);
+    let lastSessionRev: string | undefined;
+    let lastPredictionKey: string | undefined;
+    let lastObservedSession: Session | undefined;
+    let lastObservedActive = false;
+    let markingRead = false;
     let replaying = cached === undefined;
     let replay: Event[] = [];
+    activeEventsRef.current = { scope, events: cached ?? [] };
+    activeEarlierRef.current = cached
+      ? { scope, hasEarlier: cachedHasEarlier, before: cachedBefore }
+      : null;
     setPrediction(null);
     setHistoryReadyScope(cached ? scope : null);
     setEvents(cached ?? []);
-    setHasEarlierHistory(historyCache.hasEarlier(scope));
+    setHasEarlierHistory(cachedHasEarlier);
     setEarlierHistoryLoading(false);
-    const windowed = cachedHello(host)?.history_window === true;
+    const activeHostHello = cachedHello(host) ?? hostHellos.current.get(hostId);
+    const windowed = activeHostHello?.history_window === true;
+    const useEventStream = activeHostHello?.event_stream === true;
     let initialWindow = replaying && windowed;
     let before: number | null = null;
     let idlePolls = 0;
     let inFlight = false;
+    let catchingUp = false;
+    let deferredPushSeq = 0;
+    let deferredPushDirty = false;
     const connectionVersion = hostConnectionVersions[hostId] ?? 0;
     const sourceServer = hostHellos.current.get(hostId)?.server_id;
     const predictionScope = JSON.stringify([
@@ -861,6 +1648,13 @@ export function useWorkbench() {
       if (observed !== previous)
         setPrediction((old) => (old?.scope === predictionScope ? null : old));
       if (epoch !== predictionEpoch.current) return;
+      if (
+        frame.kind === "events" &&
+        frame.prediction_unchanged === true &&
+        frame.events.length === 0
+      ) {
+        return;
+      }
       const afterSend = predictionAfterSend(
         predictionSends.current.get(predictionSendScope),
         frame.events,
@@ -909,14 +1703,224 @@ export function useWorkbench() {
         value: { ...value, kind: "composer_prediction", session_id: sessionId },
       });
     }
+    function clearGraceTimer() {
+      clearTimeout(graceTimer);
+      graceTimer = undefined;
+      pendingGraceSeq = 0;
+    }
+    function scheduleGraceCompensation(delayMs = FOCUSED_PUSH_GRACE_MS) {
+      if (disposed || graceTimer !== undefined) return;
+      graceTimer = setTimeout(() => {
+        graceTimer = undefined;
+        pendingGraceSeq = 0;
+        if (!disposed) void poll();
+      }, delayMs);
+    }
+    function scheduleActiveCompensation(
+      delayMs = FOCUSED_EVENTS_COMPENSATION_MS,
+    ) {
+      clearTimeout(timer);
+      timer = undefined;
+      if (disposed) return;
+      timer = setTimeout(() => {
+        timer = undefined;
+        if (!disposed) void poll();
+      }, delayMs);
+    }
+    async function maybeAcknowledgeRead(
+      currentSession: Session,
+      hasMore: boolean,
+    ): Promise<Session> {
+      if (
+        !markingRead &&
+        currentSession.unread &&
+        !hasMore &&
+        !["running", "waiting"].includes(currentSession.status) &&
+        document.visibilityState === "visible" &&
+        document.hasFocus() &&
+        foregroundPage.current !== "skills"
+      ) {
+        markingRead = true;
+        try {
+          const read = await request(hostId, {
+            method: "mark_session_unread",
+            session_id: sessionId,
+            unread: false,
+          });
+          if (!disposed && read.kind === "session") return read.session;
+        } catch {
+          // Retry ordinary acknowledgement errors; transport failures notify the host owner.
+        } finally {
+          markingRead = false;
+        }
+      }
+      return currentSession;
+    }
+    function recordKnownMeta(currentSession: Session, seq: number) {
+      const prev = knownSessionMeta.current.get(scope);
+      knownSessionMeta.current.set(scope, {
+        lastEventSeq: Math.max(prev?.lastEventSeq ?? 0, seq),
+        active: isSessionStatusActive(currentSession),
+        unread: currentSession.unread,
+      });
+    }
+    async function applyEventsFrame(
+      r: Extract<Response, { kind: "events" }>,
+      epoch: number,
+      fromPush: boolean,
+      usePollSync: boolean,
+      activeHello: Extract<Response, { kind: "hello" }> | undefined,
+    ) {
+      if (!currentPredictionFrame(r)) return;
+      consumePrediction(r, epoch);
+      cursor = Math.max(cursor, r.events.at(-1)?.seq ?? cursor);
+      foregroundCursors.current.set(scope, cursor);
+      lastSyncedConnectionVersions.current.set(scope, connectionVersion);
+      if (r.session_rev) lastSessionRev = r.session_rev;
+      if (!r.prediction_unchanged) {
+        lastPredictionKey = r.composer_prediction
+          ? `${r.composer_prediction.status}:${r.composer_prediction.source_request_id ?? ""}:${r.composer_prediction.generation_id ?? ""}`
+          : undefined;
+      }
+      if (replaying) {
+        replay = appendEvents(replay, r.events);
+        if (!r.has_more) {
+          activeEventsRef.current = { scope, events: replay };
+          activeEarlierRef.current = {
+            scope,
+            hasEarlier: false,
+            before: null,
+          };
+          historyCache.set(scope, replay);
+          setEvents(replay);
+          setHasEarlierHistory(false);
+          replay = [];
+          replaying = false;
+          setHistoryReadyScope(scope);
+        }
+      } else if (r.events.length > 0) {
+        const baseEvents =
+          activeEventsRef.current.scope === scope
+            ? activeEventsRef.current.events
+            : (historyCache.get(scope) ?? []);
+        const updated = appendEvents(baseEvents, r.events);
+        const earlier =
+          activeEarlierRef.current?.scope === scope
+            ? activeEarlierRef.current
+            : {
+                hasEarlier: historyCache.hasEarlier(scope),
+                before: historyCache.before(scope),
+              };
+        activeEventsRef.current = { scope, events: updated };
+        activeEarlierRef.current = {
+          scope,
+          hasEarlier: earlier.hasEarlier,
+          before: earlier.before,
+        };
+        historyCache.set(scope, updated, earlier.hasEarlier, earlier.before);
+        const incoming = r.events;
+        setEvents((previous) => {
+          const current =
+            previous.length === 0 || previous[0].session_id === sessionId
+              ? previous
+              : [];
+          return appendEvents(current, incoming);
+        });
+      }
+      if (fromPush && cursor >= pendingGraceSeq) {
+        clearGraceTimer();
+      }
+      // Publish incoming pushed state immediately before acknowledging read so
+      // streaming output renders with zero extra round-trip latency.
+      if (fromPush) {
+        lastObservedSession = r.session;
+        recordKnownMeta(r.session, cursor);
+        setSessions((previous) => replaceSessionIfChanged(previous, r.session));
+      }
+      const nextSession = await maybeAcknowledgeRead(r.session, r.has_more);
+      if (disposed) return;
+      lastObservedSession = nextSession;
+      recordKnownMeta(nextSession, cursor);
+      setSessions((previous) => replaceSessionIfChanged(previous, nextSession));
+      const predictionPending =
+        r.composer_prediction?.status === "pending" ||
+        (r.prediction_unchanged === true &&
+          (lastPredictionKey?.startsWith("pending:") ?? false));
+      const sessionActive =
+        nextSession.status === "running" ||
+        nextSession.status === "waiting" ||
+        !!nextSession.agent_session_busy ||
+        predictionPending ||
+        sending.current;
+      lastObservedActive = sessionActive;
+      if (useEventStream) {
+        if (r.has_more) {
+          if (fromPush) {
+            scheduleGraceCompensation(FOCUSED_PUSH_GRACE_MS);
+          } else {
+            catchingUp = true;
+            idlePolls = 0;
+            clearTimeout(timer);
+            timer = setTimeout(() => void poll(), 0);
+          }
+        } else {
+          if (!fromPush) {
+            catchingUp = false;
+            queueFocusSession(hostId, sessionId, cursor);
+          }
+          if (sessionActive) {
+            idlePolls = 0;
+            scheduleActiveCompensation(FOCUSED_EVENTS_COMPENSATION_MS);
+          } else {
+            clearTimeout(timer);
+            timer = undefined;
+          }
+        }
+        return;
+      }
+      if (r.has_more) {
+        idlePolls = 0;
+        timer = setTimeout(() => void poll(), 0);
+      } else if (sessionActive || r.events.length > 0) {
+        idlePolls = 0;
+        timer = setTimeout(
+          () => void poll(),
+          usePollSync && activeHello?.long_poll === true ? 80 : LIVE_POLL_MS,
+        );
+      } else {
+        idlePolls += 1;
+        if (usePollSync && idlePolls >= 2) {
+          // Settled inactive foreground conversation: `SyncSessionStates` keeps
+          // `active_session_id` alive and wakes `poll` via `SESSION_POLL_WAKE_EVENT`
+          // whenever `last_event_seq` or `status` advances.
+        } else {
+          // Keep 650ms responsiveness right after turn settlement for async
+          // title/prediction updates, then back off while completely idle.
+          const hidden = document.visibilityState === "hidden";
+          const delay =
+            idlePolls <= 6 && !hidden
+              ? LIVE_POLL_MS
+              : Math.min(
+                  LIVE_POLL_MS * 2 ** Math.min(Math.max(0, idlePolls - 6), 3),
+                  hidden ? 10_000 : 5000,
+                );
+          timer = setTimeout(() => void poll(), delay);
+        }
+      }
+    }
     const poll = async () => {
       if (inFlight || disposed) return;
       inFlight = true;
+      deferredPushDirty = false;
       clearTimeout(timer);
+      timer = undefined;
       try {
         // Capture before transport starts: Send may finish while this frame is in flight.
         const epoch = predictionEpoch.current;
         const livePredictionFrame = !initialWindow || before === null;
+        const activeHello = hostHellos.current.get(hostId);
+        const usePollSync =
+          !initialWindow && activeHello?.incremental_sync === true;
         const r = await request(
           hostId,
           initialWindow
@@ -925,11 +1929,30 @@ export function useWorkbench() {
                 session_id: sessionId,
                 before,
               }
-            : {
-                method: "poll",
-                session_id: sessionId,
-                after: cursor,
-              },
+            : usePollSync
+              ? {
+                  method: "poll_sync",
+                  session_id: sessionId,
+                  after: cursor,
+                  ...(lastSessionRev
+                    ? { ack_session_rev: lastSessionRev }
+                    : {}),
+                  ...(lastPredictionKey
+                    ? { ack_prediction_id: lastPredictionKey }
+                    : {}),
+                  ...(!useEventStream &&
+                  !replaying &&
+                  activeHello?.long_poll === true &&
+                  idlePolls === 0 &&
+                  document.visibilityState === "visible"
+                    ? { wait_ms: 2500 }
+                    : {}),
+                }
+              : {
+                  method: "poll",
+                  session_id: sessionId,
+                  after: cursor,
+                },
         );
         if (disposed) return;
         if (
@@ -952,98 +1975,63 @@ export function useWorkbench() {
             timer = setTimeout(() => void poll(), 0);
             return;
           }
-          cursor = replay.at(-1)?.seq ?? 0;
+          cursor = Math.max(cursor, replay.at(-1)?.seq ?? 0);
+          foregroundCursors.current.set(scope, cursor);
+          lastSyncedConnectionVersions.current.set(scope, connectionVersion);
+          if (r.composer_prediction) {
+            lastPredictionKey = `${r.composer_prediction.status}:${r.composer_prediction.source_request_id ?? ""}:${r.composer_prediction.generation_id ?? ""}`;
+          } else {
+            lastPredictionKey = undefined;
+          }
+          activeEventsRef.current = { scope, events: replay };
+          activeEarlierRef.current = {
+            scope,
+            hasEarlier: r.has_more,
+            before: r.before,
+          };
           historyCache.set(scope, replay, r.has_more, r.before);
           setEvents(replay);
           setHasEarlierHistory(r.has_more);
           setHistoryReadyScope(scope);
+          let nextSession = r.session;
+          if (useEventStream) {
+            setSessions((previous) =>
+              replaceSessionIfChanged(previous, nextSession),
+            );
+            nextSession = await maybeAcknowledgeRead(nextSession, false);
+            if (disposed) return;
+          }
+          lastObservedSession = nextSession;
+          recordKnownMeta(nextSession, cursor);
           setSessions((previous) =>
-            replaceSessionIfChanged(previous, r.session),
+            replaceSessionIfChanged(previous, nextSession),
           );
           replay = [];
           initialWindow = false;
           replaying = false;
+          catchingUp = false;
           idlePolls = 0;
-          timer = setTimeout(() => void poll(), LIVE_POLL_MS);
+          if (useEventStream) {
+            queueFocusSession(hostId, sessionId, cursor);
+            const predictionPending =
+              r.composer_prediction?.status === "pending";
+            const sessionActive =
+              nextSession.status === "running" ||
+              nextSession.status === "waiting" ||
+              !!nextSession.agent_session_busy ||
+              predictionPending ||
+              sending.current;
+            lastObservedActive = sessionActive;
+            if (sessionActive) {
+              scheduleActiveCompensation(FOCUSED_EVENTS_COMPENSATION_MS);
+            }
+          } else {
+            timer = setTimeout(() => void poll(), LIVE_POLL_MS);
+          }
           return;
         }
         if (r.kind === "events") {
-          consumePrediction(r, epoch);
-          cursor = r.events.at(-1)?.seq ?? cursor;
-          if (replaying) {
-            replay = appendEvents(replay, r.events);
-            if (!r.has_more) {
-              setEvents(replay);
-              historyCache.set(scope, replay);
-              replay = [];
-              replaying = false;
-              setHistoryReadyScope(scope);
-            }
-          } else if (r.events.length > 0) {
-            setEvents((previous) => {
-              const updated = appendEvents(previous, r.events);
-              historyCache.set(
-                scope,
-                updated,
-                historyCache.hasEarlier(scope),
-                historyCache.before(scope),
-              );
-              return updated;
-            });
-          }
-          if (
-            r.session.unread &&
-            !r.has_more &&
-            !["running", "waiting"].includes(r.session.status) &&
-            document.visibilityState === "visible" &&
-            document.hasFocus() &&
-            foregroundPage.current !== "skills"
-          ) {
-            try {
-              const read = await request(hostId, {
-                method: "mark_session_unread",
-                session_id: sessionId,
-                unread: false,
-              });
-              if (disposed) return;
-              if (read.kind === "session") r.session = read.session;
-            } catch {
-              // Retry ordinary acknowledgement errors; transport failures notify the host owner.
-            }
-          }
-          if (disposed) return;
-          setSessions((previous) =>
-            replaceSessionIfChanged(previous, r.session),
-          );
-          if (r.has_more) {
-            idlePolls = 0;
-            timer = setTimeout(() => void poll(), 0);
-          } else {
-            const sessionActive =
-              r.session.status === "running" ||
-              r.session.status === "waiting" ||
-              !!r.session.agent_session_busy ||
-              r.composer_prediction?.status === "pending" ||
-              sending.current;
-            if (sessionActive || r.events.length > 0) {
-              idlePolls = 0;
-              timer = setTimeout(() => void poll(), LIVE_POLL_MS);
-            } else {
-              idlePolls += 1;
-              // Keep 650ms responsiveness right after turn settlement for async
-              // title/prediction updates, then back off while completely idle.
-              const hidden = document.visibilityState === "hidden";
-              const delay =
-                idlePolls <= 6 && !hidden
-                  ? LIVE_POLL_MS
-                  : Math.min(
-                      LIVE_POLL_MS *
-                        2 ** Math.min(Math.max(0, idlePolls - 6), 3),
-                      hidden ? 10_000 : 5000,
-                    );
-              timer = setTimeout(() => void poll(), delay);
-            }
-          }
+          await applyEventsFrame(r, epoch, false, usePollSync, activeHello);
         }
       } catch (e) {
         if (!disposed && !(e instanceof HostConnectionError)) {
@@ -1052,29 +2040,125 @@ export function useWorkbench() {
         }
       } finally {
         inFlight = false;
-        if (wakePending && !disposed) {
+        const needsPushFollowUp =
+          !replaying &&
+          !catchingUp &&
+          (deferredPushSeq > cursor || deferredPushDirty);
+        if ((wakePending || needsPushFollowUp) && !disposed) {
           wakePending = false;
+          deferredPushSeq = 0;
+          deferredPushDirty = false;
           clearTimeout(timer);
+          timer = undefined;
           idlePolls = 0;
           void poll();
+        } else if (!catchingUp) {
+          deferredPushSeq = 0;
+          deferredPushDirty = false;
         }
       }
     };
     let wakePending = false;
     const wake = () => {
       if (disposed) return;
+      if (useEventStream) {
+        if (!replaying) {
+          scheduleGraceCompensation(FOCUSED_PUSH_GRACE_MS);
+        }
+        return;
+      }
       if (idlePolls === 0 && !inFlight) return;
       idlePolls = 0;
       clearTimeout(timer);
+      timer = undefined;
       if (inFlight) {
         wakePending = true;
         return;
       }
       void poll();
     };
+    if (useEventStream) {
+      focusedStreamHandlers.current.set(scope, {
+        onSessionEvents: (pushed) => {
+          if (disposed || replaying) return;
+          if (catchingUp || inFlight) {
+            // Never let a newer live push advance `cursor` past an unfetched
+            // catch-up gap; let sequential `poll()` drain all missing pages first.
+            const pushedMaxSeq = pushed.events.at(-1)?.seq ?? 0;
+            if (pushedMaxSeq > cursor) {
+              deferredPushSeq = Math.max(deferredPushSeq, pushedMaxSeq);
+            } else {
+              deferredPushDirty = true;
+            }
+            if (!inFlight && timer === undefined) {
+              void poll();
+            }
+            return;
+          }
+          void applyEventsFrame(
+            {
+              kind: "events",
+              session: pushed.session,
+              events: pushed.events,
+              has_more: pushed.has_more,
+              composer_prediction: pushed.composer_prediction,
+            },
+            predictionEpoch.current,
+            true,
+            true,
+            hostHellos.current.get(hostId),
+          );
+        },
+        onStateHint: (remoteSeq, remoteActive) => {
+          if (disposed || replaying) return;
+          if (remoteSeq > cursor) {
+            if (catchingUp || inFlight) {
+              deferredPushSeq = Math.max(deferredPushSeq, remoteSeq);
+              return;
+            }
+            pendingGraceSeq = Math.max(pendingGraceSeq, remoteSeq);
+            scheduleGraceCompensation(FOCUSED_PUSH_GRACE_MS);
+          } else if (remoteActive && !catchingUp && timer === undefined) {
+            scheduleActiveCompensation(FOCUSED_EVENTS_COMPENSATION_MS);
+          }
+        },
+        onResyncRequired: () => {
+          if (disposed) return;
+          clearGraceTimer();
+          catchingUp = true;
+          if (inFlight) {
+            wakePending = true;
+          } else {
+            void poll();
+          }
+        },
+      });
+    }
     const onVisibilityChange = () => {
-      if (document.visibilityState === "visible" && idlePolls > 6) {
+      if (document.visibilityState !== "visible") return;
+      if (useEventStream) {
+        if (!replaying && (lastObservedActive || lastObservedSession?.unread)) {
+          void poll();
+        }
+      } else if (idlePolls > 6) {
         wake();
+      }
+    };
+    const onWindowFocus = () => {
+      if (!useEventStream || disposed || replaying) return;
+      if (lastObservedSession?.unread && !lastObservedActive) {
+        void maybeAcknowledgeRead(lastObservedSession, false).then((next) => {
+          if (!disposed && next !== lastObservedSession) {
+            lastObservedSession = next;
+            recordKnownMeta(next, cursor);
+            setSessions((previous) => replaceSessionIfChanged(previous, next));
+          }
+        });
+      }
+    };
+    const onOnline = () => {
+      if (useEventStream && !disposed && !replaying) {
+        void poll();
       }
     };
     const onSessionActivity = (event: globalThis.Event) => {
@@ -1087,12 +2171,42 @@ export function useWorkbench() {
     };
     document.addEventListener("visibilitychange", onVisibilityChange);
     window.addEventListener(SESSION_POLL_WAKE_EVENT, onSessionActivity);
-    void poll();
+    if (useEventStream) {
+      window.addEventListener("focus", onWindowFocus);
+      window.addEventListener("online", onOnline);
+    }
+    const meta = knownSessionMeta.current.get(scope);
+    const reconnected =
+      lastSyncedConnectionVersions.current.get(scope) !== connectionVersion;
+    const canSkipInitialContentRpc =
+      useEventStream &&
+      cached !== undefined &&
+      !reconnected &&
+      meta !== undefined &&
+      meta.lastEventSeq !== undefined &&
+      cursor >= meta.lastEventSeq &&
+      !meta.active &&
+      !meta.unread &&
+      !sending.current;
+    if (canSkipInitialContentRpc) {
+      queueFocusSession(hostId, sessionId, cursor);
+    } else {
+      catchingUp = true;
+      void poll();
+    }
     return () => {
       disposed = true;
+      focusedStreamHandlers.current.delete(scope);
+      foregroundCursors.current.delete(scope);
       clearTimeout(timer);
+      clearGraceTimer();
       document.removeEventListener("visibilitychange", onVisibilityChange);
       window.removeEventListener(SESSION_POLL_WAKE_EVENT, onSessionActivity);
+      if (useEventStream) {
+        window.removeEventListener("focus", onWindowFocus);
+        window.removeEventListener("online", onOnline);
+        queueFocusSession(hostId, null, null);
+      }
     };
   }, [sessionId, projectId, hostId, connected, hostConnectionVersions[hostId]]);
   useEffect(() => {
@@ -1333,6 +2447,8 @@ export function useWorkbench() {
         draft.current = true;
         setDraftWorkspaceId(crypto.randomUUID());
         resetConversationView();
+        activeEventsRef.current = { scope: "", events: [] };
+        activeEarlierRef.current = null;
         setSessionId("");
         setEvents([]);
       }
@@ -1366,7 +2482,11 @@ export function useWorkbench() {
       return;
     }
     selectProject(target.hostId, target.project_id);
-    if (draft.current) setDraftWorkspaceId(crypto.randomUUID());
+    if (draft.current) {
+      if (workspaceId.startsWith("draft:") && workspace.tabs.length === 0)
+        removeWorkspace(workspaceId);
+      setDraftWorkspaceId(crypto.randomUUID());
+    }
     draft.current = false;
     if (target.id !== currentSessionId) resetConversationView();
     pendingSession.current = {
@@ -1386,7 +2506,13 @@ export function useWorkbench() {
     selectedSessionId.current = target.id;
     const scope = JSON.stringify([target.hostId, target.id]);
     const cached = historyCache.get(scope);
-    setHasEarlierHistory(historyCache.hasEarlier(scope));
+    const cachedHasEarlier = historyCache.hasEarlier(scope);
+    const cachedBefore = historyCache.before(scope);
+    activeEventsRef.current = { scope, events: cached ?? [] };
+    activeEarlierRef.current = cached
+      ? { scope, hasEarlier: cachedHasEarlier, before: cachedBefore }
+      : null;
+    setHasEarlierHistory(cachedHasEarlier);
     setEarlierHistoryLoading(false);
     setHistoryReadyScope(cached ? scope : null);
     setEvents(cached ?? []);
@@ -1433,8 +2559,20 @@ export function useWorkbench() {
     const targetHost = hostId,
       targetSession = sessionId;
     const scope = JSON.stringify([targetHost, targetSession]);
-    const cached = historyCache.get(scope);
-    const initialBefore = historyCache.before(scope);
+    const activeMeta =
+      activeEarlierRef.current?.scope === scope
+        ? activeEarlierRef.current
+        : null;
+    const seedEvents =
+      activeEventsRef.current.scope === scope
+        ? activeEventsRef.current.events
+        : historyCache.get(scope);
+    const hasEarlier = activeMeta
+      ? activeMeta.hasEarlier
+      : historyCache.hasEarlier(scope);
+    const initialBefore = activeMeta
+      ? activeMeta.before
+      : historyCache.before(scope);
     const server = hostHellos.current.get(targetHost)?.server_id;
     const connectionVersion = connectionVersions.current.get(targetHost);
     const sendScope = JSON.stringify([
@@ -1444,21 +2582,23 @@ export function useWorkbench() {
       server,
     ]);
     if (
-      !cached ||
+      !seedEvents ||
       !initialBefore ||
-      !historyCache.hasEarlier(scope) ||
+      !hasEarlier ||
       earlierLoads.current.has(scope)
     )
       return;
     earlierLoads.current.add(scope);
     setEarlierHistoryLoading(true);
+    let fetchedEarlier: Event[] = [];
+    let hasMore = true;
+    let reads = 0;
+    let fenced = false;
     try {
       let currentBefore: number | null = initialBefore;
-      let hasMore = true;
       let addedTurns = 0;
-      let reads = 0;
       const maxReads = minTurns > 1 ? Math.min(12, minTurns * 3) : 1;
-      let working = historyCache.get(scope) ?? cached;
+      let working = seedEvents;
       while (
         hasMore &&
         currentBefore !== null &&
@@ -1470,20 +2610,22 @@ export function useWorkbench() {
           session_id: targetSession,
           before: currentBefore,
         });
-        reads++;
         if (
           hostHellos.current.get(targetHost)?.server_id !== server ||
           connectionVersions.current.get(targetHost) !== connectionVersion ||
           currentHostConnectionVersions.current[targetHost] !==
             connectionVersion
-        )
+        ) {
+          fenced = true;
           return;
+        }
         if (r.kind !== "history") throw new Error("无法读取之前的对话记录");
         if (
           r.has_more &&
           (!r.events.length || r.before === null || r.before >= currentBefore)
         )
           throw new Error("对话分页未前进，请重试");
+        reads++;
         // Valid facts belong to the captured durable scope even after navigation.
         // Only the transcript publication below depends on the selected page.
         if (
@@ -1494,17 +2636,26 @@ export function useWorkbench() {
         addedTurns += r.events.filter(
           (event) => event.event.kind === "user",
         ).length;
-        working = appendEvents(r.events, historyCache.get(scope) ?? working);
+        fetchedEarlier = appendEvents(r.events, fetchedEarlier);
+        const latestBase =
+          activeEventsRef.current.scope === scope
+            ? activeEventsRef.current.events
+            : (historyCache.get(scope) ?? working);
+        working = appendEvents(r.events, latestBase);
         hasMore = r.has_more;
         currentBefore = r.before;
         historyCache.set(scope, working, hasMore, currentBefore);
-      }
-      if (
-        selection.current.hostId === targetHost &&
-        selectedSessionId.current === targetSession
-      ) {
-        setEvents(working);
-        setHasEarlierHistory(hasMore);
+        if (
+          selection.current.hostId === targetHost &&
+          selectedSessionId.current === targetSession
+        ) {
+          activeEventsRef.current = { scope, events: working };
+          activeEarlierRef.current = {
+            scope,
+            hasEarlier: hasMore,
+            before: currentBefore,
+          };
+        }
       }
     } catch (e) {
       if (
@@ -1515,6 +2666,28 @@ export function useWorkbench() {
         setError(message(e));
     } finally {
       earlierLoads.current.delete(scope);
+      if (
+        !fenced &&
+        reads > 0 &&
+        hostHellos.current.get(targetHost)?.server_id === server &&
+        connectionVersions.current.get(targetHost) === connectionVersion &&
+        currentHostConnectionVersions.current[targetHost] ===
+          connectionVersion &&
+        selection.current.hostId === targetHost &&
+        selectedSessionId.current === targetSession
+      ) {
+        if (fetchedEarlier.length > 0) {
+          const batch = fetchedEarlier;
+          setEvents((previous) => {
+            const current =
+              previous.length === 0 || previous[0].session_id === targetSession
+                ? previous
+                : [];
+            return appendEvents(batch, current);
+          });
+        }
+        setHasEarlierHistory(hasMore);
+      }
       if (
         selection.current.hostId === targetHost &&
         selectedSessionId.current === targetSession
@@ -1533,8 +2706,12 @@ export function useWorkbench() {
     setStandaloneSideChat(null);
     pendingSession.current = null;
     draft.current = true;
+    if (workspaceId.startsWith("draft:") && workspace.tabs.length === 0)
+      removeWorkspace(workspaceId);
     setDraftWorkspaceId(crypto.randomUUID());
     selectedSessionId.current = "";
+    activeEventsRef.current = { scope: "", events: [] };
+    activeEarlierRef.current = null;
     setSessionId("");
     setEvents([]);
     setError("");
@@ -1557,6 +2734,8 @@ export function useWorkbench() {
     pendingSession.current = null;
     draft.current = true;
     selectedSessionId.current = "";
+    activeEventsRef.current = { scope: "", events: [] };
+    activeEarlierRef.current = null;
     setSessionId("");
     setSessions([]);
     setEvents([]);
@@ -1586,9 +2765,15 @@ export function useWorkbench() {
         ]);
         if (navigationRevision.current === revision) {
           copyWorkspace(workspaceId, workspaceKey(r.session.id));
+          if (workspaceId.startsWith("draft:")) removeWorkspace(workspaceId);
           setDraftWorkspaceId(crypto.randomUUID());
           draft.current = false;
           selectedSessionId.current = r.session.id;
+          activeEventsRef.current = {
+            scope: JSON.stringify([hostId, r.session.id]),
+            events: [],
+          };
+          activeEarlierRef.current = null;
           setSessionId(r.session.id);
           setEvents([]);
         }
@@ -1845,7 +3030,11 @@ export function useWorkbench() {
     seenServers.current.delete(id);
     lostHosts.current.delete(id);
     refreshedHosts.current.delete(id);
-    historyCache.clearHost(id);
+    hostSyncWatermarks.current.delete(id);
+    hostCrossedWatermarks.current.delete(id);
+    focusQueues.current.delete(id);
+    clearHostSessionMeta(id);
+    clearHostHistory(id);
     clearSubagentHostCache(id);
     setHosts(updated);
     setHostErrors((old) => {
@@ -1877,6 +3066,8 @@ export function useWorkbench() {
     const current = selection.current;
     if (id === current.projectId && targetHostId === current.hostId) return;
     draft.current = false;
+    if (workspaceId.startsWith("draft:") && workspace.tabs.length === 0)
+      removeWorkspace(workspaceId);
     setDraftWorkspaceId(crypto.randomUUID());
     resetConversationView();
     if (targetHostId !== current.hostId) {
@@ -1884,6 +3075,8 @@ export function useWorkbench() {
     }
     selection.current = { hostId: targetHostId, projectId: id };
     selectedSessionId.current = "";
+    activeEventsRef.current = { scope: "", events: [] };
+    activeEarlierRef.current = null;
     setError("");
     setProjectId(id);
     setSessions([]);
@@ -2123,7 +3316,10 @@ export function useWorkbench() {
         authoritative,
       );
       if (retired === current) return;
-      const remaining = new Map(predictionSends.current);
+      const remaining = new BoundedMap(
+        MAX_PREDICTION_SCOPES,
+        predictionSends.current,
+      );
       if (retired) remaining.set(scope, retired);
       else remaining.delete(scope);
       predictionSends.current = remaining;
@@ -2282,6 +3478,10 @@ export function useWorkbench() {
     selectProject,
     resize,
     setRetry,
+    supportsIncrementalSync: (id: string) =>
+      hostHellos.current.get(id)?.incremental_sync === true,
+    supportsEventStream: (id: string) =>
+      hostHellos.current.get(id)?.event_stream === true,
   };
 }
 export type Workbench = ReturnType<typeof useWorkbench>;
