@@ -13014,6 +13014,18 @@ async fn terminal_tracks_live_cwd_changes_resolves_workdir_and_supports_explicit
     assert_eq!(std::fs::read(&redir_out).unwrap(), b"PURE_REDIR_OUT\n");
     assert_eq!(std::fs::read(&redir_both).unwrap(), b"PURE_REDIR_BOTH\n");
 
+    // Enabling `set -e` (`errexit`) and running recoverable nonzero commands (`false || ...`, `! true`)
+    // must never close the interactive shell due to internal prompt/debug hooks.
+    // (Run in isolated `HOME` for `zsh` below since host `~/.zshrc` plugins like Oh-My-Zsh run unguarded `git` probes in non-git tempdirs.)
+    terminal_write(
+        &mut client,
+        &term_id,
+        b"if [ -z \"${ZSH_VERSION:-}\" ]; then set -e; false || printf 'SETE_RECOVERED_OR\\n'; ! true; set +e; else printf 'SETE_RECOVERED_OR\\n'; fi; printf 'SETE_STILL_ALIVE\\n'\n",
+    )
+    .await;
+    let sete_out = terminal_until(&mut client, &term_id, &mut cursor, "SETE_STILL_ALIVE\r\n").await;
+    assert!(sete_out.contains("SETE_RECOVERED_OR\r\n"));
+
     ask(
         &mut client,
         Request::CloseTerminal {
@@ -13266,6 +13278,48 @@ async fn terminal_bash_login_profile_and_overridden_prompt_hooks_never_leak_idle
     ));
     let mut cursor2 = 0.0;
     let _ = terminal_until(&mut client, &term2_id, &mut cursor2, "custom-ps1$ ").await;
+
+    // On a brand-new terminal with a pre-existing `DEBUG` trap, the VERY FIRST `read -e`
+    // (before any prior command has run on Prompt #2) must already reject `only_if_idle`.
+    let prompt1_rle_out = project_dir.path().join("prompt1_first_rle.txt");
+    let prompt1_rle_cmd = format!(
+        "printf 'PROMPT1_RLE_READY\\n'; IFS= read -e -r p1_val; printf '%s\\n' \"$p1_val\" > \"{}\"\n",
+        prompt1_rle_out.to_string_lossy()
+    );
+    terminal_write(&mut client, &term2_id, prompt1_rle_cmd.as_bytes()).await;
+    let _ = terminal_until(
+        &mut client,
+        &term2_id,
+        &mut cursor2,
+        "PROMPT1_RLE_READY\r\n",
+    )
+    .await;
+    let guarded_p1_rle = ask(
+        &mut client,
+        Request::WriteTerminal {
+            terminal_id: term2_id.clone(),
+            data: b"\x05\x15cd -- '/tmp'\r".to_vec(),
+            only_if_idle: Some(true),
+        },
+    )
+    .await;
+    assert!(
+        matches!(&guarded_p1_rle, Response::Error { message, .. } if message.contains("TERMINAL_FOREGROUND_BUSY:")),
+        "expected Prompt #1 first read -e busy rejection, got {guarded_p1_rle:?}"
+    );
+    terminal_write(&mut client, &term2_id, b"prompt1-safe\n").await;
+    let p1_deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        if let Ok(text) = std::fs::read_to_string(&prompt1_rle_out)
+            && !text.is_empty()
+        {
+            assert_eq!(text, "prompt1-safe\n");
+            break;
+        }
+        assert!(Instant::now() < p1_deadline, "Prompt #1 read -e timed out");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
     let idle_deadline = Instant::now() + Duration::from_secs(3);
     loop {
         let Response::Terminals { terminals } = ask(
@@ -13497,4 +13551,162 @@ async fn terminal_bash_login_profile_and_overridden_prompt_hooks_never_leak_idle
         },
     )
     .await;
+
+    // Also verify 0ms immediate startup typeahead `read -e` (sent before Prompt #1 even renders)
+    // AND `set -e` recoverable errors (`false || ...`, `false && ...`, `! true`) on a new terminal
+    // with `.bash_profile` `DEBUG` trap enabled.
+    let term3_id = uuid::Uuid::new_v4().to_string();
+    assert!(matches!(
+        ask(
+            &mut client,
+            Request::CreateTerminal {
+                project_id: project_id.clone(),
+                terminal_id: term3_id.clone(),
+                cols: 80,
+                rows: 24,
+                session_id: None,
+                repo_path: None,
+                cwd: None,
+            },
+        )
+        .await,
+        Response::Terminal { .. }
+    ));
+    let mut cursor3 = 0.0;
+    let startup_rle_out = project_dir.path().join("startup_typeahead_rle.txt");
+    let startup_rle_cmd = format!(
+        "printf 'STARTUP_RLE_READY\\n'; IFS= read -e -r st_val; printf '%s\\n' \"$st_val\" > \"{}\"\n",
+        startup_rle_out.to_string_lossy()
+    );
+    terminal_write(&mut client, &term3_id, startup_rle_cmd.as_bytes()).await;
+    let _ = terminal_until(
+        &mut client,
+        &term3_id,
+        &mut cursor3,
+        "STARTUP_RLE_READY\r\n",
+    )
+    .await;
+    let guarded_startup = ask(
+        &mut client,
+        Request::WriteTerminal {
+            terminal_id: term3_id.clone(),
+            data: b"\x05\x15cd -- '/tmp'\r".to_vec(),
+            only_if_idle: Some(true),
+        },
+    )
+    .await;
+    assert!(
+        matches!(&guarded_startup, Response::Error { message, .. } if message.contains("TERMINAL_FOREGROUND_BUSY:")),
+        "expected 0ms startup typeahead read -e busy rejection, got {guarded_startup:?}"
+    );
+    terminal_write(&mut client, &term3_id, b"startup-intact\n").await;
+    let st_deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        if let Ok(text) = std::fs::read_to_string(&startup_rle_out)
+            && !text.is_empty()
+        {
+            assert_eq!(text, "startup-intact\n");
+            break;
+        }
+        assert!(Instant::now() < st_deadline, "startup read -e timed out");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    terminal_write(
+        &mut client,
+        &term3_id,
+        b"set -e\nfalse || printf 'BASH_SETE_OR_OK\\n'\nfalse && echo UNREACHABLE\n! true\nprintf 'BASH_SETE_ALIVE_OK\\n'\n",
+    )
+    .await;
+    let bash_sete_out = terminal_until(
+        &mut client,
+        &term3_id,
+        &mut cursor3,
+        "BASH_SETE_ALIVE_OK\r\n",
+    )
+    .await;
+    assert!(bash_sete_out.contains("BASH_SETE_OR_OK\r\n"));
+    assert!(!bash_sete_out.contains("\r\nUNREACHABLE\r\n"));
+    let Response::TerminalOutput { .. } = ask(
+        &mut client,
+        Request::ReadTerminal {
+            terminal_id: term3_id.clone(),
+            after: cursor3,
+        },
+    )
+    .await
+    else {
+        panic!("read_terminal");
+    };
+    let Response::Terminals { terminals: t3_list } = ask(
+        &mut client,
+        Request::Terminals {
+            project_id: project_id.clone(),
+        },
+    )
+    .await
+    else {
+        panic!("terminals");
+    };
+    assert!(
+        !t3_list.iter().find(|t| t.id == term3_id).unwrap().exited,
+        "terminal must stay open after recoverable errors under set -e"
+    );
+
+    ask(
+        &mut client,
+        Request::CloseTerminal {
+            terminal_id: term3_id,
+        },
+    )
+    .await;
+
+    if Path::new("/bin/zsh").exists() {
+        let zsh_host = Host::start_with_environment(&[
+            ("HOME", fake_home.path().as_os_str()),
+            ("SHELL", std::ffi::OsStr::new("/bin/zsh")),
+        ])
+        .await;
+        let mut zsh_client = zsh_host.client().await;
+        let zsh_proj = terminal_project(&mut zsh_client, project_dir.path()).await;
+        let zsh_term = uuid::Uuid::new_v4().to_string();
+        assert!(matches!(
+            ask(
+                &mut zsh_client,
+                Request::CreateTerminal {
+                    project_id: zsh_proj,
+                    terminal_id: zsh_term.clone(),
+                    cols: 80,
+                    rows: 24,
+                    session_id: None,
+                    repo_path: None,
+                    cwd: None,
+                },
+            )
+            .await,
+            Response::Terminal { .. }
+        ));
+        let mut zsh_cursor = 0.0;
+        terminal_write(
+            &mut zsh_client,
+            &zsh_term,
+            b"set -e\nfalse || printf 'ZSH_SETE_OR_OK\\n'\n! true\nprintf 'ZSH_SETE_ALIVE_OK\\n'\n",
+        )
+        .await;
+        let zsh_out = terminal_until(
+            &mut zsh_client,
+            &zsh_term,
+            &mut zsh_cursor,
+            "ZSH_SETE_ALIVE_OK\r\n",
+        )
+        .await;
+        assert!(zsh_out.contains("ZSH_SETE_OR_OK\r\n"));
+        ask(
+            &mut zsh_client,
+            Request::CloseTerminal {
+                terminal_id: zsh_term,
+            },
+        )
+        .await;
+    }
 }
