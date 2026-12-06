@@ -346,7 +346,8 @@ pub struct ReadPool {
     subagent_pages: std::sync::Arc<std::sync::Mutex<SubagentPageCache>>,
     state_hub: std::sync::Arc<StateHub>,
     connections: std::sync::Mutex<Vec<Store>>,
-    permits: tokio::sync::Semaphore,
+    permits: std::sync::Arc<tokio::sync::Semaphore>,
+    capacity: usize,
 }
 
 impl ReadPool {
@@ -357,43 +358,66 @@ impl ReadPool {
         F: FnOnce(&Store) -> Result<T> + Send + 'static,
     {
         let wait_started = std::time::Instant::now();
-        let permit = self
-            .permits
-            .acquire()
+        // Hold an owned permit inside `spawn_blocking` so cancelling the awaiting task
+        // never releases the slot before the blocking SQLite query finishes and returns
+        // its connection to the pool.
+        let permit = std::sync::Arc::clone(&self.permits)
+            .acquire_owned()
             .await
             .map_err(|_| anyhow::anyhow!("只读数据库池已关闭"))?;
         let pool = std::sync::Arc::clone(self);
         let result = tokio::task::spawn_blocking(move || {
-            let mut reader = match pool.connections.lock() {
+            struct ReaderLease {
+                pool: std::sync::Arc<ReadPool>,
+                store: Option<Store>,
+                _permit: tokio::sync::OwnedSemaphorePermit,
+            }
+            impl Drop for ReaderLease {
+                fn drop(&mut self) {
+                    if let Some(store) = self.store.take() {
+                        if !store.db.is_autocommit() {
+                            let _ = store.db.execute_batch("ROLLBACK;");
+                        }
+                        let mut list = match self.pool.connections.lock() {
+                            Ok(list) => list,
+                            Err(poisoned) => poisoned.into_inner(),
+                        };
+                        if list.len() < self.pool.capacity {
+                            list.push(store);
+                        }
+                    }
+                    // `_permit` drops after `Drop::drop` returns, strictly after
+                    // `store` is returned to `pool.connections`.
+                }
+            }
+
+            let reader = match pool.connections.lock() {
                 Ok(mut list) => list.pop(),
                 Err(poisoned) => poisoned.into_inner().pop(),
             };
-            if reader.is_none() {
-                reader = Some(Store::open_reader(
+            let store = match reader {
+                Some(store) => store,
+                None => Store::open_reader(
                     &pool.path,
                     &pool.snapshot_dir,
                     std::sync::Arc::clone(&pool.content_cache),
                     std::sync::Arc::clone(&pool.subagent_pages),
                     std::sync::Arc::clone(&pool.state_hub),
-                )?);
-            }
-            let store = reader.expect("initialized reader");
-            struct ReadSnapshotGuard<'a>(&'a Connection);
-            impl Drop for ReadSnapshotGuard<'_> {
-                fn drop(&mut self) {
-                    if !self.0.is_autocommit() {
-                        let _ = self.0.execute_batch("ROLLBACK;");
-                    }
-                }
-            }
+                )?,
+            };
+            let lease = ReaderLease {
+                pool,
+                store: Some(store),
+                _permit: permit,
+            };
+            let store = lease.store.as_ref().expect("leased reader");
             let exec_started = std::time::Instant::now();
             let out = store
                 .db
                 .execute_batch("BEGIN DEFERRED;")
                 .map_err(Into::into)
                 .and_then(|()| {
-                    let _snapshot = ReadSnapshotGuard(&store.db);
-                    let res = f(&store);
+                    let res = f(store);
                     if res.is_ok() && !store.db.is_autocommit() {
                         let _ = store.db.execute_batch("COMMIT;");
                     }
@@ -408,15 +432,11 @@ impl ReadPool {
                     "slow read-pool SQLite query observed"
                 );
             }
-            match pool.connections.lock() {
-                Ok(mut list) => list.push(store),
-                Err(mut poisoned) => poisoned.get_mut().push(store),
-            }
+            drop(lease);
             out
         })
         .await
         .context("只读数据库工作线程异常")?;
-        drop(permit);
         let wait_ms = wait_started.elapsed().as_millis() as u64;
         if wait_ms >= 1_000 {
             tracing::warn!(
@@ -1288,7 +1308,8 @@ impl Store {
             subagent_pages: std::sync::Arc::clone(&self.subagent_pages),
             state_hub: std::sync::Arc::clone(&self.state_hub),
             connections: std::sync::Mutex::new(connections),
-            permits: tokio::sync::Semaphore::new(concurrency),
+            permits: std::sync::Arc::new(tokio::sync::Semaphore::new(concurrency)),
+            capacity: concurrency,
         });
         if let Ok(mut slot) = self.shared_read_pool.lock() {
             *slot = std::sync::Arc::downgrade(&pool);
@@ -8384,5 +8405,100 @@ mod legacy_snapshot_compatibility {
         done.store(true, std::sync::atomic::Ordering::Relaxed);
         reader.join().unwrap();
         assert_eq!(hub.current_watermarks().1, 4000);
+    }
+
+    #[tokio::test]
+    async fn read_pool_holds_permit_until_cancelled_blocking_query_finishes() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("state.sqlite");
+        let store = Store::open(&db_path).unwrap();
+        let pool = store.open_read_pool(4).unwrap();
+
+        let (entered_tx, mut entered_rx) = tokio::sync::mpsc::unbounded_channel::<usize>();
+        let mut release_txs = Vec::new();
+        let mut handles = Vec::new();
+
+        for idx in 0..4 {
+            let p = std::sync::Arc::clone(&pool);
+            let entered = entered_tx.clone();
+            let (rel_tx, rel_rx) = std::sync::mpsc::channel::<()>();
+            release_txs.push(rel_tx);
+            handles.push(tokio::spawn(async move {
+                p.read(move |s| {
+                    let _ = entered.send(idx);
+                    let _ = rel_rx.recv();
+                    let v: i64 = s.db.query_row("SELECT 1", [], |r| r.get(0))?;
+                    Ok(v)
+                })
+                .await
+            }));
+        }
+
+        // Wait until all 4 pool slots are actively executing inside SQLite.
+        for _ in 0..4 {
+            tokio::time::timeout(std::time::Duration::from_secs(5), entered_rx.recv())
+                .await
+                .expect("blocking reader should start")
+                .expect("channel open");
+        }
+        assert_eq!(pool.permits.available_permits(), 0);
+        assert_eq!(pool.connections.lock().unwrap().len(), 0);
+
+        // Start a 5th reader that must wait for a real query to complete.
+        let fifth_entered = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let fifth_flag = std::sync::Arc::clone(&fifth_entered);
+        let fifth_pool = std::sync::Arc::clone(&pool);
+        let fifth_handle = tokio::spawn(async move {
+            fifth_pool
+                .read(move |s| {
+                    fifth_flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                    let v: i64 = s.db.query_row("SELECT 5", [], |r| r.get(0))?;
+                    Ok(v)
+                })
+                .await
+        });
+
+        tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+        assert!(
+            !fifth_entered.load(std::sync::atomic::Ordering::SeqCst),
+            "5th reader must block while all 4 connections are busy"
+        );
+
+        // Abort the first async task (simulating client disconnect aborting `push_task`)
+        // while its blocking SQLite query is still executing.
+        handles[0].abort();
+        let _ = (&mut handles[0]).await;
+
+        tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+        assert!(
+            !fifth_entered.load(std::sync::atomic::Ordering::SeqCst),
+            "5th reader must NOT enter before the aborted task's blocking query actually finishes"
+        );
+        assert_eq!(pool.permits.available_permits(), 0);
+
+        // Now unblock the aborted query's blocking thread: its lease must return the
+        // connection and release the permit so the 5th reader can proceed.
+        release_txs[0].send(()).unwrap();
+        let fifth_res = tokio::time::timeout(std::time::Duration::from_secs(5), fifth_handle)
+            .await
+            .expect("5th reader should complete once aborted query finishes")
+            .unwrap()
+            .unwrap();
+        assert_eq!(fifth_res, 5);
+        assert!(fifth_entered.load(std::sync::atomic::Ordering::SeqCst));
+
+        // Release remaining 3 readers and verify idle pool size stays strictly capped at 4.
+        for tx in release_txs.into_iter().skip(1) {
+            tx.send(()).unwrap();
+        }
+        for handle in handles.into_iter().skip(1) {
+            assert_eq!(handle.await.unwrap().unwrap(), 1);
+        }
+        assert_eq!(pool.permits.available_permits(), 4);
+        assert_eq!(
+            pool.connections.lock().unwrap().len(),
+            4,
+            "idle connection pool must never exceed configured concurrency cap (4)"
+        );
     }
 }
