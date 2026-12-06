@@ -38,6 +38,7 @@ import { sameSessionList } from "./sessionEquality";
 import {
   applyStatesToProjectSessions,
   HOST_SESSION_STATES_EVENT,
+  SESSION_STATES_RESET_LIMIT,
   type HostSessionStatesDetail,
 } from "./sessionStateSync";
 import { useRecentSessions } from "./useRecentSessions";
@@ -325,6 +326,12 @@ export function Sidebar({
         JSON.parse(backgroundProjects);
       const matching = targets.filter((p) => p.hostId === detail.hostId);
       if (matching.length === 0) return;
+      if (
+        detail.frame.reset &&
+        detail.frame.upserts.length >= SESSION_STATES_RESET_LIMIT
+      ) {
+        void refresh(true);
+      }
       setSessionCache((old) => {
         let next: typeof old | null = null;
         for (const project of matching) {

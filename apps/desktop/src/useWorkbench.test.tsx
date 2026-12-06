@@ -6405,7 +6405,7 @@ it("preserves earlier cursor on queued compensation when another session pushes 
   expect(finalB?.unread).toBe(true);
 });
 
-it("forces a full reset cursor on queued host session_resync_required without reverting newer sessions", async () => {
+it("preserves pre-drop cursor on queued host session_resync_required to recover archived sessions without reverting newer sessions", async () => {
   const sA: Session = {
     ...session(),
     id: "resync-session-a",
@@ -6421,6 +6421,16 @@ it("forces a full reset cursor on queued host session_resync_required without re
     id: "resync-session-b",
     project_id: "p",
     title: "Resync B",
+    status: "running",
+    unread: false,
+    agent_session_open: true,
+    agent_session_busy: true,
+  };
+  const sC: Session = {
+    ...session(),
+    id: "resync-session-c",
+    project_id: "p",
+    title: "Resync C",
     status: "running",
     unread: false,
     agent_session_open: true,
@@ -6456,7 +6466,7 @@ it("forces a full reset cursor on queued host session_resync_required without re
       });
     }
     if (req.method === "sessions") {
-      return Promise.resolve({ kind: "sessions", sessions: [sA, sB] });
+      return Promise.resolve({ kind: "sessions", sessions: [sB, sA, sC] });
     }
     if (req.method === "subscribe_host") {
       return Promise.resolve({
@@ -6467,8 +6477,9 @@ it("forces a full reset cursor on queued host session_resync_required without re
         reset: true,
         patches: [],
         upserts: [
-          { session: sA, updated_at: 5, last_event_seq: 10 },
           { session: sB, updated_at: 5, last_event_seq: 10 },
+          { session: sA, updated_at: 5, last_event_seq: 10 },
+          { session: sC, updated_at: 5, last_event_seq: 10 },
         ],
       });
     }
@@ -6502,6 +6513,11 @@ it("forces a full reset cursor on queued host session_resync_required without re
 
   const hook = renderHook(useWorkbench);
   await act(async () => {});
+  expect(hook.result.current.sessions.map((s) => s.id)).toEqual([
+    "resync-session-b",
+    "resync-session-a",
+    "resync-session-c",
+  ]);
 
   // 1. Start in-flight compensation #1 from (5, 1).
   await act(async () => {
@@ -6509,8 +6525,9 @@ it("forces a full reset cursor on queued host session_resync_required without re
   });
   expect(compRequests).toEqual([{ state: 5, runtime: 1 }]);
 
-  // 2. Oversized push for A emits host-level session_resync_required while comp #1 is in flight,
-  //    immediately followed by a normal push (7, 1) for session B advancing host watermark.
+  // 2. Dropped push for A (archived) and C (completed) emits host-level
+  //    session_resync_required while comp #1 is in flight, immediately followed
+  //    by a normal push (7, 1) for session B advancing host watermark.
   await act(async () => {
     window.dispatchEvent(
       new CustomEvent(HOST_STREAM_EVENT, {
@@ -6555,7 +6572,8 @@ it("forces a full reset cursor on queued host session_resync_required without re
     );
   });
 
-  // 3. Comp #1 finishes at (5, 1) -> queued follow-up MUST request (0, 0).
+  // 3. Comp #1 finishes at (5, 1) -> queued follow-up MUST request incremental (5, 1)
+  //    so the server returns archived rows too (not a reset baseline that omits them).
   await act(async () => {
     resolveComp1?.({
       kind: "session_states",
@@ -6572,11 +6590,11 @@ it("forces a full reset cursor on queued host session_resync_required without re
   });
   expect(compRequests).toEqual([
     { state: 5, runtime: 1 },
-    { state: 0, runtime: 0 },
+    { state: 5, runtime: 1 },
   ]);
 
-  // 4. Even if session B advances further to (8, 1) before the (0, 0) reset response lands
-  //    at (7, 1), stale-reset per-session filtering MUST apply A while keeping B at (8, 1).
+  // 4. Even if session B advances further to (8, 1) before comp #2 lands at (7, 1),
+  //    per-session filtering MUST archive A and complete C while keeping B at (8, 1).
   await act(async () => {
     window.dispatchEvent(
       new CustomEvent(HOST_STREAM_EVENT, {
@@ -6614,19 +6632,264 @@ it("forces a full reset cursor on queued host session_resync_required without re
       server_id: "srv-resync-queued",
       state_seq: 7,
       runtime_seq: 1,
+      reset: false,
+      patches: [
+        {
+          id: "resync-session-a",
+          project_id: "p",
+          status: "completed",
+          unread: false,
+          archived: true,
+          updated_at: 6,
+          last_event_seq: 12,
+          agent_session_open: false,
+          agent_session_busy: false,
+        },
+        {
+          id: "resync-session-c",
+          project_id: "p",
+          status: "completed",
+          unread: true,
+          archived: false,
+          updated_at: 6,
+          last_event_seq: 15,
+          agent_session_open: true,
+          agent_session_busy: false,
+        },
+        {
+          id: "resync-session-b",
+          project_id: "p",
+          status: "completed",
+          unread: true,
+          archived: false,
+          updated_at: 7,
+          last_event_seq: 20,
+          agent_session_open: true,
+          agent_session_busy: false,
+        },
+      ],
+      upserts: [],
+    });
+  });
+
+  expect(
+    hook.result.current.sessions.find((s) => s.id === "resync-session-a"),
+  ).toBeUndefined();
+  const finalC = hook.result.current.sessions.find(
+    (s) => s.id === "resync-session-c",
+  );
+  const finalB = hook.result.current.sessions.find(
+    (s) => s.id === "resync-session-b",
+  );
+  expect(finalC?.status).toBe("completed");
+  expect(finalC?.unread).toBe(true);
+  expect(finalB?.status).toBe("failed");
+  expect(finalB?.unread).toBe(true);
+});
+
+it("prunes archived sessions when host compensation receives a reset snapshot or stale reset race", async () => {
+  const sB: Session = {
+    ...session(),
+    id: "reset-live-b",
+    project_id: "p",
+    title: "Live B",
+    status: "running",
+    unread: false,
+    agent_session_open: true,
+    agent_session_busy: true,
+  };
+  const sA: Session = {
+    ...session(),
+    id: "reset-archived-a",
+    project_id: "p",
+    title: "Archived A",
+    status: "completed",
+    unread: false,
+  };
+  let serverSessions: Session[] = [sB, sA];
+  let resolveStaleReset: ((v: ProtocolResponse) => void) | undefined;
+  let compCount = 0;
+  const base = mocks.request.getMockImplementation()!;
+  mocks.connect.mockResolvedValue({
+    kind: "hello",
+    version: 1,
+    server_id: "srv-reset-prune",
+    agents: [
+      {
+        id: "claude",
+        name: "Claude Code",
+        available: true,
+        detail: "ok",
+      },
+    ],
+    history_window: true,
+    incremental_sync: true,
+    multiplexed_rpc: true,
+    long_poll: true,
+    event_stream: true,
+  });
+  mocks.request.mockImplementation((host, req) => {
+    if (req.method === "projects") {
+      return Promise.resolve({
+        kind: "projects",
+        projects: [{ id: "p", name: "P", path: "/p" }],
+      });
+    }
+    if (req.method === "sessions") {
+      return Promise.resolve({ kind: "sessions", sessions: serverSessions });
+    }
+    if (req.method === "subscribe_host") {
+      return Promise.resolve({
+        kind: "session_states",
+        server_id: "srv-reset-prune",
+        state_seq: 3,
+        runtime_seq: 1,
+        reset: true,
+        patches: [],
+        upserts: [
+          { session: sB, updated_at: 3, last_event_seq: 5 },
+          { session: sA, updated_at: 3, last_event_seq: 5 },
+        ],
+      });
+    }
+    if (req.method === "sync_session_states") {
+      compCount += 1;
+      if (compCount === 1) {
+        // Complete baseline reset (< 200 rows) omits archived sA -> pruned immediately.
+        return Promise.resolve({
+          kind: "session_states",
+          server_id: "srv-reset-prune",
+          state_seq: 5,
+          runtime_seq: 1,
+          reset: true,
+          patches: [],
+          upserts: [
+            {
+              session: {
+                ...sB,
+                status: "completed",
+                unread: true,
+                agent_session_busy: false,
+              },
+              updated_at: 5,
+              last_event_seq: 10,
+            },
+          ],
+        });
+      }
+      return new Promise<ProtocolResponse>((resolve) => {
+        resolveStaleReset = resolve;
+      });
+    }
+    return base(host, req);
+  });
+
+  const hook = renderHook(useWorkbench);
+  await act(async () => {});
+  expect(hook.result.current.sessions.map((s) => s.id)).toEqual([
+    "reset-live-b",
+    "reset-archived-a",
+  ]);
+
+  // 1. Fresh reset snapshot (< 200 rows) omits archived A -> A disappears immediately.
+  serverSessions = [
+    { ...sB, status: "completed", unread: true, agent_session_busy: false },
+  ];
+  await act(async () => {
+    await vi.advanceTimersByTimeAsync(30_000);
+  });
+  expect(hook.result.current.sessions.map((s) => s.id)).toEqual([
+    "reset-live-b",
+  ]);
+  expect(hook.result.current.sessions[0]?.status).toBe("completed");
+
+  // 2. Add session D via push (6, 1), start comp #2, push B failure at (8, 1), then
+  //    resolve comp #2 as a stale reset (7, 1) omitting D -> reconcile prunes D
+  //    without reverting B's newer (8, 1) failed status.
+  const sD: Session = {
+    ...session(),
+    id: "reset-archived-d",
+    project_id: "p",
+    title: "Archived D",
+    status: "completed",
+    unread: false,
+  };
+  await act(async () => {
+    window.dispatchEvent(
+      new CustomEvent(HOST_STREAM_EVENT, {
+        detail: {
+          host_id: "local",
+          server_id: "srv-reset-prune",
+          event: {
+            kind: "session_states",
+            server_id: "srv-reset-prune",
+            state_seq: 6,
+            runtime_seq: 1,
+            reset: false,
+            patches: [],
+            upserts: [{ session: sD, updated_at: 6, last_event_seq: 12 }],
+          },
+        },
+      }),
+    );
+  });
+  expect(hook.result.current.sessions.map((s) => s.id)).toEqual([
+    "reset-archived-d",
+    "reset-live-b",
+  ]);
+
+  await act(async () => {
+    await vi.advanceTimersByTimeAsync(30_000);
+  });
+  await act(async () => {
+    window.dispatchEvent(
+      new CustomEvent(HOST_STREAM_EVENT, {
+        detail: {
+          host_id: "local",
+          server_id: "srv-reset-prune",
+          event: {
+            kind: "session_states",
+            server_id: "srv-reset-prune",
+            state_seq: 8,
+            runtime_seq: 1,
+            reset: false,
+            patches: [
+              {
+                id: "reset-live-b",
+                project_id: "p",
+                status: "failed",
+                unread: true,
+                archived: false,
+                updated_at: 8,
+                last_event_seq: 20,
+                agent_session_open: false,
+                agent_session_busy: false,
+              },
+            ],
+            upserts: [],
+          },
+        },
+      }),
+    );
+  });
+  serverSessions = [
+    {
+      ...sB,
+      status: "failed",
+      unread: true,
+      agent_session_open: false,
+      agent_session_busy: false,
+    },
+  ];
+  await act(async () => {
+    resolveStaleReset?.({
+      kind: "session_states",
+      server_id: "srv-reset-prune",
+      state_seq: 7,
+      runtime_seq: 1,
       reset: true,
       patches: [],
       upserts: [
-        {
-          session: {
-            ...sA,
-            status: "completed",
-            unread: true,
-            agent_session_busy: false,
-          },
-          updated_at: 6,
-          last_event_seq: 15,
-        },
         {
           session: {
             ...sB,
@@ -6635,20 +6898,13 @@ it("forces a full reset cursor on queued host session_resync_required without re
             agent_session_busy: false,
           },
           updated_at: 7,
-          last_event_seq: 20,
+          last_event_seq: 15,
         },
       ],
     });
   });
-
-  const finalA = hook.result.current.sessions.find(
-    (s) => s.id === "resync-session-a",
-  );
-  const finalB = hook.result.current.sessions.find(
-    (s) => s.id === "resync-session-b",
-  );
-  expect(finalA?.status).toBe("completed");
-  expect(finalA?.unread).toBe(true);
-  expect(finalB?.status).toBe("failed");
-  expect(finalB?.unread).toBe(true);
+  expect(hook.result.current.sessions.map((s) => s.id)).toEqual([
+    "reset-live-b",
+  ]);
+  expect(hook.result.current.sessions[0]?.status).toBe("failed");
 });

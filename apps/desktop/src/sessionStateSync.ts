@@ -7,6 +7,8 @@ import type {
 import { sameSession } from "./sessionEquality";
 
 export const HOST_SESSION_STATES_EVENT = "latte-work:host-session-states";
+/** Matches server `sync_session_states` reset baseline `LIMIT 200`. */
+export const SESSION_STATES_RESET_LIMIT = 200;
 
 export interface HostSessionStatesDetail {
   hostId: string;
@@ -51,13 +53,14 @@ export function applyStatesToProjectSessions(
           s.project_id === projectId && !s.parent_session_id && !s.archived,
       );
     if (current.length === 0) return fresh;
-    // Preserve older project-local sessions outside the global top-200 reset window.
+    // Only preserve absent unarchived sessions when the reset baseline hit the
+    // server's global top-200 cap; otherwise the snapshot is complete for the
+    // host and any missing non-selected session was archived or removed.
     const freshIds = new Set(fresh.map((s) => s.id));
+    const mayBeTruncated = frame.upserts.length >= SESSION_STATES_RESET_LIMIT;
     for (const old of current) {
-      if (
-        !freshIds.has(old.id) &&
-        (!old.archived || old.id === keepSelectedId)
-      ) {
+      if (freshIds.has(old.id)) continue;
+      if (old.id === keepSelectedId || (mayBeTruncated && !old.archived)) {
         fresh.push(old);
       }
     }
