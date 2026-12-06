@@ -12687,8 +12687,29 @@ async fn terminal_tracks_live_cwd_changes_resolves_workdir_and_supports_explicit
         Some(canonical_custom.to_str().unwrap())
     );
 
-    // Manually `cd` inside the live shell and verify `TerminalInfo.cwd` updates dynamically.
+    // Verify the spawned interactive shell preserves login-shell semantics (`argv[0]` starts with `-`,
+    // and Bash keeps `shopt login_shell` enabled) while manually `cd`ing updates `TerminalInfo.cwd`.
     let mut cursor = 0.0;
+    terminal_write(
+        &mut client,
+        &term_id,
+        b"case \"$0\" in -*) printf 'LOGIN_ARGV0:%s\\n' yes ;; *) printf 'LOGIN_ARGV0:%s:%s\\n' no \"$0\" ;; esac; if [ -n \"${BASH_VERSION:-}\" ]; then shopt -q login_shell && printf 'BASH_LOGIN:%s\\n' yes || printf 'BASH_LOGIN:%s\\n' no; fi\n",
+    )
+    .await;
+    let login_out = terminal_until(&mut client, &term_id, &mut cursor, "LOGIN_ARGV0:yes\r\n").await;
+    assert!(!login_out.contains("BASH_LOGIN:no\r\n"));
+    if std::env::var("SHELL")
+        .ok()
+        .is_some_and(|s| s.ends_with("/bash") || s == "bash")
+    {
+        let combined = if login_out.contains("BASH_LOGIN:yes\r\n") {
+            login_out
+        } else {
+            terminal_until(&mut client, &term_id, &mut cursor, "BASH_LOGIN:yes\r\n").await
+        };
+        assert!(combined.contains("BASH_LOGIN:yes\r\n"));
+    }
+
     let cd_cmd = format!(
         "cd '{}' && printf 'CD_READY\\n'\n",
         subdir.to_string_lossy()
@@ -12904,6 +12925,45 @@ async fn terminal_tracks_live_cwd_changes_resolves_workdir_and_supports_explicit
             "builtin read did not finish"
         );
         tokio::time::sleep(Duration::from_millis(40)).await;
+    }
+
+    if std::env::var("SHELL")
+        .ok()
+        .is_some_and(|s| s.ends_with("/bash") || s == "bash")
+    {
+        let readline_file = canonical_root.join("readline_read.txt");
+        let readline_cmd = format!(
+            "printf 'READLINE_READY\\n'; IFS= read -e -r rl_line; printf '%s\\n' \"$rl_line\" > \"{}\"\n",
+            readline_file.to_string_lossy()
+        );
+        terminal_write(&mut client, &term_id, readline_cmd.as_bytes()).await;
+        let _ = terminal_until(&mut client, &term_id, &mut cursor, "READLINE_READY\r\n").await;
+        let guarded_rl = ask(
+            &mut client,
+            Request::WriteTerminal {
+                terminal_id: term_id.clone(),
+                data: b"LEAKED_INTO_READ_E\n".to_vec(),
+                only_if_idle: Some(true),
+            },
+        )
+        .await;
+        assert!(
+            matches!(&guarded_rl, Response::Error { message, .. } if message.contains("TERMINAL_FOREGROUND_BUSY:")),
+            "expected bash read -e busy rejection, got {guarded_rl:?}"
+        );
+        terminal_write(&mut client, &term_id, b"SAFE_READ_E_LINE\n").await;
+        let rl_deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            if let Ok(text) = std::fs::read_to_string(&readline_file)
+                && !text.is_empty()
+            {
+                assert!(!text.contains("LEAKED_INTO_READ_E"));
+                assert!(text.contains("SAFE_READ_E_LINE"));
+                break;
+            }
+            assert!(Instant::now() < rl_deadline, "bash read -e did not finish");
+            tokio::time::sleep(Duration::from_millis(40)).await;
+        }
     }
 
     // `PS2` heredoc continuation (`cat <<'LATTE_HEREDOC'`): shell is waiting for multiline body.

@@ -608,46 +608,67 @@ preexec_functions+=(__latte_preexec)\n"
             }
         }
         Some("bash") => {
-            if let Ok(shim_dir) = tempfile::tempdir() {
-                let rc_path = shim_dir.path().join("bashrc");
-                let bashrc = format!(
-                    "\
-if [ -r /etc/profile ]; then . /etc/profile; fi\n\
-if [ -r \"$HOME/.bash_profile\" ]; then\n\
-  . \"$HOME/.bash_profile\"\n\
-elif [ -r \"$HOME/.bash_login\" ]; then\n\
-  . \"$HOME/.bash_login\"\n\
-elif [ -r \"$HOME/.profile\" ]; then\n\
-  . \"$HOME/.profile\"\n\
-fi\n\
-__latte_prompt() {{\n\
-  local __latte_ec=$?\n\
-  builtin printf '\\e]7;file://localhost%s\\a\\e]777;latte-state;{nonce};idle\\a' \"${{PWD//'%'/%25}}\"\n\
-  return $__latte_ec\n\
-}}\n\
-PS2=\"\\[\\e]777;latte-state;{nonce};busy\\a\\]${{PS2:-> }}\"\n\
-if [[ -n \"${{BASH_VERSINFO[0]:-}}\" && \"${{BASH_VERSINFO[0]}}\" -ge 4 && ( \"${{BASH_VERSINFO[0]}}\" -gt 4 || \"${{BASH_VERSINFO[1]:-0}}\" -ge 4 ) ]]; then\n\
-  PS0=\"\\e]777;latte-state;{nonce};busy\\a${{PS0:-}}\"\n\
-fi\n\
-if [[ \"$(declare -p PROMPT_COMMAND 2>/dev/null)\" == \"declare -a\"* ]]; then\n\
-  PROMPT_COMMAND=(__latte_prompt \"${{PROMPT_COMMAND[@]}}\")\n\
-elif [[ -n \"${{PROMPT_COMMAND:-}}\" ]]; then\n\
-  PROMPT_COMMAND=\"__latte_prompt\"$'\\n'\"${{PROMPT_COMMAND}}\"\n\
-else\n\
-  PROMPT_COMMAND=\"__latte_prompt\"\n\
-fi\n"
-                );
-                if std::fs::write(&rc_path, bashrc).is_ok() {
-                    let mut cmd = CommandBuilder::new(&shell_path);
-                    cmd.arg("--rcfile");
-                    cmd.arg(&rc_path);
-                    cmd.arg("-i");
-                    cmd.cwd(cwd);
-                    cmd.env("TERM", "xterm-256color");
-                    cmd.env("COLORTERM", "truecolor");
-                    return (cmd, expected_comm, true, Some(shim_dir));
-                }
+            // Preserve `CommandBuilder::new_default_prog()` so Bash launches with `argv[0] = "-bash"`
+            // (`login_shell` on, reading `/etc/profile` + `~/.bash_profile`/`~/.bash_login`/`~/.profile`
+            // and honoring `logout` / `~/.bash_logout`) while installing OSC prompt hooks via env.
+            let mut cmd = CommandBuilder::new_default_prog();
+            cmd.cwd(cwd);
+            cmd.env("TERM", "xterm-256color");
+            cmd.env("COLORTERM", "truecolor");
+            let mut unexport = Vec::new();
+            let orig_prompt = cmd
+                .get_env("PROMPT_COMMAND")
+                .and_then(std::ffi::OsStr::to_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+            if orig_prompt.is_none() {
+                unexport.push("PROMPT_COMMAND");
             }
+            let orig_ps2 = cmd
+                .get_env("PS2")
+                .and_then(std::ffi::OsStr::to_str)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+            if orig_ps2.is_none() {
+                unexport.push("PS2");
+            }
+            let orig_ps0 = cmd
+                .get_env("PS0")
+                .and_then(std::ffi::OsStr::to_str)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+            if orig_ps0.is_none() {
+                unexport.push("PS0");
+            }
+            let unexport_clause = if unexport.is_empty() {
+                String::new()
+            } else {
+                format!("export -n {} 2>/dev/null || true; ", unexport.join(" "))
+            };
+            let hook = format!(
+                "__latte_prompt() {{ local __latte_ec=$?; {unexport_clause}builtin printf '\\e]7;file://localhost%s\\a\\e]777;latte-state;{nonce};idle\\a' \"${{PWD//'%'/%25}}\"; return $__latte_ec; }}; __latte_prompt"
+            );
+            let combined_prompt = match orig_prompt {
+                Some(existing) => format!("{hook}; {existing}"),
+                None => hook,
+            };
+            cmd.env("PROMPT_COMMAND", combined_prompt);
+            cmd.env(
+                "PS2",
+                format!(
+                    "\\[\\e]777;latte-state;{nonce};busy\\a\\]{}",
+                    orig_ps2.as_deref().unwrap_or("> ")
+                ),
+            );
+            cmd.env(
+                "PS0",
+                format!(
+                    "\\e]777;latte-state;{nonce};busy\\a{}",
+                    orig_ps0.as_deref().unwrap_or("")
+                ),
+            );
+            return (cmd, expected_comm, false, None);
         }
         Some("sh" | "dash" | "ash" | "ksh") => {
             if let Ok(shim_dir) = tempfile::tempdir() {
@@ -980,9 +1001,11 @@ impl Terminals {
                         if let Some(is_idle) =
                             extract_latte_prompt_state(&mut state_tail, &buffer[..n], &reader_nonce)
                         {
-                            reader_tracker
-                                .integration_seen
-                                .store(true, Ordering::Release);
+                            if is_idle {
+                                reader_tracker
+                                    .integration_seen
+                                    .store(true, Ordering::Release);
+                            }
                             reader_tracker.prompt_idle.store(is_idle, Ordering::Release);
                         }
                         reader_seq.fetch_add(1, Ordering::Release);
