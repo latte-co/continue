@@ -332,3 +332,23 @@ it("keeps a live terminal after nested-shell logout, read failure, or disconnect
   expect(screen.getByRole("button", { name: "状态提示" })).toBeTruthy();
   expect(mocks.onExited).not.toHaveBeenCalled();
 });
+
+it("pauses xterm cursor blinking while hidden and resumes when shown without disposing", async () => {
+  const props = {
+    hostId: "local",
+    terminal,
+    active: true,
+    connected: true,
+    onExited: mocks.onExited,
+  };
+  const view = render(<TerminalPane {...props} />);
+  await act(async () => {});
+  expect(mocks.options.cursorBlink).toBe(true);
+  view.rerender(<TerminalPane {...props} active={false} />);
+  await act(async () => {});
+  expect(mocks.options.cursorBlink).toBe(false);
+  expect(mocks.dispose).not.toHaveBeenCalled();
+  view.rerender(<TerminalPane {...props} active />);
+  await act(async () => {});
+  expect(mocks.options.cursorBlink).toBe(true);
+});

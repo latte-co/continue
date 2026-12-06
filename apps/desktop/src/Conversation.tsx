@@ -632,7 +632,7 @@ export function Conversation({
       !hasEarlierHistory ||
       earlierHistoryLoading ||
       !loadEarlierHistory ||
-      turnEntries.length === 0 ||
+      events.length === 0 ||
       turnEntries.length >= TURN_PAGE_SIZE ||
       lastTurnNavFill.current === positionScope
     )
@@ -647,6 +647,7 @@ export function Conversation({
     hasEarlierHistory,
     earlierHistoryLoading,
     loadEarlierHistory,
+    events.length,
     turnEntries.length,
     positionScope,
   ]);
@@ -741,6 +742,8 @@ export function Conversation({
           if (migrated.current) drafts.clear(migrated.current, draft);
         }
         follow.current = true;
+        setAway(false);
+        positions.delete(positionScope);
         return true;
       }
       return false;
@@ -1387,6 +1390,7 @@ export function Conversation({
               onClick={() => {
                 follow.current = true;
                 setAway(false);
+                positions.delete(positionScope);
                 scroller.current?.scrollTo({
                   top: scroller.current.scrollHeight,
                 });
