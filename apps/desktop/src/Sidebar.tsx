@@ -274,30 +274,57 @@ export function Sidebar({
   useEffect(() => {
     let disposed = false;
     let timer: ReturnType<typeof setTimeout>;
-    const refresh = async (fromTimer = false) => {
-      if (fromTimer && document.visibilityState === "hidden") {
-        if (!disposed) timer = setTimeout(() => void refresh(true), 5000);
-        return;
+    const fetchGen = new Map<string, number>();
+    const activeFetches = new Map<
+      string,
+      {
+        gen: number;
+        hostId: string;
+        frames: Extract<
+          HostSessionStatesDetail["frame"],
+          { kind: "session_states" }
+        >[];
       }
-      const targets: { hostId: string; id: string }[] =
-        JSON.parse(backgroundProjects);
-      const legacyTargets = targets.filter(
-        (p) => !fromTimer || state.supportsIncrementalSync?.(p.hostId) !== true,
-      );
+    >();
+    const fetchProjects = async (targets: { hostId: string; id: string }[]) => {
       const updates = new Map<string, typeof sessions>();
-      for (const project of legacyTargets) {
+      for (const project of targets) {
         if (disposed) return;
         const key = `${project.hostId}:${project.id}`;
+        const gen = (fetchGen.get(key) ?? 0) + 1;
+        fetchGen.set(key, gen);
+        const tracker = {
+          gen,
+          hostId: project.hostId,
+          frames: [] as HostSessionStatesDetail["frame"][],
+        };
+        activeFetches.set(key, tracker);
         try {
           const result = await request(project.hostId, {
             method: "sessions",
             project_id: project.id,
           });
-          if (!disposed && result.kind === "sessions") {
-            updates.set(key, result.sessions);
+          if (
+            !disposed &&
+            result.kind === "sessions" &&
+            fetchGen.get(key) === gen
+          ) {
+            let reconciled = result.sessions;
+            for (const frame of tracker.frames) {
+              reconciled = applyStatesToProjectSessions(
+                reconciled,
+                project.id,
+                frame,
+              );
+            }
+            updates.set(key, reconciled);
           }
         } catch {
           // Keep the last known state; reconnect remains an explicit host action.
+        } finally {
+          if (activeFetches.get(key)?.gen === gen) {
+            activeFetches.delete(key);
+          }
         }
       }
       if (!disposed && updates.size > 0) {
@@ -312,6 +339,18 @@ export function Sidebar({
           return next ?? old;
         });
       }
+    };
+    const refresh = async (fromTimer = false) => {
+      if (fromTimer && document.visibilityState === "hidden") {
+        if (!disposed) timer = setTimeout(() => void refresh(true), 5000);
+        return;
+      }
+      const targets: { hostId: string; id: string }[] =
+        JSON.parse(backgroundProjects);
+      const legacyTargets = targets.filter(
+        (p) => !fromTimer || state.supportsIncrementalSync?.(p.hostId) !== true,
+      );
+      await fetchProjects(legacyTargets);
       if (!disposed) {
         const anyLegacy = (
           JSON.parse(backgroundProjects) as { hostId: string }[]
@@ -322,16 +361,15 @@ export function Sidebar({
     const onHostStates = (event: globalThis.Event) => {
       const detail = (event as CustomEvent<HostSessionStatesDetail>).detail;
       if (!detail) return;
+      for (const tracker of activeFetches.values()) {
+        if (tracker.hostId === detail.hostId) {
+          tracker.frames.push(detail.frame);
+        }
+      }
       const targets: { hostId: string; id: string }[] =
         JSON.parse(backgroundProjects);
       const matching = targets.filter((p) => p.hostId === detail.hostId);
       if (matching.length === 0) return;
-      if (
-        detail.frame.reset &&
-        detail.frame.upserts.length >= SESSION_STATES_RESET_LIMIT
-      ) {
-        void refresh(true);
-      }
       setSessionCache((old) => {
         let next: typeof old | null = null;
         for (const project of matching) {
@@ -349,6 +387,13 @@ export function Sidebar({
         }
         return next ?? old;
       });
+      if (
+        detail.reconcileProjects ||
+        (detail.frame.reset &&
+          detail.frame.upserts.length >= SESSION_STATES_RESET_LIMIT)
+      ) {
+        void fetchProjects(matching);
+      }
     };
     window.addEventListener(
       HOST_SESSION_STATES_EVENT,

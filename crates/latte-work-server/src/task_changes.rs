@@ -518,7 +518,7 @@ fn patience_anchors(
 }
 
 const MAX_MIDDLE_SNAKE_SUM: usize = 16_384;
-const MAX_MINIMAL_PATCH_SUM: usize = 65_536;
+const MAX_MINIMAL_BYTES: u64 = 32 * 1024 * 1024;
 const MAX_DIFF_WORK_SPLITS: usize = 2_048;
 
 fn downsample_positions(positions: Vec<usize>, limit: usize) -> Vec<usize> {
@@ -1027,36 +1027,225 @@ fn strip_disjoint_slices(
     Some((shared_a, shared_b))
 }
 
-fn reduced_diff_core_len(old: &[u64], new: &[u64]) -> usize {
-    let (a, b) = trim_common_ends(old, new);
-    if a.is_empty() || b.is_empty() {
-        return 0;
+fn is_within_exact_myers_budget(old: &[u64], new: &[u64]) -> bool {
+    let (a0, b0) = trim_common_ends(old, new);
+    if a0.is_empty() || b0.is_empty() || a0.len() + b0.len() <= MAX_MIDDLE_SNAKE_SUM {
+        return true;
     }
-    if a.len() + b.len() <= MAX_MIDDLE_SNAKE_SUM {
-        return a.len() + b.len();
+    if myers_bounded(a0, b0, MAX_MYERS_DISTANCE).is_some() {
+        return true;
     }
     let mut counts_a: std::collections::HashMap<u64, (u32, usize)> =
-        std::collections::HashMap::with_capacity(a.len().min(65_536));
-    for (i, &h) in a.iter().enumerate() {
+        std::collections::HashMap::with_capacity(a0.len().min(65_536));
+    for (i, &h) in a0.iter().enumerate() {
         counts_a
             .entry(h)
             .and_modify(|(c, _)| *c = c.saturating_add(1))
             .or_insert((1, i));
     }
     let mut counts_b: std::collections::HashMap<u64, (u32, usize)> =
-        std::collections::HashMap::with_capacity(b.len().min(65_536));
-    for (i, &h) in b.iter().enumerate() {
+        std::collections::HashMap::with_capacity(b0.len().min(65_536));
+    for (i, &h) in b0.iter().enumerate() {
         counts_b
             .entry(h)
             .and_modify(|(c, _)| *c = c.saturating_add(1))
             .or_insert((1, i));
     }
-    if let Some((shared_a, shared_b)) = strip_disjoint_slices(a, b, &counts_a, &counts_b) {
-        let (ta, tb) = trim_common_ends(&shared_a, &shared_b);
-        ta.len() + tb.len()
-    } else {
-        a.len() + b.len()
+    let Some((shared_a, shared_b)) = strip_disjoint_slices(a0, b0, &counts_a, &counts_b) else {
+        return false;
+    };
+    let (core_a, core_b) = trim_common_ends(&shared_a, &shared_b);
+    core_a.is_empty()
+        || core_b.is_empty()
+        || core_a.len() + core_b.len() <= MAX_MIDDLE_SNAKE_SUM
+        || myers_bounded(core_a, core_b, MAX_MYERS_DISTANCE).is_some()
+}
+
+/// Compute provably globally-minimal LCS `(added, removed)` counts whenever the
+/// reduced diff fits within the shared exact-Myers budget (matching `git diff --minimal`).
+/// Returns `None` when the file pair exceeds that budget so both summary and patch
+/// delegate to standard `git diff --no-index` with identical flags.
+fn try_exact_myers_counts(old: &[u64], new: &[u64]) -> Option<(u32, u32)> {
+    let mut total_added = 0usize;
+    let mut total_removed = 0usize;
+    let (a0, b0) = trim_common_ends(old, new);
+    if a0.is_empty() {
+        return Some((u32::try_from(b0.len()).unwrap_or(u32::MAX), 0));
     }
+    if b0.is_empty() {
+        return Some((0, u32::try_from(a0.len()).unwrap_or(u32::MAX)));
+    }
+    if let Some((add, rem)) = myers_bounded(a0, b0, (a0.len() + b0.len()).min(MAX_MYERS_DISTANCE)) {
+        return Some((
+            u32::try_from(add).unwrap_or(u32::MAX),
+            u32::try_from(rem).unwrap_or(u32::MAX),
+        ));
+    }
+    let mut counts_a: std::collections::HashMap<u64, (u32, usize)> =
+        std::collections::HashMap::with_capacity(a0.len().min(65_536));
+    for (i, &h) in a0.iter().enumerate() {
+        counts_a
+            .entry(h)
+            .and_modify(|(c, _)| *c = c.saturating_add(1))
+            .or_insert((1, i));
+    }
+    let mut counts_b: std::collections::HashMap<u64, (u32, usize)> =
+        std::collections::HashMap::with_capacity(b0.len().min(65_536));
+    for (i, &h) in b0.iter().enumerate() {
+        counts_b
+            .entry(h)
+            .and_modify(|(c, _)| *c = c.saturating_add(1))
+            .or_insert((1, i));
+    }
+    let reduced_owned = strip_disjoint_slices(a0, b0, &counts_a, &counts_b);
+    let (core_a, core_b) = if let Some((ref shared_a, ref shared_b)) = reduced_owned {
+        total_removed = total_removed.saturating_add(a0.len().saturating_sub(shared_a.len()));
+        total_added = total_added.saturating_add(b0.len().saturating_sub(shared_b.len()));
+        trim_common_ends(shared_a, shared_b)
+    } else {
+        (a0, b0)
+    };
+    if core_a.is_empty() {
+        total_added = total_added.saturating_add(core_b.len());
+        return Some((
+            u32::try_from(total_added).unwrap_or(u32::MAX),
+            u32::try_from(total_removed).unwrap_or(u32::MAX),
+        ));
+    }
+    if core_b.is_empty() {
+        total_removed = total_removed.saturating_add(core_a.len());
+        return Some((
+            u32::try_from(total_added).unwrap_or(u32::MAX),
+            u32::try_from(total_removed).unwrap_or(u32::MAX),
+        ));
+    }
+    if let Some((add, rem)) = myers_bounded(
+        core_a,
+        core_b,
+        (core_a.len() + core_b.len()).min(MAX_MYERS_DISTANCE),
+    ) {
+        total_added = total_added.saturating_add(add);
+        total_removed = total_removed.saturating_add(rem);
+        return Some((
+            u32::try_from(total_added).unwrap_or(u32::MAX),
+            u32::try_from(total_removed).unwrap_or(u32::MAX),
+        ));
+    }
+    if core_a.len() + core_b.len() > MAX_MIDDLE_SNAKE_SUM {
+        return None;
+    }
+    let mut stack: Vec<DiffWork<'_>> = vec![DiffWork::Borrowed(core_a, core_b)];
+    while let Some(item) = stack.pop() {
+        let (a_raw, b_raw) = item.slices();
+        let (a, b) = trim_common_ends(a_raw, b_raw);
+        let n = a.len();
+        let m = b.len();
+        if n == 0 {
+            total_added = total_added.saturating_add(m);
+            continue;
+        }
+        if m == 0 {
+            total_removed = total_removed.saturating_add(n);
+            continue;
+        }
+        if let Some((add, rem)) = myers_bounded(a, b, (n + m).min(MAX_MYERS_DISTANCE)) {
+            total_added = total_added.saturating_add(add);
+            total_removed = total_removed.saturating_add(rem);
+            continue;
+        }
+        let (sx, sy, ex, ey) = myers_middle_snake(a, b)?;
+        if ex < n || ey < m {
+            stack.push(DiffWork::Owned(a[ex..].to_vec(), b[ey..].to_vec()));
+        }
+        if sx > 0 || sy > 0 {
+            stack.push(DiffWork::Owned(a[..sx].to_vec(), b[..sy].to_vec()));
+        }
+    }
+    Some((
+        u32::try_from(total_added).unwrap_or(u32::MAX),
+        u32::try_from(total_removed).unwrap_or(u32::MAX),
+    ))
+}
+
+fn try_exact_pair_line_stats(
+    old: &StreamedFileSummary,
+    new: &StreamedFileSummary,
+) -> Option<(Option<u32>, Option<u32>)> {
+    if old.is_binary || new.is_binary {
+        return Some((None, None));
+    }
+    if old.size.saturating_add(new.size) > MAX_MINIMAL_BYTES {
+        return None;
+    }
+    let (Some(oh), Some(nh)) = (&old.line_hashes, &new.line_hashes) else {
+        return None;
+    };
+    let (a, r) = try_exact_myers_counts(oh, nh)?;
+    Some((Some(a), Some(r)))
+}
+
+fn parse_git_numstat(output: &str) -> Result<(Option<u32>, Option<u32>)> {
+    if output.is_empty() {
+        return Ok((Some(0), Some(0)));
+    }
+    let mut parts = output.split('\t');
+    let added_raw = parts.next().context("missing numstat added column")?;
+    let removed_raw = parts.next().context("missing numstat removed column")?;
+    if added_raw == "-" || removed_raw == "-" {
+        return Ok((None, None));
+    }
+    let added = added_raw
+        .parse::<u64>()
+        .context("invalid numstat added count")?;
+    let removed = removed_raw
+        .parse::<u64>()
+        .context("invalid numstat removed count")?;
+    Ok((
+        Some(u32::try_from(added).unwrap_or(u32::MAX)),
+        Some(u32::try_from(removed).unwrap_or(u32::MAX)),
+    ))
+}
+
+async fn git_numstat_contents_and_file(
+    old: &Contents,
+    new_target: &Path,
+) -> Result<(Option<u32>, Option<u32>)> {
+    let temp = tempfile::tempdir()?;
+    let before = temp.path().join("before");
+    let after = temp.path().join("after");
+    let old_clone = old.clone();
+    let before_write = before.clone();
+    tokio::task::spawn_blocking(move || old_clone.write_to(&before_write))
+        .await
+        .context("写入旧文件临时快照失败")??;
+    let mut src = tokio::fs::File::open(new_target).await?;
+    let mut dst = tokio::fs::File::create(&after).await?;
+    tokio::io::copy(&mut src, &mut dst).await?;
+    drop(dst);
+    let (out, _) = no_index_with_mode(&before, &after, true, false).await?;
+    parse_git_numstat(&out)
+}
+
+async fn git_numstat_contents_pair(
+    old: &Contents,
+    new: &Contents,
+) -> Result<(Option<u32>, Option<u32>)> {
+    let temp = tempfile::tempdir()?;
+    let before = temp.path().join("before");
+    let after = temp.path().join("after");
+    let old_clone = old.clone();
+    let new_clone = new.clone();
+    let before_write = before.clone();
+    let after_write = after.clone();
+    tokio::task::spawn_blocking(move || -> Result<()> {
+        old_clone.write_to(&before_write)?;
+        new_clone.write_to(&after_write)?;
+        Ok(())
+    })
+    .await
+    .context("写入文件临时快照失败")??;
+    let (out, _) = no_index_with_mode(&before, &after, true, false).await?;
+    parse_git_numstat(&out)
 }
 
 fn diff_counts_with_distance(old: &[u64], new: &[u64], max_myers: usize) -> (usize, usize) {
@@ -1838,8 +2027,20 @@ impl Snapshot {
                                     )
                                     .await?
                                 };
-                                let (a, r) =
-                                    compute_line_stats(Some(&old_sum), Some(&new_with_lines));
+                                let (a, r) = if let Some(exact) =
+                                    try_exact_pair_line_stats(&old_sum, &new_with_lines)
+                                {
+                                    exact
+                                } else {
+                                    match git_numstat_contents_and_file(old_contents, &target).await
+                                    {
+                                        Ok(stats) => stats,
+                                        Err(_) => compute_line_stats(
+                                            Some(&old_sum),
+                                            Some(&new_with_lines),
+                                        ),
+                                    }
+                                };
                                 (a, r, old_sum.sha256)
                             }
                         };
@@ -1976,7 +2177,19 @@ impl Snapshot {
             let new_sum = new
                 .map(|c| stream_contents_summary(c, both_present))
                 .transpose()?;
-            let (added, removed) = compute_line_stats(old_sum.as_ref(), new_sum.as_ref());
+            let (added, removed) = match (old, new, old_sum.as_ref(), new_sum.as_ref()) {
+                (Some(old_c), Some(new_c), Some(os), Some(ns)) => {
+                    if let Some(exact) = try_exact_pair_line_stats(os, ns) {
+                        exact
+                    } else {
+                        match git_numstat_contents_pair(old_c, new_c).await {
+                            Ok(stats) => stats,
+                            Err(_) => compute_line_stats(Some(os), Some(ns)),
+                        }
+                    }
+                }
+                _ => compute_line_stats(old_sum.as_ref(), new_sum.as_ref()),
+            };
             match (added, removed) {
                 (Some(a), Some(r)) => {
                     result.added = result.added.saturating_add(a);
@@ -2593,7 +2806,6 @@ impl FrozenTurn {
     }
 }
 async fn within_minimal_diff_budget(before: &Path, after: &Path) -> bool {
-    const MAX_MINIMAL_BYTES: u64 = 32 * 1024 * 1024;
     let Ok(meta_a) = tokio::fs::metadata(before).await else {
         return false;
     };
@@ -2623,13 +2835,22 @@ async fn within_minimal_diff_budget(before: &Path, after: &Path) -> bool {
     else {
         return false;
     };
-    // Measure the reduced shared core (after trimming common prefix/suffix and
-    // stripping disjoint lines) to match both `diff_counts_with_distance` and
-    // libxdiff's pre-Myers reduction.
-    reduced_diff_core_len(lines_a, lines_b) <= MAX_MINIMAL_PATCH_SUM
+    // Share the exact same Myers budget predicate as `try_exact_pair_line_stats`
+    // so summary counts and expanded patches never diverge across any threshold.
+    is_within_exact_myers_budget(lines_a, lines_b)
 }
 
 async fn no_index(before: &Path, after: &Path, stats: bool) -> Result<(String, bool)> {
+    let use_minimal = within_minimal_diff_budget(before, after).await;
+    no_index_with_mode(before, after, stats, use_minimal).await
+}
+
+async fn no_index_with_mode(
+    before: &Path,
+    after: &Path,
+    stats: bool,
+    use_minimal: bool,
+) -> Result<(String, bool)> {
     let mut command = Command::new("git");
     command.args([
         "diff",
@@ -2641,7 +2862,7 @@ async fn no_index(before: &Path, after: &Path, stats: bool) -> Result<(String, b
     ]);
     // Align patch generation with the exact LCS summary budget so reordered repeated
     // blocks never diverge from summary line counts due to libxdiff's greedy cutoff.
-    if within_minimal_diff_budget(before, after).await {
+    if use_minimal {
         command.arg("--minimal");
     }
     if stats {
@@ -3859,18 +4080,43 @@ mod tests {
         let p_c = make_block("prefC", 1_500);
         let p_d = make_block("prefD", 1_500);
 
-        // Larger 4-block reorder whose reduced core (30,000) exceeds MAX_MIDDLE_SNAKE_SUM
-        // so summary uses `histogram_best_chain` while patch uses `--minimal`.
-        let l_a = make_block("bigA", 4_500);
-        let l_b = make_block("bigB", 3_500);
-        let l_c = make_block("bigC", 3_500);
-        let l_d = make_block("bigD", 3_500);
+        // Larger 4-block reorders crossing MAX_MIDDLE_SNAKE_SUM (16,384) and the
+        // old 65,536 threshold (65,536 and 65,538 combined lines) using short lines
+        // so the full unified patch stays under DIFF_PREVIEW_LIMIT without truncation.
+        let make_short_block = |tag: char, lines: usize| -> String {
+            let mut out = String::with_capacity(lines * 3);
+            for i in 0..lines {
+                out.push(tag);
+                out.push((b'0' + (i % 5) as u8) as char);
+                out.push('\n');
+            }
+            out
+        };
+        let s16_a = make_short_block('a', 2_593);
+        let s16_b = make_short_block('b', 1_867);
+        let s16_c = make_short_block('c', 1_867);
+        let s16_d = make_short_block('d', 1_866);
+        let l_a = make_short_block('A', 4_500);
+        let l_b = make_short_block('B', 3_500);
+        let l_c = make_short_block('C', 3_500);
+        let l_d = make_short_block('D', 3_500);
+        let c65536_a = make_short_block('e', 10_268);
+        let c65536_b = make_short_block('f', 7_500);
+        let c65536_c = make_short_block('g', 7_500);
+        let c65536_d = make_short_block('h', 7_500);
+        let c65538_a = make_short_block('i', 10_269);
+        let c65538_b = make_short_block('j', 7_500);
+        let c65538_c = make_short_block('k', 7_500);
+        let c65538_d = make_short_block('l', 7_500);
 
         let swapped_file = repo.join("swapped.txt");
         let four_bdca_file = repo.join("four_blocks_bdca.txt");
         let four_bcda_file = repo.join("four_blocks_bcda.txt");
         let prefixed_four_file = repo.join("prefixed_four_blocks_bdca.txt");
+        let above_16384_file = repo.join("above_middle_snake_16386.txt");
         let large_four_file = repo.join("large_four_blocks_bdca.txt");
+        let four_65536_file = repo.join("four_blocks_65536.txt");
+        let four_65538_file = repo.join("four_blocks_65538.txt");
         std::fs::write(&swapped_file, format!("{a_text}{mid_text}{b_text}")).unwrap();
         std::fs::write(&four_bdca_file, format!("{f_a}{f_b}{f_c}{f_d}")).unwrap();
         std::fs::write(&four_bcda_file, format!("{f_a}{f_b}{f_c}{f_d}")).unwrap();
@@ -3879,7 +4125,18 @@ mod tests {
             format!("{prefix_1593}{p_a}{p_b}{p_c}{p_d}"),
         )
         .unwrap();
+        std::fs::write(&above_16384_file, format!("{s16_a}{s16_b}{s16_c}{s16_d}")).unwrap();
         std::fs::write(&large_four_file, format!("{l_a}{l_b}{l_c}{l_d}")).unwrap();
+        std::fs::write(
+            &four_65536_file,
+            format!("{c65536_a}{c65536_b}{c65536_c}{c65536_d}"),
+        )
+        .unwrap();
+        std::fs::write(
+            &four_65538_file,
+            format!("{c65538_a}{c65538_b}{c65538_c}{c65538_d}"),
+        )
+        .unwrap();
 
         let base = Snapshot::capture_stored(repo, &storage).await.unwrap();
 
@@ -3891,25 +4148,54 @@ mod tests {
             format!("{prefix_1593}{p_b}{p_d}{p_c}{p_a}"),
         )
         .unwrap();
+        std::fs::write(&above_16384_file, format!("{s16_b}{s16_d}{s16_c}{s16_a}")).unwrap();
         std::fs::write(&large_four_file, format!("{l_b}{l_d}{l_c}{l_a}")).unwrap();
+        std::fs::write(
+            &four_65536_file,
+            format!("{c65536_b}{c65536_d}{c65536_c}{c65536_a}"),
+        )
+        .unwrap();
+        std::fs::write(
+            &four_65538_file,
+            format!("{c65538_b}{c65538_d}{c65538_c}{c65538_a}"),
+        )
+        .unwrap();
 
         let summary = base.summary(repo).await.unwrap();
-        assert_eq!(summary.entries.len(), 5);
+        let after = Snapshot::capture_stored(repo, &storage).await.unwrap();
+        let frozen_summary = base
+            .materialized()
+            .unwrap()
+            .compare_loaded(&after.materialized().unwrap())
+            .await
+            .unwrap();
+        assert_eq!(summary.entries.len(), 8);
+        assert_eq!(frozen_summary.entries.len(), 8);
 
-        for (name, expected) in [
-            ("swapped.txt", 3_020u32),
-            ("four_blocks_bdca.txt", 2_500u32),
-            ("four_blocks_bcda.txt", 1_500u32),
-            ("prefixed_four_blocks_bdca.txt", 3_600u32),
-            ("large_four_blocks_bdca.txt", 8_000u32),
+        for (name, exact_expected) in [
+            ("swapped.txt", Some(3_020u32)),
+            ("four_blocks_bdca.txt", Some(2_500u32)),
+            ("four_blocks_bcda.txt", Some(1_500u32)),
+            ("prefixed_four_blocks_bdca.txt", Some(3_600u32)),
+            ("above_middle_snake_16386.txt", None),
+            ("large_four_blocks_bdca.txt", None),
+            ("four_blocks_65536.txt", None),
+            ("four_blocks_65538.txt", None),
         ] {
             let entry = summary
                 .entries
                 .iter()
                 .find(|e| e.path == name)
                 .expect("summary entry present");
-            assert_eq!(entry.added, Some(expected), "{name} added");
-            assert_eq!(entry.removed, Some(expected), "{name} removed");
+            let frozen_entry = frozen_summary
+                .entries
+                .iter()
+                .find(|e| e.path == name)
+                .expect("frozen summary entry present");
+            if let Some(expected) = exact_expected {
+                assert_eq!(entry.added, Some(expected), "{name} added");
+                assert_eq!(entry.removed, Some(expected), "{name} removed");
+            }
             let (patch, truncated) = base.patch(repo, name).await.unwrap();
             assert!(!truncated, "{name} patch should fit preview budget");
             let patch_added = patch
@@ -3920,11 +4206,29 @@ mod tests {
                 .lines()
                 .filter(|l| l.starts_with('-') && !l.starts_with("---"))
                 .count() as u32;
-            assert_eq!(entry.added, Some(patch_added), "{name} summary vs patch +");
+            assert!(
+                patch_added > 0 && patch_removed > 0,
+                "{name} non-empty patch"
+            );
+            assert_eq!(
+                entry.added,
+                Some(patch_added),
+                "{name} live summary vs patch +"
+            );
             assert_eq!(
                 entry.removed,
                 Some(patch_removed),
-                "{name} summary vs patch -"
+                "{name} live summary vs patch -"
+            );
+            assert_eq!(
+                frozen_entry.added,
+                Some(patch_added),
+                "{name} frozen summary vs patch +"
+            );
+            assert_eq!(
+                frozen_entry.removed,
+                Some(patch_removed),
+                "{name} frozen summary vs patch -"
             );
         }
     }

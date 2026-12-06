@@ -6908,3 +6908,142 @@ it("prunes archived sessions when host compensation receives a reset snapshot or
   ]);
   expect(hook.result.current.sessions[0]?.status).toBe("failed");
 });
+
+it("does not resurrect an archived session when a stale current-project sessions RPC resolves late", async () => {
+  vi.useFakeTimers();
+  const base = mocks.request.getMockImplementation()!;
+  let resolveStaleSessions: ((r: ProtocolResponse) => void) | undefined;
+  let sessionsCalls = 0;
+
+  const sA: Session = {
+    id: "stale-list-a",
+    project_id: "p",
+    title: "Session A",
+    agent: "claude",
+    native_id: null,
+    model: null,
+    effort: null,
+    permission_mode: null,
+    status: "completed",
+    created_at: 1,
+    custom_title: false,
+    title_requested: false,
+    pinned_at: null,
+    unread: false,
+    archived: false,
+    agent_session_open: false,
+    agent_session_busy: false,
+  };
+  const sB: Session = {
+    ...sA,
+    id: "stale-list-b",
+    title: "Session B",
+    created_at: 2,
+  };
+
+  mocks.connect.mockResolvedValue({
+    kind: "hello",
+    version: "0.1.0",
+    server_id: "srv-stale-list",
+    incremental_sync: true,
+    event_stream: true,
+    agents: [],
+  });
+  mocks.request.mockImplementation((host, req) => {
+    if (req.method === "projects") {
+      return Promise.resolve({
+        kind: "projects",
+        projects: [{ id: "p", name: "P", path: "/p" }],
+      });
+    }
+    if (req.method === "sessions") {
+      sessionsCalls += 1;
+      if (sessionsCalls === 1) {
+        return new Promise<ProtocolResponse>((resolve) => {
+          resolveStaleSessions = resolve;
+        });
+      }
+      return Promise.resolve({ kind: "sessions", sessions: [sB] });
+    }
+    if (req.method === "subscribe_host") {
+      return Promise.resolve({
+        kind: "session_states",
+        server_id: "srv-stale-list",
+        state_seq: 3,
+        runtime_seq: 1,
+        reset: true,
+        patches: [],
+        upserts: [
+          { session: sA, updated_at: 3, last_event_seq: 10 },
+          { session: sB, updated_at: 3, last_event_seq: 10 },
+        ],
+      });
+    }
+    if (req.method === "sync_session_states") {
+      return Promise.resolve({
+        kind: "session_states",
+        server_id: "srv-stale-list",
+        state_seq: 4,
+        runtime_seq: 1,
+        reset: false,
+        patches: [],
+        upserts: [],
+      });
+    }
+    return base(host, req);
+  });
+
+  const hook = renderHook(useWorkbench);
+  await act(async () => {});
+  expect(sessionsCalls).toBe(1);
+  expect(hook.result.current.sessions.map((s) => s.id)).toEqual([
+    "stale-list-a",
+    "stale-list-b",
+  ]);
+
+  // 1. Archive delta for session A arrives while the initial `sessions` RPC is still in flight.
+  await act(async () => {
+    window.dispatchEvent(
+      new CustomEvent(HOST_STREAM_EVENT, {
+        detail: {
+          host_id: "local",
+          server_id: "srv-stale-list",
+          event: {
+            kind: "session_states",
+            server_id: "srv-stale-list",
+            state_seq: 4,
+            runtime_seq: 1,
+            reset: false,
+            patches: [],
+            upserts: [
+              {
+                session: { ...sA, archived: true },
+                updated_at: 4,
+                last_event_seq: 10,
+              },
+            ],
+          },
+        },
+      }),
+    );
+  });
+  expect(hook.result.current.sessions.map((s) => s.id)).toEqual([
+    "stale-list-b",
+  ]);
+
+  // 2. The stale `sessions` response containing unarchived A finally resolves.
+  //    It must NOT resurrect A, and subsequent compensation syncs keep A absent.
+  await act(async () => {
+    resolveStaleSessions?.({ kind: "sessions", sessions: [sA, sB] });
+  });
+  expect(hook.result.current.sessions.map((s) => s.id)).toEqual([
+    "stale-list-b",
+  ]);
+
+  await act(async () => {
+    await vi.advanceTimersByTimeAsync(60_000);
+  });
+  expect(hook.result.current.sessions.map((s) => s.id)).toEqual([
+    "stale-list-b",
+  ]);
+});

@@ -66,6 +66,7 @@ import {
 } from "./sessionEquality";
 import { HistoryCache } from "./historyCache";
 import {
+  applySessionPatch,
   applyStatesToPinnedSessions,
   applyStatesToProjectSessions,
   HOST_SESSION_STATES_EVENT,
@@ -137,11 +138,24 @@ type HostSyncWatermark = {
   runtimeSeq: number;
   resetStateSeq: number;
   resetRuntimeSeq: number;
+  resetComplete: boolean;
 };
 
 type SessionSyncWatermark = {
   stateSeq: number;
   runtimeSeq: number;
+  archived?: boolean;
+  projectId?: string;
+  session?: Session;
+  patch?: Extract<Response, { kind: "session_states" }>["patches"][number];
+};
+
+type SessionsFetchSnapshot = {
+  serverId: string | undefined;
+  stateSeq: number;
+  runtimeSeq: number;
+  localMutationSeq: number;
+  fetchGen: number;
 };
 
 type HostCompensationOptions = {
@@ -388,6 +402,13 @@ export function useWorkbench() {
   const sessionSyncWatermarks = useRef(
     new BoundedMap<string, SessionSyncWatermark>(MAX_SESSION_META_ENTRIES),
   );
+  const localMutationSeq = useRef(0);
+  const localSessionMutations = useRef(
+    new BoundedMap<string, { gen: number; session: Session }>(
+      MAX_SESSION_META_ENTRIES,
+    ),
+  );
+  const sessionsFetchGen = useRef(new Map<string, number>());
   const knownSessionMeta = useRef(
     new BoundedMap<string, KnownSessionMeta>(MAX_SESSION_META_ENTRIES),
   );
@@ -422,6 +443,9 @@ export function useWorkbench() {
     }
     for (const key of Array.from(sessionSyncWatermarks.current.keys())) {
       if (key.startsWith(prefix)) sessionSyncWatermarks.current.delete(key);
+    }
+    for (const key of Array.from(localSessionMutations.current.keys())) {
+      if (key.startsWith(prefix)) localSessionMutations.current.delete(key);
     }
     if (clearSyncedVersions) {
       for (const key of Array.from(
@@ -471,6 +495,129 @@ export function useWorkbench() {
       });
     focusQueues.current.set(targetHostId, next);
   }
+  function beginProjectSessionsFetch(
+    targetHostId: string,
+    pid: string,
+  ): SessionsFetchSnapshot {
+    const fetchKey = JSON.stringify([targetHostId, pid]);
+    const fetchGen = (sessionsFetchGen.current.get(fetchKey) ?? 0) + 1;
+    sessionsFetchGen.current.set(fetchKey, fetchGen);
+    const wm = hostSyncWatermarks.current.get(targetHostId);
+    return {
+      serverId: hostHellos.current.get(targetHostId)?.server_id,
+      stateSeq: wm?.stateSeq ?? 0,
+      runtimeSeq: wm?.runtimeSeq ?? 0,
+      localMutationSeq: localMutationSeq.current,
+      fetchGen,
+    };
+  }
+  function isProjectSessionsFetchCurrent(
+    targetHostId: string,
+    pid: string,
+    snap: SessionsFetchSnapshot,
+  ): boolean {
+    if (!liveHosts.current.has(targetHostId)) return false;
+    if (
+      snap.serverId &&
+      hostHellos.current.get(targetHostId)?.server_id !== snap.serverId
+    ) {
+      return false;
+    }
+    if (
+      selection.current.hostId !== targetHostId ||
+      selection.current.projectId !== pid
+    ) {
+      return false;
+    }
+    return (
+      sessionsFetchGen.current.get(JSON.stringify([targetHostId, pid])) ===
+      snap.fetchGen
+    );
+  }
+  function mergeFetchedProjectSessions(
+    targetHostId: string,
+    pid: string,
+    fetched: readonly Session[],
+    snap: SessionsFetchSnapshot,
+    old: readonly Session[],
+    keepSelectedId?: string,
+  ): Session[] {
+    const oldById = new Map(old.map((s) => [s.id, s]));
+    const curHostWm = hostSyncWatermarks.current.get(targetHostId);
+    const completeResetAfterStart =
+      curHostWm !== undefined &&
+      curHostWm.resetComplete &&
+      (curHostWm.resetStateSeq > snap.stateSeq ||
+        curHostWm.resetRuntimeSeq > snap.runtimeSeq);
+    const merged: Session[] = [];
+    for (const freshSession of fetched) {
+      const key = JSON.stringify([targetHostId, freshSession.id]);
+      const existing = oldById.get(freshSession.id);
+      const sWm = sessionSyncWatermarks.current.get(key);
+      const syncedAfterStart =
+        sWm !== undefined &&
+        (sWm.stateSeq > snap.stateSeq || sWm.runtimeSeq > snap.runtimeSeq);
+      const localMut = localSessionMutations.current.get(key);
+      const mutatedLocallyAfterStart =
+        localMut !== undefined && localMut.gen > snap.localMutationSeq;
+      if (syncedAfterStart) {
+        const hiddenFromProject =
+          sWm.archived === true ||
+          (sWm.projectId !== undefined && sWm.projectId !== pid);
+        if (hiddenFromProject && freshSession.id !== keepSelectedId) {
+          continue;
+        }
+        if (existing) {
+          merged.push(existing);
+        } else if (sWm.session) {
+          merged.push(sWm.session);
+        } else if (sWm.patch) {
+          merged.push(applySessionPatch(freshSession, sWm.patch));
+        } else {
+          merged.push(freshSession);
+        }
+        continue;
+      }
+      if (mutatedLocallyAfterStart) {
+        const hiddenFromProject =
+          localMut.session.archived || localMut.session.project_id !== pid;
+        if (hiddenFromProject && freshSession.id !== keepSelectedId) {
+          continue;
+        }
+        merged.push(existing ?? localMut.session);
+        continue;
+      }
+      if (
+        completeResetAfterStart &&
+        !existing &&
+        freshSession.id !== keepSelectedId
+      ) {
+        continue;
+      }
+      merged.push(freshSession);
+    }
+    const mergedIds = new Set(merged.map((s) => s.id));
+    for (const existing of old) {
+      if (mergedIds.has(existing.id)) continue;
+      const key = JSON.stringify([targetHostId, existing.id]);
+      const sWm = sessionSyncWatermarks.current.get(key);
+      const syncedAfterStart =
+        sWm !== undefined &&
+        (sWm.stateSeq > snap.stateSeq || sWm.runtimeSeq > snap.runtimeSeq);
+      const localMut = localSessionMutations.current.get(key);
+      const mutatedLocallyAfterStart =
+        localMut !== undefined && localMut.gen > snap.localMutationSeq;
+      if (
+        existing.id === keepSelectedId ||
+        ((syncedAfterStart || mutatedLocallyAfterStart) &&
+          !existing.archived &&
+          existing.project_id === pid)
+      ) {
+        merged.push(existing);
+      }
+    }
+    return sameSessionList(old, merged) ? (old as Session[]) : merged;
+  }
   function applyHostStateFrame(
     targetHostId: string,
     frame: Extract<Response, { kind: "session_states" }>,
@@ -496,68 +643,39 @@ export function useWorkbench() {
       frame.reset &&
       sameServer &&
       (frame.state_seq < prev.stateSeq || frame.runtime_seq < prev.runtimeSeq);
+    const shouldReconcileProjects =
+      frame.reset &&
+      prev !== undefined &&
+      (isStaleReset || frame.upserts.length >= SESSION_STATES_RESET_LIMIT);
     let effectiveFrame = frame;
     const reconcileProjectAfterReset = () => {
       if (
-        !frame.reset ||
-        prev === undefined ||
-        (!isStaleReset && frame.upserts.length < SESSION_STATES_RESET_LIMIT) ||
+        !shouldReconcileProjects ||
         selection.current.hostId !== targetHostId ||
         !selection.current.projectId
       ) {
         return;
       }
       const pid = selection.current.projectId;
-      const serverId = frame.server_id;
-      const snapWm = hostSyncWatermarks.current.get(targetHostId);
-      const snapStateSeq = snapWm?.stateSeq ?? 0;
-      const snapRuntimeSeq = snapWm?.runtimeSeq ?? 0;
+      const snap = beginProjectSessionsFetch(targetHostId, pid);
       void request(targetHostId, { method: "sessions", project_id: pid })
         .then((r) => {
           if (
             r.kind !== "sessions" ||
-            !liveHosts.current.has(targetHostId) ||
-            hostHellos.current.get(targetHostId)?.server_id !== serverId ||
-            selection.current.hostId !== targetHostId ||
-            selection.current.projectId !== pid
+            !isProjectSessionsFetchCurrent(targetHostId, pid, snap)
           ) {
             return;
           }
-          setSessions((old) => {
-            const oldById = new Map(old.map((s) => [s.id, s]));
-            const merged = r.sessions.map((freshSession) => {
-              const existing = oldById.get(freshSession.id);
-              const sWm = sessionSyncWatermarks.current.get(
-                JSON.stringify([targetHostId, freshSession.id]),
-              );
-              if (
-                existing &&
-                sWm &&
-                (sWm.stateSeq > snapStateSeq || sWm.runtimeSeq > snapRuntimeSeq)
-              ) {
-                return existing;
-              }
-              return freshSession;
-            });
-            const mergedIds = new Set(merged.map((s) => s.id));
-            for (const existing of old) {
-              if (mergedIds.has(existing.id)) continue;
-              const sWm = sessionSyncWatermarks.current.get(
-                JSON.stringify([targetHostId, existing.id]),
-              );
-              const pushedDuringRefresh =
-                sWm !== undefined &&
-                (sWm.stateSeq > snapStateSeq ||
-                  sWm.runtimeSeq > snapRuntimeSeq);
-              if (
-                existing.id === selectedSessionId.current ||
-                (pushedDuringRefresh && !existing.archived)
-              ) {
-                merged.push(existing);
-              }
-            }
-            return sameSessionList(old, merged) ? old : merged;
-          });
+          setSessions((old) =>
+            mergeFetchedProjectSessions(
+              targetHostId,
+              pid,
+              r.sessions,
+              snap,
+              old,
+              selectedSessionId.current || undefined,
+            ),
+          );
         })
         .catch(() => {
           /* Subsequent compensation cycles will reconcile if this refresh fails. */
@@ -575,17 +693,31 @@ export function useWorkbench() {
         runtimeSeq: frame.runtime_seq,
         resetStateSeq: frame.state_seq,
         resetRuntimeSeq: frame.runtime_seq,
+        resetComplete:
+          frame.reset && frame.upserts.length < SESSION_STATES_RESET_LIMIT,
       });
       for (const upsert of frame.upserts) {
         sessionSyncWatermarks.current.set(
           JSON.stringify([targetHostId, upsert.session.id]),
-          { stateSeq: frame.state_seq, runtimeSeq: frame.runtime_seq },
+          {
+            stateSeq: frame.state_seq,
+            runtimeSeq: frame.runtime_seq,
+            archived: upsert.session.archived,
+            projectId: upsert.session.project_id,
+            session: upsert.session,
+          },
         );
       }
       for (const patch of frame.patches) {
         sessionSyncWatermarks.current.set(
           JSON.stringify([targetHostId, patch.id]),
-          { stateSeq: frame.state_seq, runtimeSeq: frame.runtime_seq },
+          {
+            stateSeq: frame.state_seq,
+            runtimeSeq: frame.runtime_seq,
+            archived: patch.archived,
+            projectId: patch.project_id,
+            patch,
+          },
         );
       }
     } else {
@@ -634,14 +766,28 @@ export function useWorkbench() {
       for (const upsert of keptUpserts) {
         sessionSyncWatermarks.current.set(
           JSON.stringify([targetHostId, upsert.session.id]),
-          { stateSeq: frame.state_seq, runtimeSeq: frame.runtime_seq },
+          {
+            stateSeq: frame.state_seq,
+            runtimeSeq: frame.runtime_seq,
+            archived: upsert.session.archived,
+            projectId: upsert.session.project_id,
+            session: upsert.session,
+          },
         );
       }
       for (const patch of keptPatches) {
-        sessionSyncWatermarks.current.set(
-          JSON.stringify([targetHostId, patch.id]),
-          { stateSeq: frame.state_seq, runtimeSeq: frame.runtime_seq },
-        );
+        const key = JSON.stringify([targetHostId, patch.id]);
+        const prevWm = sessionSyncWatermarks.current.get(key);
+        sessionSyncWatermarks.current.set(key, {
+          stateSeq: frame.state_seq,
+          runtimeSeq: frame.runtime_seq,
+          archived: patch.archived,
+          projectId: patch.project_id,
+          ...(prevWm?.session
+            ? { session: applySessionPatch(prevWm.session, patch) }
+            : {}),
+          patch,
+        });
       }
       const hostCrossed =
         (frame.state_seq < prev.stateSeq &&
@@ -665,6 +811,22 @@ export function useWorkbench() {
       }
       if (keptUpserts.length === 0 && keptPatches.length === 0) {
         reconcileProjectAfterReset();
+        if (shouldReconcileProjects) {
+          window.dispatchEvent(
+            new CustomEvent(HOST_SESSION_STATES_EVENT, {
+              detail: {
+                hostId: targetHostId,
+                frame: {
+                  ...frame,
+                  reset: false,
+                  upserts: [],
+                  patches: [],
+                },
+                reconcileProjects: true,
+              },
+            }),
+          );
+        }
         return;
       }
       effectiveFrame = {
@@ -755,7 +917,11 @@ export function useWorkbench() {
     }
     window.dispatchEvent(
       new CustomEvent(HOST_SESSION_STATES_EVENT, {
-        detail: { hostId: targetHostId, frame: effectiveFrame },
+        detail: {
+          hostId: targetHostId,
+          frame: effectiveFrame,
+          ...(shouldReconcileProjects ? { reconcileProjects: true } : {}),
+        },
       }),
     );
   }
@@ -1574,12 +1740,17 @@ export function useWorkbench() {
     let disposed = false;
     let timer: ReturnType<typeof setTimeout>;
     const refresh = async () => {
+      const snap = beginProjectSessionsFetch(hostId, projectId);
       try {
         const r = await request(hostId, {
           method: "sessions",
           project_id: projectId,
         });
-        if (!disposed && r.kind === "sessions") {
+        if (
+          !disposed &&
+          r.kind === "sessions" &&
+          isProjectSessionsFetchCurrent(hostId, projectId, snap)
+        ) {
           const pending = pendingSession.current;
           const desired =
             pending?.hostId === hostId && pending.projectId === projectId
@@ -1591,7 +1762,11 @@ export function useWorkbench() {
               session_id: desired,
               after: Number.MAX_SAFE_INTEGER,
             });
-            if (disposed) return;
+            if (
+              disposed ||
+              !isProjectSessionsFetchCurrent(hostId, projectId, snap)
+            )
+              return;
             if (
               detail.kind === "events" &&
               detail.session.project_id === projectId
@@ -1599,16 +1774,16 @@ export function useWorkbench() {
               r.sessions.push(detail.session);
           }
           if (desired) pendingSession.current = null;
-          setSessions((old) => {
-            const selected = old.find(
-              (s) => s.id === selectedSessionId.current,
-            );
-            const next =
-              selected && !r.sessions.some((s) => s.id === selected.id)
-                ? [...r.sessions, selected]
-                : r.sessions;
-            return sameSessionList(old, next) ? old : next;
-          });
+          setSessions((old) =>
+            mergeFetchedProjectSessions(
+              hostId,
+              projectId,
+              r.sessions,
+              snap,
+              old,
+              selectedSessionId.current || desired || undefined,
+            ),
+          );
           setSessionId((id) => sessionAfterRefresh(id, desired, draft.current));
         }
       } catch (e) {
@@ -2381,6 +2556,14 @@ export function useWorkbench() {
     hostConnectionVersions[hostId],
   ]);
   function updateSession(targetHostId: string, value: Session) {
+    localMutationSeq.current += 1;
+    localSessionMutations.current.set(
+      JSON.stringify([targetHostId, value.id]),
+      {
+        gen: localMutationSeq.current,
+        session: value,
+      },
+    );
     setPinCache((old) => {
       const prevList = old[targetHostId] ?? [];
       const shouldInclude = value.pinned_at !== null && !value.archived;

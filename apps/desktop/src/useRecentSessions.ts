@@ -57,6 +57,7 @@ export function useRecentSessions(
     if (!active) return;
     let disposed = false;
     const timers = new Map<string, ReturnType<typeof setTimeout>>();
+    const activeFrames = new Map<string, HostSessionStatesDetail["frame"][]>();
     const targets = (JSON.parse(scope) as [string, number][]).map(([id]) => id);
     for (const hostId of targets) {
       let pending = false;
@@ -94,8 +95,10 @@ export function useRecentSessions(
           }));
         }
         let retryAutomatically = true;
+        const inFlightFrames: HostSessionStatesDetail["frame"][] = [];
+        activeFrames.set(hostId, inFlightFrames);
         try {
-          const sessions: RecentSession[] = [];
+          let sessions: RecentSession[] = [];
           let next: RecentCursor | null = null;
           for (let page = 0; page < depth; page++) {
             const result = await request(hostId, {
@@ -113,6 +116,9 @@ export function useRecentSessions(
             sessions.push(...result.sessions);
             next = result.next;
             if (!next) break;
+          }
+          for (const frame of inFlightFrames) {
+            sessions = applyStatesToRecentSessions(sessions, frame);
           }
           depths.current.set(hostId, depth);
           setHosts((previous) => {
@@ -169,6 +175,9 @@ export function useRecentSessions(
               },
             }));
         } finally {
+          if (activeFrames.get(hostId) === inFlightFrames) {
+            activeFrames.delete(hostId);
+          }
           pending = false;
           if (!disposed) {
             if (reloadQueued) {
@@ -194,6 +203,7 @@ export function useRecentSessions(
     const onHostStates = (event: globalThis.Event) => {
       const detail = (event as CustomEvent<HostSessionStatesDetail>).detail;
       if (!detail || !targets.includes(detail.hostId)) return;
+      activeFrames.get(detail.hostId)?.push(detail.frame);
       setHosts((previous) => {
         const existing = previous[detail.hostId];
         if (!existing?.loaded) return previous;

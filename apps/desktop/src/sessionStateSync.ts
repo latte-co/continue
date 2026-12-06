@@ -13,6 +13,12 @@ export const SESSION_STATES_RESET_LIMIT = 200;
 export interface HostSessionStatesDetail {
   hostId: string;
   frame: Extract<Response, { kind: "session_states" }>;
+  /**
+   * Set when a reset snapshot was truncated (`>= SESSION_STATES_RESET_LIMIT`)
+   * or stale relative to prior watermarks, so background project views must
+   * re-fetch `sessions` to reconcile archived or removed items.
+   */
+  reconcileProjects?: boolean;
 }
 
 export function applySessionPatch(
