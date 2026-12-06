@@ -1,5 +1,6 @@
 //! Host-owned interactive PTYs. Output is a bounded byte ring, never persisted.
 use anyhow::{Context, Result, bail};
+use filedescriptor::AsRawSocketDescriptor;
 use latte_work_protocol::{Response, TerminalInfo};
 use nix::{
     sys::signal::{Signal, killpg},
@@ -605,67 +606,114 @@ preexec_functions+=(__latte_preexec)\n"
             // Preserve `CommandBuilder::new_default_prog()` so Bash launches with `argv[0] = "-bash"`
             // (`login_shell` on, reading `/etc/profile` + `~/.bash_profile`/`~/.bash_login`/`~/.profile`
             // and honoring `logout` / `~/.bash_logout`) while installing OSC prompt hooks via env.
-            let mut cmd = CommandBuilder::new_default_prog();
-            cmd.cwd(cwd);
-            cmd.env("TERM", "xterm-256color");
-            cmd.env("COLORTERM", "truecolor");
-            let mut unexport = Vec::new();
-            let orig_prompt = cmd
-                .get_env("PROMPT_COMMAND")
-                .and_then(std::ffi::OsStr::to_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_owned);
-            if orig_prompt.is_none() {
-                unexport.push("PROMPT_COMMAND");
+            // On Bash < 4.4 (including macOS `/bin/bash` 3.2 where `PS0` does not exist), install a
+            // one-shot armed `DEBUG` trap so queued/back-to-back commands emit `busy` after `idle`.
+            if let Ok(shim_dir) = tempfile::tempdir() {
+                let init_path = shim_dir.path().join("bash_init.sh");
+                let quoted_init =
+                    format!("'{}'", init_path.to_string_lossy().replace('\'', "'\\''"));
+                let mut cmd = CommandBuilder::new_default_prog();
+                cmd.cwd(cwd);
+                cmd.env("TERM", "xterm-256color");
+                cmd.env("COLORTERM", "truecolor");
+                let mut unexport = Vec::new();
+                let orig_prompt = cmd
+                    .get_env("PROMPT_COMMAND")
+                    .and_then(std::ffi::OsStr::to_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned);
+                if orig_prompt.is_none() {
+                    unexport.push("PROMPT_COMMAND");
+                }
+                let orig_ps2 = cmd
+                    .get_env("PS2")
+                    .and_then(std::ffi::OsStr::to_str)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned);
+                if orig_ps2.is_none() {
+                    unexport.push("PS2");
+                }
+                let orig_ps0 = cmd
+                    .get_env("PS0")
+                    .and_then(std::ffi::OsStr::to_str)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned);
+                if orig_ps0.is_none() {
+                    unexport.push("PS0");
+                }
+                let unexport_line = if unexport.is_empty() {
+                    String::new()
+                } else {
+                    format!("export -n {} 2>/dev/null || true\n", unexport.join(" "))
+                };
+                let bash_init = format!(
+                    "\
+__latte_saved_ec=$?\n\
+__latte_init_done=1\n\
+{unexport_line}\
+__latte_preprompt() {{\n\
+  __latte_saved_ec=$?\n\
+  __latte_armed=0\n\
+  return $__latte_saved_ec\n\
+}}\n\
+__latte_debug() {{\n\
+  [[ -n \"${{COMP_LINE:-}}\" || \"${{FUNCNAME[1]:-}}\" == \"__latte_prompt\" || \"${{FUNCNAME[1]:-}}\" == \"__latte_preprompt\" ]] && return\n\
+  if [[ \"${{__latte_armed:-0}}\" == \"1\" ]]; then\n\
+    __latte_armed=0\n\
+    builtin printf '\\e]777;latte-state;{nonce};busy\\a'\n\
+  fi\n\
+}}\n\
+__latte_prompt() {{\n\
+  local __latte_ec=${{__latte_saved_ec:-$?}}\n\
+  __latte_armed=0\n\
+  unset __latte_saved_ec\n\
+  case \"${{PS2:-}}\" in *\"latte-state;{nonce};busy\"*) ;; *) PS2=\"\\[\\e]777;latte-state;{nonce};busy\\a\\]${{PS2:-> }}\" ;; esac\n\
+  case \"${{PS0:-}}\" in *\"latte-state;{nonce};busy\"*) ;; *) PS0=\"\\e]777;latte-state;{nonce};busy\\a${{PS0:-}}\" ;; esac\n\
+  if [[ -z \"${{BASH_VERSINFO[0]:-}}\" || \"${{BASH_VERSINFO[0]}}\" -lt 4 || ( \"${{BASH_VERSINFO[0]}}\" -eq 4 && \"${{BASH_VERSINFO[1]:-0}}\" -lt 4 ) ]]; then\n\
+    case \"$(builtin trap -p DEBUG)\" in *\"__latte_debug\"*) ;; \"\") builtin trap '__latte_debug' DEBUG ;; esac\n\
+  fi\n\
+  builtin printf '\\e]7;file://localhost%s\\a\\e]777;latte-state;{nonce};idle\\a' \"${{PWD//'%'/%25}}\"\n\
+  __latte_armed=1\n\
+  return $__latte_ec\n\
+}}\n\
+case \"${{PROMPT_COMMAND:-}}\" in\n\
+  *\"then . {quoted_init}; fi\")\n\
+    PROMPT_COMMAND=\"__latte_preprompt; ${{PROMPT_COMMAND}}; __latte_prompt\"\n\
+    __latte_prompt\n\
+    ;;\n\
+  *)\n\
+    PROMPT_COMMAND=\"__latte_preprompt; ${{PROMPT_COMMAND}}; __latte_prompt\"\n\
+    (exit $__latte_saved_ec)\n\
+    ;;\n\
+esac\n"
+                );
+                if std::fs::write(&init_path, bash_init).is_ok() {
+                    let boot_guard = format!(
+                        "if [[ -z \"${{__latte_init_done:-}}\" ]]; then . {quoted_init}; fi"
+                    );
+                    let combined_prompt = match orig_prompt {
+                        Some(existing) => format!("{existing}; {boot_guard}"),
+                        None => boot_guard,
+                    };
+                    cmd.env("PROMPT_COMMAND", combined_prompt);
+                    cmd.env(
+                        "PS2",
+                        format!(
+                            "\\[\\e]777;latte-state;{nonce};busy\\a\\]{}",
+                            orig_ps2.as_deref().unwrap_or("> ")
+                        ),
+                    );
+                    cmd.env(
+                        "PS0",
+                        format!(
+                            "\\e]777;latte-state;{nonce};busy\\a{}",
+                            orig_ps0.as_deref().unwrap_or("")
+                        ),
+                    );
+                    return (cmd, expected_comm, Some(shim_dir));
+                }
             }
-            let orig_ps2 = cmd
-                .get_env("PS2")
-                .and_then(std::ffi::OsStr::to_str)
-                .filter(|s| !s.is_empty())
-                .map(str::to_owned);
-            if orig_ps2.is_none() {
-                unexport.push("PS2");
-            }
-            let orig_ps0 = cmd
-                .get_env("PS0")
-                .and_then(std::ffi::OsStr::to_str)
-                .filter(|s| !s.is_empty())
-                .map(str::to_owned);
-            if orig_ps0.is_none() {
-                unexport.push("PS0");
-            }
-            let unexport_clause = if unexport.is_empty() {
-                String::new()
-            } else {
-                format!("export -n {} 2>/dev/null || true; ", unexport.join(" "))
-            };
-            let hook = format!(
-                "__latte_prompt() {{ local __latte_ec=$?; {unexport_clause}\
-case \"${{PS2:-}}\" in *\"latte-state;{nonce};busy\"*) ;; *) PS2=\"\\[\\e]777;latte-state;{nonce};busy\\a\\]${{PS2:-> }}\" ;; esac; \
-case \"${{PS0:-}}\" in *\"latte-state;{nonce};busy\"*) ;; *) PS0=\"\\e]777;latte-state;{nonce};busy\\a${{PS0:-}}\" ;; esac; \
-builtin printf '\\e]7;file://localhost%s\\a\\e]777;latte-state;{nonce};idle\\a' \"${{PWD//'%'/%25}}\"; return $__latte_ec; }}; __latte_prompt"
-            );
-            let combined_prompt = match orig_prompt {
-                Some(existing) => format!("{hook}; {existing}"),
-                None => hook,
-            };
-            cmd.env("PROMPT_COMMAND", combined_prompt);
-            cmd.env(
-                "PS2",
-                format!(
-                    "\\[\\e]777;latte-state;{nonce};busy\\a\\]{}",
-                    orig_ps2.as_deref().unwrap_or("> ")
-                ),
-            );
-            cmd.env(
-                "PS0",
-                format!(
-                    "\\e]777;latte-state;{nonce};busy\\a{}",
-                    orig_ps0.as_deref().unwrap_or("")
-                ),
-            );
-            return (cmd, expected_comm, None);
         }
         Some("sh" | "dash" | "ash" | "ksh") => {
             if let Ok(shim_dir) = tempfile::tempdir() {
@@ -676,6 +724,23 @@ if [ -n \"${{LATTE_WORK_ORIG_ENV:-}}\" ] && [ -r \"$LATTE_WORK_ORIG_ENV\" ]; the
 if [ -n \"${{LATTE_WORK_ORIG_ENV+x}}\" ]; then ENV=\"$LATTE_WORK_ORIG_ENV\"; export ENV; else unset ENV; fi\n\
 unset LATTE_WORK_ORIG_ENV\n\
 if [ -n \"${{BASH_VERSION:-}}\" ]; then\n\
+  __latte_sh_debug() {{\n\
+    [ -n \"${{COMP_LINE:-}}\" ] && return\n\
+    [ \"${{FUNCNAME[1]:-}}\" = \"__latte_sh_prompt\" ] && return\n\
+    if [ \"${{__latte_armed:-0}}\" = \"1\" ]; then\n\
+      __latte_armed=0\n\
+      builtin printf '\\e]777;latte-state;{nonce};busy\\a'\n\
+    fi\n\
+  }}\n\
+  __latte_sh_prompt() {{\n\
+    local __latte_ec=$?\n\
+    __latte_armed=0\n\
+    case \"$(builtin trap -p DEBUG)\" in *\"__latte_sh_debug\"*) ;; \"\") builtin trap '__latte_sh_debug' DEBUG ;; esac\n\
+    builtin printf '\\e]7;file://localhost%s\\a\\e]777;latte-state;{nonce};idle\\a' \"$PWD\"\n\
+    __latte_armed=1\n\
+    return $__latte_ec\n\
+  }}\n\
+  PROMPT_COMMAND=\"__latte_sh_prompt${{PROMPT_COMMAND:+; $PROMPT_COMMAND}}\"\n\
   PS1=\"\\[\\e]777;latte-state;{nonce};idle\\a\\]${{PS1:-\\$ }}\"\n\
   PS2=\"\\[\\e]777;latte-state;{nonce};busy\\a\\]${{PS2:-> }}\"\n\
 else\n\
@@ -921,6 +986,7 @@ impl Terminals {
         let fd = pair.master.as_raw_fd().context("Host 不支持 Unix PTY")?;
         let mut reader = filedescriptor::FileDescriptor::dup(&fd)?;
         reader.set_non_blocking(true)?;
+        let poll_fd = reader.try_clone()?;
         let mut writer = reader.try_clone()?;
         let child = pair
             .slave
@@ -972,62 +1038,134 @@ impl Terminals {
             input,
             stopped: stopped.clone(),
         };
+        struct PtyReader {
+            fd: filedescriptor::FileDescriptor,
+            osc_tail: Vec<u8>,
+            state_tail: Vec<u8>,
+            eof: bool,
+        }
+        impl PtyReader {
+            fn drain_available(
+                &mut self,
+                nonce: &str,
+                live_cwd: &Mutex<Option<String>>,
+                tracker: &PromptTracker,
+                output_seq: &AtomicU64,
+                output: &Mutex<Output>,
+            ) -> bool {
+                if self.eof {
+                    return false;
+                }
+                let mut buffer = [0; 8192];
+                for _ in 0..64 {
+                    match self.fd.read(&mut buffer) {
+                        Ok(0) => {
+                            self.eof = true;
+                            return false;
+                        }
+                        Ok(n) => {
+                            if let Some(osc_dir) =
+                                extract_osc7_cwd(&mut self.osc_tail, &buffer[..n])
+                                && let Ok(mut guard) = live_cwd.lock()
+                            {
+                                *guard = Some(osc_dir);
+                            }
+                            if let Some(is_idle) = extract_latte_prompt_state(
+                                &mut self.state_tail,
+                                &buffer[..n],
+                                nonce,
+                            ) {
+                                if is_idle {
+                                    tracker.integration_seen.store(true, Ordering::Release);
+                                }
+                                tracker.prompt_idle.store(is_idle, Ordering::Release);
+                            }
+                            output_seq.fetch_add(1, Ordering::Release);
+                            if let Ok(mut out) = output.lock() {
+                                out.append(&buffer[..n]);
+                            } else {
+                                self.eof = true;
+                                return false;
+                            }
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => return true,
+                        Err(_) => {
+                            // Linux PTYs return EIO when the slave closes.
+                            self.eof = true;
+                            return false;
+                        }
+                    }
+                }
+                true
+            }
+        }
+        let shared_reader = Arc::new(Mutex::new(PtyReader {
+            fd: reader,
+            osc_tail: Vec::new(),
+            state_tail: Vec::new(),
+            eof: false,
+        }));
         // Bounded queues and one reader/writer per PTY. Blocking PTY I/O never holds
         // the host dispatcher or the control lock, so close can unblock a writer.
         // Keep draining until the child exits. Stopping reads on removal can leave
         // a macOS shell stuck in tty teardown, even after SIGKILL was delivered.
         let read_stopped = Arc::new(AtomicBool::new(false));
         let read_done = read_stopped.clone();
+        let reader_state = shared_reader.clone();
         let reader_cwd = live_cwd.clone();
         let reader_seq = output_seq.clone();
         let reader_tracker = tracker.clone();
-        let reader_nonce = prompt_nonce;
+        let reader_output = output.clone();
+        let reader_nonce = Arc::new(prompt_nonce);
+        let writer_nonce = reader_nonce.clone();
         std::thread::spawn(move || {
-            let mut buffer = [0; 8192];
-            let mut osc_tail = Vec::new();
-            let mut state_tail = Vec::new();
             while !read_stopped.load(Ordering::Relaxed) {
-                match reader.read(&mut buffer) {
-                    Ok(0) => break,
-                    Ok(n) => {
-                        if let Some(osc_dir) = extract_osc7_cwd(&mut osc_tail, &buffer[..n])
-                            && let Ok(mut guard) = reader_cwd.lock()
-                        {
-                            *guard = Some(osc_dir);
-                        }
-                        if let Some(is_idle) =
-                            extract_latte_prompt_state(&mut state_tail, &buffer[..n], &reader_nonce)
-                        {
-                            if is_idle {
-                                reader_tracker
-                                    .integration_seen
-                                    .store(true, Ordering::Release);
-                            }
-                            reader_tracker.prompt_idle.store(is_idle, Ordering::Release);
-                        }
-                        reader_seq.fetch_add(1, Ordering::Release);
-                        if let Ok(mut output) = output.lock() {
-                            output.append(&buffer[..n]);
-                        } else {
-                            break;
-                        }
-                    }
-                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                        std::thread::sleep(Duration::from_millis(10))
-                    }
-                    Err(_) => break, // Linux PTYs return EIO when the slave closes.
+                let open = reader_state.lock().is_ok_and(|mut r| {
+                    r.drain_available(
+                        &reader_nonce,
+                        &reader_cwd,
+                        &reader_tracker,
+                        &reader_seq,
+                        &reader_output,
+                    )
+                });
+                if !open {
+                    break;
+                }
+                let mut pfd = [filedescriptor::pollfd {
+                    fd: poll_fd.as_socket_descriptor(),
+                    events: filedescriptor::POLLIN,
+                    revents: 0,
+                }];
+                if filedescriptor::poll(&mut pfd, Some(Duration::from_millis(10))).is_err() {
+                    std::thread::sleep(Duration::from_millis(2));
                 }
             }
-            if let Ok(mut output) = output.lock() {
-                output.eof = true;
+            if let Ok(mut out) = reader_output.lock() {
+                out.eof = true;
             }
         });
         let write_stopped = stopped.clone();
         let write_control = control.clone();
         let write_tracker = tracker.clone();
+        let writer_reader = shared_reader;
+        let writer_cwd = live_cwd.clone();
+        let writer_seq = output_seq.clone();
+        let writer_output = output;
         std::thread::spawn(move || {
             let mut last_unguarded_line_at: Option<Instant> = None;
+            let sync_drain = || {
+                if let Ok(mut r) = writer_reader.lock() {
+                    let _ = r.drain_available(
+                        &writer_nonce,
+                        &writer_cwd,
+                        &write_tracker,
+                        &writer_seq,
+                        &writer_output,
+                    );
+                }
+            };
             while let Some(input) = receive.blocking_recv() {
                 let deadline = Instant::now() + Duration::from_secs(2);
                 let result = (|| -> Result<(), WriteError> {
@@ -1040,6 +1178,7 @@ impl Terminals {
                                 if write_stopped.load(Ordering::Relaxed) {
                                     return Err(WriteError::Fatal("终端已关闭或输入超时".into()));
                                 }
+                                sync_drain();
                                 let idle = write_control
                                     .lock()
                                     .ok()
@@ -1050,6 +1189,7 @@ impl Terminals {
                                 std::thread::sleep(Duration::from_millis(15));
                             }
                         }
+                        sync_drain();
                         let mut remaining = input.data.as_slice();
                         {
                             let c = write_control
@@ -1089,10 +1229,34 @@ impl Terminals {
                         return Ok(());
                     }
 
-                    if submits_line {
-                        write_tracker.prompt_idle.store(false, Ordering::Release);
-                    }
                     let mut remaining = input.data.as_slice();
+                    if submits_line {
+                        // Drain unread prompt bytes before clearing `prompt_idle` and submitting
+                        // the new line so an earlier `idle` marker sitting in the PTY master
+                        // buffer cannot overwrite `prompt_idle = false` after submission.
+                        if let Ok(mut r) = writer_reader.lock() {
+                            let _ = r.drain_available(
+                                &writer_nonce,
+                                &writer_cwd,
+                                &write_tracker,
+                                &writer_seq,
+                                &writer_output,
+                            );
+                            write_tracker.prompt_idle.store(false, Ordering::Release);
+                            match writer.write(remaining) {
+                                Ok(0) => {
+                                    return Err(WriteError::Fatal("终端输入已关闭".into()));
+                                }
+                                Ok(n) => remaining = &remaining[n..],
+                                Err(e)
+                                    if e.kind() == std::io::ErrorKind::Interrupted
+                                        || e.kind() == std::io::ErrorKind::WouldBlock => {}
+                                Err(e) => return Err(WriteError::Fatal(e.to_string())),
+                            }
+                        } else {
+                            write_tracker.prompt_idle.store(false, Ordering::Release);
+                        }
+                    }
                     while !remaining.is_empty() {
                         if write_stopped.load(Ordering::Relaxed) || Instant::now() >= deadline {
                             return Err(WriteError::Fatal("终端已关闭或输入超时".into()));

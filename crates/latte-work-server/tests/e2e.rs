@@ -13348,6 +13348,89 @@ async fn terminal_bash_login_profile_and_overridden_prompt_hooks_never_leak_idle
         tokio::time::sleep(Duration::from_millis(40)).await;
     }
 
+    // Verify `$?` is preserved across prompt hooks and Bash 3.2 `DEBUG` trap.
+    terminal_write(&mut client, &term2_id, b"(exit 42)\n").await;
+    let _ = terminal_until(&mut client, &term2_id, &mut cursor2, "custom-ps1$ ").await;
+    terminal_write(&mut client, &term2_id, b"printf 'EXIT_CODE:%d\\n' $?\n").await;
+    let _ = terminal_until(&mut client, &term2_id, &mut cursor2, "EXIT_CODE:42\r\n").await;
+
+    // Stress back-to-back ordinary `read` immediately followed by `read -e` on macOS Bash 3.2
+    // (where `PS0` does not exist): an earlier prompt's `idle` marker must never let `only_if_idle`
+    // write `cd -- ...` into `read -e`.
+    for round in 0..8 {
+        let plain_out = project_dir.path().join(format!("plain_read_{round}.txt"));
+        let rle_out = project_dir
+            .path()
+            .join(format!("readline_read_{round}.txt"));
+        let plain_cmd = format!(
+            "IFS= read -r plain_val; printf '%s\\n' \"$plain_val\" > \"{}\"\n",
+            plain_out.to_string_lossy()
+        );
+        terminal_write(&mut client, &term2_id, plain_cmd.as_bytes()).await;
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        terminal_write(
+            &mut client,
+            &term2_id,
+            format!("plain-{round}\n").as_bytes(),
+        )
+        .await;
+        let plain_deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            if std::fs::read_to_string(&plain_out).is_ok_and(|s| !s.is_empty()) {
+                break;
+            }
+            assert!(
+                Instant::now() < plain_deadline,
+                "plain read {round} timed out"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+
+        // Submit `read -e` immediately as soon as `plain_out` hits disk (before draining PTY prompt!).
+        let rle_cmd = format!(
+            "printf 'RLE_{round}_READY\\n'; IFS= read -e -r rle_val; printf '%s\\n' \"$rle_val\" > \"{}\"\n",
+            rle_out.to_string_lossy()
+        );
+        terminal_write(&mut client, &term2_id, rle_cmd.as_bytes()).await;
+        let _ = terminal_until(
+            &mut client,
+            &term2_id,
+            &mut cursor2,
+            &format!("RLE_{round}_READY\r\n"),
+        )
+        .await;
+        let guarded_rle = ask(
+            &mut client,
+            Request::WriteTerminal {
+                terminal_id: term2_id.clone(),
+                data: b"\x05\x15cd -- '/tmp'\r".to_vec(),
+                only_if_idle: Some(true),
+            },
+        )
+        .await;
+        assert!(
+            matches!(&guarded_rle, Response::Error { message, .. } if message.contains("TERMINAL_FOREGROUND_BUSY:")),
+            "round {round}: expected back-to-back Bash read -e busy rejection, got {guarded_rle:?}"
+        );
+        terminal_write(
+            &mut client,
+            &term2_id,
+            format!("safe-rle-{round}\n").as_bytes(),
+        )
+        .await;
+        let rle_deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            if let Ok(text) = std::fs::read_to_string(&rle_out)
+                && !text.is_empty()
+            {
+                assert_eq!(text, format!("safe-rle-{round}\n"));
+                break;
+            }
+            assert!(Instant::now() < rle_deadline, "read -e {round} timed out");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
     ask(
         &mut client,
         Request::CloseTerminal {
