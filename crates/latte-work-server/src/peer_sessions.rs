@@ -3274,85 +3274,120 @@ pub fn deliver_local_notice_idempotent(
     if trimmed.len() > 16 * 1024 {
         bail!("事件通知内容过长（上限 16 KiB）");
     }
-    let (session, _, _) = verify_visible_session(store, session_id)?;
-    if session.archived {
-        bail!("目标对话已归档，无法发送事件或消息");
-    }
-    let now_ts = now();
-    let cutoff = now_ts - NOTICE_DEDUP_TTL_MS;
-    if store
-        .db
-        .query_row(
-            "SELECT EXISTS(SELECT 1 FROM peer_session_notices WHERE created_at < ?1)",
-            [cutoff],
-            |r| r.get::<_, bool>(0),
+    let clean_nid = match notice_id.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(s) if s.len() > 256 => bail!("通知幂等标识过长（上限 256 字节）"),
+        other => other,
+    };
+    let clean_caller_title = if caller.title.trim().is_empty() {
+        "未命名对话"
+    } else {
+        caller.title.trim()
+    };
+    let clean_body = clean_text(redactor, trimmed, 4_000);
+    let notice_text = if downgraded {
+        format!(
+            "[自动交互已达 {MAX_AUTO_HOPS} 跳上限，转为通知] 来自对话「{clean_caller_title}」（{}）：{clean_body}",
+            caller.host_name
         )
-        .unwrap_or(false)
-    {
-        let _ = store.db.execute(
-            "DELETE FROM peer_session_notices WHERE created_at < ?1",
-            [cutoff],
-        );
+    } else {
+        format!(
+            "来自对话「{clean_caller_title}」（{}）的通知：{clean_body}",
+            caller.host_name
+        )
+    };
+    let serialized_event = serde_json::to_string(&EventKind::Notice { text: notice_text })?;
+
+    let owns_tx = store.db.is_autocommit();
+    if owns_tx {
+        store.db.execute_batch("BEGIN IMMEDIATE")?;
+    } else {
+        store.db.execute_batch("SAVEPOINT peer_notice_delivery")?;
     }
-    record_inbound_grant(store, session_id, caller)?;
-    let clean_nid = notice_id
-        .map(str::trim)
-        .filter(|s| !s.is_empty() && s.len() <= 160);
-    let already_delivered = if let Some(nid) = clean_nid {
-        let existing_session: Option<String> = store
+    let write_res: Result<Session> = (|| {
+        let (session, _, _) = verify_visible_session(store, session_id)?;
+        if session.archived {
+            bail!("目标对话已归档，无法发送事件或消息");
+        }
+        let now_ts = now();
+        let cutoff = now_ts - NOTICE_DEDUP_TTL_MS;
+        if store
             .db
             .query_row(
-                "SELECT session_id FROM peer_session_notices WHERE notice_id = ?1",
-                [nid],
-                |r| r.get(0),
+                "SELECT EXISTS(SELECT 1 FROM peer_session_notices WHERE created_at < ?1)",
+                [cutoff],
+                |r| r.get::<_, bool>(0),
             )
-            .optional()?;
-        match existing_session {
-            Some(prev_sid) if prev_sid == session_id => true,
-            Some(_) => bail!("通知幂等标识与目标对话不匹配"),
-            None => false,
-        }
-    } else {
-        false
-    };
-    if !already_delivered {
-        if let Some(nid) = clean_nid {
+            .unwrap_or(false)
+        {
             store.db.execute(
-                "INSERT INTO peer_session_notices(notice_id, session_id, created_at) VALUES (?1, ?2, ?3)",
-                params![nid, session_id, now_ts],
+                "DELETE FROM peer_session_notices WHERE created_at < ?1",
+                [cutoff],
             )?;
         }
-        let clean_caller_title = if caller.title.trim().is_empty() {
-            "未命名对话"
+        let already_delivered = if let Some(nid) = clean_nid {
+            let existing_session: Option<String> = store
+                .db
+                .query_row(
+                    "SELECT session_id FROM peer_session_notices WHERE notice_id = ?1",
+                    [nid],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            match existing_session {
+                Some(prev_sid) if prev_sid == session_id => true,
+                Some(_) => bail!("通知幂等标识与目标对话不匹配"),
+                None => false,
+            }
         } else {
-            caller.title.trim()
+            false
         };
-        let clean_body = clean_text(redactor, trimmed, 4_000);
-        let notice_text = if downgraded {
-            format!(
-                "[自动交互已达 {MAX_AUTO_HOPS} 跳上限，转为通知] 来自对话「{clean_caller_title}」（{}）：{clean_body}",
-                caller.host_name
-            )
-        } else {
-            format!(
-                "来自对话「{clean_caller_title}」（{}）的通知：{clean_body}",
-                caller.host_name
-            )
-        };
-        let event = EventKind::Notice { text: notice_text };
-        if store.db.is_autocommit() {
-            store.event(session_id, event)?;
-            let _ = store.mark_session_unread(session_id, true);
-        } else {
+        record_inbound_grant(store, session_id, caller)?;
+        if !already_delivered {
+            if let Some(nid) = clean_nid {
+                store.db.execute(
+                    "INSERT INTO peer_session_notices(notice_id, session_id, created_at) VALUES (?1, ?2, ?3)",
+                    params![nid, session_id, now_ts],
+                )?;
+            }
             store.db.execute(
                 "INSERT INTO events(session_id,at,data) VALUES (?1,?2,?3)",
-                params![session_id, now_ts, serde_json::to_string(&event)?],
+                params![session_id, now_ts, &serialized_event],
             )?;
             let mut updated = session.clone();
             updated.unread = true;
             store.save(&updated)?;
         }
-    }
+        Ok(session)
+    })();
+    let session = match write_res {
+        Ok(session) => {
+            if owns_tx {
+                if let Err(err) = store.db.execute_batch("COMMIT") {
+                    let _ = store.db.execute_batch("ROLLBACK");
+                    return Err(err.into());
+                }
+            } else if let Err(err) = store
+                .db
+                .execute_batch("RELEASE SAVEPOINT peer_notice_delivery")
+            {
+                let _ = store.db.execute_batch(
+                    "ROLLBACK TO SAVEPOINT peer_notice_delivery; RELEASE SAVEPOINT peer_notice_delivery",
+                );
+                return Err(err.into());
+            }
+            session
+        }
+        Err(err) => {
+            if owns_tx {
+                let _ = store.db.execute_batch("ROLLBACK");
+            } else {
+                let _ = store.db.execute_batch(
+                    "ROLLBACK TO SAVEPOINT peer_notice_delivery; RELEASE SAVEPOINT peer_notice_delivery",
+                );
+            }
+            return Err(err);
+        }
+    };
     Ok(SessionSendOutcome {
         target_host_id: self_id.to_owned(),
         target_session_id: session.id,
@@ -6987,7 +7022,97 @@ mod tests {
             ready[0].summary_text
         );
 
-        // 2. Idempotent notice_id deduplicates watcher/event retries across lost bridge replies!
+        // 2. Atomic notice_id + events transaction: if inserting into `events` fails on the
+        //    first local watcher delivery attempt, `peer_session_notices` MUST roll back too
+        //    so the subsequent watcher retry delivers the notice instead of silently dropping it!
+        let subscriber_atomic = store
+            .create_session(project.id.clone(), "claude".into())
+            .unwrap();
+        store
+            .db
+            .execute_batch(
+                "CREATE TEMP TRIGGER fail_next_notice_event
+                 BEFORE INSERT ON events
+                 BEGIN
+                     SELECT RAISE(ABORT, 'simulated transient event write failure');
+                 END;",
+            )
+            .unwrap();
+        let failed_first = deliver_local_notice_idempotent(
+            &store,
+            &redactor,
+            "local",
+            &subscriber_atomic.id,
+            &ready[0].caller,
+            &ready[0].summary_text,
+            (false, Some("watcher-atomic-1")),
+        )
+        .unwrap_err();
+        assert_eq!(
+            classify_delivery_error(None, &format!("{failed_first:#}")),
+            WatcherDelivery::TransientFailure
+        );
+        assert!(store.db.is_autocommit());
+        let dedup_count_after_fail: i64 = store
+            .db
+            .query_row(
+                "SELECT COUNT(*) FROM peer_session_notices WHERE notice_id = 'watcher-atomic-1'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            dedup_count_after_fail, 0,
+            "failed event insertion must roll back peer_session_notices deduplication record"
+        );
+        assert_eq!(store.events(&subscriber_atomic.id, 0.0).unwrap().0.len(), 0);
+        // Also verify nested SAVEPOINT rollback when called inside an outer BEGIN IMMEDIATE.
+        store.db.execute_batch("BEGIN IMMEDIATE").unwrap();
+        assert!(
+            deliver_local_notice_idempotent(
+                &store,
+                &redactor,
+                "local",
+                &subscriber_atomic.id,
+                &ready[0].caller,
+                &ready[0].summary_text,
+                (false, Some("watcher-atomic-1")),
+            )
+            .is_err()
+        );
+        let dedup_in_outer: i64 = store
+            .db
+            .query_row(
+                "SELECT COUNT(*) FROM peer_session_notices WHERE notice_id = 'watcher-atomic-1'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(dedup_in_outer, 0);
+        store.db.execute_batch("ROLLBACK").unwrap();
+
+        store
+            .db
+            .execute_batch("DROP TRIGGER fail_next_notice_event;")
+            .unwrap();
+        deliver_local_notice_idempotent(
+            &store,
+            &redactor,
+            "local",
+            &subscriber_atomic.id,
+            &ready[0].caller,
+            &ready[0].summary_text,
+            (false, Some("watcher-atomic-1")),
+        )
+        .unwrap();
+        assert_eq!(
+            store.events(&subscriber_atomic.id, 0.0).unwrap().0.len(),
+            1,
+            "retry after transient event write failure must deliver the watcher notice"
+        );
+        assert!(store.session(&subscriber_atomic.id).unwrap().unread);
+
+        // 2b. Idempotent notice_id deduplicates watcher/event retries across lost bridge replies!
         let _ = deliver_local_notice_idempotent(
             &store,
             &redactor,
