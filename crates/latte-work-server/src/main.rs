@@ -282,6 +282,25 @@ impl Drop for ActiveConnectionGuard {
     }
 }
 
+struct InFlightFrameGuard(Arc<std::sync::atomic::AtomicUsize>);
+impl InFlightFrameGuard {
+    fn acquire(counter: &Arc<std::sync::atomic::AtomicUsize>) -> Self {
+        counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Self(counter.clone())
+    }
+}
+impl Drop for InFlightFrameGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+struct PrebufferedFrame {
+    line: String,
+    received_at: tokio::time::Instant,
+    frame_guard: InFlightFrameGuard,
+}
+
 async fn serve(dir: &Path) -> Result<()> {
     let _lock = lock(dir)?;
     let socket = dir.join("control.sock");
@@ -327,6 +346,8 @@ async fn serve(dir: &Path) -> Result<()> {
     std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o600))?;
     let bound_socket = socket_identity(&socket);
     let active_connections = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let control_connections = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let in_flight_frames = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     eprintln!(
         "Continue server {} listening at {}",
         service.server_id,
@@ -337,16 +358,21 @@ async fn serve(dir: &Path) -> Result<()> {
     let mut orphan_check =
         tokio::time::interval_at(tokio::time::Instant::now() + check_period, check_period);
     orphan_check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut upgrade_shutdown = false;
     loop {
         tokio::select! {
             result=listener.accept()=>{
                 let (stream,_)=result?;
                 let service=service.clone();
                 active_connections.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                control_connections.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 let guard = ActiveConnectionGuard(active_connections.clone());
+                let control_guard = ActiveConnectionGuard(control_connections.clone());
+                let frames = in_flight_frames.clone();
                 tokio::spawn(async move {
                     let _guard = guard;
-                    if let Err(e)=connection(stream,service).await {
+                    let _control_guard = control_guard;
+                    if let Err(e)=connection_tracked(stream,service,frames).await {
                         eprintln!("client disconnected: {e}");
                     }
                 });
@@ -379,11 +405,34 @@ async fn serve(dir: &Path) -> Result<()> {
             },
             _=tokio::signal::ctrl_c()=>break,
             _=terminate.recv()=>break,
-            _=service.lifecycle.shutdown.notified()=>break,
+            _=service.lifecycle.shutdown.notified()=>{
+                upgrade_shutdown = true;
+                break;
+            },
         }
     }
     watcher_task.abort();
     drain_service(&service).await?;
+    if upgrade_shutdown {
+        // Give already-connected local bridges (`connect-local`) a bounded window
+        // to forward concurrent requests in transit and flush structured
+        // `server_upgrading` replies before closing sockets and exiting.
+        let grace_deadline = tokio::time::Instant::now() + Duration::from_millis(750);
+        while tokio::time::Instant::now() < grace_deadline {
+            if control_connections.load(std::sync::atomic::Ordering::SeqCst) == 0
+                && in_flight_frames.load(std::sync::atomic::Ordering::SeqCst) == 0
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let flush_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while in_flight_frames.load(std::sync::atomic::Ordering::SeqCst) > 0
+            && tokio::time::Instant::now() < flush_deadline
+        {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
     if bound_cli_socket.is_some() && socket_identity(&cli_socket) == bound_cli_socket {
         cli_tools::cleanup_socket(dir);
     }
@@ -436,7 +485,20 @@ async fn drain_service(service: &Service) -> Result<()> {
     }
     Ok(())
 }
+#[cfg(test)]
 async fn connection(stream: UnixStream, service: Service) -> Result<()> {
+    connection_tracked(
+        stream,
+        service,
+        Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+    )
+    .await
+}
+async fn connection_tracked(
+    stream: UnixStream,
+    service: Service,
+    in_flight_frames: Arc<std::sync::atomic::AtomicUsize>,
+) -> Result<()> {
     let std_stream = stream.into_std()?;
     let caller_liveness =
         peer_sessions::CallerLiveness::from_std_clone(std_stream.try_clone().ok());
@@ -446,7 +508,7 @@ async fn connection(stream: UnixStream, service: Service) -> Result<()> {
     let mut lines = FramedRead::new(reader, LinesCodec::new_with_max_length(MAX_FRAME));
     let (out_tx, mut out_rx) =
         tokio::sync::mpsc::channel::<(Vec<u8>, Option<oneshot::Sender<()>>)>(64);
-    let (req_tx, mut req_rx) = tokio::sync::mpsc::channel::<(String, tokio::time::Instant)>(32);
+    let (req_tx, mut req_rx) = tokio::sync::mpsc::channel::<PrebufferedFrame>(32);
 
     let writer_task = tokio::spawn(async move {
         while let Some((bytes, flushed)) = out_rx.recv().await {
@@ -469,13 +531,19 @@ async fn connection(stream: UnixStream, service: Service) -> Result<()> {
         let mut ready = false;
         let mut hello_anchor: Option<(tokio::time::Instant, std::time::SystemTime)> = None;
         let mut claims = upgrade::ConnectionClaims::default();
-        while let Some((line, received_at)) = req_rx.recv().await {
+        while let Some(PrebufferedFrame {
+            line,
+            received_at,
+            frame_guard,
+        }) = req_rx.recv().await
+        {
             if let Ok(request) = serde_json::from_str::<upgrade::Request>(&line) {
                 let response = upgrade::handle(&dispatch_service, request, &mut claims).await;
                 let is_upgrade_ready = matches!(response, upgrade::Response::UpgradeReady);
                 let mut bytes = match serde_json::to_vec(&response) {
                     Ok(bytes) => bytes,
                     Err(err) => {
+                        drop(frame_guard);
                         if is_upgrade_ready {
                             dispatch_service.lifecycle.shutdown.notify_one();
                         }
@@ -483,19 +551,15 @@ async fn connection(stream: UnixStream, service: Service) -> Result<()> {
                     }
                 };
                 bytes.push(b'\n');
-                let (ack_tx, ack_rx) = if is_upgrade_ready {
-                    let (tx, rx) = oneshot::channel();
-                    (Some(tx), Some(rx))
-                } else {
-                    (None, None)
-                };
-                let queued = dispatch_out.send((bytes, ack_tx)).await.is_ok();
-                if let Some(rx) = ack_rx {
+                let (ack_tx, ack_rx) = oneshot::channel();
+                let queued = dispatch_out.send((bytes, Some(ack_tx))).await.is_ok();
+                if queued {
+                    let _ = ack_rx.await;
+                }
+                drop(frame_guard);
+                if is_upgrade_ready {
                     // Always notify shutdown once draining has been set by UpgradeReady,
                     // even if socket write/flush failed or the client disconnected early.
-                    if queued {
-                        let _ = rx.await;
-                    }
                     dispatch_service.lifecycle.shutdown.notify_one();
                 }
                 if !queued {
@@ -606,7 +670,13 @@ async fn connection(stream: UnixStream, service: Service) -> Result<()> {
                 })?;
             }
             bytes.push(b'\n');
-            if dispatch_out.send((bytes, None)).await.is_err() {
+            let (ack_tx, ack_rx) = oneshot::channel();
+            let queued = dispatch_out.send((bytes, Some(ack_tx))).await.is_ok();
+            if queued {
+                let _ = ack_rx.await;
+            }
+            drop(frame_guard);
+            if !queued {
                 break;
             }
         }
@@ -617,7 +687,7 @@ async fn connection(stream: UnixStream, service: Service) -> Result<()> {
     const MAX_PREBUFFERED_BYTES: usize = 4 * MAX_FRAME;
     let mut _peer_registration: Option<peer_sessions::BridgeRegistration> = None;
     let mut read_error: Option<anyhow::Error> = None;
-    let mut pending_requests = std::collections::VecDeque::<(String, tokio::time::Instant)>::new();
+    let mut pending_requests = std::collections::VecDeque::<PrebufferedFrame>::new();
     let mut pending_bytes = 0usize;
     let mut reader_eof = false;
     loop {
@@ -627,33 +697,35 @@ async fn connection(stream: UnixStream, service: Service) -> Result<()> {
         let can_read = !reader_eof
             && pending_requests.len() < MAX_PREBUFFERED_FRAMES
             && pending_bytes < MAX_PREBUFFERED_BYTES;
-        enum Step {
+        enum Step<'a> {
             Read(Option<Result<String, tokio_util::codec::LinesCodecError>>),
-            Sent(bool),
+            Permit(
+                Result<
+                    tokio::sync::mpsc::Permit<'a, PrebufferedFrame>,
+                    tokio::sync::mpsc::error::SendError<()>,
+                >,
+            ),
         }
-        let step = match (can_read, pending_requests.front()) {
-            (true, Some((front_line, front_at))) => {
-                let send_item = (front_line.clone(), *front_at);
+        let step = match (can_read, !pending_requests.is_empty()) {
+            (true, true) => {
                 tokio::select! {
                     biased;
-                    res = req_tx.send(send_item) => Step::Sent(res.is_ok()),
+                    res = req_tx.reserve() => Step::Permit(res),
                     next = lines.next() => Step::Read(next),
                 }
             }
-            (true, None) => Step::Read(lines.next().await),
-            (false, Some((front_line, front_at))) => {
-                let send_item = (front_line.clone(), *front_at);
-                Step::Sent(req_tx.send(send_item).await.is_ok())
-            }
-            (false, None) => break,
+            (true, false) => Step::Read(lines.next().await),
+            (false, true) => Step::Permit(req_tx.reserve().await),
+            (false, false) => break,
         };
         match step {
-            Step::Sent(true) => {
-                if let Some((popped, _)) = pending_requests.pop_front() {
-                    pending_bytes = pending_bytes.saturating_sub(popped.len());
+            Step::Permit(Ok(permit)) => {
+                if let Some(item) = pending_requests.pop_front() {
+                    pending_bytes = pending_bytes.saturating_sub(item.line.len());
+                    permit.send(item);
                 }
             }
-            Step::Sent(false) => break,
+            Step::Permit(Err(_)) => break,
             Step::Read(None) => {
                 reader_eof = true;
             }
@@ -663,10 +735,12 @@ async fn connection(stream: UnixStream, service: Service) -> Result<()> {
             }
             Step::Read(Some(Ok(line))) => {
                 let arrived_at = tokio::time::Instant::now();
+                let frame_guard = InFlightFrameGuard::acquire(&in_flight_frames);
                 if let Ok(reply) =
                     serde_json::from_str::<latte_work_protocol::peer::WireReply>(&line)
                 {
                     service.peer_hub.complete_reply(reply);
+                    drop(frame_guard);
                     continue;
                 }
                 if let Ok(peer_req) =
@@ -693,13 +767,23 @@ async fn connection(stream: UnixStream, service: Service) -> Result<()> {
                     };
                     let mut bytes = serde_json::to_vec(&reply)?;
                     bytes.push(b'\n');
-                    if out_tx.send((bytes, None)).await.is_err() {
+                    let (ack_tx, ack_rx) = oneshot::channel();
+                    let queued = out_tx.send((bytes, Some(ack_tx))).await.is_ok();
+                    if queued {
+                        let _ = ack_rx.await;
+                    }
+                    drop(frame_guard);
+                    if !queued {
                         break;
                     }
                     continue;
                 }
                 pending_bytes = pending_bytes.saturating_add(line.len());
-                pending_requests.push_back((line, arrived_at));
+                pending_requests.push_back(PrebufferedFrame {
+                    line,
+                    received_at: arrived_at,
+                    frame_guard,
+                });
             }
         }
     }
@@ -4561,5 +4645,101 @@ mod skill_admission_tests {
             .is_err(),
             "queue-provider-mismatch failure before enqueue must roll back provisional return grant"
         );
+    }
+
+    #[tokio::test]
+    async fn connection_tracked_flushes_server_upgrading_reply_before_releasing_in_flight_guard() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path();
+        let service = build_fixture_service(dir);
+        let session_id = db(&service.database, |d| {
+            let proj = d.add_project(dir)?;
+            Ok(d.create_session(proj.id, "claude".into())?.id)
+        })
+        .unwrap();
+        let in_flight = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+
+        let (mut client_stream, server_client_stream) = UnixStream::pair().unwrap();
+        let (upgrade_stream, server_upgrade_stream) = UnixStream::pair().unwrap();
+        let srv_client = tokio::spawn(connection_tracked(
+            server_client_stream,
+            service.clone(),
+            in_flight.clone(),
+        ));
+        let srv_upgrade = tokio::spawn(connection_tracked(
+            server_upgrade_stream,
+            service.clone(),
+            in_flight.clone(),
+        ));
+
+        let mut hello = serde_json::to_vec(&Request::Hello { version: VERSION }).unwrap();
+        hello.push(b'\n');
+        client_stream.write_all(&hello).await.unwrap();
+        let (client_reader, mut client_writer) = client_stream.into_split();
+        let mut client_lines =
+            FramedRead::new(client_reader, LinesCodec::new_with_max_length(MAX_FRAME));
+        let hello_resp: Response =
+            serde_json::from_str(&client_lines.next().await.unwrap().unwrap()).unwrap();
+        assert!(matches!(hello_resp, Response::Hello { .. }));
+
+        // Hold `draining.write()` while prebuffering `Send` so `in_flight` is deterministically > 0,
+        // then mark `*draining = true` (as `PrepareUpgrade` does when winning the race) and verify
+        // `Send` flushes `Response::Error { code: "server_upgrading" }` before `in_flight` drops to 0.
+        let mut drain_guard = service.lifecycle.draining.write().await;
+        let mut send_req = serde_json::to_vec(&Request::Send {
+            permission_mode: None,
+            provider: None,
+            session_id,
+            request_id: "race-in-flight".into(),
+            text: "hello".into(),
+            model: None,
+            effort: None,
+        })
+        .unwrap();
+        send_req.push(b'\n');
+        client_writer.write_all(&send_req).await.unwrap();
+        let wait_prebuffer = tokio::time::Instant::now() + Duration::from_secs(2);
+        while in_flight.load(std::sync::atomic::Ordering::SeqCst) == 0 {
+            assert!(tokio::time::Instant::now() < wait_prebuffer);
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(in_flight.load(std::sync::atomic::Ordering::SeqCst), 1);
+        *drain_guard = true;
+        drop(drain_guard);
+
+        let drain_resp: Response =
+            serde_json::from_str(&client_lines.next().await.unwrap().unwrap()).unwrap();
+        assert!(
+            matches!(&drain_resp, Response::Error { code, .. } if code == "server_upgrading"),
+            "expected structured server_upgrading error, got {drain_resp:?}"
+        );
+        let flush_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while in_flight.load(std::sync::atomic::Ordering::SeqCst) > 0 {
+            assert!(tokio::time::Instant::now() < flush_deadline);
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+
+        // Also verify `upgrade::Request` frames on `upgrade_stream` track and release `in_flight`
+        // (using instance-local `ServerStatus` so parallel unit tests sharing process-global
+        // `codex_jobs::registry()` cannot transiently veto `PrepareUpgrade`).
+        let mut status_req = serde_json::to_vec(&upgrade::Request::ServerStatus).unwrap();
+        status_req.push(b'\n');
+        let (upg_reader, mut upg_writer) = upgrade_stream.into_split();
+        let mut upg_lines = FramedRead::new(upg_reader, LinesCodec::new_with_max_length(MAX_FRAME));
+        upg_writer.write_all(&status_req).await.unwrap();
+        let upg_resp: upgrade::Response =
+            serde_json::from_str(&upg_lines.next().await.unwrap().unwrap()).unwrap();
+        assert!(matches!(
+            upg_resp,
+            upgrade::Response::ServerStatus { draining: true, .. }
+        ));
+
+        drop(client_writer);
+        drop(client_lines);
+        drop(upg_writer);
+        drop(upg_lines);
+        srv_client.await.unwrap().unwrap();
+        srv_upgrade.await.unwrap().unwrap();
+        assert_eq!(in_flight.load(std::sync::atomic::Ordering::SeqCst), 0);
     }
 }
