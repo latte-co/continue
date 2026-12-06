@@ -467,6 +467,7 @@ async fn connection(stream: UnixStream, service: Service) -> Result<()> {
     let dispatch_liveness = caller_liveness.clone();
     let dispatch_task = tokio::spawn(async move {
         let mut ready = false;
+        let mut hello_anchor: Option<(tokio::time::Instant, std::time::SystemTime)> = None;
         let mut claims = upgrade::ConnectionClaims::default();
         while let Some((line, received_at)) = req_rx.recv().await {
             if let Ok(request) = serde_json::from_str::<upgrade::Request>(&line) {
@@ -521,6 +522,8 @@ async fn connection(stream: UnixStream, service: Service) -> Result<()> {
                     Ok(Request::Hello { version }) => {
                         if version == VERSION {
                             ready = true;
+                            hello_anchor =
+                                Some((tokio::time::Instant::now(), std::time::SystemTime::now()));
                             Response::Hello {
                                 version: VERSION,
                                 server_id: dispatch_service.server_id.clone(),
@@ -556,7 +559,13 @@ async fn connection(stream: UnixStream, service: Service) -> Result<()> {
                                     request,
                                     &mut claims,
                                     admission,
-                                    (received_at, None, &dispatch_liveness),
+                                    DispatchFrameContext {
+                                        allow_queue: false,
+                                        received_at,
+                                        hello_anchor,
+                                        send_start_deadline: None,
+                                        caller_liveness: &dispatch_liveness,
+                                    },
                                 )
                                 .await
                             }
@@ -772,14 +781,14 @@ pub(crate) async fn deliver_local_peer_message(
                 caller_liveness,
                 "目标主机准入等待超时，消息未投递；请稍后重试",
                 |d| {
-                    peer_sessions::deliver_local_notice(
+                    peer_sessions::deliver_local_notice_idempotent(
                         d,
                         &redactor,
                         &self_id,
                         &session_id,
                         &caller,
                         trimmed,
-                        true,
+                        (true, Some(&request_id)),
                     )
                 },
             )
@@ -809,6 +818,16 @@ pub(crate) async fn deliver_local_peer_message(
         None => admission::Guard::reserve(&s.database, &request_id)?,
     };
     let mut claims = upgrade::ConnectionClaims::default();
+    let rollback_unadmitted = || {
+        let _ = db(&s.database, |d| {
+            let _ = d.db.execute(
+                "DELETE FROM inter_session_turns WHERE request_id = ?1",
+                [&request_id],
+            );
+            let _ = peer_sessions::rollback_provisional_inbound_grant(d, &session_id, &caller);
+            Ok(())
+        });
+    };
     let resp = match Box::pin(dispatch_reserved_at(
         s,
         Request::SendQueued {
@@ -822,22 +841,22 @@ pub(crate) async fn deliver_local_peer_message(
         },
         &mut claims,
         Some(guard),
-        (tokio::time::Instant::now(), start_deadline, caller_liveness),
+        DispatchFrameContext {
+            allow_queue: false,
+            received_at: tokio::time::Instant::now(),
+            hello_anchor: None,
+            send_start_deadline: start_deadline,
+            caller_liveness,
+        },
     ))
     .await
     {
         Ok(resp) => resp,
         Err(error) => {
-            if error.is::<runtime::SendNotAdmitted>() {
-                let _ = db(&s.database, |d| {
-                    let _ = d.db.execute(
-                        "DELETE FROM inter_session_turns WHERE request_id = ?1",
-                        [&request_id],
-                    );
-                    let _ =
-                        peer_sessions::rollback_provisional_inbound_grant(d, &session_id, &caller);
-                    Ok(())
-                });
+            if error.is::<runtime::SendNotAdmitted>()
+                || admission::confirmed_absent(&s.database, &request_id)
+            {
+                rollback_unadmitted();
             } else {
                 let _ = db(&s.database, |d| {
                     peer_sessions::confirm_provisional_inbound_grant(d, &session_id, &caller)
@@ -846,10 +865,6 @@ pub(crate) async fn deliver_local_peer_message(
             return Err(error);
         }
     };
-    let _ = db(&s.database, |d| {
-        let _ = peer_sessions::confirm_provisional_inbound_grant(d, &session_id, &caller);
-        d.mark_session_unread(&session_id, true)
-    });
     let (delivery, message) = match resp {
         Response::Accepted { .. } => (
             latte_work_protocol::PeerDeliveryKind::Started,
@@ -859,9 +874,27 @@ pub(crate) async fn deliver_local_peer_message(
             latte_work_protocol::PeerDeliveryKind::Queued,
             "目标对话正在执行中，消息已加入排队列表".to_owned(),
         ),
-        Response::Error { message, .. } => bail!("{message}"),
-        _ => bail!("消息投递响应状态异常"),
+        Response::Error { message, .. } => {
+            if admission::confirmed_absent(&s.database, &request_id) {
+                rollback_unadmitted();
+            } else {
+                let _ = db(&s.database, |d| {
+                    peer_sessions::confirm_provisional_inbound_grant(d, &session_id, &caller)
+                });
+            }
+            bail!("{message}")
+        }
+        _ => {
+            if admission::confirmed_absent(&s.database, &request_id) {
+                rollback_unadmitted();
+            }
+            bail!("消息投递响应状态异常")
+        }
     };
+    let _ = db(&s.database, |d| {
+        let _ = peer_sessions::confirm_provisional_inbound_grant(d, &session_id, &caller);
+        d.mark_session_unread(&session_id, true)
+    });
     Ok(latte_work_protocol::SessionSendOutcome {
         target_host_id: self_id,
         target_session_id: session_id,
@@ -969,6 +1002,34 @@ pub(crate) async fn deliver_caller_message(
         _ => bail!("跨设备消息投递响应格式不匹配"),
     }
 }
+fn compute_peer_mutation_deadline(
+    received_at: tokio::time::Instant,
+    hello_anchor: Option<(tokio::time::Instant, std::time::SystemTime)>,
+    start_budget_ms: Option<u64>,
+    sent_offset_ms: Option<u64>,
+) -> Option<tokio::time::Instant> {
+    let budget = start_budget_ms.map_or(peer_sessions::PeerHub::MUTATION_START_BUDGET, |ms| {
+        Duration::from_millis(ms).min(peer_sessions::PeerHub::MUTATION_START_BUDGET)
+    });
+    let in_transit = match (hello_anchor, sent_offset_ms) {
+        (Some((hi, hw)), Some(off)) => {
+            peer_sessions::elapsed_since_anchor(hi, hw).saturating_sub(Duration::from_millis(off))
+        }
+        _ => Duration::ZERO,
+    };
+    let remaining = budget.checked_sub(in_transit).filter(|d| !d.is_zero())?;
+    Some(received_at + remaining)
+}
+
+#[derive(Clone, Copy)]
+struct DispatchFrameContext<'a> {
+    allow_queue: bool,
+    received_at: tokio::time::Instant,
+    hello_anchor: Option<(tokio::time::Instant, std::time::SystemTime)>,
+    send_start_deadline: Option<tokio::time::Instant>,
+    caller_liveness: &'a peer_sessions::CallerLiveness,
+}
+
 #[cfg(test)]
 async fn dispatch(
     s: &Service,
@@ -982,7 +1043,13 @@ async fn dispatch(
         request,
         claims,
         admission,
-        (tokio::time::Instant::now(), None, &liveness),
+        DispatchFrameContext {
+            allow_queue: false,
+            received_at: tokio::time::Instant::now(),
+            hello_anchor: None,
+            send_start_deadline: None,
+            caller_liveness: &liveness,
+        },
     )
     .await
 }
@@ -991,12 +1058,15 @@ async fn dispatch_reserved_at(
     request: Request,
     claims: &mut upgrade::ConnectionClaims,
     admission: Option<admission::Guard>,
-    (received_at, send_start_deadline, caller_liveness): (
-        tokio::time::Instant,
-        Option<tokio::time::Instant>,
-        &peer_sessions::CallerLiveness,
-    ),
+    mut ctx: DispatchFrameContext<'_>,
 ) -> Result<Response> {
+    let DispatchFrameContext {
+        received_at,
+        hello_anchor,
+        send_start_deadline,
+        caller_liveness,
+        ..
+    } = ctx;
     if let Request::DeliverPeerSessionMessage {
         session_id,
         request_id,
@@ -1004,16 +1074,24 @@ async fn dispatch_reserved_at(
         text,
         provider,
         start_budget_ms,
+        sent_offset_ms,
     } = request
     {
-        let deadline = send_start_deadline.or_else(|| {
-            Some(
-                received_at
-                    + start_budget_ms.map_or(peer_sessions::PeerHub::MUTATION_START_BUDGET, |ms| {
-                        Duration::from_millis(ms).min(peer_sessions::PeerHub::MUTATION_START_BUDGET)
-                    }),
-            )
-        });
+        let deadline = match send_start_deadline {
+            Some(dl) => Some(dl),
+            None => match compute_peer_mutation_deadline(
+                received_at,
+                hello_anchor,
+                start_budget_ms,
+                sent_offset_ms,
+            ) {
+                Some(dl) => Some(dl),
+                None => {
+                    drop(admission);
+                    bail!("目标主机准入等待超时，消息未投递；请稍后重试");
+                }
+            },
+        };
         let outcome = deliver_local_peer_message(
             s,
             session_id,
@@ -1028,7 +1106,7 @@ async fn dispatch_reserved_at(
             outcome: Box::new(outcome),
         });
     }
-    let allow_queue = matches!(&request, Request::SendQueued { .. });
+    ctx.allow_queue = matches!(&request, Request::SendQueued { .. });
     let request = match request {
         Request::SendQueued {
             provider,
@@ -1141,12 +1219,7 @@ async fn dispatch_reserved_at(
         s,
         request,
         claims,
-        (
-            allow_queue,
-            received_at,
-            send_start_deadline,
-            caller_liveness,
-        ),
+        ctx,
         admission,
         closed_resource,
         closing_claim,
@@ -1162,16 +1235,18 @@ async fn dispatch_admitted(
     s: &Service,
     request: Request,
     claims: &mut upgrade::ConnectionClaims,
-    (allow_queue, received_at, send_start_deadline, caller_liveness): (
-        bool,
-        tokio::time::Instant,
-        Option<tokio::time::Instant>,
-        &peer_sessions::CallerLiveness,
-    ),
+    ctx: DispatchFrameContext<'_>,
     admission: Option<admission::Guard>,
     mut closed_resource: Option<upgrade::Resource>,
     closing_claim: Option<uuid::Uuid>,
 ) -> Result<Response> {
+    let DispatchFrameContext {
+        allow_queue,
+        received_at,
+        hello_anchor,
+        send_start_deadline,
+        caller_liveness,
+    } = ctx;
     let mut response = match request {
         Request::Hello { .. } => unreachable!(),
         Request::ComposerPrediction { session_id } => {
@@ -1707,12 +1782,18 @@ async fn dispatch_admitted(
             session_id,
             caller,
             text,
+            notice_id,
             start_budget_ms,
+            sent_offset_ms,
         } => {
-            let dl = received_at
-                + start_budget_ms.map_or(peer_sessions::PeerHub::MUTATION_START_BUDGET, |ms| {
-                    Duration::from_millis(ms).min(peer_sessions::PeerHub::MUTATION_START_BUDGET)
-                });
+            let Some(dl) = compute_peer_mutation_deadline(
+                received_at,
+                hello_anchor,
+                start_budget_ms,
+                sent_offset_ms,
+            ) else {
+                bail!("目标主机准入等待超时，通知未投递；请稍后重试");
+            };
             if caller_liveness.is_disconnected() || tokio::time::Instant::now() >= dl {
                 bail!("目标主机准入等待超时，通知未投递；请稍后重试");
             }
@@ -1725,14 +1806,14 @@ async fn dispatch_admitted(
                     caller_liveness,
                     "目标主机准入等待超时，通知未投递；请稍后重试",
                     |d| {
-                        peer_sessions::deliver_local_notice(
+                        peer_sessions::deliver_local_notice_idempotent(
                             d,
                             &redactor,
                             &host_id,
                             &session_id,
                             &caller,
                             &text,
-                            false,
+                            (false, notice_id.as_deref()),
                         )
                     },
                 )
@@ -1747,11 +1828,16 @@ async fn dispatch_admitted(
             mode,
             note,
             start_budget_ms,
+            sent_offset_ms,
         } => {
-            let dl = received_at
-                + start_budget_ms.map_or(peer_sessions::PeerHub::MUTATION_START_BUDGET, |ms| {
-                    Duration::from_millis(ms).min(peer_sessions::PeerHub::MUTATION_START_BUDGET)
-                });
+            let Some(dl) = compute_peer_mutation_deadline(
+                received_at,
+                hello_anchor,
+                start_budget_ms,
+                sent_offset_ms,
+            ) else {
+                bail!("目标主机准入等待超时，完成订阅未生效；请稍后重试");
+            };
             if caller_liveness.is_disconnected() || tokio::time::Instant::now() >= dl {
                 bail!("目标主机准入等待超时，完成订阅未生效；请稍后重试");
             }
@@ -4160,7 +4246,9 @@ mod skill_admission_tests {
             session_id: target_id.clone(),
             caller: caller.clone(),
             text: "late-after-budget".into(),
+            notice_id: None,
             start_budget_ms: Some(60),
+            sent_offset_ms: None,
         })
         .unwrap();
         client_a.write_all(&notice_req_a).await.unwrap();
@@ -4227,7 +4315,9 @@ mod skill_admission_tests {
             session_id: target_id.clone(),
             caller: caller.clone(),
             text: "late-after-socket-drop".into(),
+            notice_id: None,
             start_budget_ms: None,
+            sent_offset_ms: None,
         })
         .unwrap();
         client_b.write_all(&notice_req_b).await.unwrap();
@@ -4261,7 +4351,9 @@ mod skill_admission_tests {
             session_id: target_id.clone(),
             caller,
             text: "valid-half-closed-notice".into(),
+            notice_id: None,
             start_budget_ms: Some(2_000),
+            sent_offset_ms: None,
         })
         .unwrap();
         client_c.write_all(&notice_req_c).await.unwrap();
@@ -4382,5 +4474,92 @@ mod skill_admission_tests {
             &caller_id,
         )
         .expect("host_name return grant established by concurrent event must also survive");
+
+        // 3. Pre-admission / pre-enqueue failures that return plain anyhow::Error (NOT
+        //    SendNotAdmitted — e.g. unavailable Agent CLI binary or incompatible queued Provider)
+        //    MUST ALSO roll back provisional inbound grants rather than confirming them!
+        let (unavail_target_id, conflict_target_id, caller2_id) = db(&service.database, |d| {
+            let proj = d.add_project(dir)?;
+            let unavail = d.create_session(proj.id.clone(), "codex".into())?;
+            let mut conflict = d.create_session(proj.id.clone(), "claude".into())?;
+            conflict.status = latte_work_protocol::Status::Running;
+            d.save(&conflict)?;
+            d.enqueue(
+                &conflict.id,
+                &runtime::SendTurn {
+                    request_id: "existing-q1".into(),
+                    text: "queued with custom fingerprint".into(),
+                    model: None,
+                    fingerprint: Some("fp-other-provider".into()),
+                    config: providers::LaunchConfig {
+                        environment: Default::default(),
+                        provider: None,
+                        settings_dir: dir.to_path_buf(),
+                        model: None,
+                        traex_model: None,
+                        effort: None,
+                        permission_mode: None,
+                    },
+                },
+            )?;
+            let caller2 = d.create_session(proj.id, "claude".into())?;
+            Ok((unavail.id, conflict.id, caller2.id))
+        })
+        .unwrap();
+        let caller2 = latte_work_protocol::PeerSessionCaller {
+            host_id: "devbox".into(),
+            host_name: "Devbox".into(),
+            session_id: caller2_id.clone(),
+            title: "Caller Two".into(),
+            hop: 0,
+        };
+
+        let err_missing_bin = deliver_local_peer_message(
+            &service,
+            unavail_target_id.clone(),
+            "non-sna-missing-bin".into(),
+            caller2.clone(),
+            "hello".into(),
+            Some(latte_work_protocol::TurnProvider::Cli),
+            (None, None, &liveness),
+        )
+        .await
+        .unwrap_err();
+        assert!(!err_missing_bin.is::<runtime::SendNotAdmitted>());
+        assert!(
+            peer_sessions::require_session_grant(
+                &service.database,
+                &service.peer_hub,
+                Some(&unavail_target_id),
+                Some("devbox"),
+                &caller2_id,
+            )
+            .is_err(),
+            "missing-binary pre-admission failure must roll back provisional return grant"
+        );
+
+        let err_queue_conflict = deliver_local_peer_message(
+            &service,
+            conflict_target_id.clone(),
+            "non-sna-queue-conflict".into(),
+            caller2,
+            "hello".into(),
+            Some(latte_work_protocol::TurnProvider::Cli),
+            (None, None, &liveness),
+        )
+        .await
+        .unwrap_err();
+        assert!(!err_queue_conflict.is::<runtime::SendNotAdmitted>());
+        assert!(
+            peer_sessions::require_session_grant(
+                &service.database,
+                &service.peer_hub,
+                Some(&conflict_target_id),
+                Some("devbox"),
+                &caller2_id,
+            )
+            .is_err(),
+            "queue-provider-mismatch failure before enqueue must roll back provisional return grant"
+        );
     }
 }

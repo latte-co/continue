@@ -771,16 +771,17 @@ pub(crate) async fn run_watcher_loop(service: crate::Service) {
 
             let outcome = match item.mode {
                 PeerWatchMode::Notice => {
+                    let watcher_notice_id = format!("watcher-{}", item.id);
                     if sub_is_self {
                         match db(&service.database, |store| {
-                            peer_sessions::deliver_local_notice(
+                            peer_sessions::deliver_local_notice_idempotent(
                                 store,
                                 &redactor,
                                 &self_id,
                                 &item.subscriber_session_id,
                                 &item.caller,
                                 &item.summary_text,
-                                false,
+                                (false, Some(&watcher_notice_id)),
                             )
                         }) {
                             Ok(_) => peer_sessions::WatcherDelivery::Delivered,
@@ -796,6 +797,7 @@ pub(crate) async fn run_watcher_loop(service: crate::Service) {
                                 session_id: item.subscriber_session_id.clone(),
                                 caller: item.caller.clone(),
                                 text: item.summary_text.clone(),
+                                notice_id: Some(watcher_notice_id),
                             })
                             .await
                         {

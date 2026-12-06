@@ -113,7 +113,7 @@ async fn host_rpc_before_deadline(
 async fn host_rpc_mutation_before_deadline(
     client: &Arc<Mutex<Client>>,
     start_deadline: tokio::time::Instant,
-    build_request: impl FnOnce(u64) -> Request,
+    build_request: impl FnOnce(u64, u64) -> Request,
 ) -> std::result::Result<Response, QueryResult> {
     let Ok(mut guard) = tokio::time::timeout_at(start_deadline, client.lock()).await else {
         return Err(QueryResult::Error {
@@ -133,8 +133,9 @@ async fn host_rpc_mutation_before_deadline(
     let budget_ms = u64::try_from(remaining.as_millis())
         .unwrap_or(u64::MAX)
         .clamp(1, 12_000);
+    let sent_offset_ms = guard.elapsed_since_hello_ms();
     guard
-        .request(build_request(budget_ms))
+        .request(build_request(budget_ms, sent_offset_ms))
         .await
         .map_err(|e| QueryResult::Error {
             code: "host_offline".into(),
@@ -572,6 +573,7 @@ pub async fn execute_query_with_deadline(
             session_id,
             caller,
             text,
+            notice_id,
         } => {
             let desc = match resolve_target(&hosts, origin_host_id, &host_id) {
                 Ok(desc) => desc,
@@ -583,14 +585,18 @@ pub async fn execute_query_with_deadline(
                     message: format!("主机 `{}` ({}) 当前未连接", desc.host_name, desc.host_id),
                 };
             };
-            match host_rpc_mutation_before_deadline(client, start_deadline, |budget_ms| {
-                Request::DeliverPeerSessionNotice {
+            match host_rpc_mutation_before_deadline(
+                client,
+                start_deadline,
+                |budget_ms, sent_offset_ms| Request::DeliverPeerSessionNotice {
                     session_id,
                     caller,
                     text,
+                    notice_id,
                     start_budget_ms: Some(budget_ms),
-                }
-            })
+                    sent_offset_ms: Some(sent_offset_ms),
+                },
+            )
             .await
             {
                 Ok(Response::PeerSessionDelivered { mut outcome }) => {
@@ -669,16 +675,19 @@ pub async fn execute_query_with_deadline(
             } else {
                 Some(TurnProvider::Cli)
             };
-            match host_rpc_mutation_before_deadline(client, start_deadline, |budget_ms| {
-                Request::DeliverPeerSessionMessage {
+            match host_rpc_mutation_before_deadline(
+                client,
+                start_deadline,
+                |budget_ms, sent_offset_ms| Request::DeliverPeerSessionMessage {
                     session_id,
                     request_id,
                     caller,
                     text,
                     provider,
                     start_budget_ms: Some(budget_ms),
-                }
-            })
+                    sent_offset_ms: Some(sent_offset_ms),
+                },
+            )
             .await
             {
                 Ok(Response::PeerSessionDelivered { mut outcome }) => {
@@ -710,15 +719,18 @@ pub async fn execute_query_with_deadline(
                     message: format!("主机 `{}` ({}) 当前未连接", desc.host_name, desc.host_id),
                 };
             };
-            match host_rpc_mutation_before_deadline(client, start_deadline, |budget_ms| {
-                Request::WatchPeerSession {
+            match host_rpc_mutation_before_deadline(
+                client,
+                start_deadline,
+                |budget_ms, sent_offset_ms| Request::WatchPeerSession {
                     session_id,
                     caller,
                     mode,
                     note,
                     start_budget_ms: Some(budget_ms),
-                }
-            })
+                    sent_offset_ms: Some(sent_offset_ms),
+                },
+            )
             .await
             {
                 Ok(Response::PeerSessionWatched { mut outcome }) => {

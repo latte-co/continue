@@ -311,6 +311,8 @@ impl Store {
         CREATE INDEX IF NOT EXISTS inter_session_turns_session ON inter_session_turns(session_id, created_at DESC);
         CREATE TABLE IF NOT EXISTS peer_session_grants(local_session_id TEXT NOT NULL, peer_host_id TEXT NOT NULL, peer_session_id TEXT NOT NULL, updated_at REAL NOT NULL, confirmed INTEGER NOT NULL DEFAULT 1, provisional_count INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(local_session_id, peer_host_id, peer_session_id));
         CREATE TABLE IF NOT EXISTS peer_session_grant_cursors(session_id TEXT PRIMARY KEY, last_seq INTEGER NOT NULL);
+        CREATE TABLE IF NOT EXISTS peer_session_notices(notice_id TEXT PRIMARY KEY, session_id TEXT NOT NULL, created_at REAL NOT NULL);
+        CREATE INDEX IF NOT EXISTS peer_session_notices_created ON peer_session_notices(created_at ASC);
         CREATE TABLE IF NOT EXISTS peer_session_watchers(id TEXT PRIMARY KEY, target_session_id TEXT NOT NULL, subscriber_host_id TEXT NOT NULL, subscriber_host_name TEXT NOT NULL, subscriber_session_id TEXT NOT NULL, subscriber_title TEXT NOT NULL, mode TEXT NOT NULL, note TEXT, hop INTEGER NOT NULL, baseline_turns INTEGER NOT NULL, target_user_seq INTEGER, after_event_seq INTEGER, retries INTEGER NOT NULL DEFAULT 0, next_retry_at REAL NOT NULL DEFAULT 0, settled_at REAL, settled_summary TEXT, settled_title TEXT, created_at REAL NOT NULL, UNIQUE(target_session_id, subscriber_host_id, subscriber_session_id));
         CREATE INDEX IF NOT EXISTS peer_session_watchers_scan ON peer_session_watchers(created_at ASC, id ASC);
         CREATE TABLE IF NOT EXISTS requests(id TEXT PRIMARY KEY,session_id TEXT NOT NULL,text TEXT NOT NULL);")?;

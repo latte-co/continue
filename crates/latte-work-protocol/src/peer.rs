@@ -77,6 +77,8 @@ pub enum Query {
         session_id: String,
         caller: PeerSessionCaller,
         text: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        notice_id: Option<String>,
     },
     DeliverMessage {
         host_id: String,
@@ -143,6 +145,8 @@ pub struct WireRequest {
     pub query: Query,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub budget_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sent_offset_ms: Option<u64>,
 }
 
 /// Reverse reply emitted on a registered bridge's stdin from hub to daemon.

@@ -72,6 +72,19 @@ struct ActiveBridge {
     host_id: String,
     host_name: String,
     writer: BridgeWriter,
+    registered_instant: tokio::time::Instant,
+    registered_wall: std::time::SystemTime,
+}
+
+pub fn elapsed_since_anchor(
+    anchor_instant: tokio::time::Instant,
+    anchor_wall: std::time::SystemTime,
+) -> Duration {
+    let mono = anchor_instant.elapsed();
+    let wall = std::time::SystemTime::now()
+        .duration_since(anchor_wall)
+        .unwrap_or_default();
+    mono.max(wall)
 }
 
 #[derive(Default)]
@@ -158,6 +171,8 @@ impl PeerHub {
             host_id: host_id.to_owned(),
             host_name: clean_name,
             writer,
+            registered_instant: tokio::time::Instant::now(),
+            registered_wall: std::time::SystemTime::now(),
         });
         drop(guard);
         let _ = self.reconnect.0.send_replace(id);
@@ -237,24 +252,20 @@ impl PeerHub {
             query,
             Query::DeliverMessage { .. } | Query::DeliverNotice { .. } | Query::Watch { .. }
         );
-        let budget_ms = if is_mutation {
-            let effective_deadline = start_deadline
-                .unwrap_or_else(|| tokio::time::Instant::now() + Self::MUTATION_START_BUDGET);
-            let Some(remaining) = effective_deadline
-                .checked_duration_since(tokio::time::Instant::now())
-                .filter(|d| !d.is_zero())
-            else {
-                bail!("跨会话请求准备超时，请求未发送；请稍后重试");
-            };
+        let effective_deadline = if is_mutation {
             Some(
-                u64::try_from(remaining.as_millis())
-                    .unwrap_or(u64::MAX)
-                    .clamp(1, 12_000),
+                start_deadline
+                    .unwrap_or_else(|| tokio::time::Instant::now() + Self::MUTATION_START_BUDGET),
             )
         } else {
             None
         };
-        let (link_id, writer, peer_request_id, rx) = {
+        if let Some(dl) = effective_deadline
+            && tokio::time::Instant::now() >= dl
+        {
+            bail!("跨会话请求准备超时，请求未发送；请稍后重试");
+        }
+        let (link_id, writer, peer_request_id, rx, registered_instant, registered_wall) = {
             let mut guard = self
                 .inner
                 .lock()
@@ -267,22 +278,59 @@ impl PeerHub {
             let (tx, rx) = oneshot::channel();
             let link_id = link.id;
             let writer = link.writer.clone();
+            let reg_inst = link.registered_instant;
+            let reg_wall = link.registered_wall;
             guard.pending.insert(req_id.clone(), (link_id, tx));
-            (link_id, writer, req_id, rx)
+            (link_id, writer, req_id, rx, reg_inst, reg_wall)
+        };
+        let (budget_ms, sent_offset_ms) = if let Some(dl) = effective_deadline {
+            let Some(remaining) = dl
+                .checked_duration_since(tokio::time::Instant::now())
+                .filter(|d| !d.is_zero())
+            else {
+                self.remove_pending(&peer_request_id, link_id);
+                bail!("跨会话请求准备超时，请求未发送；请稍后重试");
+            };
+            let b_ms = u64::try_from(remaining.as_millis())
+                .unwrap_or(u64::MAX)
+                .clamp(1, 12_000);
+            let off_ms = u64::try_from(
+                elapsed_since_anchor(registered_instant, registered_wall).as_millis(),
+            )
+            .unwrap_or(u64::MAX);
+            (Some(b_ms), Some(off_ms))
+        } else {
+            (None, None)
         };
         let mut frame = serde_json::to_vec(&WireRequest {
             peer_request_id: peer_request_id.clone(),
             query,
             budget_ms,
+            sent_offset_ms,
         })?;
         if frame.len() > MAX_FRAME {
             self.remove_pending(&peer_request_id, link_id);
             bail!("跨设备查询请求过大");
         }
         frame.push(b'\n');
-        if writer.send((frame, None)).await.is_err() {
-            self.remove_pending(&peer_request_id, link_id);
-            bail!("跨设备桥接通道已关闭");
+        match effective_deadline {
+            Some(dl) => match tokio::time::timeout_at(dl, writer.send((frame, None))).await {
+                Ok(Ok(())) => {}
+                Ok(Err(_)) => {
+                    self.remove_pending(&peer_request_id, link_id);
+                    bail!("跨设备桥接通道已关闭");
+                }
+                Err(_) => {
+                    self.remove_pending(&peer_request_id, link_id);
+                    bail!("跨会话请求发送超时，桥接通道繁忙；请稍后重试");
+                }
+            },
+            None => {
+                if writer.send((frame, None)).await.is_err() {
+                    self.remove_pending(&peer_request_id, link_id);
+                    bail!("跨设备桥接通道已关闭");
+                }
+            }
         }
         let wait_budget = Duration::from_secs(if is_mutation { 42 } else { 18 });
         match tokio::time::timeout(wait_budget, rx).await {
@@ -473,7 +521,10 @@ pub fn with_guarded_sqlite_write<T>(
         else {
             bail!("{timeout_message}");
         };
-        rem.min(DEFAULT_BUSY_TIMEOUT)
+        let ceil_ms = u64::try_from(rem.as_nanos().div_ceil(1_000_000))
+            .unwrap_or(u64::MAX)
+            .max(1);
+        Duration::from_millis(ceil_ms).min(PeerHub::MUTATION_START_BUDGET)
     } else {
         DEFAULT_BUSY_TIMEOUT
     };
@@ -506,8 +557,7 @@ pub fn with_guarded_sqlite_write<T>(
             if matches!(
                 err.code,
                 rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked
-            ) && (deadline.is_some_and(|dl| tokio::time::Instant::now() >= dl)
-                || caller_liveness.is_disconnected()) =>
+            ) && (deadline.is_some() || caller_liveness.is_disconnected()) =>
         {
             bail!("{timeout_message}");
         }
@@ -550,7 +600,10 @@ pub fn with_sqlite_write_budget<T>(
         else {
             bail!("{timeout_message}");
         };
-        rem.min(DEFAULT_BUSY_TIMEOUT)
+        let ceil_ms = u64::try_from(rem.as_nanos().div_ceil(1_000_000))
+            .unwrap_or(u64::MAX)
+            .max(1);
+        Duration::from_millis(ceil_ms).min(PeerHub::MUTATION_START_BUDGET)
     } else {
         DEFAULT_BUSY_TIMEOUT
     };
@@ -567,8 +620,7 @@ pub fn with_sqlite_write_budget<T>(
     let _ = store.db.busy_timeout(DEFAULT_BUSY_TIMEOUT);
     match res {
         Err(err)
-            if (deadline.is_some_and(|dl| tokio::time::Instant::now() >= dl)
-                || caller_liveness.is_disconnected())
+            if (deadline.is_some() || caller_liveness.is_disconnected())
                 && err.downcast_ref::<rusqlite::Error>().is_some_and(|sqle| {
                     matches!(
                         sqle,
@@ -1073,6 +1125,10 @@ struct SingleTurnParse {
     payload_clipped: bool,
 }
 
+fn parse_status_str(raw: &str) -> Option<Status> {
+    serde_json::from_value(serde_json::Value::String(raw.to_owned())).ok()
+}
+
 fn apply_turn_tail_metadata(
     store: &Store,
     session_id: &str,
@@ -1083,7 +1139,9 @@ fn apply_turn_tail_metadata(
     let mut tail = store
         .db
         .prepare(
-            "SELECT CASE WHEN length(data) <= ?4 THEN data ELSE NULL END
+            "SELECT
+                 CASE WHEN length(data) <= ?4 THEN data ELSE NULL END,
+                 CASE WHEN json_extract(data, '$.kind') = 'state' THEN json_extract(data, '$.status') ELSE NULL END
              FROM events
              WHERE session_id = ?1
                AND seq > ?2
@@ -1094,26 +1152,30 @@ fn apply_turn_tail_metadata(
         )?
         .query_map(
             params![session_id, after_seq, seq_end_exclusive, EVENT_ROW_CAP],
-            |row| row.get::<_, Option<String>>(0),
+            |row| Ok((row.get::<_, Option<String>>(0)?, row.get::<_, Option<String>>(1)?)),
         )?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     tail.reverse();
-    for raw in tail.into_iter().flatten() {
-        let Ok(ev) = serde_json::from_str::<EventKind>(&raw) else {
-            continue;
-        };
-        match ev {
-            EventKind::TurnChanges { changes } => {
-                turn.changed_total = changes
-                    .summary
-                    .total_files
-                    .unwrap_or(changes.summary.entries.len() as u32);
-                turn.changed_files = changes.summary.entries;
+    for (raw_opt, state_status_opt) in tail {
+        if let Some(raw) = raw_opt {
+            let Ok(ev) = serde_json::from_str::<EventKind>(&raw) else {
+                continue;
+            };
+            match ev {
+                EventKind::TurnChanges { changes } => {
+                    turn.changed_total = changes
+                        .summary
+                        .total_files
+                        .unwrap_or(changes.summary.entries.len() as u32);
+                    turn.changed_files = changes.summary.entries;
+                }
+                EventKind::State { status, .. } => {
+                    turn.status = Some(status);
+                }
+                _ => {}
             }
-            EventKind::State { status, .. } => {
-                turn.status = Some(status);
-            }
-            _ => {}
+        } else if let Some(status) = state_status_opt.as_deref().and_then(parse_status_str) {
+            turn.status = Some(status);
         }
     }
     Ok(())
@@ -1157,7 +1219,12 @@ fn parse_single_turn(
         let rows = store
             .db
             .prepare(
-                "SELECT seq, at, CASE WHEN length(data) <= ?4 THEN data ELSE NULL END, length(data)
+                "SELECT
+                     seq,
+                     at,
+                     CASE WHEN length(data) <= ?4 THEN data ELSE NULL END,
+                     length(data),
+                     CASE WHEN json_extract(data, '$.kind') = 'state' THEN json_extract(data, '$.status') ELSE NULL END
                  FROM events
                  WHERE session_id = ?1 AND seq > ?2 AND seq < ?3
                  ORDER BY seq ASC
@@ -1171,6 +1238,7 @@ fn parse_single_turn(
                         row.get::<_, f64>(1)?,
                         row.get::<_, Option<String>>(2)?,
                         row.get::<_, i64>(3)?,
+                        row.get::<_, Option<String>>(4)?,
                     ))
                 },
             )?
@@ -1182,15 +1250,17 @@ fn parse_single_turn(
         let row_count = rows.len();
         scanned = scanned.saturating_add(row_count);
 
-        for (seq, at, raw_json, byte_len) in rows {
+        for (seq, at, raw_json, byte_len, state_status_opt) in rows {
             cursor_seq = seq;
             let Some(raw_json) = raw_json else {
                 payload_clipped = true;
-                if let Some(ref mut turn) = current
-                    && turn.assistant_text.is_empty()
-                {
-                    turn.assistant_text =
-                        format!("[包含超大事件记录（{byte_len} 字节），已省略原始负载]");
+                if let Some(ref mut turn) = current {
+                    if let Some(status) = state_status_opt.as_deref().and_then(parse_status_str) {
+                        turn.status = Some(status);
+                    } else if turn.assistant_text.is_empty() {
+                        turn.assistant_text =
+                            format!("[包含超大事件记录（{byte_len} 字节），已省略原始负载]");
+                    }
                 }
                 continue;
             };
@@ -3071,7 +3141,7 @@ pub fn local_live_status(
     let status_message: Option<String> = store
         .db
         .query_row(
-            "SELECT CASE WHEN length(data) <= ?3 THEN data ELSE NULL END
+            "SELECT substr(COALESCE(json_extract(data, '$.message'), ''), 1, 2048)
              FROM events
              WHERE session_id = ?1
                AND seq >= ?2
@@ -3079,15 +3149,11 @@ pub fn local_live_status(
                AND json_extract(data,'$.kind') = 'state'
              ORDER BY seq DESC
              LIMIT 1",
-            params![session_id, status_message_floor, EVENT_ROW_CAP],
-            |r| r.get::<_, Option<String>>(0),
+            params![session_id, status_message_floor],
+            |r| r.get::<_, String>(0),
         )
         .optional()?
-        .flatten()
-        .and_then(|raw| match serde_json::from_str::<EventKind>(&raw) {
-            Ok(EventKind::State { message, .. }) => message,
-            _ => None,
-        });
+        .filter(|m| !m.trim().is_empty());
 
     let (raw_pending_approval, raw_pending_question): (bool, bool) = if session.status.active()
         || agent_session_busy
@@ -3170,6 +3236,7 @@ pub fn local_live_status(
     })
 }
 
+#[cfg(test)]
 pub fn deliver_local_notice(
     store: &Store,
     redactor: &Redactor,
@@ -3179,6 +3246,27 @@ pub fn deliver_local_notice(
     text: &str,
     downgraded: bool,
 ) -> Result<SessionSendOutcome> {
+    deliver_local_notice_idempotent(
+        store,
+        redactor,
+        self_id,
+        session_id,
+        caller,
+        text,
+        (downgraded, None),
+    )
+}
+
+pub fn deliver_local_notice_idempotent(
+    store: &Store,
+    redactor: &Redactor,
+    self_id: &str,
+    session_id: &str,
+    caller: &PeerSessionCaller,
+    text: &str,
+    (downgraded, notice_id): (bool, Option<&str>),
+) -> Result<SessionSendOutcome> {
+    const NOTICE_DEDUP_TTL_MS: f64 = 7.0 * 86_400_000.0;
     let trimmed = text.trim();
     if trimmed.is_empty() {
         bail!("事件通知内容不能为空");
@@ -3190,36 +3278,80 @@ pub fn deliver_local_notice(
     if session.archived {
         bail!("目标对话已归档，无法发送事件或消息");
     }
+    let now_ts = now();
+    let cutoff = now_ts - NOTICE_DEDUP_TTL_MS;
+    if store
+        .db
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM peer_session_notices WHERE created_at < ?1)",
+            [cutoff],
+            |r| r.get::<_, bool>(0),
+        )
+        .unwrap_or(false)
+    {
+        let _ = store.db.execute(
+            "DELETE FROM peer_session_notices WHERE created_at < ?1",
+            [cutoff],
+        );
+    }
     record_inbound_grant(store, session_id, caller)?;
-    let clean_caller_title = if caller.title.trim().is_empty() {
-        "未命名对话"
+    let clean_nid = notice_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && s.len() <= 160);
+    let already_delivered = if let Some(nid) = clean_nid {
+        let existing_session: Option<String> = store
+            .db
+            .query_row(
+                "SELECT session_id FROM peer_session_notices WHERE notice_id = ?1",
+                [nid],
+                |r| r.get(0),
+            )
+            .optional()?;
+        match existing_session {
+            Some(prev_sid) if prev_sid == session_id => true,
+            Some(_) => bail!("通知幂等标识与目标对话不匹配"),
+            None => false,
+        }
     } else {
-        caller.title.trim()
+        false
     };
-    let clean_body = clean_text(redactor, trimmed, 4_000);
-    let notice_text = if downgraded {
-        format!(
-            "[自动交互已达 {MAX_AUTO_HOPS} 跳上限，转为通知] 来自对话「{clean_caller_title}」（{}）：{clean_body}",
-            caller.host_name
-        )
-    } else {
-        format!(
-            "来自对话「{clean_caller_title}」（{}）的通知：{clean_body}",
-            caller.host_name
-        )
-    };
-    let event = EventKind::Notice { text: notice_text };
-    if store.db.is_autocommit() {
-        store.event(session_id, event)?;
-        let _ = store.mark_session_unread(session_id, true);
-    } else {
-        store.db.execute(
-            "INSERT INTO events(session_id,at,data) VALUES (?1,?2,?3)",
-            params![session_id, now(), serde_json::to_string(&event)?],
-        )?;
-        let mut updated = session.clone();
-        updated.unread = true;
-        store.save(&updated)?;
+    if !already_delivered {
+        if let Some(nid) = clean_nid {
+            store.db.execute(
+                "INSERT INTO peer_session_notices(notice_id, session_id, created_at) VALUES (?1, ?2, ?3)",
+                params![nid, session_id, now_ts],
+            )?;
+        }
+        let clean_caller_title = if caller.title.trim().is_empty() {
+            "未命名对话"
+        } else {
+            caller.title.trim()
+        };
+        let clean_body = clean_text(redactor, trimmed, 4_000);
+        let notice_text = if downgraded {
+            format!(
+                "[自动交互已达 {MAX_AUTO_HOPS} 跳上限，转为通知] 来自对话「{clean_caller_title}」（{}）：{clean_body}",
+                caller.host_name
+            )
+        } else {
+            format!(
+                "来自对话「{clean_caller_title}」（{}）的通知：{clean_body}",
+                caller.host_name
+            )
+        };
+        let event = EventKind::Notice { text: notice_text };
+        if store.db.is_autocommit() {
+            store.event(session_id, event)?;
+            let _ = store.mark_session_unread(session_id, true);
+        } else {
+            store.db.execute(
+                "INSERT INTO events(session_id,at,data) VALUES (?1,?2,?3)",
+                params![session_id, now_ts, serde_json::to_string(&event)?],
+            )?;
+            let mut updated = session.clone();
+            updated.unread = true;
+            store.save(&updated)?;
+        }
     }
     Ok(SessionSendOutcome {
         target_host_id: self_id.to_owned(),
@@ -3343,7 +3475,9 @@ fn read_bounded_turn_settlement(
     let terminal_state = store
         .db
         .query_row(
-            "SELECT CASE WHEN length(data) <= ?4 THEN data ELSE NULL END
+            "SELECT
+                 json_extract(data, '$.status'),
+                 substr(COALESCE(json_extract(data, '$.message'), ''), 1, 2048)
              FROM events
              WHERE session_id = ?1
                AND seq >= ?2
@@ -3353,16 +3487,21 @@ fn read_bounded_turn_settlement(
                AND json_extract(data,'$.status') NOT IN ('running', 'waiting')
              ORDER BY seq DESC
              LIMIT 1",
-            params![session_id, turn_user_seq, next_user_seq, EVENT_ROW_CAP],
-            |r| r.get::<_, Option<String>>(0),
+            params![session_id, turn_user_seq, next_user_seq],
+            |r| Ok((r.get::<_, Option<String>>(0)?, r.get::<_, String>(1)?)),
         )
-        .optional()?
-        .flatten()
-        .and_then(|raw| match serde_json::from_str::<EventKind>(&raw) {
-            Ok(EventKind::State { status, message }) => Some((status, message)),
-            _ => None,
-        });
-    let (turn_status, raw_message) = terminal_state.unwrap_or((Status::Completed, None));
+        .optional()?;
+    let (turn_status, raw_message) = match terminal_state {
+        Some((status_opt, msg)) => {
+            let status = status_opt
+                .as_deref()
+                .and_then(parse_status_str)
+                .unwrap_or(Status::Unknown);
+            let message = (!msg.trim().is_empty()).then_some(msg);
+            (status, message)
+        }
+        None => (Status::Completed, None),
+    };
     let clean_message = raw_message.map(|m| clean_text(redactor, &m, 512));
 
     let recent_starts = store
@@ -4798,6 +4937,7 @@ pub async fn federated_deliver_notice(
         bail!("跨会话通知准备超时，通知未发送；请稍后重试");
     }
 
+    let notice_id = Uuid::new_v4().to_string();
     if host_sel
         .as_deref()
         .is_none_or(|sel| is_self_selector(sel, &self_id, &self_name))
@@ -4818,14 +4958,14 @@ pub async fn federated_deliver_notice(
                     caller_liveness,
                     "目标对话繁忙，跨会话通知准入超时，通知未发送；请稍后重试",
                     |store| {
-                        deliver_local_notice(
+                        deliver_local_notice_idempotent(
                             store,
                             &redactor,
                             &self_id,
                             &session_id,
                             &caller,
                             &sanitized_text,
-                            false,
+                            (false, Some(&notice_id)),
                         )
                     },
                 ),
@@ -4849,6 +4989,7 @@ pub async fn federated_deliver_notice(
                 session_id,
                 caller,
                 text: sanitized_text,
+                notice_id: Some(notice_id),
             },
             Some(effective_deadline),
         )
@@ -6752,5 +6893,148 @@ mod tests {
         let scrubbed_after = redact_outbound_text(&redactor_after, "after close: k9! / z7");
         assert!(!scrubbed_after.contains("k9!"), "got: {scrubbed_after}");
         assert!(!scrubbed_after.contains("z7"), "got: {scrubbed_after}");
+    }
+
+    #[test]
+    fn watch_reports_failed_turn_when_oversized_state_exceeds_row_cap_and_deduplicates_notice_ids()
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("state.sqlite");
+        let mut store = Store::open(&db_path).unwrap();
+        let runs: Runs = Arc::default();
+        let redactor = Redactor::new(std::iter::empty::<String>());
+        let project = store.add_project(dir.path()).unwrap();
+        let subscriber = store
+            .create_session(project.id.clone(), "claude".into())
+            .unwrap();
+        let caller = PeerSessionCaller {
+            host_id: "devbox".into(),
+            host_name: "Devbox".into(),
+            session_id: subscriber.id.clone(),
+            title: "Subscriber".into(),
+            hop: 0,
+        };
+
+        // 1. Oversized failed EventKind::State (> 512 KiB EVENT_ROW_CAP) followed by Turn B starting
+        //    before watcher polling runs MUST report Status::Failed ("执行失败"), NEVER Completed!
+        let target = store
+            .create_session(project.id.clone(), "claude".into())
+            .unwrap();
+        store.state(&target.id, Status::Running, None).unwrap();
+        store
+            .event(
+                &target.id,
+                EventKind::User {
+                    text: "deploy service".into(),
+                    request_id: "oversized-err-a".into(),
+                },
+            )
+            .unwrap();
+        let w = register_local_watcher(
+            &store,
+            &runs,
+            &redactor,
+            ("local", "本机"),
+            &target.id,
+            &caller,
+            (PeerWatchMode::Notice, None),
+        )
+        .unwrap();
+        assert!(!w.already_settled);
+
+        let huge_error = format!("FATAL_DEPLOY_EXIT_42: {}", "E".repeat(600_000));
+        store
+            .state(&target.id, Status::Failed, Some(huge_error))
+            .unwrap();
+        let overview_after_fail =
+            local_overview(&store, &redactor, "local", "本机", &target.id, None, None).unwrap();
+        assert_eq!(overview_after_fail.turns[0].status, Some(Status::Failed));
+        let detail_after_fail =
+            local_turn_detail(&store, &redactor, "local", "本机", &target.id, 1).unwrap();
+        assert_eq!(detail_after_fail.status, Some(Status::Failed));
+        let live_after_fail =
+            local_live_status(&store, &runs, &redactor, "local", "本机", &target.id).unwrap();
+        assert!(
+            live_after_fail
+                .status_message
+                .as_deref()
+                .is_some_and(|m| m.starts_with("FATAL_DEPLOY_EXIT_42:")),
+            "live status must extract bounded error prefix even when State event > 512 KiB"
+        );
+
+        // Start Turn B before collect_ready_watchers polls so read_bounded_turn_settlement runs!
+        store.state(&target.id, Status::Running, None).unwrap();
+        store
+            .event(
+                &target.id,
+                EventKind::User {
+                    text: "retry turn B".into(),
+                    request_id: "oversized-err-b".into(),
+                },
+            )
+            .unwrap();
+
+        let mut cursor = (0.0, String::new());
+        let (ready, _) =
+            collect_ready_watchers(&store, &runs, &redactor, ("local", "本机"), &mut cursor)
+                .unwrap();
+        assert_eq!(ready.len(), 1);
+        assert!(
+            ready[0].summary_text.contains("当前轮次执行失败")
+                && !ready[0].summary_text.contains("当前轮次已完成")
+                && ready[0].summary_text.contains("FATAL_DEPLOY_EXIT_42:"),
+            "oversized failed turn must report 执行失败 with bounded error prefix, got: {}",
+            ready[0].summary_text
+        );
+
+        // 2. Idempotent notice_id deduplicates watcher/event retries across lost bridge replies!
+        let _ = deliver_local_notice_idempotent(
+            &store,
+            &redactor,
+            "local",
+            &subscriber.id,
+            &ready[0].caller,
+            &ready[0].summary_text,
+            (false, Some("watcher-dedup-1")),
+        )
+        .unwrap();
+        let _ = deliver_local_notice_idempotent(
+            &store,
+            &redactor,
+            "local",
+            &subscriber.id,
+            &ready[0].caller,
+            &ready[0].summary_text,
+            (false, Some("watcher-dedup-1")),
+        )
+        .unwrap();
+        assert_eq!(
+            store.events(&subscriber.id, 0.0).unwrap().0.len(),
+            1,
+            "retrying the same notice_id must not append a duplicate Notice event"
+        );
+
+        // 3. Short SQLite busy budgets (1ms..60ms) under contention MUST always classify as
+        //    timeout_message rather than leaking raw `database is locked` when SQLite's
+        //    millisecond busy_timeout returns sub-millisecond early!
+        let locker = rusqlite::Connection::open(&db_path).unwrap();
+        locker.execute_batch("BEGIN IMMEDIATE;").unwrap();
+        let liveness = CallerLiveness::none();
+        for budget_ms in [1u64, 5, 17, 60] {
+            let dl = tokio::time::Instant::now() + Duration::from_millis(budget_ms);
+            let err = with_guarded_sqlite_write(
+                &store,
+                Some(dl),
+                &liveness,
+                "目标主机准入等待超时，通知未投递；请稍后重试",
+                |_s| Ok(()),
+            )
+            .unwrap_err();
+            assert!(
+                err.to_string().contains("超时"),
+                "budget {budget_ms}ms under SQLite lock must map to timeout error, got: {err:#}"
+            );
+        }
+        locker.execute_batch("ROLLBACK;").unwrap();
     }
 }
