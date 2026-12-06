@@ -830,6 +830,8 @@ export function toolInputDiffStat(
  * Compute net line-level +/- counts across sequential confirmed Edit/MultiEdit/Write
  * calls by folding consecutive patches per file path, so editing a file and reverting
  * it back to its original contents yields zero net diff instead of summing intermediate hunks.
+ * `Write` only counts as `+N` when the tool result explicitly confirms brand-new file creation;
+ * overwriting an existing file has an unknown prior baseline without `TurnChanges`.
  */
 export function netToolsDiffStat(
   tools: readonly ToolActivity[],
@@ -841,8 +843,10 @@ export function netToolsDiffStat(
   }
 
   const byFile = new Map<string, FilePatchState>();
+  const knownExistingPaths = new Set<string>();
   let anonymousAdded = 0;
   let anonymousRemoved = 0;
+  let hasAmbiguousWrite = false;
 
   const applyEdit = (
     state: FilePatchState,
@@ -923,18 +927,32 @@ export function netToolsDiffStat(
   for (const tool of tools) {
     if (tool.status !== "completed") continue;
     const kind = tool.name.toLowerCase();
-    if (kind !== "write" && kind !== "edit" && kind !== "multiedit") continue;
     const input = tool.input;
-    if (!input || typeof input !== "object" || Array.isArray(input)) continue;
     const rawPath =
-      field(input, "file_path") ||
-      field(input, "path") ||
-      field(input, "target_file");
-    if (!rawPath) {
-      const stat = toolInputDiffStat(tool);
-      if (stat && !stat.approximate) {
-        anonymousAdded += stat.added;
-        anonymousRemoved += stat.removed;
+      input && typeof input === "object" && !Array.isArray(input)
+        ? field(input, "file_path") ||
+          field(input, "path") ||
+          field(input, "target_file")
+        : "";
+    if (kind === "read") {
+      if (rawPath) knownExistingPaths.add(rawPath);
+      continue;
+    }
+    if (kind !== "write" && kind !== "edit" && kind !== "multiedit") continue;
+    if (
+      !input ||
+      typeof input !== "object" ||
+      Array.isArray(input) ||
+      !rawPath
+    ) {
+      if (kind === "write") {
+        hasAmbiguousWrite = true;
+      } else {
+        const stat = toolInputDiffStat(tool);
+        if (stat && !stat.approximate) {
+          anonymousAdded += stat.added;
+          anonymousRemoved += stat.removed;
+        }
       }
       continue;
     }
@@ -947,15 +965,24 @@ export function netToolsDiffStat(
     if (state.ambiguous) continue;
 
     if (kind === "write" && typeof input.content === "string") {
-      if (state.regions.length > 0 && !state.startedFromWrite) {
-        state.ambiguous = true;
-      } else {
+      if (state.startedFromWrite && state.regions.length > 0) {
+        state.regions = [{ before: "", after: input.content }];
+      } else if (
+        !knownExistingPaths.has(rawPath) &&
+        state.regions.length === 0 &&
+        isConfirmedNewFileWrite(tool)
+      ) {
         state.startedFromWrite = true;
         state.regions = [{ before: "", after: input.content }];
+        knownExistingPaths.add(rawPath);
+      } else {
+        state.ambiguous = true;
+        knownExistingPaths.add(rawPath);
       }
       continue;
     }
 
+    knownExistingPaths.add(rawPath);
     if (kind === "edit") {
       const oldStr =
         typeof input.old_string === "string" ? input.old_string : "";
@@ -978,10 +1005,11 @@ export function netToolsDiffStat(
     }
   }
 
+  if (hasAmbiguousWrite) return undefined;
   let added = anonymousAdded;
   let removed = anonymousRemoved;
   for (const state of byFile.values()) {
-    if (state.ambiguous) continue;
+    if (state.ambiguous) return undefined;
     if (state.startedFromWrite && state.regions.length === 1) {
       const finalContent = state.regions[0].after;
       if (finalContent.length > 0) {
@@ -1000,6 +1028,30 @@ export function netToolsDiffStat(
   }
 
   return added > 0 || removed > 0 ? { added, removed } : undefined;
+}
+
+export function isConfirmedNewFileWrite(tool: ToolActivity): boolean {
+  const output = tool.output;
+  const text =
+    typeof output === "string"
+      ? output
+      : Array.isArray(output)
+        ? output
+            .map((item) =>
+              typeof item === "string"
+                ? item
+                : item &&
+                    typeof item === "object" &&
+                    typeof (item as { text?: unknown }).text === "string"
+                  ? (item as { text: string }).text
+                  : "",
+            )
+            .filter(Boolean)
+            .join("\n")
+        : "";
+  return /^(?:File created successfully\b|Created new file\b)/i.test(
+    text.trimStart(),
+  );
 }
 
 /** Structured two-tone verb + target parts for calm scannable tool rows. */
@@ -1035,15 +1087,19 @@ export function toolDisplayParts(
           }
         : { verb: "编辑文件", target: "", ...diffMeta };
     }
-    case "write":
+    case "write": {
+      const confirmedNewDiff = isConfirmedNewFileWrite(tool)
+        ? toolInputDiffStat(tool)
+        : undefined;
       return path
         ? {
             verb: tool.status === "completed" ? "已写入" : "写入",
             target: path,
             monoTarget: true,
-            diff: toolInputDiffStat(tool),
+            diff: confirmedNewDiff,
           }
-        : { verb: "写入文件", target: "", diff: toolInputDiffStat(tool) };
+        : { verb: "写入文件", target: "", diff: confirmedNewDiff };
+    }
     case "bash":
     case "monitor": {
       const isBg = tool.background || kind === "monitor";

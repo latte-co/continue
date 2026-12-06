@@ -10,6 +10,7 @@ import { afterEach, expect, it, vi } from "vitest";
 import { LinkHandling } from "./LinkHandling";
 import { MessageActionsProvider } from "./MessageContent";
 import { UserMessage } from "./UserMessage";
+import { forwardedQuotePrompt } from "./annotations";
 import { legacyReferenceMarker, referencePrompt } from "./referenceMessage";
 import { readWorkspace } from "./workspaceState";
 const mocks = vi.hoisted(() => ({ copyText: vi.fn(), load: vi.fn() }));
@@ -255,10 +256,13 @@ it("renders @ file and directory references inline inside the user message bubbl
 it("collapses forwarded quotes from side chat and main chat into an annotation-style origin chip", async () => {
   const longQuote =
     "上轮的同一行冒号反例已修复；还剩 1 个 Must fix。\n\n准入建议: Request changes。";
-  const mainMessage = `${longQuote
-    .split("\n")
-    .map((line) => `> ${line}`)
-    .join("\n")}\n\n继续修复`;
+  const mainMessage = forwardedQuotePrompt(
+    `${longQuote
+      .split("\n")
+      .map((line) => `> ${line}`)
+      .join("\n")}\n\n继续修复`,
+    { count: 1, placement: "leading" },
+  );
 
   const mainView = render(
     <UserMessage text={mainMessage} at={1} quoteSource="side" />,
@@ -280,8 +284,10 @@ it("collapses forwarded quotes from side chat and main chat into an annotation-s
   ).toBeNull();
   cleanup();
 
-  const sideMessage =
-    "> 第一处主对话上下文\n\n> 第二处主对话上下文\n\n为什么这里会触发超时？";
+  const sideMessage = forwardedQuotePrompt(
+    "> 第一处主对话上下文\n\n> 第二处主对话上下文\n\n为什么这里会触发超时？",
+    { count: 2, placement: "leading" },
+  );
   const sideView = render(
     <UserMessage text={sideMessage} at={2} quoteSource="main" />,
   );
@@ -295,4 +301,18 @@ it("collapses forwarded quotes from side chat and main chat into an annotation-s
   });
   expect(mainDialog.textContent).toContain("第一处主对话上下文");
   expect(mainDialog.textContent).toContain("第二处主对话上下文");
+  cleanup();
+
+  // Handwritten Markdown blockquotes in Main Chat or Side Chat render as normal Markdown, never labelled as forwarded
+  const handwritten = render(
+    <UserMessage
+      text={"> Error: ECONNRESET\n\n为什么这段手写引用报错？"}
+      at={3}
+      quoteSource="side"
+    />,
+  );
+  expect(screen.queryByRole("button", { name: /来自侧边对话/ })).toBeNull();
+  expect(
+    handwritten.container.querySelector("blockquote")?.textContent,
+  ).toContain("Error: ECONNRESET");
 });

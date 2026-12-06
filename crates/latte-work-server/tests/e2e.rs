@@ -12809,6 +12809,45 @@ async fn terminal_tracks_live_cwd_changes_resolves_workdir_and_supports_explicit
     ));
     let _ = terminal_until(&mut client, &term_id, &mut cursor, "IDLE_OK\r\n").await;
 
+    // Back-to-back race + non-job-control subshell: immediately sending `only_if_idle: Some(true)`
+    // right behind a subshell foreground command (`set +m` keeps `pgid == shell_pid`) must still
+    // reject without leaking bytes into the foreground reader.
+    let race_file = canonical_root.join("race_stdin.txt");
+    let subshell_cmd = format!(
+        "(set +m; IFS= read -r line; printf \"%s\\\\n\" \"$line\" > \"{}\")\n",
+        race_file.to_string_lossy()
+    );
+    terminal_write(&mut client, &term_id, subshell_cmd.as_bytes()).await;
+    let raced = ask(
+        &mut client,
+        Request::WriteTerminal {
+            terminal_id: term_id.clone(),
+            data: b"LEAKED_INTO_RACE\n".to_vec(),
+            only_if_idle: Some(true),
+        },
+    )
+    .await;
+    assert!(
+        matches!(&raced, Response::Error { message, .. } if message.contains("TERMINAL_FOREGROUND_BUSY:")),
+        "expected raced foreground busy rejection, got {raced:?}"
+    );
+    terminal_write(&mut client, &term_id, b"CLEAN_RACE_EOF\n").await;
+    let race_deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        if let Ok(text) = std::fs::read_to_string(&race_file)
+            && !text.is_empty()
+        {
+            assert!(!text.contains("LEAKED_INTO_RACE"));
+            assert!(text.contains("CLEAN_RACE_EOF"));
+            break;
+        }
+        assert!(
+            Instant::now() < race_deadline,
+            "subshell reader did not finish"
+        );
+        tokio::time::sleep(Duration::from_millis(40)).await;
+    }
+
     ask(
         &mut client,
         Request::CloseTerminal {

@@ -362,6 +362,7 @@ export function Conversation({
         ? {
             tasks: subagents?.tasks,
             backgroundTasks: subagents?.backgroundTasks,
+            settledBackgroundTasks: subagents?.settledBackgroundTasks,
             confirmed:
               connected &&
               !subagents?.loading &&
@@ -377,6 +378,7 @@ export function Conversation({
       subagents?.error,
       subagents?.tasks,
       subagents?.backgroundTasks,
+      subagents?.settledBackgroundTasks,
     ],
   );
   const turns = useMemo(

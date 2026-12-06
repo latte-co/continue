@@ -1413,3 +1413,60 @@ it("resolves Agent working directory against the owning Side Chat session rather
   expect(menu.textContent).toContain("continue/side-wt");
   expect(menu.textContent).not.toContain("continue/main-wt");
 });
+
+it("surfaces an explicit notice when a legacy Host ignores create_terminal.cwd and opens the default root", async () => {
+  const { recordTerminalDirectory } =
+    await import("./terminalDirectoryHistory");
+  recordTerminalDirectory("local", project.id, "/one/logs");
+
+  const liveTerminals = new Map<string, TerminalInfo>();
+  mocks.request.mockImplementation(async (_host: string, req: Request) => {
+    if (req.method === "terminals") {
+      return { kind: "terminals", terminals: [...liveTerminals.values()] };
+    }
+    if (req.method === "create_terminal") {
+      // Simulate an older Host that ignores `req.cwd` and omits `foreground_busy`.
+      const created: TerminalInfo = {
+        id: req.terminal_id,
+        project_id: req.project_id,
+        title: "sh",
+        exited: false,
+        exit_code: null,
+        cwd: "/one",
+      };
+      liveTerminals.set(created.id, created);
+      return { kind: "terminal", terminal: created };
+    }
+    return { kind: "ok" };
+  });
+
+  render(<Workspace {...props} sessionId="legacy-host-sess" />);
+  await act(async () => {});
+  await act(async () => {
+    fireEvent.click(screen.getByRole("button", { name: "终端" }));
+  });
+  await act(async () => {
+    fireEvent.click(
+      await screen.findByRole("button", { name: "切换终端目录" }),
+    );
+  });
+  await act(async () => {
+    fireEvent.click(screen.getByRole("menuitem", { name: /logs/ }));
+  });
+
+  expect(mocks.request).toHaveBeenCalledWith(
+    "local",
+    expect.objectContaining({
+      method: "create_terminal",
+      cwd: "/one/logs",
+    }),
+  );
+  // Trigger reflects actual `/one` directory (`one`) rather than falsely claiming `logs`, and StatusCenter notifies user.
+  expect(
+    screen.getByRole("button", { name: "切换终端目录" }).textContent,
+  ).toContain("one");
+  fireEvent.click(screen.getByRole("button", { name: /^状态提示（/ }));
+  expect(
+    screen.getByRole("dialog", { name: "状态提示" }).textContent,
+  ).toContain("未切换到目标目录 /one/logs（实际目录：/one）");
+});

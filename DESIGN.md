@@ -527,9 +527,11 @@ To keep every page visually calm, dense, and cohesive:
     rows and groups settle into the static `>_` `<TerminalPromptIcon />`.
 - **Live Background Task & Async Subagent Stream Projection (`TurnTranscript.tsx`)**:
   - Launch-receipt `Bash(run_in_background: true)` / `Monitor` and async `Agent`
-    tool calls reconcile by `tool_use_id` against live `subagents` state so active
-    items stay `pending` (`执行中`) with `后台运行` / `调用子智能体` verbs until
-    terminal settlement.
+    tool calls reconcile by `tool_use_id` against live `subagents` and additive
+    `settled_background_tasks` snapshots so active items stay `pending` (`执行中`)
+    with `后台运行` / `调用子智能体` verbs until explicit terminal settlement, and
+    settle as `unconfirmed` (`结果待确认`) rather than fabricated `completed` if
+    an active entry disappears without a terminal record.
   - Active `backgroundTasks` spawned inside subagents or carried over from earlier
     turns merge into the latest turn's active `<ToolGroup>` alongside subagent rows
     using the same calm unbolded row anatomy (`>_ 后台运行 <title>  执行中`).
@@ -550,7 +552,8 @@ To keep every page visually calm, dense, and cohesive:
      every tool in the group failed, or when the turn ended `failed`/`stopped`
      with no assistant recovery after a trailing failed tool. Settled (`!pending`)
      `<ToolGroup>` headers also display net confirmed `<DiffStat>` (`+add -del`)
-     across completed non-approximate file edits.
+     across completed non-approximate file edits (counting `Write` `+N` only when
+     tool output explicitly confirms brand-new file creation).
 
 ### Unified Semantic Execution Wells (`ToolRow` & `ApprovalCard`)
 

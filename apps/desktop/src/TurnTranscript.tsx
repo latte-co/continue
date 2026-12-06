@@ -27,6 +27,7 @@ import { DiffStat, TerminalPromptIcon } from "./ui";
 export interface LiveTurnTasks {
   tasks?: readonly Subagent[];
   backgroundTasks?: readonly BackgroundTask[];
+  settledBackgroundTasks?: readonly BackgroundTask[];
   confirmed?: boolean;
   sessionStatus?: Session["status"];
 }
@@ -115,6 +116,11 @@ export function turnTranscript(events: Event[], liveTasks?: LiveTurnTasks) {
   }
   const bgByToolId = new Map<string, BackgroundTask>();
   const bgByTaskId = new Map<string, BackgroundTask>();
+  for (const bg of liveTasks?.settledBackgroundTasks ?? []) {
+    if (bg.tool_use_id) bgByToolId.set(bg.tool_use_id, bg);
+    bgByTaskId.set(bg.id, bg);
+    bgByTaskId.set(bg.native_id, bg);
+  }
   for (const bg of liveTasks?.backgroundTasks ?? []) {
     if (bg.tool_use_id) bgByToolId.set(bg.tool_use_id, bg);
     bgByTaskId.set(bg.id, bg);
@@ -276,13 +282,10 @@ export function turnTranscript(events: Event[], liveTasks?: LiveTurnTasks) {
         isBackgroundLaunchReceipt(tool, noticeBgToolIds)
       ) {
         tool.background = true;
-        const settledOnLiveServer =
-          confirmedLive &&
-          liveTasks?.backgroundTasks !== undefined &&
-          !turnInterrupted;
-        if (!settledOnLiveServer) {
-          tool.status = "unconfirmed";
-        }
+        // Launch receipts only confirm start, never completion; without an explicit
+        // `completed` record in `backgroundTasks` / `settledBackgroundTasks` or `subagents`,
+        // disappearance from the active list stays `unconfirmed`.
+        tool.status = "unconfirmed";
       }
     }
 

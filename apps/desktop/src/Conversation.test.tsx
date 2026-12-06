@@ -1,6 +1,7 @@
 import { referencePrompt } from "./referenceMessage";
 import {
   annotationPrompt,
+  forwardedQuotePrompt,
   userMessageContent,
   type Annotation,
 } from "./annotations";
@@ -2911,7 +2912,10 @@ it("displays, removes, guards slash commands, and submits side-chat quotes added
   fireEvent.click(screen.getByRole("button", { name: "发送任务" }));
   await waitFor(() =>
     expect(p.send).toHaveBeenCalledWith(
-      "> 第一段侧聊结论\n\n请结合以上侧边聊天内容继续。",
+      forwardedQuotePrompt("> 第一段侧聊结论\n\n请结合以上侧边聊天内容继续。", {
+        count: 1,
+        placement: "leading",
+      }),
       null,
       null,
       null,
@@ -3078,9 +3082,10 @@ it("preserves exact user prose order when taking back a queued message with bloc
   render(
     <Conversation {...p} session={{ ...session("s"), status: "running" }} />,
   );
+  expect(screen.queryByText(/来自侧边对话/)).toBeNull();
   fireEvent.click(
     await screen.findByRole("button", {
-      name: "排队消息更多操作：为什么这段日志会报错？",
+      name: /排队消息更多操作：> Error: connection reset by peer\s+为什么这段日志会报错？/,
     }),
   );
   fireEvent.click(screen.getByRole("menuitem", { name: "编辑消息" }));
@@ -3223,4 +3228,42 @@ it("marks launch-receipt background tasks as unconfirmed instead of completed wh
   );
   expect(screen.getAllByText("结果待确认").length).toBeGreaterThan(0);
   expect(screen.queryByText(/后台运行了 1 条命令/)).toBeNull();
+
+  // Reconnecting when the background task vanished from the active list WITHOUT a settled
+  // `completed` record must also stay `unconfirmed`, never falsely showing completed.
+  view.rerender(
+    <Conversation
+      {...p}
+      connected={true}
+      session={{ ...session("s"), status: "completed" }}
+      events={[
+        ...bgEvents.slice(0, -1),
+        {
+          seq: 5,
+          session_id: "s",
+          at: 5000,
+          event: { kind: "text" as const, text: "Done." },
+        },
+        {
+          seq: 6,
+          session_id: "s",
+          at: 6000,
+          event: {
+            kind: "state" as const,
+            status: "completed" as const,
+            message: null,
+          },
+        },
+      ]}
+      subagents={{
+        tasks: [],
+        backgroundTasks: [],
+        settledBackgroundTasks: [],
+        loading: false,
+        error: "",
+        truncated: false,
+      }}
+    />,
+  );
+  expect(screen.getByText(/探索 1 处 · 1 项待确认/)).toBeTruthy();
 });

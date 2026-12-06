@@ -20,7 +20,7 @@ export function turnNavigationEntries(turns: TranscriptTurn[]) {
     const forwarded = extractForwardedQuotes(
       content.text,
       content.references,
-      content.annotations.length > 0,
+      content.forwardedQuoteManifest,
     );
     const reply = [...turn.visible]
       .reverse()

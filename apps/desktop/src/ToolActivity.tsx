@@ -12,6 +12,7 @@ import {
 } from "lucide-react";
 import {
   diffStringLines,
+  isConfirmedNewFileWrite,
   netToolsDiffStat,
   toolDisplayParts,
   toolGroupLabel,
@@ -591,7 +592,10 @@ export function ToolDetailBody({
     const isEditKind = kind === "edit" || kind === "multiedit";
     const filePath =
       strField(tool.input, "file_path") || strField(tool.input, "path");
-    const stat = toolInputDiffStat(tool);
+    const stat =
+      isEditKind || isConfirmedNewFileWrite(tool)
+        ? toolInputDiffStat(tool)
+        : undefined;
     const preview = buildEditPreviewLines(
       tool,
       !isEditKind && showFullInput

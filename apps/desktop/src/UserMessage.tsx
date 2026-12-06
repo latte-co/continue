@@ -46,7 +46,7 @@ export const UserMessage = memo(function UserMessage({
     const forwarded = extractForwardedQuotes(
       parsed.text,
       parsed.references,
-      parsed.annotations.length > 0,
+      parsed.forwardedQuoteManifest,
     );
     return {
       ...parsed,

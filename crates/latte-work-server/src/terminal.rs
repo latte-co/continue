@@ -29,6 +29,8 @@ pub struct Terminals {
 pub type SharedTerminals = Arc<Mutex<Terminals>>;
 struct Terminal {
     info: TerminalInfo,
+    initial_shell_comm: Option<String>,
+    same_pgrp_busy: Arc<AtomicBool>,
     live_cwd: Arc<Mutex<Option<String>>>,
     output: Arc<Mutex<Output>>,
     control: Arc<Mutex<Control>>,
@@ -113,9 +115,15 @@ impl Control {
         }
     }
 }
+#[derive(Debug)]
+enum WriteError {
+    ForegroundBusy,
+    Fatal(String),
+}
 struct Input {
     data: Vec<u8>,
-    reply: oneshot::Sender<Result<(), String>>,
+    only_if_idle: bool,
+    reply: oneshot::Sender<Result<(), WriteError>>,
 }
 fn size(cols: u16, rows: u16) -> Result<PtySize> {
     if !(2..=500).contains(&cols) || !(1..=300).contains(&rows) {
@@ -286,8 +294,185 @@ fn query_process_cwd(_pid: u32) -> Option<String> {
     None
 }
 
+fn normalize_shell_comm(raw: &str) -> &str {
+    raw.trim()
+        .rsplit('/')
+        .next()
+        .unwrap_or("")
+        .trim_start_matches('-')
+}
+
+fn comm_matches(expected: &str, actual: &str) -> bool {
+    fn prefix15(s: &str) -> &str {
+        if s.len() <= 15 {
+            return s;
+        }
+        let mut end = 15;
+        while end > 0 && !s.is_char_boundary(end) {
+            end -= 1;
+        }
+        &s[..end]
+    }
+    let e = prefix15(normalize_shell_comm(expected));
+    let a = prefix15(normalize_shell_comm(actual));
+    !e.is_empty() && e == a
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn split_ws_once(s: &str) -> Option<(&str, &str)> {
+    let s = s.trim_start();
+    let idx = s.find(char::is_whitespace)?;
+    Some((&s[..idx], s[idx..].trim_start()))
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn parse_ps_group_solely_shell(
+    out: &str,
+    shell_pid: u32,
+    expected_comm: Option<&str>,
+) -> Option<(bool, String)> {
+    let mut shell_comm = None;
+    let mut has_other_member = false;
+    for line in out.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let (pid_s, rest) = split_ws_once(trimmed)?;
+        let (pgid_s, rest) = split_ws_once(rest)?;
+        let (state, comm) = split_ws_once(rest)?;
+        let Ok(pid) = pid_s.parse::<u32>() else {
+            continue;
+        };
+        let Ok(pgid) = pgid_s.parse::<u32>() else {
+            continue;
+        };
+        if pgid != shell_pid || state.starts_with('Z') {
+            continue;
+        }
+        if pid == shell_pid {
+            shell_comm = Some(normalize_shell_comm(comm).to_owned());
+        } else {
+            has_other_member = true;
+        }
+    }
+    let actual_comm = shell_comm.filter(|c| !c.is_empty())?;
+    let same_shell = expected_comm.is_none_or(|exp| comm_matches(exp, &actual_comm));
+    Some((same_shell && !has_other_member, actual_comm))
+}
+
+#[cfg(target_os = "macos")]
+fn inspect_shell_process_group(
+    shell_pid: u32,
+    expected_comm: Option<&str>,
+) -> Option<(bool, String)> {
+    use std::process::{Command, Stdio};
+    let mut child = Command::new("/bin/ps")
+        .args([
+            "-g",
+            &shell_pid.to_string(),
+            "-o",
+            "pid=,pgid=,state=,comm=",
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let deadline = Instant::now() + Duration::from_millis(300);
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                if !status.success() {
+                    return None;
+                }
+                let mut out = String::new();
+                child.stdout.take()?.read_to_string(&mut out).ok()?;
+                return parse_ps_group_solely_shell(&out, shell_pid, expected_comm);
+            }
+            Ok(None) if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(6));
+            }
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn inspect_shell_process_group(
+    shell_pid: u32,
+    expected_comm: Option<&str>,
+) -> Option<(bool, String)> {
+    let raw_comm = std::fs::read_to_string(format!("/proc/{shell_pid}/comm")).ok()?;
+    let actual_comm = normalize_shell_comm(&raw_comm).to_owned();
+    if actual_comm.is_empty() {
+        return None;
+    }
+    if let Some(exp) = expected_comm
+        && !comm_matches(exp, &actual_comm)
+    {
+        return Some((false, actual_comm));
+    }
+    let entries = std::fs::read_dir("/proc").ok()?;
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(pid) = name.to_str().and_then(|s| s.parse::<u32>().ok()) else {
+            continue;
+        };
+        if pid == shell_pid {
+            continue;
+        }
+        let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else {
+            continue;
+        };
+        let Some((_, after_comm)) = stat.rsplit_once(") ") else {
+            continue;
+        };
+        let mut fields = after_comm.split_whitespace();
+        let Some(state) = fields.next() else {
+            continue;
+        };
+        let _ppid = fields.next();
+        let Some(pgrp) = fields.next().and_then(|s| s.parse::<u32>().ok()) else {
+            continue;
+        };
+        if pgrp == shell_pid && !state.starts_with('Z') {
+            return Some((false, actual_comm));
+        }
+    }
+    Some((true, actual_comm))
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn inspect_shell_process_group(
+    _shell_pid: u32,
+    _expected_comm: Option<&str>,
+) -> Option<(bool, String)> {
+    None
+}
+
+fn confirm_control_idle(control: &Control, expected_comm: Option<&str>) -> Option<bool> {
+    if control.exited || control.closing.is_some() {
+        return None;
+    }
+    let shell_pid = control.child.process_id().filter(|p| *p > 1)?;
+    let leader = control
+        .master
+        .process_group_leader()
+        .filter(|pgid| *pgid > 1)?;
+    if leader != shell_pid as i32 {
+        return Some(false);
+    }
+    let (sole_shell, _) = inspect_shell_process_group(shell_pid, expected_comm)?;
+    Some(sole_shell)
+}
+
 impl Terminal {
-    fn snapshot(&self) -> Result<TerminalInfo> {
+    fn snapshot(&self, live_verify: bool) -> Result<TerminalInfo> {
         let control = self
             .control
             .lock()
@@ -319,7 +504,25 @@ impl Terminal {
                     .process_group_leader()
                     .filter(|pgid| *pgid > 1),
             ) {
-                (Some(pid), Some(pgid)) => Some(pgid != pid),
+                (Some(pid), Some(pgid)) if pgid != pid => Some(true),
+                (Some(pid), Some(_)) => {
+                    if live_verify {
+                        match inspect_shell_process_group(
+                            pid as u32,
+                            self.initial_shell_comm.as_deref(),
+                        ) {
+                            Some((sole_shell, _)) => {
+                                self.same_pgrp_busy.store(!sole_shell, Ordering::Relaxed);
+                                Some(!sole_shell)
+                            }
+                            None => None,
+                        }
+                    } else if self.initial_shell_comm.is_some() {
+                        Some(self.same_pgrp_busy.load(Ordering::Relaxed))
+                    } else {
+                        None
+                    }
+                }
                 _ => None,
             }
         } else {
@@ -369,7 +572,7 @@ impl Terminals {
             .entries
             .values()
             .filter(|t| t.info.project_id == project_id)
-            .map(Terminal::snapshot)
+            .map(|t| t.snapshot(true))
             .collect::<Result<Vec<_>>>()?;
         terminals.sort_by(|a, b| a.id.cmp(&b.id));
         Ok(Response::Terminals { terminals })
@@ -390,7 +593,7 @@ impl Terminals {
                 bail!("终端 ID 已属于另一个项目");
             }
             return Ok(Response::Terminal {
-                terminal: existing.snapshot()?,
+                terminal: existing.snapshot(false)?,
             });
         }
         if self.entries.len() >= MAX_TERMINALS {
@@ -421,6 +624,17 @@ impl Terminals {
             .spawn_command(command)
             .context("无法启动终端 Shell")?;
         drop(pair.slave);
+        let initial_shell_comm = child
+            .process_id()
+            .filter(|p| *p > 1)
+            .and_then(|pid| inspect_shell_process_group(pid, None).map(|(_, comm)| comm))
+            .or_else(|| {
+                std::env::var("SHELL")
+                    .ok()
+                    .map(|s| normalize_shell_comm(&s).to_owned())
+                    .filter(|s| !s.is_empty())
+            });
+        let same_pgrp_busy = Arc::new(AtomicBool::new(false));
         let control = Arc::new(Mutex::new(Control {
             master: pair.master,
             child,
@@ -450,6 +664,8 @@ impl Terminals {
                 cwd: Some(cwd_string),
                 foreground_busy: None,
             },
+            initial_shell_comm: initial_shell_comm.clone(),
+            same_pgrp_busy: same_pgrp_busy.clone(),
             live_cwd: live_cwd.clone(),
             control: control.clone(),
             output: output.clone(),
@@ -495,36 +711,99 @@ impl Terminals {
             }
         });
         let write_stopped = stopped.clone();
+        let write_control = control.clone();
+        let write_expected_comm = initial_shell_comm.clone();
         std::thread::spawn(move || {
+            let mut last_unguarded_line_at: Option<Instant> = None;
             while let Some(input) = receive.blocking_recv() {
                 let deadline = Instant::now() + Duration::from_secs(2);
-                let result = (|| -> Result<(), String> {
+                let result = (|| -> Result<(), WriteError> {
+                    if input.only_if_idle {
+                        // Allow any just-submitted command line on this PTY to fork/claim foreground first.
+                        if let Some(prev_at) = last_unguarded_line_at {
+                            let settle_window = Duration::from_millis(150);
+                            while prev_at.elapsed() < settle_window {
+                                if write_stopped.load(Ordering::Relaxed) {
+                                    return Err(WriteError::Fatal("终端已关闭或输入超时".into()));
+                                }
+                                let idle = write_control.lock().ok().and_then(|c| {
+                                    confirm_control_idle(&c, write_expected_comm.as_deref())
+                                });
+                                if idle != Some(true) {
+                                    return Err(WriteError::ForegroundBusy);
+                                }
+                                std::thread::sleep(Duration::from_millis(15));
+                            }
+                        }
+                        let mut remaining = input.data.as_slice();
+                        {
+                            let c = write_control
+                                .lock()
+                                .map_err(|_| WriteError::Fatal("终端锁异常".into()))?;
+                            if confirm_control_idle(&c, write_expected_comm.as_deref())
+                                != Some(true)
+                            {
+                                return Err(WriteError::ForegroundBusy);
+                            }
+                            match writer.write(remaining) {
+                                Ok(0) => {
+                                    return Err(WriteError::Fatal("终端输入已关闭".into()));
+                                }
+                                Ok(n) => remaining = &remaining[n..],
+                                Err(e)
+                                    if e.kind() == std::io::ErrorKind::Interrupted
+                                        || e.kind() == std::io::ErrorKind::WouldBlock => {}
+                                Err(e) => return Err(WriteError::Fatal(e.to_string())),
+                            }
+                        }
+                        while !remaining.is_empty() {
+                            if write_stopped.load(Ordering::Relaxed) || Instant::now() >= deadline {
+                                return Err(WriteError::Fatal("终端已关闭或输入超时".into()));
+                            }
+                            match writer.write(remaining) {
+                                Ok(0) => return Err(WriteError::Fatal("终端输入已关闭".into())),
+                                Ok(n) => remaining = &remaining[n..],
+                                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => (),
+                                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                                    std::thread::sleep(Duration::from_millis(10))
+                                }
+                                Err(e) => return Err(WriteError::Fatal(e.to_string())),
+                            }
+                        }
+                        return Ok(());
+                    }
+
                     let mut remaining = input.data.as_slice();
                     while !remaining.is_empty() {
                         if write_stopped.load(Ordering::Relaxed) || Instant::now() >= deadline {
-                            return Err("终端已关闭或输入超时".into());
+                            return Err(WriteError::Fatal("终端已关闭或输入超时".into()));
                         }
                         match writer.write(remaining) {
-                            Ok(0) => return Err("终端输入已关闭".into()),
+                            Ok(0) => return Err(WriteError::Fatal("终端输入已关闭".into())),
                             Ok(n) => remaining = &remaining[n..],
                             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => (),
                             Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                                 std::thread::sleep(Duration::from_millis(10))
                             }
-                            Err(e) => return Err(e.to_string()),
+                            Err(e) => return Err(WriteError::Fatal(e.to_string())),
                         }
+                    }
+                    if input.data.contains(&b'\n') || input.data.contains(&b'\r') {
+                        last_unguarded_line_at = Some(Instant::now());
                     }
                     Ok(())
                 })();
-                let failed = result.is_err();
+                let fatal = matches!(result, Err(WriteError::Fatal(_)));
                 let _ = input.reply.send(result);
-                if failed {
+                if fatal {
                     break;
                 }
             }
         });
         let supervisor_cwd = live_cwd;
         let supervisor_seq = output_seq;
+        let supervisor_expected_comm = initial_shell_comm;
+        let supervisor_same_pgrp_busy = same_pgrp_busy;
         std::thread::spawn(move || {
             let mut last_probed_seq = 0_u64;
             let mut last_probe_at = Instant::now()
@@ -584,8 +863,15 @@ impl Terminals {
                 if let Some(pid) = probe_pid {
                     let target_cwd = supervisor_cwd.clone();
                     let probe_flag = probing.clone();
+                    let exp_comm = supervisor_expected_comm.clone();
+                    let busy_flag = supervisor_same_pgrp_busy.clone();
                     #[cfg(target_os = "linux")]
                     {
+                        if let Some((sole_shell, _)) =
+                            inspect_shell_process_group(pid, exp_comm.as_deref())
+                        {
+                            busy_flag.store(!sole_shell, Ordering::Relaxed);
+                        }
                         if let Some(dir) = query_process_cwd(pid)
                             && let Ok(mut guard) = target_cwd.lock()
                         {
@@ -596,6 +882,11 @@ impl Terminals {
                     #[cfg(not(target_os = "linux"))]
                     {
                         std::thread::spawn(move || {
+                            if let Some((sole_shell, _)) =
+                                inspect_shell_process_group(pid, exp_comm.as_deref())
+                            {
+                                busy_flag.store(!sole_shell, Ordering::Relaxed);
+                            }
                             if let Some(dir) = query_process_cwd(pid)
                                 && let Ok(mut guard) = target_cwd.lock()
                             {
@@ -608,7 +899,7 @@ impl Terminals {
                 std::thread::sleep(Duration::from_millis(100));
             }
         });
-        let info = terminal.snapshot()?;
+        let info = terminal.snapshot(false)?;
         self.entries.insert(id, terminal);
         Ok(Response::Terminal { terminal: info })
     }
@@ -619,7 +910,7 @@ impl Terminals {
     }
     pub fn read(&self, id: &str, after: f64) -> Result<Response> {
         let terminal = self.get(id)?;
-        let info = terminal.snapshot()?;
+        let info = terminal.snapshot(false)?;
         let output = terminal
             .output
             .lock()
@@ -675,22 +966,28 @@ pub async fn write(
         if c.exited || c.closing.is_some() {
             bail!("终端已退出");
         }
-        if only_if_idle {
-            let shell_pid = c.child.process_id().filter(|p| *p > 1).map(|p| p as i32);
-            let leader = c.master.process_group_leader().filter(|pgid| *pgid > 1);
-            if !matches!((shell_pid, leader), (Some(pid), Some(pgid)) if pgid == pid) {
-                bail!("TERMINAL_FOREGROUND_BUSY: 终端当前正在运行前台程序");
-            }
-        }
         drop(c);
         (t.input.clone(), t.control.clone())
     };
     let (reply, receive) = oneshot::channel();
     sender
-        .try_send(Input { data, reply })
+        .try_send(Input {
+            data,
+            only_if_idle,
+            reply,
+        })
         .map_err(|_| anyhow::anyhow!("终端输入队列已满或已关闭；输入未发送"))?;
     match tokio::time::timeout(Duration::from_secs(2), receive).await {
         Ok(Ok(Ok(()))) => Ok(Response::Ok),
+        Ok(Ok(Err(WriteError::ForegroundBusy))) => {
+            bail!("TERMINAL_FOREGROUND_BUSY: 终端当前正在运行前台程序")
+        }
+        Ok(Ok(Err(WriteError::Fatal(reason)))) => {
+            if let Ok(mut c) = control.lock() {
+                c.stop();
+            }
+            bail!("终端输入失败或超时，已停止终端；输入可能部分送达，请勿自动重试：{reason}");
+        }
         result => {
             if let Ok(mut c) = control.lock() {
                 c.stop();
@@ -739,6 +1036,37 @@ mod tests {
         assert_eq!(
             parse_lsof_cwd("p1234\nfcwd\nn/Users/demo/project/\n"),
             Some("/Users/demo/project".to_owned())
+        );
+    }
+
+    #[test]
+    fn ps_group_parser_detects_exec_replacements_and_same_pgrp_children_while_ignoring_zombies() {
+        assert_eq!(
+            parse_ps_group_solely_shell("  1200  1200 Ss+  -zsh\n", 1200, Some("zsh")),
+            Some((true, "zsh".to_owned()))
+        );
+        // `exec vim` replaces the shell process while keeping the same PID and PGID.
+        assert_eq!(
+            parse_ps_group_solely_shell("  1200  1200 S+   /usr/bin/vim\n", 1200, Some("zsh")),
+            Some((false, "vim".to_owned()))
+        );
+        // Non-job-control subshell/child sharing `pgid == shell_pid` marks the group busy.
+        assert_eq!(
+            parse_ps_group_solely_shell(
+                "  1200  1200 Ss   /bin/sh\n  1209  1200 S+   cat\n",
+                1200,
+                Some("sh")
+            ),
+            Some((false, "sh".to_owned()))
+        );
+        // Unreaped zombie child in the same process group does not block idle confirmation.
+        assert_eq!(
+            parse_ps_group_solely_shell(
+                "  1200  1200 Ss+  /bin/zsh\n  1215  1200 Z+   (git)\n",
+                1200,
+                Some("zsh")
+            ),
+            Some((true, "zsh".to_owned()))
         );
     }
 }

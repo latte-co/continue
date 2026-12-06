@@ -1659,6 +1659,9 @@ pub enum Response {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[ts(optional)]
         background_tasks: Option<Vec<BackgroundTask>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        settled_background_tasks: Option<Vec<BackgroundTask>>,
     },
     SubagentTranscript {
         events: Vec<Event>,

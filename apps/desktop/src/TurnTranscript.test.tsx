@@ -1133,6 +1133,62 @@ it("downgrades launch-receipt background tasks and async subagents to unconfirme
   expect(summary.querySelector(".turn-process-narrative")?.textContent).toBe(
     "发起 3 项操作",
   );
+
+  // Connected live server: disappearing from active `backgroundTasks` WITHOUT an explicit
+  // `completed` record in `settledBackgroundTasks` must stay `unconfirmed`, never `completed`.
+  const disappearedLiveTurns = turnTranscript(rows, {
+    confirmed: true,
+    tasks: [],
+    backgroundTasks: [],
+  });
+  const disappearedGroup = disappearedLiveTurns[0].process[0];
+  expect(disappearedGroup.type).toBe("tools");
+  if (disappearedGroup.type === "tools") {
+    expect(disappearedGroup.tools.map((t) => t.status)).toEqual([
+      "unconfirmed",
+      "unconfirmed",
+    ]);
+  }
+
+  // Only explicit terminal records in `settledBackgroundTasks` / `tasks` settle `completed` or `failed`.
+  const settledLiveTurns = turnTranscript(rows, {
+    confirmed: true,
+    tasks: [
+      {
+        id: "agent-1",
+        native_id: "agent-1",
+        tool_use_id: "sub-1",
+        title: "Replay etcd",
+        status: "failed",
+        summary: "etcd timeout",
+        last_tool: null,
+        started_at: 1000,
+        updated_at: 3000,
+      },
+    ],
+    backgroundTasks: [],
+    settledBackgroundTasks: [
+      {
+        id: "bg-1",
+        native_id: "bg-1",
+        tool_use_id: "main-bg-1",
+        title: "Main background build",
+        command: "make build",
+        status: "completed",
+        summary: "Build succeeded",
+        started_at: 1000,
+        updated_at: 3000,
+      },
+    ],
+  });
+  const settledGroup = settledLiveTurns[0].process[0];
+  expect(settledGroup.type).toBe("tools");
+  if (settledGroup.type === "tools") {
+    expect(settledGroup.tools.map((t) => t.status)).toEqual([
+      "completed",
+      "failed",
+    ]);
+  }
 });
 
 it("folds sequential file edits so reverting a file back to its original content shows no net diff", () => {
@@ -1229,4 +1285,92 @@ it("folds sequential file edits so reverting a file back to its original content
     { seq: 7, session_id: "s", at: 7000, event: state("completed") },
   ];
   expect(turnTranscript(undoneRows)[0].confirmedDiff).toBeUndefined();
+
+  // Overwriting an existing file with `Write` (without `turn_changes` baseline) must not fabricate `+N` added lines.
+  const overwriteRows: Event[] = [
+    { seq: 0, session_id: "s", at: 1000, event: user("overwrite existing") },
+    {
+      seq: 1,
+      session_id: "s",
+      at: 2000,
+      event: {
+        kind: "tool",
+        id: "r1",
+        name: "Read",
+        input: { file_path: "src/existing.ts" },
+      },
+    },
+    {
+      seq: 2,
+      session_id: "s",
+      at: 3000,
+      event: {
+        kind: "tool_result",
+        id: "r1",
+        content: "a\nb\nc",
+        is_error: false,
+      },
+    },
+    {
+      seq: 3,
+      session_id: "s",
+      at: 4000,
+      event: {
+        kind: "tool",
+        id: "w1",
+        name: "Write",
+        input: { file_path: "src/existing.ts", content: "a\nb\nc\nd" },
+      },
+    },
+    {
+      seq: 4,
+      session_id: "s",
+      at: 5000,
+      event: {
+        kind: "tool_result",
+        id: "w1",
+        content: "The file src/existing.ts has been updated.",
+        is_error: false,
+      },
+    },
+    { seq: 5, session_id: "s", at: 6000, event: text("Updated file.") },
+    { seq: 6, session_id: "s", at: 7000, event: state("completed") },
+  ];
+  expect(turnTranscript(overwriteRows)[0].confirmedDiff).toBeUndefined();
+
+  // Confirmed brand-new file creation (`File created successfully`) still counts exact new lines.
+  const createdRows: Event[] = [
+    { seq: 0, session_id: "s", at: 1000, event: user("create new") },
+    {
+      seq: 1,
+      session_id: "s",
+      at: 2000,
+      event: {
+        kind: "tool",
+        id: "w-new",
+        name: "Write",
+        input: {
+          file_path: "src/brandNew.ts",
+          content: "export const x = 1;\nexport const y = 2;",
+        },
+      },
+    },
+    {
+      seq: 2,
+      session_id: "s",
+      at: 3000,
+      event: {
+        kind: "tool_result",
+        id: "w-new",
+        content: "File created successfully at: src/brandNew.ts",
+        is_error: false,
+      },
+    },
+    { seq: 3, session_id: "s", at: 4000, event: text("Created.") },
+    { seq: 4, session_id: "s", at: 5000, event: state("completed") },
+  ];
+  expect(turnTranscript(createdRows)[0].confirmedDiff).toEqual({
+    added: 2,
+    removed: 0,
+  });
 });

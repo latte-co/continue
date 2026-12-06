@@ -409,12 +409,14 @@ const WorkspacePage = memo(function WorkspacePage({
   };
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
+  const [errorToken, setErrorToken] = useState(0);
   useStatusIssues([
     {
       id: `workspace:${workspaceId}`,
       title: "工作区操作未完成",
       error: selected ? error : "",
       pending: busy,
+      retryToken: errorToken,
       action: {
         label: "知道了",
         run: () => setError(""),
@@ -563,6 +565,7 @@ const WorkspacePage = memo(function WorkspacePage({
   ) {
     setBusy(true);
     setError("");
+    setErrorToken((v) => v + 1);
     const contextSessionId =
       options?.sessionId ??
       (!conversationActive
@@ -626,8 +629,25 @@ const WorkspacePage = memo(function WorkspacePage({
         targetProject.id,
         terminalId,
         undefined,
-        response.terminal.cwd ?? options?.explicitCwd,
+        response.terminal.cwd,
       );
+      if (options?.explicitCwd) {
+        const canonicalizeMacSystemAlias = (p: string) =>
+          p.replace(/^\/private(?=\/(?:tmp|var|etc)(?:\/|$))/, "");
+        const requestedDir = canonicalizeMacSystemAlias(
+          normalizeTerminalPath(options.explicitCwd) ?? "",
+        );
+        const actualDir = canonicalizeMacSystemAlias(
+          normalizeTerminalPath(response.terminal.cwd) ?? "",
+        );
+        if (!actualDir || actualDir !== requestedDir) {
+          setError(
+            response.terminal.cwd
+              ? `当前 Host 未切换到目标目录 ${options.explicitCwd}（实际目录：${response.terminal.cwd}）。请升级远程 Server 或手动执行 cd。`
+              : `当前 Host 暂不支持指定终端初始目录，目标目录 ${options.explicitCwd} 未生效。请升级远程 Server 或手动执行 cd。`,
+          );
+        }
+      }
       if (
         !options?.explicitCwd &&
         !options?.omitSessionContext &&
@@ -696,6 +716,7 @@ const WorkspacePage = memo(function WorkspacePage({
     removing.current.add(tab.id);
     setBusy(true);
     setError("");
+    setErrorToken((v) => v + 1);
     try {
       if (tab.kind === "terminal") {
         await request(tab.hostId ?? hostId, {
@@ -862,6 +883,7 @@ const WorkspacePage = memo(function WorkspacePage({
     targetPath: string,
     options?: { forceRoot?: boolean },
   ) {
+    if (busy) return;
     const ownerHost = tab.hostId ?? hostId;
     const ownerHostName = tab.hostName ?? hostName;
     const tabSessionId = tab.sessionId ?? sessionId;
@@ -879,10 +901,15 @@ const WorkspacePage = memo(function WorkspacePage({
       targetProject.id,
       tab.id,
     );
+    const latestTab = readWorkspace(workspaceId).tabs.find(
+      (item): item is TerminalTab =>
+        item.kind === "terminal" && item.id === tab.id,
+    );
     if (
       !liveTerminal ||
       liveTerminal.exited ||
-      liveTerminal.foreground_busy !== false
+      liveTerminal.foreground_busy !== false ||
+      latestTab?.terminal.foreground_busy === true
     ) {
       await spawnTerminalTab(ownerHost, ownerHostName, targetProject, {
         explicitCwd: targetPath,
@@ -919,6 +946,7 @@ const WorkspacePage = memo(function WorkspacePage({
     tab: TerminalTab,
     targetProject: Project,
   ) {
+    if (busy) return;
     const ownerHost = tab.hostId ?? hostId;
     const ownerHostName = tab.hostName ?? hostName;
     const tabSessionId = tab.sessionId ?? sessionId;
@@ -938,10 +966,15 @@ const WorkspacePage = memo(function WorkspacePage({
       targetProject.id,
       tab.id,
     );
+    const latestTab = readWorkspace(workspaceId).tabs.find(
+      (item): item is TerminalTab =>
+        item.kind === "terminal" && item.id === tab.id,
+    );
     if (
       !liveTerminal ||
       liveTerminal.exited ||
-      liveTerminal.foreground_busy !== false
+      liveTerminal.foreground_busy !== false ||
+      latestTab?.terminal.foreground_busy === true
     ) {
       if (prevPath) {
         await spawnTerminalTab(ownerHost, ownerHostName, targetProject, {

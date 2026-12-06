@@ -497,7 +497,7 @@ export function MessageQueue({
         const forwarded = extractForwardedQuotes(
           parsed.text,
           parsed.references,
-          parsed.annotations.length > 0,
+          parsed.forwardedQuoteManifest,
         );
         return forwarded.text || forwarded.quotes[0] || "";
       })()
@@ -608,7 +608,7 @@ export function MessageQueue({
             const forwarded = extractForwardedQuotes(
               parsed.text,
               parsed.references,
-              parsed.annotations.length > 0,
+              parsed.forwardedQuoteManifest,
             );
             const content = {
               ...parsed,

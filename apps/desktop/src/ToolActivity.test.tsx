@@ -862,5 +862,39 @@ describe("ToolRow and ToolGroup semantic presentation", () => {
     const { container } = render(<ToolGroup tools={[firstEdit, revertEdit]} />);
     const summary = container.querySelector(".activity-group > summary")!;
     expect(summary.querySelector(".ui-diff-stat")).toBeNull();
+
+    // Overwriting an existing file with `Write` omits fabricated `+N` on both `ToolGroup` and `ToolRow`
+    const overwriteWrite: ToolActivity = {
+      key: 403,
+      type: "tool",
+      name: "Write",
+      input: {
+        file_path: "src/config.ts",
+        content: "line1\nline2\nline3\nline4",
+      },
+      output: "The file src/config.ts has been updated.",
+      status: "completed",
+    };
+    const { container: writeContainer } = render(
+      <ToolGroup tools={[overwriteWrite]} />,
+    );
+    expect(writeContainer.querySelector(".ui-diff-stat")).toBeNull();
+
+    // Confirmed brand-new file creation still displays `+4`
+    const createdWrite: ToolActivity = {
+      ...overwriteWrite,
+      key: 404,
+      input: {
+        file_path: "src/new-file.ts",
+        content: "line1\nline2\nline3\nline4",
+      },
+      output: "File created successfully at: src/new-file.ts",
+    };
+    const { container: createdContainer } = render(
+      <ToolGroup tools={[createdWrite]} />,
+    );
+    expect(
+      createdContainer.querySelector(".ui-diff-stat")?.textContent,
+    ).toContain("+4");
   });
 });

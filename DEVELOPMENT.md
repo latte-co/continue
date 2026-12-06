@@ -151,10 +151,12 @@ Active terminals also track live `cwd` changes (via OSC 7 sequences and non-bloc
 host process `cwd` checks) and PTY foreground-job occupancy (`foreground_busy`);
 the workspace topbar directory menu resolves the project root and active Agent
 working directory via `terminal_workdir`, retains up to 12 MRU recent directories
-per host/project, sends line-cleared `cd` commands (`only_if_idle`) only after confirming
-the foreground PTY is owned by an idle shell (`foreground_busy: false`), and spawns a fresh
-terminal tab via `create_terminal` (`cwd`) whenever a foreground job owns the PTY or idle
-ownership cannot be confirmed.
+per host/project, enforces `only_if_idle` line-cleared `cd` writes inside the
+serialized PTY writer thread after verifying the shell process group has no
+`exec` replacement or same-group foreground child, spawns a fresh terminal tab
+via `create_terminal` (`cwd`) whenever a foreground job owns the PTY or idle
+ownership cannot be confirmed, and surfaces an explicit error notice if a legacy
+host ignores `create_terminal.cwd`.
 
 ## Agent adapter development
 
@@ -241,7 +243,10 @@ Cross-message selections and UI controls are excluded. Anchors validate the exac
 quote before highlighting, with no fuzzy relocation after history projection changes.
 
 The versioned annotation manifest is appended to ordinary prompt text before the
-existing file-reference manifest. It travels unchanged through Send, queue admission,
+existing file-reference manifest (and forwarded cross-chat quotes carry a
+versioned `latte-work-quotes:v1` manifest immediately before annotations so
+handwritten Markdown `> ` blockquotes are never misclassified as forwarded
+quotes). It travels unchanged through Send, queue admission,
 native Agent input and persisted user events; no protocol field or Server upgrade is
 required. Parsing collapses only a complete valid manifest and leaves unknown or
 malformed text visible. Limits are 20 entries, 8,000 UTF-16 quote units, 4,000 comment

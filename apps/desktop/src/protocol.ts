@@ -1026,6 +1026,7 @@ export type Response =
       next_offset?: number;
       reset?: boolean;
       background_tasks?: Array<BackgroundTask>;
+      settled_background_tasks?: Array<BackgroundTask>;
     }
   | { kind: "subagent_transcript"; events: Array<Event>; truncated: boolean }
   | {
