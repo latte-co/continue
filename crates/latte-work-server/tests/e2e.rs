@@ -13612,32 +13612,80 @@ async fn terminal_bash_login_profile_and_overridden_prompt_hooks_never_leak_idle
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
 
+    // Ensure `term3_id` has settled back to `custom-ps1$ ` after startup `read -e`,
+    // attach an appended user `PROMPT_COMMAND` hook alongside `.bash_profile`'s `DEBUG` trap,
+    // and verify exact `$?` delivery under `set -e` (`(exit 23) || ...`, `(exit 19) && ...`,
+    // `! true`) plus exit code `1` on unhandled `false`.
+    let _ = terminal_until(&mut client, &term3_id, &mut cursor3, "custom-ps1$ ").await;
+    let user_pc_log = project_dir.path().join("user_prompt_command.log");
+    let setup_pc_cmd = format!(
+        "user_pc() {{ printf 'USR_PC:%d\\n' \"$?\" >> \"{}\"; }}; PROMPT_COMMAND=\"$PROMPT_COMMAND; user_pc\"; set -e\n",
+        user_pc_log.to_string_lossy()
+    );
+    terminal_write(&mut client, &term3_id, setup_pc_cmd.as_bytes()).await;
+    let _ = terminal_until(&mut client, &term3_id, &mut cursor3, "custom-ps1$ ").await;
+
     terminal_write(
         &mut client,
         &term3_id,
-        b"set -e\nfalse || printf 'BASH_SETE_OR_OK\\n'\nfalse && echo UNREACHABLE\n! true\nprintf 'BASH_SETE_ALIVE_OK\\n'\n",
+        b"(exit 23) || printf 'BASH_SETE_OR:%d\\n' $?\n",
     )
     .await;
-    let bash_sete_out = terminal_until(
+    let or_out = terminal_until(&mut client, &term3_id, &mut cursor3, "BASH_SETE_OR:23\r\n").await;
+    if !or_out
+        .split_once("BASH_SETE_OR:23\r\n")
+        .is_some_and(|(_, tail)| tail.contains("custom-ps1$ "))
+    {
+        let _ = terminal_until(&mut client, &term3_id, &mut cursor3, "custom-ps1$ ").await;
+    }
+
+    terminal_write(&mut client, &term3_id, b"(exit 19) && echo UNREACHABLE\n").await;
+    let and_out = terminal_until(&mut client, &term3_id, &mut cursor3, "custom-ps1$ ").await;
+    assert!(!and_out.contains("\r\nUNREACHABLE\r\n"));
+
+    terminal_write(
+        &mut client,
+        &term3_id,
+        b"printf 'BASH_SETE_AFTER_PROMPT:%d\\n' $?\n",
+    )
+    .await;
+    let after_prompt_out = terminal_until(
         &mut client,
         &term3_id,
         &mut cursor3,
-        "BASH_SETE_ALIVE_OK\r\n",
+        "BASH_SETE_AFTER_PROMPT:19\r\n",
     )
     .await;
-    assert!(bash_sete_out.contains("BASH_SETE_OR_OK\r\n"));
-    assert!(!bash_sete_out.contains("\r\nUNREACHABLE\r\n"));
-    let Response::TerminalOutput { .. } = ask(
+    if !after_prompt_out
+        .split_once("BASH_SETE_AFTER_PROMPT:19\r\n")
+        .is_some_and(|(_, tail)| tail.contains("custom-ps1$ "))
+    {
+        let _ = terminal_until(&mut client, &term3_id, &mut cursor3, "custom-ps1$ ").await;
+    }
+
+    terminal_write(&mut client, &term3_id, b"! true\n").await;
+    let _ = terminal_until(&mut client, &term3_id, &mut cursor3, "custom-ps1$ ").await;
+
+    terminal_write(
         &mut client,
-        Request::ReadTerminal {
-            terminal_id: term3_id.clone(),
-            after: cursor3,
-        },
+        &term3_id,
+        b"printf 'BASH_SETE_AFTER_BANG:%d\\n' $?\n",
     )
-    .await
-    else {
-        panic!("read_terminal");
-    };
+    .await;
+    let after_bang_out = terminal_until(
+        &mut client,
+        &term3_id,
+        &mut cursor3,
+        "BASH_SETE_AFTER_BANG:1\r\n",
+    )
+    .await;
+    if !after_bang_out
+        .split_once("BASH_SETE_AFTER_BANG:1\r\n")
+        .is_some_and(|(_, tail)| tail.contains("custom-ps1$ "))
+    {
+        let _ = terminal_until(&mut client, &term3_id, &mut cursor3, "custom-ps1$ ").await;
+    }
+
     let Response::Terminals { terminals: t3_list } = ask(
         &mut client,
         Request::Terminals {
@@ -13653,6 +13701,57 @@ async fn terminal_bash_login_profile_and_overridden_prompt_hooks_never_leak_idle
         "terminal must stay open after recoverable errors under set -e"
     );
 
+    let sete_dbg_text = std::fs::read_to_string(&user_dbg_log).unwrap_or_default();
+    assert!(
+        sete_dbg_text.contains("USR_DBG:printf 'BASH_SETE_OR:%d\\n' $?:23\n"),
+        "expected chained DEBUG hook to observe $?=23 under set -e, got:\n{sete_dbg_text}"
+    );
+    assert!(
+        sete_dbg_text.contains("USR_DBG:user_pc:19\n"),
+        "expected DEBUG hook on user PROMPT_COMMAND to observe $?=19 under set -e, got:\n{sete_dbg_text}"
+    );
+    assert!(
+        sete_dbg_text.contains("USR_DBG:printf 'BASH_SETE_AFTER_PROMPT:%d\\n' $?:19\n"),
+        "expected next-prompt DEBUG hook to observe $?=19 under set -e, got:\n{sete_dbg_text}"
+    );
+    assert!(
+        sete_dbg_text.contains("USR_DBG:user_pc:1\n")
+            && sete_dbg_text.contains("USR_DBG:printf 'BASH_SETE_AFTER_BANG:%d\\n' $?:1\n"),
+        "expected DEBUG hook to observe $?=1 after `! true` under set -e, got:\n{sete_dbg_text}"
+    );
+    let sete_pc_text = std::fs::read_to_string(&user_pc_log).unwrap_or_default();
+    assert!(
+        sete_pc_text.contains("USR_PC:19\n") && sete_pc_text.contains("USR_PC:1\n"),
+        "expected user PROMPT_COMMAND hook to observe $?=19 and $?=1 under set -e, got:\n{sete_pc_text}"
+    );
+
+    // Genuine unhandled `false` under `set -e` must still exit with status 1.
+    terminal_write(&mut client, &term3_id, b"false\n").await;
+    let bash_exit_deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        let Response::TerminalOutput { terminal, next, .. } = ask(
+            &mut client,
+            Request::ReadTerminal {
+                terminal_id: term3_id.clone(),
+                after: cursor3,
+            },
+        )
+        .await
+        else {
+            panic!("read_terminal");
+        };
+        cursor3 = next;
+        if terminal.exited {
+            assert_eq!(terminal.exit_code, Some(1));
+            break;
+        }
+        assert!(
+            Instant::now() < bash_exit_deadline,
+            "bash did not exit 1 on unhandled false under set -e"
+        );
+        tokio::time::sleep(Duration::from_millis(40)).await;
+    }
+
     ask(
         &mut client,
         Request::CloseTerminal {
@@ -13661,7 +13760,148 @@ async fn terminal_bash_login_profile_and_overridden_prompt_hooks_never_leak_idle
     )
     .await;
 
+    if Path::new("/bin/sh").exists() {
+        let sh_dbg_log = project_dir.path().join("sh_user_debug.log");
+        let sh_pc_log = project_dir.path().join("sh_user_pc.log");
+        let sh_user_env = fake_home.path().join("user_sh_env.sh");
+        std::fs::write(
+            &sh_user_env,
+            format!(
+                "PS1='sh-test$ '\nif [ -n \"${{BASH_VERSION:-}}\" ]; then\n  sh_user_pc() {{ printf 'SH_PC:%d\\n' \"$?\" >> \"{}\"; }}\n  PROMPT_COMMAND='sh_user_pc'\n  trap 'printf \"SH_DBG:%s:%d\\n\" \"$BASH_COMMAND\" \"$?\" >> \"{}\"' DEBUG\nfi\n",
+                sh_pc_log.to_string_lossy(),
+                sh_dbg_log.to_string_lossy()
+            ),
+        )
+        .unwrap();
+        let sh_host = Host::start_with_environment(&[
+            ("HOME", fake_home.path().as_os_str()),
+            ("SHELL", std::ffi::OsStr::new("/bin/sh")),
+            ("ENV", sh_user_env.as_os_str()),
+        ])
+        .await;
+        let mut sh_client = sh_host.client().await;
+        let sh_proj = terminal_project(&mut sh_client, project_dir.path()).await;
+        let sh_term = uuid::Uuid::new_v4().to_string();
+        assert!(matches!(
+            ask(
+                &mut sh_client,
+                Request::CreateTerminal {
+                    project_id: sh_proj,
+                    terminal_id: sh_term.clone(),
+                    cols: 80,
+                    rows: 24,
+                    session_id: None,
+                    repo_path: None,
+                    cwd: None,
+                },
+            )
+            .await,
+            Response::Terminal { .. }
+        ));
+        let mut sh_cursor = 0.0;
+        let _ = terminal_until(&mut sh_client, &sh_term, &mut sh_cursor, "sh-test$ ").await;
+        terminal_write(&mut sh_client, &sh_term, b"set -e\n").await;
+        let _ = terminal_until(&mut sh_client, &sh_term, &mut sh_cursor, "sh-test$ ").await;
+        terminal_write(
+            &mut sh_client,
+            &sh_term,
+            b"(exit 23) || printf 'SH_SETE_OR:%d\\n' $?\n",
+        )
+        .await;
+        let sh_or = terminal_until(
+            &mut sh_client,
+            &sh_term,
+            &mut sh_cursor,
+            "SH_SETE_OR:23\r\n",
+        )
+        .await;
+        if !sh_or
+            .split_once("SH_SETE_OR:23\r\n")
+            .is_some_and(|(_, tail)| tail.contains("sh-test$ "))
+        {
+            let _ = terminal_until(&mut sh_client, &sh_term, &mut sh_cursor, "sh-test$ ").await;
+        }
+        terminal_write(&mut sh_client, &sh_term, b"(exit 19) && echo UNREACHABLE\n").await;
+        let sh_and = terminal_until(&mut sh_client, &sh_term, &mut sh_cursor, "sh-test$ ").await;
+        assert!(!sh_and.contains("\r\nUNREACHABLE\r\n"));
+        terminal_write(
+            &mut sh_client,
+            &sh_term,
+            b"printf 'SH_SETE_AFTER_PROMPT:%d\\n' $?\n",
+        )
+        .await;
+        let sh_after = terminal_until(
+            &mut sh_client,
+            &sh_term,
+            &mut sh_cursor,
+            "SH_SETE_AFTER_PROMPT:19\r\n",
+        )
+        .await;
+        if !sh_after
+            .split_once("SH_SETE_AFTER_PROMPT:19\r\n")
+            .is_some_and(|(_, tail)| tail.contains("sh-test$ "))
+        {
+            let _ = terminal_until(&mut sh_client, &sh_term, &mut sh_cursor, "sh-test$ ").await;
+        }
+        if let Ok(sh_dbg) = std::fs::read_to_string(&sh_dbg_log)
+            && !sh_dbg.is_empty()
+        {
+            assert!(
+                sh_dbg.contains("SH_DBG:printf 'SH_SETE_OR:%d\\n' $?:23\n")
+                    && sh_dbg.contains("SH_DBG:sh_user_pc:19\n")
+                    && sh_dbg.contains("SH_DBG:printf 'SH_SETE_AFTER_PROMPT:%d\\n' $?:19\n"),
+                "expected Bash-backed /bin/sh DEBUG hook to receive exact $? under set -e, got:\n{sh_dbg}"
+            );
+            let sh_pc = std::fs::read_to_string(&sh_pc_log).unwrap_or_default();
+            assert!(
+                sh_pc.contains("SH_PC:19\n"),
+                "expected Bash-backed /bin/sh PROMPT_COMMAND to receive $?=19 under set -e, got:\n{sh_pc}"
+            );
+        }
+        terminal_write(&mut sh_client, &sh_term, b"false\n").await;
+        let sh_exit_deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            let Response::TerminalOutput { terminal, next, .. } = ask(
+                &mut sh_client,
+                Request::ReadTerminal {
+                    terminal_id: sh_term.clone(),
+                    after: sh_cursor,
+                },
+            )
+            .await
+            else {
+                panic!("read_terminal");
+            };
+            sh_cursor = next;
+            if terminal.exited {
+                assert_eq!(terminal.exit_code, Some(1));
+                break;
+            }
+            assert!(
+                Instant::now() < sh_exit_deadline,
+                "/bin/sh did not exit 1 on unhandled false under set -e"
+            );
+            tokio::time::sleep(Duration::from_millis(40)).await;
+        }
+        ask(
+            &mut sh_client,
+            Request::CloseTerminal {
+                terminal_id: sh_term,
+            },
+        )
+        .await;
+    }
+
     if Path::new("/bin/zsh").exists() {
+        let zsh_precmd_log = project_dir.path().join("zsh_user_precmd.log");
+        std::fs::write(
+            fake_home.path().join(".zshrc"),
+            format!(
+                "PROMPT='zsh-test%% '\nzsh_user_precmd() {{ printf 'ZSH_PRECMD:%d\\n' \"$?\" >> \"{}\"; }}\nprecmd_functions+=(zsh_user_precmd)\n",
+                zsh_precmd_log.to_string_lossy()
+            ),
+        )
+        .unwrap();
         let zsh_host = Host::start_with_environment(&[
             ("HOME", fake_home.path().as_os_str()),
             ("SHELL", std::ffi::OsStr::new("/bin/zsh")),
@@ -13687,20 +13927,91 @@ async fn terminal_bash_login_profile_and_overridden_prompt_hooks_never_leak_idle
             Response::Terminal { .. }
         ));
         let mut zsh_cursor = 0.0;
+        let _ = terminal_until(&mut zsh_client, &zsh_term, &mut zsh_cursor, "zsh-test% ").await;
+        let zsh_after_cmd = format!(
+            "zsh_user_precmd_after() {{ printf 'ZSH_PRECMD_AFTER:%d\\n' \"$?\" >> \"{}\"; }}; precmd_functions+=(zsh_user_precmd_after); set -e\n",
+            zsh_precmd_log.to_string_lossy()
+        );
+        terminal_write(&mut zsh_client, &zsh_term, zsh_after_cmd.as_bytes()).await;
+        let _ = terminal_until(&mut zsh_client, &zsh_term, &mut zsh_cursor, "zsh-test% ").await;
         terminal_write(
             &mut zsh_client,
             &zsh_term,
-            b"set -e\nfalse || printf 'ZSH_SETE_OR_OK\\n'\n! true\nprintf 'ZSH_SETE_ALIVE_OK\\n'\n",
+            b"(exit 23) || printf 'ZSH_SETE_OR:%d\\n' $?\n",
         )
         .await;
-        let zsh_out = terminal_until(
+        let zsh_or = terminal_until(
             &mut zsh_client,
             &zsh_term,
             &mut zsh_cursor,
-            "ZSH_SETE_ALIVE_OK\r\n",
+            "ZSH_SETE_OR:23\r\n",
         )
         .await;
-        assert!(zsh_out.contains("ZSH_SETE_OR_OK\r\n"));
+        if !zsh_or
+            .split_once("ZSH_SETE_OR:23\r\n")
+            .is_some_and(|(_, tail)| tail.contains("zsh-test% "))
+        {
+            let _ = terminal_until(&mut zsh_client, &zsh_term, &mut zsh_cursor, "zsh-test% ").await;
+        }
+        terminal_write(
+            &mut zsh_client,
+            &zsh_term,
+            b"(exit 19) && echo UNREACHABLE\n",
+        )
+        .await;
+        let zsh_and =
+            terminal_until(&mut zsh_client, &zsh_term, &mut zsh_cursor, "zsh-test% ").await;
+        assert!(!zsh_and.contains("\r\nUNREACHABLE\r\n"));
+        terminal_write(
+            &mut zsh_client,
+            &zsh_term,
+            b"printf 'ZSH_SETE_AFTER_PROMPT:%d\\n' $?\n",
+        )
+        .await;
+        let zsh_after = terminal_until(
+            &mut zsh_client,
+            &zsh_term,
+            &mut zsh_cursor,
+            "ZSH_SETE_AFTER_PROMPT:19\r\n",
+        )
+        .await;
+        if !zsh_after
+            .split_once("ZSH_SETE_AFTER_PROMPT:19\r\n")
+            .is_some_and(|(_, tail)| tail.contains("zsh-test% "))
+        {
+            let _ = terminal_until(&mut zsh_client, &zsh_term, &mut zsh_cursor, "zsh-test% ").await;
+        }
+        let zsh_precmd_text = std::fs::read_to_string(&zsh_precmd_log).unwrap_or_default();
+        assert!(
+            zsh_precmd_text.contains("ZSH_PRECMD:19\n")
+                && zsh_precmd_text.contains("ZSH_PRECMD_AFTER:19\n"),
+            "expected user zsh precmd hooks before and after __latte_precmd to observe $?=19 under set -e, got:\n{zsh_precmd_text}"
+        );
+        terminal_write(&mut zsh_client, &zsh_term, b"false\n").await;
+        let zsh_exit_deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            let Response::TerminalOutput { terminal, next, .. } = ask(
+                &mut zsh_client,
+                Request::ReadTerminal {
+                    terminal_id: zsh_term.clone(),
+                    after: zsh_cursor,
+                },
+            )
+            .await
+            else {
+                panic!("read_terminal");
+            };
+            zsh_cursor = next;
+            if terminal.exited {
+                assert_eq!(terminal.exit_code, Some(1));
+                break;
+            }
+            assert!(
+                Instant::now() < zsh_exit_deadline,
+                "zsh did not exit 1 on unhandled false under set -e"
+            );
+            tokio::time::sleep(Duration::from_millis(40)).await;
+        }
         ask(
             &mut zsh_client,
             Request::CloseTerminal {

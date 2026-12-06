@@ -573,9 +573,8 @@ if [[ -n \"${{_latte_zdotdir:-}}\" ]]; then ZDOTDIR=\"$_latte_zdotdir\"; else un
 unset LATTE_WORK_ORIG_ZDOTDIR LATTE_WORK_SHIM_ZDOTDIR _latte_zdotdir\n\
 if [[ -r \"${{ZDOTDIR:-$HOME}}/.zshrc\" ]]; then builtin source \"${{ZDOTDIR:-$HOME}}/.zshrc\"; fi\n\
 __latte_precmd() {{\n\
-  local __latte_ec=$?\n\
   builtin printf '\\e]7;file://localhost%s\\a\\e]777;latte-state;{nonce};idle\\a' \"${{PWD//'%'/%25}}\" 2>/dev/null >/dev/tty || true\n\
-  case \"$-\" in *e*) return 0 ;; *) return $__latte_ec ;; esac\n\
+  return 0\n\
 }}\n\
 __latte_preexec() {{\n\
   builtin printf '\\e]777;latte-state;{nonce};busy\\a' 2>/dev/null >/dev/tty || true\n\
@@ -655,16 +654,21 @@ __latte_saved_ec=$?\n\
 __latte_init_done=1\n\
 {unexport_line}\
 __latte_extract_trap() {{\n\
-  shift $(( $# - 2 ))\n\
-  builtin printf '%s' \"$1\"\n\
+  if [[ $# -ge 2 ]]; then\n\
+    shift $(( $# - 2 ))\n\
+    builtin printf '%s' \"${{1:-}}\"\n\
+  fi\n\
 }}\n\
 __latte_restore_ec() {{\n\
-  return \"$1\"\n\
+  return \"${{1:-0}}\"\n\
+}}\n\
+__latte_noop() {{\n\
+  return 0\n\
 }}\n\
 __latte_preprompt() {{\n\
   __latte_saved_ec=$?\n\
   __latte_armed=0\n\
-  case \"$-\" in *e*) return 0 ;; *) return $__latte_saved_ec ;; esac\n\
+  return \"$__latte_saved_ec\"\n\
 }}\n\
 __latte_debug() {{\n\
   if [[ -z \"${{COMP_LINE:-}}\" && \"${{__latte_armed:-0}}\" == \"1\" ]]; then\n\
@@ -685,7 +689,11 @@ __latte_sync_debug() {{\n\
       local __latte_prev_dbg=\"\"\n\
       eval \"__latte_prev_dbg=\\$(__latte_extract_trap $__latte_trap_raw)\"\n\
       if [[ -n \"$__latte_prev_dbg\" ]]; then\n\
-        builtin trap '__latte_dbg_ec=$?; if [[ \"${{FUNCNAME[0]:-}}\" != __latte_* && \"${{BASH_COMMAND:-}}\" != __latte_* && \"${{BASH_COMMAND:-}}\" != *\"__latte_init_done\"* ]]; then __latte_debug; case \"$-\" in *e*) ;; *) __latte_restore_ec $__latte_dbg_ec ;; esac; '\"${{__latte_prev_dbg}}\"$'\\nfi' DEBUG\n\
+        builtin trap '__latte_dbg_ec=$?\n\
+if [[ \"${{FUNCNAME[0]:-}}\" != __latte_* && \"${{BASH_COMMAND:-}}\" != __latte_* && \"${{BASH_COMMAND:-}}\" != *\"__latte_init_done\"* ]]; then\n\
+  __latte_debug\n\
+  __latte_restore_ec \"$__latte_dbg_ec\" && __latte_noop\n\
+  '\"${{__latte_prev_dbg}}\"$'\\nfi' DEBUG\n\
       else\n\
         builtin trap 'if [[ \"${{FUNCNAME[0]:-}}\" != __latte_* && \"${{BASH_COMMAND:-}}\" != __latte_* && \"${{BASH_COMMAND:-}}\" != *\"__latte_init_done\"* ]]; then __latte_debug; fi' DEBUG\n\
       fi\n\
@@ -721,20 +729,22 @@ __latte_prompt() {{\n\
       __latte_armed=1\n\
     fi\n\
   fi\n\
-  case \"$-\" in *e*) return 0 ;; *) return $__latte_ec ;; esac\n\
+  return \"$__latte_ec\"\n\
 }}\n\
 builtin declare -ft __latte_prompt 2>/dev/null || true\n\
 __latte_boot_finish() {{\n\
   local __latte_ec=${{__latte_saved_ec:-$?}}\n\
   unset -f __latte_boot_finish\n\
   case \"${{PROMPT_COMMAND:-}}\" in\n\
-    *\"__latte_boot_finish; fi\")\n\
-      PROMPT_COMMAND=\"__latte_preprompt; ${{PROMPT_COMMAND}}; __latte_prompt\"\n\
-      __latte_prompt\n\
+    *\"__latte_noop; fi\")\n\
+      PROMPT_COMMAND=\"__latte_preprompt && __latte_noop; ${{PROMPT_COMMAND}}; __latte_prompt && __latte_noop\"\n\
+      __latte_prompt && __latte_noop\n\
       ;;\n\
     *)\n\
-      PROMPT_COMMAND=\"__latte_preprompt; ${{PROMPT_COMMAND}}; __latte_prompt\"\n\
-      case \"$-\" in *e*) return 0 ;; *) return $__latte_ec ;; esac\n\
+      __latte_sync_debug\n\
+      unset __latte_saved_ec\n\
+      PROMPT_COMMAND=\"__latte_preprompt && __latte_noop; ${{PROMPT_COMMAND}}; __latte_prompt && __latte_noop\"\n\
+      return \"$__latte_ec\"\n\
       ;;\n\
   esac\n\
 }}\n\
@@ -742,7 +752,7 @@ builtin declare -ft __latte_boot_finish 2>/dev/null || true\n"
                 );
                 if std::fs::write(&init_path, bash_init).is_ok() {
                     let boot_guard = format!(
-                        "if [[ -z \"${{__latte_init_done:-}}\" ]]; then . {quoted_init}; __latte_boot_finish; fi"
+                        "if [[ -z \"${{__latte_init_done:-}}\" ]]; then . {quoted_init}; __latte_boot_finish && __latte_noop; else __latte_restore_ec \"${{__latte_saved_ec:-0}}\" && __latte_noop; fi"
                     );
                     let combined_prompt = match orig_prompt {
                         Some(existing) => format!("{existing}; {boot_guard}"),
@@ -777,11 +787,21 @@ if [ -n \"${{LATTE_WORK_ORIG_ENV+x}}\" ]; then ENV=\"$LATTE_WORK_ORIG_ENV\"; exp
 unset LATTE_WORK_ORIG_ENV\n\
 if [ -n \"${{BASH_VERSION:-}}\" ]; then\n\
   __latte_sh_extract_trap() {{\n\
-    shift $(( $# - 2 ))\n\
-    builtin printf '%s' \"$1\"\n\
+    if [ $# -ge 2 ]; then\n\
+      shift $(( $# - 2 ))\n\
+      builtin printf '%s' \"${{1:-}}\"\n\
+    fi\n\
   }}\n\
   __latte_sh_restore_ec() {{\n\
-    return \"$1\"\n\
+    return \"${{1:-0}}\"\n\
+  }}\n\
+  __latte_sh_noop() {{\n\
+    return 0\n\
+  }}\n\
+  __latte_sh_preprompt() {{\n\
+    __latte_saved_ec=$?\n\
+    __latte_armed=0\n\
+    return \"$__latte_saved_ec\"\n\
   }}\n\
   __latte_sh_debug() {{\n\
     if [ -z \"${{COMP_LINE:-}}\" ] && [ \"${{__latte_armed:-0}}\" = \"1\" ]; then\n\
@@ -802,7 +822,11 @@ if [ -n \"${{BASH_VERSION:-}}\" ]; then\n\
         local __latte_prev_dbg=\"\"\n\
         eval \"__latte_prev_dbg=\\$(__latte_sh_extract_trap $__latte_trap_raw)\"\n\
         if [ -n \"$__latte_prev_dbg\" ]; then\n\
-          builtin trap '__latte_dbg_ec=$?; case \"${{FUNCNAME[0]:-}}\" in __latte_*) ;; *) case \"${{BASH_COMMAND:-}}\" in __latte_*) ;; *) __latte_sh_debug; case \"$-\" in *e*) ;; *) __latte_sh_restore_ec $__latte_dbg_ec ;; esac; '\"${{__latte_prev_dbg}}\"$'\\n;; esac ;; esac' DEBUG\n\
+          builtin trap '__latte_dbg_ec=$?\n\
+case \"${{FUNCNAME[0]:-}}\" in __latte_*) ;; *) case \"${{BASH_COMMAND:-}}\" in __latte_*) ;; *)\n\
+  __latte_sh_debug\n\
+  __latte_sh_restore_ec \"$__latte_dbg_ec\" && __latte_sh_noop\n\
+  '\"${{__latte_prev_dbg}}\"$'\\n;; esac ;; esac' DEBUG\n\
         else\n\
           builtin trap 'case \"${{FUNCNAME[0]:-}}\" in __latte_*) ;; *) case \"${{BASH_COMMAND:-}}\" in __latte_*) ;; *) __latte_sh_debug ;; esac ;; esac' DEBUG\n\
         fi\n\
@@ -813,18 +837,19 @@ if [ -n \"${{BASH_VERSION:-}}\" ]; then\n\
   }}\n\
   builtin declare -ft __latte_sh_sync_debug 2>/dev/null || true\n\
   __latte_sh_prompt() {{\n\
-    local __latte_ec=$?\n\
+    local __latte_ec=${{__latte_saved_ec:-$?}}\n\
     __latte_armed=0\n\
+    unset __latte_saved_ec\n\
     __latte_sh_sync_debug\n\
     if [ \"${{__latte_sh_sync_ok:-0}}\" = \"1\" ]; then\n\
       if builtin printf '\\e]7;file://localhost%s\\a\\e]777;latte-state;{nonce};idle\\a' \"$PWD\" 2>/dev/null >/dev/tty; then\n\
         __latte_armed=1\n\
       fi\n\
     fi\n\
-    case \"$-\" in *e*) return 0 ;; *) return $__latte_ec ;; esac\n\
+    return \"$__latte_ec\"\n\
   }}\n\
   builtin declare -ft __latte_sh_prompt 2>/dev/null || true\n\
-  PROMPT_COMMAND=\"${{PROMPT_COMMAND:+$PROMPT_COMMAND; }}__latte_sh_prompt\"\n\
+  PROMPT_COMMAND=\"__latte_sh_preprompt && __latte_sh_noop${{PROMPT_COMMAND:+; $PROMPT_COMMAND}}; __latte_sh_prompt && __latte_sh_noop\"\n\
   PS2=\"\\[\\e]777;latte-state;{nonce};busy\\a\\]${{PS2:-> }}\"\n\
 else\n\
   __latte_esc=$(printf '\\033')\n\
