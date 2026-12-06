@@ -880,21 +880,24 @@ describe("ToolRow and ToolGroup semantic presentation", () => {
     );
     expect(writeContainer.querySelector(".ui-diff-stat")).toBeNull();
 
-    // Confirmed brand-new file creation still displays `+4`
+    // Confirmed brand-new file creation (including POSIX trailing newline) displays exact `+4` rather than `+5`
     const createdWrite: ToolActivity = {
       ...overwriteWrite,
       key: 404,
       input: {
         file_path: "src/new-file.ts",
-        content: "line1\nline2\nline3\nline4",
+        content: "line1\nline2\nline3\nline4\n",
       },
       output: "File created successfully at: src/new-file.ts",
     };
     const { container: createdContainer } = render(
       <ToolGroup tools={[createdWrite]} />,
     );
-    expect(
-      createdContainer.querySelector(".ui-diff-stat")?.textContent,
-    ).toContain("+4");
+    const groupSummaryStat = createdContainer.querySelector(
+      ".activity-group > summary .ui-diff-stat",
+    );
+    expect(groupSummaryStat?.textContent).toContain("+4");
+    expect(groupSummaryStat?.textContent).not.toContain("+5");
+    expect(diffCodeLines(createdContainer)).toHaveLength(4);
   });
 });

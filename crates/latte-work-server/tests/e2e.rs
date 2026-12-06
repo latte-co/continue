@@ -12848,6 +12848,99 @@ async fn terminal_tracks_live_cwd_changes_resolves_workdir_and_supports_explicit
         tokio::time::sleep(Duration::from_millis(40)).await;
     }
 
+    // Shell builtin `read` (no child process at all, `pgid == shell_pid`) and `PS2` heredoc
+    // continuation (`ICANON == false` in line-editing shells) must both report `foreground_busy == true`
+    // and reject `only_if_idle: Some(true)` without feeding `cd` into the shell's own input reader.
+    let builtin_file = canonical_root.join("builtin_read.txt");
+    let builtin_cmd = format!(
+        "printf 'BUILTIN_READY\\n'; IFS= read -r builtin_line; printf '%s\\n' \"$builtin_line\" > \"{}\"\n",
+        builtin_file.to_string_lossy()
+    );
+    terminal_write(&mut client, &term_id, builtin_cmd.as_bytes()).await;
+    let _ = terminal_until(&mut client, &term_id, &mut cursor, "BUILTIN_READY\r\n").await;
+    let Response::Terminals { terminals } = ask(
+        &mut client,
+        Request::Terminals {
+            project_id: project_id.clone(),
+        },
+    )
+    .await
+    else {
+        panic!("terminals");
+    };
+    assert_eq!(
+        terminals
+            .iter()
+            .find(|t| t.id == term_id)
+            .unwrap()
+            .foreground_busy,
+        Some(true)
+    );
+    let guarded_builtin = ask(
+        &mut client,
+        Request::WriteTerminal {
+            terminal_id: term_id.clone(),
+            data: b"LEAKED_INTO_BUILTIN_READ\n".to_vec(),
+            only_if_idle: Some(true),
+        },
+    )
+    .await;
+    assert!(
+        matches!(&guarded_builtin, Response::Error { message, .. } if message.contains("TERMINAL_FOREGROUND_BUSY:")),
+        "expected builtin read busy rejection, got {guarded_builtin:?}"
+    );
+    terminal_write(&mut client, &term_id, b"SAFE_BUILTIN_LINE\n").await;
+    let builtin_deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        if let Ok(text) = std::fs::read_to_string(&builtin_file)
+            && !text.is_empty()
+        {
+            assert!(!text.contains("LEAKED_INTO_BUILTIN_READ"));
+            assert!(text.contains("SAFE_BUILTIN_LINE"));
+            break;
+        }
+        assert!(
+            Instant::now() < builtin_deadline,
+            "builtin read did not finish"
+        );
+        tokio::time::sleep(Duration::from_millis(40)).await;
+    }
+
+    // `PS2` heredoc continuation (`cat <<'LATTE_HEREDOC'`): shell is waiting for multiline body.
+    let heredoc_file = canonical_root.join("heredoc_body.txt");
+    let heredoc_open = format!(
+        "cat <<'LATTE_HEREDOC' > \"{}\"\n",
+        heredoc_file.to_string_lossy()
+    );
+    terminal_write(&mut client, &term_id, heredoc_open.as_bytes()).await;
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    let guarded_heredoc = ask(
+        &mut client,
+        Request::WriteTerminal {
+            terminal_id: term_id.clone(),
+            data: b"LEAKED_INTO_HEREDOC\n".to_vec(),
+            only_if_idle: Some(true),
+        },
+    )
+    .await;
+    assert!(
+        matches!(&guarded_heredoc, Response::Error { message, .. } if message.contains("TERMINAL_FOREGROUND_BUSY:")),
+        "expected PS2 heredoc busy rejection, got {guarded_heredoc:?}"
+    );
+    terminal_write(&mut client, &term_id, b"SAFE_HEREDOC_LINE\nLATTE_HEREDOC\n").await;
+    let heredoc_deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        if let Ok(text) = std::fs::read_to_string(&heredoc_file)
+            && !text.is_empty()
+        {
+            assert!(!text.contains("LEAKED_INTO_HEREDOC"));
+            assert_eq!(text, "SAFE_HEREDOC_LINE\n");
+            break;
+        }
+        assert!(Instant::now() < heredoc_deadline, "heredoc did not finish");
+        tokio::time::sleep(Duration::from_millis(40)).await;
+    }
+
     ask(
         &mut client,
         Request::CloseTerminal {

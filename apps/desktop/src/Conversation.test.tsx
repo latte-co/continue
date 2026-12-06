@@ -3099,6 +3099,75 @@ it("preserves exact user prose order when taking back a queued message with bloc
   expect(screen.queryByLabelText("引用的文本片段")).toBeNull();
 });
 
+it("preserves Side Chat quote provenance when taking a genuinely forwarded queued message back and resending", async () => {
+  const p = props();
+  const entry = {
+    request_id: "queued-side-quote",
+    text: forwardedQuotePrompt("> 侧聊排查结论\n\n请按这个方案调整", {
+      count: 1,
+      placement: "leading",
+    }),
+    model: null,
+    effort: null,
+    permission_mode: null,
+    revision: 0,
+    created_at: 1,
+  };
+  let pending = [entry];
+  mocks.request.mockImplementation(async (_, command) => {
+    if (command.method === "message_queue") {
+      return {
+        kind: "message_queue",
+        entries: pending,
+        paused: false,
+        reason: null,
+      };
+    }
+    if (command.method === "take_queued_message") {
+      pending = [];
+      return { kind: "queued_message_taken", entry };
+    }
+    return { kind: "files", entries: [] };
+  });
+
+  const draftKey = JSON.stringify(["local", "s"]);
+  render(
+    <Conversation {...p} session={{ ...session("s"), status: "running" }} />,
+  );
+  expect(await screen.findByText(/来自侧边对话/)).toBeTruthy();
+
+  fireEvent.click(
+    screen.getByRole("button", {
+      name: "排队消息更多操作：请按这个方案调整",
+    }),
+  );
+  fireEvent.click(screen.getByRole("menuitem", { name: "编辑消息" }));
+
+  await waitFor(() =>
+    expect(p.drafts.get(draftKey)).toMatchObject({
+      text: "请按这个方案调整",
+      quotes: ["侧聊排查结论"],
+    }),
+  );
+  expect(screen.getByLabelText("引用的文本片段")).toBeTruthy();
+
+  fireEvent.change(input(), {
+    target: { value: "请按这个方案调整并补测试" },
+  });
+  await act(async () => {
+    fireEvent.click(screen.getByRole("button", { name: "加入队列" }));
+  });
+  expect(p.send).toHaveBeenCalledWith(
+    forwardedQuotePrompt("> 侧聊排查结论\n\n请按这个方案调整并补测试", {
+      count: 1,
+      placement: "leading",
+    }),
+    null,
+    null,
+    null,
+  );
+});
+
 it("marks launch-receipt background tasks as unconfirmed instead of completed when Conversation disconnects", async () => {
   const p = props();
   const bgEvents = [

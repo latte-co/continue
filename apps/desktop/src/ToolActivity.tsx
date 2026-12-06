@@ -384,7 +384,12 @@ function buildEditPreviewLines(
   };
 
   if (kind === "write" && typeof input.content === "string") {
-    const lines = input.content ? input.content.split("\n") : [];
+    const body = input.content.endsWith("\r\n")
+      ? input.content.slice(0, -2)
+      : input.content.endsWith("\n")
+        ? input.content.slice(0, -1)
+        : input.content;
+    const lines = input.content ? body.split("\n") : [];
     lines.forEach((text, index) =>
       raw.push({ kind: "add", newLineNo: index + 1, text }),
     );

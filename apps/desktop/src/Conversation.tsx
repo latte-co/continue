@@ -2,6 +2,7 @@ import { ImageGallery } from "./ImageGallery";
 import { Select } from "./Select";
 import {
   annotationError,
+  extractForwardedQuotes,
   userMessageContent,
   type Annotation,
 } from "./annotations";
@@ -1562,6 +1563,18 @@ export function Conversation({
           onEdit={(entry) => {
             const current = drafts.get(draftKey);
             const restored = userMessageContent(entry.text);
+            const extracted = extractForwardedQuotes(
+              restored.text,
+              restored.references,
+              restored.forwardedQuoteManifest,
+            );
+            const restoredText =
+              extracted.quotes.length > 0 &&
+              !restored.annotations.length &&
+              !extracted.references.length &&
+              extracted.text === "请结合以上侧边聊天内容继续。"
+                ? ""
+                : extracted.text;
             const scope = composerReferenceScope(
               hostId,
               projectId,
@@ -1576,13 +1589,13 @@ export function Conversation({
               projectPath,
             );
             const restoredOffsetDelta = current.text
-              ? restored.text
+              ? restoredText
                 ? current.text.length + 2
                 : current.text.length
               : 0;
             const combined = [
               ...existing,
-              ...restored.references
+              ...extracted.references
                 .filter(
                   (item) => !existing.some((old) => old.path === item.path),
                 )
@@ -1602,10 +1615,16 @@ export function Conversation({
                 id: crypto.randomUUID(),
               })),
             ];
+            const combinedQuotes = [
+              ...(current.quotes ?? []),
+              ...extracted.quotes,
+            ];
             const canRestore =
-              combined.length <= 20 && !annotationError(combinedAnnotations);
+              combined.length <= 20 &&
+              combinedQuotes.length <= 20 &&
+              !annotationError(combinedAnnotations);
             drafts.update(draftKey, {
-              text: [current.text, canRestore ? restored.text : entry.text]
+              text: [current.text, canRestore ? restoredText : entry.text]
                 .filter(Boolean)
                 .join("\n\n"),
               references: {
@@ -1615,7 +1634,11 @@ export function Conversation({
               annotations: canRestore
                 ? combinedAnnotations
                 : current.annotations,
-              quotes: current.quotes,
+              quotes: canRestore
+                ? combinedQuotes.length > 0
+                  ? combinedQuotes
+                  : undefined
+                : current.quotes,
             });
             if (editingScope.current === draftKey)
               setComposerFocus((v) => v + 1);

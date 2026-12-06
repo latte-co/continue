@@ -779,6 +779,16 @@ export function diffStringLines(
   return { ops, added, removed, approximate };
 }
 
+export function countWrittenFileLines(content: string): number {
+  if (content.length === 0) return 0;
+  const body = content.endsWith("\r\n")
+    ? content.slice(0, -2)
+    : content.endsWith("\n")
+      ? content.slice(0, -1)
+      : content;
+  return body.split("\n").length;
+}
+
 /** Compute lightweight line-level +/- counts for Edit/MultiEdit/Write inputs. */
 export function toolInputDiffStat(
   tool: ToolActivity,
@@ -787,10 +797,8 @@ export function toolInputDiffStat(
   const input = tool.input;
   if (!input || typeof input !== "object" || Array.isArray(input))
     return undefined;
-  const countLines = (text: string) =>
-    text.length === 0 ? 0 : text.split("\n").length;
   if (kind === "write" && typeof input.content === "string") {
-    return { added: countLines(input.content), removed: 0 };
+    return { added: countWrittenFileLines(input.content), removed: 0 };
   }
   if (kind === "edit") {
     const oldStr = typeof input.old_string === "string" ? input.old_string : "";
@@ -1011,10 +1019,7 @@ export function netToolsDiffStat(
   for (const state of byFile.values()) {
     if (state.ambiguous) return undefined;
     if (state.startedFromWrite && state.regions.length === 1) {
-      const finalContent = state.regions[0].after;
-      if (finalContent.length > 0) {
-        added += finalContent.split("\n").length;
-      }
+      added += countWrittenFileLines(state.regions[0].after);
       continue;
     }
     for (const region of state.regions) {

@@ -152,11 +152,13 @@ host process `cwd` checks) and PTY foreground-job occupancy (`foreground_busy`);
 the workspace topbar directory menu resolves the project root and active Agent
 working directory via `terminal_workdir`, retains up to 12 MRU recent directories
 per host/project, enforces `only_if_idle` line-cleared `cd` writes inside the
-serialized PTY writer thread after verifying the shell process group has no
-`exec` replacement or same-group foreground child, spawns a fresh terminal tab
-via `create_terminal` (`cwd`) whenever a foreground job owns the PTY or idle
-ownership cannot be confirmed, and surfaces an explicit error notice if a legacy
-host ignores `create_terminal.cwd`.
+serialized PTY writer thread after verifying PTY `termios` line-editor flags
+(`!ICANON && !ECHO`), shell prompt state (`OSC` prompt hooks across `zsh`, `bash`,
+and POSIX `sh`), and process-group membership (blocking builtin `read`, `PS2`
+continuations, `exec` replacements, and same-group foreground children), spawns a
+fresh terminal tab via `create_terminal` (`cwd`) whenever a foreground job owns
+the PTY or idle ownership cannot be confirmed, and surfaces an explicit error
+notice if a legacy host ignores `create_terminal.cwd`.
 
 ## Agent adapter development
 

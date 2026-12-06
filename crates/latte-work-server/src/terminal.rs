@@ -27,10 +27,19 @@ pub struct Terminals {
     entries: HashMap<String, Terminal>,
 }
 pub type SharedTerminals = Arc<Mutex<Terminals>>;
+struct PromptTracker {
+    expected_comm: Option<String>,
+    uses_line_editor: bool,
+    has_prompt_shim: bool,
+    observed_raw_prompt: AtomicBool,
+    integration_seen: AtomicBool,
+    prompt_idle: AtomicBool,
+    same_pgrp_busy: AtomicBool,
+    _shim_dir: Option<tempfile::TempDir>,
+}
 struct Terminal {
     info: TerminalInfo,
-    initial_shell_comm: Option<String>,
-    same_pgrp_busy: Arc<AtomicBool>,
+    tracker: Arc<PromptTracker>,
     live_cwd: Arc<Mutex<Option<String>>>,
     output: Arc<Mutex<Output>>,
     control: Arc<Mutex<Control>>,
@@ -153,9 +162,13 @@ fn percent_decode_path(encoded: &[u8]) -> Option<String> {
     let mut out = Vec::with_capacity(encoded.len());
     let mut i = 0;
     while i < encoded.len() {
-        if encoded[i] == b'%' && i + 2 < encoded.len() {
-            let hi = (encoded[i + 1] as char).to_digit(16)?;
-            let lo = (encoded[i + 2] as char).to_digit(16)?;
+        if encoded[i] == b'%'
+            && i + 2 < encoded.len()
+            && let (Some(hi), Some(lo)) = (
+                (encoded[i + 1] as char).to_digit(16),
+                (encoded[i + 2] as char).to_digit(16),
+            )
+        {
             out.push(((hi << 4) | lo) as u8);
             i += 3;
         } else {
@@ -164,6 +177,75 @@ fn percent_decode_path(encoded: &[u8]) -> Option<String> {
         }
     }
     String::from_utf8(out).ok()
+}
+
+/// Extract the latest per-terminal prompt state (`\x1b]777;latte-state;<nonce>;(idle|busy)\x07`)
+/// from a PTY byte stream while preserving split escape prefixes across read chunks.
+fn extract_latte_prompt_state(tail: &mut Vec<u8>, chunk: &[u8], nonce: &str) -> Option<bool> {
+    if nonce.is_empty() {
+        return None;
+    }
+    let prefix = format!("\x1b]777;latte-state;{nonce};");
+    let prefix_bytes = prefix.as_bytes();
+    const MAX_STATE_OSC_LEN: usize = 160;
+
+    let combined: Vec<u8> = if tail.is_empty() {
+        chunk.to_vec()
+    } else {
+        let mut buf = std::mem::take(tail);
+        buf.extend_from_slice(chunk);
+        buf
+    };
+
+    let mut latest = None;
+    let mut cursor = 0;
+    while cursor < combined.len() {
+        let Some(rel_start) = combined[cursor..]
+            .windows(prefix_bytes.len())
+            .position(|w| w == prefix_bytes)
+        else {
+            break;
+        };
+        let osc_start = cursor + rel_start;
+        let payload_start = osc_start + prefix_bytes.len();
+        let rest = &combined[payload_start..];
+        let mut term_pos = None;
+        let mut term_len = 0;
+        for idx in 0..rest.len() {
+            if rest[idx] == 0x07 {
+                term_pos = Some(idx);
+                term_len = 1;
+                break;
+            }
+            if rest[idx] == 0x1b && idx + 1 < rest.len() && rest[idx + 1] == b'\\' {
+                term_pos = Some(idx);
+                term_len = 2;
+                break;
+            }
+        }
+        if let Some(end_rel) = term_pos {
+            match &rest[..end_rel] {
+                b"idle" => latest = Some(true),
+                b"busy" => latest = Some(false),
+                _ => {}
+            }
+            cursor = payload_start + end_rel + term_len;
+        } else {
+            if combined.len() - osc_start <= MAX_STATE_OSC_LEN {
+                tail.extend_from_slice(&combined[osc_start..]);
+            }
+            return latest;
+        }
+    }
+
+    let max_prefix = (prefix_bytes.len() - 1).min(combined.len());
+    for len in (1..=max_prefix).rev() {
+        if combined.ends_with(&prefix_bytes[..len]) {
+            tail.extend_from_slice(&combined[combined.len() - len..]);
+            break;
+        }
+    }
+    latest
 }
 
 /// Extract the latest OSC 7 (`\x1b]7;file://host/path\x07` or `\x1b\\`) working
@@ -455,20 +537,253 @@ fn inspect_shell_process_group(
     None
 }
 
-fn confirm_control_idle(control: &Control, expected_comm: Option<&str>) -> Option<bool> {
-    if control.exited || control.closing.is_some() {
-        return None;
+fn comm_uses_line_editor(comm: Option<&str>) -> bool {
+    matches!(
+        comm.map(normalize_shell_comm),
+        Some("zsh" | "bash" | "fish" | "tcsh" | "csh")
+    )
+}
+
+fn prepare_shell_command(
+    cwd: &Path,
+    nonce: &str,
+) -> (
+    CommandBuilder,
+    Option<String>,
+    bool,
+    Option<tempfile::TempDir>,
+) {
+    let probe = CommandBuilder::new_default_prog();
+    let shell_path = probe.get_shell();
+    let expected_comm =
+        Some(normalize_shell_comm(&shell_path).to_owned()).filter(|s| !s.is_empty());
+
+    match expected_comm.as_deref() {
+        Some("zsh") => {
+            if let Ok(shim_dir) = tempfile::tempdir() {
+                let zshenv = "\
+builtin typeset -g _latte_zdotdir=\"${LATTE_WORK_ORIG_ZDOTDIR:-}\"\n\
+if [[ -n \"${LATTE_WORK_ORIG_ZDOTDIR+x}\" ]]; then ZDOTDIR=\"$LATTE_WORK_ORIG_ZDOTDIR\"; else unset ZDOTDIR; fi\n\
+if [[ -r \"${ZDOTDIR:-$HOME}/.zshenv\" ]]; then builtin source \"${ZDOTDIR:-$HOME}/.zshenv\"; fi\n\
+_latte_zdotdir=\"${ZDOTDIR:-}\"\n\
+ZDOTDIR=\"$LATTE_WORK_SHIM_ZDOTDIR\"\n";
+                let zprofile = "\
+if [[ -n \"${_latte_zdotdir:-}\" ]]; then ZDOTDIR=\"$_latte_zdotdir\"; else unset ZDOTDIR; fi\n\
+if [[ -r \"${ZDOTDIR:-$HOME}/.zprofile\" ]]; then builtin source \"${ZDOTDIR:-$HOME}/.zprofile\"; fi\n\
+_latte_zdotdir=\"${ZDOTDIR:-}\"\n\
+ZDOTDIR=\"$LATTE_WORK_SHIM_ZDOTDIR\"\n";
+                let zshrc = format!(
+                    "\
+if [[ -n \"${{_latte_zdotdir:-}}\" ]]; then ZDOTDIR=\"$_latte_zdotdir\"; else unset ZDOTDIR; fi\n\
+unset LATTE_WORK_ORIG_ZDOTDIR LATTE_WORK_SHIM_ZDOTDIR _latte_zdotdir\n\
+if [[ -r \"${{ZDOTDIR:-$HOME}}/.zshrc\" ]]; then builtin source \"${{ZDOTDIR:-$HOME}}/.zshrc\"; fi\n\
+__latte_precmd() {{\n\
+  local __latte_ec=$?\n\
+  builtin printf '\\e]7;file://localhost%s\\a\\e]777;latte-state;{nonce};idle\\a' \"${{PWD//'%'/%25}}\"\n\
+  return $__latte_ec\n\
+}}\n\
+__latte_preexec() {{\n\
+  builtin printf '\\e]777;latte-state;{nonce};busy\\a'\n\
+}}\n\
+precmd_functions+=(__latte_precmd)\n\
+preexec_functions+=(__latte_preexec)\n"
+                );
+                if std::fs::write(shim_dir.path().join(".zshenv"), zshenv).is_ok()
+                    && std::fs::write(shim_dir.path().join(".zprofile"), zprofile).is_ok()
+                    && std::fs::write(shim_dir.path().join(".zshrc"), zshrc).is_ok()
+                {
+                    let mut cmd = CommandBuilder::new_default_prog();
+                    cmd.cwd(cwd);
+                    cmd.env("TERM", "xterm-256color");
+                    cmd.env("COLORTERM", "truecolor");
+                    if let Some(orig) = cmd.get_env("ZDOTDIR").map(std::ffi::OsStr::to_owned) {
+                        cmd.env("LATTE_WORK_ORIG_ZDOTDIR", orig);
+                    } else {
+                        cmd.env_remove("LATTE_WORK_ORIG_ZDOTDIR");
+                    }
+                    cmd.env("LATTE_WORK_SHIM_ZDOTDIR", shim_dir.path());
+                    cmd.env("ZDOTDIR", shim_dir.path());
+                    return (cmd, expected_comm, true, Some(shim_dir));
+                }
+            }
+        }
+        Some("bash") => {
+            if let Ok(shim_dir) = tempfile::tempdir() {
+                let rc_path = shim_dir.path().join("bashrc");
+                let bashrc = format!(
+                    "\
+if [ -r /etc/profile ]; then . /etc/profile; fi\n\
+if [ -r \"$HOME/.bash_profile\" ]; then\n\
+  . \"$HOME/.bash_profile\"\n\
+elif [ -r \"$HOME/.bash_login\" ]; then\n\
+  . \"$HOME/.bash_login\"\n\
+elif [ -r \"$HOME/.profile\" ]; then\n\
+  . \"$HOME/.profile\"\n\
+fi\n\
+__latte_prompt() {{\n\
+  local __latte_ec=$?\n\
+  builtin printf '\\e]7;file://localhost%s\\a\\e]777;latte-state;{nonce};idle\\a' \"${{PWD//'%'/%25}}\"\n\
+  return $__latte_ec\n\
+}}\n\
+PS2=\"\\[\\e]777;latte-state;{nonce};busy\\a\\]${{PS2:-> }}\"\n\
+if [[ -n \"${{BASH_VERSINFO[0]:-}}\" && \"${{BASH_VERSINFO[0]}}\" -ge 4 && ( \"${{BASH_VERSINFO[0]}}\" -gt 4 || \"${{BASH_VERSINFO[1]:-0}}\" -ge 4 ) ]]; then\n\
+  PS0=\"\\e]777;latte-state;{nonce};busy\\a${{PS0:-}}\"\n\
+fi\n\
+if [[ \"$(declare -p PROMPT_COMMAND 2>/dev/null)\" == \"declare -a\"* ]]; then\n\
+  PROMPT_COMMAND=(__latte_prompt \"${{PROMPT_COMMAND[@]}}\")\n\
+elif [[ -n \"${{PROMPT_COMMAND:-}}\" ]]; then\n\
+  PROMPT_COMMAND=\"__latte_prompt\"$'\\n'\"${{PROMPT_COMMAND}}\"\n\
+else\n\
+  PROMPT_COMMAND=\"__latte_prompt\"\n\
+fi\n"
+                );
+                if std::fs::write(&rc_path, bashrc).is_ok() {
+                    let mut cmd = CommandBuilder::new(&shell_path);
+                    cmd.arg("--rcfile");
+                    cmd.arg(&rc_path);
+                    cmd.arg("-i");
+                    cmd.cwd(cwd);
+                    cmd.env("TERM", "xterm-256color");
+                    cmd.env("COLORTERM", "truecolor");
+                    return (cmd, expected_comm, true, Some(shim_dir));
+                }
+            }
+        }
+        Some("sh" | "dash" | "ash" | "ksh") => {
+            if let Ok(shim_dir) = tempfile::tempdir() {
+                let shinit_path = shim_dir.path().join("shinit.sh");
+                let shinit = format!(
+                    "\
+if [ -n \"${{LATTE_WORK_ORIG_ENV:-}}\" ] && [ -r \"$LATTE_WORK_ORIG_ENV\" ]; then . \"$LATTE_WORK_ORIG_ENV\"; fi\n\
+if [ -n \"${{LATTE_WORK_ORIG_ENV+x}}\" ]; then ENV=\"$LATTE_WORK_ORIG_ENV\"; export ENV; else unset ENV; fi\n\
+unset LATTE_WORK_ORIG_ENV\n\
+if [ -n \"${{BASH_VERSION:-}}\" ]; then\n\
+  PS1=\"\\[\\e]777;latte-state;{nonce};idle\\a\\]${{PS1:-\\$ }}\"\n\
+  PS2=\"\\[\\e]777;latte-state;{nonce};busy\\a\\]${{PS2:-> }}\"\n\
+else\n\
+  __latte_esc=$(printf '\\033')\n\
+  __latte_bel=$(printf '\\007')\n\
+  PS1=\"${{__latte_esc}}]777;latte-state;{nonce};idle${{__latte_bel}}${{PS1:-\\$ }}\"\n\
+  PS2=\"${{__latte_esc}}]777;latte-state;{nonce};busy${{__latte_bel}}${{PS2:-> }}\"\n\
+  unset __latte_esc __latte_bel\n\
+fi\n"
+                );
+                if std::fs::write(&shinit_path, shinit).is_ok() {
+                    let mut cmd = CommandBuilder::new_default_prog();
+                    cmd.cwd(cwd);
+                    cmd.env("TERM", "xterm-256color");
+                    cmd.env("COLORTERM", "truecolor");
+                    if let Some(orig) = cmd.get_env("ENV").map(std::ffi::OsStr::to_owned) {
+                        cmd.env("LATTE_WORK_ORIG_ENV", orig);
+                    } else {
+                        cmd.env_remove("LATTE_WORK_ORIG_ENV");
+                    }
+                    cmd.env("ENV", &shinit_path);
+                    return (cmd, expected_comm, false, Some(shim_dir));
+                }
+            }
+        }
+        _ => {}
     }
-    let shell_pid = control.child.process_id().filter(|p| *p > 1)?;
-    let leader = control
-        .master
-        .process_group_leader()
-        .filter(|pgid| *pgid > 1)?;
-    if leader != shell_pid as i32 {
+
+    let mut cmd = CommandBuilder::new_default_prog();
+    cmd.cwd(cwd);
+    cmd.env("TERM", "xterm-256color");
+    cmd.env("COLORTERM", "truecolor");
+    (cmd, expected_comm, false, None)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn evaluate_shell_idle(
+    shell_pid: u32,
+    leader_pgid: i32,
+    require_raw_prompt: bool,
+    raw_line_editor: Option<bool>,
+    has_prompt_shim: bool,
+    integration_seen: bool,
+    prompt_idle: bool,
+    sole_shell: Option<bool>,
+) -> Option<bool> {
+    if leader_pgid != shell_pid as i32 {
         return Some(false);
     }
-    let (sole_shell, _) = inspect_shell_process_group(shell_pid, expected_comm)?;
-    Some(sole_shell)
+    if require_raw_prompt {
+        match raw_line_editor {
+            Some(true) => {}
+            Some(false) => return Some(false),
+            None => return None,
+        }
+    }
+    if (has_prompt_shim || integration_seen) && !prompt_idle {
+        return Some(false);
+    }
+    match sole_shell {
+        Some(true) => Some(true),
+        Some(false) => Some(false),
+        None => {
+            if integration_seen && prompt_idle && raw_line_editor == Some(true) {
+                Some(true)
+            } else {
+                None
+            }
+        }
+    }
+}
+
+impl PromptTracker {
+    fn confirm_idle(&self, control: &Control, live_process_check: bool) -> Option<bool> {
+        if control.exited || control.closing.is_some() {
+            return None;
+        }
+        let shell_pid = control.child.process_id().filter(|p| *p > 1)?;
+        let leader = control
+            .master
+            .process_group_leader()
+            .filter(|pgid| *pgid > 1)?;
+        let raw_line_editor = control.master.get_termios().map(|t| {
+            let mut has_icanon = false;
+            let mut has_echo = false;
+            for (name, _) in t.local_flags.iter_names() {
+                if name == "ICANON" {
+                    has_icanon = true;
+                } else if name == "ECHO" {
+                    has_echo = true;
+                }
+            }
+            !has_icanon && !has_echo
+        });
+        if raw_line_editor == Some(true) && leader == shell_pid as i32 {
+            self.observed_raw_prompt.store(true, Ordering::Relaxed);
+        }
+        let require_raw = self.uses_line_editor || self.observed_raw_prompt.load(Ordering::Relaxed);
+        let integration_seen = self.integration_seen.load(Ordering::Acquire);
+        let prompt_idle = self.prompt_idle.load(Ordering::Acquire);
+        let sole_shell = if live_process_check {
+            match inspect_shell_process_group(shell_pid, self.expected_comm.as_deref()) {
+                Some((sole, _)) => {
+                    self.same_pgrp_busy.store(!sole, Ordering::Relaxed);
+                    Some(sole)
+                }
+                None => None,
+            }
+        } else if self.same_pgrp_busy.load(Ordering::Relaxed) {
+            Some(false)
+        } else if self.expected_comm.is_some() {
+            Some(true)
+        } else {
+            None
+        };
+        evaluate_shell_idle(
+            shell_pid,
+            leader,
+            require_raw,
+            raw_line_editor,
+            self.has_prompt_shim,
+            integration_seen,
+            prompt_idle,
+            sole_shell,
+        )
+    }
 }
 
 impl Terminal {
@@ -491,40 +806,10 @@ impl Terminal {
         {
             info.cwd = Some(cwd.clone());
         }
-        let shell_pid = control
-            .child
-            .process_id()
-            .filter(|p| *p > 1)
-            .map(|p| p as i32);
         info.foreground_busy = if !exited && control.closing.is_none() {
-            match (
-                shell_pid,
-                control
-                    .master
-                    .process_group_leader()
-                    .filter(|pgid| *pgid > 1),
-            ) {
-                (Some(pid), Some(pgid)) if pgid != pid => Some(true),
-                (Some(pid), Some(_)) => {
-                    if live_verify {
-                        match inspect_shell_process_group(
-                            pid as u32,
-                            self.initial_shell_comm.as_deref(),
-                        ) {
-                            Some((sole_shell, _)) => {
-                                self.same_pgrp_busy.store(!sole_shell, Ordering::Relaxed);
-                                Some(!sole_shell)
-                            }
-                            None => None,
-                        }
-                    } else if self.initial_shell_comm.is_some() {
-                        Some(self.same_pgrp_busy.load(Ordering::Relaxed))
-                    } else {
-                        None
-                    }
-                }
-                _ => None,
-            }
+            self.tracker
+                .confirm_idle(&control, live_verify)
+                .map(|idle| !idle)
         } else {
             None
         };
@@ -609,10 +894,9 @@ impl Terminals {
             .unwrap_or(project_root);
         let cwd_string = cwd.to_string_lossy().into_owned();
         let pair = native_pty_system().openpty(dimensions)?;
-        let mut command = CommandBuilder::new_default_prog();
-        command.cwd(cwd);
-        command.env("TERM", "xterm-256color");
-        command.env("COLORTERM", "truecolor");
+        let prompt_nonce = uuid::Uuid::new_v4().simple().to_string();
+        let (command, expected_comm, has_prompt_shim, shim_dir) =
+            prepare_shell_command(&cwd, &prompt_nonce);
         // Duplicates share O_NONBLOCK. Safe descriptor APIs avoid uninterruptible
         // I/O threads when a detached/background job retains the slave PTY.
         let fd = pair.master.as_raw_fd().context("Host 不支持 Unix PTY")?;
@@ -624,17 +908,16 @@ impl Terminals {
             .spawn_command(command)
             .context("无法启动终端 Shell")?;
         drop(pair.slave);
-        let initial_shell_comm = child
-            .process_id()
-            .filter(|p| *p > 1)
-            .and_then(|pid| inspect_shell_process_group(pid, None).map(|(_, comm)| comm))
-            .or_else(|| {
-                std::env::var("SHELL")
-                    .ok()
-                    .map(|s| normalize_shell_comm(&s).to_owned())
-                    .filter(|s| !s.is_empty())
-            });
-        let same_pgrp_busy = Arc::new(AtomicBool::new(false));
+        let tracker = Arc::new(PromptTracker {
+            uses_line_editor: comm_uses_line_editor(expected_comm.as_deref()),
+            expected_comm,
+            has_prompt_shim,
+            observed_raw_prompt: AtomicBool::new(false),
+            integration_seen: AtomicBool::new(false),
+            prompt_idle: AtomicBool::new(false),
+            same_pgrp_busy: AtomicBool::new(false),
+            _shim_dir: shim_dir,
+        });
         let control = Arc::new(Mutex::new(Control {
             master: pair.master,
             child,
@@ -664,8 +947,7 @@ impl Terminals {
                 cwd: Some(cwd_string),
                 foreground_busy: None,
             },
-            initial_shell_comm: initial_shell_comm.clone(),
-            same_pgrp_busy: same_pgrp_busy.clone(),
+            tracker: tracker.clone(),
             live_cwd: live_cwd.clone(),
             control: control.clone(),
             output: output.clone(),
@@ -680,9 +962,12 @@ impl Terminals {
         let read_done = read_stopped.clone();
         let reader_cwd = live_cwd.clone();
         let reader_seq = output_seq.clone();
+        let reader_tracker = tracker.clone();
+        let reader_nonce = prompt_nonce;
         std::thread::spawn(move || {
             let mut buffer = [0; 8192];
             let mut osc_tail = Vec::new();
+            let mut state_tail = Vec::new();
             while !read_stopped.load(Ordering::Relaxed) {
                 match reader.read(&mut buffer) {
                     Ok(0) => break,
@@ -691,6 +976,14 @@ impl Terminals {
                             && let Ok(mut guard) = reader_cwd.lock()
                         {
                             *guard = Some(osc_dir);
+                        }
+                        if let Some(is_idle) =
+                            extract_latte_prompt_state(&mut state_tail, &buffer[..n], &reader_nonce)
+                        {
+                            reader_tracker
+                                .integration_seen
+                                .store(true, Ordering::Release);
+                            reader_tracker.prompt_idle.store(is_idle, Ordering::Release);
                         }
                         reader_seq.fetch_add(1, Ordering::Release);
                         if let Ok(mut output) = output.lock() {
@@ -712,12 +1005,13 @@ impl Terminals {
         });
         let write_stopped = stopped.clone();
         let write_control = control.clone();
-        let write_expected_comm = initial_shell_comm.clone();
+        let write_tracker = tracker.clone();
         std::thread::spawn(move || {
             let mut last_unguarded_line_at: Option<Instant> = None;
             while let Some(input) = receive.blocking_recv() {
                 let deadline = Instant::now() + Duration::from_secs(2);
                 let result = (|| -> Result<(), WriteError> {
+                    let submits_line = input.data.contains(&b'\n') || input.data.contains(&b'\r');
                     if input.only_if_idle {
                         // Allow any just-submitted command line on this PTY to fork/claim foreground first.
                         if let Some(prev_at) = last_unguarded_line_at {
@@ -726,9 +1020,10 @@ impl Terminals {
                                 if write_stopped.load(Ordering::Relaxed) {
                                     return Err(WriteError::Fatal("终端已关闭或输入超时".into()));
                                 }
-                                let idle = write_control.lock().ok().and_then(|c| {
-                                    confirm_control_idle(&c, write_expected_comm.as_deref())
-                                });
+                                let idle = write_control
+                                    .lock()
+                                    .ok()
+                                    .and_then(|c| write_tracker.confirm_idle(&c, true));
                                 if idle != Some(true) {
                                     return Err(WriteError::ForegroundBusy);
                                 }
@@ -740,10 +1035,11 @@ impl Terminals {
                             let c = write_control
                                 .lock()
                                 .map_err(|_| WriteError::Fatal("终端锁异常".into()))?;
-                            if confirm_control_idle(&c, write_expected_comm.as_deref())
-                                != Some(true)
-                            {
+                            if write_tracker.confirm_idle(&c, true) != Some(true) {
                                 return Err(WriteError::ForegroundBusy);
+                            }
+                            if submits_line {
+                                write_tracker.prompt_idle.store(false, Ordering::Release);
                             }
                             match writer.write(remaining) {
                                 Ok(0) => {
@@ -773,6 +1069,9 @@ impl Terminals {
                         return Ok(());
                     }
 
+                    if submits_line {
+                        write_tracker.prompt_idle.store(false, Ordering::Release);
+                    }
                     let mut remaining = input.data.as_slice();
                     while !remaining.is_empty() {
                         if write_stopped.load(Ordering::Relaxed) || Instant::now() >= deadline {
@@ -788,7 +1087,7 @@ impl Terminals {
                             Err(e) => return Err(WriteError::Fatal(e.to_string())),
                         }
                     }
-                    if input.data.contains(&b'\n') || input.data.contains(&b'\r') {
+                    if submits_line {
                         last_unguarded_line_at = Some(Instant::now());
                     }
                     Ok(())
@@ -802,8 +1101,7 @@ impl Terminals {
         });
         let supervisor_cwd = live_cwd;
         let supervisor_seq = output_seq;
-        let supervisor_expected_comm = initial_shell_comm;
-        let supervisor_same_pgrp_busy = same_pgrp_busy;
+        let supervisor_tracker = tracker;
         std::thread::spawn(move || {
             let mut last_probed_seq = 0_u64;
             let mut last_probe_at = Instant::now()
@@ -837,7 +1135,9 @@ impl Terminals {
                                 let seq = supervisor_seq.load(Ordering::Acquire);
                                 let settled_from_busy = was_busy && !now_busy;
                                 was_busy = now_busy;
-                                if (seq != last_probed_seq || settled_from_busy)
+                                let pgrp_busy =
+                                    supervisor_tracker.same_pgrp_busy.load(Ordering::Relaxed);
+                                if (seq != last_probed_seq || settled_from_busy || pgrp_busy)
                                     && last_probe_at.elapsed() >= Duration::from_millis(200)
                                     && !probing.swap(true, Ordering::AcqRel)
                                 {
@@ -863,14 +1163,15 @@ impl Terminals {
                 if let Some(pid) = probe_pid {
                     let target_cwd = supervisor_cwd.clone();
                     let probe_flag = probing.clone();
-                    let exp_comm = supervisor_expected_comm.clone();
-                    let busy_flag = supervisor_same_pgrp_busy.clone();
+                    let probe_tracker = supervisor_tracker.clone();
                     #[cfg(target_os = "linux")]
                     {
                         if let Some((sole_shell, _)) =
-                            inspect_shell_process_group(pid, exp_comm.as_deref())
+                            inspect_shell_process_group(pid, probe_tracker.expected_comm.as_deref())
                         {
-                            busy_flag.store(!sole_shell, Ordering::Relaxed);
+                            probe_tracker
+                                .same_pgrp_busy
+                                .store(!sole_shell, Ordering::Relaxed);
                         }
                         if let Some(dir) = query_process_cwd(pid)
                             && let Ok(mut guard) = target_cwd.lock()
@@ -882,10 +1183,13 @@ impl Terminals {
                     #[cfg(not(target_os = "linux"))]
                     {
                         std::thread::spawn(move || {
-                            if let Some((sole_shell, _)) =
-                                inspect_shell_process_group(pid, exp_comm.as_deref())
-                            {
-                                busy_flag.store(!sole_shell, Ordering::Relaxed);
+                            if let Some((sole_shell, _)) = inspect_shell_process_group(
+                                pid,
+                                probe_tracker.expected_comm.as_deref(),
+                            ) {
+                                probe_tracker
+                                    .same_pgrp_busy
+                                    .store(!sole_shell, Ordering::Relaxed);
                             }
                             if let Some(dir) = query_process_cwd(pid)
                                 && let Ok(mut guard) = target_cwd.lock()
@@ -1067,6 +1371,73 @@ mod tests {
                 Some("zsh")
             ),
             Some((true, "zsh".to_owned()))
+        );
+    }
+
+    #[test]
+    fn idle_evaluator_rejects_canonical_read_and_unsettled_prompt_states() {
+        // Idle interactive shell at PS1 (`!ICANON && !ECHO`, `prompt_idle == true`, `sole_shell == true`).
+        assert_eq!(
+            evaluate_shell_idle(1200, 1200, true, Some(true), true, true, true, Some(true)),
+            Some(true)
+        );
+        // Shell builtin `read x` / `read -s` / `select` (`ICANON == true`, or `read -k`/`-n` with `ECHO == true`):
+        // even though `sole_shell == Some(true)`, `raw_line_editor == Some(false)` marks it busy.
+        assert_eq!(
+            evaluate_shell_idle(
+                1200,
+                1200,
+                true,
+                Some(false),
+                false,
+                false,
+                false,
+                Some(true)
+            ),
+            Some(false)
+        );
+        // `read -e` / `vared` / `PS2` heredoc (`raw_line_editor == Some(true)` and `sole_shell == Some(true)`,
+        // but `prompt_idle == false` since no `PS1` prompt marker arrived after line submission): busy.
+        assert_eq!(
+            evaluate_shell_idle(1200, 1200, true, Some(true), true, true, false, Some(true)),
+            Some(false)
+        );
+        // Sandboxed macOS host where `/bin/ps` is blocked (`sole_shell == None`):
+        // verified per-terminal prompt nonce + raw line editor confirms idle, while `prompt_idle == false` stays busy.
+        assert_eq!(
+            evaluate_shell_idle(1200, 1200, true, Some(true), true, true, true, None),
+            Some(true)
+        );
+        assert_eq!(
+            evaluate_shell_idle(1200, 1200, true, Some(true), true, true, false, None),
+            Some(false)
+        );
+        // Without prompt integration, missing `ps` observation stays unconfirmed (`None`).
+        assert_eq!(
+            evaluate_shell_idle(1200, 1200, true, Some(true), false, false, false, None),
+            None
+        );
+
+        let mut tail = Vec::new();
+        assert_eq!(
+            extract_latte_prompt_state(&mut tail, b"\x1b]777;latte-state;abc123;id", "abc123"),
+            None
+        );
+        assert_eq!(
+            extract_latte_prompt_state(&mut tail, b"le\x07", "abc123"),
+            Some(true)
+        );
+        assert_eq!(
+            extract_latte_prompt_state(&mut tail, b"\x1b]777;latte-state;wrong;busy\x07", "abc123"),
+            None
+        );
+        assert_eq!(
+            extract_latte_prompt_state(
+                &mut tail,
+                b"\x1b]777;latte-state;abc123;busy\x07",
+                "abc123"
+            ),
+            Some(false)
         );
     }
 }
