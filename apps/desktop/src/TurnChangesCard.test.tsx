@@ -58,8 +58,6 @@ it.each([
       },
       { kind: "text", text: "后台分支已启动" },
       { kind: "turn_changes", changes: snapshot },
-      { kind: "state", status: "completed", message: null },
-      { kind: "state", status: "running", message: null },
       { kind: "text", text: "分支返回，继续核对" },
       { kind: "tool", id: "second", name: "Read", input: {} },
       {

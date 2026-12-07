@@ -7,6 +7,7 @@ import type {
   BackgroundTask,
   Event,
   Session,
+  Status,
   Subagent,
   SubagentStatus,
   TurnChanges,
@@ -108,6 +109,7 @@ function collectTurnTools(items: readonly ActivityItem[]): ToolActivity[] {
 
 interface CachedTurnEntry {
   events: Event[];
+  autonomous: boolean;
   receiptSig: string;
   liveTasks: LiveTurnTasks | undefined;
   persistedSubagentSig: string;
@@ -119,6 +121,15 @@ interface CachedTurnEntry {
 }
 
 const settledTurnCache = new WeakMap<Event, CachedTurnEntry>();
+
+function isTerminalTurnStatus(status: Status): boolean {
+  return (
+    status === "completed" ||
+    status === "stopped" ||
+    status === "failed" ||
+    status === "unknown"
+  );
+}
 
 interface TurnBuildContext {
   receipts: ReturnType<typeof queuedInputReceipts>;
@@ -133,6 +144,7 @@ interface TurnBuildContext {
   matchedToolIdsAcrossTurns: Set<string>;
   matchedBgIdsAcrossTurns: Set<string>;
   usedSyntheticKeys: Set<number>;
+  autonomous: boolean;
   isLatestGroup: boolean;
   laterGroupInterrupted: boolean;
 }
@@ -151,6 +163,7 @@ function buildSingleTurn(events: Event[], ctx: TurnBuildContext) {
     matchedToolIdsAcrossTurns,
     matchedBgIdsAcrossTurns,
     usedSyntheticKeys,
+    autonomous,
     isLatestGroup,
     laterGroupInterrupted,
   } = ctx;
@@ -268,7 +281,7 @@ function buildSingleTurn(events: Event[], ctx: TurnBuildContext) {
     item.type === "tool" ||
     item.type === "tools" ||
     item.type === "tool_images";
-  const duration = end && user ? end.at - events[0].at : null;
+  const duration = end && (user || autonomous) ? end.at - events[0].at : null;
   const durationCompact =
     duration != null ? formatCompactDuration(duration) : "";
   const elapsed = stopped
@@ -288,7 +301,7 @@ function buildSingleTurn(events: Event[], ctx: TurnBuildContext) {
   // Plain text has no semantic phase. Keep the whole terminal reply, and
   // retain earlier prose in the explicitly labelled, expandable process.
   const hasFinal =
-    !!user &&
+    (!!user || autonomous) &&
     completed &&
     finalIndex >= 0 &&
     !items.some(
@@ -430,10 +443,47 @@ export function turnTranscript(
           ([key, receipt]) => `${key}\0${receipt.seq}\0${receipt.text}`,
         ).join("\0")
       : "";
-  const groups: Event[][] = [];
+  // Split autonomous follow-up runs (`state("running")` after a settled turn,
+  // such as scheduled cron ticks or post-completion background-task wakeups)
+  // into their own turn groups so they never fold an earlier completed reply
+  // into a collapsed tool-process disclosure.
+  interface TurnGroup {
+    events: Event[];
+    autonomous: boolean;
+    settled: boolean;
+  }
+  const groups: TurnGroup[] = [];
   for (const event of events) {
-    if (event.event.kind === "user" || !groups.length) groups.push([]);
-    groups.at(-1)!.push(event);
+    const current = groups.at(-1);
+    if (event.event.kind === "user" || !current) {
+      groups.push({
+        events: [event],
+        autonomous: false,
+        settled:
+          event.event.kind === "state" &&
+          isTerminalTurnStatus(event.event.status),
+      });
+      continue;
+    }
+    if (
+      current.settled &&
+      event.event.kind === "state" &&
+      event.event.status === "running"
+    ) {
+      groups.push({
+        events: [event],
+        autonomous: true,
+        settled: false,
+      });
+      continue;
+    }
+    current.events.push(event);
+    if (
+      event.event.kind === "state" &&
+      isTerminalTurnStatus(event.event.status)
+    ) {
+      current.settled = true;
+    }
   }
   const bgByToolId = new Map<string, BackgroundTask>();
   const bgByTaskId = new Map<string, BackgroundTask>();
@@ -513,7 +563,7 @@ export function turnTranscript(
   for (let g = groups.length - 1; g >= 0; g--) {
     hasLaterInterrupted[g] = suffixInterrupted;
     if (
-      groups[g].some(
+      groups[g].events.some(
         (e) =>
           (e.event.kind === "state" &&
             (e.event.status === "unknown" || e.event.status === "stopped")) ||
@@ -528,18 +578,19 @@ export function turnTranscript(
     const isLatestGroup = groupIndex === groups.length - 1;
     const isHistorical = !isLatestGroup;
     const laterGroupInterrupted = hasLaterInterrupted[groupIndex];
-    const anchor = group[0];
+    const anchor = group.events[0];
     if (isHistorical && anchor) {
       const cached = settledTurnCache.get(anchor);
       if (
         cached &&
-        cached.events.length === group.length &&
+        cached.autonomous === group.autonomous &&
+        cached.events.length === group.events.length &&
         cached.receiptSig === receiptSig &&
         cached.liveTasks === liveTasks &&
         cached.persistedSubagentSig === persistedSubagentSig &&
         cached.noticeBgSig === noticeBgSig &&
         cached.laterGroupInterrupted === laterGroupInterrupted &&
-        cached.events.every((event, index) => event === group[index])
+        cached.events.every((event, index) => event === group.events[index])
       ) {
         for (const id of cached.matchedToolIds) {
           matchedToolIdsAcrossTurns.add(id);
@@ -554,7 +605,7 @@ export function turnTranscript(
       turn: built,
       matchedToolIds,
       matchedBgIds,
-    } = buildSingleTurn(group, {
+    } = buildSingleTurn(group.events, {
       receipts,
       liveTasks,
       bgByToolId,
@@ -567,6 +618,7 @@ export function turnTranscript(
       matchedToolIdsAcrossTurns,
       matchedBgIdsAcrossTurns,
       usedSyntheticKeys,
+      autonomous: group.autonomous,
       isLatestGroup,
       laterGroupInterrupted,
     });
@@ -578,7 +630,8 @@ export function turnTranscript(
         built.status === "failed")
     ) {
       settledTurnCache.set(anchor, {
-        events: group,
+        events: group.events,
+        autonomous: group.autonomous,
         receiptSig,
         liveTasks,
         persistedSubagentSig,
