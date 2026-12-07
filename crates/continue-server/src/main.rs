@@ -1324,11 +1324,9 @@ async fn execute_decoded_request(
                     if let Ok(mut anchor) = hello_anchor_slot.lock() {
                         *anchor = Some((tokio::time::Instant::now(), std::time::SystemTime::now()));
                     }
-                    if let Some(profile) = timeout_profile {
-                        let resolved = timeouts::adopt_client_profile(profile);
-                        if let Ok(mut guard) = conn_timeout_policy.lock() {
-                            *guard = resolved;
-                        }
+                    let resolved = timeouts::negotiate_connection_policy(timeout_profile);
+                    if let Ok(mut guard) = conn_timeout_policy.lock() {
+                        *guard = resolved;
                     }
                     let discovered_agents = service.agents_list().await;
                     Response::Hello {
@@ -1565,7 +1563,7 @@ async fn connection_tracked(
     let mut lines = FramedRead::new(reader, LinesCodec::new_with_max_length(MAX_FRAME));
     let ready = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let hello_anchor: Arc<HelloAnchorSlot> = Arc::new(Mutex::new(None));
-    let conn_timeout_policy = Arc::new(Mutex::new(timeouts::daemon_policy()));
+    let conn_timeout_policy = Arc::new(Mutex::new(timeouts::host_base_policy()));
     let claims = Arc::new(Mutex::new(upgrade::ConnectionClaims::default()));
     let conn_providers: Arc<Mutex<HashMap<String, continue_protocol::TurnProvider>>> =
         Arc::default();
@@ -7266,5 +7264,89 @@ mod skill_admission_tests {
                 .unwrap(),
             Err(())
         );
+    }
+
+    #[tokio::test]
+    async fn standard_hello_never_inherits_prior_high_latency_connection_timeout_policy() {
+        let root = tempfile::tempdir().unwrap();
+        let service = super::send_admission_tests::service(root.path());
+        let base = timeouts::host_base_policy();
+        let liveness = peer_sessions::CallerLiveness::none();
+
+        // Connection 1 negotiates HighLatency.
+        let ready_1 = std::sync::atomic::AtomicBool::new(false);
+        let anchor_1 = Mutex::new(None);
+        let policy_1 = Mutex::new(timeouts::host_base_policy());
+        let claims_1 = Mutex::new(upgrade::ConnectionClaims::default());
+        execute_decoded_request(
+            &service,
+            &ready_1,
+            &anchor_1,
+            &policy_1,
+            &claims_1,
+            Ok(Request::Hello {
+                version: VERSION,
+                timeout_profile: Some(continue_protocol::TimeoutProfile::HighLatency),
+            }),
+            None,
+            Ok(None),
+            tokio::time::Instant::now(),
+            &liveness,
+            64,
+            false,
+        )
+        .await
+        .unwrap();
+        let high = *policy_1.lock().unwrap();
+        assert!(high.server_heavy > base.server_heavy);
+        assert!(timeouts::daemon_policy().snapshot_max >= high.snapshot_max);
+
+        // Connection 2 connects as Standard (omitting timeout_profile) and must get host_base_policy.
+        let ready_2 = std::sync::atomic::AtomicBool::new(false);
+        let anchor_2 = Mutex::new(None);
+        let policy_2 = Mutex::new(timeouts::host_base_policy());
+        let claims_2 = Mutex::new(upgrade::ConnectionClaims::default());
+        execute_decoded_request(
+            &service,
+            &ready_2,
+            &anchor_2,
+            &policy_2,
+            &claims_2,
+            Ok(Request::Hello {
+                version: VERSION,
+                timeout_profile: None,
+            }),
+            None,
+            Ok(None),
+            tokio::time::Instant::now(),
+            &liveness,
+            32,
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(*policy_2.lock().unwrap(), base);
+
+        // Re-handshaking Connection 1 with omitted timeout_profile also resets to host_base_policy.
+        execute_decoded_request(
+            &service,
+            &ready_1,
+            &anchor_1,
+            &policy_1,
+            &claims_1,
+            Ok(Request::Hello {
+                version: VERSION,
+                timeout_profile: None,
+            }),
+            None,
+            Ok(None),
+            tokio::time::Instant::now(),
+            &liveness,
+            32,
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(*policy_1.lock().unwrap(), base);
     }
 }

@@ -636,11 +636,42 @@ where
     }
 
     let mut ordered: Vec<Option<T>> = (0..total).map(|_| None).collect();
+    let mut first_real_error: Option<anyhow::Error> = None;
+    let mut saw_cancel = false;
     for handle in handles {
-        let batch = handle.await.context("快照扫描线程异常退出")??;
-        for (idx, value) in batch {
-            ordered[idx] = Some(value);
+        match handle.await {
+            Ok(Ok(batch)) => {
+                for (idx, value) in batch {
+                    ordered[idx] = Some(value);
+                }
+            }
+            Ok(Err(error)) => {
+                if error.chain().any(|cause| cause.is::<SnapshotCancelled>()) {
+                    saw_cancel = true;
+                } else if first_real_error.is_none() {
+                    first_real_error = Some(error);
+                }
+            }
+            Err(join_err) => {
+                if first_real_error.is_none() {
+                    first_real_error =
+                        Some(anyhow::Error::from(join_err).context("快照扫描线程异常退出"));
+                }
+            }
         }
+    }
+    if cfg
+        .external_cancel
+        .as_ref()
+        .is_some_and(|c| c.load(Ordering::Acquire))
+    {
+        return Err(SnapshotCancelled.into());
+    }
+    if let Some(error) = first_real_error {
+        return Err(error);
+    }
+    if saw_cancel {
+        return Err(SnapshotCancelled.into());
     }
     ordered
         .into_iter()
@@ -4789,6 +4820,50 @@ mod tests {
         assert!(
             err.chain().any(|cause| cause.is::<SnapshotCancelled>()),
             "expected SnapshotCancelled in error chain, got: {err:#}"
+        );
+    }
+
+    #[tokio::test]
+    async fn parallel_scan_preserves_real_worker_error_over_sibling_cancellation() {
+        // Worker 0 (first in handle collection order) handles idx 0 slowly, while worker 1
+        // immediately errors on idx 1 and sets the shared internal cancel flag. Collecting
+        // handles in spawn order sees worker 0's SnapshotCancelled first, yet run_parallel_scan
+        // must surface worker 1's real I/O error rather than misreporting caller cancellation.
+        let err = run_parallel_scan(
+            4,
+            ParallelScanConfig {
+                workers: 2,
+                stall_timeout: Duration::from_secs(5),
+                total_cap: Duration::from_secs(5),
+                external_cancel: None,
+                label: "test_real_error_priority",
+                timeout_message: "total cap exceeded",
+                stall_message: "stalled without progress",
+            },
+            |idx, _dirs, cancel, _on_progress| {
+                if idx == 1 {
+                    anyhow::bail!("simulated unreadable file permission denied");
+                }
+                let deadline = std::time::Instant::now() + Duration::from_millis(500);
+                while !cancel.load(Ordering::Acquire) && std::time::Instant::now() < deadline {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                if cancel.load(Ordering::Acquire) {
+                    return Err(SnapshotCancelled.into());
+                }
+                Ok(idx)
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            !err.chain().any(|cause| cause.is::<SnapshotCancelled>()),
+            "sibling cancellation must never mask a real worker I/O error: {err:#}"
+        );
+        assert!(
+            err.to_string()
+                .contains("simulated unreadable file permission denied"),
+            "unexpected error: {err:#}"
         );
     }
 }

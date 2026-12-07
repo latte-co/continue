@@ -519,7 +519,33 @@ async fn traex_late_interrupt_error_keeps_stopped_state_and_same_process_for_fol
     let mut client = host.client().await;
     let id = session(&mut client, root.path()).await;
     send(&mut client, &id, "waiting", "wait-interrupt-race").await;
-    until(&mut client, &id, Status::Running).await;
+    // Wait until TraeX has actually started the native turn and emitted WAITING so Cancel
+    // exercises the native late-interrupt-error race rather than pre-launch cancellation.
+    let wait_deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let Response::Events {
+            session, events, ..
+        } = ask(
+            &mut client,
+            Request::Poll {
+                session_id: id.clone(),
+                after: 0.0,
+            },
+        )
+        .await
+        else {
+            panic!()
+        };
+        if session.native_id.is_some()
+            && events
+                .iter()
+                .any(|e| matches!(&e.event, EventKind::Text { text } if text == "WAITING"))
+        {
+            break;
+        }
+        assert!(Instant::now() < wait_deadline);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
     assert!(matches!(
         ask(
             &mut client,
@@ -1319,7 +1345,33 @@ async fn traex_model_change_resumes_large_history_after_stop_without_replaying_i
     let mut client = host.client().await;
     let id = session(&mut client, root.path()).await;
     send(&mut client, &id, "waiting", "wait").await;
-    until(&mut client, &id, Status::Running).await;
+    // Wait until TraeX has actually started the native thread and emitted WAITING so
+    // Cancel exercises native turn interruption and preserves `native_id` for resume.
+    let wait_deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let Response::Events {
+            session, events, ..
+        } = ask(
+            &mut client,
+            Request::Poll {
+                session_id: id.clone(),
+                after: 0.0,
+            },
+        )
+        .await
+        else {
+            panic!()
+        };
+        if session.native_id.is_some()
+            && events
+                .iter()
+                .any(|e| matches!(&e.event, EventKind::Text { text } if text == "WAITING"))
+        {
+            break;
+        }
+        assert!(Instant::now() < wait_deadline);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
     assert!(matches!(
         ask(
             &mut client,

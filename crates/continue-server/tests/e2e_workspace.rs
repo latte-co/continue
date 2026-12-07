@@ -1670,3 +1670,190 @@ async fn snapshot_legacy_oversized_events_advance_cursor_and_leave_other_session
     ));
     wait(&mut client, &other, Status::Completed).await;
 }
+
+#[tokio::test]
+async fn unreadable_workspace_file_completes_turn_with_unavailable_snapshot_instead_of_stopping() {
+    use std::os::unix::fs::PermissionsExt;
+    if nix::unistd::geteuid().is_root() {
+        return;
+    }
+    let host =
+        Host::start_with_environment(&[("CONTINUE_SNAPSHOT_WORKERS", std::ffi::OsStr::new("4"))])
+            .await;
+    let project = tempfile::tempdir().unwrap();
+    for i in 0..8usize {
+        std::fs::write(project.path().join(format!("readable_{i}.txt")), "ok\n").unwrap();
+    }
+    let unreadable = project.path().join("zz_unreadable.txt");
+    std::fs::write(&unreadable, "secret\n").unwrap();
+    std::fs::set_permissions(&unreadable, std::fs::Permissions::from_mode(0o000)).unwrap();
+
+    // Run multiple turns across fresh sessions under 4 parallel workers without sending Cancel:
+    // sibling cancellation inside the snapshot pool must never masquerade as user Stop.
+    let mut client = host.client().await;
+    for attempt in 0..4usize {
+        let id = session(&mut client, project.path()).await;
+        assert!(matches!(
+            send(&mut client, &id, &format!("unreadable-{attempt}"), "hello").await,
+            Response::Accepted { .. }
+        ));
+        let events = wait(&mut client, &id, Status::Completed).await;
+        assert!(
+            !events.iter().any(|e| matches!(
+                e.event,
+                EventKind::State {
+                    status: Status::Stopped,
+                    ..
+                }
+            )),
+            "unreadable file must never trigger Stopped"
+        );
+        let Response::MessageQueue { paused, .. } = ask(
+            &mut client,
+            Request::MessageQueue {
+                session_id: id.clone(),
+            },
+        )
+        .await
+        else {
+            panic!("message queue response")
+        };
+        assert!(!paused, "unreadable snapshot failure must not pause queue");
+        let Response::Session { session: sess } = ask(
+            &mut client,
+            Request::Session {
+                session_id: id.clone(),
+            },
+        )
+        .await
+        else {
+            panic!("session response")
+        };
+        let Response::ChangeSummary { summary } = ask(
+            &mut client,
+            Request::ChangeSummary {
+                project_id: sess.project_id,
+                session_id: Some(id),
+                path: None,
+                offset: None,
+                ack_rev: None,
+            },
+        )
+        .await
+        else {
+            panic!("change summary response")
+        };
+        assert!(
+            summary.unavailable.is_some(),
+            "snapshot error should be recorded as unavailable"
+        );
+    }
+
+    let _ = std::fs::set_permissions(&unreadable, std::fs::Permissions::from_mode(0o600));
+}
+
+#[tokio::test]
+async fn pre_launch_cancel_on_first_turn_allows_second_turn_to_establish_task_baseline() {
+    use std::os::unix::fs::PermissionsExt;
+    let project = tempfile::tempdir().unwrap();
+    let bin_dir = tempfile::tempdir().unwrap();
+    let real_git =
+        String::from_utf8(Command::new("which").arg("git").output().unwrap().stdout).unwrap();
+    let real_git = real_git.trim();
+    let gate_dir = tempfile::tempdir().unwrap();
+    let entered_marker = gate_dir.path().join("entered");
+    let done_marker = gate_dir.path().join("done");
+    let git_wrapper = bin_dir.path().join("git");
+    std::fs::write(
+        &git_wrapper,
+        format!(
+            "#!/bin/sh\nif [ ! -f \"{done}\" ]; then\n  touch \"{entered}\"\n  touch \"{done}\"\n  sleep 2\nfi\nexec \"{real_git}\" \"$@\"\n",
+            done = done_marker.display(),
+            entered = entered_marker.display(),
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&git_wrapper, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let path_env = format!(
+        "{}:{}",
+        bin_dir.path().display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    let host = Host::start_with_environment(&[("PATH", std::ffi::OsStr::new(&path_env))]).await;
+    std::fs::write(project.path().join("task.txt"), "before\n").unwrap();
+
+    let mut client = host.client().await;
+    let id = session(&mut client, project.path()).await;
+
+    // Turn 1: send a prompt and cancel while the pre-launch snapshot inventory is still running.
+    assert!(matches!(
+        send(&mut client, &id, "pre-cancel-turn-1", "task-edit").await,
+        Response::Accepted { .. }
+    ));
+    let marker_deadline = Instant::now() + Duration::from_secs(5);
+    while !entered_marker.exists() {
+        assert!(
+            Instant::now() < marker_deadline,
+            "pre-launch snapshot never entered git inventory"
+        );
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+    assert!(matches!(
+        ask(
+            &mut client,
+            Request::Cancel {
+                session_id: id.clone(),
+            },
+        )
+        .await,
+        Response::Ok
+    ));
+    wait(&mut client, &id, Status::Stopped).await;
+    assert_eq!(
+        std::fs::read_to_string(project.path().join("task.txt")).unwrap(),
+        "before\n",
+        "pre-launch cancel must abort before launching the Agent"
+    );
+
+    // Turn 2: now execute normally; it must establish the session's task-level baseline.
+    assert!(matches!(
+        send(&mut client, &id, "real-turn-2", "task-edit").await,
+        Response::Accepted { .. }
+    ));
+    wait(&mut client, &id, Status::Completed).await;
+
+    let Response::Session { session: sess } = ask(
+        &mut client,
+        Request::Session {
+            session_id: id.clone(),
+        },
+    )
+    .await
+    else {
+        panic!("session response")
+    };
+    let Response::ChangeSummary { summary } = ask(
+        &mut client,
+        Request::ChangeSummary {
+            project_id: sess.project_id,
+            session_id: Some(id),
+            path: None,
+            offset: None,
+            ack_rev: None,
+        },
+    )
+    .await
+    else {
+        panic!("task change summary response")
+    };
+    assert!(
+        summary.unavailable.is_none(),
+        "second turn after pre-launch cancel must establish task baseline, got unavailable: {:?}",
+        summary.unavailable
+    );
+    assert!(
+        summary.entries.iter().any(|e| e.path == "task.txt"),
+        "task summary must include task.txt change from turn 2, got: {:?}",
+        summary.entries
+    );
+}

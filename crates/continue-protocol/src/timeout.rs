@@ -395,6 +395,10 @@ const MIN_SNAPSHOT_STALL_MS: u64 = 2_000;
 const MAX_SNAPSHOT_STALL_MS: u64 = 60_000;
 const MIN_SNAPSHOT_MAX_MS: u64 = 10_000;
 const MAX_SNAPSHOT_MAX_MS: u64 = 300_000;
+const MIN_SNAPSHOT_SYNC_MAX_MS: u64 = 8_000;
+const MAX_SNAPSHOT_SYNC_MAX_MS: u64 = 240_000;
+const MIN_SNAPSHOT_INVENTORY_MS: u64 = 5_000;
+const MAX_SNAPSHOT_INVENTORY_MS: u64 = 180_000;
 
 const MIN_SNAPSHOT_WORKERS: usize = 1;
 const MAX_SNAPSHOT_WORKERS: usize = 8;
@@ -489,25 +493,78 @@ impl TimeoutPolicy {
 
         let mut policy = Self::with_scale(profile, scale);
 
-        if let Some(ms) = parse_u64(&lookup, "CONTINUE_TIMEOUT_FAST_MS") {
-            policy.client_fast =
-                Duration::from_millis(ms.clamp(MIN_CLIENT_FAST_MS, MAX_CLIENT_FAST_MS));
+        if let Some(ms) = parse_duration_ms(
+            &lookup,
+            "CONTINUE_TIMEOUT_FAST_SECS",
+            "CONTINUE_TIMEOUT_FAST_MS",
+        ) {
+            let clamped = ms.clamp(MIN_CLIENT_FAST_MS, MAX_CLIENT_FAST_MS);
+            policy.client_fast = Duration::from_millis(clamped);
+            policy.server_fast =
+                Duration::from_millis((clamped.saturating_mul(6) / 10).clamp(2_000, 45_000));
         }
-        if let Some(ms) = parse_u64(&lookup, "CONTINUE_TIMEOUT_CONTROL_MS") {
-            policy.client_control =
-                Duration::from_millis(ms.clamp(MIN_CLIENT_CONTROL_MS, MAX_CLIENT_CONTROL_MS));
+        if let Some(ms) = parse_duration_ms(
+            &lookup,
+            "CONTINUE_TIMEOUT_CONTROL_SECS",
+            "CONTINUE_TIMEOUT_CONTROL_MS",
+        ) {
+            let clamped = ms.clamp(MIN_CLIENT_CONTROL_MS, MAX_CLIENT_CONTROL_MS);
+            policy.client_control = Duration::from_millis(clamped);
+            policy.server_control =
+                Duration::from_millis((clamped.saturating_mul(22) / 30).clamp(5_000, 150_000));
         }
-        if let Some(ms) = parse_u64(&lookup, "CONTINUE_TIMEOUT_HEAVY_MS") {
-            policy.client_heavy =
-                Duration::from_millis(ms.clamp(MIN_CLIENT_HEAVY_MS, MAX_CLIENT_HEAVY_MS));
+        if let Some(ms) = parse_duration_ms(
+            &lookup,
+            "CONTINUE_TIMEOUT_HEAVY_SECS",
+            "CONTINUE_TIMEOUT_HEAVY_MS",
+        ) {
+            let clamped = ms.clamp(MIN_CLIENT_HEAVY_MS, MAX_CLIENT_HEAVY_MS);
+            policy.client_heavy = Duration::from_millis(clamped);
+            policy.server_heavy =
+                Duration::from_millis((clamped.saturating_mul(3) / 4).clamp(10_000, 260_000));
+            policy.server_git_discover = Duration::from_millis((clamped / 3).clamp(5_000, 120_000));
+            policy.server_skill_worker = Duration::from_millis((clamped / 2).clamp(8_000, 180_000));
+            policy.snapshot_sync_max = Duration::from_millis(
+                (clamped.saturating_mul(2) / 3)
+                    .clamp(MIN_SNAPSHOT_SYNC_MAX_MS, MAX_SNAPSHOT_SYNC_MAX_MS),
+            );
+            policy.snapshot_inventory = Duration::from_millis(
+                (clamped.saturating_mul(5) / 12)
+                    .clamp(MIN_SNAPSHOT_INVENTORY_MS, MAX_SNAPSHOT_INVENTORY_MS),
+            );
         }
-        if let Some(ms) = parse_u64(&lookup, "CONTINUE_SNAPSHOT_STALL_MS") {
+        if let Some(ms) = parse_duration_ms(
+            &lookup,
+            "CONTINUE_SNAPSHOT_STALL_SECS",
+            "CONTINUE_SNAPSHOT_STALL_MS",
+        ) {
             policy.snapshot_stall =
                 Duration::from_millis(ms.clamp(MIN_SNAPSHOT_STALL_MS, MAX_SNAPSHOT_STALL_MS));
         }
-        if let Some(ms) = parse_u64(&lookup, "CONTINUE_SNAPSHOT_MAX_MS") {
+        if let Some(ms) = parse_duration_ms(
+            &lookup,
+            "CONTINUE_SNAPSHOT_MAX_SECS",
+            "CONTINUE_SNAPSHOT_MAX_MS",
+        ) {
             policy.snapshot_max =
                 Duration::from_millis(ms.clamp(MIN_SNAPSHOT_MAX_MS, MAX_SNAPSHOT_MAX_MS));
+        }
+        if let Some(ms) = parse_duration_ms(
+            &lookup,
+            "CONTINUE_SNAPSHOT_SYNC_MAX_SECS",
+            "CONTINUE_SNAPSHOT_SYNC_MAX_MS",
+        ) {
+            policy.snapshot_sync_max =
+                Duration::from_millis(ms.clamp(MIN_SNAPSHOT_SYNC_MAX_MS, MAX_SNAPSHOT_SYNC_MAX_MS));
+        }
+        if let Some(ms) = parse_duration_ms(
+            &lookup,
+            "CONTINUE_SNAPSHOT_INVENTORY_SECS",
+            "CONTINUE_SNAPSHOT_INVENTORY_MS",
+        ) {
+            policy.snapshot_inventory = Duration::from_millis(
+                ms.clamp(MIN_SNAPSHOT_INVENTORY_MS, MAX_SNAPSHOT_INVENTORY_MS),
+            );
         }
         if let Some(workers) = parse_u64(&lookup, "CONTINUE_SNAPSHOT_WORKERS") {
             policy.snapshot_workers =
@@ -679,6 +736,17 @@ fn parse_u64(lookup: &impl Fn(&str) -> Option<String>, key: &str) -> Option<u64>
     lookup(key)?.trim().parse::<u64>().ok().filter(|v| *v > 0)
 }
 
+fn parse_duration_ms(
+    lookup: &impl Fn(&str) -> Option<String>,
+    secs_key: &str,
+    ms_key: &str,
+) -> Option<u64> {
+    if let Some(secs) = parse_u64(lookup, secs_key) {
+        return Some(secs.saturating_mul(1_000));
+    }
+    parse_u64(lookup, ms_key)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -741,6 +809,41 @@ mod tests {
         assert_eq!(std.snapshot_max, Duration::from_secs(60));
         assert!(slow.client_heavy > std.client_heavy);
         assert!(high.client_heavy > slow.client_heavy);
+    }
+
+    #[test]
+    fn documented_secs_env_overrides_all_apply_and_preserve_invariants() {
+        let env: HashMap<&str, &str> = HashMap::from([
+            ("CONTINUE_TIMEOUT_FAST_SECS", "15"),
+            ("CONTINUE_TIMEOUT_CONTROL_SECS", "45"),
+            ("CONTINUE_TIMEOUT_HEAVY_SECS", "120"),
+            ("CONTINUE_SNAPSHOT_STALL_SECS", "12"),
+            ("CONTINUE_SNAPSHOT_MAX_SECS", "150"),
+            ("CONTINUE_SNAPSHOT_SYNC_MAX_SECS", "75"),
+            ("CONTINUE_SNAPSHOT_INVENTORY_SECS", "35"),
+            ("CONTINUE_SNAPSHOT_WORKERS", "3"),
+        ]);
+        let policy = TimeoutPolicy::from_lookup(None, |k| env.get(k).map(|v| (*v).to_owned()));
+        assert_eq!(policy.client_fast, Duration::from_secs(15));
+        assert_eq!(policy.client_control, Duration::from_secs(45));
+        assert_eq!(policy.client_heavy, Duration::from_secs(120));
+        assert_eq!(policy.snapshot_stall, Duration::from_secs(12));
+        assert_eq!(policy.snapshot_max, Duration::from_secs(150));
+        assert_eq!(policy.snapshot_sync_max, Duration::from_secs(75));
+        assert_eq!(policy.snapshot_inventory, Duration::from_secs(35));
+        assert_eq!(policy.snapshot_workers, 3);
+        assert_invariants(&policy);
+
+        // Standalone SYNC_MAX and INVENTORY overrides also work under default Heavy budget.
+        let snapshot_only: HashMap<&str, &str> = HashMap::from([
+            ("CONTINUE_SNAPSHOT_SYNC_MAX_SECS", "30"),
+            ("CONTINUE_SNAPSHOT_INVENTORY_SECS", "18"),
+        ]);
+        let sub =
+            TimeoutPolicy::from_lookup(None, |k| snapshot_only.get(k).map(|v| (*v).to_owned()));
+        assert_eq!(sub.snapshot_sync_max, Duration::from_secs(30));
+        assert_eq!(sub.snapshot_inventory, Duration::from_secs(18));
+        assert_invariants(&sub);
     }
 
     #[test]

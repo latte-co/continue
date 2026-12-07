@@ -307,4 +307,41 @@ fn timeout_policy_profiles_enforce_non_inversion_invariants_and_hello_wire_compa
             "{profile:?}: LongPoll budget must cover client_fast + wait_ms"
         );
     }
+
+    // Verify every `_SECS` environment override documented in DEVELOPMENT.md applies cleanly.
+    let documented_env = std::collections::HashMap::from([
+        ("CONTINUE_TIMEOUT_FAST_SECS", "14"),
+        ("CONTINUE_TIMEOUT_CONTROL_SECS", "42"),
+        ("CONTINUE_TIMEOUT_HEAVY_SECS", "110"),
+        ("CONTINUE_SNAPSHOT_STALL_SECS", "11"),
+        ("CONTINUE_SNAPSHOT_MAX_SECS", "140"),
+        ("CONTINUE_SNAPSHOT_SYNC_MAX_SECS", "70"),
+        ("CONTINUE_SNAPSHOT_INVENTORY_SECS", "32"),
+        ("CONTINUE_SNAPSHOT_WORKERS", "5"),
+    ]);
+    let overridden = TimeoutPolicy::from_lookup(None, |key| {
+        documented_env.get(key).map(|value| (*value).to_owned())
+    });
+    assert_eq!(overridden.client_fast, std::time::Duration::from_secs(14));
+    assert_eq!(
+        overridden.client_control,
+        std::time::Duration::from_secs(42)
+    );
+    assert_eq!(overridden.client_heavy, std::time::Duration::from_secs(110));
+    assert_eq!(
+        overridden.snapshot_stall,
+        std::time::Duration::from_secs(11)
+    );
+    assert_eq!(overridden.snapshot_max, std::time::Duration::from_secs(140));
+    assert_eq!(
+        overridden.snapshot_sync_max,
+        std::time::Duration::from_secs(70)
+    );
+    assert_eq!(
+        overridden.snapshot_inventory,
+        std::time::Duration::from_secs(32)
+    );
+    assert_eq!(overridden.snapshot_workers, 5);
+    assert!(overridden.server_heavy < overridden.client_heavy);
+    assert!(overridden.snapshot_sync_max < overridden.server_heavy);
 }

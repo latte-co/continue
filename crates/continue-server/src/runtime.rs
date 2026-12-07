@@ -2856,19 +2856,22 @@ async fn accept_turn_with_peer_guard(
                 snapshot_cancel.cloned(),
             )
             .await;
+            let explicitly_cancelled =
+                || snapshot_cancel.is_some_and(|c| c.load(Ordering::Acquire));
             let baseline = match captured {
                 Ok(snapshot) => snapshot,
                 Err(error)
-                    if error
-                        .chain()
-                        .any(|cause| cause.is::<crate::snapshot_storage::SnapshotCancelled>()) =>
+                    if explicitly_cancelled()
+                        && error.chain().any(|cause| {
+                            cause.is::<crate::snapshot_storage::SnapshotCancelled>()
+                        }) =>
                 {
                     cancelled_before_launch = true;
                     return Ok(());
                 }
                 Err(error) => crate::task_changes::Snapshot::unavailable(error.to_string()),
             };
-            if snapshot_cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+            if explicitly_cancelled() {
                 cancelled_before_launch = true;
                 return Ok(());
             }
@@ -2944,6 +2947,11 @@ async fn accept_turn_with_peer_guard(
     .await;
     if cancelled_before_launch {
         if let Err(error) = db(database, |s| {
+            s.record_confirmed_not_started(
+                &session.id,
+                &turn.request_id,
+                crate::store::ConfirmedNotStarted::CancelledBeforeLaunch,
+            )?;
             if !s.queue_state(&session.id)?.0 {
                 s.pause_queue(&session.id, Some("当前执行已停止，队列已暂停"))?;
             }

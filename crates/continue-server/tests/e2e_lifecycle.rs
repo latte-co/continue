@@ -779,6 +779,16 @@ async fn cancel_timeout_propagates_stopped_persistence_failure() {
     // Delay native interrupt past 10s so Cancel exercises the Stop-timeout path.
     send(&mut client, &id, "hang-stop-db-fail", "hang").await;
     wait(&mut client, &id, Status::Running).await;
+    // Wait until the native fixture process has actually launched before cancelling so
+    // this test deterministically exercises the 10s Stop-timeout persistence path.
+    let launch_deadline = Instant::now() + Duration::from_secs(10);
+    while !project.path().join("fixture-agent-pid").exists() {
+        assert!(
+            Instant::now() < launch_deadline,
+            "fixture agent did not launch"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
 
     let db = rusqlite::Connection::open(host.directory.path().join("state.sqlite")).unwrap();
     db.execute_batch(

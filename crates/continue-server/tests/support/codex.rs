@@ -408,6 +408,31 @@ async fn codex_steering_stop_failures_and_eof_do_not_replay_input() {
             .any(|e| matches!(&e.event, EventKind::Text { text } if text == "STEER:supplement"))
     );
     send(&mut client, &id, "stop", "wait").await;
+    // Wait until the new turn actually reaches the native Codex process so Cancel
+    // exercises native turn interruption rather than pre-launch snapshot cancellation.
+    let wait_deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let Response::Events { events, .. } = ask(
+            &mut client,
+            Request::Poll {
+                session_id: id.clone(),
+                after: 0.0,
+            },
+        )
+        .await
+        else {
+            panic!()
+        };
+        let waiting_count = events
+            .iter()
+            .filter(|e| matches!(&e.event, EventKind::Text { text } if text == "WAITING"))
+            .count();
+        if waiting_count >= 2 {
+            break;
+        }
+        assert!(Instant::now() < wait_deadline);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
     assert!(matches!(
         ask(
             &mut client,

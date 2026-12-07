@@ -33,17 +33,19 @@ const CHUNK_WIRE: usize = continue_protocol::MAX_FRAME - 768 * 1024;
 const ROW_READ_BYTES: i64 = 2 * 1024 * 1024;
 const PRESENTATION_MARKER: &str = "…（内容过大，已截断）";
 
-/// Exact Command::spawn failures proving that no native process started.
+/// Exact proof that an admitted request never started a native Agent process.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ConfirmedNotStarted {
     Enoent,
     E2big,
+    CancelledBeforeLaunch,
 }
 impl ConfirmedNotStarted {
     fn as_str(self) -> &'static str {
         match self {
             Self::Enoent => "enoent",
             Self::E2big => "e2big",
+            Self::CancelledBeforeLaunch => "cancelled_before_launch",
         }
     }
 }
@@ -3792,14 +3794,22 @@ impl Store {
     pub fn has_possibly_started_request(&self, id: &str) -> Result<bool> {
         Ok(self.db.query_row(
             "SELECT EXISTS(SELECT 1 FROM requests WHERE session_id=?1
-             AND confirmed_not_started IS NOT 'enoent' AND confirmed_not_started IS NOT 'e2big')",
+             AND confirmed_not_started IS NOT 'enoent'
+             AND confirmed_not_started IS NOT 'e2big'
+             AND confirmed_not_started IS NOT 'cancelled_before_launch')",
             [id],
             |row| row.get(0),
         )?)
     }
+    /// True when the session has exactly one request that was not proven unlaunched,
+    /// allowing the first actually-executing turn to establish the task-level baseline
+    /// while keeping legacy sessions (whose historical rows have NULL evidence) conservative.
     pub fn first_request(&self, id: &str) -> Result<bool> {
         Ok(self.db.query_row(
-            "SELECT COUNT(*) FROM requests WHERE session_id=?1",
+            "SELECT COUNT(*) FROM requests WHERE session_id=?1
+             AND confirmed_not_started IS NOT 'enoent'
+             AND confirmed_not_started IS NOT 'e2big'
+             AND confirmed_not_started IS NOT 'cancelled_before_launch'",
             [id],
             |r| r.get::<_, u32>(0),
         )? == 1)
@@ -4822,7 +4832,7 @@ mod tests {
         assert!(!store.has_possibly_started_request(&session.id).unwrap());
         assert!(store.has_admitted_request(&session.id).unwrap());
         drop(store);
-        let store = super::Store::open(&path).unwrap();
+        let mut store = super::Store::open(&path).unwrap();
         assert!(!store.has_possibly_started_request(&session.id).unwrap());
         assert!(
             store
@@ -4853,6 +4863,38 @@ mod tests {
             )
             .unwrap();
         assert!(!store.has_possibly_started_request(&session.id).unwrap());
+
+        // Pre-launch cancellation also proves no Agent started and lets the next turn
+        // become `first_request` to establish the session's task-level baseline.
+        let fresh = store
+            .create_session(session.project_id.clone(), "claude".into())
+            .unwrap();
+        store
+            .begin(&fresh.id, "turn-1", "first", None, None, None, None)
+            .unwrap();
+        assert!(store.first_request(&fresh.id).unwrap());
+        store
+            .record_confirmed_not_started(
+                &fresh.id,
+                "turn-1",
+                super::ConfirmedNotStarted::CancelledBeforeLaunch,
+            )
+            .unwrap();
+        store
+            .state(&fresh.id, super::Status::Stopped, None)
+            .unwrap();
+        assert!(!store.has_possibly_started_request(&fresh.id).unwrap());
+        store
+            .begin(&fresh.id, "turn-2", "second", None, None, None, None)
+            .unwrap();
+        assert!(store.first_request(&fresh.id).unwrap());
+        store
+            .state(&fresh.id, super::Status::Completed, None)
+            .unwrap();
+        store
+            .begin(&fresh.id, "turn-3", "third", None, None, None, None)
+            .unwrap();
+        assert!(!store.first_request(&fresh.id).unwrap());
     }
     #[test]
     fn admission_returns_source_user_sequence_without_replaying_duplicates() {
