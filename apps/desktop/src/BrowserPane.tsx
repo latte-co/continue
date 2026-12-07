@@ -59,10 +59,10 @@ function promptInvalidatedByNavigation(
   if (prompt.committedScope !== "about:blank") {
     return nextScope !== prompt.committedScope;
   }
-  return Boolean(
-    prompt.scope &&
-    prompt.scope !== "about:blank" &&
-    nextScope !== prompt.scope,
+  return (
+    !prompt.scope ||
+    prompt.scope === "about:blank" ||
+    nextScope !== prompt.scope
   );
 }
 

@@ -1355,8 +1355,9 @@ internal/active/filesystem/network-share protocols (`javascript:`, `data:`, `blo
 schemes (such as `lark://`, `feishu://`, `wemeet://`, `zoommtg://`, `vscode://`, or
 `mailto:`) triggered via top-level/subframe navigation or `window.open` record their
 exact requesting frame origin (`WKNavigationAction.sourceFrame` and per-frame HTTP
-redirect hops on macOS, without querying uncommitted child surfaces) alongside the
-top-level committed page fence synchronously at navigation time,
+redirect hops on macOS, failing closed to generic page attribution without guessing a
+domain whenever frame origin cannot be verified, and never querying uncommitted child
+surfaces) alongside the top-level committed page fence synchronously at navigation time,
 cancel the in-WebView navigation—preserving the current page's live DOM, cookies and
 OAuth/SSO callback channels—and require an explicit per-attempt user confirmation dialog
 keyed to a single-use, 120-second, origin-fenced token (`browser_open_external_app` /

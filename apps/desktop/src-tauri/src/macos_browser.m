@@ -326,7 +326,7 @@ static BOOL isServerRedirectNavigationAction(WKNavigationAction *action) {
     }
     CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
     [self pruneExpiredCapturesAt:now];
-    if (self.captures.count >= 16) {
+    if (self.captures.count >= 128) {
         [self.captures removeObjectAtIndex:0];
     }
     LatteCapturedExternalSource *entry = [LatteCapturedExternalSource new];

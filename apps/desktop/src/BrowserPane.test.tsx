@@ -1184,3 +1184,44 @@ it("keeps cross-origin iframe prompts open across same-origin top-level updates 
     token: "dddddddd-dddd-4ddd-8ddd-dddddddddddd",
   });
 });
+
+it("renders generic attribution when request source is unverified and closes on uncommitted page navigation", async () => {
+  render(<BrowserPane {...props} tab={{ ...props.tab, url: "" }} />);
+  await waitFor(() =>
+    expect(mocks.invoke).toHaveBeenCalledWith(
+      "browser_create",
+      expect.anything(),
+    ),
+  );
+  const id = mocks.invoke.mock.calls.find(
+    ([cmd]) => cmd === "browser_create",
+  )![1].id as string;
+
+  await act(async () =>
+    mocks.events.get("browser-external-app")?.({
+      payload: {
+        id,
+        token: "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee",
+        url: "lark://passport/sso?ticket=unverified",
+        scheme: "lark",
+        appName: "飞书",
+        site: null,
+        scope: "about:blank",
+      },
+    }),
+  );
+  expect(
+    await screen.findByText("此网页 请求打开外部应用“飞书”。"),
+  ).toBeTruthy();
+
+  await act(async () =>
+    mocks.events.get("browser-location")?.({
+      payload: { id, url: "https://other.example/landing", record: true },
+    }),
+  );
+  await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+  expect(mocks.invoke).toHaveBeenCalledWith("browser_dismiss_external_app", {
+    id,
+    token: "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee",
+  });
+});

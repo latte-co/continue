@@ -447,20 +447,23 @@ struct CapturedSource {
     reservation: u64,
     request_scope: String,
     site: Option<String>,
+    frame_verified: bool,
     triggered_at_us: u64,
 }
 
 #[cfg(any(target_os = "macos", test))]
-fn apply_native_source_override(
-    fallback_scope: String,
-    fallback_site: Option<String>,
+fn resolve_native_source(
+    source_found: bool,
     native_scope: Option<&str>,
 ) -> (String, Option<String>) {
+    if !source_found {
+        return ("about:blank".into(), None);
+    }
     let Some(raw) = native_scope
         .map(str::trim)
         .filter(|value| !value.is_empty())
     else {
-        return (fallback_scope, fallback_site);
+        return ("about:blank".into(), None);
     };
     if raw == "about:blank" {
         return ("about:blank".into(), None);
@@ -470,7 +473,7 @@ fn apply_native_source_override(
     {
         return (scope, site_host(&parsed));
     }
-    (fallback_scope, fallback_site)
+    ("about:blank".into(), None)
 }
 
 #[derive(Clone, Serialize)]
@@ -547,7 +550,9 @@ impl ExternalAppStore {
             Some(ExternalSlot::Pending(grant)) => match &grant.committed_fence {
                 Some(fence) => new_scope.as_deref() != Some(fence.as_str()),
                 None => {
-                    if new_scope.as_deref() == Some(grant.request_scope.as_str()) {
+                    if grant.request_scope != "about:blank"
+                        && new_scope.as_deref() == Some(grant.request_scope.as_str())
+                    {
                         grant.committed_fence = new_scope;
                         false
                     } else {
@@ -562,7 +567,9 @@ impl ExternalAppStore {
             }) => match committed_fence {
                 Some(fence) => new_scope.as_deref() != Some(fence.as_str()),
                 None => {
-                    if new_scope.as_deref() == Some(request_scope.as_str()) {
+                    if request_scope != "about:blank"
+                        && new_scope.as_deref() == Some(request_scope.as_str())
+                    {
                         *committed_fence = new_scope;
                         false
                     } else {
@@ -617,6 +624,7 @@ impl ExternalAppStore {
         };
         let request_scope = page_scope(&source_url)?;
         let site = site_host(&source_url);
+        let frame_verified = tab.committed_url.is_none();
         let committed_fence = tab.committed_url.as_ref().and_then(page_scope);
         self.next_reservation = self.next_reservation.wrapping_add(1).max(1);
         let reservation = self.next_reservation;
@@ -637,6 +645,7 @@ impl ExternalAppStore {
             reservation,
             request_scope,
             site,
+            frame_verified,
             triggered_at_us,
         })
     }
@@ -783,21 +792,20 @@ async fn prepare_external_app(
             .map(str::trim)
             .filter(|value| !value.is_empty())
             .map(str::to_owned);
-        let (resolved_scope, resolved_site) = if result
-            .get("sourceFound")
-            .and_then(serde_json::Value::as_bool)
-            == Some(true)
-        {
-            apply_native_source_override(
-                captured.request_scope,
-                captured.site,
-                result
-                    .get("sourceScope")
-                    .and_then(serde_json::Value::as_str),
-            )
-        } else {
-            (captured.request_scope, captured.site)
-        };
+        let _ = (
+            &captured.request_scope,
+            &captured.site,
+            captured.frame_verified,
+        );
+        let (resolved_scope, resolved_site) = resolve_native_source(
+            result
+                .get("sourceFound")
+                .and_then(serde_json::Value::as_bool)
+                == Some(true),
+            result
+                .get("sourceScope")
+                .and_then(serde_json::Value::as_str),
+        );
         (
             app_name,
             Some(ResolvedExternalApp {
@@ -817,7 +825,12 @@ async fn prepare_external_app(
     ) = {
         let _ = &browser;
         let _ = captured.triggered_at_us;
-        (None, None, captured.request_scope, captured.site)
+        let (resolved_scope, resolved_site) = if captured.frame_verified {
+            (captured.request_scope, captured.site)
+        } else {
+            ("about:blank".into(), None)
+        };
+        (None, None, resolved_scope, resolved_site)
     };
 
     app.get_webview(name)?;
@@ -1384,35 +1397,41 @@ mod tests {
     }
 
     #[test]
-    fn external_app_store_preserves_cross_origin_iframe_attribution_behind_main_frame_fence() {
+    fn external_app_store_preserves_cross_origin_iframe_attribution_and_fails_closed_when_unverified()
+     {
         assert_eq!(
-            apply_native_source_override(
-                "https://console.example.com".into(),
-                Some("console.example.com".into()),
-                Some("https://Passport.Feishu.cn:443"),
-            ),
+            resolve_native_source(true, Some("https://Passport.Feishu.cn:443")),
             (
                 "https://passport.feishu.cn".into(),
                 Some("passport.feishu.cn".into()),
             )
         );
         assert_eq!(
-            apply_native_source_override(
-                "https://console.example.com".into(),
-                Some("console.example.com".into()),
-                Some("http://localhost:8443"),
-            ),
+            resolve_native_source(true, Some("http://localhost:8443")),
             (
                 "http://localhost:8443".into(),
                 Some("localhost:8443".into()),
             )
         );
         assert_eq!(
-            apply_native_source_override(
-                "https://console.example.com".into(),
-                Some("console.example.com".into()),
-                Some("about:blank"),
-            ),
+            resolve_native_source(true, Some("about:blank")),
+            ("about:blank".into(), None)
+        );
+        // Unverified or malformed native sources must never fall back to a guessed tab domain.
+        assert_eq!(
+            resolve_native_source(false, Some("https://passport.feishu.cn")),
+            ("about:blank".into(), None)
+        );
+        assert_eq!(
+            resolve_native_source(false, None),
+            ("about:blank".into(), None)
+        );
+        assert_eq!(
+            resolve_native_source(true, None),
+            ("about:blank".into(), None)
+        );
+        assert_eq!(
+            resolve_native_source(true, Some("javascript:alert(1)")),
             ("about:blank".into(), None)
         );
 
@@ -1469,5 +1488,31 @@ mod tests {
         ));
         assert!(store.note_page_load(tab, &iframe_top_nav));
         assert!(store.consume(tab, "token-iframe-2", now).is_err());
+
+        // An unverified grant on an uncommitted tab invalidates as soon as any page commits.
+        let uncommitted_tab = "browser-44444444-4444-4444-8444-444444444444";
+        store.init_tab(uncommitted_tab, &host_page, now);
+        let uncommitted_captured = store
+            .begin_resolve(uncommitted_tab, false, now)
+            .expect("uncommitted resolve");
+        assert!(uncommitted_captured.frame_verified);
+        assert!(store.finish_resolve(
+            uncommitted_tab,
+            uncommitted_captured.reservation,
+            ExternalAppGrant {
+                token: "token-unverified".into(),
+                request_scope: "about:blank".into(),
+                committed_fence: None,
+                target_url: tauri::Url::parse("lark://client/op/open?ticket=unverified").unwrap(),
+                target_app: None,
+                expires_at: now + EXTERNAL_APP_GRANT_TTL,
+            },
+        ));
+        assert!(store.note_page_load(uncommitted_tab, &host_page));
+        assert!(
+            store
+                .consume(uncommitted_tab, "token-unverified", now)
+                .is_err()
+        );
     }
 }
