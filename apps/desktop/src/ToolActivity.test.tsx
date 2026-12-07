@@ -787,6 +787,33 @@ describe("ToolRow and ToolGroup semantic presentation", () => {
     ).toBeNull();
   });
 
+  it("keeps a collapsed standalone pending ToolRow static and animates >_ only when expanded", () => {
+    const singleRunningBash: ToolActivity = {
+      key: 299,
+      type: "tool",
+      name: "Bash",
+      input: { command: "cargo test --workspace" },
+      status: "pending",
+    };
+    const { container } = render(<ToolRow tool={singleRunningBash} />);
+    const details = container.querySelector(
+      "details.activity-row",
+    ) as HTMLDetailsElement;
+    const icon = () =>
+      container.querySelector(".activity-row > summary svg.ui-terminal-prompt");
+
+    expect(icon()).not.toBeNull();
+    expect(icon()?.getAttribute("data-animated")).toBeNull();
+
+    details.open = true;
+    fireEvent(details, new Event("toggle"));
+    expect(icon()?.getAttribute("data-animated")).toBe("true");
+
+    details.open = false;
+    fireEvent(details, new Event("toggle"));
+    expect(icon()?.getAttribute("data-animated")).toBeNull();
+  });
+
   it("renders net confirmed DiffStat on settled ToolGroup headers while excluding unconfirmed edits", () => {
     const confirmedEdit: ToolActivity = {
       key: 301,

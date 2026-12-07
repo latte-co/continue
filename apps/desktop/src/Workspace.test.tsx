@@ -224,9 +224,11 @@ it("keeps a single unified subagents tab while switching children in place, togg
   view.rerender(<Workspace {...props} subagents={live} />);
   expect(screen.getByText("updated alpha result")).toBeTruthy();
 
-  const listToggle = screen.getByRole("button", { name: "列表" });
+  const listToggle = screen.getByRole("button", { name: "子智能体列表" });
+  expect(listToggle.dataset.active).toBe("true");
   expect(listToggle.getAttribute("aria-expanded")).toBe("true");
   fireEvent.click(listToggle);
+  expect(listToggle.dataset.active).toBeUndefined();
   expect(listToggle.getAttribute("aria-expanded")).toBe("false");
   expect(
     screen.queryByRole("complementary", { name: "子智能体列表" }),

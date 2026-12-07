@@ -27,10 +27,10 @@ import { subagentExecutionStatus } from "./executionStatus";
 import { useStatusIssues } from "./statusNotices";
 import { useTaskDisclosure } from "./useTaskDisclosure";
 import {
-  Button,
   CardList,
   EmptyState,
   FloatingPill,
+  IconButton,
   NoticeBanner,
   StatusSignal,
   Subbar,
@@ -320,22 +320,27 @@ export function SubagentsPanel({
   const [wideRailOpen, setWideRailOpen] = useState(true);
   const [narrowDrawerOpen, setNarrowDrawerOpen] = useState(false);
 
+  const panelScope = JSON.stringify([hostId, sessionId]);
   const [selectionState, setSelectionState] = useState<{
+    scope: string;
     propTaskId: string | undefined;
-    chosenTaskId: string | undefined;
-  }>(() => ({ propTaskId: taskId, chosenTaskId: taskId }));
+    pinnedTaskId: string | undefined;
+  }>(() => ({
+    scope: panelScope,
+    propTaskId: taskId,
+    pinnedTaskId: taskId,
+  }));
 
-  if (selectionState.propTaskId !== taskId) {
-    setSelectionState({ propTaskId: taskId, chosenTaskId: taskId });
+  let effectivePinnedId = selectionState.pinnedTaskId;
+  if (
+    selectionState.scope !== panelScope ||
+    selectionState.propTaskId !== taskId
+  ) {
+    effectivePinnedId = taskId;
   }
 
-  const preferredTaskId =
-    selectionState.propTaskId !== taskId
-      ? taskId
-      : (selectionState.chosenTaskId ?? taskId);
-
-  const explicitSelected = preferredTaskId
-    ? state.tasks.find((task) => task.id === preferredTaskId)
+  const explicitSelected = effectivePinnedId
+    ? state.tasks.find((task) => task.id === effectivePinnedId)
     : undefined;
   const defaultSelected =
     state.tasks.find(
@@ -343,6 +348,19 @@ export function SubagentsPanel({
     ) ?? state.tasks[0];
   const selected = explicitSelected ?? defaultSelected;
   const selectedTaskId = selected?.id;
+  const nextPinnedId = selected ? selected.id : effectivePinnedId;
+
+  if (
+    selectionState.scope !== panelScope ||
+    selectionState.propTaskId !== taskId ||
+    selectionState.pinnedTaskId !== nextPinnedId
+  ) {
+    setSelectionState({
+      scope: panelScope,
+      propTaskId: taskId,
+      pinnedTaskId: nextPinnedId,
+    });
+  }
 
   useLayoutEffect(() => {
     const el = workspaceRef.current;
@@ -413,6 +431,12 @@ export function SubagentsPanel({
   });
   const previousRoot = useRef<HTMLDivElement | null>(null);
   const wasActive = useRef(false);
+  const appliedScroll = useRef<{
+    root: HTMLDivElement | null;
+    scope: string;
+    settled: boolean;
+  }>({ root: null, scope: "", settled: false });
+  const programmaticScrollTop = useRef<number | null>(null);
   const [away, setAway] = useState(!(savedPosition?.follow ?? true));
 
   useLayoutEffect(() => {
@@ -438,15 +462,57 @@ export function SubagentsPanel({
     const el = root.current;
     if (!active) {
       wasActive.current = false;
+      appliedScroll.current = { root: null, scope: "", settled: false };
+      programmaticScrollTop.current = null;
       return;
     }
     if (!selected || !el) return;
-    if (position.current.follow) el.scrollTop = el.scrollHeight;
-    else if (previousRoot.current !== el || !wasActive.current)
+    const scopeChanged =
+      previousRoot.current !== el ||
+      !wasActive.current ||
+      appliedScroll.current.root !== el ||
+      appliedScroll.current.scope !== readingScope;
+    const contentReady =
+      !sessionId || !transcript.loading || transcript.events.length > 0;
+
+    let frame = 0;
+    if (position.current.follow) {
+      el.scrollTop = el.scrollHeight;
+      programmaticScrollTop.current = el.scrollTop;
+      frame = requestAnimationFrame(() => {
+        programmaticScrollTop.current = null;
+      });
+      appliedScroll.current = {
+        root: el,
+        scope: readingScope,
+        settled: contentReady,
+      };
+    } else if (scopeChanged || !appliedScroll.current.settled) {
       el.scrollTop = position.current.top;
+      programmaticScrollTop.current = el.scrollTop;
+      frame = requestAnimationFrame(() => {
+        programmaticScrollTop.current = null;
+      });
+      appliedScroll.current = {
+        root: el,
+        scope: readingScope,
+        settled: contentReady,
+      };
+    }
     wasActive.current = true;
     previousRoot.current = el;
-  }, [transcript.events, selected?.id, active, selected?.status, readingScope]);
+    return () => {
+      if (frame) cancelAnimationFrame(frame);
+    };
+  }, [
+    transcript.events,
+    transcript.loading,
+    selected?.id,
+    active,
+    selected?.status,
+    sessionId,
+    readingScope,
+  ]);
 
   const [inlineRefError, setInlineRefError] = useState("");
   const messageActions = useSessionMessageActions({
@@ -544,6 +610,7 @@ export function SubagentsPanel({
           </span>
           {(roleLabel || hasDuration) && (
             <span className="subagents-subbar-meta">
+              <span aria-hidden="true">·</span>
               {roleLabel && (
                 <span className="subagents-subbar-role" title={roleLabel}>
                   {roleLabel}
@@ -563,19 +630,19 @@ export function SubagentsPanel({
           >
             {selectedIndex + 1}/{state.tasks.length}
           </span>
-          <Button
-            variant="subtle"
-            size="xs"
+          <IconButton
+            size="sm"
             className="subagents-list-toggle"
-            data-active={listVisible ? "true" : undefined}
-            leading={<List size={12.5} aria-hidden="true" />}
+            label="子智能体列表"
+            title={listVisible ? "收起子智能体列表" : "展开子智能体列表"}
+            active={listVisible}
+            aria-pressed={listVisible}
             aria-expanded={listVisible}
             aria-controls={railId}
-            title={listVisible ? "收起子智能体列表" : "展开子智能体列表"}
             onClick={toggleList}
           >
-            列表
-          </Button>
+            <List size={15} aria-hidden="true" />
+          </IconButton>
         </div>
       </Subbar>
       <div className="subagents-body">
@@ -591,6 +658,13 @@ export function SubagentsPanel({
                 onScroll={(e) => {
                   const el = e.currentTarget;
                   if (!active || !el.clientHeight) return;
+                  if (!appliedScroll.current.settled) return;
+                  if (
+                    programmaticScrollTop.current !== null &&
+                    Math.abs(el.scrollTop - programmaticScrollTop.current) <= 1
+                  ) {
+                    return;
+                  }
                   const follow =
                     el.scrollHeight - el.clientHeight - el.scrollTop < 90;
                   position.current = {
@@ -702,8 +776,9 @@ export function SubagentsPanel({
             active={active && listVisible}
             onSelect={(task) => {
               setSelectionState({
+                scope: panelScope,
                 propTaskId: taskId,
-                chosenTaskId: task.id,
+                pinnedTaskId: task.id,
               });
               if (isNarrow) setNarrowDrawerOpen(false);
               onOpen?.(task);

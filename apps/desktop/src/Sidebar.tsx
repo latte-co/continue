@@ -20,7 +20,7 @@ import {
   PinOff,
   ArchiveRestore,
 } from "lucide-react";
-import { StatusSignal } from "./ui";
+import { IconButton, StatusSignal } from "./ui";
 import { BrandLogo } from "./BrandLogo";
 import { WorkingStatus } from "./WorkingStatus";
 import { SessionHoverCard, ProjectHoverCard } from "./SidebarHoverCard";
@@ -693,9 +693,10 @@ export function Sidebar({
       >
         {row}
         <div className="session-row-actions">
-          <button
-            className="icon-button"
-            aria-label={`${s.title} 的更多操作`}
+          <IconButton
+            size="sm"
+            active={menuOpen}
+            label={`${s.title} 的更多操作`}
             title="更多操作"
             aria-haspopup="menu"
             aria-expanded={menuOpen}
@@ -706,10 +707,10 @@ export function Sidebar({
             }}
           >
             <MoreHorizontal size={14} />
-          </button>
-          <button
-            className="icon-button"
-            aria-label={`${s.pinned_at === null ? "置顶" : "取消置顶"} ${s.title}`}
+          </IconButton>
+          <IconButton
+            size="sm"
+            label={`${s.pinned_at === null ? "置顶" : "取消置顶"} ${s.title}`}
             title={s.pinned_at === null ? "置顶" : "取消置顶"}
             disabled={!!actionBusy || s.archived}
             onClick={() =>
@@ -721,10 +722,10 @@ export function Sidebar({
             }
           >
             {s.pinned_at === null ? <Pin size={14} /> : <PinOff size={14} />}
-          </button>
-          <button
-            className="icon-button"
-            aria-label={`${s.archived ? "取消归档" : "归档"} ${s.title}`}
+          </IconButton>
+          <IconButton
+            size="sm"
+            label={`${s.archived ? "取消归档" : "归档"} ${s.title}`}
             title={
               mainActive
                 ? "请先停止任务，再归档"
@@ -744,7 +745,7 @@ export function Sidebar({
             }
           >
             {s.archived ? <ArchiveRestore size={14} /> : <Archive size={14} />}
-          </button>
+          </IconButton>
         </div>
       </div>
     );
@@ -760,17 +761,18 @@ export function Sidebar({
     >
       <div className="window-drag" data-tauri-drag-region>
         {statusCenter}
-        <button
-          className="panel-toggle icon-button"
+        <IconButton
+          size="sm"
+          className="panel-toggle"
           data-sidebar-toggle
           title={preview?.visible ? "固定侧栏" : "收起侧栏"}
-          aria-label={preview?.visible ? "固定侧栏" : "收起侧栏"}
+          label={preview?.visible ? "固定侧栏" : "收起侧栏"}
           aria-expanded={true}
           aria-controls="project-sidebar"
           onClick={preview?.visible ? preview.pin : state.toggleSidebar}
         >
-          <PanelLeft size={16} />
-        </button>
+          <PanelLeft size={15.5} />
+        </IconButton>
       </div>
       <div className="brand">
         <BrandLogo
@@ -819,16 +821,17 @@ export function Sidebar({
         )}
         <div className="section-heading">
           {sectionToggle("projects", "项目")}
-          <button
+          <IconButton
+            size="sm"
+            label="添加项目"
             title="添加项目"
-            className="icon-button"
             onClick={(event) => {
               event.currentTarget.focus();
               openProject();
             }}
           >
             <Plus size={15} />
-          </button>
+          </IconButton>
         </div>
         <div
           id="sidebar-projects"
@@ -1033,9 +1036,13 @@ export function Sidebar({
                     </button>
                   </ProjectHoverCard>
                   <div className="project-row-actions">
-                    <button
-                      className="icon-button"
-                      aria-label={`${p.name} 的更多操作`}
+                    <IconButton
+                      size="sm"
+                      active={
+                        context?.project.id === p.id &&
+                        context.project.hostId === p.hostId
+                      }
+                      label={`${p.name} 的更多操作`}
                       title="更多操作"
                       aria-haspopup="menu"
                       aria-expanded={
@@ -1049,10 +1056,11 @@ export function Sidebar({
                       }}
                     >
                       <MoreHorizontal size={14} />
-                    </button>
-                    <button
-                      className="project-new-task icon-button"
-                      aria-label={`在 ${p.name} 中新建任务`}
+                    </IconButton>
+                    <IconButton
+                      size="sm"
+                      className="project-new-task"
+                      label={`在 ${p.name} 中新建任务`}
                       title={`在 ${p.name} 中新建任务`}
                       onClick={() => {
                         setExpandedProjects((old) => ({
@@ -1065,7 +1073,7 @@ export function Sidebar({
                       }}
                     >
                       <SquarePen size={14} />
-                    </button>
+                    </IconButton>
                   </div>
                 </div>
                 <div id={`sessions-${key}`} hidden={!expanded}>

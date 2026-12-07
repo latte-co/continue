@@ -27,10 +27,16 @@ struct CachedProviderView {
     view: ProviderView,
 }
 
-static PROVIDER_CACHE: OnceLock<Mutex<Option<CachedProviderView>>> = OnceLock::new();
+#[derive(Default)]
+struct ProviderCacheState {
+    generation: u64,
+    entry: Option<CachedProviderView>,
+}
 
-fn provider_cache() -> &'static Mutex<Option<CachedProviderView>> {
-    PROVIDER_CACHE.get_or_init(|| Mutex::new(None))
+static PROVIDER_CACHE: OnceLock<Mutex<ProviderCacheState>> = OnceLock::new();
+
+fn provider_cache() -> &'static Mutex<ProviderCacheState> {
+    PROVIDER_CACHE.get_or_init(|| Mutex::new(ProviderCacheState::default()))
 }
 
 /// Fingerprints `providers.json` exclusively so sibling activity in `config/`
@@ -67,32 +73,67 @@ fn compute_providers_stamp(directory: &Path) -> ProvidersFileStamp {
 }
 
 pub fn invalidate_cache() {
-    if let Ok(mut guard) = provider_cache().lock() {
-        *guard = None;
+    if let Ok(mut state) = provider_cache().lock() {
+        state.generation = state.generation.wrapping_add(1);
+        state.entry = None;
     }
 }
 
 fn read_cached_view(directory: &Path) -> anyhow::Result<ProviderView> {
+    read_cached_view_inner(directory, || {})
+}
+
+fn read_cached_view_inner(
+    directory: &Path,
+    after_unlock: impl FnOnce(),
+) -> anyhow::Result<ProviderView> {
     let before_stamp = compute_providers_stamp(directory);
-    if before_stamp.exists
-        && let Ok(guard) = provider_cache().lock()
-        && let Some(cached) = guard.as_ref()
-        && cached.directory == directory
-        && cached.stamp == before_stamp
-    {
-        return Ok(cached.view.clone());
+    let observed_generation = if let Ok(state) = provider_cache().lock() {
+        if before_stamp.exists
+            && let Some(cached) = state.entry.as_ref()
+            && cached.directory == directory
+            && cached.stamp == before_stamp
+        {
+            return Ok(cached.view.clone());
+        }
+        state.generation
+    } else {
+        0
+    };
+
+    // Never hold the in-memory cache mutex across disk `flock` acquisition.
+    // Capture `locked_stamp` while `ProviderStore` still holds `providers.lock`
+    // so `view` can never be paired with a newer writer's `providers.json` stamp,
+    // then immediately convert to `ProviderView` to drop `providers.lock`.
+    let (locked_stamp, view) = {
+        let store = ProviderStore::open(directory, None)?;
+        let stamp = compute_providers_stamp(directory);
+        (stamp, store.into_view())
+    };
+    after_unlock();
+
+    let current_stamp = compute_providers_stamp(directory);
+    if let Ok(mut state) = provider_cache().lock() {
+        if state.generation != observed_generation {
+            if current_stamp.exists
+                && let Some(cached) = state.entry.as_ref()
+                && cached.directory == directory
+                && cached.stamp == current_stamp
+            {
+                return Ok(cached.view.clone());
+            }
+        } else if locked_stamp.exists && current_stamp == locked_stamp {
+            state.entry = Some(CachedProviderView {
+                directory: directory.to_path_buf(),
+                stamp: locked_stamp,
+                view: view.clone(),
+            });
+            return Ok(view);
+        }
     }
-    // Never hold the in-memory cache mutex across disk `flock` acquisition, and
-    // convert `ProviderStore` into `ProviderView` immediately so `providers.lock`
-    // is never retained inside `PROVIDER_CACHE`.
-    let view = ProviderView::open(directory, None)?;
-    let after_stamp = compute_providers_stamp(directory);
-    if let Ok(mut guard) = provider_cache().lock() {
-        *guard = Some(CachedProviderView {
-            directory: directory.to_path_buf(),
-            stamp: after_stamp,
-            view: view.clone(),
-        });
+
+    if current_stamp != locked_stamp {
+        return ProviderView::open(directory, None);
     }
     Ok(view)
 }
@@ -145,8 +186,9 @@ async fn with_store_in_dir<T: Send + 'static>(
                 // the exclusive OS lock, then let `store` drop and release `providers.lock`.
                 let stamp = compute_providers_stamp(&directory);
                 let view = store.view();
-                if let Ok(mut guard) = provider_cache().lock() {
-                    *guard = Some(CachedProviderView {
+                if let Ok(mut state) = provider_cache().lock() {
+                    state.generation = state.generation.wrapping_add(1);
+                    state.entry = Some(CachedProviderView {
                         directory,
                         stamp,
                         view,
@@ -374,6 +416,101 @@ mod tests {
                 .await
                 .unwrap();
         assert!(matches!(after_external, TurnProvider::Cli));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn concurrent_write_after_reader_unlock_never_stamps_stale_snapshot_as_latest() {
+        invalidate_cache();
+        let dir =
+            std::env::temp_dir().join(format!("lw-provider-cache-race-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let (id_a, id_b) = {
+            let mut store = ProviderStore::open(&dir, None).unwrap();
+            let Response::Providers { providers, .. } =
+                store.save(sample_draft("Provider A")).unwrap()
+            else {
+                unreachable!()
+            };
+            let id_a = providers[0].id.clone();
+            let Response::Providers { providers, .. } =
+                store.save(sample_draft("Provider B")).unwrap()
+            else {
+                unreachable!()
+            };
+            let id_b = providers
+                .iter()
+                .find(|item| item.name == "Provider B")
+                .unwrap()
+                .id
+                .clone();
+            store.bind("local", "claude", Some(id_a.clone())).unwrap();
+            (id_a, id_b)
+        };
+
+        // Case 1: In-process writer switches A -> B right after slow reader drops `providers.lock`
+        // and before slow reader updates `PROVIDER_CACHE`.
+        invalidate_cache();
+        let in_flight = read_cached_view_inner(&dir, || {
+            let mut store = ProviderStore::open(&dir, None).unwrap();
+            store.bind("local", "claude", Some(id_b.clone())).unwrap();
+            let stamp = compute_providers_stamp(&dir);
+            let view = store.view();
+            let mut state = provider_cache().lock().unwrap();
+            state.generation = state.generation.wrapping_add(1);
+            state.entry = Some(CachedProviderView {
+                directory: dir.clone(),
+                stamp,
+                view,
+            });
+        })
+        .unwrap();
+        match in_flight.launch_for_host("local", "claude").unwrap() {
+            TurnProvider::Snapshot(snap) => assert_eq!(snap.provider.id, id_b),
+            other => panic!(
+                "expected Provider B snapshot on racing read, got {:?}",
+                std::mem::discriminant(&other)
+            ),
+        }
+        let subsequent = read_cached_view(&dir).unwrap();
+        match subsequent.launch_for_host("local", "claude").unwrap() {
+            TurnProvider::Snapshot(snap) => assert_eq!(snap.provider.id, id_b),
+            other => panic!(
+                "expected cached Provider B snapshot, got {:?}",
+                std::mem::discriminant(&other)
+            ),
+        }
+
+        // Case 2: Cross-process external writer switches B -> A right after slow reader
+        // drops `providers.lock` (disk stamp changes without bumping in-memory generation).
+        invalidate_cache();
+        let external_race = read_cached_view_inner(&dir, || {
+            let mut external = ProviderStore::open(&dir, None).unwrap();
+            external
+                .bind("local", "claude", Some(id_a.clone()))
+                .unwrap();
+        })
+        .unwrap();
+        match external_race.launch_for_host("local", "claude").unwrap() {
+            TurnProvider::Snapshot(snap) => assert_eq!(snap.provider.id, id_a),
+            other => panic!(
+                "expected Provider A snapshot after external write, got {:?}",
+                std::mem::discriminant(&other)
+            ),
+        }
+        let after_external_race = read_cached_view(&dir).unwrap();
+        match after_external_race
+            .launch_for_host("local", "claude")
+            .unwrap()
+        {
+            TurnProvider::Snapshot(snap) => assert_eq!(snap.provider.id, id_a),
+            other => panic!(
+                "expected fresh Provider A snapshot on subsequent read, got {:?}",
+                std::mem::discriminant(&other)
+            ),
+        }
+        assert_ne!(id_a, id_b);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

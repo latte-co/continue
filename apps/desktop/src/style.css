@@ -422,7 +422,7 @@ button svg {
   stroke-width: 1.85;
   flex-shrink: 0;
 }
-.section-heading .icon-button svg {
+.section-heading :is(.icon-button, .ui-icon-btn) svg {
   width: 15px;
   height: 15px;
   stroke-width: 1.8;
@@ -466,7 +466,7 @@ button.recent-notice {
   min-width: var(--icon-hit-size);
   min-height: var(--icon-hit-size);
   padding: 6px;
-  border-radius: var(--radius-control);
+  border-radius: 6px;
   color: var(--color-text-muted);
   justify-content: center;
 }
@@ -568,7 +568,7 @@ button.recent-notice {
   width: 28px;
   height: 28px;
   min-height: 28px;
-  padding: 5px;
+  padding: 0;
 }
 .project-row-actions svg,
 .session-row-actions svg {
@@ -910,10 +910,6 @@ button.recent-notice {
 }
 .topbar-slash {
   color: var(--color-text-faint, var(--color-text-muted));
-}
-.is-active {
-  color: var(--color-brand);
-  background: var(--color-hover);
 }
 .conversation {
   position: relative;
@@ -1378,6 +1374,10 @@ button.recent-notice {
 }
 .composer-task-trigger-bot[data-animated="true"] {
   animation: composer-task-bot-breathe 2.6s ease-in-out infinite;
+}
+[data-ambient-motion="off"] .composer-task-trigger-bot[data-animated="true"] {
+  animation: none !important;
+  opacity: 0.88;
 }
 @keyframes composer-task-bot-breathe {
   0%,
@@ -4762,6 +4762,16 @@ button.user-inline-reference:focus-visible {
 .working[data-animated="true"] .working-dots i:nth-child(3) {
   animation-delay: 420ms;
 }
+[data-ambient-motion="off"] .working[data-animated="true"] .working-dots i {
+  animation: none !important;
+  opacity: 0.78;
+}
+@media (prefers-reduced-motion: reduce) {
+  .working[data-animated="true"] .working-dots i {
+    animation: none !important;
+    opacity: 0.78;
+  }
+}
 .working-label {
   color: var(--color-text-secondary);
 }
@@ -4961,10 +4971,10 @@ button.user-inline-reference:focus-visible {
   display: flex;
   align-items: center;
   flex-shrink: 0;
-  height: var(--titlebar-height);
+  height: var(--subbar-height);
   gap: var(--space-2);
-  padding: 0 var(--space-3);
-  border-bottom: 1px solid var(--line);
+  padding: 0 var(--space-2) 0 var(--space-3);
+  border-bottom: 1px solid var(--color-border-subtle);
   color: var(--color-text-secondary);
   font-size: var(--text-sm);
 }
@@ -5009,10 +5019,6 @@ button.user-inline-reference:focus-visible {
   align-items: center;
   flex-shrink: 0;
   gap: var(--space-1);
-}
-.workspace-file-actions button[aria-pressed="true"]:not(:disabled) {
-  background: var(--color-selected);
-  color: var(--color-text);
 }
 .workspace-files-body {
   display: flex;
@@ -5165,7 +5171,7 @@ button.user-inline-reference:focus-visible {
   max-width: 180px;
   padding: 0 8px;
   border: 0;
-  border-radius: var(--radius-control);
+  border-radius: 6px;
   background: transparent;
   color: var(--color-text-secondary);
   font-family: var(--font-ui);
@@ -5178,9 +5184,12 @@ button.user-inline-reference:focus-visible {
     background var(--duration-fast) ease,
     color var(--duration-fast) ease;
 }
-.terminal-dir-trigger:hover:not(:disabled),
-.terminal-dir-trigger.is-active {
+.terminal-dir-trigger:hover:not(:disabled) {
   background: var(--color-hover);
+  color: var(--color-text);
+}
+.terminal-dir-trigger[data-active="true"]:not(:disabled) {
+  background: var(--color-selected);
   color: var(--color-text);
 }
 .terminal-dir-trigger:focus-visible {
@@ -5204,7 +5213,7 @@ button.user-inline-reference:focus-visible {
   color: var(--color-text-faint);
   transition: transform var(--duration-fast) ease;
 }
-.terminal-dir-trigger.is-active .terminal-dir-trigger-chevron {
+.terminal-dir-trigger[data-active="true"] .terminal-dir-trigger-chevron {
   transform: rotate(180deg);
 }
 .terminal-dir-popover {
@@ -5541,6 +5550,7 @@ button.user-inline-reference:focus-visible {
 }
 .status-center-trigger {
   position: relative;
+  overflow: visible;
 }
 .status-center-count {
   position: absolute;
@@ -7114,13 +7124,12 @@ button.danger-soft:not(:disabled):hover {
   max-width: 360px;
 }
 .subagents-subbar {
-  padding: 0 var(--space-3);
-  background: color-mix(in srgb, var(--color-canvas) 92%, var(--color-shell));
+  padding: 0 var(--space-2) 0 var(--space-3);
 }
 .subagents-subbar-current {
   display: flex;
   align-items: center;
-  gap: var(--space-2);
+  gap: 7px;
   flex: 1;
   min-width: 0;
 }
@@ -7144,12 +7153,9 @@ button.danger-soft:not(:disabled):hover {
 .subagents-subbar-meta {
   display: inline-flex;
   align-items: center;
-  gap: 4px;
+  gap: 5px;
   flex-shrink: 0;
   max-width: 44%;
-  padding: 1px 6px;
-  border-radius: var(--radius-sm);
-  background: var(--color-well);
   color: var(--color-text-muted);
   font-size: var(--text-xs);
   font-variant-numeric: tabular-nums;
@@ -7164,21 +7170,15 @@ button.danger-soft:not(:disabled):hover {
 .subagents-subbar-actions {
   display: inline-flex;
   align-items: center;
-  gap: var(--space-2);
+  gap: var(--space-1);
   flex-shrink: 0;
 }
 .subagents-subbar-index {
-  font-family: var(--font-code);
+  margin-right: 4px;
   font-size: var(--text-xs);
   font-variant-numeric: tabular-nums;
   color: var(--color-text-muted);
   user-select: none;
-}
-.subagents-list-toggle[data-active="true"]:not(:disabled) {
-  color: var(--color-primary);
-  background: color-mix(in srgb, var(--color-primary) 12%, var(--color-well));
-  box-shadow: inset 0 0 0 1px
-    color-mix(in srgb, var(--color-primary) 28%, var(--color-border));
 }
 .subagents-body {
   position: relative;
@@ -7522,7 +7522,7 @@ button.danger-soft:not(:disabled):hover {
   font-size: var(--text-xs);
   font-weight: 400;
 }
-.task-info-section > h2 > .icon-button {
+.task-info-section > h2 > :is(.icon-button, .ui-icon-btn) {
   flex-shrink: 0;
 }
 .task-info-section[data-collapsed="true"] > h2 {
@@ -8069,9 +8069,11 @@ button.task-info-row:not(:disabled):hover,
   display: flex;
   flex-wrap: wrap;
   align-items: center;
+  height: auto;
+  min-height: var(--subbar-height);
   gap: var(--space-2);
-  padding: var(--space-2);
-  border-bottom: 1px solid var(--color-border);
+  padding: 3px var(--space-2) 3px var(--space-3);
+  border-bottom: 1px solid var(--color-border-subtle);
   flex-shrink: 0;
 }
 .git-review-toolbar .select-trigger {
@@ -8131,10 +8133,6 @@ button.task-info-row:not(:disabled):hover,
   display: flex;
   gap: var(--space-1);
   margin-left: auto;
-}
-.git-review-actions button[aria-pressed="true"] {
-  background: var(--color-selected);
-  color: var(--color-text);
 }
 .git-review-body {
   display: flex;

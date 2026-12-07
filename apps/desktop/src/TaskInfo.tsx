@@ -43,6 +43,7 @@ import type { SubagentsState } from "./useSubagents";
 import { openSubagent, openWorkspaceResource } from "./workspaceState";
 import { usePollingSnapshot } from "./usePollingSnapshot";
 import { useStatusIssues } from "./statusNotices";
+import { IconButton } from "./ui";
 import { useTaskDisclosure } from "./useTaskDisclosure";
 
 function Section({
@@ -344,9 +345,9 @@ export function TaskInfo({
   );
   const recordedEmpty = historyLoading ? "正在读取…" : "暂无记录";
   const refreshButton = (
-    <button
-      className="icon-button"
-      aria-label="刷新任务摘要"
+    <IconButton
+      size="sm"
+      label="刷新任务摘要"
       title="刷新任务摘要"
       disabled={!connected || current.loading || !project}
       onClick={() => {
@@ -354,8 +355,8 @@ export function TaskInfo({
         subagents.reload?.();
       }}
     >
-      <RefreshCw size={16} />
-    </button>
+      <RefreshCw size={15} />
+    </IconButton>
   );
   return (
     <div className="task-info">

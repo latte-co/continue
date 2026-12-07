@@ -146,7 +146,7 @@ import {
 | `--radius-island` | `12px` | `StageIsland`, `.sidebar-preview`, `Composer`, user message bubble |
 | `--radius-card` / `--radius-track` | `10px` | `Card`, `CardList`, `DataTable`, `EmptyState`, `ApprovalCard`, `Popover`, `.composer-menu`, `Segmented` track |
 | `--radius-control` | `8px` | **All** buttons, icon buttons, inputs, `SearchInput`, `Select`, `NoticeBanner`, `NavRow`, `MenuRow`, `FloatingPill`, `.activity-well`, workspace tabs, segmented thumbs |
-| `--radius-badge` | `5px` | `<Kbd>`, `<Badge>`, inline `<code>`, `.composer-link-pill`, `.annotation-marker`, `.annotation-index`, tool status tags |
+| `--radius-badge` | `5px` | `<Kbd>`, `<Badge>`, inline `<code>`, `.composer-link-pill`, `.annotation-marker`, tool status tags |
 | `--radius-pill` | `999px` | Reserved strictly for `Switch` tracks, status dots, and circular swatches |
 
 Do not introduce arbitrary intermediate radii (`3px`, `18px`, `20px`, `24px`, or
@@ -189,6 +189,16 @@ the subpixel:
     - `subtle`: Default secondary keycap (`--color-btn-bg` + `--color-border`) for
       `取消`, `编辑` (clean label without redundant trailing `>` chevrons), `拒绝`, and
       `跳过`.
+    - `ghost` (`IconButton` default across `Topbar`, `Workspace` tab header, `Subbar`,
+      `Sidebar`, `BrowserPane`, and `TaskInfo`): `28×28` (`size="sm"`, `6px` radius)
+      borderless chrome control — transparent at rest, `--color-hover` on hover, and
+      flat borderless neutral fill (`background: var(--color-selected)`,
+      `border-color: transparent`, `color: var(--color-text)`, `box-shadow: none`,
+      never brand-blue icon tint) whenever toggled on or holding an open popover/menu.
+      Across workspace `Subbar`s (`子智能体` `List`, `文件` `Folders`, `变更` `PanelRight`,
+      `浏览器` `MoreHorizontal`), transient actions (`刷新`) precede stateful view toggles
+      (`源码/预览`, `自动换行`, `并排差异`) and the right-rail/menu toggle anchors in the
+      far-right `8px` slot directly aligned beneath the workspace header's `PanelRight`.
     - `danger` & `intent="danger"`: Calibrated crimson keycap (`--color-danger-surface`,
       `--color-danger-border`, `--color-danger-text`) for destructive confirmations
       (`确认移除`, `确认删除`, `卸载`). Row-level delete icons use `variant="ghost"
@@ -418,14 +428,19 @@ To keep every page visually calm, dense, and cohesive:
       active coding sessions, and paused immediately when `settingsOpen`,
       `document.hidden`, `preparingHistory`, or `prefers-reduced-motion: reduce`
       is active).
-    - **Task Lifecycle & Focus Motion** (pure GPU-composited CSS, all gated on
-      `data-ambient-motion="on"` and disabled under `prefers-reduced-motion`):
-      - **Single-Heartbeat Bottom Budget**: While following at the bottom (`!away`),
-        `<WorkingStatus>` (`•••` in `--color-primary`, calm static label without
-        text shimmer) owns the sole turn heartbeat; `.composer-running-stream`
-        activates softly along `.composer`'s top edge **only** when scrolled upward
-        away from the live tail (`away === true`), where `<WorkingStatus>` is off-
-        screen.
+    - **Task Lifecycle, Status Signal & Focus Motion** (pure GPU-composited CSS,
+      globally gated on `:root[data-ambient-motion="on"]` — so turning off
+      `界面动效` freezes welcome stages, `.composer-running-stream`, completion
+      glints, `<WorkingStatus>` `•••`, `<StatusSignal>` `•••` / `>_`, and task
+      dock icon breathing into crisp static glyphs — and also disabled under
+      `prefers-reduced-motion`):
+      - **Single-Heartbeat Bottom Budget**: While `<WorkingStatus>` (`•••` in
+        `--color-primary`, calm static label without text shimmer) is visible in
+        the `.conversation-scroll` viewport, it owns the sole turn heartbeat;
+        `.composer-running-stream` activates softly along `.composer`'s top edge
+        **only** when `<WorkingStatus>` is outside the scroll viewport (measured
+        directly via viewport bounds / `IntersectionObserver`, never decoupled
+        scroll-distance thresholds).
       - Pending approval and question cards (`.approval-card` / `.question-card`)
         use a calm, unclipped static `inset 0 0 0 1px` `--color-primary`-tinted
         border (`color-mix(in srgb, var(--color-primary) 34%, var(--color-border))`)
@@ -530,11 +545,12 @@ To keep every page visually calm, dense, and cohesive:
     expanded, `.turn-process-content` separates process logs from the final reply
     below with a `1px` `--color-border-subtle` bottom hairline.
 - **Unified `>_` Terminal Prompt Execution Icon (`TerminalPromptIcon`)**:
-  - Collapsed Level-1 `<ToolGroup>` headers render a static `14px`
-    `<TerminalPromptIcon />` so they do not compete with `<WorkingStatus>` right
-    below them; expanded Level-2 pending `<ToolRow>` items render
-    `<TerminalPromptIcon animated />` (`2.4s` softly breathing cursor) in place of
-    a spinning loader ring.
+  - Collapsed Level-1 `<ToolGroup>` headers and collapsed standalone Level-1
+    `<ToolRow>` rows render a static `14px` `<TerminalPromptIcon />` so they do
+    not compete with `<WorkingStatus>` right below them; expanded standalone
+    `<ToolRow>` items and expanded Level-2 pending `<ToolRow>` items inside a
+    `<ToolGroup>` render `<TerminalPromptIcon animated />` (`1.8s` 2-beat wave)
+    in place of a spinning loader ring.
   - Once completed, `Bash`, `Monitor`, and subagent (`Task` / `Agent` / `Subagent`)
     rows and groups settle into the static `>_` `<TerminalPromptIcon />`.
 - **Live Background Task & Async Subagent Stream Projection (`TurnTranscript.tsx`)**:

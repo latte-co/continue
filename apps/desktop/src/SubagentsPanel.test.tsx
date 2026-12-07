@@ -425,7 +425,7 @@ it("renders a calm full-pane empty state without subbar or split rail when zero 
     />,
   );
   expect(screen.getByText("当前对话尚未启动子智能体")).toBeTruthy();
-  expect(screen.queryByRole("button", { name: "列表" })).toBeNull();
+  expect(screen.queryByRole("button", { name: "子智能体列表" })).toBeNull();
   expect(
     screen.queryByRole("complementary", { name: "子智能体列表" }),
   ).toBeNull();
@@ -441,13 +441,16 @@ it("renders a calm full-pane empty state without subbar or split rail when zero 
     />,
   );
   expect(screen.getByText("1/1")).toBeTruthy();
-  const listToggle = screen.getByRole("button", { name: "列表" });
+  const listToggle = screen.getByRole("button", { name: "子智能体列表" });
+  expect(listToggle.classList.contains("ui-icon-btn--ghost")).toBe(true);
+  expect(listToggle.dataset.active).toBe("true");
   expect(listToggle.getAttribute("aria-expanded")).toBe("true");
   expect(
     screen.getByRole("complementary", { name: "子智能体列表" }),
   ).toBeTruthy();
 
   fireEvent.click(listToggle);
+  expect(listToggle.dataset.active).toBeUndefined();
   expect(listToggle.getAttribute("aria-expanded")).toBe("false");
   expect(
     screen.queryByRole("complementary", { name: "子智能体列表" }),
@@ -479,7 +482,7 @@ it("collapses the task rail into a slide-over drawer below 560px and closes on s
     ) as HTMLDivElement;
     expect(workspace.dataset.layout).toBe("narrow");
 
-    const listToggle = screen.getByRole("button", { name: "列表" });
+    const listToggle = screen.getByRole("button", { name: "子智能体列表" });
     expect(listToggle.getAttribute("aria-expanded")).toBe("false");
     expect(
       screen.queryByRole("complementary", { name: "子智能体列表" }),
@@ -505,4 +508,92 @@ it("collapses the task rail into a slide-over drawer below 560px and closes on s
   } finally {
     widthSpy.mockRestore();
   }
+});
+
+it("pins the subagent currently being read across list polling updates even when it settles or newer running subagents arrive", () => {
+  const initialState = {
+    tasks: [
+      { ...task("reader-focus", "running"), summary: "focus output" },
+      task("older-done", "completed"),
+    ],
+    loading: false,
+    error: "",
+    truncated: false,
+  };
+  const view = render(<SubagentsPanel state={initialState} />);
+  expect(document.querySelector(".subagents-subbar-title")?.textContent).toBe(
+    "reader-focus",
+  );
+
+  // Next poll: `reader-focus` completes AND a new `fresh-runner` appears at index 0 as `running`.
+  // The user's active reading target must remain `reader-focus` rather than jumping to `fresh-runner`.
+  view.rerender(
+    <SubagentsPanel
+      state={{
+        ...initialState,
+        tasks: [
+          task("fresh-runner", "running"),
+          {
+            ...task("reader-focus", "completed"),
+            summary: "settled focus output",
+          },
+          task("older-done", "completed"),
+        ],
+      }}
+    />,
+  );
+  expect(document.querySelector(".subagents-subbar-title")?.textContent).toBe(
+    "reader-focus",
+  );
+  expect(screen.getByText("settled focus output")).toBeTruthy();
+  expect(screen.getByText("2/3")).toBeTruthy();
+});
+
+it("restores each subagent's scroll offset when manually switching between subagents in place", async () => {
+  const state = {
+    tasks: [task("alpha-child", "running"), task("beta-child", "running")],
+    loading: false,
+    error: "",
+    truncated: false,
+  };
+  render(
+    <SubagentsPanel
+      state={state}
+      hostId="local"
+      sessionId="s-inplace-scroll"
+      active
+    />,
+  );
+  await act(async () => {});
+
+  const scroll = document.querySelector(
+    ".subagent-conversation .conversation-scroll",
+  ) as HTMLDivElement;
+  Object.defineProperties(scroll, {
+    clientHeight: { value: 300, configurable: true },
+    scrollHeight: { value: 1500, configurable: true },
+    scrollTop: { value: 240, writable: true, configurable: true },
+  });
+
+  // 1. User scrolls alpha-child to top=240 (away from tail)
+  fireEvent.scroll(scroll);
+  expect(screen.getByRole("button", { name: "回到最新" })).toBeTruthy();
+
+  // 2. User switches in-place to beta-child (follows tail -> scrollTop becomes 1500 on the shared DOM node)
+  fireEvent.click(screen.getByRole("button", { name: /beta-child/ }));
+  await act(async () => {});
+  expect(document.querySelector(".subagents-subbar-title")?.textContent).toBe(
+    "beta-child",
+  );
+  expect(scroll.scrollTop).toBe(1500);
+  expect(screen.queryByRole("button", { name: "回到最新" })).toBeNull();
+
+  // 3. User manually switches back to alpha-child -> shared DOM node must restore scrollTop=240!
+  fireEvent.click(screen.getByRole("button", { name: /alpha-child/ }));
+  await act(async () => {});
+  expect(document.querySelector(".subagents-subbar-title")?.textContent).toBe(
+    "alpha-child",
+  );
+  expect(scroll.scrollTop).toBe(240);
+  expect(screen.getByRole("button", { name: "回到最新" })).toBeTruthy();
 });
