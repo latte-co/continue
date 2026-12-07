@@ -1625,3 +1625,155 @@ it("does not resurrect an archived background session when a stale sessions RPC 
     ).toBeTruthy();
   });
 });
+
+it("commits each background project reconcile before releasing its tracker so archiving project A while project B fetches never resurrects A", async () => {
+  localStorage.setItem(
+    "latte-work.project-expansion.v1",
+    JSON.stringify({
+      [projectOrderKey({ hostId: "local", id: "p-bg-a" })]: true,
+      [projectOrderKey({ hostId: "local", id: "p-bg-b" })]: true,
+    }),
+  );
+  const bgA1: Session = {
+    ...session("completed"),
+    id: "bg-a-1",
+    project_id: "p-bg-a",
+    title: "Project A Archived Target",
+  };
+  const bgA2: Session = {
+    ...session("completed"),
+    id: "bg-a-2",
+    project_id: "p-bg-a",
+    title: "Project A Live",
+  };
+  const bgB1: Session = {
+    ...session("completed"),
+    id: "bg-b-1",
+    project_id: "p-bg-b",
+    title: "Project B Live",
+  };
+
+  let bgBCalls = 0;
+  let resolveSecondBgB:
+    ((r: { kind: "sessions"; sessions: Session[] }) => void) | undefined;
+
+  mocks.request.mockImplementation(
+    (_host, req: { method: string; project_id?: string }) => {
+      if (req.method === "sessions" && req.project_id === "p-bg-a") {
+        return Promise.resolve({ kind: "sessions", sessions: [bgA1, bgA2] });
+      }
+      if (req.method === "sessions" && req.project_id === "p-bg-b") {
+        bgBCalls += 1;
+        if (bgBCalls === 2) {
+          return new Promise((resolve) => {
+            resolveSecondBgB = resolve;
+          });
+        }
+        return Promise.resolve({ kind: "sessions", sessions: [bgB1] });
+      }
+      if (req.method === "recent_sessions") {
+        return Promise.resolve({
+          kind: "recent_sessions",
+          sessions: [],
+          next: null,
+        });
+      }
+      return Promise.resolve({ kind: "sessions", sessions: [] });
+    },
+  );
+
+  const base: Workbench = {
+    ...state([session("completed")]),
+    projects: [
+      { hostId: "local", id: "p", name: "Active Project", path: "/active" },
+      { hostId: "local", id: "p-bg-a", name: "Bg Project A", path: "/bg-a" },
+      { hostId: "local", id: "p-bg-b", name: "Bg Project B", path: "/bg-b" },
+    ],
+    supportsIncrementalSync: () => true,
+  };
+  render(<Sidebar state={base} />);
+
+  await waitFor(() => {
+    expect(
+      screen.getByRole("button", { name: "Project A Archived Target" }),
+    ).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Project B Live" })).toBeTruthy();
+  });
+
+  // Trigger a 200-item reset snapshot so both p-bg-a and p-bg-b reconcile.
+  const twoHundredUpserts = Array.from(
+    { length: SESSION_STATES_RESET_LIMIT },
+    (_, idx) => ({
+      session: {
+        ...session("completed"),
+        id: `other-${idx}`,
+        project_id: "p-other",
+        title: `Other ${idx}`,
+      },
+      updated_at: 200 - idx,
+      last_event_seq: 1,
+    }),
+  );
+  await act(async () => {
+    window.dispatchEvent(
+      new CustomEvent(HOST_SESSION_STATES_EVENT, {
+        detail: {
+          hostId: "local",
+          frame: {
+            kind: "session_states",
+            server_id: "srv-two-bg",
+            state_seq: 20,
+            runtime_seq: 1,
+            reset: true,
+            patches: [],
+            upserts: twoHundredUpserts,
+          },
+        },
+      }),
+    );
+  });
+
+  // Wait until p-bg-a's reconcile has finished and p-bg-b's second fetch is pending.
+  await waitFor(() => {
+    expect(resolveSecondBgB).toBeDefined();
+  });
+
+  // Archive bgA1 while p-bg-b's reconcile RPC is still pending.
+  await act(async () => {
+    window.dispatchEvent(
+      new CustomEvent(HOST_SESSION_STATES_EVENT, {
+        detail: {
+          hostId: "local",
+          frame: {
+            kind: "session_states",
+            server_id: "srv-two-bg",
+            state_seq: 21,
+            runtime_seq: 1,
+            reset: false,
+            patches: [],
+            upserts: [
+              {
+                session: { ...bgA1, archived: true },
+                updated_at: 21,
+                last_event_seq: 1,
+              },
+            ],
+          },
+        },
+      }),
+    );
+  });
+  expect(
+    screen.queryByRole("button", { name: "Project A Archived Target" }),
+  ).toBeNull();
+
+  // Now resolve p-bg-b's reconcile RPC; bgA1 MUST stay hidden.
+  await act(async () => {
+    resolveSecondBgB?.({ kind: "sessions", sessions: [bgB1] });
+  });
+  expect(
+    screen.queryByRole("button", { name: "Project A Archived Target" }),
+  ).toBeNull();
+  expect(screen.getByRole("button", { name: "Project A Live" })).toBeTruthy();
+  expect(screen.getByRole("button", { name: "Project B Live" })).toBeTruthy();
+});

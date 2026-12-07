@@ -107,12 +107,11 @@ function collectTurnTools(items: readonly ActivityItem[]): ToolActivity[] {
 }
 
 interface CachedTurnEntry {
-  length: number;
-  lastEvent: Event;
-  receiptCount: number;
+  events: Event[];
+  receiptSig: string;
   liveTasks: LiveTurnTasks | undefined;
-  persistedSubagentCount: number;
-  noticeBgCount: number;
+  persistedSubagentSig: string;
+  noticeBgSig: string;
   laterGroupInterrupted: boolean;
   matchedToolIds: string[];
   matchedBgIds: string[];
@@ -424,7 +423,13 @@ export function turnTranscript(
   liveTasks?: LiveTurnTasks,
 ): TranscriptTurn[] {
   const receipts = queuedInputReceipts(events);
-  const receiptCount = receipts.size;
+  const receiptSig =
+    receipts.size > 0
+      ? Array.from(
+          receipts,
+          ([key, receipt]) => `${key}\0${receipt.seq}\0${receipt.text}`,
+        ).join("\0")
+      : "";
   const groups: Event[][] = [];
   for (const event of events) {
     if (event.event.kind === "user" || !groups.length) groups.push([]);
@@ -491,6 +496,17 @@ export function turnTranscript(
   const matchedBgIdsAcrossTurns = new Set<string>();
   const usedSyntheticKeys = new Set<number>();
 
+  let persistedSubagentSig = "";
+  if (persistedSubagentByToolId.size > 0) {
+    const parts: string[] = [];
+    for (const [toolId, status] of persistedSubagentByToolId) {
+      parts.push(`${toolId}\0${status}`);
+    }
+    persistedSubagentSig = parts.join("\0");
+  }
+  const noticeBgSig =
+    noticeBgToolIds.size > 0 ? Array.from(noticeBgToolIds).join("\0") : "";
+
   // Precompute whether any later group has an interrupt/unknown state in O(N).
   const hasLaterInterrupted = new Array<boolean>(groups.length).fill(false);
   let suffixInterrupted = false;
@@ -513,18 +529,17 @@ export function turnTranscript(
     const isHistorical = !isLatestGroup;
     const laterGroupInterrupted = hasLaterInterrupted[groupIndex];
     const anchor = group[0];
-    const lastEvent = group[group.length - 1];
-    if (isHistorical && anchor && lastEvent) {
+    if (isHistorical && anchor) {
       const cached = settledTurnCache.get(anchor);
       if (
         cached &&
-        cached.length === group.length &&
-        cached.lastEvent === lastEvent &&
-        cached.receiptCount === receiptCount &&
+        cached.events.length === group.length &&
+        cached.receiptSig === receiptSig &&
         cached.liveTasks === liveTasks &&
-        cached.persistedSubagentCount === persistedSubagentById.size &&
-        cached.noticeBgCount === noticeBgToolIds.size &&
-        cached.laterGroupInterrupted === laterGroupInterrupted
+        cached.persistedSubagentSig === persistedSubagentSig &&
+        cached.noticeBgSig === noticeBgSig &&
+        cached.laterGroupInterrupted === laterGroupInterrupted &&
+        cached.events.every((event, index) => event === group[index])
       ) {
         for (const id of cached.matchedToolIds) {
           matchedToolIdsAcrossTurns.add(id);
@@ -558,18 +573,16 @@ export function turnTranscript(
     if (
       isHistorical &&
       anchor &&
-      lastEvent &&
       (built.status === "completed" ||
         built.status === "stopped" ||
         built.status === "failed")
     ) {
       settledTurnCache.set(anchor, {
-        length: group.length,
-        lastEvent,
-        receiptCount,
+        events: group,
+        receiptSig,
         liveTasks,
-        persistedSubagentCount: persistedSubagentById.size,
-        noticeBgCount: noticeBgToolIds.size,
+        persistedSubagentSig,
+        noticeBgSig,
         laterGroupInterrupted,
         matchedToolIds,
         matchedBgIds,

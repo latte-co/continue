@@ -290,7 +290,6 @@ export function Sidebar({
       }
     >();
     const fetchProjects = async (targets: { hostId: string; id: string }[]) => {
-      const updates = new Map<string, typeof sessions>();
       for (const project of targets) {
         if (disposed) return;
         const key = `${project.hostId}:${project.id}`;
@@ -320,7 +319,14 @@ export function Sidebar({
                 frame,
               );
             }
-            updates.set(key, reconciled);
+            // Commit this project's reconciled snapshot before releasing its
+            // in-flight frame tracker so subsequent host deltas (while sibling
+            // projects are still fetching) always layer on top of it.
+            setSessionCache((old) =>
+              sameSessionList(old[key], reconciled)
+                ? old
+                : { ...old, [key]: reconciled },
+            );
           }
         } catch {
           // Keep the last known state; reconnect remains an explicit host action.
@@ -329,18 +335,6 @@ export function Sidebar({
             activeFetches.delete(key);
           }
         }
-      }
-      if (!disposed && updates.size > 0) {
-        setSessionCache((old) => {
-          let next: typeof old | null = null;
-          for (const [key, list] of updates) {
-            if (!sameSessionList(old[key], list)) {
-              next ??= { ...old };
-              next[key] = list;
-            }
-          }
-          return next ?? old;
-        });
       }
     };
     const refresh = async (fromTimer = false) => {
