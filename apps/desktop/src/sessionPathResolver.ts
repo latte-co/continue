@@ -1,7 +1,11 @@
 import { userMessageContent } from "./annotations";
 import type { InlineReference } from "./inlineReferences";
 import type { Event, JsonValue } from "./protocol";
-import { isTerminalTurnStatus, startsAutonomousTurn } from "./transcript";
+import {
+  isTerminalTurnStatus,
+  sessionTurnChanges,
+  startsAutonomousTurn,
+} from "./transcript";
 
 export type PathReference = Extract<
   InlineReference,
@@ -924,6 +928,7 @@ export function buildSessionPathIndex(
   const toolOutcomes = new Map<string, { isError: boolean; seq: number }>();
   const toolOutputs = new Map<string, { content: JsonValue; seq: number }>();
   const deniedApprovals = new Map<string, number>();
+  const allTurnChanges = sessionTurnChanges(events);
   const relevantEvents: Event[] = [];
   const turnMaxSeqs: number[] = [];
 
@@ -1309,7 +1314,13 @@ export function buildSessionPathIndex(
       if (ev.tool_use_id && seenToolIds.has(ev.tool_use_id)) continue;
       processToolLike(currentTurn, ev.tool, ev.input, undefined);
     } else if (ev.kind === "turn_changes") {
-      for (const change of ev.changes.summary.entries) {
+      // Cross-turn status updates (e.g. an undo snapshot appended after a later
+      // autonomous report) belong to the originating `request_id` turn and must
+      // not attribute the earlier turn's paths to the later turn.
+      const record = allTurnChanges.get(ev.changes.request_id);
+      if (!record || record.firstSeq !== entry.seq) continue;
+      if (ev.changes.undo === "reverted") continue;
+      for (const change of record.latest.changes.summary.entries) {
         if (change.status === "D" || change.status === "deleted") continue;
         const item = resolveItemAgainst(
           { kind: "project", dir: "" },
