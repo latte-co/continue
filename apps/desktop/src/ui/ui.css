@@ -1965,27 +1965,27 @@
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  gap: 3px;
-  width: 20px;
+  gap: 2.75px;
+  width: 17px;
   height: 16px;
-  flex: 0 0 20px;
+  flex: 0 0 17px;
   color: var(--color-primary);
 }
 .ui-signal-dots > i {
-  width: 4.5px;
-  height: 4.5px;
+  width: 3.5px;
+  height: 3.5px;
   border-radius: var(--radius-pill);
   background: currentColor;
-  opacity: 0.28;
+  opacity: 0.21;
 }
 .ui-signal-dots:not([data-animated="false"]) > i {
-  animation: ui-pulse-dot 1.5s infinite ease-in-out;
+  animation: ui-pulse-dot 1.8s infinite ease-in-out;
 }
 .ui-signal-dots:not([data-animated="false"]) > i:nth-child(2) {
-  animation-delay: 200ms;
+  animation-delay: 210ms;
 }
 .ui-signal-dots:not([data-animated="false"]) > i:nth-child(3) {
-  animation-delay: 400ms;
+  animation-delay: 420ms;
 }
 
 .ui-signal-terminal {
@@ -1995,7 +1995,7 @@
   width: 16px;
   height: 16px;
   flex: 0 0 16px;
-  color: color-mix(in srgb, var(--color-primary) 82%, var(--color-text-muted));
+  color: color-mix(in srgb, var(--color-primary) 88%, var(--color-text-muted));
 }
 
 .ui-terminal-prompt {
@@ -2011,13 +2011,20 @@
   opacity: 0.88;
 }
 
+.ui-terminal-prompt[data-animated="true"] .ui-terminal-prompt-chevron {
+  opacity: 0.24;
+  animation: ui-terminal-wave 1.8s ease-in-out infinite;
+}
+
 .ui-terminal-prompt[data-animated="true"] .ui-terminal-prompt-cursor {
-  animation: ui-terminal-cursor 2.4s ease-in-out infinite;
+  opacity: 0.24;
+  animation: ui-terminal-wave 1.8s ease-in-out infinite;
+  animation-delay: 260ms;
 }
 
 .ui-signal-unread {
-  width: 6px;
-  height: 6px;
+  width: 5.5px;
+  height: 5.5px;
   border-radius: var(--radius-pill);
   background: var(--color-unread);
   display: inline-block;
@@ -2168,22 +2175,23 @@
 
 @keyframes ui-pulse-dot {
   0%,
-  80%,
+  72%,
   100% {
-    opacity: 0.28;
+    opacity: 0.21;
   }
-  40% {
-    opacity: 1;
+  36% {
+    opacity: 0.88;
   }
 }
 
-@keyframes ui-terminal-cursor {
+@keyframes ui-terminal-wave {
   0%,
+  74%,
   100% {
-    opacity: 0.22;
+    opacity: 0.24;
   }
-  50% {
-    opacity: 0.92;
+  37% {
+    opacity: 0.86;
   }
 }
 
@@ -2191,6 +2199,7 @@
   .ui-popover,
   .ui-dialog,
   .ui-signal-dots > i,
+  .ui-terminal-prompt[data-animated="true"] .ui-terminal-prompt-chevron,
   .ui-terminal-prompt[data-animated="true"] .ui-terminal-prompt-cursor,
   .ui-btn,
   .ui-icon-btn,

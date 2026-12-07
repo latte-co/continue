@@ -28,8 +28,8 @@ const SIGNAL_LABELS: Record<Exclude<SignalKind, "idle">, string> = {
 
 /**
  * Baseline-aligned micro `>_` terminal prompt glyph used for command/subagent
- * execution rows and background-running status signals (`animated` gently
- * breathes the underscore cursor without dual-element flicker).
+ * execution rows and background-running status signals (`animated` runs a soft
+ * left-to-right 2-beat wave across chevron and cursor).
  */
 export function TerminalPromptIcon({
   size = 14,
@@ -47,7 +47,7 @@ export function TerminalPromptIcon({
       viewBox="0 0 16 16"
       fill="none"
       stroke="currentColor"
-      strokeWidth={1.6}
+      strokeWidth={1.28}
       strokeLinecap="round"
       strokeLinejoin="round"
       aria-hidden="true"
@@ -59,12 +59,12 @@ export function TerminalPromptIcon({
     >
       <polyline
         className="ui-terminal-prompt-chevron"
-        points="3.1 5.2 6.3 8.2 3.1 11.2"
+        points="3 5.1 6.3 8.15 3 11.2"
       />
       <line
         className="ui-terminal-prompt-cursor"
-        x1="8.1"
-        x2="12.7"
+        x1="8"
+        x2="12.6"
         y1="11.2"
         y2="11.2"
       />

@@ -471,21 +471,23 @@ To keep every page visually calm, dense, and cohesive:
      soft row fills (`--color-hover` / `--color-row-selected`) with zero focus
      border rings (`box-shadow: none`).
 - **Six-State Semantic Signal Grammar (`StatusSignal`)**:
-  - `running`: 3-dot `--color-primary` wave (`•••`, `4.5px` dots) — primary
-    foreground heartbeat reserved for active main-conversation turns.
+  - `running`: 3-dot `--color-primary` wave (`•••`, `3.5px` micro-dots, `1.8s`
+    calm `0.21 → 0.88` wave) — primary foreground heartbeat reserved for active
+    conversation turns (main conversation or side chat).
   - `background`: Baseline-aligned micro terminal prompt (`>_`
-    `<TerminalPromptIcon animated />` in `16×16` viewBox, `strokeWidth: 1.6`,
-    secondary `--color-primary` mix, static chevron + `2.4s` gently breathing
-    underscore cursor) — optically lighter than `running` `•••`, used when the
-    main conversation turn is idle while subagents, background commands, or side
-    chats are running, and inside `ComposerTaskDrawer` rows.
+    `<TerminalPromptIcon animated />` in `16×16` viewBox, `strokeWidth: 1.28` /
+    `~1.12px` physical stroke, secondary `--color-primary` mix, `1.8s` 2-beat
+    left-to-right `>` → `_` soft wave at `0.86` peak) — optically lighter than
+    `running` `•••`, used when conversation turns are idle while subagents or
+    background commands are running, and inside `ComposerTaskDrawer` rows.
   - `waiting`: Amber `CirclePause` (`13.5px`, `--color-warning`)
-  - `unread`: `6px` sky-blue solid dot (`--color-unread`)
+  - `unread`: `5.5px` sky-blue solid dot (`--color-unread`)
   - `failed`: Coral-red `CircleAlert` (`13.5px`, `--color-danger`)
   - `unknown`: Muted `CircleHelp` (`13.5px`, `--color-text-muted`) — **Safety
     invariant:** never infer completion or success after a transport/daemon
     interruption; preserve `unknown` (`状态待确认`) until reconciled.
-  - `idle`: **Visual silence** (render nothing).
+  - `idle`: **Visual silence** (render nothing across project, pinned, and
+    recent session rows — never add decorative host globes to idle history rows).
 
 ---
 

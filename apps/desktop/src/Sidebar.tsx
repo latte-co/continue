@@ -45,7 +45,6 @@ import { useRecentSessions } from "./useRecentSessions";
 import { useStatusIssues, type StatusIssue } from "./statusNotices";
 import { ProjectActions } from "./ProjectActions";
 import { RemoteProjectIcon } from "./RemoteProjectIcon";
-import { RemoteGlobeIcon } from "./RemoteGlobeIcon";
 import type { HostedProject } from "./projectCatalog";
 import { message, request } from "./api";
 import { statusNames } from "./Conversation";
@@ -561,17 +560,17 @@ export function Sidebar({
     const mainActive = ["running", "waiting"].includes(s.status);
     const sideActive = hasActiveSideChat(s, sConnected);
     const taskStatusLabel =
-      activity.kind === "background"
-        ? `${statusNames[s.status]} · ${
-            activity.reason === "sideChat" ? "侧边聊天执行中" : "后台任务执行中"
-          }`
-        : activity.kind === "waiting" && activity.reason !== "main"
-          ? `${statusNames[s.status]} · ${
-              activity.reason === "sideChat"
-                ? "侧边聊天等待确认"
-                : "后台任务已暂停"
-            }`
-          : statusNames[s.status];
+      activity.kind === "running" && activity.reason === "sideChat"
+        ? `${statusNames[s.status]} · 侧边聊天执行中`
+        : activity.kind === "background"
+          ? `${statusNames[s.status]} · 后台任务执行中`
+          : activity.kind === "waiting" && activity.reason !== "main"
+            ? `${statusNames[s.status]} · ${
+                activity.reason === "sideChat"
+                  ? "侧边聊天等待确认"
+                  : "后台任务已暂停"
+              }`
+            : statusNames[s.status];
     const row = (
       <SessionHoverCard
         disabled={!!reorder.drag || !!pinReorder.drag}
@@ -633,16 +632,14 @@ export function Sidebar({
                 <WorkingStatus label="" animated />
               </span>
             ) : activity.kind === "running" ? (
-              <StatusSignal status="running" />
-            ) : activity.kind === "background" ? (
               <StatusSignal
-                status="background"
+                status="running"
                 title={
-                  activity.reason === "sideChat"
-                    ? "侧边聊天执行中"
-                    : "后台任务执行中"
+                  activity.reason === "sideChat" ? "侧边聊天执行中" : undefined
                 }
               />
+            ) : activity.kind === "background" ? (
+              <StatusSignal status="background" title="后台任务执行中" />
             ) : activity.kind === "waiting" ? (
               <StatusSignal
                 status="waiting"
@@ -660,8 +657,6 @@ export function Sidebar({
               <StatusSignal status="unknown" />
             ) : s.unread ? (
               <StatusSignal status="unread" />
-            ) : list === "recent" && s.hostId !== "local" ? (
-              <RemoteGlobeIcon className="recent-remote" />
             ) : null}
           </span>
         </button>
