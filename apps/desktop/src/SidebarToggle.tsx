@@ -1,28 +1,41 @@
 import { PanelLeft } from "lucide-react";
-import type { SidebarPreview } from "./useSidebarPreview";
 import { IconButton } from "./ui";
 
-/** The collapsed trigger is shared by conversation and merged workspace headers. */
+/** Shared sidebar expand/collapse trigger pinned beside macOS traffic lights in both states. */
 export function SidebarToggle({
+  open = false,
   toggle,
-  preview,
 }: {
+  open?: boolean;
   toggle: () => void;
-  preview?: SidebarPreview;
 }) {
-  const label = preview?.visible ? "固定侧栏" : "展开侧栏";
+  const label = open ? "收起侧栏" : "展开侧栏";
   return (
     <IconButton
       size="sm"
-      active={Boolean(preview?.visible)}
       className="panel-toggle"
-      data-sidebar-trigger
+      data-sidebar-toggle={open ? "" : undefined}
+      data-sidebar-trigger={!open ? "" : undefined}
       title={label}
       label={label}
-      aria-expanded={preview?.visible ?? false}
+      aria-expanded={open}
       aria-controls="project-sidebar"
-      onClick={toggle}
-      {...preview?.triggerProps}
+      onClick={() => {
+        const hadFocus =
+          document.activeElement instanceof HTMLElement &&
+          (document.activeElement.hasAttribute("data-sidebar-toggle") ||
+            document.activeElement.hasAttribute("data-sidebar-trigger"));
+        toggle();
+        if (hadFocus) {
+          requestAnimationFrame(() => {
+            document
+              .querySelector<HTMLButtonElement>(
+                open ? "[data-sidebar-trigger]" : "[data-sidebar-toggle]",
+              )
+              ?.focus();
+          });
+        }
+      }}
     >
       <PanelLeft size={15.5} />
     </IconButton>
