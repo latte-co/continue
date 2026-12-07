@@ -101,7 +101,7 @@ function GroupIcon({
   pending: boolean;
 }) {
   if (pending)
-    return <TerminalPromptIcon size={14} animated className="activity-icon" />;
+    return <TerminalPromptIcon size={14} className="activity-icon" />;
   const succeeded = tools.filter((t) => t.status === "completed");
   const basis = succeeded.length > 0 ? succeeded : tools;
   const kinds = new Set(basis.map((t) => t.name.toLowerCase()));

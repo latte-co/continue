@@ -973,6 +973,7 @@ export function Conversation({
   const showRunningStream =
     ambientMotion.enabled &&
     Boolean(active) &&
+    away &&
     !isBlankNewTask &&
     !historyLoading &&
     !settingsOpen &&
@@ -1449,7 +1450,14 @@ export function Conversation({
         <div className="composer-context">
           {session && (
             <>
-              <ComposerTaskTriggers dock={taskDock} />
+              <ComposerTaskTriggers
+                dock={taskDock}
+                mainRunning={
+                  Boolean(workingStatus) &&
+                  connected &&
+                  (session.status !== "waiting" || stopping)
+                }
+              />
               <ComposerTaskDrawer
                 dock={taskDock}
                 onOpenSubagents={openSubagents}

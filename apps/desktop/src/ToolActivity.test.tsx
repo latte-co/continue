@@ -738,11 +738,12 @@ describe("ToolRow and ToolGroup semantic presentation", () => {
     expect(
       groupSummary.querySelector(".activity-group-summary")?.textContent,
     ).toBe("正在后台运行 1 条命令并协同 2 个子智能体");
+    expect(groupSummary.querySelector("svg.ui-terminal-prompt")).not.toBeNull();
     expect(
       groupSummary
         .querySelector("svg.ui-terminal-prompt")
         ?.getAttribute("data-animated"),
-    ).toBe("true");
+    ).toBeNull();
 
     const rows = container.querySelectorAll(".activity-row > summary");
     expect(rows).toHaveLength(3);

@@ -196,7 +196,7 @@ it("resolves adaptive ambient styles across light/dark polarity and time-of-day 
   expect(resolveAdaptiveEffect("dark", 11)).toBe("rime-snow");
 });
 
-it("syncs the master ambient motion switch and style dropdown without losing chosen style on quick-hide", () => {
+it("syncs the master ambient motion switch and style dropdown without losing chosen style on quick-hide", async () => {
   expect(readAmbientMotion()).toEqual({ enabled: true, style: "auto" });
   expect(WELCOME_EFFECT_STYLE_OPTIONS).toHaveLength(7);
 
@@ -304,6 +304,31 @@ it("syncs the master ambient motion switch and style dropdown without losing cho
   expect(screen.queryByRole("button", { name: "隐藏动效" })).toBeNull();
   expect(spotlight.getAttribute("data-active")).toBe("false");
   expect(stage.getAttribute("data-active")).toBe("false");
+  // While following at the bottom (!away), WorkingStatus owns the sole heartbeat
+  await act(async () => {
+    await new Promise<void>((resolve) =>
+      requestAnimationFrame(() => requestAnimationFrame(() => resolve())),
+    );
+  });
+  expect(runningStream.getAttribute("data-active")).toBe("false");
+
+  // Scrolling upward away from the live tail enables the subtle top-edge stream
+  const scroller = view.container.querySelector(
+    ".conversation-scroll",
+  ) as HTMLDivElement;
+  Object.defineProperty(scroller, "scrollHeight", {
+    configurable: true,
+    value: 1200,
+  });
+  Object.defineProperty(scroller, "clientHeight", {
+    configurable: true,
+    value: 400,
+  });
+  Object.defineProperty(scroller, "scrollTop", {
+    configurable: true,
+    value: 100,
+  });
+  fireEvent.scroll(scroller);
   expect(runningStream.getAttribute("data-active")).toBe("true");
 
   // Turning off master switch disables the running stream and focus ambient completely

@@ -420,10 +420,16 @@ To keep every page visually calm, dense, and cohesive:
       is active).
     - **Task Lifecycle & Focus Motion** (pure GPU-composited CSS, all gated on
       `data-ambient-motion="on"` and disabled under `prefers-reduced-motion`):
-      - Active running sessions render a subtle `1.5px` style-matched top-edge
-        stream (`.composer-running-stream`) along `.composer`.
-      - Pending approval and question cards gently pulse (`3.6s`) to catch
-        peripheral attention without jarring flashes.
+      - **Single-Heartbeat Bottom Budget**: While following at the bottom (`!away`),
+        `<WorkingStatus>` (`•••` in `--color-primary`, calm static label without
+        text shimmer) owns the sole turn heartbeat; `.composer-running-stream`
+        activates softly along `.composer`'s top edge **only** when scrolled upward
+        away from the live tail (`away === true`), where `<WorkingStatus>` is off-
+        screen.
+      - Pending approval and question cards (`.approval-card` / `.question-card`)
+        use a calm, unclipped static `inset 0 0 0 1px` `--color-primary`-tinted
+        border (`color-mix(in srgb, var(--color-primary) 34%, var(--color-border))`)
+        without outer pulsing halos that would clip inside `.approval-dock`.
       - Long-running tasks (`>= 15s`) emit a single `880ms` emerald-primary
         completion glint (`.conversation-completion-glint`) along the top edge
         when transitioning to `completed`.
@@ -465,12 +471,14 @@ To keep every page visually calm, dense, and cohesive:
      soft row fills (`--color-hover` / `--color-row-selected`) with zero focus
      border rings (`box-shadow: none`).
 - **Six-State Semantic Signal Grammar (`StatusSignal`)**:
-  - `running`: 3-dot emerald pulse (`•••`, `--color-success`) — reserved for
-    active main-conversation turns.
-  - `background`: Breathing emerald terminal prompt (`>_` `<TerminalPromptIcon animated />`,
-    `--color-success`) — used when the main conversation turn is idle while
-    subagents, background commands, or side chats are running, and on active
-    `ComposerTaskDock` triggers/rows.
+  - `running`: 3-dot `--color-primary` wave (`•••`, `4.5px` dots) — primary
+    foreground heartbeat reserved for active main-conversation turns.
+  - `background`: Baseline-aligned micro terminal prompt (`>_`
+    `<TerminalPromptIcon animated />` in `16×16` viewBox, `strokeWidth: 1.6`,
+    secondary `--color-primary` mix, static chevron + `2.4s` gently breathing
+    underscore cursor) — optically lighter than `running` `•••`, used when the
+    main conversation turn is idle while subagents, background commands, or side
+    chats are running, and inside `ComposerTaskDrawer` rows.
   - `waiting`: Amber `CirclePause` (`13.5px`, `--color-warning`)
   - `unread`: `6px` sky-blue solid dot (`--color-unread`)
   - `failed`: Coral-red `CircleAlert` (`13.5px`, `--color-danger`)
@@ -514,15 +522,17 @@ To keep every page visually calm, dense, and cohesive:
     multi-segment stopped turns show one top `.turn-stop-summary` banner (`CircleStop`
     + total step count + `<DiffStat>` + compact duration + `已停止` pill) so child
     `ProcessSummary` segments do not repeat `已停止`.
-  - Unconfirmed tools never assert completed edits or reads (`发起 N 项操作`); if a
-    background task or async subagent from that turn is still active, the leading
-    `>_` prompt stays animated. When expanded, `.turn-process-content` separates
-    process logs from the final reply below with a `1px` `--color-border-subtle`
-    bottom hairline.
+  - Unconfirmed tools never assert completed edits or reads (`发起 N 项操作`), and
+    folded `<ProcessSummary>` headers keep a calm static `>_` icon so active
+    background work does not duplicate motion above `ComposerTaskTriggers`. When
+    expanded, `.turn-process-content` separates process logs from the final reply
+    below with a `1px` `--color-border-subtle` bottom hairline.
 - **Unified `>_` Terminal Prompt Execution Icon (`TerminalPromptIcon`)**:
-  - Pending `<ToolGroup>` headers and pending `<ToolRow>` items render a breathing
-    `14px` `<TerminalPromptIcon animated />` (`>_` chevron + softly pulsing cursor)
-    in place of a spinning loader ring.
+  - Collapsed Level-1 `<ToolGroup>` headers render a static `14px`
+    `<TerminalPromptIcon />` so they do not compete with `<WorkingStatus>` right
+    below them; expanded Level-2 pending `<ToolRow>` items render
+    `<TerminalPromptIcon animated />` (`2.4s` softly breathing cursor) in place of
+    a spinning loader ring.
   - Once completed, `Bash`, `Monitor`, and subagent (`Task` / `Agent` / `Subagent`)
     rows and groups settle into the static `>_` `<TerminalPromptIcon />`.
 - **Live Background Task & Async Subagent Stream Projection (`TurnTranscript.tsx`)**:
@@ -629,11 +639,14 @@ var(--color-border)`) `.activity-well` containers:
 - **`TurnNavigator` (`TURN_PAGE_SIZE = 12`)**:
   - Anchored along the left conversation gutter (`width: 28px`), rendering up to
     **12** compact horizontal turn bars (`6px` resting, `10px` hover, `12px` solid
-    `--color-primary` — exact `2×` resting length — for `aria-current="location"`).
+    `--color-primary` — exact `2×` resting length — for `aria-current="location"`),
+    all centered symmetrically along the rail's `x = 14px` vertical spine inside a
+    constant `12px` opaque paint box.
   - When a session exceeds 12 turns (or `hasEarlierHistory` on host), renders `^`
-    (`上一页对话轮次`) and `v` (`下一页对话轮次`) pagination buttons that page the
-    12-bar preview window (fetching earlier turns on demand with `LoaderCircle`)
-    without jumping the user's scroll viewport until a bar is clicked.
+    (`上一页轮次`) and `v` (`下一页轮次`) pagination buttons centered on the exact
+    same `x = 14px` axis that page the 12-bar preview window (fetching earlier turns
+    on demand with `LoaderCircle`) without jumping the user's scroll viewport until
+    a bar is clicked.
   - Hovering or focusing any bar opens `.turn-navigator-preview` (`max-width:
     360px`) showing a 2-line prompt excerpt, 3-line reply excerpt, and turn status.
 - **Feed-Style Upward Scroll Auto-Loading**:
@@ -657,9 +670,11 @@ var(--color-border)`) `.activity-well` containers:
     `running` or `paused` items exist in that category (collapsed by default;
     zero idle chrome; unconfirmed/disconnected items downgrade to `unknown` and
     do not claim live activity).
-  - Each trigger displays `<StatusSignal>` (`background` `>_` emerald breathing
-    prompt or `waiting` amber pause) + label + tabular count (`tabular-nums`) +
-    rotating `13px` chevron.
+  - Each trigger preserves its category icon (`Bot` for `子智能体` and micro `>_`
+    `<StatusSignal status="background" />` for `后台任务`, switching to `waiting`
+    amber pause when paused) + label + tabular count (`tabular-nums`) + rotating
+    `13px` chevron, staying static while the main turn is actively running and
+    gently breathing only when the main turn is idle.
   - Clicking a trigger opens an anchored non-full-width `10px` elevated popover
     (`.composer-task-drawer`: `width: min(360px, 100%)`, `--color-elevated`,
     `--shadow-popover`, `32px` header + `6px`-rounded scrollable rows) floating
