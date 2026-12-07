@@ -38,7 +38,7 @@ import { webLink } from "./browserLinks";
 import { TaskFileRow } from "./TaskFileRow";
 import { SkillRow } from "./SkillRow";
 import { createTaskInfoReader } from "./taskInfoModel";
-import { SubagentsPanel } from "./SubagentsPanel";
+import { SubagentsTaskList } from "./SubagentsPanel";
 import type { SubagentsState } from "./useSubagents";
 import { openSubagent, openWorkspaceResource } from "./workspaceState";
 import { usePollingSnapshot } from "./usePollingSnapshot";
@@ -416,13 +416,13 @@ export function TaskInfo({
         }
       >
         {subagents.tasks.length ? (
-          <SubagentsPanel
+          <SubagentsTaskList
+            embedded
             state={subagents}
             hostId={hostId}
             sessionId={sessionId}
             active={active}
-            connected={connected}
-            onOpen={(task) => openSubagent(workspaceId, task)}
+            onSelect={(task) => openSubagent(workspaceId, task)}
           />
         ) : (
           empty(

@@ -701,6 +701,21 @@ var(--color-border)`) `.activity-well` containers:
     `foreground_busy` is true, clicking automatically opens a fresh terminal tab
     in the target directory (`create_terminal` `cwd`) without polluting the
     running foreground process.
+- **Unified Single-Tab Subagents Master-Detail Pane (`SubagentsPanel.tsx` + `workspaceState.ts`)**:
+  - Each conversation workspace maintains at most **one** `子智能体` (`id: "subagents"`,
+    `kind: "subagents"`, optional `taskId`) tab; legacy persisted per-child
+    `kind: "subagent"` tabs coalesce automatically into this unified tab on load.
+  - **`0` Subagents (Full-Pane Calm Empty State)**: Hides the secondary `<Subbar>`
+    and right task rail so an empty session never renders a double-empty split
+    view, centering `<EmptyState>` (`当前对话尚未启动子智能体`) across the pane.
+  - **`>= 1` Subagents (Responsive Master-Detail + Always-Toggleable Task List)**:
+    Renders a `38px` `<Subbar>` with the selected subagent's live status glyph,
+    title, `role · duration` badge, tabular `i/N` position counter, and a
+    `[≡ 列表]` toggle button (`aria-expanded`, usable even when `N === 1`).
+    Containers `>= 560px` dock the `228px` right task rail alongside the live
+    `<SubagentTranscript>`; narrower panes (`< 560px`, e.g. default `350px`
+    sidebar) collapse the list into an in-pane slide-over drawer that dismisses
+    on selection, scrim click, or `Escape`.
 
 ### Rich WYSIWYG Markdown Composer & Ultra-Compact `@` / `/` Menus
 

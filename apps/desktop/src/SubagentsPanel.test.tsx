@@ -417,3 +417,92 @@ it("keeps a manually dismissed subagent read error dismissed across 650ms live p
     vi.useRealTimers();
   }
 });
+
+it("renders a calm full-pane empty state without subbar or split rail when zero subagents exist, and keeps the list toggle usable for a single subagent", () => {
+  const emptyView = render(
+    <SubagentsPanel
+      state={{ tasks: [], loading: false, error: "", truncated: false }}
+    />,
+  );
+  expect(screen.getByText("当前对话尚未启动子智能体")).toBeTruthy();
+  expect(screen.queryByRole("button", { name: "列表" })).toBeNull();
+  expect(
+    screen.queryByRole("complementary", { name: "子智能体列表" }),
+  ).toBeNull();
+
+  emptyView.rerender(
+    <SubagentsPanel
+      state={{
+        tasks: [{ ...task("solo-child", "running"), agent_type: "Explore" }],
+        loading: false,
+        error: "",
+        truncated: false,
+      }}
+    />,
+  );
+  expect(screen.getByText("1/1")).toBeTruthy();
+  const listToggle = screen.getByRole("button", { name: "列表" });
+  expect(listToggle.getAttribute("aria-expanded")).toBe("true");
+  expect(
+    screen.getByRole("complementary", { name: "子智能体列表" }),
+  ).toBeTruthy();
+
+  fireEvent.click(listToggle);
+  expect(listToggle.getAttribute("aria-expanded")).toBe("false");
+  expect(
+    screen.queryByRole("complementary", { name: "子智能体列表" }),
+  ).toBeNull();
+
+  fireEvent.click(listToggle);
+  expect(listToggle.getAttribute("aria-expanded")).toBe("true");
+  expect(
+    screen.getByRole("complementary", { name: "子智能体列表" }),
+  ).toBeTruthy();
+});
+
+it("collapses the task rail into a slide-over drawer below 560px and closes on selection or Escape", () => {
+  const widthSpy = vi
+    .spyOn(HTMLElement.prototype, "clientWidth", "get")
+    .mockReturnValue(360);
+  try {
+    const select = vi.fn();
+    const state = {
+      tasks: [task("first-task", "running"), task("second-task", "running")],
+      loading: false,
+      error: "",
+      truncated: false,
+    };
+    render(<SubagentsPanel state={state} onOpen={select} />);
+
+    const workspace = document.querySelector(
+      ".subagents-workspace",
+    ) as HTMLDivElement;
+    expect(workspace.dataset.layout).toBe("narrow");
+
+    const listToggle = screen.getByRole("button", { name: "列表" });
+    expect(listToggle.getAttribute("aria-expanded")).toBe("false");
+    expect(
+      screen.queryByRole("complementary", { name: "子智能体列表" }),
+    ).toBeNull();
+
+    // Open drawer in narrow mode and pick second task -> switches in-place & auto-closes drawer
+    fireEvent.click(listToggle);
+    expect(listToggle.getAttribute("aria-expanded")).toBe("true");
+    expect(
+      screen.getByRole("complementary", { name: "子智能体列表" }),
+    ).toBeTruthy();
+
+    fireEvent.click(screen.getByRole("button", { name: /second-task/ }));
+    expect(select).toHaveBeenCalledWith(state.tasks[1]);
+    expect(screen.getByText("2/2")).toBeTruthy();
+    expect(listToggle.getAttribute("aria-expanded")).toBe("false");
+
+    // Reopen drawer and dismiss via Escape
+    fireEvent.click(listToggle);
+    expect(listToggle.getAttribute("aria-expanded")).toBe("true");
+    fireEvent.keyDown(window, { key: "Escape" });
+    expect(listToggle.getAttribute("aria-expanded")).toBe("false");
+  } finally {
+    widthSpy.mockRestore();
+  }
+});
