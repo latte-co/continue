@@ -2932,6 +2932,7 @@ async fn claude_side_chat_disables_cron_on_fork_and_resume_while_main_keeps_cron
         &e.event,
         EventKind::Text { text } if text.contains("cron:1:1")
     )));
+    let turn1_end = fork_events.last().expect("turn 1 events").seq;
 
     // Close and resume Turn 2 with `permission_mode: inherit`: cron must remain disabled.
     assert!(matches!(
@@ -2962,8 +2963,13 @@ async fn claude_side_chat_disables_cron_on_fork_and_resume_while_main_keeps_cron
         Response::Accepted { duplicate: false }
     ));
     let resume_events = wait(&mut client, &side.id, Status::Completed).await;
-    assert!(resume_events.iter().any(|e| matches!(
-        &e.event,
-        EventKind::Text { text } if text.contains("cron:1:1")
-    )));
+    assert!(
+        resume_events
+            .iter()
+            .filter(|e| e.seq > turn1_end)
+            .any(|e| matches!(
+                &e.event,
+                EventKind::Text { text } if text.contains("cron:1:1")
+            ))
+    );
 }

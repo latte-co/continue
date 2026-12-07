@@ -7,7 +7,6 @@ import type {
   BackgroundTask,
   Event,
   Session,
-  Status,
   Subagent,
   SubagentStatus,
   TurnChanges,
@@ -22,7 +21,13 @@ import {
   type ActivityItem,
   type ToolActivity,
 } from "./activity";
-import { queuedInputReceipts } from "./transcript";
+import {
+  isTerminalTurnStatus,
+  queuedInputReceipts,
+  sessionTurnChanges,
+  startsAutonomousTurn,
+  type SessionTurnChangeRecord,
+} from "./transcript";
 import { DiffStat, TerminalPromptIcon } from "./ui";
 
 export interface LiveTurnTasks {
@@ -111,6 +116,7 @@ interface CachedTurnEntry {
   events: Event[];
   autonomous: boolean;
   receiptSig: string;
+  turnChangesSig: string;
   liveTasks: LiveTurnTasks | undefined;
   persistedSubagentSig: string;
   noticeBgSig: string;
@@ -122,17 +128,9 @@ interface CachedTurnEntry {
 
 const settledTurnCache = new WeakMap<Event, CachedTurnEntry>();
 
-function isTerminalTurnStatus(status: Status): boolean {
-  return (
-    status === "completed" ||
-    status === "stopped" ||
-    status === "failed" ||
-    status === "unknown"
-  );
-}
-
 interface TurnBuildContext {
   receipts: ReturnType<typeof queuedInputReceipts>;
+  allTurnChanges: ReadonlyMap<string, SessionTurnChangeRecord>;
   liveTasks?: LiveTurnTasks;
   bgByToolId: Map<string, BackgroundTask>;
   bgByTaskId: Map<string, BackgroundTask>;
@@ -152,6 +150,7 @@ interface TurnBuildContext {
 function buildSingleTurn(events: Event[], ctx: TurnBuildContext) {
   const {
     receipts,
+    allTurnChanges,
     liveTasks,
     bgByToolId,
     bgByTaskId,
@@ -167,7 +166,7 @@ function buildSingleTurn(events: Event[], ctx: TurnBuildContext) {
     isLatestGroup,
     laterGroupInterrupted,
   } = ctx;
-  let items = activityTranscript(events, receipts).filter(
+  let items = activityTranscript(events, receipts, allTurnChanges).filter(
     (item) =>
       !(
         item.type === "event" &&
@@ -190,7 +189,10 @@ function buildSingleTurn(events: Event[], ctx: TurnBuildContext) {
   let latestTurnChanges: TurnChanges | undefined;
   for (const ev of events) {
     if (ev.event.kind === "turn_changes") {
-      latestTurnChanges = ev.event.changes;
+      const record = allTurnChanges.get(ev.event.changes.request_id);
+      if (record && record.firstSeq === ev.seq) {
+        latestTurnChanges = record.latest.changes;
+      }
     }
   }
   const turnInterrupted =
@@ -443,6 +445,15 @@ export function turnTranscript(
           ([key, receipt]) => `${key}\0${receipt.seq}\0${receipt.text}`,
         ).join("\0")
       : "";
+  const allTurnChanges = sessionTurnChanges(events);
+  const turnChangesSig =
+    allTurnChanges.size > 0
+      ? Array.from(
+          allTurnChanges,
+          ([reqId, record]) =>
+            `${reqId}\0${record.firstSeq}\0${record.latestSeq}`,
+        ).join("\0")
+      : "";
   // Split autonomous follow-up runs (`state("running")` after a settled turn,
   // such as scheduled cron ticks or post-completion background-task wakeups)
   // into their own turn groups so they never fold an earlier completed reply
@@ -465,11 +476,7 @@ export function turnTranscript(
       });
       continue;
     }
-    if (
-      current.settled &&
-      event.event.kind === "state" &&
-      event.event.status === "running"
-    ) {
+    if (startsAutonomousTurn(event.event, current.settled)) {
       groups.push({
         events: [event],
         autonomous: true,
@@ -563,12 +570,23 @@ export function turnTranscript(
   for (let g = groups.length - 1; g >= 0; g--) {
     hasLaterInterrupted[g] = suffixInterrupted;
     if (
-      groups[g].events.some(
-        (e) =>
-          (e.event.kind === "state" &&
-            (e.event.status === "unknown" || e.event.status === "stopped")) ||
-          (e.event.kind === "turn_changes" && e.event.changes.interrupted),
-      )
+      groups[g].events.some((e) => {
+        if (
+          e.event.kind === "state" &&
+          (e.event.status === "unknown" || e.event.status === "stopped")
+        ) {
+          return true;
+        }
+        if (e.event.kind === "turn_changes") {
+          const record = allTurnChanges.get(e.event.changes.request_id);
+          return Boolean(
+            record &&
+            record.firstSeq === e.seq &&
+            record.latest.changes.interrupted,
+          );
+        }
+        return false;
+      })
     ) {
       suffixInterrupted = true;
     }
@@ -586,6 +604,7 @@ export function turnTranscript(
         cached.autonomous === group.autonomous &&
         cached.events.length === group.events.length &&
         cached.receiptSig === receiptSig &&
+        cached.turnChangesSig === turnChangesSig &&
         cached.liveTasks === liveTasks &&
         cached.persistedSubagentSig === persistedSubagentSig &&
         cached.noticeBgSig === noticeBgSig &&
@@ -607,6 +626,7 @@ export function turnTranscript(
       matchedBgIds,
     } = buildSingleTurn(group.events, {
       receipts,
+      allTurnChanges,
       liveTasks,
       bgByToolId,
       bgByTaskId,
@@ -633,6 +653,7 @@ export function turnTranscript(
         events: group.events,
         autonomous: group.autonomous,
         receiptSig,
+        turnChangesSig,
         liveTasks,
         persistedSubagentSig,
         noticeBgSig,

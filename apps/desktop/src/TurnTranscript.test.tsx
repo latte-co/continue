@@ -9,6 +9,7 @@ import {
   formatElapsed,
 } from "./TurnTranscript";
 import { MessageContent } from "./MessageContent";
+import { buildSessionPathIndex } from "./sessionPathResolver";
 import { UserMessage } from "./UserMessage";
 import { copyText } from "./clipboard";
 vi.mock("./clipboard", () => ({
@@ -137,6 +138,9 @@ it("keeps completed replies visible across autonomous follow-up runs instead of 
   ];
   const turns = turnTranscript(rows);
   expect(turns).toHaveLength(3);
+  expect(turns.map((turn) => turn.key)).toEqual(
+    buildSessionPathIndex(rows, "/repo").turnOrder,
+  );
   expect(turns[0].finalText).toBe("首轮完整结论");
   expect(turns[0].durationCompact).toBe("5s");
   expect(turns[1].user).toBeUndefined();

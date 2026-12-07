@@ -974,4 +974,133 @@ describe("sessionPathResolver", () => {
       ),
     ).toEqual({ kind: "projectPath", path: "README.md" });
   });
+
+  it("aligns autonomous turn keys with TurnTranscript so later directory changes do not hijack earlier report links", async () => {
+    const probeDir = mockFilesystem({
+      "": { "README.md": "file", site: "dir" },
+      site: { "README.md": "file" },
+    });
+    const reader = createSessionPathIndexReader();
+
+    const turn0 = makeEvents(
+      "s1",
+      { kind: "user", request_id: "r1", text: "开始监控" },
+      { kind: "text", text: "已开启定时汇报" },
+      { kind: "state", status: "completed", message: null },
+    );
+    const afterTurn0 = reader(turn0, "/repo");
+
+    // Autonomous run starts at `state("running")` (seq 4), reads root README.md, and completes.
+    const autonomousStart: Event[] = [
+      ...turn0,
+      {
+        seq: 4,
+        session_id: "s1",
+        at: 10_000,
+        event: { kind: "state", status: "running", message: null },
+      },
+    ];
+    const afterAutoStart = reader(autonomousStart, "/repo");
+    expect(afterAutoStart).not.toBe(afterTurn0);
+    expect(afterAutoStart.turns.has("s1:4")).toBe(true);
+
+    const allEvents: Event[] = [
+      ...autonomousStart,
+      {
+        seq: 5,
+        session_id: "s1",
+        at: 11_000,
+        event: {
+          kind: "tool",
+          id: "t-auto-read",
+          name: "Read",
+          input: { file_path: "README.md" },
+        },
+      },
+      {
+        seq: 6,
+        session_id: "s1",
+        at: 12_000,
+        event: {
+          kind: "tool_result",
+          id: "t-auto-read",
+          content: "# Root README",
+          is_error: false,
+        },
+      },
+      {
+        seq: 7,
+        session_id: "s1",
+        at: 13_000,
+        event: { kind: "text", text: "进度汇报见 `README.md`" },
+      },
+      {
+        seq: 8,
+        session_id: "s1",
+        at: 14_000,
+        event: { kind: "state", status: "completed", message: null },
+      },
+      {
+        seq: 9,
+        session_id: "s1",
+        at: 20_000,
+        event: { kind: "user", request_id: "r2", text: "切到 site 看下" },
+      },
+      {
+        seq: 10,
+        session_id: "s1",
+        at: 21_000,
+        event: {
+          kind: "tool",
+          id: "t-cd-site",
+          name: "Bash",
+          input: { command: "cd site && ls" },
+        },
+      },
+      {
+        seq: 11,
+        session_id: "s1",
+        at: 22_000,
+        event: {
+          kind: "tool_result",
+          id: "t-cd-site",
+          content: "README.md",
+          is_error: false,
+        },
+      },
+      {
+        seq: 12,
+        session_id: "s1",
+        at: 23_000,
+        event: { kind: "text", text: "见 `README.md`" },
+      },
+      {
+        seq: 13,
+        session_id: "s1",
+        at: 24_000,
+        event: { kind: "state", status: "completed", message: null },
+      },
+    ];
+
+    const index = reader(allEvents, "/repo");
+    expect(index.turnOrder).toEqual(["s1:1", "s1:4", "s1:9"]);
+    expect(index.turns.has("s1:4")).toBe(true);
+    const resolver = createSessionPathResolver({ index, probeDir });
+
+    expect(
+      resolver.resolveSync({ kind: "projectPath", path: "README.md" }, "s1:4"),
+    ).toEqual({ kind: "projectPath", path: "README.md" });
+    expect(
+      await resolver.resolve(
+        { kind: "projectPath", path: "README.md" },
+        "s1:4",
+      ),
+    ).toEqual({ kind: "projectPath", path: "README.md" });
+    expect(
+      await resolver.resolve(
+        { kind: "projectPath", path: "README.md" },
+        "s1:9",
+      ),
+    ).toEqual({ kind: "projectPath", path: "site/README.md" });
+  });
 });
