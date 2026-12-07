@@ -1,7 +1,9 @@
 // @vitest-environment jsdom
+/// <reference types="vite/client" />
 import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
 import { ApprovalCard } from "./ApprovalCard";
+import styleCss from "./style.css?inline";
 const streamEventContent = vi.fn();
 vi.mock("./eventContent", () => ({
   streamEventContent: (...args: unknown[]) => streamEventContent(...args),
@@ -168,4 +170,52 @@ it("aligns Bash approval requests and resolved records with the unified terminal
     container.querySelector(".activity-terminal-stdout")?.textContent,
   ).toContain("[1] Exit 0");
   expect(screen.queryByText("工具结果")).toBeNull();
+});
+
+it("keeps the approval card non-scrolling and pins decision buttons while scrolling long commands inside .activity-well", () => {
+  const longCommand = Array.from(
+    { length: 48 },
+    (_, idx) => `export STEP_${idx}="/very/long/path/segment/${idx}"`,
+  ).join("\n");
+  const style = document.createElement("style");
+  style.textContent = styleCss;
+  document.head.appendChild(style);
+  try {
+    const { container } = render(
+      <section className="approval-dock">
+        <ApprovalCard
+          request={{
+            kind: "approval",
+            request_id: "bash-long",
+            tool: "Bash",
+            input: { command: `bash -euo pipefail -c '\n${longCommand}\n'` },
+          }}
+          onDecision={vi.fn()}
+        />
+      </section>,
+    );
+
+    const dock = container.querySelector<HTMLElement>(".approval-dock")!;
+    const card = container.querySelector<HTMLElement>(".approval-card")!;
+    const header = card.querySelector<HTMLElement>("header")!;
+    const summary = card.querySelector<HTMLElement>(".approval-summary")!;
+    const well = card.querySelector<HTMLElement>(":scope > .activity-well")!;
+    const footer = card.querySelector<HTMLElement>("footer")!;
+
+    expect(window.getComputedStyle(dock).overflow).toBe("visible");
+    expect(window.getComputedStyle(card).display).toBe("flex");
+    expect(window.getComputedStyle(card).flexDirection).toBe("column");
+    expect(window.getComputedStyle(card).overflow).toBe("hidden");
+    expect(window.getComputedStyle(header).flexShrink).toBe("0");
+    expect(window.getComputedStyle(summary).flexShrink).toBe("0");
+    expect(window.getComputedStyle(footer).flexShrink).toBe("0");
+    expect(window.getComputedStyle(well).overflow).toBe("auto");
+    expect(window.getComputedStyle(well).flexShrink).toBe("1");
+    expect(window.getComputedStyle(well).minHeight).toBe("0px");
+
+    expect(screen.getByRole("button", { name: "拒绝" })).toBeTruthy();
+    expect(screen.getByRole("button", { name: "允许一次" })).toBeTruthy();
+  } finally {
+    style.remove();
+  }
 });

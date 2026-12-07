@@ -4534,6 +4534,10 @@ button.user-inline-reference:focus-visible {
   margin-top: var(--space-4);
 }
 .approval-card {
+  display: flex;
+  flex-direction: column;
+  max-height: min(46dvh, 360px);
+  overflow: hidden;
   font-family: var(--font-ui);
   line-height: var(--leading-ui);
   border: 0;
@@ -4553,11 +4557,14 @@ button.user-inline-reference:focus-visible {
 .approval-dock {
   display: grid;
   gap: var(--space-2);
-  max-height: min(36vh, 320px);
-  overflow: auto;
-  overscroll-behavior: contain;
+  overflow: visible;
   border-radius: var(--radius-card);
   margin-bottom: var(--space-2);
+}
+.approval-dock[data-multi="true"] {
+  max-height: min(54dvh, 460px);
+  overflow-y: auto;
+  overscroll-behavior: contain;
 }
 .approval-dock:has(+ .composer-context) {
   margin-bottom: 10px;
@@ -4573,6 +4580,7 @@ button.user-inline-reference:focus-visible {
   font-size: var(--text-sm);
 }
 .approval-card header {
+  flex: 0 0 auto;
   display: flex;
   align-items: center;
   gap: 8px;
@@ -4604,6 +4612,25 @@ button.user-inline-reference:focus-visible {
   margin: 4px 0 0;
   font: 12px/1.6 var(--font-code);
 }
+.approval-card:has(.approval-parameters[open]),
+.approval-card.question-card {
+  max-height: min(54dvh, 440px);
+}
+.approval-dock[data-multi="true"] .approval-card {
+  max-height: min(34dvh, 272px);
+}
+.approval-card > .activity-well {
+  flex: 0 1 auto;
+  min-height: 0;
+  max-height: none;
+  overflow: auto;
+  overscroll-behavior: contain;
+}
+.approval-card > .activity-well > .activity-well-header {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+}
 .approval-card > .activity-well pre {
   margin: 0;
   font: 12px/1.65 var(--font-code);
@@ -4611,6 +4638,7 @@ button.user-inline-reference:focus-visible {
   overflow-wrap: anywhere;
 }
 .approval-card footer {
+  flex: 0 0 auto;
   display: flex;
   align-items: center;
   flex-wrap: wrap;
@@ -4618,6 +4646,8 @@ button.user-inline-reference:focus-visible {
   margin-top: 12px;
 }
 .approval-actions {
+  flex: 0 0 auto;
+  align-self: flex-end;
   display: flex;
   gap: 8px;
   margin-left: auto;
@@ -4657,6 +4687,9 @@ button.user-inline-reference:focus-visible {
 }
 .approval-card footer > .approval-parameters[open] {
   flex-basis: 100%;
+}
+.approval-card footer > .approval-parameters[open] > pre {
+  max-height: min(15dvh, 128px);
 }
 .approval-result-body {
   margin: 8px 0 12px;
@@ -5511,6 +5544,9 @@ button.user-inline-reference:focus-visible {
   margin: 0;
 }
 .approval-summary {
+  flex: 0 0 auto;
+  max-height: 4.8em;
+  overflow-y: auto;
   overflow-wrap: anywhere;
   margin: 8px 0 12px;
   font-size: var(--text-body);
@@ -8714,6 +8750,22 @@ button.task-info-row:not(:disabled):hover,
 .question-card {
   font-family: var(--font-ui);
   line-height: var(--leading-ui);
+}
+.question-fields {
+  flex: 0 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  margin: var(--space-3) 0;
+}
+.question-fields > fieldset:first-child {
+  margin-top: 0;
+}
+.question-fields > fieldset:last-child {
+  margin-bottom: 0;
+}
+.question-card .approval-category {
+  flex: 0 0 auto;
 }
 .question-card fieldset {
   border: 0;

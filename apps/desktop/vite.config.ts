@@ -8,7 +8,12 @@ export default defineConfig({
   build: { target: "es2022" },
   test: {
     css: {
-      include: [/annotations\.css$/, /composerCommands\.css$/, /tokens\.css/],
+      include: [
+        /annotations\.css$/,
+        /composerCommands\.css$/,
+        /tokens\.css/,
+        /style\.css\?inline$/,
+      ],
     },
   },
 });
