@@ -436,7 +436,10 @@ export function SubagentsPanel({
     scope: string;
     settled: boolean;
   }>({ root: null, scope: "", settled: false });
-  const programmaticScrollTop = useRef<number | null>(null);
+  const programmaticScroll = useRef<{
+    top: number;
+    height: number;
+  } | null>(null);
   const [away, setAway] = useState(!(savedPosition?.follow ?? true));
 
   useLayoutEffect(() => {
@@ -463,7 +466,7 @@ export function SubagentsPanel({
     if (!active) {
       wasActive.current = false;
       appliedScroll.current = { root: null, scope: "", settled: false };
-      programmaticScrollTop.current = null;
+      programmaticScroll.current = null;
       return;
     }
     if (!selected || !el) return;
@@ -472,41 +475,53 @@ export function SubagentsPanel({
       !wasActive.current ||
       appliedScroll.current.root !== el ||
       appliedScroll.current.scope !== readingScope;
-    const contentReady =
-      !sessionId || !transcript.loading || transcript.events.length > 0;
+    const allPagesLoaded =
+      !sessionId || (transcript.page > 0 && !transcript.readingMore);
 
-    let frame = 0;
+    let frame1 = 0;
+    let frame2 = 0;
+    const armProgrammaticEchoGuard = () => {
+      programmaticScroll.current = {
+        top: el.scrollTop,
+        height: el.scrollHeight,
+      };
+      frame1 = requestAnimationFrame(() => {
+        frame2 = requestAnimationFrame(() => {
+          programmaticScroll.current = null;
+        });
+      });
+    };
+
     if (position.current.follow) {
       el.scrollTop = el.scrollHeight;
-      programmaticScrollTop.current = el.scrollTop;
-      frame = requestAnimationFrame(() => {
-        programmaticScrollTop.current = null;
-      });
+      armProgrammaticEchoGuard();
       appliedScroll.current = {
         root: el,
         scope: readingScope,
-        settled: contentReady,
+        settled: allPagesLoaded && !transcript.loading,
       };
     } else if (scopeChanged || !appliedScroll.current.settled) {
       el.scrollTop = position.current.top;
-      programmaticScrollTop.current = el.scrollTop;
-      frame = requestAnimationFrame(() => {
-        programmaticScrollTop.current = null;
-      });
+      armProgrammaticEchoGuard();
+      const targetReached =
+        !el.clientHeight || Math.abs(el.scrollTop - position.current.top) <= 1;
       appliedScroll.current = {
         root: el,
         scope: readingScope,
-        settled: contentReady,
+        settled: allPagesLoaded && (!transcript.loading || targetReached),
       };
     }
     wasActive.current = true;
     previousRoot.current = el;
     return () => {
-      if (frame) cancelAnimationFrame(frame);
+      if (frame1) cancelAnimationFrame(frame1);
+      if (frame2) cancelAnimationFrame(frame2);
     };
   }, [
     transcript.events,
     transcript.loading,
+    transcript.page,
+    transcript.readingMore,
     selected?.id,
     active,
     selected?.status,
@@ -655,13 +670,39 @@ export function SubagentsPanel({
               <div
                 className="conversation-scroll"
                 ref={root}
+                onWheel={(e) => {
+                  programmaticScroll.current = null;
+                  appliedScroll.current = {
+                    root: e.currentTarget,
+                    scope: readingScope,
+                    settled: true,
+                  };
+                }}
+                onTouchMove={(e) => {
+                  programmaticScroll.current = null;
+                  appliedScroll.current = {
+                    root: e.currentTarget,
+                    scope: readingScope,
+                    settled: true,
+                  };
+                }}
+                onPointerDown={(e) => {
+                  if (e.target !== e.currentTarget) return;
+                  programmaticScroll.current = null;
+                  appliedScroll.current = {
+                    root: e.currentTarget,
+                    scope: readingScope,
+                    settled: true,
+                  };
+                }}
                 onScroll={(e) => {
                   const el = e.currentTarget;
                   if (!active || !el.clientHeight) return;
                   if (!appliedScroll.current.settled) return;
                   if (
-                    programmaticScrollTop.current !== null &&
-                    Math.abs(el.scrollTop - programmaticScrollTop.current) <= 1
+                    programmaticScroll.current !== null &&
+                    el.scrollHeight === programmaticScroll.current.height &&
+                    Math.abs(el.scrollTop - programmaticScroll.current.top) <= 1
                   ) {
                     return;
                   }

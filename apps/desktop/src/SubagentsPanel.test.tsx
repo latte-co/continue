@@ -13,8 +13,10 @@ import { request } from "./api";
 import {
   clearAllSubagentTranscriptCache,
   clearSubagentSessionCache,
+  DEFAULT_MAX_SUBAGENT_CACHE_BYTES,
+  subagentTranscriptCache,
 } from "./subagentTranscriptCache";
-import type { Subagent } from "./protocol";
+import type { Event, Subagent } from "./protocol";
 afterEach(() => {
   cleanup();
   clearAllSubagentTranscriptCache();
@@ -596,4 +598,283 @@ it("restores each subagent's scroll offset when manually switching between subag
   );
   expect(scroll.scrollTop).toBe(240);
   expect(screen.getByRole("button", { name: "回到最新" })).toBeTruthy();
+});
+
+it("waits for all paginated history pages after transcript cache eviction before settling reading scroll restoration", async () => {
+  const mockRequest = vi.mocked(request);
+  let gateReloadPages = false;
+  const pendingPages: Array<() => void> = [];
+
+  const makeEvents = (startSeq: number, count: number): Event[] =>
+    Array.from({ length: count }, (_, idx) => ({
+      session_id: "s-evicted-paged",
+      seq: startSeq + idx,
+      at: 100 + startSeq + idx,
+      event: {
+        kind: "text",
+        text: `segment-${startSeq + idx}`,
+      },
+    }));
+
+  let simulatedScrollHeight = 1600;
+  let internalScrollTop = 0;
+
+  mockRequest.mockImplementation(async (_host, payload) => {
+    if (payload.method !== "subagent_history") {
+      throw new Error("unexpected method");
+    }
+    if (payload.task_id === "beta-evictor") {
+      simulatedScrollHeight = 1600;
+      return {
+        kind: "subagent_history",
+        events: makeEvents(1, 4),
+        incomplete: false,
+        has_more: false,
+        source_has_more: false,
+        source: "stream",
+        after: 4,
+      };
+    }
+    const pageIndex = payload.after === null ? 1 : payload.after === 2 ? 2 : 3;
+    if (gateReloadPages) {
+      await new Promise<void>((resolve) => {
+        pendingPages.push(resolve);
+      });
+    }
+    if (pageIndex === 1) {
+      simulatedScrollHeight = 360;
+      return {
+        kind: "subagent_history",
+        events: makeEvents(1, 2),
+        incomplete: false,
+        has_more: true,
+        source_has_more: false,
+        source: "stream",
+        after: 2,
+      };
+    }
+    if (pageIndex === 2) {
+      simulatedScrollHeight = 620;
+      return {
+        kind: "subagent_history",
+        events: makeEvents(3, 2),
+        incomplete: false,
+        has_more: true,
+        source_has_more: false,
+        source: "stream",
+        after: 4,
+      };
+    }
+    simulatedScrollHeight = 1600;
+    return {
+      kind: "subagent_history",
+      events: makeEvents(5, 2),
+      incomplete: false,
+      has_more: false,
+      source_has_more: false,
+      source: "stream",
+      after: 6,
+    };
+  });
+
+  try {
+    const state = {
+      tasks: [
+        task("alpha-paged", "completed"),
+        task("beta-evictor", "completed"),
+      ],
+      loading: false,
+      error: "",
+      truncated: false,
+    };
+    const view = render(
+      <SubagentsPanel
+        state={state}
+        hostId="local"
+        sessionId="s-evicted-paged"
+        active
+      />,
+    );
+    fireEvent.click(screen.getByRole("button", { name: "完成 · 2" }));
+    for (let i = 0; i < 6; i++) {
+      await act(async () => {});
+    }
+
+    const scroll = document.querySelector(
+      ".subagent-conversation .conversation-scroll",
+    ) as HTMLDivElement;
+    Object.defineProperties(scroll, {
+      clientHeight: { value: 300, configurable: true },
+      scrollHeight: {
+        get: () => simulatedScrollHeight,
+        configurable: true,
+      },
+      scrollTop: {
+        get: () => internalScrollTop,
+        set: (next: number) => {
+          const maxTop = Math.max(0, simulatedScrollHeight - 300);
+          internalScrollTop = Math.max(0, Math.min(next, maxTop));
+        },
+        configurable: true,
+      },
+    });
+
+    // 1. User reads alpha-paged at 700px (away from tail)
+    scroll.scrollTop = 700;
+    fireEvent.scroll(scroll);
+    expect(
+      subagentTranscriptCache.getReadingPosition(
+        "local",
+        "s-evicted-paged",
+        "alpha-paged",
+      ),
+    ).toEqual({ top: 700, follow: false });
+
+    // 2. Switch to beta-evictor and evict transcript entries while preserving UI reading positions
+    fireEvent.click(screen.getByRole("button", { name: /beta-evictor/ }));
+    await act(async () => {});
+    subagentTranscriptCache.setMaxSizeForTests(1);
+    subagentTranscriptCache.setMaxSizeForTests(
+      DEFAULT_MAX_SUBAGENT_CACHE_BYTES,
+    );
+    expect(
+      subagentTranscriptCache.get("local", "s-evicted-paged", "alpha-paged"),
+    ).toBeUndefined();
+    expect(
+      subagentTranscriptCache.getReadingPosition(
+        "local",
+        "s-evicted-paged",
+        "alpha-paged",
+      ),
+    ).toEqual({ top: 700, follow: false });
+
+    // 3. Switch back to evicted alpha-paged and step through pages 1 -> 2 -> 3 with clamping scroll events
+    gateReloadPages = true;
+    simulatedScrollHeight = 300;
+    fireEvent.click(screen.getByRole("button", { name: /alpha-paged/ }));
+    await act(async () => {});
+    fireEvent.scroll(scroll);
+    expect(
+      subagentTranscriptCache.getReadingPosition(
+        "local",
+        "s-evicted-paged",
+        "alpha-paged",
+      ),
+    ).toEqual({ top: 700, follow: false });
+
+    // Page 1 arrives (scrollHeight=360 -> clamps scrollTop to 60, has_more=true)
+    expect(pendingPages.length).toBe(1);
+    await act(async () => {
+      pendingPages.shift()!();
+    });
+    await act(async () => {});
+    expect(scroll.scrollTop).toBe(60);
+    // Simulate async browser scroll event after clamping on Page 1
+    fireEvent.scroll(scroll);
+    expect(
+      subagentTranscriptCache.getReadingPosition(
+        "local",
+        "s-evicted-paged",
+        "alpha-paged",
+      ),
+    ).toEqual({ top: 700, follow: false });
+
+    // Page 2 arrives (scrollHeight=620 -> clamps scrollTop to 320, has_more=true)
+    expect(pendingPages.length).toBe(1);
+    await act(async () => {
+      pendingPages.shift()!();
+    });
+    await act(async () => {});
+    expect(scroll.scrollTop).toBe(320);
+    fireEvent.scroll(scroll);
+    expect(
+      subagentTranscriptCache.getReadingPosition(
+        "local",
+        "s-evicted-paged",
+        "alpha-paged",
+      ),
+    ).toEqual({ top: 700, follow: false });
+
+    // Page 3 final page arrives (scrollHeight=1600, has_more=false) -> restores exact 700px!
+    expect(pendingPages.length).toBe(1);
+    await act(async () => {
+      pendingPages.shift()!();
+    });
+    await act(async () => {});
+    expect(scroll.scrollTop).toBe(700);
+    expect(screen.getByRole("button", { name: "回到最新" })).toBeTruthy();
+
+    // 4. Close & reopen tab (unmount -> evict transcript cache -> fresh mount) across 3 paginated pages
+    view.unmount();
+    subagentTranscriptCache.setMaxSizeForTests(1);
+    subagentTranscriptCache.setMaxSizeForTests(
+      DEFAULT_MAX_SUBAGENT_CACHE_BYTES,
+    );
+    expect(
+      subagentTranscriptCache.get("local", "s-evicted-paged", "alpha-paged"),
+    ).toBeUndefined();
+    simulatedScrollHeight = 300;
+    internalScrollTop = 0;
+
+    render(
+      <SubagentsPanel
+        state={state}
+        taskId="alpha-paged"
+        hostId="local"
+        sessionId="s-evicted-paged"
+        active
+      />,
+    );
+    const reopenedScroll = document.querySelector(
+      ".subagent-conversation .conversation-scroll",
+    ) as HTMLDivElement;
+    Object.defineProperties(reopenedScroll, {
+      clientHeight: { value: 300, configurable: true },
+      scrollHeight: {
+        get: () => simulatedScrollHeight,
+        configurable: true,
+      },
+      scrollTop: {
+        get: () => internalScrollTop,
+        set: (next: number) => {
+          const maxTop = Math.max(0, simulatedScrollHeight - 300);
+          internalScrollTop = Math.max(0, Math.min(next, maxTop));
+        },
+        configurable: true,
+      },
+    });
+    await act(async () => {});
+    fireEvent.scroll(reopenedScroll);
+
+    for (const expectedClampedTop of [60, 320, 700]) {
+      expect(pendingPages.length).toBe(1);
+      await act(async () => {
+        pendingPages.shift()!();
+      });
+      await act(async () => {});
+      expect(reopenedScroll.scrollTop).toBe(expectedClampedTop);
+      fireEvent.scroll(reopenedScroll);
+    }
+    expect(reopenedScroll.scrollTop).toBe(700);
+    expect(
+      subagentTranscriptCache.getReadingPosition(
+        "local",
+        "s-evicted-paged",
+        "alpha-paged",
+      ),
+    ).toEqual({ top: 700, follow: false });
+  } finally {
+    subagentTranscriptCache.setMaxSizeForTests(
+      DEFAULT_MAX_SUBAGENT_CACHE_BYTES,
+    );
+    mockRequest.mockImplementation(async () => ({
+      kind: "subagent_history",
+      events: [],
+      incomplete: false,
+      has_more: false,
+      source_has_more: false,
+      source: "stream",
+      after: null,
+    }));
+  }
 });
