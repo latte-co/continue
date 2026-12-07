@@ -1210,11 +1210,24 @@ describe("sessionPathResolver", () => {
       ),
     ).toEqual({ kind: "projectPath", path: "docs/index.md" });
 
-    // Undoing `r1` appends a reverted `turn_changes` snapshot after the autonomous turn.
-    const afterUndo: Event[] = [
+    // Undoing `r1` appends `unknown` then `reverted` `turn_changes` snapshots
+    // after the autonomous turn (matching `UndoTurnChanges` on the server).
+    const afterUndoUnknown: Event[] = [
       ...beforeUndo,
       {
         seq: 10,
+        session_id: "s1",
+        at: 19_000,
+        event: {
+          kind: "turn_changes",
+          changes: { ...turn0Changes, undo: "unknown" },
+        },
+      },
+    ];
+    const afterUndo: Event[] = [
+      ...afterUndoUnknown,
+      {
+        seq: 11,
         session_id: "s1",
         at: 20_000,
         event: {
@@ -1247,17 +1260,23 @@ describe("sessionPathResolver", () => {
       ).toEqual({ kind: "projectPath", path: "site/index.md" });
     }
 
-    // Even a paginated tail starting at the autonomous turn (only seeing the reverted snapshot)
-    // must keep `docs/index.md` rather than attributing the reverted edit to the autonomous turn.
-    const resolverPaginated = createSessionPathResolver({
-      index: buildSessionPathIndex(afterUndo.slice(4), "/repo"),
-      probeDir,
-    });
-    expect(
-      await resolverPaginated.resolve(
-        { kind: "projectPath", path: "index.md" },
-        "s1:5",
-      ),
-    ).toEqual({ kind: "projectPath", path: "docs/index.md" });
+    // Paginated tail starting at the autonomous turn (missing Turn 0's `ready`,
+    // so `unknown` is `firstSeq` on this page) must keep `docs/index.md` for
+    // both completed undo (`unknown` + `reverted`) and failed undo (`unknown` only).
+    for (const paginatedSlice of [
+      afterUndo.slice(4),
+      afterUndoUnknown.slice(4),
+    ]) {
+      const resolverPaginated = createSessionPathResolver({
+        index: buildSessionPathIndex(paginatedSlice, "/repo"),
+        probeDir,
+      });
+      expect(
+        await resolverPaginated.resolve(
+          { kind: "projectPath", path: "index.md" },
+          "s1:5",
+        ),
+      ).toEqual({ kind: "projectPath", path: "docs/index.md" });
+    }
   });
 });

@@ -1314,12 +1314,22 @@ export function buildSessionPathIndex(
       if (ev.tool_use_id && seenToolIds.has(ev.tool_use_id)) continue;
       processToolLike(currentTurn, ev.tool, ev.input, undefined);
     } else if (ev.kind === "turn_changes") {
-      // Cross-turn status updates (e.g. an undo snapshot appended after a later
-      // autonomous report) belong to the originating `request_id` turn and must
-      // not attribute the earlier turn's paths to the later turn.
+      // Cross-turn status updates (e.g. `UndoTurnChanges` appending `unknown`
+      // then `reverted` after a later autonomous report) belong to the
+      // originating `request_id` turn and must not attribute the earlier turn's
+      // paths to the later turn, even on a paginated tail page whose `firstSeq`
+      // is the `unknown` transition.
       const record = allTurnChanges.get(ev.changes.request_id);
       if (!record || record.firstSeq !== entry.seq) continue;
-      if (ev.changes.undo === "reverted") continue;
+      if (
+        pass2Settled ||
+        ev.changes.undo === "reverted" ||
+        (ev.changes.undo === "unknown" &&
+          (!ev.changes.interrupted ||
+            record.latest.changes.undo === "reverted"))
+      ) {
+        continue;
+      }
       for (const change of record.latest.changes.summary.entries) {
         if (change.status === "D" || change.status === "deleted") continue;
         const item = resolveItemAgainst(
