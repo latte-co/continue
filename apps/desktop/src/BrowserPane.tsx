@@ -26,10 +26,44 @@ type ExternalAppPrompt = {
   scheme: string;
   appName?: string | null;
   site?: string | null;
+  scope?: string | null;
+  ttlMs?: number | null;
+};
+type ActiveExternalPrompt = ExternalAppPrompt & {
+  committedScope: string;
 };
 export const MAX_RETAINED_BROWSERS = 6;
 export const BROWSER_IDLE_TTL_MS = 2 * 60 * 60 * 1000;
+export const EXTERNAL_APP_PROMPT_TTL_MS = 120 * 1000;
 const retainedHiddenBrowsers = new Map<string, () => void>();
+
+function promptScope(value: string): string | null {
+  if (!value || value === "about:blank") return "about:blank";
+  const valid = webLink(value);
+  return valid ? new URL(valid).origin : null;
+}
+
+function promptInvalidatedByNavigation(
+  prompt: ActiveExternalPrompt,
+  nextRawUrl: string,
+): boolean {
+  const nextScope = promptScope(nextRawUrl);
+  if (nextScope === null) return true;
+  if (nextScope === "about:blank") {
+    return (
+      prompt.committedScope !== "about:blank" ||
+      Boolean(prompt.scope && prompt.scope !== "about:blank") ||
+      Boolean(prompt.site)
+    );
+  }
+  if (
+    nextScope !== prompt.committedScope &&
+    (!prompt.scope || nextScope !== prompt.scope)
+  ) {
+    return true;
+  }
+  return false;
+}
 
 export function BrowserPane({
   workspaceId,
@@ -55,11 +89,12 @@ export function BrowserPane({
     image: string;
   } | null>(null);
   const [externalPrompt, setExternalPrompt] =
-    useState<ExternalAppPrompt | null>(null);
+    useState<ActiveExternalPrompt | null>(null);
   const [externalBusy, setExternalBusy] = useState(false);
-  const externalPromptRef = useRef<ExternalAppPrompt | null>(null);
+  const externalPromptRef = useRef<ActiveExternalPrompt | null>(null);
   externalPromptRef.current = externalPrompt;
   const externalBusyRef = useRef(false);
+  const syncRef = useRef<(() => void) | null>(null);
   const queue = useRef<Promise<unknown>>(Promise.resolve());
   const activeRef = useRef(active);
   activeRef.current = active;
@@ -88,7 +123,22 @@ export function BrowserPane({
       },
     },
   ]);
-  useEffect(() => setAddress(tab.url), [tab.url]);
+  useEffect(() => {
+    setAddress(tab.url);
+    const current = externalPromptRef.current;
+    if (
+      current &&
+      !externalBusyRef.current &&
+      promptInvalidatedByNavigation(current, tab.url)
+    ) {
+      externalPromptRef.current = null;
+      setExternalPrompt(null);
+      void invoke("browser_dismiss_external_app", {
+        id: nativeId,
+        token: current.token,
+      }).catch(() => undefined);
+    }
+  }, [tab.url, nativeId]);
   useEffect(() => {
     if (!active && externalPromptRef.current && !externalBusyRef.current) {
       const token = externalPromptRef.current.token;
@@ -100,6 +150,31 @@ export function BrowserPane({
       }).catch(() => undefined);
     }
   }, [active, nativeId]);
+  useEffect(() => {
+    syncRef.current?.();
+  }, [externalPrompt]);
+  useEffect(() => {
+    if (!externalPrompt) return;
+    const ttl =
+      typeof externalPrompt.ttlMs === "number" && externalPrompt.ttlMs > 0
+        ? externalPrompt.ttlMs
+        : EXTERNAL_APP_PROMPT_TTL_MS;
+    const token = externalPrompt.token;
+    const timer = setTimeout(() => {
+      if (
+        externalPromptRef.current?.token === token &&
+        !externalBusyRef.current
+      ) {
+        externalPromptRef.current = null;
+        setExternalPrompt(null);
+        void invoke("browser_dismiss_external_app", {
+          id: nativeId,
+          token,
+        }).catch(() => undefined);
+      }
+    }, ttl);
+    return () => clearTimeout(timer);
+  }, [externalPrompt, nativeId]);
   function dismissExternalPrompt() {
     const current = externalPromptRef.current;
     if (!current || externalBusyRef.current) return;
@@ -181,13 +256,17 @@ export function BrowserPane({
           if (disposed || payload.id !== nativeId) return;
           const url = payload.url === "about:blank" ? "" : webLink(payload.url);
           if (url === null) return;
+          const activePrompt = externalPromptRef.current;
           if (
-            externalPromptRef.current?.site &&
-            url &&
-            new URL(url).host !== externalPromptRef.current.site
+            activePrompt &&
+            promptInvalidatedByNavigation(activePrompt, payload.url)
           ) {
             externalPromptRef.current = null;
             setExternalPrompt(null);
+            void invoke("browser_dismiss_external_app", {
+              id: nativeId,
+              token: activePrompt.token,
+            }).catch(() => undefined);
           }
           if (metadataUrl !== url || payload.record === true) {
             metadataVersion++;
@@ -254,15 +333,11 @@ export function BrowserPane({
       }),
       listen<ExternalAppPrompt>("browser-external-app", ({ payload }) => {
         if (disposed || payload.id !== nativeId) return;
-        if (!activeRef.current || quitting.current) {
-          void invoke("browser_dismiss_external_app", {
-            id: nativeId,
-            token: payload.token,
-          }).catch(() => undefined);
-          return;
-        }
-        if (externalPromptRef.current) {
-          if (externalPromptRef.current.token !== payload.token) {
+        if (!activeRef.current || quitting.current || externalBusyRef.current) {
+          if (
+            !externalBusyRef.current ||
+            externalPromptRef.current?.token !== payload.token
+          ) {
             void invoke("browser_dismiss_external_app", {
               id: nativeId,
               token: payload.token,
@@ -270,11 +345,36 @@ export function BrowserPane({
           }
           return;
         }
+        const previous = externalPromptRef.current;
+        if (previous && previous.token !== payload.token) {
+          void invoke("browser_dismiss_external_app", {
+            id: nativeId,
+            token: previous.token,
+          }).catch(() => undefined);
+        }
+        const nextPrompt: ActiveExternalPrompt = {
+          ...payload,
+          committedScope: promptScope(metadataUrl) ?? "about:blank",
+        };
         externalBusyRef.current = false;
         setExternalBusy(false);
-        externalPromptRef.current = payload;
-        setExternalPrompt(payload);
+        externalPromptRef.current = nextPrompt;
+        setExternalPrompt(nextPrompt);
       }),
+      listen<{ id: string }>(
+        "browser-external-app-invalidated",
+        ({ payload }) => {
+          if (
+            !disposed &&
+            payload.id === nativeId &&
+            externalPromptRef.current &&
+            !externalBusyRef.current
+          ) {
+            externalPromptRef.current = null;
+            setExternalPrompt(null);
+          }
+        },
+      ),
     ];
     void enqueue(async () => {
       await Promise.all(listeners);
@@ -380,23 +480,26 @@ export function BrowserPane({
       frame = requestAnimationFrame(() => {
         if (disposed || quitting.current) return;
         const box = surface.current?.getBoundingClientRect();
+        const modalOpen =
+          activeRef.current && Boolean(externalPromptRef.current);
         const overlay =
           !!box &&
-          [
-            ...document.querySelectorAll<HTMLElement>(
-              '[role="dialog"], [role="menu"], [role="listbox"], .status-center-popover, .task-overview-popover',
-            ),
-          ].some((element) => {
-            const rect = element.getBoundingClientRect();
-            return (
-              rect.width > 0 &&
-              rect.height > 0 &&
-              rect.left < box.right &&
-              rect.right > box.left &&
-              rect.top < box.bottom &&
-              rect.bottom > box.top
-            );
-          });
+          (modalOpen ||
+            [
+              ...document.querySelectorAll<HTMLElement>(
+                '.ui-dialog-backdrop, .modal-backdrop, .annotation-backdrop, [role="dialog"], [role="menu"], [role="listbox"], .status-center-popover, .task-overview-popover',
+              ),
+            ].some((element) => {
+              const rect = element.getBoundingClientRect();
+              return (
+                rect.width > 0 &&
+                rect.height > 0 &&
+                rect.left < box.right &&
+                rect.right > box.left &&
+                rect.top < box.bottom &&
+                rect.bottom > box.top
+              );
+            }));
         const bounds =
           activeRef.current &&
           !!tab.url &&
@@ -413,6 +516,7 @@ export function BrowserPane({
         void send();
       });
     };
+    syncRef.current = sync;
     const resize = new ResizeObserver(sync);
     if (surface.current) resize.observe(surface.current);
     const mutations = new MutationObserver(sync);
@@ -426,6 +530,7 @@ export function BrowserPane({
     sync();
     return () => {
       disposed = true;
+      if (syncRef.current === sync) syncRef.current = null;
       cancelAnimationFrame(frame);
       resize.disconnect();
       mutations.disconnect();

@@ -187,21 +187,27 @@ pub async fn browser_create(
     } else {
         parse_url(&url, dev.as_ref())?
     };
+    if let Ok(mut external) = app.state::<Tools>().external.lock() {
+        external.init_tab(&name, &initial, std::time::Instant::now());
+    }
     let page_id = id.clone();
     let title_id = id.clone();
     let popup_id = id.clone();
     let popup_app = app.clone();
     let popup_dev = dev.clone();
     let navigation_app = app.clone();
-    let builder = WebviewBuilder::new(name, WebviewUrl::External(initial))
+    let builder = WebviewBuilder::new(name.clone(), WebviewUrl::External(initial))
         // macos_browser.m replaces this nonpersistent store with a shared,
         // isolated browser profile (persistent on macOS 14+).
         .incognito(true)
         .on_navigation(move |url| {
             let name = format!("browser-{page_id}");
+            let tools = navigation_app.state::<Tools>();
             if url.as_str() == "about:blank" || allowed(url, dev.as_ref()) {
+                if let Ok(mut external) = tools.external.lock() {
+                    external.note_navigation(&name, url, std::time::Instant::now());
+                }
                 // A genuine navigation supersedes a data-clear refresh that failed.
-                let tools = navigation_app.state::<Tools>();
                 if let Ok(mut ignored) = tools.suppressed.lock()
                     && ignored.get(&name).is_some_and(|old| old != url.as_str())
                 {
@@ -210,15 +216,24 @@ pub async fn browser_create(
                 return true;
             }
             if external_app_allowed(url) {
-                request_external_app(&navigation_app, &page_id, url.clone());
+                request_external_app(&navigation_app, &page_id, url.clone(), false);
             }
             false
         })
         .on_page_load(move |view, payload| {
-            if let Some(scope) = page_scope(payload.url())
-                && let Ok(mut external) = view.app_handle().state::<Tools>().external.lock()
-            {
-                external.invalidate_on_scope_change(view.label(), &scope);
+            let invalidated = view
+                .app_handle()
+                .state::<Tools>()
+                .external
+                .lock()
+                .map(|mut external| external.note_page_load(view.label(), payload.url()))
+                .unwrap_or(false);
+            if invalidated {
+                let _ = view.app_handle().emit_to(
+                    "main",
+                    "browser-external-app-invalidated",
+                    serde_json::json!({ "id": id }),
+                );
             }
             let finished = matches!(payload.event(), tauri::webview::PageLoadEvent::Finished);
             let ignored = finished
@@ -261,27 +276,33 @@ pub async fn browser_create(
                     },
                 );
             } else if external_app_allowed(&url) {
-                request_external_app(&popup_app, &popup_id, url);
+                request_external_app(&popup_app, &popup_id, url, true);
             }
             tauri::webview::NewWindowResponse::Deny
         })
         .on_download(super::browser_downloads::handle);
-    let browser = view
-        .window()
-        .add_child(
-            builder,
-            tauri::LogicalPosition::new(bounds.x, bounds.y),
-            tauri::LogicalSize::new(bounds.width, bounds.height),
-        )
-        .map_err(|e| e.to_string())?;
+    let browser = match view.window().add_child(
+        builder,
+        tauri::LogicalPosition::new(bounds.x, bounds.y),
+        tauri::LogicalSize::new(bounds.width, bounds.height),
+    ) {
+        Ok(browser) => browser,
+        Err(error) => {
+            if let Ok(mut external) = app.state::<Tools>().external.lock() {
+                external.remove(&name);
+            }
+            return Err(error.to_string());
+        }
+    };
     browser.hide().map_err(|e| e.to_string())
 }
 #[tauri::command]
 pub async fn browser_sync(view: Webview, id: String, bounds: Option<Bounds>) -> Result<(), String> {
     caller(&view)?;
+    let name = label(&id)?;
     let browser = view
         .app_handle()
-        .get_webview(&label(&id)?)
+        .get_webview(&name)
         .ok_or("浏览器标签已关闭")?;
     if let Some(bounds) = bounds {
         bounds.validate()?;
@@ -291,8 +312,15 @@ pub async fn browser_sync(view: Webview, id: String, bounds: Option<Bounds>) -> 
                 size: tauri::LogicalSize::new(bounds.width, bounds.height).into(),
             })
             .map_err(|e| e.to_string())?;
-        browser.show().map_err(|e| e.to_string())
+        browser.show().map_err(|e| e.to_string())?;
+        if let Ok(mut external) = view.app_handle().state::<Tools>().external.lock() {
+            external.set_visible(&name, true);
+        }
+        Ok(())
     } else {
+        if let Ok(mut external) = view.app_handle().state::<Tools>().external.lock() {
+            external.set_visible(&name, false);
+        }
         browser.hide().map_err(|e| e.to_string())
     }
 }
@@ -396,13 +424,29 @@ pub async fn browser_action(
 }
 const EXTERNAL_RESOLVE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
 const EXTERNAL_APP_GRANT_TTL: std::time::Duration = std::time::Duration::from_secs(120);
+const PROVISIONAL_SOURCE_WINDOW: std::time::Duration = std::time::Duration::from_secs(5);
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ResolvedExternalApp {
+    app_path: String,
+    bundle_id: String,
+}
 
 #[derive(Clone, Debug)]
 struct ExternalAppGrant {
     token: String,
-    page_scope: String,
+    request_scope: String,
+    committed_fence: Option<String>,
     target_url: tauri::Url,
+    target_app: Option<ResolvedExternalApp>,
     expires_at: std::time::Instant,
+}
+
+#[derive(Clone, Debug)]
+struct CapturedSource {
+    reservation: u64,
+    request_scope: String,
+    site: Option<String>,
 }
 
 #[derive(Clone, Serialize)]
@@ -414,24 +458,110 @@ struct ExternalAppEvent {
     scheme: String,
     app_name: Option<String>,
     site: Option<String>,
+    scope: String,
+    ttl_ms: u64,
 }
 
 enum ExternalSlot {
     Resolving {
         reservation: u64,
         started_at: std::time::Instant,
+        request_scope: String,
+        committed_fence: Option<String>,
     },
     Pending(ExternalAppGrant),
 }
 
 #[derive(Default)]
+struct TabNavigationState {
+    committed_url: Option<tauri::Url>,
+    provisional_nav: Option<(tauri::Url, std::time::Instant)>,
+    visible: bool,
+}
+
+#[derive(Default)]
 struct ExternalAppStore {
     next_reservation: u64,
+    tabs: std::collections::HashMap<String, TabNavigationState>,
     slots: std::collections::HashMap<String, ExternalSlot>,
 }
 
 impl ExternalAppStore {
-    fn begin_resolve(&mut self, label: &str, now: std::time::Instant) -> Option<u64> {
+    fn init_tab(&mut self, label: &str, initial: &tauri::Url, now: std::time::Instant) {
+        self.slots.remove(label);
+        self.tabs.insert(
+            label.to_string(),
+            TabNavigationState {
+                committed_url: None,
+                provisional_nav: Some((initial.clone(), now)),
+                visible: false,
+            },
+        );
+    }
+
+    fn set_visible(&mut self, label: &str, visible: bool) {
+        self.tabs.entry(label.to_string()).or_default().visible = visible;
+    }
+
+    fn is_visible(&self, label: &str) -> bool {
+        self.tabs.get(label).is_some_and(|tab| tab.visible)
+    }
+
+    fn note_navigation(&mut self, label: &str, url: &tauri::Url, now: std::time::Instant) {
+        self.tabs
+            .entry(label.to_string())
+            .or_default()
+            .provisional_nav = Some((url.clone(), now));
+    }
+
+    fn note_page_load(&mut self, label: &str, url: &tauri::Url) -> bool {
+        let tab = self.tabs.entry(label.to_string()).or_default();
+        tab.committed_url = Some(url.clone());
+        tab.provisional_nav = None;
+        let new_scope = page_scope(url);
+        let invalidate = match self.slots.get_mut(label) {
+            Some(ExternalSlot::Pending(grant)) => match &grant.committed_fence {
+                Some(fence) => new_scope.as_deref() != Some(fence.as_str()),
+                None => {
+                    if new_scope.as_deref() == Some(grant.request_scope.as_str()) {
+                        grant.committed_fence = new_scope;
+                        false
+                    } else {
+                        true
+                    }
+                }
+            },
+            Some(ExternalSlot::Resolving {
+                committed_fence,
+                request_scope,
+                ..
+            }) => match committed_fence {
+                Some(fence) => new_scope.as_deref() != Some(fence.as_str()),
+                None => {
+                    if new_scope.as_deref() == Some(request_scope.as_str()) {
+                        *committed_fence = new_scope;
+                        false
+                    } else {
+                        true
+                    }
+                }
+            },
+            None => false,
+        };
+        if invalidate {
+            self.slots.remove(label);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn begin_resolve(
+        &mut self,
+        label: &str,
+        from_new_window: bool,
+        now: std::time::Instant,
+    ) -> Option<CapturedSource> {
         match self.slots.get(label) {
             Some(ExternalSlot::Resolving { started_at, .. })
                 if now.saturating_duration_since(*started_at) < EXTERNAL_RESOLVE_TIMEOUT =>
@@ -443,6 +573,27 @@ impl ExternalAppStore {
             }
             _ => {}
         }
+        let tab = self.tabs.get_mut(label)?;
+        let source_url = if from_new_window {
+            tab.committed_url
+                .as_ref()
+                .or_else(|| tab.provisional_nav.as_ref().map(|(url, _)| url))?
+                .clone()
+        } else if let Some(committed) = tab.committed_url.clone() {
+            match tab.provisional_nav.take() {
+                Some((provisional, at))
+                    if now.saturating_duration_since(at) <= PROVISIONAL_SOURCE_WINDOW =>
+                {
+                    provisional
+                }
+                _ => committed,
+            }
+        } else {
+            tab.provisional_nav.as_ref().map(|(url, _)| url.clone())?
+        };
+        let request_scope = page_scope(&source_url)?;
+        let site = site_host(&source_url);
+        let committed_fence = tab.committed_url.as_ref().and_then(page_scope);
         self.next_reservation = self.next_reservation.wrapping_add(1).max(1);
         let reservation = self.next_reservation;
         self.slots.insert(
@@ -450,18 +601,44 @@ impl ExternalAppStore {
             ExternalSlot::Resolving {
                 reservation,
                 started_at: now,
+                request_scope: request_scope.clone(),
+                committed_fence,
             },
         );
-        Some(reservation)
+        Some(CapturedSource {
+            reservation,
+            request_scope,
+            site,
+        })
     }
 
-    fn finish_resolve(&mut self, label: &str, reservation: u64, grant: ExternalAppGrant) -> bool {
-        if !matches!(
-            self.slots.get(label),
-            Some(ExternalSlot::Resolving { reservation: active, .. }) if *active == reservation
-        ) {
+    fn finish_resolve(
+        &mut self,
+        label: &str,
+        reservation: u64,
+        mut grant: ExternalAppGrant,
+    ) -> bool {
+        let Some(ExternalSlot::Resolving {
+            reservation: active,
+            committed_fence,
+            ..
+        }) = self.slots.get(label)
+        else {
+            return false;
+        };
+        if *active != reservation {
             return false;
         }
+        let expected_fence = committed_fence.clone();
+        let Some(tab) = self.tabs.get(label) else {
+            self.slots.remove(label);
+            return false;
+        };
+        if tab.committed_url.as_ref().and_then(page_scope) != expected_fence {
+            self.slots.remove(label);
+            return false;
+        }
+        grant.committed_fence = expected_fence;
         self.slots
             .insert(label.to_string(), ExternalSlot::Pending(grant));
         true
@@ -489,9 +666,8 @@ impl ExternalAppStore {
         &mut self,
         label: &str,
         token: &str,
-        current_scope: Option<&str>,
         now: std::time::Instant,
-    ) -> Result<tauri::Url, String> {
+    ) -> Result<(tauri::Url, Option<ResolvedExternalApp>), String> {
         let Some(ExternalSlot::Pending(grant)) = self.slots.get(label) else {
             return Err("外部应用请求已过期，请在页面中重新点击".into());
         };
@@ -504,30 +680,26 @@ impl ExternalAppStore {
         if now >= grant.expires_at {
             return Err("外部应用确认已过期，请在页面中重新点击".into());
         }
-        if current_scope != Some(grant.page_scope.as_str()) {
+        let Some(tab) = self.tabs.get(label) else {
+            return Err("浏览器标签已关闭".into());
+        };
+        if tab.committed_url.as_ref().and_then(page_scope) != grant.committed_fence {
             return Err("页面已变化，请在页面中重新操作".into());
         }
         if !external_app_allowed(&grant.target_url) {
             return Err("不支持打开此类型的外部链接".into());
         }
-        Ok(grant.target_url)
-    }
-
-    fn invalidate_on_scope_change(&mut self, label: &str, scope: &str) {
-        if matches!(
-            self.slots.get(label),
-            Some(ExternalSlot::Pending(grant)) if grant.page_scope != scope
-        ) {
-            self.slots.remove(label);
-        }
+        Ok((grant.target_url, grant.target_app))
     }
 
     fn remove(&mut self, label: &str) {
         self.slots.remove(label);
+        self.tabs.remove(label);
     }
 
     fn clear(&mut self) {
         self.slots.clear();
+        self.tabs.clear();
     }
 }
 
@@ -535,43 +707,60 @@ async fn prepare_external_app(
     app: &tauri::AppHandle,
     name: &str,
     id: &str,
+    captured: CapturedSource,
     target: tauri::Url,
 ) -> Option<(ExternalAppGrant, ExternalAppEvent)> {
-    let browser = app.get_webview(name)?;
-    let initial_page = browser.url().ok()?;
-    let scope = page_scope(&initial_page)?;
-    let site = site_host(&initial_page);
+    let _browser = app.get_webview(name)?;
     #[cfg(target_os = "macos")]
-    let app_name = {
+    let (app_name, target_app) = {
+        let bridge_view = app.get_webview("main").or_else(|| app.get_webview(name))?;
         let (result, _) =
-            super::browser_native::run(&browser, "resolve-app", target.as_str(), false)
+            super::browser_native::run(&bridge_view, "resolve-app", target.as_str(), false)
                 .await
                 .ok()?;
         if result.get("installed").and_then(serde_json::Value::as_bool) != Some(true) {
             return None;
         }
-        result
+        let app_path = result
+            .get("appPath")
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())?
+            .to_owned();
+        let bundle_id = result
+            .get("bundleId")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_owned();
+        let app_name = result
             .get("appName")
             .and_then(serde_json::Value::as_str)
             .map(str::trim)
             .filter(|value| !value.is_empty())
-            .map(str::to_owned)
+            .map(str::to_owned);
+        (
+            app_name,
+            Some(ResolvedExternalApp {
+                app_path,
+                bundle_id,
+            }),
+        )
     };
     #[cfg(not(target_os = "macos"))]
-    let app_name: Option<String> = None;
+    let (app_name, target_app): (Option<String>, Option<ResolvedExternalApp>) = (None, None);
 
-    let browser = app.get_webview(name)?;
-    let latest_page = browser.url().ok()?;
-    if page_scope(&latest_page).as_deref() != Some(scope.as_str()) {
-        return None;
-    }
+    app.get_webview(name)?;
     let token = uuid::Uuid::new_v4().to_string();
     let scheme = target.scheme().to_string();
     let url = target.to_string();
+    let scope = captured.request_scope.clone();
     let grant = ExternalAppGrant {
         token: token.clone(),
-        page_scope: scope,
+        request_scope: captured.request_scope,
+        committed_fence: None,
         target_url: target,
+        target_app,
         expires_at: std::time::Instant::now() + EXTERNAL_APP_GRANT_TTL,
     };
     let event = ExternalAppEvent {
@@ -580,28 +769,36 @@ async fn prepare_external_app(
         url,
         scheme,
         app_name,
-        site,
+        site: captured.site,
+        scope,
+        ttl_ms: EXTERNAL_APP_GRANT_TTL.as_millis() as u64,
     };
     Some((grant, event))
 }
 
-fn request_external_app(app: &tauri::AppHandle, id: &str, target: tauri::Url) {
+fn request_external_app(
+    app: &tauri::AppHandle,
+    id: &str,
+    target: tauri::Url,
+    from_new_window: bool,
+) {
     let name = format!("browser-{id}");
-    let reservation = {
+    let captured = {
         let tools = app.state::<Tools>();
         let Ok(mut external) = tools.external.lock() else {
             return;
         };
-        external.begin_resolve(&name, std::time::Instant::now())
+        external.begin_resolve(&name, from_new_window, std::time::Instant::now())
     };
-    let Some(reservation) = reservation else {
+    let Some(captured) = captured else {
         return;
     };
+    let reservation = captured.reservation;
     let app = app.clone();
     let id = id.to_string();
     tauri::async_runtime::spawn(async move {
-        let outcome = prepare_external_app(&app, &name, &id, target).await;
-        let event = {
+        let outcome = prepare_external_app(&app, &name, &id, captured, target).await;
+        let emitted = {
             let tools = app.state::<Tools>();
             let Ok(mut external) = tools.external.lock() else {
                 return;
@@ -609,7 +806,7 @@ fn request_external_app(app: &tauri::AppHandle, id: &str, target: tauri::Url) {
             match outcome {
                 Some((grant, event)) => {
                     if external.finish_resolve(&name, reservation, grant) {
-                        Some(event)
+                        Some((event, external.is_visible(&name)))
                     } else {
                         None
                     }
@@ -620,8 +817,9 @@ fn request_external_app(app: &tauri::AppHandle, id: &str, target: tauri::Url) {
                 }
             }
         };
-        if let Some(event) = event {
-            if let Some(main) = app.get_webview("main")
+        if let Some((event, is_visible)) = emitted {
+            if is_visible
+                && let Some(main) = app.get_webview("main")
                 && main.window().is_focused().unwrap_or(false)
             {
                 let _ = main.set_focus();
@@ -782,30 +980,31 @@ pub async fn browser_open_external_app(
     caller(&view)?;
     let name = label(&id)?;
     uuid::Uuid::parse_str(&token).map_err(|_| "外部应用确认已失效")?;
-    let browser = view
+    let _browser = view
         .app_handle()
         .get_webview(&name)
         .ok_or("浏览器标签已关闭")?;
-    let current_scope = browser.url().ok().and_then(|url| page_scope(&url));
-    let target = view
+    let (target, target_app) = view
         .app_handle()
         .state::<Tools>()
         .external
         .lock()
         .map_err(|e| e.to_string())?
-        .consume(
-            &name,
-            &token,
-            current_scope.as_deref(),
-            std::time::Instant::now(),
-        )?;
+        .consume(&name, &token, std::time::Instant::now())?;
     #[cfg(target_os = "macos")]
     {
-        super::browser_native::run(&browser, "open-app", target.as_str(), false).await?;
+        let resolved = target_app.ok_or("外部应用确认信息不完整，请在页面中重新点击")?;
+        let payload = serde_json::json!({
+            "url": target.as_str(),
+            "appPath": resolved.app_path,
+            "bundleId": resolved.bundle_id,
+        });
+        super::browser_native::run(&view, "open-app", &payload.to_string(), false).await?;
         Ok(())
     }
     #[cfg(not(target_os = "macos"))]
     {
+        let _ = target_app;
         let status = tokio::time::timeout(
             std::time::Duration::from_secs(10),
             tokio::process::Command::new("xdg-open")
@@ -931,100 +1130,186 @@ mod tests {
         let mut store = ExternalAppStore::default();
         let tab = "browser-550e8400-e29b-41d4-a716-446655440000";
         let now = std::time::Instant::now();
+        let sso_page = tauri::Url::parse("https://passport.feishu.cn/accounts/page/login").unwrap();
         let lark_url = tauri::Url::parse("lark://passport/sso?ticket=first").unwrap();
+        let feishu_app = ResolvedExternalApp {
+            app_path: "/Applications/Lark.app".into(),
+            bundle_id: "com.electron.lark".into(),
+        };
 
-        let reservation = store.begin_resolve(tab, now).expect("initial resolve");
-        assert!(store.begin_resolve(tab, now).is_none());
+        store.init_tab(tab, &sso_page, now);
+        assert!(!store.is_visible(tab));
+        assert!(!store.note_page_load(tab, &sso_page));
+        store.set_visible(tab, true);
+        assert!(store.is_visible(tab));
+
+        let captured = store
+            .begin_resolve(tab, false, now)
+            .expect("initial resolve");
+        assert_eq!(captured.request_scope, "https://passport.feishu.cn");
+        assert_eq!(captured.site.as_deref(), Some("passport.feishu.cn"));
+        assert!(store.begin_resolve(tab, false, now).is_none());
 
         assert!(store.finish_resolve(
             tab,
-            reservation,
+            captured.reservation,
             ExternalAppGrant {
                 token: "token-1".into(),
-                page_scope: "https://passport.feishu.cn".into(),
+                request_scope: captured.request_scope,
+                committed_fence: None,
                 target_url: lark_url.clone(),
+                target_app: Some(feishu_app.clone()),
                 expires_at: now + EXTERNAL_APP_GRANT_TTL,
             },
         ));
 
         // While a prompt is pending, background timers cannot swap or spam it.
-        assert!(store.begin_resolve(tab, now).is_none());
+        assert!(store.begin_resolve(tab, false, now).is_none());
 
         // Mismatched tokens fail without consuming the active user prompt.
-        assert!(
-            store
-                .consume(tab, "wrong-token", Some("https://passport.feishu.cn"), now)
-                .is_err()
-        );
+        assert!(store.consume(tab, "wrong-token", now).is_err());
 
         // Same-origin SPA route updates preserve the pending grant.
-        store.invalidate_on_scope_change(tab, "https://passport.feishu.cn");
-        let launched = store
-            .consume(tab, "token-1", Some("https://passport.feishu.cn"), now)
+        let spa_next =
+            tauri::Url::parse("https://passport.feishu.cn/accounts/page/login?step=2").unwrap();
+        assert!(!store.note_page_load(tab, &spa_next));
+        let (launched, bound_app) = store
+            .consume(tab, "token-1", now)
             .expect("valid single-use confirmation");
         assert_eq!(launched, lark_url);
+        assert_eq!(bound_app, Some(feishu_app));
 
         // Consumed tokens cannot be replayed.
-        assert!(
-            store
-                .consume(tab, "token-1", Some("https://passport.feishu.cn"), now)
-                .is_err()
-        );
+        assert!(store.consume(tab, "token-1", now).is_err());
 
-        // Dismissing unlocks subsequent clicks; cross-origin navigation and expiry fail closed.
-        let r2 = store.begin_resolve(tab, now).expect("second click");
+        // Dismissing unlocks subsequent clicks; expiry and navigation to about:blank/other origins fail closed.
+        let r2 = store.begin_resolve(tab, false, now).expect("second click");
         assert!(store.finish_resolve(
             tab,
-            r2,
+            r2.reservation,
             ExternalAppGrant {
                 token: "token-2".into(),
-                page_scope: "https://passport.feishu.cn".into(),
+                request_scope: r2.request_scope,
+                committed_fence: None,
                 target_url: lark_url.clone(),
+                target_app: None,
                 expires_at: now + EXTERNAL_APP_GRANT_TTL,
             },
         ));
         store.dismiss(tab, "wrong-token");
-        assert!(store.begin_resolve(tab, now).is_none());
+        assert!(store.begin_resolve(tab, false, now).is_none());
         store.dismiss(tab, "token-2");
 
-        let r3 = store.begin_resolve(tab, now).expect("after dismiss");
+        let r3 = store.begin_resolve(tab, false, now).expect("after dismiss");
         assert!(store.finish_resolve(
             tab,
-            r3,
+            r3.reservation,
             ExternalAppGrant {
                 token: "token-3".into(),
-                page_scope: "https://passport.feishu.cn".into(),
+                request_scope: r3.request_scope,
+                committed_fence: None,
                 target_url: lark_url.clone(),
+                target_app: None,
                 expires_at: now + EXTERNAL_APP_GRANT_TTL,
             },
         ));
         assert!(
             store
-                .consume(
-                    tab,
-                    "token-3",
-                    Some("https://passport.feishu.cn"),
-                    now + EXTERNAL_APP_GRANT_TTL
-                )
+                .consume(tab, "token-3", now + EXTERNAL_APP_GRANT_TTL)
                 .is_err()
         );
 
-        let r4 = store.begin_resolve(tab, now).expect("after expiry");
+        let r4 = store.begin_resolve(tab, false, now).expect("after expiry");
         assert!(store.finish_resolve(
             tab,
-            r4,
+            r4.reservation,
             ExternalAppGrant {
                 token: "token-4".into(),
-                page_scope: "https://passport.feishu.cn".into(),
+                request_scope: r4.request_scope,
+                committed_fence: None,
                 target_url: lark_url,
+                target_app: None,
                 expires_at: now + EXTERNAL_APP_GRANT_TTL,
             },
         ));
-        store.invalidate_on_scope_change(tab, "https://other.example.com");
-        assert!(
+        let blank = tauri::Url::parse("about:blank").unwrap();
+        assert!(store.note_page_load(tab, &blank));
+        assert!(store.consume(tab, "token-4", now).is_err());
+    }
+
+    #[test]
+    fn external_app_store_records_source_at_navigation_time_across_302_redirects() {
+        let mut store = ExternalAppStore::default();
+        let now = std::time::Instant::now();
+        let lark_url = tauri::Url::parse("lark://client/op/open?ticket=302").unwrap();
+
+        // Case 1: Brand-new uncommitted tab opened directly to an AppLink URL that 302-redirects to lark://.
+        let tab_new = "browser-11111111-1111-4111-8111-111111111111";
+        let applink = tauri::Url::parse("https://applink.feishu.cn/client/op/open").unwrap();
+        store.init_tab(tab_new, &applink, now);
+        store.note_navigation(tab_new, &applink, now);
+        let captured_new = store
+            .begin_resolve(tab_new, false, now)
+            .expect("uncommitted 302 source");
+        assert_eq!(captured_new.site.as_deref(), Some("applink.feishu.cn"));
+        assert_eq!(captured_new.request_scope, "https://applink.feishu.cn");
+        assert!(store.finish_resolve(
+            tab_new,
+            captured_new.reservation,
+            ExternalAppGrant {
+                token: "token-new".into(),
+                request_scope: captured_new.request_scope,
+                committed_fence: None,
+                target_url: lark_url.clone(),
+                target_app: None,
+                expires_at: now + EXTERNAL_APP_GRANT_TTL,
+            },
+        ));
+        assert_eq!(
             store
-                .consume(tab, "token-4", Some("https://other.example.com"), now)
-                .is_err()
+                .consume(tab_new, "token-new", now)
+                .expect("confirm on uncommitted 302 tab")
+                .0,
+            lark_url
+        );
+
+        // Case 2: Existing committed page navigates to a cross-origin SSO URL that 302-redirects to lark://
+        // and then rolls back its provisional load without committing a new document.
+        let tab_existing = "browser-22222222-2222-4222-8222-222222222222";
+        let app_page = tauri::Url::parse("https://console.example.com/login").unwrap();
+        let sso_redirect = tauri::Url::parse("https://passport.feishu.cn/sso/authorize").unwrap();
+        store.init_tab(tab_existing, &app_page, now);
+        assert!(!store.note_page_load(tab_existing, &app_page));
+        store.note_navigation(tab_existing, &sso_redirect, now);
+        let captured_redirect = store
+            .begin_resolve(tab_existing, false, now)
+            .expect("cross-origin 302 source");
+        assert_eq!(
+            captured_redirect.site.as_deref(),
+            Some("passport.feishu.cn")
+        );
+        assert_eq!(
+            captured_redirect.request_scope,
+            "https://passport.feishu.cn"
+        );
+        assert!(store.finish_resolve(
+            tab_existing,
+            captured_redirect.reservation,
+            ExternalAppGrant {
+                token: "token-302".into(),
+                request_scope: captured_redirect.request_scope,
+                committed_fence: None,
+                target_url: lark_url.clone(),
+                target_app: None,
+                expires_at: now + EXTERNAL_APP_GRANT_TTL,
+            },
+        ));
+        assert_eq!(
+            store
+                .consume(tab_existing, "token-302", now)
+                .expect("confirm after cancelled 302 rollback")
+                .0,
+            lark_url
         );
     }
 }

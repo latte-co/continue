@@ -1353,16 +1353,21 @@ internal/active/filesystem/network-share protocols (`javascript:`, `data:`, `blo
 `about:` except `about:blank`, `tauri:`, `ipc:`, `file:`, `smb:`, `afp:`, `nfs:`,
 `applescript:`, `ssh:`, `telnet:`, etc.). Non-blocked external application URL
 schemes (such as `lark://`, `feishu://`, `wemeet://`, `zoommtg://`, `vscode://`, or
-`mailto:`) triggered via top-level/subframe navigation or `window.open` cancel the
-in-WebView navigation—preserving the current page's live DOM, cookies and OAuth/SSO
-callback channels—and require an explicit per-attempt user confirmation dialog bound
-to a single-use, 120-second, origin-fenced token (`browser_open_external_app` /
-`browser_dismiss_external_app`, at most one active prompt per tab to prevent spam or
-bait-and-switch replacement). On macOS, LaunchServices (`NSWorkspace
+`mailto:`) triggered via top-level/subframe navigation or `window.open` record their
+requesting source and committed page fence synchronously at navigation time (supporting
+initial and cross-origin HTTP 302 redirects without querying uncommitted child surfaces),
+cancel the in-WebView navigation—preserving the current page's live DOM, cookies and
+OAuth/SSO callback channels—and require an explicit per-attempt user confirmation dialog
+bound to a single-use, 120-second, origin-fenced token (`browser_open_external_app` /
+`browser_dismiss_external_app`, at most one active prompt per tab, transferring keyboard
+focus only from visible foreground browser surfaces and closing stale prompts upon expiry
+or navigation away including `about:blank`). On macOS, LaunchServices (`NSWorkspace
 URLForApplicationToOpenURL:`) first verifies that an external application other than
-Continue is installed for the scheme and surfaces its localized display name before
-prompting (`scripts/test-external-app.py` exercises URL parsing, self-exclusion,
-display-name formatting and `>8 KiB` nonce-bridge request limits without launching
+Continue is installed for the scheme, surfaces its localized display name, and binds
+confirmation to that exact application bundle path and identifier (`openURLs:withApplicationAtURL:configuration:completionHandler:`
+with `allowsRunningApplicationSubstitution = NO`; `scripts/test-external-app.py`
+exercises URL parsing, target-app binding, self-exclusion, display-name formatting,
+`>8 KiB` nonce-bridge request limits and `WKWebView` 302 redirects without launching
 apps). The App CSP keeps `frame-src 'none'`; no iframe is used. New-window
 requests create workspace tabs; downloads use the native transfer and explicit save
 flow described above. Closing a tab releases its native surface; hiding it retains up to six MRU hidden

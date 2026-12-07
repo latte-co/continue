@@ -37,6 +37,27 @@ static void finishTool(NSString *directory, NSDictionary *result) {
     NSData *data = [NSJSONSerialization dataWithJSONObject:result options:0 error:nil];
     [data writeToFile:[directory stringByAppendingPathComponent:@"result.json"] atomically:YES];
 }
+static char toolsInstalledKey;
+
+static WKWebsiteDataStore *browserDataStore(void) {
+    static WKWebsiteDataStore *store;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wunguarded-availability-new"
+        if (macOSAtLeast(14)) store = [WKWebsiteDataStore dataStoreForIdentifier:
+            [[NSUUID alloc] initWithUUIDString:@"9CFF5FA3-9459-4D90-94DB-EE907D324FB8"]];
+#pragma clang diagnostic pop
+        else store = WKWebsiteDataStore.nonPersistentDataStore;
+    });
+    return store;
+}
+static LatteBrowserTools *sharedBrowserTools(void) {
+    static LatteBrowserTools *tools;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ tools = [LatteBrowserTools new]; });
+    return tools;
+}
 static NSURL *parseExternalAppURL(NSString *raw) {
     if (![raw isKindOfClass:NSString.class] || !raw.length || raw.length > 8192) return nil;
     NSURL *url = [NSURL URLWithString:raw];
@@ -48,19 +69,49 @@ static NSURL *parseExternalAppURL(NSString *raw) {
     }
     return url.scheme.length ? url : nil;
 }
+static NSString *canonicalApplicationPath(NSURL *appURL) {
+    if (!appURL) return nil;
+    return appURL.filePathURL.standardizedURL.path ?: appURL.standardizedURL.path;
+}
+static NSString *applicationBundleIdentifier(NSURL *appURL) {
+    if (!appURL) return @"";
+    return [NSBundle bundleWithURL:appURL].bundleIdentifier ?: @"";
+}
 static NSURL *externalApplicationURL(NSURL *target, NSURL *selfBundleURL, NSString *selfBundleId) {
     if (!target) return nil;
     NSURL *appURL = [NSWorkspace.sharedWorkspace URLForApplicationToOpenURL:target];
     if (!appURL) return nil;
-    if (selfBundleURL && [appURL.standardizedURL isEqual:selfBundleURL.standardizedURL]) {
+    NSString *appPath = canonicalApplicationPath(appURL);
+    NSString *selfPath = canonicalApplicationPath(selfBundleURL);
+    if (!appPath.length || (selfPath.length && [appPath isEqualToString:selfPath])) {
         return nil;
     }
-    NSBundle *bundle = [NSBundle bundleWithURL:appURL];
-    NSString *bundleId = bundle.bundleIdentifier ?: @"";
+    NSString *bundleId = applicationBundleIdentifier(appURL);
     if (bundleId.length && selfBundleId.length && [bundleId isEqualToString:selfBundleId]) {
         return nil;
     }
     return appURL;
+}
+static BOOL verifyExternalApplicationTarget(
+    NSURL *resolvedAppURL,
+    NSString *expectedPath,
+    NSString *expectedBundleId,
+    NSURL *selfBundleURL,
+    NSString *selfBundleId
+) {
+    if (!resolvedAppURL ||
+        ![expectedPath isKindOfClass:NSString.class] || !expectedPath.length ||
+        ![expectedBundleId isKindOfClass:NSString.class]) {
+        return NO;
+    }
+    NSString *selfPath = canonicalApplicationPath(selfBundleURL);
+    if (selfPath.length && [expectedPath isEqualToString:selfPath]) return NO;
+    if (selfBundleId.length && expectedBundleId.length && [expectedBundleId isEqualToString:selfBundleId]) return NO;
+    NSString *resolvedPath = canonicalApplicationPath(resolvedAppURL);
+    NSString *resolvedBundleId = applicationBundleIdentifier(resolvedAppURL);
+    return resolvedPath.length &&
+        [resolvedPath isEqualToString:expectedPath] &&
+        [resolvedBundleId isEqualToString:expectedBundleId];
 }
 static NSString *externalApplicationName(NSURL *appURL, NSString *fallback) {
     NSString *display = appURL.path.length ? [NSFileManager.defaultManager displayNameAtPath:appURL.path] : nil;
@@ -95,6 +146,10 @@ static NSString *externalApplicationName(NSURL *appURL, NSString *fallback) {
     [NSFileManager.defaultManager removeItemAtPath:file error:nil];
     WKWebView *view = message.webView;
     NSString *operation = request[@"operation"];
+    BOOL isExternalAppOp = [operation isEqualToString:@"resolve-app"] || [operation isEqualToString:@"open-app"];
+    if (!isExternalAppOp && view.configuration.websiteDataStore != browserDataStore()) {
+        finishTool(directory, @{@"error": @"浏览器操作无效"}); return;
+    }
     if ([operation isEqualToString:@"site-data"]) {
         latteBrowserSiteData(view, directory, request[@"query"]);
     } else if ([operation isEqualToString:@"site-info"]) {
@@ -144,28 +199,63 @@ static NSString *externalApplicationName(NSURL *appURL, NSString *fallback) {
             }
             finishTool(directory, @{@"ok": @YES});
         }];
-    } else if ([operation isEqualToString:@"resolve-app"] || [operation isEqualToString:@"open-app"]) {
+    } else if ([operation isEqualToString:@"resolve-app"]) {
         NSURL *target = parseExternalAppURL(request[@"query"]);
         if (!target) {
             finishTool(directory, @{@"error": @"外部应用链接无效"}); return;
         }
         NSURL *appURL = externalApplicationURL(target, NSBundle.mainBundle.bundleURL, NSBundle.mainBundle.bundleIdentifier);
-        if (!appURL) {
-            if ([operation isEqualToString:@"resolve-app"]) {
-                finishTool(directory, @{@"installed": @NO});
-            } else {
-                finishTool(directory, @{@"error": @"未安装可打开此链接的外部应用"});
-            }
-            return;
+        NSString *appPath = canonicalApplicationPath(appURL);
+        if (!appURL || !appPath.length) {
+            finishTool(directory, @{@"installed": @NO}); return;
         }
         NSString *name = externalApplicationName(appURL, target.scheme);
-        if ([operation isEqualToString:@"resolve-app"]) {
-            finishTool(directory, @{@"installed": @YES, @"appName": name});
-        } else if ([NSWorkspace.sharedWorkspace openURL:target]) {
-            finishTool(directory, @{@"opened": @YES, @"appName": name});
-        } else {
-            finishTool(directory, @{@"error": @"无法打开外部应用"});
+        NSString *bundleId = applicationBundleIdentifier(appURL);
+        finishTool(directory, @{
+            @"installed": @YES,
+            @"appName": name,
+            @"appPath": appPath,
+            @"bundleId": bundleId,
+        });
+    } else if ([operation isEqualToString:@"open-app"]) {
+        NSString *rawQuery = request[@"query"];
+        NSDictionary *payload = [rawQuery isKindOfClass:NSString.class]
+            ? [NSJSONSerialization JSONObjectWithData:[rawQuery dataUsingEncoding:NSUTF8StringEncoding] options:0 error:nil]
+            : nil;
+        if (![payload isKindOfClass:NSDictionary.class]) {
+            finishTool(directory, @{@"error": @"外部应用确认参数无效"}); return;
         }
+        NSURL *target = parseExternalAppURL(payload[@"url"]);
+        if (!target) {
+            finishTool(directory, @{@"error": @"外部应用链接无效"}); return;
+        }
+        NSURL *appURL = externalApplicationURL(target, NSBundle.mainBundle.bundleURL, NSBundle.mainBundle.bundleIdentifier);
+        if (!appURL) {
+            finishTool(directory, @{@"error": @"未安装可打开此链接的外部应用"}); return;
+        }
+        if (!verifyExternalApplicationTarget(
+                appURL,
+                payload[@"appPath"],
+                payload[@"bundleId"],
+                NSBundle.mainBundle.bundleURL,
+                NSBundle.mainBundle.bundleIdentifier)) {
+            finishTool(directory, @{@"error": @"外部应用处理程序已变化，请在页面中重新操作"}); return;
+        }
+        NSString *name = externalApplicationName(appURL, target.scheme);
+        NSWorkspaceOpenConfiguration *openConfig = [NSWorkspaceOpenConfiguration configuration];
+        openConfig.allowsRunningApplicationSubstitution = NO;
+        [NSWorkspace.sharedWorkspace openURLs:@[target]
+                         withApplicationAtURL:appURL
+                                configuration:openConfig
+                            completionHandler:^(NSRunningApplication *app, NSError *error) {
+            dispatch_async(dispatch_get_main_queue(), ^{
+                if (error || !app) {
+                    finishTool(directory, @{@"error": @"无法打开外部应用"});
+                } else {
+                    finishTool(directory, @{@"opened": @YES, @"appName": name});
+                }
+            });
+        }];
     } else finishTool(directory, @{@"error": @"浏览器操作无效"});
 }
 @end
@@ -182,22 +272,14 @@ static NSString *externalApplicationName(NSURL *appURL, NSString *fallback) {
     // Only browser surfaces request incognito during construction. Keep the
     // workbench's default persistent data store completely separate.
     if (!configuration.websiteDataStore.persistent) {
-        static WKWebsiteDataStore *store;
-        static LatteBrowserTools *tools;
-        static dispatch_once_t once;
-        dispatch_once(&once, ^{
-#pragma clang diagnostic push
-#pragma clang diagnostic ignored "-Wunguarded-availability-new"
-            if (macOSAtLeast(14)) store = [WKWebsiteDataStore dataStoreForIdentifier:
-                [[NSUUID alloc] initWithUUIDString:@"9CFF5FA3-9459-4D90-94DB-EE907D324FB8"]];
-#pragma clang diagnostic pop
-            else store = WKWebsiteDataStore.nonPersistentDataStore;
-            tools = [LatteBrowserTools new];
-        });
-        configuration.websiteDataStore = store;
+        configuration.websiteDataStore = browserDataStore();
         NSString *applicationName = browserApplicationName();
         if (applicationName) configuration.applicationNameForUserAgent = applicationName;
-        [configuration.userContentController addScriptMessageHandler:tools name:@"latteBrowserTools"];
+    }
+    if (configuration.userContentController &&
+        !objc_getAssociatedObject(configuration.userContentController, &toolsInstalledKey)) {
+        objc_setAssociatedObject(configuration.userContentController, &toolsInstalledKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        [configuration.userContentController addScriptMessageHandler:sharedBrowserTools() name:@"latteBrowserTools"];
     }
     return [self latte_initWithFrame:frame configuration:configuration];
 }
