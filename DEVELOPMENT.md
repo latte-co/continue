@@ -1348,8 +1348,22 @@ tests, and separate real macOS smoke of find/zoom/PDF/PNG/POST downloads/clear.
 The desktop uses Tauri's `unstable` child-WebView API to place independent native
 HTTP(S) pages in workspace tabs. Main UI capabilities target only the `main`
 WebView, not the whole window. Browser commands validate their caller and URLs;
-remote pages cannot navigate to the App origin, custom protocols or URLs with
-credentials. The App CSP keeps `frame-src 'none'`; no iframe is used. New-window
+remote pages cannot navigate to the App origin, URLs with credentials, or blocked
+internal/active/filesystem/network-share protocols (`javascript:`, `data:`, `blob:`,
+`about:` except `about:blank`, `tauri:`, `ipc:`, `file:`, `smb:`, `afp:`, `nfs:`,
+`applescript:`, `ssh:`, `telnet:`, etc.). Non-blocked external application URL
+schemes (such as `lark://`, `feishu://`, `wemeet://`, `zoommtg://`, `vscode://`, or
+`mailto:`) triggered via top-level/subframe navigation or `window.open` cancel the
+in-WebView navigation—preserving the current page's live DOM, cookies and OAuth/SSO
+callback channels—and require an explicit per-attempt user confirmation dialog bound
+to a single-use, 120-second, origin-fenced token (`browser_open_external_app` /
+`browser_dismiss_external_app`, at most one active prompt per tab to prevent spam or
+bait-and-switch replacement). On macOS, LaunchServices (`NSWorkspace
+URLForApplicationToOpenURL:`) first verifies that an external application other than
+Continue is installed for the scheme and surfaces its localized display name before
+prompting (`scripts/test-external-app.py` exercises URL parsing, self-exclusion,
+display-name formatting and `>8 KiB` nonce-bridge request limits without launching
+apps). The App CSP keeps `frame-src 'none'`; no iframe is used. New-window
 requests create workspace tabs; downloads use the native transfer and explicit save
 flow described above. Closing a tab releases its native surface; hiding it retains up to six MRU hidden
 native surfaces and hibernates hidden surfaces after two hours of inactivity

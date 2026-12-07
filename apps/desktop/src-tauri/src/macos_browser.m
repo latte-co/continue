@@ -37,6 +37,46 @@ static void finishTool(NSString *directory, NSDictionary *result) {
     NSData *data = [NSJSONSerialization dataWithJSONObject:result options:0 error:nil];
     [data writeToFile:[directory stringByAppendingPathComponent:@"result.json"] atomically:YES];
 }
+static NSURL *parseExternalAppURL(NSString *raw) {
+    if (![raw isKindOfClass:NSString.class] || !raw.length || raw.length > 8192) return nil;
+    NSURL *url = [NSURL URLWithString:raw];
+    if (!url && macOSAtLeast(14)) {
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wunguarded-availability-new"
+        url = [NSURL URLWithString:raw encodingInvalidCharacters:YES];
+#pragma clang diagnostic pop
+    }
+    return url.scheme.length ? url : nil;
+}
+static NSURL *externalApplicationURL(NSURL *target, NSURL *selfBundleURL, NSString *selfBundleId) {
+    if (!target) return nil;
+    NSURL *appURL = [NSWorkspace.sharedWorkspace URLForApplicationToOpenURL:target];
+    if (!appURL) return nil;
+    if (selfBundleURL && [appURL.standardizedURL isEqual:selfBundleURL.standardizedURL]) {
+        return nil;
+    }
+    NSBundle *bundle = [NSBundle bundleWithURL:appURL];
+    NSString *bundleId = bundle.bundleIdentifier ?: @"";
+    if (bundleId.length && selfBundleId.length && [bundleId isEqualToString:selfBundleId]) {
+        return nil;
+    }
+    return appURL;
+}
+static NSString *externalApplicationName(NSURL *appURL, NSString *fallback) {
+    NSString *display = appURL.path.length ? [NSFileManager.defaultManager displayNameAtPath:appURL.path] : nil;
+    if ([display.lowercaseString hasSuffix:@".app"]) {
+        display = [display substringToIndex:display.length - 4];
+    }
+    NSBundle *bundle = appURL ? [NSBundle bundleWithURL:appURL] : nil;
+    NSString *name = display.length ? display
+        : ([bundle.localizedInfoDictionary objectForKey:@"CFBundleDisplayName"]
+        ?: [bundle objectForInfoDictionaryKey:@"CFBundleDisplayName"]
+        ?: [bundle.localizedInfoDictionary objectForKey:@"CFBundleName"]
+        ?: [bundle objectForInfoDictionaryKey:@"CFBundleName"]
+        ?: [appURL.lastPathComponent stringByDeletingPathExtension]);
+    if (![name isKindOfClass:NSString.class] || !name.length) name = fallback ?: @"";
+    return name.length > 128 ? [name substringToIndex:128] : name;
+}
 @implementation LatteBrowserTools
 - (void)userContentController:(WKUserContentController *)controller didReceiveScriptMessage:(WKScriptMessage *)message {
     (void)controller;
@@ -46,7 +86,7 @@ static void finishTool(NSString *directory, NSDictionary *result) {
     NSString *directory = [toolsRoot() stringByAppendingPathComponent:nonce.UUIDString.lowercaseString];
     NSString *file = [directory stringByAppendingPathComponent:@"request.json"];
     NSDictionary *attrs = [NSFileManager.defaultManager attributesOfItemAtPath:file error:nil];
-    if (!attrs || [attrs[NSFileSize] unsignedLongLongValue] > 8192) return;
+    if (!attrs || [attrs[NSFileSize] unsignedLongLongValue] > 32768) return;
     NSData *data = [NSData dataWithContentsOfFile:file];
     NSDictionary *request = data ? [NSJSONSerialization JSONObjectWithData:data options:0 error:nil] : nil;
     if (![request isKindOfClass:NSDictionary.class] ||
@@ -104,6 +144,28 @@ static void finishTool(NSString *directory, NSDictionary *result) {
             }
             finishTool(directory, @{@"ok": @YES});
         }];
+    } else if ([operation isEqualToString:@"resolve-app"] || [operation isEqualToString:@"open-app"]) {
+        NSURL *target = parseExternalAppURL(request[@"query"]);
+        if (!target) {
+            finishTool(directory, @{@"error": @"外部应用链接无效"}); return;
+        }
+        NSURL *appURL = externalApplicationURL(target, NSBundle.mainBundle.bundleURL, NSBundle.mainBundle.bundleIdentifier);
+        if (!appURL) {
+            if ([operation isEqualToString:@"resolve-app"]) {
+                finishTool(directory, @{@"installed": @NO});
+            } else {
+                finishTool(directory, @{@"error": @"未安装可打开此链接的外部应用"});
+            }
+            return;
+        }
+        NSString *name = externalApplicationName(appURL, target.scheme);
+        if ([operation isEqualToString:@"resolve-app"]) {
+            finishTool(directory, @{@"installed": @YES, @"appName": name});
+        } else if ([NSWorkspace.sharedWorkspace openURL:target]) {
+            finishTool(directory, @{@"opened": @YES, @"appName": name});
+        } else {
+            finishTool(directory, @{@"error": @"无法打开外部应用"});
+        }
     } else finishTool(directory, @{@"error": @"浏览器操作无效"});
 }
 @end
