@@ -447,6 +447,30 @@ struct CapturedSource {
     reservation: u64,
     request_scope: String,
     site: Option<String>,
+    triggered_at_us: u64,
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn apply_native_source_override(
+    fallback_scope: String,
+    fallback_site: Option<String>,
+    native_scope: Option<&str>,
+) -> (String, Option<String>) {
+    let Some(raw) = native_scope
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    else {
+        return (fallback_scope, fallback_site);
+    };
+    if raw == "about:blank" {
+        return ("about:blank".into(), None);
+    }
+    if let Ok(parsed) = tauri::Url::parse(raw)
+        && let Some(scope) = page_scope(&parsed)
+    {
+        return (scope, site_host(&parsed));
+    }
+    (fallback_scope, fallback_site)
 }
 
 #[derive(Clone, Serialize)]
@@ -605,10 +629,15 @@ impl ExternalAppStore {
                 committed_fence,
             },
         );
+        let triggered_at_us = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|duration| duration.as_micros() as u64)
+            .unwrap_or(0);
         Some(CapturedSource {
             reservation,
             request_scope,
             site,
+            triggered_at_us,
         })
     }
 
@@ -710,12 +739,27 @@ async fn prepare_external_app(
     captured: CapturedSource,
     target: tauri::Url,
 ) -> Option<(ExternalAppGrant, ExternalAppEvent)> {
-    let _browser = app.get_webview(name)?;
+    let browser = app.get_webview(name)?;
     #[cfg(target_os = "macos")]
-    let (app_name, target_app) = {
+    let (app_name, target_app, request_scope, site) = {
+        let (send, receive) = tokio::sync::oneshot::channel();
+        browser
+            .with_webview(move |platform| {
+                let _ = send.send(platform.inner() as usize);
+            })
+            .ok()?;
+        let browser_ptr = tokio::time::timeout(std::time::Duration::from_secs(5), receive)
+            .await
+            .ok()?
+            .ok()?;
+        let query = serde_json::json!({
+            "url": target.as_str(),
+            "browserView": browser_ptr.to_string(),
+            "triggeredAtUs": captured.triggered_at_us,
+        });
         let bridge_view = app.get_webview("main").or_else(|| app.get_webview(name))?;
         let (result, _) =
-            super::browser_native::run(&bridge_view, "resolve-app", target.as_str(), false)
+            super::browser_native::run(&bridge_view, "resolve-app", &query.to_string(), false)
                 .await
                 .ok()?;
         if result.get("installed").and_then(serde_json::Value::as_bool) != Some(true) {
@@ -739,25 +783,51 @@ async fn prepare_external_app(
             .map(str::trim)
             .filter(|value| !value.is_empty())
             .map(str::to_owned);
+        let (resolved_scope, resolved_site) = if result
+            .get("sourceFound")
+            .and_then(serde_json::Value::as_bool)
+            == Some(true)
+        {
+            apply_native_source_override(
+                captured.request_scope,
+                captured.site,
+                result
+                    .get("sourceScope")
+                    .and_then(serde_json::Value::as_str),
+            )
+        } else {
+            (captured.request_scope, captured.site)
+        };
         (
             app_name,
             Some(ResolvedExternalApp {
                 app_path,
                 bundle_id,
             }),
+            resolved_scope,
+            resolved_site,
         )
     };
     #[cfg(not(target_os = "macos"))]
-    let (app_name, target_app): (Option<String>, Option<ResolvedExternalApp>) = (None, None);
+    let (app_name, target_app, request_scope, site): (
+        Option<String>,
+        Option<ResolvedExternalApp>,
+        String,
+        Option<String>,
+    ) = {
+        let _ = &browser;
+        let _ = captured.triggered_at_us;
+        (None, None, captured.request_scope, captured.site)
+    };
 
     app.get_webview(name)?;
     let token = uuid::Uuid::new_v4().to_string();
     let scheme = target.scheme().to_string();
     let url = target.to_string();
-    let scope = captured.request_scope.clone();
+    let scope = request_scope.clone();
     let grant = ExternalAppGrant {
         token: token.clone(),
-        request_scope: captured.request_scope,
+        request_scope,
         committed_fence: None,
         target_url: target,
         target_app,
@@ -769,7 +839,7 @@ async fn prepare_external_app(
         url,
         scheme,
         app_name,
-        site: captured.site,
+        site,
         scope,
         ttl_ms: EXTERNAL_APP_GRANT_TTL.as_millis() as u64,
     };
@@ -1311,5 +1381,93 @@ mod tests {
                 .0,
             lark_url
         );
+    }
+
+    #[test]
+    fn external_app_store_preserves_cross_origin_iframe_attribution_behind_main_frame_fence() {
+        assert_eq!(
+            apply_native_source_override(
+                "https://console.example.com".into(),
+                Some("console.example.com".into()),
+                Some("https://Passport.Feishu.cn:443"),
+            ),
+            (
+                "https://passport.feishu.cn".into(),
+                Some("passport.feishu.cn".into()),
+            )
+        );
+        assert_eq!(
+            apply_native_source_override(
+                "https://console.example.com".into(),
+                Some("console.example.com".into()),
+                Some("http://localhost:8443"),
+            ),
+            (
+                "http://localhost:8443".into(),
+                Some("localhost:8443".into()),
+            )
+        );
+        assert_eq!(
+            apply_native_source_override(
+                "https://console.example.com".into(),
+                Some("console.example.com".into()),
+                Some("about:blank"),
+            ),
+            ("about:blank".into(), None)
+        );
+
+        let mut store = ExternalAppStore::default();
+        let now = std::time::Instant::now();
+        let tab = "browser-33333333-3333-4333-8333-333333333333";
+        let host_page = tauri::Url::parse("https://console.example.com/workspace").unwrap();
+        let host_poll = tauri::Url::parse("https://console.example.com/workspace?poll=1").unwrap();
+        let iframe_top_nav = tauri::Url::parse("https://widget.sso.example/other").unwrap();
+        let lark_url = tauri::Url::parse("lark://client/op/open?ticket=iframe").unwrap();
+
+        store.init_tab(tab, &host_page, now);
+        assert!(!store.note_page_load(tab, &host_page));
+
+        let captured = store.begin_resolve(tab, false, now).expect("iframe click");
+        assert!(store.finish_resolve(
+            tab,
+            captured.reservation,
+            ExternalAppGrant {
+                token: "token-iframe".into(),
+                request_scope: "https://widget.sso.example".into(),
+                committed_fence: None,
+                target_url: lark_url.clone(),
+                target_app: None,
+                expires_at: now + EXTERNAL_APP_GRANT_TTL,
+            },
+        ));
+
+        // Same-origin top-level route updates keep the cross-origin iframe grant valid.
+        assert!(!store.note_page_load(tab, &host_poll));
+        assert_eq!(
+            store
+                .consume(tab, "token-iframe", now)
+                .expect("confirm cross-origin iframe grant on host page")
+                .0,
+            lark_url
+        );
+
+        // If the top-level document navigates away (even to the iframe's own origin), invalidate.
+        let captured2 = store
+            .begin_resolve(tab, false, now)
+            .expect("second iframe click");
+        assert!(store.finish_resolve(
+            tab,
+            captured2.reservation,
+            ExternalAppGrant {
+                token: "token-iframe-2".into(),
+                request_scope: "https://widget.sso.example".into(),
+                committed_fence: None,
+                target_url: lark_url,
+                target_app: None,
+                expires_at: now + EXTERNAL_APP_GRANT_TTL,
+            },
+        ));
+        assert!(store.note_page_load(tab, &iframe_top_nav));
+        assert!(store.consume(tab, "token-iframe-2", now).is_err());
     }
 }

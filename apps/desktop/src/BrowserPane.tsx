@@ -56,13 +56,14 @@ function promptInvalidatedByNavigation(
       Boolean(prompt.site)
     );
   }
-  if (
-    nextScope !== prompt.committedScope &&
-    (!prompt.scope || nextScope !== prompt.scope)
-  ) {
-    return true;
+  if (prompt.committedScope !== "about:blank") {
+    return nextScope !== prompt.committedScope;
   }
-  return false;
+  return Boolean(
+    prompt.scope &&
+    prompt.scope !== "about:blank" &&
+    nextScope !== prompt.scope,
+  );
 }
 
 export function BrowserPane({
@@ -175,9 +176,15 @@ export function BrowserPane({
     }, ttl);
     return () => clearTimeout(timer);
   }, [externalPrompt, nativeId]);
-  function dismissExternalPrompt() {
+  function dismissExternalPrompt(expectedToken?: string) {
     const current = externalPromptRef.current;
-    if (!current || externalBusyRef.current) return;
+    if (
+      !current ||
+      externalBusyRef.current ||
+      (expectedToken !== undefined && current.token !== expectedToken)
+    ) {
+      return;
+    }
     externalPromptRef.current = null;
     setExternalPrompt(null);
     void invoke("browser_dismiss_external_app", {
@@ -185,22 +192,32 @@ export function BrowserPane({
       token: current.token,
     }).catch(() => undefined);
   }
-  async function confirmExternalPrompt() {
+  async function confirmExternalPrompt(expectedToken: string) {
     const current = externalPromptRef.current;
-    if (!current || externalBusyRef.current) return;
+    if (
+      !current ||
+      externalBusyRef.current ||
+      current.token !== expectedToken
+    ) {
+      return;
+    }
     externalBusyRef.current = true;
     setExternalBusy(true);
     try {
       await invoke("browser_open_external_app", {
         id: nativeId,
-        token: current.token,
+        token: expectedToken,
       });
       setError("");
-      externalPromptRef.current = null;
-      setExternalPrompt(null);
+      if (externalPromptRef.current?.token === expectedToken) {
+        externalPromptRef.current = null;
+        setExternalPrompt(null);
+      }
     } catch (e) {
-      externalPromptRef.current = null;
-      setExternalPrompt(null);
+      if (externalPromptRef.current?.token === expectedToken) {
+        externalPromptRef.current = null;
+        setExternalPrompt(null);
+      }
       setError(message(e));
     } finally {
       externalBusyRef.current = false;
@@ -650,42 +667,43 @@ export function BrowserPane({
         )}
         {!native && <p>请在 Continue 桌面应用中打开网页。</p>}
       </div>
-      <Dialog
-        open={Boolean(externalPrompt && active)}
-        onClose={dismissExternalPrompt}
-        busy={externalBusy}
-        size="sm"
-        hideCloseButton
-        ariaLabel={externalDialogTitle}
-        title={externalDialogTitle}
-        className="browser-external-dialog"
-        footer={
-          <>
-            <Button
-              variant="subtle"
-              size="md"
-              disabled={externalBusy}
-              onClick={dismissExternalPrompt}
-            >
-              取消
-            </Button>
-            <Button
-              variant="primary"
-              size="md"
-              busy={externalBusy}
-              disabled={externalBusy}
-              onClick={() => void confirmExternalPrompt()}
-            >
-              {externalBusy
-                ? "正在打开…"
-                : externalAppName
-                  ? `打开“${externalAppName}”`
-                  : "打开应用"}
-            </Button>
-          </>
-        }
-      >
-        {externalPrompt && (
+      {externalPrompt && (
+        <Dialog
+          key={externalPrompt.token}
+          open={active}
+          onClose={() => dismissExternalPrompt(externalPrompt.token)}
+          busy={externalBusy}
+          size="sm"
+          hideCloseButton
+          ariaLabel={externalDialogTitle}
+          title={externalDialogTitle}
+          className="browser-external-dialog"
+          footer={
+            <>
+              <Button
+                variant="subtle"
+                size="md"
+                disabled={externalBusy}
+                onClick={() => dismissExternalPrompt(externalPrompt.token)}
+              >
+                取消
+              </Button>
+              <Button
+                variant="primary"
+                size="md"
+                busy={externalBusy}
+                disabled={externalBusy}
+                onClick={() => void confirmExternalPrompt(externalPrompt.token)}
+              >
+                {externalBusy
+                  ? "正在打开…"
+                  : externalAppName
+                    ? `打开“${externalAppName}”`
+                    : "打开应用"}
+              </Button>
+            </>
+          }
+        >
           <div className="browser-external-prompt">
             <p className="ui-field-hint" style={{ margin: 0 }}>
               {externalAppName
@@ -696,8 +714,8 @@ export function BrowserPane({
               {externalPrompt.url}
             </Well>
           </div>
-        )}
-      </Dialog>
+        </Dialog>
+      )}
     </div>
   );
 }

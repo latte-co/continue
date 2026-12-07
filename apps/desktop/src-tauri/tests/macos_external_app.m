@@ -14,14 +14,17 @@ void latteBrowserSiteData(WKWebView *view, NSString *directory, NSString *query)
 @implementation ExternalAppTestMessage
 @end
 
-@interface RedirectNavigationProbe : NSObject <WKNavigationDelegate>
+@interface RedirectNavigationProbe : NSObject <WKNavigationDelegate, WKUIDelegate>
 @property(nonatomic, strong) NSMutableArray<NSString *> *observedURLs;
+@property(nonatomic, strong) NSMutableArray<NSString *> *observedExternalURLs;
 @property(nonatomic) BOOL cancelledExternalRedirect;
+@property(nonatomic) uint64_t firstExternalTriggerUs;
 @end
 @implementation RedirectNavigationProbe
 - (instancetype)init {
     if ((self = [super init])) {
         _observedURLs = [NSMutableArray new];
+        _observedExternalURLs = [NSMutableArray new];
     }
     return self;
 }
@@ -34,11 +37,50 @@ void latteBrowserSiteData(WKWebView *view, NSString *directory, NSString *query)
     if ([url.scheme isEqualToString:@"http"] || [url.scheme isEqualToString:@"https"]) {
         decisionHandler(WKNavigationActionPolicyAllow);
     } else {
+        if (!self.firstExternalTriggerUs) {
+            self.firstExternalTriggerUs = currentUnixMicros();
+        }
+        [self.observedExternalURLs addObject:url.absoluteString ?: @""];
         self.cancelledExternalRedirect = YES;
         decisionHandler(WKNavigationActionPolicyCancel);
     }
 }
+- (WKWebView *)webView:(WKWebView *)webView
+    createWebViewWithConfiguration:(WKWebViewConfiguration *)configuration
+               forNavigationAction:(WKNavigationAction *)navigationAction
+                    windowFeatures:(WKWindowFeatures *)windowFeatures {
+    (void)webView;
+    (void)configuration;
+    (void)windowFeatures;
+    NSURL *url = navigationAction.request.URL;
+    [self.observedURLs addObject:url.absoluteString ?: @""];
+    if (![url.scheme isEqualToString:@"http"] && ![url.scheme isEqualToString:@"https"]) {
+        if (!self.firstExternalTriggerUs) {
+            self.firstExternalTriggerUs = currentUnixMicros();
+        }
+        [self.observedExternalURLs addObject:url.absoluteString ?: @""];
+    }
+    return nil;
+}
 @end
+
+static WKWebView *makeBrowserSurface(RedirectNavigationProbe *probe) {
+    WKWebViewConfiguration *browserConfig = [WKWebViewConfiguration new];
+    browserConfig.websiteDataStore = WKWebsiteDataStore.nonPersistentDataStore;
+    browserConfig.preferences.javaScriptCanOpenWindowsAutomatically = YES;
+    WKWebView *browserView = [[WKWebView alloc] initWithFrame:NSMakeRect(0, 0, 64, 64) configuration:browserConfig];
+    browserView.navigationDelegate = probe;
+    browserView.UIDelegate = probe;
+    return browserView;
+}
+
+static void waitForExternalCount(RedirectNavigationProbe *probe, NSUInteger expected) {
+    NSDate *deadline = [NSDate dateWithTimeIntervalSinceNow:10.0];
+    while (probe.observedExternalURLs.count < expected && deadline.timeIntervalSinceNow > 0) {
+        [NSRunLoop.currentRunLoop runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.02]];
+    }
+    assert(probe.observedExternalURLs.count >= expected);
+}
 
 static NSDictionary *runBridge(LatteBrowserTools *tools, id view, NSString *operation, NSString *query) {
     NSString *nonce = NSUUID.UUID.UUIDString.lowercaseString;
@@ -72,6 +114,25 @@ static NSDictionary *runBridge(LatteBrowserTools *tools, id view, NSString *oper
 
     [NSFileManager.defaultManager removeItemAtPath:directory error:nil];
     return reply;
+}
+
+static NSDictionary *resolveSourceViaBridge(
+    LatteBrowserTools *tools,
+    WKWebView *bridgeView,
+    WKWebView *browserView,
+    NSString *targetURL,
+    NSNumber *triggeredAtUs
+) {
+    NSString *browserViewId = [NSString stringWithFormat:@"%llu",
+        (unsigned long long)(uintptr_t)(__bridge void *)browserView];
+    NSMutableDictionary *payload = [@{
+        @"url": targetURL,
+        @"browserView": browserViewId,
+    } mutableCopy];
+    if (triggeredAtUs) payload[@"triggeredAtUs"] = triggeredAtUs;
+    NSData *bytes = [NSJSONSerialization dataWithJSONObject:payload options:0 error:nil];
+    NSString *query = [[NSString alloc] initWithData:bytes encoding:NSUTF8StringEncoding];
+    return runBridge(tools, bridgeView, @"resolve-app", query);
 }
 
 int main(int argc, const char *argv[]) {
@@ -178,27 +239,144 @@ int main(int argc, const char *argv[]) {
         NSDictionary *largeReply = runBridge(tools, persistentView, @"resolve-app", longQuery);
         assert([largeReply[@"installed"] isEqual:@NO]);
 
-        // Exercise a real WKWebView against a localhost HTTP 302 -> custom-scheme redirect.
-        if (argc > 1) {
-            NSString *redirectOrigin = [NSString stringWithUTF8String:argv[1]];
-            NSURL *redirectURL = [NSURL URLWithString:[redirectOrigin stringByAppendingString:@"/sso-redirect"]];
-            WKWebViewConfiguration *browserConfig = [WKWebViewConfiguration new];
-            browserConfig.websiteDataStore = WKWebsiteDataStore.nonPersistentDataStore;
-            WKWebView *browserView = [[WKWebView alloc] initWithFrame:NSMakeRect(0, 0, 64, 64) configuration:browserConfig];
-            RedirectNavigationProbe *probe = [RedirectNavigationProbe new];
-            browserView.navigationDelegate = probe;
-            [browserView loadRequest:[NSURLRequest requestWithURL:redirectURL]];
-            NSDate *deadline = [NSDate dateWithTimeIntervalSinceNow:10.0];
-            while (!probe.cancelledExternalRedirect && deadline.timeIntervalSinceNow > 0) {
-                [NSRunLoop.currentRunLoop runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.02]];
+        // Exercise real WKWebViews across HTTP 302 redirects, cross-origin iframes, window.open, and race bracketing.
+        if (argc > 2) {
+            NSString *hostOrigin = [NSString stringWithUTF8String:argv[1]];
+            NSString *iframeOrigin = [NSString stringWithUTF8String:argv[2]];
+            NSURL *hostURLParsed = [NSURL URLWithString:hostOrigin];
+            NSURL *iframeURLParsed = [NSURL URLWithString:iframeOrigin];
+            NSString *hostSite = [NSString stringWithFormat:@"%@:%@", hostURLParsed.host, hostURLParsed.port];
+            NSString *iframeSite = [NSString stringWithFormat:@"%@:%@", iframeURLParsed.host, iframeURLParsed.port];
+            assert(![hostSite isEqualToString:iframeSite]);
+            NSString *encodedChild = [iframeOrigin
+                stringByAddingPercentEncodingWithAllowedCharacters:NSCharacterSet.URLQueryAllowedCharacterSet];
+
+            // 1. Uncommitted top-level HTTP 302 -> custom-scheme redirect attributes to the 302 origin.
+            {
+                RedirectNavigationProbe *probe = [RedirectNavigationProbe new];
+                WKWebView *browserView = makeBrowserSurface(probe);
+                NSURL *redirectURL = [NSURL URLWithString:[hostOrigin stringByAppendingString:@"/sso-redirect?case=top-302"]];
+                [browserView loadRequest:[NSURLRequest requestWithURL:redirectURL]];
+                waitForExternalCount(probe, 1);
+                assert(probe.cancelledExternalRedirect);
+                assert([probe.observedURLs[0] hasPrefix:hostOrigin]);
+                NSDictionary *reply = resolveSourceViaBridge(
+                    tools, persistentView, browserView,
+                    @"latte-unregistered-9cff5fa3://sso?case=top-302",
+                    @(probe.firstExternalTriggerUs)
+                );
+                assert([reply[@"installed"] isEqual:@NO]);
+                assert([reply[@"sourceFound"] isEqual:@YES]);
+                assert([reply[@"sourceScope"] isEqualToString:hostOrigin]);
+                assert([reply[@"sourceSite"] isEqualToString:hostSite]);
             }
-            assert(probe.cancelledExternalRedirect);
-            assert(probe.observedURLs.count == 2);
-            assert([probe.observedURLs[0] hasPrefix:redirectOrigin]);
-            assert([probe.observedURLs[1] hasPrefix:@"latte-unregistered-9cff5fa3://sso"]);
+
+            // 2. Committed cross-origin <iframe> setting window.location attributes to the iframe origin, not top host.
+            {
+                RedirectNavigationProbe *probe = [RedirectNavigationProbe new];
+                WKWebView *browserView = makeBrowserSurface(probe);
+                NSString *page = [NSString stringWithFormat:@"%@/host-iframe-location?child=%@", hostOrigin, encodedChild];
+                [browserView loadRequest:[NSURLRequest requestWithURL:[NSURL URLWithString:page]]];
+                waitForExternalCount(probe, 1);
+                NSDictionary *reply = resolveSourceViaBridge(
+                    tools, persistentView, browserView,
+                    @"latte-unregistered-9cff5fa3://sso?case=iframe-location",
+                    @(probe.firstExternalTriggerUs)
+                );
+                assert([reply[@"sourceFound"] isEqual:@YES]);
+                assert([reply[@"sourceScope"] isEqualToString:iframeOrigin]);
+                assert([reply[@"sourceSite"] isEqualToString:iframeSite]);
+            }
+
+            // 3. Cross-origin <iframe> calling window.open(...) and clicking <a target="_top"> both attribute to the iframe.
+            {
+                RedirectNavigationProbe *probe = [RedirectNavigationProbe new];
+                WKWebView *browserView = makeBrowserSurface(probe);
+                NSString *page = [NSString stringWithFormat:@"%@/host-iframe-popup-and-top?child=%@", hostOrigin, encodedChild];
+                [browserView loadRequest:[NSURLRequest requestWithURL:[NSURL URLWithString:page]]];
+                waitForExternalCount(probe, 2);
+                NSDictionary *winOpenReply = resolveSourceViaBridge(
+                    tools, persistentView, browserView,
+                    @"latte-unregistered-9cff5fa3://sso?case=iframe-winopen",
+                    nil
+                );
+                assert([winOpenReply[@"sourceFound"] isEqual:@YES]);
+                assert([winOpenReply[@"sourceScope"] isEqualToString:iframeOrigin]);
+                assert([winOpenReply[@"sourceSite"] isEqualToString:iframeSite]);
+
+                NSDictionary *topReply = resolveSourceViaBridge(
+                    tools, persistentView, browserView,
+                    @"latte-unregistered-9cff5fa3://sso?case=iframe-top",
+                    nil
+                );
+                assert([topReply[@"sourceFound"] isEqual:@YES]);
+                assert([topReply[@"sourceScope"] isEqualToString:iframeOrigin]);
+                assert([topReply[@"sourceSite"] isEqualToString:iframeSite]);
+            }
+
+            // 4. Cross-origin <iframe> HTTP 302 -> custom-scheme redirect attributes to the iframe's 302 origin.
+            {
+                RedirectNavigationProbe *probe = [RedirectNavigationProbe new];
+                WKWebView *browserView = makeBrowserSurface(probe);
+                NSString *page = [NSString stringWithFormat:@"%@/host-iframe-302?child=%@", hostOrigin, encodedChild];
+                [browserView loadRequest:[NSURLRequest requestWithURL:[NSURL URLWithString:page]]];
+                waitForExternalCount(probe, 1);
+                NSDictionary *reply = resolveSourceViaBridge(
+                    tools, persistentView, browserView,
+                    @"latte-unregistered-9cff5fa3://sso?case=iframe-302",
+                    @(probe.firstExternalTriggerUs)
+                );
+                assert([reply[@"sourceFound"] isEqual:@YES]);
+                assert([reply[@"sourceScope"] isEqualToString:iframeOrigin]);
+                assert([reply[@"sourceSite"] isEqualToString:iframeSite]);
+            }
+
+            // 5. Main frame alongside both passive and hanging cross-origin iframes still attributes main-frame clicks
+            //    and main-frame-inserted hidden <iframe src="custom://..."> to the main frame, never the subframes.
+            {
+                RedirectNavigationProbe *probe = [RedirectNavigationProbe new];
+                WKWebView *browserView = makeBrowserSurface(probe);
+                NSString *page = [NSString stringWithFormat:@"%@/host-main-with-cross-iframes?child=%@", hostOrigin, encodedChild];
+                [browserView loadRequest:[NSURLRequest requestWithURL:[NSURL URLWithString:page]]];
+                waitForExternalCount(probe, 2);
+                NSDictionary *clickReply = resolveSourceViaBridge(
+                    tools, persistentView, browserView,
+                    @"latte-unregistered-9cff5fa3://sso?case=main-after-iframe",
+                    @(probe.firstExternalTriggerUs)
+                );
+                assert([clickReply[@"sourceFound"] isEqual:@YES]);
+                assert([clickReply[@"sourceScope"] isEqualToString:hostOrigin]);
+                assert([clickReply[@"sourceSite"] isEqualToString:hostSite]);
+
+                NSDictionary *hiddenIframeReply = resolveSourceViaBridge(
+                    tools, persistentView, browserView,
+                    @"latte-unregistered-9cff5fa3://sso?case=main-hidden-iframe",
+                    nil
+                );
+                assert([hiddenIframeReply[@"sourceFound"] isEqual:@YES]);
+                assert([hiddenIframeReply[@"sourceScope"] isEqualToString:hostOrigin]);
+                assert([hiddenIframeReply[@"sourceSite"] isEqualToString:hostSite]);
+            }
+
+            // 6. triggeredAtUs brackets the exact synchronous callback when a cross-origin iframe spams the same URL right after.
+            {
+                RedirectNavigationProbe *probe = [RedirectNavigationProbe new];
+                WKWebView *browserView = makeBrowserSurface(probe);
+                NSString *page = [NSString stringWithFormat:@"%@/host-race?child=%@", hostOrigin, encodedChild];
+                [browserView loadRequest:[NSURLRequest requestWithURL:[NSURL URLWithString:page]]];
+                waitForExternalCount(probe, 2);
+                NSDictionary *raceReply = resolveSourceViaBridge(
+                    tools, persistentView, browserView,
+                    @"latte-unregistered-9cff5fa3://sso?case=same-url-race",
+                    @(probe.firstExternalTriggerUs)
+                );
+                assert([raceReply[@"sourceFound"] isEqual:@YES]);
+                assert([raceReply[@"sourceScope"] isEqualToString:hostOrigin]);
+                assert([raceReply[@"sourceSite"] isEqualToString:hostSite]);
+            }
         }
 
-        printf("PASS: external app URL parsing, app-target binding, >8KiB bridge bounds, persistent-store isolation and WKWebView 302 redirect\n");
+        printf("PASS: external app URL parsing, app-target binding, >8KiB bridge bounds, cross-origin iframe attribution and WKWebView 302 redirects\n");
     }
     return 0;
 }

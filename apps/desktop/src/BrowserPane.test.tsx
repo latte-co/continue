@@ -1048,3 +1048,139 @@ it("auto-dismisses background external-app prompts when inactive and keeps modal
   });
   expect(screen.queryByRole("dialog")).toBeNull();
 });
+
+it("remounts confirm controls and resets focus to Cancel when a replacement grant arrives", async () => {
+  render(<BrowserPane {...props} />);
+  await waitFor(() =>
+    expect(mocks.invoke).toHaveBeenCalledWith(
+      "browser_create",
+      expect.anything(),
+    ),
+  );
+  const id = mocks.invoke.mock.calls.find(
+    ([cmd]) => cmd === "browser_create",
+  )![1].id as string;
+
+  await act(async () =>
+    mocks.events.get("browser-external-app")?.({
+      payload: {
+        id,
+        token: "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
+        url: "lark://passport/sso?ticket=first-grant",
+        scheme: "lark",
+        appName: "飞书",
+        site: "passport.feishu.cn",
+        scope: "https://passport.feishu.cn",
+      },
+    }),
+  );
+  const oldConfirmButton = await screen.findByRole("button", {
+    name: "打开“飞书”",
+  });
+  act(() => oldConfirmButton.focus());
+  expect(document.activeElement).toBe(oldConfirmButton);
+
+  // Replacement grant arrives (e.g. after backend TTL expiry or retry): old confirm DOM node
+  // must unmount, keyboard focus must reset to Cancel, and stale clicks on oldConfirmButton must no-op.
+  await act(async () =>
+    mocks.events.get("browser-external-app")?.({
+      payload: {
+        id,
+        token: "cccccccc-cccc-4ccc-8ccc-cccccccccccc",
+        url: "lark://passport/sso?ticket=second-grant",
+        scheme: "lark",
+        appName: "飞书",
+        site: "embed.other.example",
+        scope: "https://embed.other.example",
+      },
+    }),
+  );
+  expect(mocks.invoke).toHaveBeenCalledWith("browser_dismiss_external_app", {
+    id,
+    token: "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
+  });
+  expect(oldConfirmButton.isConnected).toBe(false);
+
+  const newConfirmButton = screen.getByRole("button", { name: "打开“飞书”" });
+  const newCancelButton = screen.getByRole("button", { name: "取消" });
+  expect(newConfirmButton).not.toBe(oldConfirmButton);
+  expect(document.activeElement).toBe(newCancelButton);
+
+  await act(async () => fireEvent.click(oldConfirmButton));
+  expect(mocks.invoke).not.toHaveBeenCalledWith(
+    "browser_open_external_app",
+    expect.anything(),
+  );
+
+  await act(async () => fireEvent.click(newConfirmButton));
+  expect(mocks.invoke).toHaveBeenCalledWith("browser_open_external_app", {
+    id,
+    token: "cccccccc-cccc-4ccc-8ccc-cccccccccccc",
+  });
+});
+
+it("keeps cross-origin iframe prompts open across same-origin top-level updates and closes on top-level navigation", async () => {
+  const hostUrl = "https://console.example.com/workspace";
+  render(<BrowserPane {...props} tab={{ ...props.tab, url: hostUrl }} />);
+  await waitFor(() =>
+    expect(mocks.invoke).toHaveBeenCalledWith(
+      "browser_create",
+      expect.anything(),
+    ),
+  );
+  const id = mocks.invoke.mock.calls.find(
+    ([cmd]) => cmd === "browser_create",
+  )![1].id as string;
+
+  act(() =>
+    mocks.events.get("browser-location")?.({
+      payload: { id, url: hostUrl, title: "Workspace", record: true },
+    }),
+  );
+
+  await act(async () =>
+    mocks.events.get("browser-external-app")?.({
+      payload: {
+        id,
+        token: "dddddddd-dddd-4ddd-8ddd-dddddddddddd",
+        url: "lark://passport/sso?ticket=iframe-sso",
+        scheme: "lark",
+        appName: "飞书",
+        site: "sso.widget.example",
+        scope: "https://sso.widget.example",
+      },
+    }),
+  );
+  expect(
+    await screen.findByText("sso.widget.example 请求打开外部应用“飞书”。"),
+  ).toBeTruthy();
+
+  // Top-level title updates or same-origin SPA polling must not dismiss the iframe's prompt.
+  act(() =>
+    mocks.events.get("browser-location")?.({
+      payload: {
+        id,
+        url: "https://console.example.com/workspace?poll=1",
+        title: "Waiting for SSO",
+        record: false,
+      },
+    }),
+  );
+  expect(screen.getByRole("dialog", { name: "打开“飞书”？" })).toBeTruthy();
+
+  // Navigating the top-level document away—even to the iframe's own origin—closes and dismisses the prompt.
+  await act(async () =>
+    mocks.events.get("browser-location")?.({
+      payload: {
+        id,
+        url: "https://sso.widget.example/landing",
+        record: true,
+      },
+    }),
+  );
+  await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+  expect(mocks.invoke).toHaveBeenCalledWith("browser_dismiss_external_app", {
+    id,
+    token: "dddddddd-dddd-4ddd-8ddd-dddddddddddd",
+  });
+});

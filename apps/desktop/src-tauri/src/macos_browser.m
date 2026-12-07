@@ -4,6 +4,7 @@
 #import <AppKit/AppKit.h>
 #import <WebKit/WebKit.h>
 #import <objc/runtime.h>
+#import <time.h>
 #import <unistd.h>
 extern void latteBrowserSiteInfo(WKWebView *view, NSString *directory, BOOL includeIcon);
 extern void latteBrowserSiteData(WKWebView *view, NSString *directory, NSString *query);
@@ -38,6 +39,428 @@ static void finishTool(NSString *directory, NSDictionary *result) {
     [data writeToFile:[directory stringByAppendingPathComponent:@"result.json"] atomically:YES];
 }
 static char toolsInstalledKey;
+static char sourceTrackerKey;
+static char navProxyKey;
+static char uiProxyKey;
+
+static uint64_t currentUnixMicros(void) {
+    struct timespec ts;
+    if (clock_gettime(CLOCK_REALTIME, &ts) != 0) return 0;
+    return (uint64_t)ts.tv_sec * 1000000ULL + (uint64_t)(ts.tv_nsec / 1000L);
+}
+static NSHashTable<WKWebView *> *liveBrowserWebViews(void) {
+    static NSHashTable<WKWebView *> *table;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        table = [NSHashTable weakObjectsHashTable];
+    });
+    return table;
+}
+static WKWebView *findLiveBrowserWebView(NSString *viewId) {
+    if (![viewId isKindOfClass:NSString.class] || !viewId.length) return nil;
+    for (WKWebView *candidate in liveBrowserWebViews()) {
+        NSString *candidateId = [NSString stringWithFormat:@"%llu",
+            (unsigned long long)(uintptr_t)(__bridge void *)candidate];
+        if ([candidateId isEqualToString:viewId]) {
+            return candidate;
+        }
+    }
+    return nil;
+}
+static BOOL extractHTTPOriginScopeAndSite(
+    NSString *rawScheme,
+    NSString *rawHost,
+    NSNumber *explicitPort,
+    NSString **outScope,
+    NSString **outSite
+) {
+    NSString *scheme = rawScheme.lowercaseString;
+    if ((![scheme isEqualToString:@"http"] && ![scheme isEqualToString:@"https"]) || !rawHost.length) {
+        return NO;
+    }
+    NSString *host = rawHost.lowercaseString;
+    if ([host containsString:@":"] && ![host hasPrefix:@"["]) {
+        host = [NSString stringWithFormat:@"[%@]", host];
+    }
+    NSInteger port = explicitPort ? explicitPort.integerValue : 0;
+    BOOL defaultPort = (port <= 0) ||
+        ([scheme isEqualToString:@"http"] && port == 80) ||
+        ([scheme isEqualToString:@"https"] && port == 443);
+    NSString *authority = defaultPort
+        ? host
+        : [NSString stringWithFormat:@"%@:%ld", host, (long)port];
+    NSString *scope = [NSString stringWithFormat:@"%@://%@", scheme, authority];
+    if (scope.length > 512 || authority.length > 512) return NO;
+    if (outScope) *outScope = scope;
+    if (outSite) *outSite = authority;
+    return YES;
+}
+static void extractURLScopeAndSite(NSURL *url, NSString **outScope, NSString **outSite) {
+    if (url && ![url.absoluteString isEqualToString:@"about:blank"] &&
+        extractHTTPOriginScopeAndSite(url.scheme, url.host, url.port, outScope, outSite)) {
+        return;
+    }
+    if (outScope) *outScope = @"about:blank";
+    if (outSite) *outSite = @"";
+}
+static void extractFrameScopeAndSite(WKFrameInfo *frame, NSString **outScope, NSString **outSite) {
+    if (frame) {
+        WKSecurityOrigin *sec = frame.securityOrigin;
+        if (sec && extractHTTPOriginScopeAndSite(sec.protocol, sec.host, @(sec.port), outScope, outSite)) {
+            return;
+        }
+        NSURL *frameURL = frame.request.URL;
+        if (frameURL) {
+            extractURLScopeAndSite(frameURL, outScope, outSite);
+            return;
+        }
+    }
+    if (outScope) *outScope = @"about:blank";
+    if (outSite) *outSite = @"";
+}
+static BOOL isExternalCandidateURL(NSURL *url) {
+    NSString *scheme = url.scheme.lowercaseString;
+    if (!scheme.length) return NO;
+    return ![scheme isEqualToString:@"http"] &&
+           ![scheme isEqualToString:@"https"] &&
+           ![scheme isEqualToString:@"about"] &&
+           ![scheme isEqualToString:@"javascript"] &&
+           ![scheme isEqualToString:@"data"] &&
+           ![scheme isEqualToString:@"blob"];
+}
+static BOOL isLikelyHTTPRedirectToExternalScheme(WKNavigationAction *action) {
+    NSURLRequest *request = action.request;
+    return [request valueForHTTPHeaderField:@"Accept"].length > 0 ||
+           [request valueForHTTPHeaderField:@"User-Agent"].length > 0;
+}
+
+@interface LatteCapturedExternalSource : NSObject
+@property(nonatomic, copy) NSString *url;
+@property(nonatomic, copy) NSString *scope;
+@property(nonatomic, copy) NSString *site;
+@property(nonatomic) uint64_t startUs;
+@property(nonatomic) uint64_t endUs;
+@property(nonatomic) CFAbsoluteTime capturedAt;
+@end
+@implementation LatteCapturedExternalSource
+@end
+
+@interface LatteNavigationSourceTracker : NSObject
+@property(nonatomic, strong) NSURL *pendingMainRedirectURL;
+@property(nonatomic, strong) NSMutableArray<NSURL *> *pendingSubframeRedirectURLs;
+@property(nonatomic, strong) NSMutableArray<LatteCapturedExternalSource *> *captures;
+@property(nonatomic, weak) WKNavigationAction *lastAction;
+@end
+@implementation LatteNavigationSourceTracker
+- (instancetype)init {
+    if ((self = [super init])) {
+        _pendingSubframeRedirectURLs = [NSMutableArray array];
+        _captures = [NSMutableArray array];
+    }
+    return self;
+}
+- (void)pruneExpiredCapturesAt:(CFAbsoluteTime)now {
+    NSIndexSet *expired = [self.captures indexesOfObjectsPassingTest:^BOOL(LatteCapturedExternalSource *obj, NSUInteger idx, BOOL *stop) {
+        (void)idx;
+        (void)stop;
+        return (now - obj.capturedAt) > 30.0;
+    }];
+    if (expired.count) [self.captures removeObjectsAtIndexes:expired];
+}
+- (void)noteMainHTTPNavigation:(NSURL *)url {
+    self.pendingMainRedirectURL = url;
+}
+- (void)noteSubframeHTTPNavigation:(NSURL *)url {
+    if (!url) return;
+    if (self.pendingSubframeRedirectURLs.count >= 16) {
+        [self.pendingSubframeRedirectURLs removeObjectAtIndex:0];
+    }
+    [self.pendingSubframeRedirectURLs addObject:url];
+}
+- (void)noteNavigationResponse:(WKNavigationResponse *)response {
+    if (response.isForMainFrame) {
+        self.pendingMainRedirectURL = nil;
+        return;
+    }
+    NSURL *respURL = response.response.URL;
+    if (!respURL) return;
+    NSUInteger idx = [self.pendingSubframeRedirectURLs
+        indexOfObjectWithOptions:NSEnumerationReverse
+                     passingTest:^BOOL(NSURL *candidate, NSUInteger i, BOOL *stop) {
+        (void)i;
+        (void)stop;
+        return [candidate isEqual:respURL];
+    }];
+    if (idx != NSNotFound) {
+        [self.pendingSubframeRedirectURLs removeObjectAtIndex:idx];
+    }
+}
+- (void)clearMainRedirect {
+    self.pendingMainRedirectURL = nil;
+}
+- (void)clearPendingRedirects {
+    self.pendingMainRedirectURL = nil;
+    [self.pendingSubframeRedirectURLs removeAllObjects];
+}
+- (NSURL *)consumeMainRedirectIfHTTPRedirect:(WKNavigationAction *)action {
+    if (!isLikelyHTTPRedirectToExternalScheme(action) || !self.pendingMainRedirectURL) return nil;
+    NSURL *url = self.pendingMainRedirectURL;
+    self.pendingMainRedirectURL = nil;
+    return url;
+}
+- (NSURL *)consumeSubframeRedirectIfHTTPRedirect:(WKNavigationAction *)action {
+    if (!isLikelyHTTPRedirectToExternalScheme(action) || !self.pendingSubframeRedirectURLs.count) return nil;
+    NSURL *url = self.pendingSubframeRedirectURLs.lastObject;
+    [self.pendingSubframeRedirectURLs removeLastObject];
+    return url;
+}
+- (LatteCapturedExternalSource *)beginCaptureForAction:(WKNavigationAction *)action
+                                               startUs:(uint64_t)startUs {
+    NSURL *url = action.request.URL;
+    if (!isExternalCandidateURL(url)) return nil;
+    if (action && self.lastAction == action && self.captures.lastObject) {
+        return self.captures.lastObject;
+    }
+    self.lastAction = action;
+    WKFrameInfo *targetFrame = action.targetFrame;
+    NSURL *redirectURL = nil;
+    if (targetFrame != nil && targetFrame.isMainFrame) {
+        redirectURL = [self consumeMainRedirectIfHTTPRedirect:action];
+    } else if (targetFrame != nil && !targetFrame.isMainFrame) {
+        redirectURL = [self consumeSubframeRedirectIfHTTPRedirect:action];
+    }
+    NSString *scope = nil;
+    NSString *site = nil;
+    if (redirectURL) {
+        extractURLScopeAndSite(redirectURL, &scope, &site);
+    } else {
+        extractFrameScopeAndSite(action.sourceFrame, &scope, &site);
+    }
+    CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
+    [self pruneExpiredCapturesAt:now];
+    if (self.captures.count >= 16) {
+        [self.captures removeObjectAtIndex:0];
+    }
+    LatteCapturedExternalSource *entry = [LatteCapturedExternalSource new];
+    entry.url = url.absoluteString ?: @"";
+    entry.scope = scope ?: @"about:blank";
+    entry.site = site ?: @"";
+    entry.startUs = startUs;
+    entry.endUs = UINT64_MAX;
+    entry.capturedAt = now;
+    [self.captures addObject:entry];
+    return entry;
+}
+- (LatteCapturedExternalSource *)takeCapturedSourceForURL:(NSURL *)target
+                                                   rawURL:(NSString *)rawURL
+                                            triggeredAtUs:(NSNumber *)triggeredAtUs {
+    [self pruneExpiredCapturesAt:CFAbsoluteTimeGetCurrent()];
+    if (!self.captures.count) return nil;
+    NSString *canonical = target.absoluteString ?: @"";
+    BOOL (^matchesURL)(LatteCapturedExternalSource *) = ^BOOL(LatteCapturedExternalSource *entry) {
+        return (rawURL.length && [entry.url isEqualToString:rawURL]) ||
+               (canonical.length && [entry.url isEqualToString:canonical]);
+    };
+    if (triggeredAtUs != nil) {
+        uint64_t ts = triggeredAtUs.unsignedLongLongValue;
+        for (NSUInteger i = 0; i < self.captures.count; i++) {
+            LatteCapturedExternalSource *entry = self.captures[i];
+            if (matchesURL(entry) && entry.startUs <= ts && ts <= entry.endUs) {
+                [self.captures removeObjectAtIndex:i];
+                return entry;
+            }
+        }
+        NSUInteger closestIdx = NSNotFound;
+        uint64_t closestDelta = UINT64_MAX;
+        for (NSUInteger i = 0; i < self.captures.count; i++) {
+            LatteCapturedExternalSource *entry = self.captures[i];
+            if (!matchesURL(entry)) continue;
+            uint64_t delta = ts < entry.startUs
+                ? (entry.startUs - ts)
+                : (ts > entry.endUs ? (ts - entry.endUs) : 0);
+            if (delta <= 50000ULL && delta < closestDelta) {
+                closestDelta = delta;
+                closestIdx = i;
+            }
+        }
+        if (closestIdx != NSNotFound) {
+            LatteCapturedExternalSource *entry = self.captures[closestIdx];
+            [self.captures removeObjectAtIndex:closestIdx];
+            return entry;
+        }
+        return nil;
+    }
+    for (NSInteger i = (NSInteger)self.captures.count - 1; i >= 0; i--) {
+        LatteCapturedExternalSource *entry = self.captures[(NSUInteger)i];
+        if (matchesURL(entry)) {
+            [self.captures removeObjectAtIndex:(NSUInteger)i];
+            return entry;
+        }
+    }
+    return nil;
+}
+@end
+
+static LatteNavigationSourceTracker *latteSourceTrackerForWebView(WKWebView *view, BOOL create) {
+    if (!view) return nil;
+    LatteNavigationSourceTracker *tracker = objc_getAssociatedObject(view, &sourceTrackerKey);
+    if (!tracker && create) {
+        tracker = [LatteNavigationSourceTracker new];
+        objc_setAssociatedObject(view, &sourceTrackerKey, tracker, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    }
+    return tracker;
+}
+
+@interface LatteNavigationDelegateProxy : NSObject <WKNavigationDelegate>
+@property(nonatomic, weak) id<WKNavigationDelegate> target;
+@property(nonatomic, strong) LatteNavigationSourceTracker *tracker;
+- (instancetype)initWithTarget:(id<WKNavigationDelegate>)target
+                       tracker:(LatteNavigationSourceTracker *)tracker;
+@end
+@implementation LatteNavigationDelegateProxy
+- (instancetype)initWithTarget:(id<WKNavigationDelegate>)target
+                       tracker:(LatteNavigationSourceTracker *)tracker {
+    if ((self = [super init])) {
+        _target = target;
+        _tracker = tracker;
+    }
+    return self;
+}
+- (BOOL)respondsToSelector:(SEL)aSelector {
+    if ([super respondsToSelector:aSelector]) return YES;
+    id target = self.target;
+    return target ? [target respondsToSelector:aSelector] : NO;
+}
+- (id)forwardingTargetForSelector:(SEL)aSelector {
+    id target = self.target;
+    if (target && [target respondsToSelector:aSelector]) return target;
+    return [super forwardingTargetForSelector:aSelector];
+}
+- (void)webView:(WKWebView *)webView
+    decidePolicyForNavigationAction:(WKNavigationAction *)navigationAction
+                    decisionHandler:(void (^)(WKNavigationActionPolicy))decisionHandler {
+    NSURL *url = navigationAction.request.URL;
+    NSString *scheme = url.scheme.lowercaseString;
+    WKFrameInfo *targetFrame = navigationAction.targetFrame;
+    LatteCapturedExternalSource *captured = nil;
+    if ([scheme isEqualToString:@"http"] || [scheme isEqualToString:@"https"]) {
+        if (targetFrame != nil && targetFrame.isMainFrame) {
+            [self.tracker noteMainHTTPNavigation:url];
+        } else if (targetFrame != nil) {
+            [self.tracker noteSubframeHTTPNavigation:url];
+        }
+    } else if ([scheme isEqualToString:@"about"]) {
+        if (targetFrame != nil && targetFrame.isMainFrame) {
+            [self.tracker clearMainRedirect];
+        }
+    } else if (isExternalCandidateURL(url)) {
+        captured = [self.tracker beginCaptureForAction:navigationAction startUs:currentUnixMicros()];
+    }
+    id<WKNavigationDelegate> target = self.target;
+    if (target && [target respondsToSelector:@selector(webView:decidePolicyForNavigationAction:decisionHandler:)]) {
+        [target webView:webView decidePolicyForNavigationAction:navigationAction decisionHandler:decisionHandler];
+    } else {
+        decisionHandler(WKNavigationActionPolicyAllow);
+    }
+    if (captured) {
+        uint64_t endUs = currentUnixMicros();
+        captured.endUs = endUs >= captured.startUs ? endUs : captured.startUs;
+    }
+}
+- (void)webView:(WKWebView *)webView
+    decidePolicyForNavigationResponse:(WKNavigationResponse *)navigationResponse
+                      decisionHandler:(void (^)(WKNavigationResponsePolicy))decisionHandler {
+    [self.tracker noteNavigationResponse:navigationResponse];
+    id<WKNavigationDelegate> target = self.target;
+    if (target && [target respondsToSelector:@selector(webView:decidePolicyForNavigationResponse:decisionHandler:)]) {
+        [target webView:webView decidePolicyForNavigationResponse:navigationResponse decisionHandler:decisionHandler];
+    } else {
+        decisionHandler(WKNavigationResponsePolicyAllow);
+    }
+}
+- (void)webView:(WKWebView *)webView didCommitNavigation:(WKNavigation *)navigation {
+    [self.tracker clearMainRedirect];
+    id<WKNavigationDelegate> target = self.target;
+    if (target && [target respondsToSelector:@selector(webView:didCommitNavigation:)]) {
+        [target webView:webView didCommitNavigation:navigation];
+    }
+}
+- (void)webView:(WKWebView *)webView didFinishNavigation:(WKNavigation *)navigation {
+    [self.tracker clearMainRedirect];
+    id<WKNavigationDelegate> target = self.target;
+    if (target && [target respondsToSelector:@selector(webView:didFinishNavigation:)]) {
+        [target webView:webView didFinishNavigation:navigation];
+    }
+}
+- (void)webView:(WKWebView *)webView
+    didFailProvisionalNavigation:(WKNavigation *)navigation
+                       withError:(NSError *)error {
+    [self.tracker clearPendingRedirects];
+    id<WKNavigationDelegate> target = self.target;
+    if (target && [target respondsToSelector:@selector(webView:didFailProvisionalNavigation:withError:)]) {
+        [target webView:webView didFailProvisionalNavigation:navigation withError:error];
+    }
+}
+- (void)webView:(WKWebView *)webView
+    didFailNavigation:(WKNavigation *)navigation
+            withError:(NSError *)error {
+    [self.tracker clearMainRedirect];
+    id<WKNavigationDelegate> target = self.target;
+    if (target && [target respondsToSelector:@selector(webView:didFailNavigation:withError:)]) {
+        [target webView:webView didFailNavigation:navigation withError:error];
+    }
+}
+@end
+
+@interface LatteUIDelegateProxy : NSObject <WKUIDelegate>
+@property(nonatomic, weak) id<WKUIDelegate> target;
+@property(nonatomic, strong) LatteNavigationSourceTracker *tracker;
+- (instancetype)initWithTarget:(id<WKUIDelegate>)target
+                       tracker:(LatteNavigationSourceTracker *)tracker;
+@end
+@implementation LatteUIDelegateProxy
+- (instancetype)initWithTarget:(id<WKUIDelegate>)target
+                       tracker:(LatteNavigationSourceTracker *)tracker {
+    if ((self = [super init])) {
+        _target = target;
+        _tracker = tracker;
+    }
+    return self;
+}
+- (BOOL)respondsToSelector:(SEL)aSelector {
+    if ([super respondsToSelector:aSelector]) return YES;
+    id target = self.target;
+    return target ? [target respondsToSelector:aSelector] : NO;
+}
+- (id)forwardingTargetForSelector:(SEL)aSelector {
+    id target = self.target;
+    if (target && [target respondsToSelector:aSelector]) return target;
+    return [super forwardingTargetForSelector:aSelector];
+}
+- (WKWebView *)webView:(WKWebView *)webView
+    createWebViewWithConfiguration:(WKWebViewConfiguration *)configuration
+               forNavigationAction:(WKNavigationAction *)navigationAction
+                    windowFeatures:(WKWindowFeatures *)windowFeatures {
+    NSURL *url = navigationAction.request.URL;
+    LatteCapturedExternalSource *captured = nil;
+    if (isExternalCandidateURL(url)) {
+        captured = [self.tracker beginCaptureForAction:navigationAction startUs:currentUnixMicros()];
+    }
+    id<WKUIDelegate> target = self.target;
+    WKWebView *created = nil;
+    if (target && [target respondsToSelector:@selector(webView:createWebViewWithConfiguration:forNavigationAction:windowFeatures:)]) {
+        created = [target webView:webView
+            createWebViewWithConfiguration:configuration
+                       forNavigationAction:navigationAction
+                            windowFeatures:windowFeatures];
+    }
+    if (captured) {
+        uint64_t endUs = currentUnixMicros();
+        captured.endUs = endUs >= captured.startUs ? endUs : captured.startUs;
+    }
+    return created;
+}
+@end
 
 static WKWebsiteDataStore *browserDataStore(void) {
     static WKWebsiteDataStore *store;
@@ -200,23 +623,51 @@ static NSString *externalApplicationName(NSURL *appURL, NSString *fallback) {
             finishTool(directory, @{@"ok": @YES});
         }];
     } else if ([operation isEqualToString:@"resolve-app"]) {
-        NSURL *target = parseExternalAppURL(request[@"query"]);
+        NSString *rawQuery = request[@"query"];
+        NSString *rawURL = rawQuery;
+        NSString *browserViewId = nil;
+        NSNumber *triggeredAtUs = nil;
+        if ([rawQuery isKindOfClass:NSString.class] && [rawQuery hasPrefix:@"{"]) {
+            NSDictionary *payload = [NSJSONSerialization
+                JSONObjectWithData:[rawQuery dataUsingEncoding:NSUTF8StringEncoding]
+                           options:0
+                             error:nil];
+            if (![payload isKindOfClass:NSDictionary.class]) {
+                finishTool(directory, @{@"error": @"外部应用链接无效"}); return;
+            }
+            rawURL = [payload[@"url"] isKindOfClass:NSString.class] ? payload[@"url"] : nil;
+            browserViewId = [payload[@"browserView"] isKindOfClass:NSString.class] ? payload[@"browserView"] : nil;
+            if ([payload[@"triggeredAtUs"] isKindOfClass:NSNumber.class]) {
+                triggeredAtUs = payload[@"triggeredAtUs"];
+            }
+        }
+        NSURL *target = parseExternalAppURL(rawURL);
         if (!target) {
             finishTool(directory, @{@"error": @"外部应用链接无效"}); return;
         }
+        LatteCapturedExternalSource *capturedSource = nil;
+        if (browserViewId.length) {
+            WKWebView *browserView = findLiveBrowserWebView(browserViewId);
+            LatteNavigationSourceTracker *tracker = latteSourceTrackerForWebView(browserView, NO);
+            capturedSource = [tracker takeCapturedSourceForURL:target rawURL:rawURL triggeredAtUs:triggeredAtUs];
+        }
         NSURL *appURL = externalApplicationURL(target, NSBundle.mainBundle.bundleURL, NSBundle.mainBundle.bundleIdentifier);
         NSString *appPath = canonicalApplicationPath(appURL);
-        if (!appURL || !appPath.length) {
-            finishTool(directory, @{@"installed": @NO}); return;
+        NSMutableDictionary *reply = [NSMutableDictionary dictionary];
+        if (capturedSource) {
+            reply[@"sourceFound"] = @YES;
+            reply[@"sourceScope"] = capturedSource.scope ?: @"about:blank";
+            reply[@"sourceSite"] = capturedSource.site ?: @"";
         }
-        NSString *name = externalApplicationName(appURL, target.scheme);
-        NSString *bundleId = applicationBundleIdentifier(appURL);
-        finishTool(directory, @{
-            @"installed": @YES,
-            @"appName": name,
-            @"appPath": appPath,
-            @"bundleId": bundleId,
-        });
+        if (!appURL || !appPath.length) {
+            reply[@"installed"] = @NO;
+            finishTool(directory, reply); return;
+        }
+        reply[@"installed"] = @YES;
+        reply[@"appName"] = externalApplicationName(appURL, target.scheme);
+        reply[@"appPath"] = appPath;
+        reply[@"bundleId"] = applicationBundleIdentifier(appURL);
+        finishTool(directory, reply);
     } else if ([operation isEqualToString:@"open-app"]) {
         NSString *rawQuery = request[@"query"];
         NSDictionary *payload = [rawQuery isKindOfClass:NSString.class]
@@ -262,11 +713,17 @@ static NSString *externalApplicationName(NSURL *appURL, NSString *fallback) {
 
 @interface WKWebView (LatteBrowserConfiguration)
 - (instancetype)latte_initWithFrame:(NSRect)frame configuration:(WKWebViewConfiguration *)configuration;
+- (void)latte_setNavigationDelegate:(id<WKNavigationDelegate>)navigationDelegate;
+- (void)latte_setUIDelegate:(id<WKUIDelegate>)UIDelegate;
 @end
 @implementation WKWebView (LatteBrowserConfiguration)
 + (void)load {
     method_exchangeImplementations(class_getInstanceMethod(self, @selector(initWithFrame:configuration:)),
         class_getInstanceMethod(self, @selector(latte_initWithFrame:configuration:)));
+    method_exchangeImplementations(class_getInstanceMethod(self, @selector(setNavigationDelegate:)),
+        class_getInstanceMethod(self, @selector(latte_setNavigationDelegate:)));
+    method_exchangeImplementations(class_getInstanceMethod(self, @selector(setUIDelegate:)),
+        class_getInstanceMethod(self, @selector(latte_setUIDelegate:)));
 }
 - (instancetype)latte_initWithFrame:(NSRect)frame configuration:(WKWebViewConfiguration *)configuration {
     // Only browser surfaces request incognito during construction. Keep the
@@ -281,6 +738,53 @@ static NSString *externalApplicationName(NSURL *appURL, NSString *fallback) {
         objc_setAssociatedObject(configuration.userContentController, &toolsInstalledKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
         [configuration.userContentController addScriptMessageHandler:sharedBrowserTools() name:@"latteBrowserTools"];
     }
-    return [self latte_initWithFrame:frame configuration:configuration];
+    WKWebView *instance = [self latte_initWithFrame:frame configuration:configuration];
+    if (instance && instance.configuration.websiteDataStore == browserDataStore()) {
+        [liveBrowserWebViews() addObject:instance];
+        (void)latteSourceTrackerForWebView(instance, YES);
+    }
+    return instance;
+}
+- (void)latte_setNavigationDelegate:(id<WKNavigationDelegate>)navigationDelegate {
+    if (self.configuration.websiteDataStore != browserDataStore()) {
+        [self latte_setNavigationDelegate:navigationDelegate];
+        return;
+    }
+    [liveBrowserWebViews() addObject:self];
+    if (!navigationDelegate) {
+        objc_setAssociatedObject(self, &navProxyKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        [self latte_setNavigationDelegate:nil];
+        return;
+    }
+    if ([navigationDelegate isKindOfClass:LatteNavigationDelegateProxy.class]) {
+        [self latte_setNavigationDelegate:navigationDelegate];
+        return;
+    }
+    LatteNavigationSourceTracker *tracker = latteSourceTrackerForWebView(self, YES);
+    LatteNavigationDelegateProxy *proxy =
+        [[LatteNavigationDelegateProxy alloc] initWithTarget:navigationDelegate tracker:tracker];
+    objc_setAssociatedObject(self, &navProxyKey, proxy, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    [self latte_setNavigationDelegate:proxy];
+}
+- (void)latte_setUIDelegate:(id<WKUIDelegate>)UIDelegate {
+    if (self.configuration.websiteDataStore != browserDataStore()) {
+        [self latte_setUIDelegate:UIDelegate];
+        return;
+    }
+    [liveBrowserWebViews() addObject:self];
+    if (!UIDelegate) {
+        objc_setAssociatedObject(self, &uiProxyKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        [self latte_setUIDelegate:nil];
+        return;
+    }
+    if ([UIDelegate isKindOfClass:LatteUIDelegateProxy.class]) {
+        [self latte_setUIDelegate:UIDelegate];
+        return;
+    }
+    LatteNavigationSourceTracker *tracker = latteSourceTrackerForWebView(self, YES);
+    LatteUIDelegateProxy *proxy =
+        [[LatteUIDelegateProxy alloc] initWithTarget:UIDelegate tracker:tracker];
+    objc_setAssociatedObject(self, &uiProxyKey, proxy, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    [self latte_setUIDelegate:proxy];
 }
 @end
