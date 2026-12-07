@@ -17,6 +17,7 @@ void latteBrowserSiteData(WKWebView *view, NSString *directory, NSString *query)
 @interface RedirectNavigationProbe : NSObject <WKNavigationDelegate, WKUIDelegate>
 @property(nonatomic, strong) NSMutableArray<NSString *> *observedURLs;
 @property(nonatomic, strong) NSMutableArray<NSString *> *observedExternalURLs;
+@property(nonatomic, strong) NSMutableDictionary<NSString *, NSNumber *> *triggerUsByURL;
 @property(nonatomic) BOOL cancelledExternalRedirect;
 @property(nonatomic) uint64_t firstExternalTriggerUs;
 @end
@@ -25,8 +26,20 @@ void latteBrowserSiteData(WKWebView *view, NSString *directory, NSString *query)
     if ((self = [super init])) {
         _observedURLs = [NSMutableArray new];
         _observedExternalURLs = [NSMutableArray new];
+        _triggerUsByURL = [NSMutableDictionary new];
     }
     return self;
+}
+- (void)recordExternalTriggerForURL:(NSURL *)url {
+    uint64_t nowUs = currentUnixMicros();
+    if (!self.firstExternalTriggerUs) {
+        self.firstExternalTriggerUs = nowUs;
+    }
+    NSString *raw = url.absoluteString ?: @"";
+    if (raw.length && !self.triggerUsByURL[raw]) {
+        self.triggerUsByURL[raw] = @(nowUs);
+    }
+    [self.observedExternalURLs addObject:raw];
 }
 - (void)webView:(WKWebView *)webView
     decidePolicyForNavigationAction:(WKNavigationAction *)navigationAction
@@ -37,10 +50,7 @@ void latteBrowserSiteData(WKWebView *view, NSString *directory, NSString *query)
     if ([url.scheme isEqualToString:@"http"] || [url.scheme isEqualToString:@"https"]) {
         decisionHandler(WKNavigationActionPolicyAllow);
     } else {
-        if (!self.firstExternalTriggerUs) {
-            self.firstExternalTriggerUs = currentUnixMicros();
-        }
-        [self.observedExternalURLs addObject:url.absoluteString ?: @""];
+        [self recordExternalTriggerForURL:url];
         self.cancelledExternalRedirect = YES;
         decisionHandler(WKNavigationActionPolicyCancel);
     }
@@ -55,10 +65,7 @@ void latteBrowserSiteData(WKWebView *view, NSString *directory, NSString *query)
     NSURL *url = navigationAction.request.URL;
     [self.observedURLs addObject:url.absoluteString ?: @""];
     if (![url.scheme isEqualToString:@"http"] && ![url.scheme isEqualToString:@"https"]) {
-        if (!self.firstExternalTriggerUs) {
-            self.firstExternalTriggerUs = currentUnixMicros();
-        }
-        [self.observedExternalURLs addObject:url.absoluteString ?: @""];
+        [self recordExternalTriggerForURL:url];
     }
     return nil;
 }
@@ -301,7 +308,7 @@ int main(int argc, const char *argv[]) {
                 NSDictionary *winOpenReply = resolveSourceViaBridge(
                     tools, persistentView, browserView,
                     @"latte-unregistered-9cff5fa3://sso?case=iframe-winopen",
-                    nil
+                    probe.triggerUsByURL[@"latte-unregistered-9cff5fa3://sso?case=iframe-winopen"]
                 );
                 assert([winOpenReply[@"sourceFound"] isEqual:@YES]);
                 assert([winOpenReply[@"sourceScope"] isEqualToString:iframeOrigin]);
@@ -310,7 +317,7 @@ int main(int argc, const char *argv[]) {
                 NSDictionary *topReply = resolveSourceViaBridge(
                     tools, persistentView, browserView,
                     @"latte-unregistered-9cff5fa3://sso?case=iframe-top",
-                    nil
+                    probe.triggerUsByURL[@"latte-unregistered-9cff5fa3://sso?case=iframe-top"]
                 );
                 assert([topReply[@"sourceFound"] isEqual:@YES]);
                 assert([topReply[@"sourceScope"] isEqualToString:iframeOrigin]);
@@ -354,7 +361,7 @@ int main(int argc, const char *argv[]) {
                 NSDictionary *hiddenIframeReply = resolveSourceViaBridge(
                     tools, persistentView, browserView,
                     @"latte-unregistered-9cff5fa3://sso?case=main-hidden-iframe",
-                    nil
+                    probe.triggerUsByURL[@"latte-unregistered-9cff5fa3://sso?case=main-hidden-iframe"]
                 );
                 assert([hiddenIframeReply[@"sourceFound"] isEqual:@YES]);
                 assert([hiddenIframeReply[@"sourceScope"] isEqualToString:hostOrigin]);
@@ -398,7 +405,7 @@ int main(int argc, const char *argv[]) {
                     NSDictionary *slowReply = resolveSourceViaBridge(
                         tools, persistentView, browserView,
                         @"latte-unregistered-9cff5fa3://sso?case=concurrent-slow-302",
-                        nil
+                        probe.triggerUsByURL[@"latte-unregistered-9cff5fa3://sso?case=concurrent-slow-302"]
                     );
                     assert([slowReply[@"sourceFound"] isEqual:@YES]);
                     assert([slowReply[@"sourceScope"] isEqualToString:iframeOrigin]);
@@ -407,7 +414,7 @@ int main(int argc, const char *argv[]) {
                     NSDictionary *multihopReply = resolveSourceViaBridge(
                         tools, persistentView, browserView,
                         @"latte-unregistered-9cff5fa3://sso?case=concurrent-multihop-302",
-                        nil
+                        probe.triggerUsByURL[@"latte-unregistered-9cff5fa3://sso?case=concurrent-multihop-302"]
                     );
                     assert([multihopReply[@"sourceFound"] isEqual:@YES]);
                     assert([multihopReply[@"sourceScope"] isEqualToString:peerOrigin]);
@@ -433,6 +440,57 @@ int main(int argc, const char *argv[]) {
                     assert([committed302Reply[@"sourceScope"] isEqualToString:peerOrigin]);
                     assert([committed302Reply[@"sourceSite"] isEqualToString:peerSite]);
                 }
+            }
+
+            // 9. Adjacent iframe captures outside [startUs, endUs] (even 1ms / 5ms apart) or ambiguous overlapping
+            //    same-tick captures must fail closed (sourceFound == nil) rather than borrowing a neighbor's origin.
+            {
+                RedirectNavigationProbe *probe = [RedirectNavigationProbe new];
+                WKWebView *browserView = makeBrowserSurface(probe);
+                LatteNavigationSourceTracker *tracker = latteSourceTrackerForWebView(browserView, YES);
+                NSString *sharedURL = @"latte-unregistered-9cff5fa3://sso?case=adjacent-iframe";
+                CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
+
+                LatteCapturedExternalSource *neighbor = [LatteCapturedExternalSource new];
+                neighbor.url = sharedURL;
+                neighbor.scope = iframeOrigin;
+                neighbor.site = iframeSite;
+                neighbor.startUs = 1005000ULL;
+                neighbor.endUs = 1005010ULL;
+                neighbor.capturedAt = now;
+                [tracker.captures addObject:neighbor];
+
+                // Request triggered 5ms earlier whose own entry was not present must NOT steal neighbor's origin.
+                NSDictionary *missedBefore = resolveSourceViaBridge(
+                    tools, persistentView, browserView, sharedURL, @(1000000ULL)
+                );
+                assert(missedBefore[@"sourceFound"] == nil);
+                assert(missedBefore[@"sourceScope"] == nil);
+                // Neighbor's own entry remains untouched until matched by its own bracket or expired.
+                assert(tracker.captures.count == 1);
+
+                // Request triggered 1us after neighbor ended must ALSO fail closed.
+                NSDictionary *missedAfter = resolveSourceViaBridge(
+                    tools, persistentView, browserView, sharedURL, @(1005011ULL)
+                );
+                assert(missedAfter[@"sourceFound"] == nil);
+                assert(tracker.captures.count == 1);
+
+                // Overlapping same-microsecond captures from two frames fail closed and purge both ambiguous entries.
+                LatteCapturedExternalSource *colliding = [LatteCapturedExternalSource new];
+                colliding.url = sharedURL;
+                colliding.scope = hostOrigin;
+                colliding.site = hostSite;
+                colliding.startUs = 1005005ULL;
+                colliding.endUs = 1005005ULL;
+                colliding.capturedAt = now;
+                [tracker.captures addObject:colliding];
+
+                NSDictionary *ambiguousReply = resolveSourceViaBridge(
+                    tools, persistentView, browserView, sharedURL, @(1005005ULL)
+                );
+                assert(ambiguousReply[@"sourceFound"] == nil);
+                assert(tracker.captures.count == 0);
             }
         }
 

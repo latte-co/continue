@@ -343,47 +343,28 @@ static BOOL isServerRedirectNavigationAction(WKNavigationAction *action) {
                                                    rawURL:(NSString *)rawURL
                                             triggeredAtUs:(NSNumber *)triggeredAtUs {
     [self pruneExpiredCapturesAt:CFAbsoluteTimeGetCurrent()];
-    if (!self.captures.count) return nil;
+    if (!self.captures.count || !triggeredAtUs) return nil;
     NSString *canonical = target.absoluteString ?: @"";
     BOOL (^matchesURL)(LatteCapturedExternalSource *) = ^BOOL(LatteCapturedExternalSource *entry) {
         return (rawURL.length && [entry.url isEqualToString:rawURL]) ||
                (canonical.length && [entry.url isEqualToString:canonical]);
     };
-    if (triggeredAtUs != nil) {
-        uint64_t ts = triggeredAtUs.unsignedLongLongValue;
-        for (NSUInteger i = 0; i < self.captures.count; i++) {
-            LatteCapturedExternalSource *entry = self.captures[i];
-            if (matchesURL(entry) && entry.startUs <= ts && ts <= entry.endUs) {
-                [self.captures removeObjectAtIndex:i];
-                return entry;
-            }
+    uint64_t ts = triggeredAtUs.unsignedLongLongValue;
+    NSMutableIndexSet *matched = [NSMutableIndexSet indexSet];
+    for (NSUInteger i = 0; i < self.captures.count; i++) {
+        LatteCapturedExternalSource *entry = self.captures[i];
+        if (matchesURL(entry) && entry.startUs <= ts && ts <= entry.endUs) {
+            [matched addIndex:i];
         }
-        NSUInteger closestIdx = NSNotFound;
-        uint64_t closestDelta = UINT64_MAX;
-        for (NSUInteger i = 0; i < self.captures.count; i++) {
-            LatteCapturedExternalSource *entry = self.captures[i];
-            if (!matchesURL(entry)) continue;
-            uint64_t delta = ts < entry.startUs
-                ? (entry.startUs - ts)
-                : (ts > entry.endUs ? (ts - entry.endUs) : 0);
-            if (delta <= 50000ULL && delta < closestDelta) {
-                closestDelta = delta;
-                closestIdx = i;
-            }
-        }
-        if (closestIdx != NSNotFound) {
-            LatteCapturedExternalSource *entry = self.captures[closestIdx];
-            [self.captures removeObjectAtIndex:closestIdx];
-            return entry;
-        }
-        return nil;
     }
-    for (NSInteger i = (NSInteger)self.captures.count - 1; i >= 0; i--) {
-        LatteCapturedExternalSource *entry = self.captures[(NSUInteger)i];
-        if (matchesURL(entry)) {
-            [self.captures removeObjectAtIndex:(NSUInteger)i];
-            return entry;
-        }
+    if (matched.count == 1) {
+        NSUInteger idx = matched.firstIndex;
+        LatteCapturedExternalSource *entry = self.captures[idx];
+        [self.captures removeObjectAtIndex:idx];
+        return entry;
+    }
+    if (matched.count > 1) {
+        [self.captures removeObjectsAtIndexes:matched];
     }
     return nil;
 }

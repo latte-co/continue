@@ -398,10 +398,13 @@ pub async fn browser_action(
     zoom: Option<f64>,
 ) -> Result<(), String> {
     caller(&view)?;
+    let name = label(&id)?;
     let browser = view
         .app_handle()
-        .get_webview(&label(&id)?)
+        .get_webview(&name)
         .ok_or("浏览器标签已关闭")?;
+    let is_navigation_action =
+        matches!(action.as_str(), "navigate" | "back" | "forward" | "reload");
     let result = match action.as_str() {
         "navigate" => browser.navigate(parse_url(
             url.as_deref().unwrap_or(""),
@@ -420,7 +423,23 @@ pub async fn browser_action(
         }
         _ => return Err("浏览器操作无效".into()),
     };
-    result.map_err(|e| e.to_string())
+    result.map_err(|e| e.to_string())?;
+    if is_navigation_action
+        && view
+            .app_handle()
+            .state::<Tools>()
+            .external
+            .lock()
+            .map(|mut external| external.invalidate_slot(&name))
+            .unwrap_or(false)
+    {
+        let _ = view.app_handle().emit_to(
+            "main",
+            "browser-external-app-invalidated",
+            serde_json::json!({ "id": id }),
+        );
+    }
+    Ok(())
 }
 const EXTERNAL_RESOLVE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
 const EXTERNAL_APP_GRANT_TTL: std::time::Duration = std::time::Duration::from_secs(120);
@@ -435,7 +454,6 @@ struct ResolvedExternalApp {
 #[derive(Clone, Debug)]
 struct ExternalAppGrant {
     token: String,
-    request_scope: String,
     committed_fence: Option<String>,
     target_url: tauri::Url,
     target_app: Option<ResolvedExternalApp>,
@@ -493,7 +511,6 @@ enum ExternalSlot {
     Resolving {
         reservation: u64,
         started_at: std::time::Instant,
-        request_scope: String,
         committed_fence: Option<String>,
     },
     Pending(ExternalAppGrant),
@@ -546,36 +563,16 @@ impl ExternalAppStore {
         tab.committed_url = Some(url.clone());
         tab.provisional_nav = None;
         let new_scope = page_scope(url);
-        let invalidate = match self.slots.get_mut(label) {
+        let invalidate = match self.slots.get(label) {
             Some(ExternalSlot::Pending(grant)) => match &grant.committed_fence {
                 Some(fence) => new_scope.as_deref() != Some(fence.as_str()),
-                None => {
-                    if grant.request_scope != "about:blank"
-                        && new_scope.as_deref() == Some(grant.request_scope.as_str())
-                    {
-                        grant.committed_fence = new_scope;
-                        false
-                    } else {
-                        true
-                    }
-                }
+                None => true,
             },
             Some(ExternalSlot::Resolving {
-                committed_fence,
-                request_scope,
-                ..
+                committed_fence, ..
             }) => match committed_fence {
                 Some(fence) => new_scope.as_deref() != Some(fence.as_str()),
-                None => {
-                    if request_scope != "about:blank"
-                        && new_scope.as_deref() == Some(request_scope.as_str())
-                    {
-                        *committed_fence = new_scope;
-                        false
-                    } else {
-                        true
-                    }
-                }
+                None => true,
             },
             None => false,
         };
@@ -633,7 +630,6 @@ impl ExternalAppStore {
             ExternalSlot::Resolving {
                 reservation,
                 started_at: now,
-                request_scope: request_scope.clone(),
                 committed_fence,
             },
         );
@@ -728,6 +724,10 @@ impl ExternalAppStore {
             return Err("不支持打开此类型的外部链接".into());
         }
         Ok((grant.target_url, grant.target_app))
+    }
+
+    fn invalidate_slot(&mut self, label: &str) -> bool {
+        self.slots.remove(label).is_some()
     }
 
     fn remove(&mut self, label: &str) {
@@ -837,10 +837,9 @@ async fn prepare_external_app(
     let token = uuid::Uuid::new_v4().to_string();
     let scheme = target.scheme().to_string();
     let url = target.to_string();
-    let scope = request_scope.clone();
+    let scope = request_scope;
     let grant = ExternalAppGrant {
         token: token.clone(),
-        request_scope,
         committed_fence: None,
         target_url: target,
         target_app,
@@ -1238,7 +1237,6 @@ mod tests {
             captured.reservation,
             ExternalAppGrant {
                 token: "token-1".into(),
-                request_scope: captured.request_scope,
                 committed_fence: None,
                 target_url: lark_url.clone(),
                 target_app: Some(feishu_app.clone()),
@@ -1272,7 +1270,6 @@ mod tests {
             r2.reservation,
             ExternalAppGrant {
                 token: "token-2".into(),
-                request_scope: r2.request_scope,
                 committed_fence: None,
                 target_url: lark_url.clone(),
                 target_app: None,
@@ -1289,7 +1286,6 @@ mod tests {
             r3.reservation,
             ExternalAppGrant {
                 token: "token-3".into(),
-                request_scope: r3.request_scope,
                 committed_fence: None,
                 target_url: lark_url.clone(),
                 target_app: None,
@@ -1308,7 +1304,6 @@ mod tests {
             r4.reservation,
             ExternalAppGrant {
                 token: "token-4".into(),
-                request_scope: r4.request_scope,
                 committed_fence: None,
                 target_url: lark_url,
                 target_app: None,
@@ -1341,7 +1336,6 @@ mod tests {
             captured_new.reservation,
             ExternalAppGrant {
                 token: "token-new".into(),
-                request_scope: captured_new.request_scope,
                 committed_fence: None,
                 target_url: lark_url.clone(),
                 target_app: None,
@@ -1380,7 +1374,6 @@ mod tests {
             captured_redirect.reservation,
             ExternalAppGrant {
                 token: "token-302".into(),
-                request_scope: captured_redirect.request_scope,
                 committed_fence: None,
                 target_url: lark_url.clone(),
                 target_app: None,
@@ -1452,7 +1445,6 @@ mod tests {
             captured.reservation,
             ExternalAppGrant {
                 token: "token-iframe".into(),
-                request_scope: "https://widget.sso.example".into(),
                 committed_fence: None,
                 target_url: lark_url.clone(),
                 target_app: None,
@@ -1479,7 +1471,6 @@ mod tests {
             captured2.reservation,
             ExternalAppGrant {
                 token: "token-iframe-2".into(),
-                request_scope: "https://widget.sso.example".into(),
                 committed_fence: None,
                 target_url: lark_url,
                 target_app: None,
@@ -1501,7 +1492,6 @@ mod tests {
             uncommitted_captured.reservation,
             ExternalAppGrant {
                 token: "token-unverified".into(),
-                request_scope: "about:blank".into(),
                 committed_fence: None,
                 target_url: tauri::Url::parse("lark://client/op/open?ticket=unverified").unwrap(),
                 target_app: None,
@@ -1512,6 +1502,33 @@ mod tests {
         assert!(
             store
                 .consume(uncommitted_tab, "token-unverified", now)
+                .is_err()
+        );
+
+        // If a page commits BEFORE resolve-app finishes on an uncommitted tab (even on the same
+        // origin as the initial navigation), the in-flight resolving slot must invalidate so the
+        // stale prompt never pops up on top of the newly loaded page.
+        let resolving_race_tab = "browser-55555555-5555-4555-8555-555555555555";
+        let initial_redirect = tauri::Url::parse("https://console.example.com/sso-start").unwrap();
+        store.init_tab(resolving_race_tab, &initial_redirect, now);
+        let resolving_captured = store
+            .begin_resolve(resolving_race_tab, false, now)
+            .expect("resolving before commit");
+        assert!(store.note_page_load(resolving_race_tab, &host_page));
+        assert!(!store.finish_resolve(
+            resolving_race_tab,
+            resolving_captured.reservation,
+            ExternalAppGrant {
+                token: "token-stale-resolving".into(),
+                committed_fence: None,
+                target_url: tauri::Url::parse("lark://client/op/open?ticket=stale").unwrap(),
+                target_app: None,
+                expires_at: now + EXTERNAL_APP_GRANT_TTL,
+            },
+        ));
+        assert!(
+            store
+                .consume(resolving_race_tab, "token-stale-resolving", now)
                 .is_err()
         );
     }

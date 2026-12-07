@@ -56,14 +56,7 @@ function promptInvalidatedByNavigation(
       Boolean(prompt.site)
     );
   }
-  if (prompt.committedScope !== "about:blank") {
-    return nextScope !== prompt.committedScope;
-  }
-  return (
-    !prompt.scope ||
-    prompt.scope === "about:blank" ||
-    nextScope !== prompt.scope
-  );
+  return nextScope !== prompt.committedScope;
 }
 
 export function BrowserPane({
