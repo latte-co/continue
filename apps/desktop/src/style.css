@@ -2569,7 +2569,7 @@ button.recent-notice {
   > label
   input[type="checkbox"] {
   margin: 0;
-  accent-color: var(--accent);
+  accent-color: var(--color-primary);
   cursor: pointer;
 }
 .composer-rich-input ul[data-type="taskList"] > li > div {
@@ -2682,7 +2682,7 @@ button.recent-notice {
 }
 .composer-link-pill.is-selected {
   background: var(--color-focus-background);
-  box-shadow: inset 0 0 0 1px var(--accent);
+  box-shadow: inset 0 0 0 1px var(--color-primary);
 }
 .composer-link-pill > svg {
   flex: none;
@@ -4439,8 +4439,9 @@ button.user-inline-reference:focus-visible {
 .ansi-underline {
   text-decoration: underline;
 }
+.ansi-fg-black,
 .ansi-fg-muted {
-  color: var(--color-ansi-8, var(--color-text-muted));
+  color: var(--color-ansi-0, var(--color-text-muted));
 }
 .ansi-fg-red {
   color: var(--color-ansi-1, var(--color-danger));
@@ -4462,6 +4463,30 @@ button.user-inline-reference:focus-visible {
 }
 .ansi-fg-white {
   color: var(--color-ansi-7, var(--color-text));
+}
+.ansi-fg-bright-black {
+  color: var(--color-ansi-8, var(--color-text-muted));
+}
+.ansi-fg-bright-red {
+  color: var(--color-ansi-9, var(--color-danger));
+}
+.ansi-fg-bright-green {
+  color: var(--color-ansi-10, var(--color-success));
+}
+.ansi-fg-bright-yellow {
+  color: var(--color-ansi-11, var(--color-warning));
+}
+.ansi-fg-bright-blue {
+  color: var(--color-ansi-12, var(--color-unread));
+}
+.ansi-fg-bright-magenta {
+  color: var(--color-ansi-13, var(--color-code-keyword));
+}
+.ansi-fg-bright-cyan {
+  color: var(--color-ansi-14, var(--color-code-number));
+}
+.ansi-fg-bright-white {
+  color: var(--color-ansi-15, var(--color-text-strong));
 }
 .activity-empty-note {
   margin: 0;
@@ -5350,7 +5375,7 @@ button.user-inline-reference:focus-visible {
   padding: 0 5px;
   border-radius: var(--radius-badge);
   background: color-mix(in srgb, var(--color-primary) 14%, transparent);
-  color: var(--color-primary);
+  color: var(--color-brand-text);
   font-size: var(--text-xs);
   line-height: 1.45;
   font-weight: 500;
@@ -5558,7 +5583,7 @@ button.user-inline-reference:focus-visible {
   color: var(--color-danger);
 }
 .code-line.hunk code {
-  color: var(--color-primary);
+  color: var(--color-brand-text);
 }
 .status-center-trigger {
   position: relative;
@@ -5888,7 +5913,7 @@ button.user-inline-reference:focus-visible {
   margin: var(--space-1) var(--space-3);
   padding: var(--space-2);
   font-size: var(--text-xs);
-  color: var(--color-brand);
+  color: var(--color-brand-text);
   text-align: left;
 }
 .project-modal {

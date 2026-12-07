@@ -581,21 +581,21 @@ const PRESET_PALETTES: Record<ThemeKind, Record<string, PresetPalette>> = {
       danger: "#DC322F",
       unread: "#268BD2",
       ansi: [
-        "#839496",
-        "#EE635E",
+        "#8D9E9F",
+        "#F26D68",
         "#9DB318",
         "#C99B16",
-        "#489FE0",
-        "#E5629E",
-        "#2AA198",
+        "#4DA3E3",
+        "#EE6CA5",
+        "#2EB0A6",
         "#EEE8D5",
-        "#93A1A1",
-        "#F47D78",
-        "#B2C732",
-        "#DBAE2E",
-        "#66B2EA",
-        "#EC82B3",
-        "#48BDB4",
+        "#899A9C",
+        "#F07643",
+        "#93A3A4",
+        "#9AA9AA",
+        "#A3B1B2",
+        "#9498E0",
+        "#AEBABA",
         "#FDF6E3",
       ],
     },
@@ -728,9 +728,9 @@ const PRESET_PALETTES: Record<ThemeKind, Record<string, PresetPalette>> = {
       codeInlineBg: "#F2F4F7",
       codeInlineFg: "#1F242D",
       codeInlineBorder: "#E2E6EE",
-      success: "#16A34A",
-      warning: "#B45309",
-      danger: "#DC2626",
+      success: "#177A3E",
+      warning: "#945800",
+      danger: "#C02E2E",
       unread: "#2563EB",
       ansi: [
         "#1E293B",
@@ -1189,16 +1189,16 @@ const PRESET_PALETTES: Record<ThemeKind, Record<string, PresetPalette>> = {
         "#826100",
         "#1B6CA8",
         "#AD2769",
-        "#1B736D",
-        "#586E75",
-        "#2B4F59",
-        "#BE3B16",
-        "#637300",
-        "#8C6900",
-        "#2176B5",
-        "#595EC0",
-        "#207D77",
-        "#51676E",
+        "#18706A",
+        "#576D74",
+        "#002B36",
+        "#B53D12",
+        "#4A6067",
+        "#4E646B",
+        "#52686F",
+        "#565BBF",
+        "#566C73",
+        "#455B62",
       ],
     },
     Everforest: {
@@ -1322,12 +1322,15 @@ export const presets: Record<
   ),
 };
 
-const LEGACY_PRESET_MIGRATIONS: Record<
+type PresetMigrationEntry = {
+  from: Pick<ThemeConfig, "accent" | "background" | "foreground">;
+  to: keyof (typeof PRESET_PALETTES)["dark"];
+};
+
+/** Pre-v1 legacy Latte defaults (migrated only when upgrading from unversioned v0 storage). */
+const LEGACY_V0_PRESET_MIGRATIONS: Record<
   ThemeKind,
-  ReadonlyArray<{
-    from: Pick<ThemeConfig, "accent" | "background" | "foreground">;
-    to: keyof (typeof PRESET_PALETTES)["dark"];
-  }>
+  ReadonlyArray<PresetMigrationEntry>
 > = {
   dark: [
     {
@@ -1346,20 +1349,39 @@ const LEGACY_PRESET_MIGRATIONS: Record<
       from: { accent: "#7CA6F2", background: "#121212", foreground: "#F2F2F2" },
       to: "Continue",
     },
+  ],
+  light: [
+    {
+      from: { accent: "#2563EB", background: "#FFFFFF", foreground: "#181818" },
+      to: "Continue",
+    },
+    {
+      from: { accent: "#A66022", background: "#FFFFFF", foreground: "#111111" },
+      to: "Continue",
+    },
+    {
+      from: { accent: "#A66022", background: "#FFFFFF", foreground: "#0F0F0F" },
+      to: "Continue",
+    },
+    {
+      from: { accent: "#2B5CD9", background: "#FFFFFF", foreground: "#0F0F0F" },
+      to: "Continue",
+    },
+  ],
+};
+
+/** Built-in preset triples shipped in v1 (`main`, marked by `latte-work.appearance.migrated-v1`). */
+const LEGACY_V1_PRESET_MIGRATIONS: Record<
+  ThemeKind,
+  ReadonlyArray<PresetMigrationEntry>
+> = {
+  dark: [
     {
       from: { accent: "#7CA6F2", background: "#161514", foreground: "#F2F0EC" },
       to: "Continue",
     },
     {
-      from: { accent: "#6EA1F7", background: "#131519", foreground: "#F3F4F6" },
-      to: "Continue",
-    },
-    {
       from: { accent: "#82AAFF", background: "#1E272C", foreground: "#F5F7FA" },
-      to: "Material",
-    },
-    {
-      from: { accent: "#80CBC4", background: "#263238", foreground: "#EEFFFF" },
       to: "Material",
     },
     {
@@ -1405,35 +1427,11 @@ const LEGACY_PRESET_MIGRATIONS: Record<
   ],
   light: [
     {
-      from: { accent: "#2563EB", background: "#FFFFFF", foreground: "#181818" },
-      to: "Continue",
-    },
-    {
-      from: { accent: "#A66022", background: "#FFFFFF", foreground: "#111111" },
-      to: "Continue",
-    },
-    {
-      from: { accent: "#A66022", background: "#FFFFFF", foreground: "#0F0F0F" },
-      to: "Continue",
-    },
-    {
-      from: { accent: "#2B5CD9", background: "#FFFFFF", foreground: "#0F0F0F" },
-      to: "Continue",
-    },
-    {
       from: { accent: "#2B5CD9", background: "#F8F7F4", foreground: "#181816" },
       to: "Continue",
     },
     {
-      from: { accent: "#2563EB", background: "#FFFFFF", foreground: "#14161A" },
-      to: "Continue",
-    },
-    {
       from: { accent: "#2962FF", background: "#F7F9FB", foreground: "#263238" },
-      to: "Material",
-    },
-    {
-      from: { accent: "#39ADB5", background: "#FAFAFA", foreground: "#546E7A" },
       to: "Material",
     },
     {
@@ -1479,11 +1477,41 @@ const LEGACY_PRESET_MIGRATIONS: Record<
   ],
 };
 
-function migrateLegacyDefaultTheme(
+/** Interim v2 preset triples (`latte-work.appearance.migrated-v2`). */
+const LEGACY_V2_PRESET_MIGRATIONS: Record<
+  ThemeKind,
+  ReadonlyArray<PresetMigrationEntry>
+> = {
+  dark: [
+    {
+      from: { accent: "#6EA1F7", background: "#131519", foreground: "#F3F4F6" },
+      to: "Continue",
+    },
+    {
+      from: { accent: "#80CBC4", background: "#263238", foreground: "#EEFFFF" },
+      to: "Material",
+    },
+  ],
+  light: [
+    {
+      from: { accent: "#2563EB", background: "#FFFFFF", foreground: "#14161A" },
+      to: "Continue",
+    },
+    {
+      from: { accent: "#39ADB5", background: "#FAFAFA", foreground: "#546E7A" },
+      to: "Material",
+    },
+  ],
+};
+
+export type AppearanceMigrationSource = 0 | 1 | 2;
+
+function migratePresetTable(
   kind: ThemeKind,
   theme: ThemeConfig,
+  entries: ReadonlyArray<PresetMigrationEntry>,
 ): ThemeConfig {
-  const match = LEGACY_PRESET_MIGRATIONS[kind].find(
+  const match = entries.find(
     (entry) =>
       theme.accent === entry.from.accent &&
       theme.background === entry.from.background &&
@@ -1492,13 +1520,36 @@ function migrateLegacyDefaultTheme(
   return match ? { ...theme, ...presets[kind][match.to] } : theme;
 }
 
+function migrateLegacyDefaultTheme(
+  kind: ThemeKind,
+  theme: ThemeConfig,
+  sourceVersion: AppearanceMigrationSource,
+): ThemeConfig {
+  const entries: ReadonlyArray<PresetMigrationEntry> =
+    sourceVersion === 0
+      ? [
+          ...LEGACY_V0_PRESET_MIGRATIONS[kind],
+          ...LEGACY_V1_PRESET_MIGRATIONS[kind],
+          ...LEGACY_V2_PRESET_MIGRATIONS[kind],
+        ]
+      : sourceVersion === 1
+        ? LEGACY_V1_PRESET_MIGRATIONS[kind]
+        : LEGACY_V2_PRESET_MIGRATIONS[kind];
+  return migratePresetTable(kind, theme, entries);
+}
+
 export function migrateLegacyAppearance(
   settings: Appearance,
   hadInterimEditorialSerif = false,
+  sourceVersion: AppearanceMigrationSource = 0,
 ): Appearance {
-  let light = migrateLegacyDefaultTheme("light", settings.light);
-  let dark = migrateLegacyDefaultTheme("dark", settings.dark);
-  if (light.uiFont === "system" && dark.uiFont === "system") {
+  let light = migrateLegacyDefaultTheme("light", settings.light, sourceVersion);
+  let dark = migrateLegacyDefaultTheme("dark", settings.dark, sourceVersion);
+  if (
+    sourceVersion === 0 &&
+    light.uiFont === "system" &&
+    dark.uiFont === "system"
+  ) {
     if (
       hadInterimEditorialSerif &&
       light.contentFont === "serif" &&
@@ -1626,10 +1677,22 @@ export function readAppearance(): { settings: Appearance; error: string } {
     if (localStorage.getItem(APPEARANCE_MIGRATED_KEY)) {
       return { settings: parsed, error: "" };
     }
+    const sourceVersion: AppearanceMigrationSource = localStorage.getItem(
+      LEGACY_MIGRATED_V2_KEY,
+    )
+      ? 2
+      : localStorage.getItem(LEGACY_MIGRATED_V1_KEY)
+        ? 1
+        : 0;
     const hadInterimEditorialSerif =
+      sourceVersion === 0 &&
       localStorage.getItem(INTERIM_EDITORIAL_SERIF_KEY) === "1";
     return {
-      settings: migrateLegacyAppearance(parsed, hadInterimEditorialSerif),
+      settings: migrateLegacyAppearance(
+        parsed,
+        hadInterimEditorialSerif,
+        sourceVersion,
+      ),
       error: "",
     };
   } catch {
@@ -1688,7 +1751,7 @@ function hexToOklab(color: string): [number, number, number] {
   ];
 }
 
-function oklabToHex(L: number, a: number, b: number, neutral: boolean): string {
+function oklabToHex(L: number, a: number, b: number, neutral = false): string {
   const clampedL = Math.max(0, Math.min(1, L));
   if (neutral) {
     const lin = clampedL ** 3;
@@ -1762,6 +1825,47 @@ function modulateFromCanvas(bg: string, target: string, scale: number): string {
   );
 }
 
+/** Modulate an official preset surface while keeping primary foreground text >= WCAG AA. */
+function modulateSurfaceForText(
+  bg: string,
+  target: string,
+  scale: number,
+  fg: string,
+): string {
+  const candidate = modulateFromCanvas(bg, target, scale);
+  const baseRatio = contrastRatio(fg, bg);
+  if (baseRatio < 4.55) return candidate;
+  const minRatio = Math.min(4.62, baseRatio - 0.15);
+  if (contrastRatio(fg, candidate) >= minRatio) return candidate;
+  let lo = 0;
+  let hi = 1;
+  let best = bg.toLowerCase();
+  for (let i = 0; i < 20; i++) {
+    const mid = (lo + hi) / 2;
+    const cur = mix(bg, candidate, mid);
+    if (contrastRatio(fg, cur) >= minRatio) {
+      best = cur;
+      lo = mid;
+    } else {
+      hi = mid;
+    }
+  }
+  return best;
+}
+
+function srgbComposite(
+  baseHex: string,
+  overlayHex: string,
+  alpha: number,
+): string {
+  const baseRgb = rgb(baseHex);
+  const overRgb = rgb(overlayHex);
+  const r = Math.round(baseRgb[0] * (1 - alpha) + overRgb[0] * alpha);
+  const g = Math.round(baseRgb[1] * (1 - alpha) + overRgb[1] * alpha);
+  const b = Math.round(baseRgb[2] * (1 - alpha) + overRgb[2] * alpha);
+  return "#" + [r, g, b].map((v) => v.toString(16).padStart(2, "0")).join("");
+}
+
 function capContrastAgainst(
   bg: string,
   candidate: string,
@@ -1807,6 +1911,7 @@ export function minimumThemeContrast(theme: ThemeConfig): number {
     tokens["--color-composer"],
   ];
   const texts = [
+    tokens["--color-text-strong"],
     tokens["--color-text"],
     tokens["--color-text-secondary"],
     tokens["--color-text-muted"],
@@ -1858,6 +1963,108 @@ function ensureContrast(
   for (let step = 1; step <= 20; step++) {
     const boosted = mix(targetFg, pole, step * 0.05);
     const ratio = minContrastAgainst(boosted, against);
+    if (ratio >= fallbackMin) return boosted;
+    if (ratio > bestRatio) {
+      best = boosted;
+      bestRatio = ratio;
+    }
+  }
+  return best;
+}
+
+/** Step OKLab lightness while preserving hue/chroma before falling back to targetFg mixing. */
+function ensureChromaticContrast(
+  candidate: string,
+  against: string[],
+  targetFg: string,
+  minRatio = 4.6,
+): string {
+  const base = candidate.toLowerCase();
+  if (minContrastAgainst(base, against) >= minRatio) return base;
+  if (!isNeutralHex(base)) {
+    const lighten =
+      minContrastAgainst("#ffffff", against) >=
+      minContrastAgainst("#000000", against);
+    const [baseL, baseA, baseB] = hexToOklab(base);
+    for (let step = 1; step <= 32; step++) {
+      const t = step / 32;
+      const nextL = lighten
+        ? baseL + (0.985 - baseL) * t
+        : baseL * (1 - t) + 0.02 * t;
+      const chromaKeep = 1 - 0.45 * t ** 1.35;
+      const current = oklabToHex(nextL, baseA * chromaKeep, baseB * chromaKeep);
+      if (minContrastAgainst(current, against) >= minRatio) return current;
+    }
+  }
+  return ensureContrast(base, against, targetFg, minRatio);
+}
+
+/**
+ * Calibrate a semantic status color so it meets `minRatio` both directly on `baseSurfaces`
+ * (e.g. `<DiffStat>` `+15 -8`) and inside its own sRGB-tinted badge/banner background.
+ */
+function ensureSelfTintedContrast(
+  candidate: string,
+  baseSurfaces: string[],
+  targetFg: string,
+  tintAlpha = 0.14,
+  minRatio = 4.62,
+): string {
+  const check = (color: string): number => {
+    let worst = Number.POSITIVE_INFINITY;
+    for (const s of baseSurfaces) {
+      worst = Math.min(
+        worst,
+        contrastRatio(color, s),
+        contrastRatio(color, srgbComposite(s, color, tintAlpha)),
+      );
+    }
+    return worst;
+  };
+
+  const base = candidate.toLowerCase();
+  const baseRatio = check(base);
+  if (baseRatio >= minRatio) return base;
+
+  const lighten =
+    minContrastAgainst("#ffffff", baseSurfaces) >=
+    minContrastAgainst("#000000", baseSurfaces);
+  let best = base;
+  let bestRatio = baseRatio;
+
+  if (!isNeutralHex(base)) {
+    const [baseL, baseA, baseB] = hexToOklab(base);
+    for (let step = 1; step <= 32; step++) {
+      const t = step / 32;
+      const nextL = lighten
+        ? baseL + (0.985 - baseL) * t
+        : baseL * (1 - t) + 0.02 * t;
+      const chromaKeep = 1 - 0.45 * t ** 1.35;
+      const current = oklabToHex(nextL, baseA * chromaKeep, baseB * chromaKeep);
+      const ratio = check(current);
+      if (ratio >= minRatio) return current;
+      if (ratio > bestRatio) {
+        best = current;
+        bestRatio = ratio;
+      }
+    }
+  }
+
+  for (let step = 1; step <= 20; step++) {
+    const current = mix(base, targetFg, step * 0.05);
+    const ratio = check(current);
+    if (ratio >= minRatio) return current;
+    if (ratio > bestRatio) {
+      best = current;
+      bestRatio = ratio;
+    }
+  }
+
+  const pole = lighten ? "#ffffff" : "#000000";
+  const fallbackMin = Math.min(4.55, minRatio);
+  for (let step = 1; step <= 20; step++) {
+    const boosted = mix(targetFg, pole, step * 0.05);
+    const ratio = check(boosted);
     if (ratio >= fallbackMin) return boosted;
     if (ratio > bestRatio) {
       best = boosted;
@@ -1931,40 +2138,40 @@ export function themeTokens(theme: ThemeConfig): Record<string, string> {
   const nearWhiteLight = !dark && bgL > 0.965;
 
   const shell = official
-    ? modulateFromCanvas(bg, official.shell, scale)
+    ? modulateSurfaceForText(bg, official.shell, scale, fg)
     : dark
       ? shiftLightness(bg, -0.024 * scale, 0.96)
       : shiftLightness(bg, -0.025 * scale, 0.96);
   const sidebarBase = official
-    ? modulateFromCanvas(bg, official.sidebar, scale)
+    ? modulateSurfaceForText(bg, official.sidebar, scale, fg)
     : shell;
   const surface = official
-    ? modulateFromCanvas(bg, official.surface, scale)
+    ? modulateSurfaceForText(bg, official.surface, scale, fg)
     : dark
       ? shiftLightness(bg, 0.026 * scale, 0.72)
       : shiftLightness(bg, -0.016 * scale, 0.85);
   const card = official
-    ? modulateFromCanvas(bg, official.card, scale)
+    ? modulateSurfaceForText(bg, official.card, scale, fg)
     : dark
       ? shiftLightness(bg, 0.026 * scale, 0.72)
       : shiftLightness(bg, 0.032 * scale, 0.15);
   const elevated = official
-    ? modulateFromCanvas(bg, official.elevated, scale)
+    ? modulateSurfaceForText(bg, official.elevated, scale, fg)
     : dark
       ? shiftLightness(bg, 0.044 * scale, 0.72)
       : shiftLightness(bg, 0.036 * scale, 0.12);
   const input = official
-    ? modulateFromCanvas(bg, official.input, scale)
+    ? modulateSurfaceForText(bg, official.input, scale, fg)
     : dark
       ? shiftLightness(bg, -0.014 * scale, 0.88)
       : shiftLightness(bg, -0.018 * scale, 0.88);
   const composer = official
-    ? modulateFromCanvas(bg, official.composer, scale)
+    ? modulateSurfaceForText(bg, official.composer, scale, fg)
     : dark
       ? shiftLightness(bg, 0.032 * scale, 0.72)
       : shiftLightness(bg, 0.034 * scale, 0.12);
   const controlBg = official
-    ? modulateFromCanvas(bg, official.controlBg, scale)
+    ? modulateSurfaceForText(bg, official.controlBg, scale, fg)
     : dark
       ? fg + "0a"
       : nearWhiteLight
@@ -1972,9 +2179,16 @@ export function themeTokens(theme: ThemeConfig): Record<string, string> {
         : shiftLightness(bg, 0.032 * scale, 0.15);
 
   const surfaces = [bg, sidebarBase, surface, card, elevated, input, composer];
+  const lightPoleWins =
+    minContrastAgainst("#ffffff", surfaces) >=
+    minContrastAgainst("#000000", surfaces);
+  const fgLum = luminance(fg);
+  const bgLum = luminance(bg);
+  const fgIsLighter = fgLum === bgLum ? lightPoleWins : fgLum > bgLum;
+  const strongPole = fgIsLighter ? "#ffffff" : "#000000";
   const textStrong = official
     ? official.textStrong.toLowerCase()
-    : mix(fg, dark ? "#ffffff" : "#000000", 0.38);
+    : mix(fg, strongPole, 0.38);
 
   const fgMin = minContrastAgainst(fg, surfaces);
   const textSecondary = official
@@ -2022,8 +2236,8 @@ export function themeTokens(theme: ThemeConfig): Record<string, string> {
       );
 
   const composerFocusRing = mix(focusRing, accent, dark ? 0.36 : 0.34);
-  const action = dark ? mix(fg, bg, 0.04) : fg;
-  const actionHover = dark ? textStrong : mix(fg, bg, 0.14);
+  const action = fgIsLighter ? mix(fg, bg, 0.04) : fg;
+  const actionHover = fgIsLighter ? textStrong : mix(fg, bg, 0.14);
   const btnBg = dark
     ? shiftLightness(surface, 0.015 * scale, 0.75)
     : nearWhiteLight
@@ -2040,46 +2254,67 @@ export function themeTokens(theme: ThemeConfig): Record<string, string> {
     : shiftLightness("#ffffff", -0.022 * scale, 0.85);
 
   const brandSoftAlpha = dark ? 0x24 / 255 : 0x1c / 255;
-  const accentRgb = rgb(accent);
   const brandSoftSurfaces = [bg, sidebarBase, surface, card, elevated].map(
-    (s) => {
-      const baseRgb = rgb(s);
-      const r = Math.round(
-        baseRgb[0] * (1 - brandSoftAlpha) + accentRgb[0] * brandSoftAlpha,
-      );
-      const g = Math.round(
-        baseRgb[1] * (1 - brandSoftAlpha) + accentRgb[1] * brandSoftAlpha,
-      );
-      const b = Math.round(
-        baseRgb[2] * (1 - brandSoftAlpha) + accentRgb[2] * brandSoftAlpha,
-      );
-      return (
-        "#" + [r, g, b].map((v) => v.toString(16).padStart(2, "0")).join("")
-      );
-    },
+    (s) => srgbComposite(s, accent, brandSoftAlpha),
   );
-  const brandText = ensureContrast(accent, brandSoftSurfaces, fg, 4.65);
+  const brandCheckSurfaces = [
+    ...surfaces,
+    ...brandSoftSurfaces,
+    srgbComposite(elevated, accent, 0.16),
+    srgbComposite(composer, fg, 0x20 / 255),
+  ];
+  const brandText = ensureChromaticContrast(
+    accent,
+    brandCheckSurfaces,
+    textStrong,
+    4.65,
+  );
 
-  const codeKeyword = official
-    ? ensureContrast(official.codeKeyword, [input, bg], textStrong, 3.8)
-    : dark
+  const codeSurfaces = [input, bg, surface, card];
+  const rawCodeKeyword = official
+    ? official.codeKeyword
+    : lightPoleWins
       ? "#c792ea"
       : "#7c3aed";
-  const codeString = official
-    ? ensureContrast(official.codeString, [input, bg], textStrong, 3.8)
-    : dark
+  const rawCodeString = official
+    ? official.codeString
+    : lightPoleWins
       ? "#a5d6a7"
       : "#15803d";
-  const codeNumber = official
-    ? ensureContrast(official.codeNumber, [input, bg], textStrong, 3.8)
-    : dark
+  const rawCodeNumber = official
+    ? official.codeNumber
+    : lightPoleWins
       ? "#7fdbca"
       : "#0f766e";
-  const codeType = official
-    ? ensureContrast(official.codeType, [input, bg], textStrong, 3.8)
-    : dark
+  const rawCodeType = official
+    ? official.codeType
+    : lightPoleWins
       ? "#ffcb6b"
       : "#b45309";
+  const codeKeyword = ensureChromaticContrast(
+    rawCodeKeyword,
+    codeSurfaces,
+    textStrong,
+    4.6,
+  );
+  const codeString = ensureChromaticContrast(
+    rawCodeString,
+    codeSurfaces,
+    textStrong,
+    4.6,
+  );
+  const codeNumber = ensureChromaticContrast(
+    rawCodeNumber,
+    codeSurfaces,
+    textStrong,
+    4.6,
+  );
+  const codeType = ensureChromaticContrast(
+    rawCodeType,
+    codeSurfaces,
+    textStrong,
+    4.6,
+  );
 
   const codeInlineBg = official
     ? official.codeInlineBg.toLowerCase()
@@ -2103,43 +2338,103 @@ export function themeTokens(theme: ThemeConfig): Record<string, string> {
 
   const rawSuccess = official
     ? official.success.toLowerCase()
-    : dark
+    : lightPoleWins
       ? "#4ade80"
-      : "#16a34a";
+      : "#177a3e";
   const rawWarning = official
     ? official.warning.toLowerCase()
-    : dark
+    : lightPoleWins
       ? "#fbbf24"
-      : "#b45309";
+      : "#945800";
   const rawDanger = official
     ? official.danger.toLowerCase()
-    : dark
+    : lightPoleWins
       ? "#f87171"
-      : "#dc2626";
+      : "#c02e2e";
   const rawUnread = official
     ? official.unread.toLowerCase()
-    : dark
+    : lightPoleWins
       ? "#60a5fa"
       : "#2563eb";
 
-  const success = ensureContrast(rawSuccess, [bg, card], textStrong, 3.8);
-  const warning = ensureContrast(rawWarning, [bg, card], textStrong, 3.8);
-  const danger = ensureContrast(rawDanger, [bg, card], textStrong, 3.8);
-  const unread = ensureContrast(rawUnread, [bg, card], textStrong, 3.6);
+  const success = ensureSelfTintedContrast(
+    rawSuccess,
+    surfaces,
+    textStrong,
+    0.14,
+    4.62,
+  );
+  const warning = ensureSelfTintedContrast(
+    rawWarning,
+    surfaces,
+    textStrong,
+    0.14,
+    4.62,
+  );
+  const danger = ensureSelfTintedContrast(
+    rawDanger,
+    surfaces,
+    textStrong,
+    0.14,
+    4.62,
+  );
+  const unread = ensureSelfTintedContrast(
+    rawUnread,
+    surfaces,
+    textStrong,
+    0.1,
+    4.6,
+  );
 
-  const diffAddSign = ensureContrast(rawSuccess, [bg, input], textStrong, 4.2);
-  const diffDelSign = ensureContrast(rawDanger, [bg, input], textStrong, 4.2);
-  const dangerText = ensureContrast(rawDanger, surfaces, textStrong, 4.55);
+  const diffAddAlpha = dark ? 0x26 / 255 : 0x1e / 255;
+  const diffDelAlpha = dark ? 0x24 / 255 : 0x1a / 255;
+  const diffAddSign = ensureChromaticContrast(
+    rawSuccess,
+    [
+      bg,
+      input,
+      card,
+      srgbComposite(bg, rawSuccess, diffAddAlpha),
+      srgbComposite(input, rawSuccess, diffAddAlpha),
+    ],
+    textStrong,
+    4.58,
+  );
+  const diffDelSign = ensureChromaticContrast(
+    rawDanger,
+    [
+      bg,
+      input,
+      card,
+      srgbComposite(bg, rawDanger, diffDelAlpha),
+      srgbComposite(input, rawDanger, diffDelAlpha),
+    ],
+    textStrong,
+    4.58,
+  );
+  const dangerSurfaceAlpha = dark ? 0x33 / 255 : 0x17 / 255;
+  const dangerHoverAlpha = dark ? 0x4d / 255 : 0x26 / 255;
+  const dangerText = ensureChromaticContrast(
+    rawDanger,
+    [
+      ...surfaces,
+      ...surfaces.map((s) => srgbComposite(s, rawDanger, dangerSurfaceAlpha)),
+      ...surfaces.map((s) => srgbComposite(s, rawDanger, dangerHoverAlpha)),
+    ],
+    textStrong,
+    4.58,
+  );
 
   const baseAnsi = official
     ? official.ansi
-    : dark
+    : lightPoleWins
       ? DEFAULT_CUSTOM_ANSI_DARK
       : DEFAULT_CUSTOM_ANSI_LIGHT;
+  const ansiSurfaces = [bg, input];
   const ansiEntries = Object.fromEntries(
     baseAnsi.map((c, idx) => [
       `--color-ansi-${idx}`,
-      ensureContrast(c.toLowerCase(), [bg], textStrong, 4.55),
+      ensureChromaticContrast(c.toLowerCase(), ansiSurfaces, textStrong, 4.58),
     ]),
   );
 

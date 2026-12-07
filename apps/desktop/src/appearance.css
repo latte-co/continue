@@ -23,7 +23,7 @@
   min-height: 28px;
 }
 .appearance-mode[aria-pressed="true"] > span:last-child {
-  color: var(--color-primary);
+  color: var(--color-brand-text);
 }
 .appearance-thumbnail {
   position: relative;

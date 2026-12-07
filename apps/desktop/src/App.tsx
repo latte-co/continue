@@ -15,7 +15,7 @@ import { isMarkdownFile } from "./FileTextView";
 import { supportsSideChatAgent } from "./composerActions";
 import { Workspace } from "./Workspace";
 import { Sidebar } from "./Sidebar";
-import { SidebarToggle } from "./SidebarToggle";
+import { findVisibleSidebarButton, SidebarToggle } from "./SidebarToggle";
 import { SessionMenuButton } from "./SessionMenuButton";
 import { SkillsPage } from "./SkillsPage";
 import { SettingsPage } from "./SettingsPage";
@@ -686,9 +686,7 @@ export default function App() {
                 requestAnimationFrame(() => {
                   (sidebarOpen
                     ? document.getElementById("sidebar-skills")
-                    : document.querySelector<HTMLElement>(
-                        ".topbar-controls [data-sidebar-trigger]",
-                      )
+                    : findVisibleSidebarButton("[data-sidebar-trigger]")
                   )?.focus();
                 });
               }}

@@ -1,4 +1,5 @@
 // @vitest-environment jsdom
+/// <reference types="vite/client" />
 import {
   act,
   cleanup,
@@ -8,6 +9,7 @@ import {
 } from "@testing-library/react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import exampleTheme from "../../../docs/themes/latte-default.json";
+import tokensCss from "./tokens.css?inline";
 import { AppearanceProvider } from "./AppearanceProvider";
 import { AppearanceSettings } from "./AppearanceSettings";
 import {
@@ -356,6 +358,92 @@ it("migrates untouched legacy Latte palettes while preserving explicit serif cho
   );
   expect(readAppearance().settings).toEqual(importedLegacy);
   view.unmount();
+});
+
+it("preserves user-saved uiWeight 400 and imported historical palettes when upgrading from main (migrated-v1)", () => {
+  // 1. User saved custom theme + explicit uiWeight "400" on main (`migrated-v1`).
+  const savedOnMainCustom = {
+    ...defaultAppearance(),
+    light: {
+      ...defaultAppearance().light,
+      accent: "#1D4ED8",
+      background: "#FAFAFA",
+      foreground: "#111827",
+      uiFont: "system" as const,
+      uiWeight: "400" as const,
+    },
+    dark: {
+      ...defaultAppearance().dark,
+      accent: "#60A5FA",
+      background: "#0F172A",
+      foreground: "#F1F5F9",
+      uiFont: "system" as const,
+      uiWeight: "400" as const,
+    },
+  };
+  localStorage.setItem(APPEARANCE_KEY, JSON.stringify(savedOnMainCustom));
+  localStorage.setItem("latte-work.appearance.migrated-v1", "1");
+  expect(readAppearance().settings).toEqual(savedOnMainCustom);
+
+  // 2. User imported and saved historical v0 Latte palette on main (`migrated-v1`).
+  const savedOnMainHistorical = {
+    version: 1 as const,
+    mode: "dark" as const,
+    dark: {
+      ...defaultAppearance().dark,
+      accent: "#F2F2F2",
+      background: "#181818",
+      foreground: "#F2F2F2",
+      uiFont: "system" as const,
+      uiWeight: "400" as const,
+    },
+    light: {
+      ...defaultAppearance().light,
+      accent: "#2563EB",
+      background: "#FFFFFF",
+      foreground: "#181818",
+      uiFont: "system" as const,
+      uiWeight: "400" as const,
+    },
+  };
+  localStorage.setItem(APPEARANCE_KEY, JSON.stringify(savedOnMainHistorical));
+  localStorage.setItem("latte-work.appearance.migrated-v1", "1");
+  expect(readAppearance().settings).toEqual(savedOnMainHistorical);
+
+  // 3. User kept main's built-in preset colors (`v1`) but explicitly saved uiWeight "400" on main (`migrated-v1`).
+  const savedOnMainPresetWith400 = {
+    ...defaultAppearance(),
+    dark: {
+      ...defaultAppearance().dark,
+      accent: "#7CA6F2",
+      background: "#161514",
+      foreground: "#F2F0EC",
+      uiFont: "system" as const,
+      uiWeight: "400" as const,
+    },
+    light: {
+      ...defaultAppearance().light,
+      accent: "#5C6BC0",
+      background: "#EFF1F5",
+      foreground: "#1E2030",
+      uiFont: "system" as const,
+      uiWeight: "400" as const,
+    },
+  };
+  localStorage.setItem(
+    APPEARANCE_KEY,
+    JSON.stringify(savedOnMainPresetWith400),
+  );
+  localStorage.setItem("latte-work.appearance.migrated-v1", "1");
+  const upgraded = readAppearance().settings;
+  expect(upgraded.dark).toMatchObject({
+    ...presets.dark.Continue,
+    uiWeight: "400",
+  });
+  expect(upgraded.light).toMatchObject({
+    ...presets.light.Catppuccin,
+    uiWeight: "400",
+  });
 });
 
 it("keeps default text and actions readable with clear editorial hierarchy across every surface in both modes", () => {
@@ -951,6 +1039,165 @@ it("derives a cohesive monotonic border and focus-ring ramp without stark white 
           ).toBeGreaterThanOrEqual(4.5);
         }
       }
+    }
+  }
+});
+
+it("keeps link text, status badges, diff stats, syntax tokens, custom textStrong, and high-contrast presets >= 4.5:1", () => {
+  expect(tokensCss).toContain("--accent: var(--color-brand-text);");
+  const defaultDarkTokens = themeTokens(defaultAppearance().dark);
+  const cssFallbacks = Object.fromEntries(
+    Array.from(
+      tokensCss.matchAll(/^\s*(--color-[a-z0-9-]+):\s*(#[0-9a-f]{6,8});/gim),
+      ([, key, val]) => [key, val.toLowerCase()],
+    ),
+  );
+  expect(Object.keys(cssFallbacks).length).toBeGreaterThanOrEqual(80);
+  const expectedFallbacks = Object.fromEntries(
+    Object.keys(cssFallbacks).map((key) => [
+      key,
+      defaultDarkTokens[key]?.toLowerCase(),
+    ]),
+  );
+  expect(cssFallbacks).toEqual(expectedFallbacks);
+
+  const compositeHex = (baseHex: string, overHex: string, alpha: number) => {
+    const b = [
+      parseInt(baseHex.slice(1, 3), 16),
+      parseInt(baseHex.slice(3, 5), 16),
+      parseInt(baseHex.slice(5, 7), 16),
+    ];
+    const o = [
+      parseInt(overHex.slice(1, 3), 16),
+      parseInt(overHex.slice(3, 5), 16),
+      parseInt(overHex.slice(5, 7), 16),
+    ];
+    return (
+      "#" +
+      [0, 1, 2]
+        .map((i) =>
+          Math.round(b[i] * (1 - alpha) + o[i] * alpha)
+            .toString(16)
+            .padStart(2, "0"),
+        )
+        .join("")
+    );
+  };
+
+  for (const kind of ["dark", "light"] as const) {
+    for (const [presetName, preset] of Object.entries(presets[kind])) {
+      for (const contrast of [0, 25, 50, 75, 100]) {
+        const theme = {
+          ...defaultAppearance()[kind],
+          ...preset,
+          contrast,
+        };
+        expect(
+          minimumThemeContrast(theme),
+          `${kind} ${presetName} @ contrast=${contrast}`,
+        ).toBeGreaterThanOrEqual(4.5);
+
+        const tokens = themeTokens(theme);
+        const surfaces = [
+          tokens["--color-canvas"],
+          tokens["--color-sidebar"].slice(0, 7),
+          tokens["--color-surface"],
+          tokens["--color-card"],
+          tokens["--color-elevated"],
+          tokens["--color-input"],
+          tokens["--color-composer"],
+        ];
+        const tableMix = compositeHex(
+          tokens["--color-canvas"],
+          tokens["--color-card"],
+          0.52,
+        );
+
+        // Ordinary Markdown links / file links (`--accent` -> `--color-brand-text`) >= 4.5:1 across prose, cards, user bubbles, tables, and composer.
+        for (const s of [...surfaces, tableMix]) {
+          expect(
+            contrastRatio(tokens["--color-brand-text"], s),
+            `link ${kind} ${presetName} on ${s}`,
+          ).toBeGreaterThanOrEqual(4.5);
+        }
+
+        // Status tokens (`--color-success`, `--color-warning`, `--color-danger`, `--color-unread`) >= 4.5:1 on surfaces AND their own tinted badges/banners.
+        for (const [tokenKey, alpha] of [
+          ["--color-success", 0.14],
+          ["--color-warning", 0.14],
+          ["--color-danger", 0.14],
+          ["--color-unread", 0.1],
+        ] as const) {
+          const statusHex = tokens[tokenKey];
+          for (const s of surfaces) {
+            expect(
+              contrastRatio(statusHex, s),
+              `${tokenKey} ${kind} ${presetName} on ${s}`,
+            ).toBeGreaterThanOrEqual(4.5);
+            expect(
+              contrastRatio(statusHex, compositeHex(s, statusHex, alpha)),
+              `${tokenKey} ${kind} ${presetName} self-tinted on ${s}`,
+            ).toBeGreaterThanOrEqual(4.5);
+          }
+        }
+
+        // Syntax tokens (`keyword`, `string`, `number`, `type`) >= 4.5:1 on code & card surfaces.
+        for (const codeKey of [
+          "--color-code-keyword",
+          "--color-code-string",
+          "--color-code-number",
+          "--color-code-type",
+        ] as const) {
+          for (const s of [
+            tokens["--color-input"],
+            tokens["--color-canvas"],
+            tokens["--color-surface"],
+            tokens["--color-card"],
+          ]) {
+            expect(
+              contrastRatio(tokens[codeKey], s),
+              `${codeKey} ${kind} ${presetName} on ${s}`,
+            ).toBeGreaterThanOrEqual(4.5);
+          }
+        }
+      }
+    }
+  }
+
+  // Custom dark-ink-on-mid-gray (#888888 / #111111) and customTeal (#00C090 / #050505) must darken `--color-text-strong` rather than lightening toward #606060.
+  for (const custom of [
+    {
+      ...defaultAppearance().dark,
+      background: "#888888",
+      foreground: "#111111",
+      accent: "#FF9940",
+    },
+    {
+      ...defaultAppearance().dark,
+      background: "#00C090",
+      foreground: "#050505",
+      accent: "#FFE066",
+    },
+  ]) {
+    const tokens = themeTokens(custom);
+    expect(minimumThemeContrast(custom)).toBeGreaterThanOrEqual(4.5);
+    for (const s of [
+      tokens["--color-canvas"],
+      tokens["--color-card"],
+      tokens["--color-elevated"],
+    ]) {
+      expect(
+        contrastRatio(tokens["--color-text-strong"], s),
+      ).toBeGreaterThanOrEqual(contrastRatio(tokens["--color-text"], s));
+      expect(
+        contrastRatio(tokens["--color-brand-text"], s),
+      ).toBeGreaterThanOrEqual(4.5);
+      expect(
+        contrastRatio(tokens["--color-success"], s),
+      ).toBeGreaterThanOrEqual(4.5);
+      expect(
+        contrastRatio(tokens["--color-code-number"], tokens["--color-input"]),
+      ).toBeGreaterThanOrEqual(4.5);
     }
   }
 });

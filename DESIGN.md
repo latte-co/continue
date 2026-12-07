@@ -396,11 +396,13 @@ To keep every page visually calm, dense, and cohesive:
         `Ayu` (`#FCFCFC` / `#5C6166` / `#FF9940`), `Solarized` (`#FDF6E3` /
         `#586E75` / `#268BD2`), `Everforest` (`#FDF6E3` / `#5C6A72` / `#8DA101`),
         and `Gruvbox` (`#FBF1C7` / `#3C3836` / `#B57614`).
-    - **Legacy Default & Preset Migration**: `readAppearance()` (`migrated-v2`)
-      seamlessly upgrades untouched legacy `Continue`/`Latte` defaults and earlier
-      drifted third-party preset triples in `localStorage` to their aligned official
-      palettes while preserving user-customized palettes, imported JSON files,
-      contrast, translucency, and font preferences.
+    - **Legacy Default & Preset Migration**: `readAppearance()` (`migrated-v3`)
+      performs source-versioned migration (`v0` -> `v1` -> `v2` -> `v3`), upgrading
+      untouched legacy `Continue`/`Latte` defaults and earlier drifted third-party
+      preset triples in `localStorage` to their aligned official palettes while
+      preserving user-customized palettes, imported historical JSON files, explicit
+      `400` UI font weights saved on `main`, contrast, translucency, and font
+      preferences.
   - **5-Step High-Clarity Luminosity Ladder**: Preserves crisp figure-ground
     readability across all seven surface planes (`canvas`, `sidebar`, `surface`,
     `card`, `elevated`, `input`, `composer`) without dimming navigation or tool
