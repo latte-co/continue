@@ -8,7 +8,7 @@ afterEach(cleanup);
 it("loads the site's own icon without sending the conversation URL or referrer", () => {
   const { container } = render(
     <TaskLinkRow
-      url="https://github.com/latte-co/latte-work?tab=readme"
+      url="https://github.com/latte-co/continue?tab=readme"
       title="Latte Work"
     />,
   );
@@ -17,7 +17,7 @@ it("loads the site's own icon without sending the conversation URL or referrer",
   expect(icon.getAttribute("referrerpolicy")).toBe("no-referrer");
   expect(
     screen.getByRole("link", { name: "Latte Work" }).getAttribute("href"),
-  ).toBe("https://github.com/latte-co/latte-work?tab=readme");
+  ).toBe("https://github.com/latte-co/continue?tab=readme");
   expect(icon.classList.contains("is-ready")).toBe(false);
   fireEvent.load(icon);
   expect(icon.classList.contains("is-ready")).toBe(true);
@@ -42,12 +42,12 @@ it("keeps a quiet link fallback after failure and retries only for a different s
 it("shows one compact address when no page title is available", () => {
   const { container } = render(
     <TaskLinkRow
-      url="https://github.com/latte-co/latte-work"
+      url="https://github.com/latte-co/continue"
       title="github.com"
     />,
   );
   expect(screen.getByRole("link").textContent).toBe(
-    "github.com/latte-co/latte-work",
+    "github.com/latte-co/continue",
   );
   expect(container.querySelector("small")).toBeNull();
 });

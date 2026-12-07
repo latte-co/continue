@@ -241,14 +241,14 @@ describe("MessageContent inline references", () => {
     render(
       <MessageActionsProvider value={{ localHost: true }}>
         <MessageContent
-          text={"详情见 `https://github.com/latte-co/latte-work/pull/19`。"}
+          text={"详情见 `https://github.com/latte-co/continue/pull/19`。"}
         />
         ,
       </MessageActionsProvider>,
     );
     const link = screen.getByRole("link");
     expect(link.getAttribute("href")).toBe(
-      "https://github.com/latte-co/latte-work/pull/19",
+      "https://github.com/latte-co/continue/pull/19",
     );
     expect(link.className).toBe("inline-ref-link");
   });
