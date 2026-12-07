@@ -243,13 +243,16 @@ int main(int argc, const char *argv[]) {
         if (argc > 2) {
             NSString *hostOrigin = [NSString stringWithUTF8String:argv[1]];
             NSString *iframeOrigin = [NSString stringWithUTF8String:argv[2]];
+            NSString *peerOrigin = argc > 3 ? [NSString stringWithUTF8String:argv[3]] : nil;
             NSURL *hostURLParsed = [NSURL URLWithString:hostOrigin];
             NSURL *iframeURLParsed = [NSURL URLWithString:iframeOrigin];
             NSString *hostSite = [NSString stringWithFormat:@"%@:%@", hostURLParsed.host, hostURLParsed.port];
             NSString *iframeSite = [NSString stringWithFormat:@"%@:%@", iframeURLParsed.host, iframeURLParsed.port];
             assert(![hostSite isEqualToString:iframeSite]);
+            NSMutableCharacterSet *queryParamAllowed = [NSCharacterSet.URLQueryAllowedCharacterSet mutableCopy];
+            [queryParamAllowed removeCharactersInString:@"&=+"];
             NSString *encodedChild = [iframeOrigin
-                stringByAddingPercentEncodingWithAllowedCharacters:NSCharacterSet.URLQueryAllowedCharacterSet];
+                stringByAddingPercentEncodingWithAllowedCharacters:queryParamAllowed];
 
             // 1. Uncommitted top-level HTTP 302 -> custom-scheme redirect attributes to the 302 origin.
             {
@@ -374,9 +377,66 @@ int main(int argc, const char *argv[]) {
                 assert([raceReply[@"sourceScope"] isEqualToString:hostOrigin]);
                 assert([raceReply[@"sourceSite"] isEqualToString:hostSite]);
             }
+
+            // 7. Concurrent cross-origin <iframe> 302 redirects correlate per frame handle even when slower/faster,
+            //    200-OK, multi-hop, and hanging sibling subframes overlap in flight.
+            if (peerOrigin.length) {
+                NSURL *peerURLParsed = [NSURL URLWithString:peerOrigin];
+                NSString *peerSite = [NSString stringWithFormat:@"%@:%@", peerURLParsed.host, peerURLParsed.port];
+                assert(![peerSite isEqualToString:hostSite] && ![peerSite isEqualToString:iframeSite]);
+                NSString *encodedPeer = [peerOrigin
+                    stringByAddingPercentEncodingWithAllowedCharacters:queryParamAllowed];
+
+                {
+                    RedirectNavigationProbe *probe = [RedirectNavigationProbe new];
+                    WKWebView *browserView = makeBrowserSurface(probe);
+                    NSString *page = [NSString stringWithFormat:@"%@/host-concurrent-iframe-302?child=%@&peer=%@",
+                        hostOrigin, encodedChild, encodedPeer];
+                    [browserView loadRequest:[NSURLRequest requestWithURL:[NSURL URLWithString:page]]];
+                    waitForExternalCount(probe, 2);
+
+                    NSDictionary *slowReply = resolveSourceViaBridge(
+                        tools, persistentView, browserView,
+                        @"latte-unregistered-9cff5fa3://sso?case=concurrent-slow-302",
+                        nil
+                    );
+                    assert([slowReply[@"sourceFound"] isEqual:@YES]);
+                    assert([slowReply[@"sourceScope"] isEqualToString:iframeOrigin]);
+                    assert([slowReply[@"sourceSite"] isEqualToString:iframeSite]);
+
+                    NSDictionary *multihopReply = resolveSourceViaBridge(
+                        tools, persistentView, browserView,
+                        @"latte-unregistered-9cff5fa3://sso?case=concurrent-multihop-302",
+                        nil
+                    );
+                    assert([multihopReply[@"sourceFound"] isEqual:@YES]);
+                    assert([multihopReply[@"sourceScope"] isEqualToString:peerOrigin]);
+                    assert([multihopReply[@"sourceSite"] isEqualToString:peerSite]);
+                }
+
+                // 8. Committed cross-origin <iframe> navigating to a third-origin 302 redirect while a newer sibling
+                //    subframe hangs still attributes strictly to that third origin.
+                {
+                    RedirectNavigationProbe *probe = [RedirectNavigationProbe new];
+                    WKWebView *browserView = makeBrowserSurface(probe);
+                    NSString *page = [NSString stringWithFormat:@"%@/host-committed-iframe-concurrent-302?child=%@&peer=%@",
+                        hostOrigin, encodedChild, encodedPeer];
+                    [browserView loadRequest:[NSURLRequest requestWithURL:[NSURL URLWithString:page]]];
+                    waitForExternalCount(probe, 1);
+
+                    NSDictionary *committed302Reply = resolveSourceViaBridge(
+                        tools, persistentView, browserView,
+                        @"latte-unregistered-9cff5fa3://sso?case=committed-iframe-302",
+                        @(probe.firstExternalTriggerUs)
+                    );
+                    assert([committed302Reply[@"sourceFound"] isEqual:@YES]);
+                    assert([committed302Reply[@"sourceScope"] isEqualToString:peerOrigin]);
+                    assert([committed302Reply[@"sourceSite"] isEqualToString:peerSite]);
+                }
+            }
         }
 
-        printf("PASS: external app URL parsing, app-target binding, >8KiB bridge bounds, cross-origin iframe attribution and WKWebView 302 redirects\n");
+        printf("PASS: external app URL parsing, app-target binding, >8KiB bridge bounds, concurrent cross-origin iframe attribution and WKWebView 302 redirects\n");
     }
     return 0;
 }

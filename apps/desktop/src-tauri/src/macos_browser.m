@@ -128,7 +128,32 @@ static BOOL isExternalCandidateURL(NSURL *url) {
            ![scheme isEqualToString:@"data"] &&
            ![scheme isEqualToString:@"blob"];
 }
-static BOOL isLikelyHTTPRedirectToExternalScheme(WKNavigationAction *action) {
+
+@protocol LatteWKFrameInfoSPI <NSObject>
+@optional
+- (id<NSCopying>)_handle;
+@end
+
+@protocol LatteWKNavigationResponseSPI <NSObject>
+@optional
+- (WKFrameInfo *)_frame;
+@end
+
+@protocol LatteWKNavigationActionSPI <NSObject>
+@optional
+- (BOOL)_isRedirect;
+@end
+
+static id<NSCopying> frameHandleKey(WKFrameInfo *frame) {
+    if (!frame || ![frame respondsToSelector:@selector(_handle)]) return nil;
+    id handle = [(id<LatteWKFrameInfoSPI>)frame _handle];
+    return [handle conformsToProtocol:@protocol(NSCopying)] ? (id<NSCopying>)handle : nil;
+}
+static BOOL isServerRedirectNavigationAction(WKNavigationAction *action) {
+    if (!action) return NO;
+    if ([action respondsToSelector:@selector(_isRedirect)]) {
+        return [(id<LatteWKNavigationActionSPI>)action _isRedirect];
+    }
     NSURLRequest *request = action.request;
     return [request valueForHTTPHeaderField:@"Accept"].length > 0 ||
            [request valueForHTTPHeaderField:@"User-Agent"].length > 0;
@@ -146,15 +171,20 @@ static BOOL isLikelyHTTPRedirectToExternalScheme(WKNavigationAction *action) {
 @end
 
 @interface LatteNavigationSourceTracker : NSObject
-@property(nonatomic, strong) NSURL *pendingMainRedirectURL;
-@property(nonatomic, strong) NSMutableArray<NSURL *> *pendingSubframeRedirectURLs;
+@property(nonatomic, strong) NSMutableDictionary<id<NSCopying>, NSURL *> *pendingRedirectsByFrame;
+@property(nonatomic, strong) NSMutableArray<id<NSCopying>> *pendingFrameOrder;
+@property(nonatomic, copy) id<NSCopying> mainFrameKey;
+@property(nonatomic, strong) NSURL *fallbackMainRedirectURL;
+@property(nonatomic, strong) NSMutableArray<NSURL *> *fallbackSubframeRedirectURLs;
 @property(nonatomic, strong) NSMutableArray<LatteCapturedExternalSource *> *captures;
 @property(nonatomic, weak) WKNavigationAction *lastAction;
 @end
 @implementation LatteNavigationSourceTracker
 - (instancetype)init {
     if ((self = [super init])) {
-        _pendingSubframeRedirectURLs = [NSMutableArray array];
+        _pendingRedirectsByFrame = [NSMutableDictionary dictionary];
+        _pendingFrameOrder = [NSMutableArray array];
+        _fallbackSubframeRedirectURLs = [NSMutableArray array];
         _captures = [NSMutableArray array];
     }
     return self;
@@ -167,24 +197,60 @@ static BOOL isLikelyHTTPRedirectToExternalScheme(WKNavigationAction *action) {
     }];
     if (expired.count) [self.captures removeObjectsAtIndexes:expired];
 }
-- (void)noteMainHTTPNavigation:(NSURL *)url {
-    self.pendingMainRedirectURL = url;
-}
-- (void)noteSubframeHTTPNavigation:(NSURL *)url {
-    if (!url) return;
-    if (self.pendingSubframeRedirectURLs.count >= 16) {
-        [self.pendingSubframeRedirectURLs removeObjectAtIndex:0];
+- (void)recordFrameRedirectURL:(NSURL *)url forFrame:(WKFrameInfo *)frame {
+    if (!url || !frame) return;
+    id<NSCopying> key = frameHandleKey(frame);
+    if (key) {
+        if (frame.isMainFrame) self.mainFrameKey = key;
+        [self.pendingFrameOrder removeObject:key];
+        if (!self.pendingRedirectsByFrame[key] && self.pendingFrameOrder.count >= 256) {
+            id<NSCopying> oldest = self.pendingFrameOrder.firstObject;
+            if (oldest) {
+                [self.pendingRedirectsByFrame removeObjectForKey:oldest];
+                [self.pendingFrameOrder removeObjectAtIndex:0];
+            }
+        }
+        self.pendingRedirectsByFrame[key] = url;
+        [self.pendingFrameOrder addObject:key];
+        return;
     }
-    [self.pendingSubframeRedirectURLs addObject:url];
+    if (frame.isMainFrame) {
+        self.fallbackMainRedirectURL = url;
+    } else {
+        if (self.fallbackSubframeRedirectURLs.count >= 16) {
+            [self.fallbackSubframeRedirectURLs removeObjectAtIndex:0];
+        }
+        [self.fallbackSubframeRedirectURLs addObject:url];
+    }
+}
+- (void)clearPendingRedirectForFrame:(WKFrameInfo *)frame {
+    if (!frame) return;
+    id<NSCopying> key = frameHandleKey(frame);
+    if (key) {
+        [self.pendingRedirectsByFrame removeObjectForKey:key];
+        [self.pendingFrameOrder removeObject:key];
+        return;
+    }
+    if (frame.isMainFrame) {
+        self.fallbackMainRedirectURL = nil;
+    }
 }
 - (void)noteNavigationResponse:(WKNavigationResponse *)response {
+    WKFrameInfo *respFrame = [response respondsToSelector:@selector(_frame)]
+        ? [(id<LatteWKNavigationResponseSPI>)response _frame]
+        : nil;
+    id<NSCopying> key = frameHandleKey(respFrame);
+    if (key) {
+        [self.pendingRedirectsByFrame removeObjectForKey:key];
+        [self.pendingFrameOrder removeObject:key];
+    }
     if (response.isForMainFrame) {
-        self.pendingMainRedirectURL = nil;
+        [self clearMainRedirect];
         return;
     }
     NSURL *respURL = response.response.URL;
-    if (!respURL) return;
-    NSUInteger idx = [self.pendingSubframeRedirectURLs
+    if (!respURL || !self.fallbackSubframeRedirectURLs.count) return;
+    NSUInteger idx = [self.fallbackSubframeRedirectURLs
         indexOfObjectWithOptions:NSEnumerationReverse
                      passingTest:^BOOL(NSURL *candidate, NSUInteger i, BOOL *stop) {
         (void)i;
@@ -192,27 +258,51 @@ static BOOL isLikelyHTTPRedirectToExternalScheme(WKNavigationAction *action) {
         return [candidate isEqual:respURL];
     }];
     if (idx != NSNotFound) {
-        [self.pendingSubframeRedirectURLs removeObjectAtIndex:idx];
+        [self.fallbackSubframeRedirectURLs removeObjectAtIndex:idx];
     }
 }
 - (void)clearMainRedirect {
-    self.pendingMainRedirectURL = nil;
+    if (self.mainFrameKey) {
+        [self.pendingRedirectsByFrame removeObjectForKey:self.mainFrameKey];
+        [self.pendingFrameOrder removeObject:self.mainFrameKey];
+    }
+    self.fallbackMainRedirectURL = nil;
 }
-- (void)clearPendingRedirects {
-    self.pendingMainRedirectURL = nil;
-    [self.pendingSubframeRedirectURLs removeAllObjects];
+- (void)clearAllPendingRedirects {
+    [self.pendingRedirectsByFrame removeAllObjects];
+    [self.pendingFrameOrder removeAllObjects];
+    self.fallbackMainRedirectURL = nil;
+    [self.fallbackSubframeRedirectURLs removeAllObjects];
 }
-- (NSURL *)consumeMainRedirectIfHTTPRedirect:(WKNavigationAction *)action {
-    if (!isLikelyHTTPRedirectToExternalScheme(action) || !self.pendingMainRedirectURL) return nil;
-    NSURL *url = self.pendingMainRedirectURL;
-    self.pendingMainRedirectURL = nil;
-    return url;
-}
-- (NSURL *)consumeSubframeRedirectIfHTTPRedirect:(WKNavigationAction *)action {
-    if (!isLikelyHTTPRedirectToExternalScheme(action) || !self.pendingSubframeRedirectURLs.count) return nil;
-    NSURL *url = self.pendingSubframeRedirectURLs.lastObject;
-    [self.pendingSubframeRedirectURLs removeLastObject];
-    return url;
+- (NSURL *)consumeRedirectForAction:(WKNavigationAction *)action
+                  wasServerRedirect:(BOOL *)outWasRedirect {
+    BOOL isRedirect = isServerRedirectNavigationAction(action);
+    if (outWasRedirect) *outWasRedirect = isRedirect;
+    WKFrameInfo *targetFrame = action.targetFrame;
+    if (!targetFrame) return nil;
+    id<NSCopying> key = frameHandleKey(targetFrame);
+    if (!isRedirect) {
+        [self clearPendingRedirectForFrame:targetFrame];
+        return nil;
+    }
+    if (key) {
+        NSURL *matched = self.pendingRedirectsByFrame[key];
+        [self.pendingRedirectsByFrame removeObjectForKey:key];
+        [self.pendingFrameOrder removeObject:key];
+        return matched;
+    }
+    if (targetFrame.isMainFrame) {
+        NSURL *url = self.fallbackMainRedirectURL;
+        self.fallbackMainRedirectURL = nil;
+        return url;
+    }
+    if (self.fallbackSubframeRedirectURLs.count == 1) {
+        NSURL *url = self.fallbackSubframeRedirectURLs.firstObject;
+        [self.fallbackSubframeRedirectURLs removeAllObjects];
+        return url;
+    }
+    [self.fallbackSubframeRedirectURLs removeAllObjects];
+    return nil;
 }
 - (LatteCapturedExternalSource *)beginCaptureForAction:(WKNavigationAction *)action
                                                startUs:(uint64_t)startUs {
@@ -222,17 +312,15 @@ static BOOL isLikelyHTTPRedirectToExternalScheme(WKNavigationAction *action) {
         return self.captures.lastObject;
     }
     self.lastAction = action;
-    WKFrameInfo *targetFrame = action.targetFrame;
-    NSURL *redirectURL = nil;
-    if (targetFrame != nil && targetFrame.isMainFrame) {
-        redirectURL = [self consumeMainRedirectIfHTTPRedirect:action];
-    } else if (targetFrame != nil && !targetFrame.isMainFrame) {
-        redirectURL = [self consumeSubframeRedirectIfHTTPRedirect:action];
-    }
+    BOOL wasServerRedirect = NO;
+    NSURL *redirectURL = [self consumeRedirectForAction:action wasServerRedirect:&wasServerRedirect];
     NSString *scope = nil;
     NSString *site = nil;
     if (redirectURL) {
         extractURLScopeAndSite(redirectURL, &scope, &site);
+    } else if (wasServerRedirect) {
+        scope = @"about:blank";
+        site = @"";
     } else {
         extractFrameScopeAndSite(action.sourceFrame, &scope, &site);
     }
@@ -344,14 +432,12 @@ static LatteNavigationSourceTracker *latteSourceTrackerForWebView(WKWebView *vie
     WKFrameInfo *targetFrame = navigationAction.targetFrame;
     LatteCapturedExternalSource *captured = nil;
     if ([scheme isEqualToString:@"http"] || [scheme isEqualToString:@"https"]) {
-        if (targetFrame != nil && targetFrame.isMainFrame) {
-            [self.tracker noteMainHTTPNavigation:url];
-        } else if (targetFrame != nil) {
-            [self.tracker noteSubframeHTTPNavigation:url];
+        if (targetFrame != nil) {
+            [self.tracker recordFrameRedirectURL:url forFrame:targetFrame];
         }
     } else if ([scheme isEqualToString:@"about"]) {
-        if (targetFrame != nil && targetFrame.isMainFrame) {
-            [self.tracker clearMainRedirect];
+        if (targetFrame != nil) {
+            [self.tracker clearPendingRedirectForFrame:targetFrame];
         }
     } else if (isExternalCandidateURL(url)) {
         captured = [self.tracker beginCaptureForAction:navigationAction startUs:currentUnixMicros()];
@@ -379,7 +465,7 @@ static LatteNavigationSourceTracker *latteSourceTrackerForWebView(WKWebView *vie
     }
 }
 - (void)webView:(WKWebView *)webView didCommitNavigation:(WKNavigation *)navigation {
-    [self.tracker clearMainRedirect];
+    [self.tracker clearAllPendingRedirects];
     id<WKNavigationDelegate> target = self.target;
     if (target && [target respondsToSelector:@selector(webView:didCommitNavigation:)]) {
         [target webView:webView didCommitNavigation:navigation];
@@ -395,7 +481,7 @@ static LatteNavigationSourceTracker *latteSourceTrackerForWebView(WKWebView *vie
 - (void)webView:(WKWebView *)webView
     didFailProvisionalNavigation:(WKNavigation *)navigation
                        withError:(NSError *)error {
-    [self.tracker clearPendingRedirects];
+    [self.tracker clearMainRedirect];
     id<WKNavigationDelegate> target = self.target;
     if (target && [target respondsToSelector:@selector(webView:didFailProvisionalNavigation:withError:)]) {
         [target webView:webView didFailProvisionalNavigation:navigation withError:error];
