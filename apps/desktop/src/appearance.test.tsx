@@ -1141,24 +1141,103 @@ it("keeps link text, status badges, diff stats, syntax tokens, custom textStrong
           }
         }
 
-        // Syntax tokens (`keyword`, `string`, `number`, `type`) >= 4.5:1 on code & card surfaces.
+        // Syntax tokens (`keyword`, `string`, `number`, `type`, `comment`), plain diff code, signs,
+        // and double-composited gutter line numbers >= 4.5:1 across plain code AND tinted diff rows
+        // in both Workspace Unified/Split (`--workspace-bg` & `--color-canvas`) and Tool Preview (`--color-input`).
+        const compositeRgba = (baseHex: string, rgbaHex: string) => {
+          if (rgbaHex.length <= 7) return rgbaHex;
+          const alpha = parseInt(rgbaHex.slice(7, 9), 16) / 255;
+          return compositeHex(baseHex, rgbaHex.slice(0, 7), alpha);
+        };
+        const workspaceBg = compositeHex(
+          tokens["--color-shell"],
+          tokens["--color-canvas"],
+          0.78,
+        );
+        const diffBases = [
+          tokens["--color-input"],
+          tokens["--color-canvas"],
+          workspaceBg,
+          tokens["--color-surface"],
+          tokens["--color-card"],
+        ];
+        const addRows = diffBases.map((b) =>
+          compositeRgba(b, tokens["--color-diff-add-bg"]),
+        );
+        const delRows = diffBases.map((b) =>
+          compositeRgba(b, tokens["--color-diff-del-bg"]),
+        );
+        const hunkRows = diffBases.map((b) =>
+          compositeRgba(b, tokens["--color-diff-hunk-bg"]),
+        );
+
         for (const codeKey of [
           "--color-code-keyword",
           "--color-code-string",
           "--color-code-number",
           "--color-code-type",
+          "--color-code-comment",
         ] as const) {
-          for (const s of [
-            tokens["--color-input"],
-            tokens["--color-canvas"],
-            tokens["--color-surface"],
-            tokens["--color-card"],
-          ]) {
+          for (const s of [...diffBases, ...addRows, ...delRows]) {
             expect(
               contrastRatio(tokens[codeKey], s),
-              `${codeKey} ${kind} ${presetName} on ${s}`,
+              `${codeKey} ${kind} ${presetName}@${contrast} on ${s}`,
             ).toBeGreaterThanOrEqual(4.5);
           }
+        }
+
+        for (const s of [...addRows, ...delRows]) {
+          expect(
+            contrastRatio(tokens["--color-diff-code-fg"], s),
+            `diff-code-fg ${kind} ${presetName}@${contrast} on ${s}`,
+          ).toBeGreaterThanOrEqual(4.5);
+        }
+        for (const s of [
+          ...hunkRows,
+          workspaceBg,
+          tokens["--color-canvas"],
+          compositeHex(tokens["--color-input"], tokens["--color-text"], 0.025),
+        ]) {
+          expect(
+            contrastRatio(tokens["--color-code-comment"], s),
+            `hunk/context-gutter ${kind} ${presetName}@${contrast} on ${s}`,
+          ).toBeGreaterThanOrEqual(4.5);
+        }
+        for (const rowBg of addRows) {
+          expect(
+            contrastRatio(tokens["--color-diff-add-sign"], rowBg),
+            `diff-add-sign ${kind} ${presetName}@${contrast} on ${rowBg}`,
+          ).toBeGreaterThanOrEqual(4.5);
+          const gutterBg = compositeRgba(
+            rowBg,
+            tokens["--color-diff-add-gutter-bg"],
+          );
+          const renderedGutterFg = compositeRgba(
+            gutterBg,
+            tokens["--color-diff-add-gutter-fg"],
+          );
+          expect(
+            contrastRatio(renderedGutterFg, gutterBg),
+            `diff-add-gutter-fg ${kind} ${presetName}@${contrast} on ${gutterBg}`,
+          ).toBeGreaterThanOrEqual(4.5);
+        }
+        for (const rowBg of delRows) {
+          expect(
+            contrastRatio(tokens["--color-diff-del-sign"], rowBg),
+            `diff-del-sign ${kind} ${presetName}@${contrast} on ${rowBg}`,
+          ).toBeGreaterThanOrEqual(4.5);
+          const gutterBg = compositeRgba(
+            rowBg,
+            tokens["--color-diff-del-gutter-bg"],
+          );
+          const renderedGutterFg = compositeRgba(
+            gutterBg,
+            tokens["--color-diff-del-gutter-fg"],
+          );
+          expect(
+            contrastRatio(renderedGutterFg, gutterBg),
+            `diff-del-gutter-fg ${kind} ${presetName}@${contrast} on ${gutterBg}`,
+          ).toBeGreaterThanOrEqual(4.5);
         }
       }
     }

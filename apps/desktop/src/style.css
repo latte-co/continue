@@ -4336,17 +4336,17 @@ button.user-inline-reference:focus-visible {
 .activity-diff-line.is-add {
   border-left-color: var(--color-diff-add-sign);
   background: var(--color-diff-add-bg);
-  color: var(--color-text);
+  color: var(--color-diff-code-fg, var(--color-text));
 }
 .activity-diff-line.is-del {
   border-left-color: var(--color-diff-del-sign);
   background: var(--color-diff-del-bg);
-  color: var(--color-text);
+  color: var(--color-diff-code-fg, var(--color-text));
 }
 .activity-diff-gutter {
   padding: 1px 6px 1px 4px;
   text-align: right;
-  color: var(--color-text-faint, var(--color-text-muted));
+  color: var(--color-code-comment, var(--color-text-muted));
   background: color-mix(in srgb, var(--color-text) 2.5%, transparent);
   font-variant-numeric: tabular-nums;
   user-select: none;
@@ -4393,7 +4393,7 @@ button.user-inline-reference:focus-visible {
   border-top: 1px solid var(--color-border-subtle);
   border-bottom: 1px solid var(--color-border-subtle);
   background: var(--color-diff-hunk-bg);
-  color: var(--color-text-muted);
+  color: var(--color-code-comment, var(--color-text-muted));
   font-size: var(--text-xs);
 }
 .activity-diff-sep-gutter {
@@ -8311,7 +8311,7 @@ button.task-info-row:not(:disabled):hover,
   padding: 0 var(--space-2);
   flex: 0 0 48px;
   text-align: right;
-  color: var(--color-text-muted);
+  color: var(--color-code-comment, var(--color-text-muted));
   user-select: none;
 }
 .review-unified-row code,
@@ -8518,7 +8518,7 @@ button.task-info-row:not(:disabled):hover,
 .review-diff-cell.added code,
 .review-unified-row.removed code,
 .review-diff-cell.removed code {
-  color: var(--color-text);
+  color: var(--color-diff-code-fg, var(--color-text));
 }
 .review-diff .syntax-keyword,
 .activity-diff-lines .syntax-keyword {
@@ -8538,14 +8538,14 @@ button.task-info-row:not(:disabled):hover,
 }
 .review-diff .syntax-comment,
 .activity-diff-lines .syntax-comment {
-  color: var(--color-text-muted);
+  color: var(--color-code-comment, var(--color-text-muted));
 }
 .review-unified-row.hunk {
   border-top: 1px solid var(--color-border-subtle);
   border-bottom: 1px solid var(--color-border-subtle);
   margin: var(--space-2) 0;
   font-size: var(--text-xs);
-  color: var(--color-text-muted);
+  color: var(--color-code-comment, var(--color-text-muted));
 }
 .review-show-more {
   margin: var(--space-3);

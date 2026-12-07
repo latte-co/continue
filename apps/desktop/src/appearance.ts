@@ -2270,7 +2270,109 @@ export function themeTokens(theme: ThemeConfig): Record<string, string> {
     4.65,
   );
 
-  const codeSurfaces = [input, bg, surface, card];
+  const rawSuccess = official
+    ? official.success.toLowerCase()
+    : lightPoleWins
+      ? "#4ade80"
+      : "#177a3e";
+  const rawWarning = official
+    ? official.warning.toLowerCase()
+    : lightPoleWins
+      ? "#fbbf24"
+      : "#945800";
+  const rawDanger = official
+    ? official.danger.toLowerCase()
+    : lightPoleWins
+      ? "#f87171"
+      : "#c02e2e";
+  const rawUnread = official
+    ? official.unread.toLowerCase()
+    : lightPoleWins
+      ? "#60a5fa"
+      : "#2563eb";
+
+  const workspaceBg = srgbComposite(shell, bg, 0.78);
+  const statusSurfaces = [...surfaces, workspaceBg];
+  const success = ensureSelfTintedContrast(
+    rawSuccess,
+    statusSurfaces,
+    textStrong,
+    0.14,
+    4.62,
+  );
+  const warning = ensureSelfTintedContrast(
+    rawWarning,
+    statusSurfaces,
+    textStrong,
+    0.14,
+    4.62,
+  );
+  const danger = ensureSelfTintedContrast(
+    rawDanger,
+    statusSurfaces,
+    textStrong,
+    0.14,
+    4.62,
+  );
+  const unread = ensureSelfTintedContrast(
+    rawUnread,
+    statusSurfaces,
+    textStrong,
+    0.1,
+    4.6,
+  );
+
+  // Normalize diff background tints in OKLab so bright pastel dark-mode inks (e.g. Material #C3E88D)
+  // do not wash dark rows up to mid-gray, and deep light-mode inks (e.g. Continue #177A3E) stay pastel.
+  const normalizeDiffTint = (hex: string): string => {
+    const [L, a, b] = hexToOklab(hex);
+    const normL = lightPoleWins ? Math.min(L, 0.56) : Math.max(L, 0.68);
+    return oklabToHex(normL, a, b);
+  };
+  const diffAddTint = normalizeDiffTint(rawSuccess);
+  const diffDelTint = normalizeDiffTint(rawDanger);
+  const diffHunkTint = normalizeDiffTint(rawUnread);
+
+  const diffAddRowHex = dark ? "22" : "1a";
+  const diffAddGutterHex = dark ? "38" : "2c";
+  const diffDelRowHex = dark ? "22" : "18";
+  const diffDelGutterHex = dark ? "38" : "2a";
+  const diffHunkRowHex = dark ? "1f" : "14";
+  const diffHunkGutterHex = dark ? "34" : "26";
+
+  const diffAddAlpha = parseInt(diffAddRowHex, 16) / 255;
+  const diffAddGutterAlpha = parseInt(diffAddGutterHex, 16) / 255;
+  const diffDelAlpha = parseInt(diffDelRowHex, 16) / 255;
+  const diffDelGutterAlpha = parseInt(diffDelGutterHex, 16) / 255;
+  const diffHunkAlpha = parseInt(diffHunkRowHex, 16) / 255;
+
+  const diffBaseSurfaces = [input, bg, workspaceBg, surface, card];
+  const diffAddRowSurfaces = diffBaseSurfaces.map((s) =>
+    srgbComposite(s, diffAddTint, diffAddAlpha),
+  );
+  const diffDelRowSurfaces = diffBaseSurfaces.map((s) =>
+    srgbComposite(s, diffDelTint, diffDelAlpha),
+  );
+  const diffHunkRowSurfaces = diffBaseSurfaces.map((s) =>
+    srgbComposite(s, diffHunkTint, diffHunkAlpha),
+  );
+  const hoverOnDiffSurfaces = diffBaseSurfaces.map((s) =>
+    srgbComposite(s, fg, (dark ? 0x0c : 0x09) / 255),
+  );
+  const terminalPromptBg = srgbComposite(input, surface, 0.42);
+  const composerCodeBg = srgbComposite(
+    composer,
+    fg,
+    (dark ? 0x0b : 0x08) / 255,
+  );
+
+  const codeSurfaces = [
+    ...diffBaseSurfaces,
+    terminalPromptBg,
+    composerCodeBg,
+    ...diffAddRowSurfaces,
+    ...diffDelRowSurfaces,
+  ];
   const rawCodeKeyword = official
     ? official.codeKeyword
     : lightPoleWins
@@ -2295,25 +2397,43 @@ export function themeTokens(theme: ThemeConfig): Record<string, string> {
     rawCodeKeyword,
     codeSurfaces,
     textStrong,
-    4.6,
+    4.65,
   );
   const codeString = ensureChromaticContrast(
     rawCodeString,
     codeSurfaces,
     textStrong,
-    4.6,
+    4.65,
   );
   const codeNumber = ensureChromaticContrast(
     rawCodeNumber,
     codeSurfaces,
     textStrong,
-    4.6,
+    4.65,
   );
   const codeType = ensureChromaticContrast(
     rawCodeType,
     codeSurfaces,
     textStrong,
-    4.6,
+    4.65,
+  );
+  const contextToolGutterBg = srgbComposite(input, fg, 0.025);
+  const codeComment = ensureContrast(
+    textMuted,
+    [
+      ...codeSurfaces,
+      contextToolGutterBg,
+      ...diffHunkRowSurfaces,
+      ...hoverOnDiffSurfaces,
+    ],
+    textStrong,
+    4.62,
+  );
+  const diffCodeFg = ensureContrast(
+    fg,
+    [...diffAddRowSurfaces, ...diffDelRowSurfaces],
+    textStrong,
+    4.62,
   );
 
   const codeInlineBg = official
@@ -2336,90 +2456,59 @@ export function themeTokens(theme: ThemeConfig): Record<string, string> {
     ? official.codeInlineBorder.toLowerCase()
     : borderSubtle;
 
-  const rawSuccess = official
-    ? official.success.toLowerCase()
-    : lightPoleWins
-      ? "#4ade80"
-      : "#177a3e";
-  const rawWarning = official
-    ? official.warning.toLowerCase()
-    : lightPoleWins
-      ? "#fbbf24"
-      : "#945800";
-  const rawDanger = official
-    ? official.danger.toLowerCase()
-    : lightPoleWins
-      ? "#f87171"
-      : "#c02e2e";
-  const rawUnread = official
-    ? official.unread.toLowerCase()
-    : lightPoleWins
-      ? "#60a5fa"
-      : "#2563eb";
-
-  const success = ensureSelfTintedContrast(
+  // Gutter line numbers sit on `--color-diff-*-gutter-bg` layered atop the row's `--color-diff-*-bg`.
+  const diffAddGutterSurfaces = [
+    ...diffAddRowSurfaces.map((rowBg) =>
+      srgbComposite(rowBg, diffAddTint, diffAddGutterAlpha),
+    ),
+    ...diffBaseSurfaces.map((baseBg) =>
+      srgbComposite(baseBg, diffAddTint, diffAddGutterAlpha),
+    ),
+  ];
+  const diffDelGutterSurfaces = [
+    ...diffDelRowSurfaces.map((rowBg) =>
+      srgbComposite(rowBg, diffDelTint, diffDelGutterAlpha),
+    ),
+    ...diffBaseSurfaces.map((baseBg) =>
+      srgbComposite(baseBg, diffDelTint, diffDelGutterAlpha),
+    ),
+  ];
+  const diffAddGutterFg = ensureChromaticContrast(
     rawSuccess,
-    surfaces,
+    diffAddGutterSurfaces,
     textStrong,
-    0.14,
-    4.62,
+    4.68,
   );
-  const warning = ensureSelfTintedContrast(
-    rawWarning,
-    surfaces,
-    textStrong,
-    0.14,
-    4.62,
-  );
-  const danger = ensureSelfTintedContrast(
+  const diffDelGutterFg = ensureChromaticContrast(
     rawDanger,
-    surfaces,
+    diffDelGutterSurfaces,
     textStrong,
-    0.14,
-    4.62,
+    4.68,
   );
-  const unread = ensureSelfTintedContrast(
-    rawUnread,
-    surfaces,
-    textStrong,
-    0.1,
-    4.6,
-  );
-
-  const diffAddAlpha = dark ? 0x26 / 255 : 0x1e / 255;
-  const diffDelAlpha = dark ? 0x24 / 255 : 0x1a / 255;
   const diffAddSign = ensureChromaticContrast(
     rawSuccess,
-    [
-      bg,
-      input,
-      card,
-      srgbComposite(bg, rawSuccess, diffAddAlpha),
-      srgbComposite(input, rawSuccess, diffAddAlpha),
-    ],
+    [...diffBaseSurfaces, ...diffAddRowSurfaces],
     textStrong,
-    4.58,
+    4.65,
   );
   const diffDelSign = ensureChromaticContrast(
     rawDanger,
-    [
-      bg,
-      input,
-      card,
-      srgbComposite(bg, rawDanger, diffDelAlpha),
-      srgbComposite(input, rawDanger, diffDelAlpha),
-    ],
+    [...diffBaseSurfaces, ...diffDelRowSurfaces],
     textStrong,
-    4.58,
+    4.65,
   );
   const dangerSurfaceAlpha = dark ? 0x33 / 255 : 0x17 / 255;
   const dangerHoverAlpha = dark ? 0x4d / 255 : 0x26 / 255;
   const dangerText = ensureChromaticContrast(
     rawDanger,
     [
-      ...surfaces,
-      ...surfaces.map((s) => srgbComposite(s, rawDanger, dangerSurfaceAlpha)),
-      ...surfaces.map((s) => srgbComposite(s, rawDanger, dangerHoverAlpha)),
+      ...statusSurfaces,
+      ...statusSurfaces.map((s) =>
+        srgbComposite(s, rawDanger, dangerSurfaceAlpha),
+      ),
+      ...statusSurfaces.map((s) =>
+        srgbComposite(s, rawDanger, dangerHoverAlpha),
+      ),
     ],
     textStrong,
     4.58,
@@ -2498,24 +2587,24 @@ export function themeTokens(theme: ThemeConfig): Record<string, string> {
     "--color-code-string": codeString,
     "--color-code-number": codeNumber,
     "--color-code-type": codeType,
+    "--color-code-comment": codeComment,
     "--color-code-inline-bg": codeInlineBg,
     "--color-code-inline-fg": codeInlineFg,
     "--color-code-inline-border": codeInlineBorder,
     "--color-success": success,
     "--color-warning": warning,
     "--color-danger": danger,
-    "--color-diff-add-bg": rawSuccess + (dark ? "26" : "1e"),
-    "--color-diff-add-gutter-bg": rawSuccess + (dark ? "47" : "38"),
-    "--color-diff-add-gutter-fg":
-      mix(rawSuccess, textStrong, dark ? 0.58 : 0.45) + "cc",
+    "--color-diff-code-fg": diffCodeFg,
+    "--color-diff-add-bg": diffAddTint + diffAddRowHex,
+    "--color-diff-add-gutter-bg": diffAddTint + diffAddGutterHex,
+    "--color-diff-add-gutter-fg": diffAddGutterFg,
     "--color-diff-add-sign": diffAddSign,
-    "--color-diff-del-bg": rawDanger + (dark ? "24" : "1a"),
-    "--color-diff-del-gutter-bg": rawDanger + (dark ? "47" : "34"),
-    "--color-diff-del-gutter-fg":
-      mix(rawDanger, textStrong, dark ? 0.58 : 0.45) + "cc",
+    "--color-diff-del-bg": diffDelTint + diffDelRowHex,
+    "--color-diff-del-gutter-bg": diffDelTint + diffDelGutterHex,
+    "--color-diff-del-gutter-fg": diffDelGutterFg,
     "--color-diff-del-sign": diffDelSign,
-    "--color-diff-hunk-bg": rawUnread + (dark ? "1f" : "14"),
-    "--color-diff-hunk-gutter-bg": rawUnread + (dark ? "38" : "29"),
+    "--color-diff-hunk-bg": diffHunkTint + diffHunkRowHex,
+    "--color-diff-hunk-gutter-bg": diffHunkTint + diffHunkGutterHex,
     "--color-unread": unread,
     "--color-backdrop": dark ? "#0000008c" : "#00000038",
     "--color-selection": accent + (dark ? "38" : "29"),
