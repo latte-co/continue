@@ -128,7 +128,7 @@ users must reconcile the project before continuing an Unknown session.
 Permission requests are projected with fresh, opaque, single-use IDs. Only the
 active session's control channel can resolve them, using the original tool input.
 The browser cannot supply replacement tool inputs. Existing CLI permission rules
-are honored; Latte Work is not a sandbox around Claude.
+are honored; Continue is not a sandbox around Claude.
 
 ## Inspection and frontend
 

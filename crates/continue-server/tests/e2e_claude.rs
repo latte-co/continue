@@ -14,7 +14,7 @@ async fn provider_catalog_local_binding_and_remote_sync_use_host_protocol() {
     std::fs::write(&ssh,format!("#!/usr/bin/env python3\nimport os,sys\nif 'offline-fixture' in sys.argv: sys.exit(1)\nos.execv({bin},[{bin},'connect','--state-dir',{state}])\n")).unwrap();
     std::fs::set_permissions(&ssh, std::fs::Permissions::from_mode(0o755)).unwrap();
     let directory = tempfile::Builder::new()
-        .prefix("lw-")
+        .prefix("ct-")
         .tempdir_in("/tmp")
         .unwrap();
     let process = Command::new(env!("CARGO_BIN_EXE_latte-continue-server"))

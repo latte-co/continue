@@ -58,6 +58,15 @@ const SIDE_CLOSE_PENDING: &str = "本地侧边聊天已关闭，后台写入待�
 const RECONFIGURE_BLOCKED: &str = "当前会话仍有后台任务或待确认状态，无法更换模型、Provider、权限或思考强度；请沿用当前配置发送，消息未发送";
 
 #[derive(Debug)]
+struct PreLaunchStopPersistError(String);
+impl std::fmt::Display for PreLaunchStopPersistError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+impl std::error::Error for PreLaunchStopPersistError {}
+
+#[derive(Debug)]
 pub struct AdmissionUnknown;
 impl std::fmt::Display for AdmissionUnknown {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -171,6 +180,7 @@ pub struct Run {
     pub safe_to_close: Arc<AtomicBool>,
     pub session_open: Arc<AtomicBool>,
     pub last_client_poll: Arc<Mutex<Option<tokio::time::Instant>>>,
+    pub snapshot_cancel: Arc<AtomicBool>,
 }
 
 pub fn touch_session(runs: &Runs, id: &str) {
@@ -505,11 +515,12 @@ pub async fn queue_action(
     path: String,
     action: QueueAction,
 ) -> Result<Response> {
+    let policy = crate::timeouts::current();
     let wait_budget = match &action {
         QueueAction::Dispatch {
             interrupt: true, ..
-        } => Duration::from_secs(20),
-        _ => Duration::from_secs(10),
+        } => policy.server_control,
+        _ => policy.server_control.min(Duration::from_secs(10)),
     };
     let allow_continuation = matches!(
         &action,
@@ -958,6 +969,7 @@ fn control_for(
         let safe_to_close = Arc::new(AtomicBool::new(false));
         let session_open = Arc::new(AtomicBool::new(false));
         let last_client_poll = Arc::new(Mutex::new(Some(tokio::time::Instant::now())));
+        let snapshot_cancel = Arc::new(AtomicBool::new(false));
         map.insert(
             session.id.clone(),
             Run {
@@ -965,6 +977,7 @@ fn control_for(
                 safe_to_close: safe_to_close.clone(),
                 session_open: session_open.clone(),
                 last_client_poll: last_client_poll.clone(),
+                snapshot_cancel: snapshot_cancel.clone(),
             },
         );
         tokio::spawn(actor(
@@ -977,6 +990,7 @@ fn control_for(
             safe_to_close,
             session_open,
             last_client_poll,
+            snapshot_cancel,
         ));
         Ok(tx)
     }
@@ -994,7 +1008,7 @@ pub async fn open(
     control
         .try_send(Control::Open { config, reply })
         .context("会话请求队列已满或正在关闭，请重试")?;
-    tokio::time::timeout(Duration::from_secs(20), receive)
+    tokio::time::timeout(crate::timeouts::current().server_control, receive)
         .await
         .context("打开 Agent 会话超时，请重试")??
         .map_err(anyhow::Error::msg)
@@ -2645,6 +2659,7 @@ fn same_config(a: &LaunchConfig, b: &LaunchConfig) -> bool {
             _ => false,
         }
 }
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 async fn accept_turn(
     process: &mut Option<Process>,
@@ -2667,6 +2682,7 @@ async fn accept_turn(
         session_open,
         admission,
         None,
+        None,
         on_admitted,
     )
     .await
@@ -2683,6 +2699,7 @@ async fn accept_turn_with_peer_guard(
     session_open: &Arc<AtomicBool>,
     admission: Option<&Guard>,
     peer_guard: Option<(tokio::time::Instant, &crate::peer_sessions::CallerLiveness)>,
+    snapshot_cancel: Option<&Arc<AtomicBool>>,
     on_admitted: impl FnOnce(),
 ) -> Result<bool> {
     let config = turn.config.clone();
@@ -2810,12 +2827,18 @@ async fn accept_turn_with_peer_guard(
     if let Some(p) = process.as_mut() {
         p.request_prediction_cancel();
     }
+    // Reset per-turn snapshot cancellation immediately before exposing admission so
+    // any Stop requested after acceptance aborts pre-launch workspace scanning promptly.
+    if let Some(cancel) = snapshot_cancel {
+        cancel.store(false, Ordering::Release);
+    }
     // Admission is complete once the request and User/Running events are durable.
     // Filesystem snapshots and Agent startup can take longer than the sender's
     // confirmation deadline; they must not make accepted input look rejected.
     on_admitted();
     // After durable admission, all failures become explicit terminal events. The
     // accepted request ID still reconciles a lost transport response without replay.
+    let mut cancelled_before_launch = false;
     let result = async {
         if let Some(p) = process.as_mut() {
             p.cancel_prediction().await;
@@ -2826,13 +2849,29 @@ async fn accept_turn_with_peer_guard(
             let (snapshot_dir, existing_baseline) = db(database, |s| {
                 Ok((s.snapshot_dir.clone(), s.baseline(&session.id)?))
             })?;
-            let baseline = crate::task_changes::Snapshot::capture_stored_with_base(
+            let captured = crate::task_changes::Snapshot::capture_stored_with_base_cancelable(
                 std::path::Path::new(path),
                 &snapshot_dir,
                 existing_baseline.as_ref(),
+                snapshot_cancel.cloned(),
             )
-            .await
-            .unwrap_or_else(|e| crate::task_changes::Snapshot::unavailable(e.to_string()));
+            .await;
+            let baseline = match captured {
+                Ok(snapshot) => snapshot,
+                Err(error)
+                    if error
+                        .chain()
+                        .any(|cause| cause.is::<crate::snapshot_storage::SnapshotCancelled>()) =>
+                {
+                    cancelled_before_launch = true;
+                    return Ok(());
+                }
+                Err(error) => crate::task_changes::Snapshot::unavailable(error.to_string()),
+            };
+            if snapshot_cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+                cancelled_before_launch = true;
+                return Ok(());
+            }
             db(database, |s| {
                 s.save_turn_baseline(&session.id, &turn.request_id, &baseline)
             })?;
@@ -2903,6 +2942,22 @@ async fn accept_turn_with_peer_guard(
         p.apply(actions, database, &session.id).await
     }
     .await;
+    if cancelled_before_launch {
+        if let Err(error) = db(database, |s| {
+            if !s.queue_state(&session.id)?.0 {
+                s.pause_queue(&session.id, Some("当前执行已停止，队列已暂停"))?;
+            }
+            s.state(&session.id, Status::Stopped, Some("已停止".into()))
+        }) {
+            tracing::error!(
+                target: "continue_server::runtime",
+                session_id = %session.id,
+                "cannot persist pre-launch stopped state: {error:#}"
+            );
+            return Err(PreLaunchStopPersistError(format!("停止状态保存失败：{error}")).into());
+        }
+        return Ok(true);
+    }
     if let Err(error) = result {
         let background_pending = process
             .as_ref()
@@ -2957,6 +3012,7 @@ async fn receive_turn(
         configs,
         admission,
         None,
+        None,
         on_admitted,
     )
     .await
@@ -2976,6 +3032,7 @@ async fn receive_turn_with_peer_guard(
     configs: &mut HashMap<String, LaunchConfig>,
     admission: &Guard,
     peer_guard: Option<(tokio::time::Instant, &crate::peer_sessions::CallerLiveness)>,
+    snapshot_cancel: Option<&Arc<AtomicBool>>,
     on_admitted: impl FnOnce(),
 ) -> Result<Response> {
     {
@@ -3073,6 +3130,7 @@ async fn receive_turn_with_peer_guard(
         session_open,
         Some(admission),
         peer_guard,
+        snapshot_cancel,
         on_admitted,
     )
     .await?;
@@ -3140,6 +3198,7 @@ async fn actor(
     safe_to_close: Arc<AtomicBool>,
     session_open: Arc<AtomicBool>,
     last_client_poll: Arc<Mutex<Option<tokio::time::Instant>>>,
+    snapshot_cancel: Arc<AtomicBool>,
 ) {
     struct Immediate {
         turn: SendTurn,
@@ -3157,6 +3216,7 @@ async fn actor(
     let mut opening: Vec<oneshot::Sender<Result<(), String>>> = Vec::new();
     let mut idle_since: Option<tokio::time::Instant> = None;
     let mut idle_recheck_at: Option<tokio::time::Instant> = None;
+    let mut pre_launch_stop_error: Option<String> = None;
     let idle_ttl = idle_session_ttl();
     let secret_lease = crate::peer_sessions::ActiveSecretLease::new();
     loop {
@@ -3258,6 +3318,7 @@ async fn actor(
                     Ok(())
                 }
                 Some(Control::Interrupt { reply }) => async {
+                    snapshot_cancel.store(false, Ordering::Release);
                     let pause_result = if immediate.is_some() {
                         db(&database, |d| {
                             if !d.queue_state(&session.id)?.0 {
@@ -3352,6 +3413,7 @@ async fn actor(
                         let _ = reply.send(Ok(()));
                         Ok(())
                     } else if let Some(p) = process.as_mut().filter(|p| p.turn_active) {
+                        pre_launch_stop_error = None;
                         if p.stopping {
                             if p.stop_reply.is_none() {
                                 p.stop_reply = Some(reply);
@@ -3378,6 +3440,10 @@ async fn actor(
                             }
                         }
                     } else {
+                        if let Some(stop_err) = pre_launch_stop_error.take() {
+                            let _ = reply.send(Err(stop_err));
+                            return Ok(());
+                        }
                         let result = if !forwarded.is_empty() {
                             match pause_result {
                                 Ok(()) => {
@@ -3613,16 +3679,21 @@ async fn actor(
                         continue;
                     }
                     safe_to_close.store(false, Ordering::SeqCst);
+                    pre_launch_stop_error = None;
                     secret_lease.pin_config(&turn.config);
                     let mut reply = Some(reply);
                     let peer_guard = start_deadline.map(|dl| (dl, &caller_liveness));
-                    let result = receive_turn_with_peer_guard(&mut process, &database, &binary, &session, &path, turn, &session_open, allow_queue, !forwarded.is_empty() || immediate.is_some(), &mut queued_configs, &admission, peer_guard, || {
+                    let result = receive_turn_with_peer_guard(&mut process, &database, &binary, &session, &path, turn, &session_open, allow_queue, !forwarded.is_empty() || immediate.is_some(), &mut queued_configs, &admission, peer_guard, Some(&snapshot_cancel), || {
                         if let Some(reply) = reply.take() {
                             let _ = reply.send(Ok(Response::Accepted { duplicate: false }));
                         }
                     }).await;
                     if let Some(reply) = reply {
                         let _ = reply.send(result);
+                    } else if let Err(error) = result
+                        && let Some(stop_err) = error.downcast_ref::<PreLaunchStopPersistError>()
+                    {
+                        pre_launch_stop_error = Some(stop_err.0.clone());
                     }
                     // The decoded attempt ends here, not when its sender times out.
                     drop(admission);
@@ -4189,7 +4260,7 @@ async fn actor(
                         {
                             bail!("当前执行异常，发送消息保留在队列");
                         }
-                        accept_turn(
+                        accept_turn_with_peer_guard(
                             &mut process,
                             &database,
                             &binary,
@@ -4198,6 +4269,8 @@ async fn actor(
                             pending.turn,
                             &session_open,
                             None,
+                            None,
+                            Some(&snapshot_cancel),
                             || {
                                 // Confirm durable admission immediately before slow workspace
                                 // snapshots or process launch can exceed queue_action's budget.
@@ -4237,8 +4310,12 @@ async fn actor(
                     .await;
                     if let Some(reply) = reply {
                         let _ = reply.send(result.map_err(|e| e.to_string()));
-                    } else {
-                        result?;
+                    } else if let Err(error) = result {
+                        if let Some(stop_err) = error.downcast_ref::<PreLaunchStopPersistError>() {
+                            pre_launch_stop_error = Some(stop_err.0.clone());
+                        } else {
+                            return Err(error);
+                        }
                     }
                 }
             }
@@ -4273,7 +4350,7 @@ async fn actor(
                 let config = queued_configs
                     .remove(&entry.request_id)
                     .context("排队的执行配置需重新确认，请点击继续排队")?;
-                accept_turn(
+                if let Err(error) = accept_turn_with_peer_guard(
                     &mut process,
                     &database,
                     &binary,
@@ -4288,9 +4365,18 @@ async fn actor(
                     },
                     &session_open,
                     None,
+                    None,
+                    Some(&snapshot_cancel),
                     || {},
                 )
-                .await?;
+                .await
+                {
+                    if let Some(stop_err) = error.downcast_ref::<PreLaunchStopPersistError>() {
+                        pre_launch_stop_error = Some(stop_err.0.clone());
+                    } else {
+                        return Err(error);
+                    }
+                }
                 let sid = session.id.clone();
                 if actor_read(&read_pool, &database, move |d| {
                     Ok(d.session(&sid)?.status == Status::Failed)
@@ -4615,6 +4701,7 @@ mod tests {
                 safe_to_close: Arc::new(AtomicBool::new(true)),
                 session_open: Arc::new(AtomicBool::new(false)),
                 last_client_poll: Arc::default(),
+                snapshot_cancel: Arc::default(),
             },
         );
         let result = tokio::time::timeout(
@@ -4649,6 +4736,7 @@ mod tests {
                 safe_to_close: Arc::new(AtomicBool::new(true)),
                 session_open: Arc::new(AtomicBool::new(false)),
                 last_client_poll: Arc::default(),
+                snapshot_cancel: Arc::default(),
             },
         );
         let responder = tokio::spawn(async move {
@@ -4725,6 +4813,7 @@ mod tests {
                 safe_to_close: Arc::new(AtomicBool::new(true)),
                 session_open: Arc::new(AtomicBool::new(false)),
                 last_client_poll: Arc::default(),
+                snapshot_cancel: Arc::default(),
             },
         );
         let config = crate::providers::ProviderStore::open(dir.path())
@@ -4907,6 +4996,7 @@ mod tests {
                     safe_to_close: Arc::new(AtomicBool::new(true)),
                     session_open: Arc::new(AtomicBool::new(false)),
                     last_client_poll: Arc::default(),
+                    snapshot_cancel: Arc::default(),
                 },
             );
         }
@@ -5409,6 +5499,7 @@ mod tests {
                     safe_to_close: Arc::new(AtomicBool::new(true)),
                     session_open: Arc::new(AtomicBool::new(true)),
                     last_client_poll: Arc::default(),
+                    snapshot_cancel: Arc::default(),
                 },
             )])));
             let id = session.id.clone();

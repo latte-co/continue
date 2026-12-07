@@ -1965,7 +1965,7 @@ impl AgentAdapter for OpenCode {
         self.managed_provider = config.provider.is_some();
         let mut command = metadata::command(binary, Some(cwd), &config.environment);
         let directory = tempfile::Builder::new()
-            .prefix("lw-oc-")
+            .prefix("ct-oc-")
             .tempdir_in("/tmp")?;
         std::fs::write(
             directory.path().join("index.mjs"),

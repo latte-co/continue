@@ -73,7 +73,14 @@ async fn cross_host_peer_bridge_cli_redaction_and_offline_snapshot_fallback() {
 
     // 1. Verify Hello advertises `peer_sessions: true` and `Continue Sessions` is exposed under Platform skills.
     assert!(matches!(
-        ask(&mut devbox_ctl, Request::Hello { version: VERSION }).await,
+        ask(
+            &mut devbox_ctl,
+            Request::Hello {
+                version: VERSION,
+                timeout_profile: None
+            }
+        )
+        .await,
         Response::Hello {
             peer_sessions: true,
             ..

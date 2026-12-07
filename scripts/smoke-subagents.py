@@ -33,7 +33,7 @@ def text_content(content):
     return ''.join(b.get('text', '') for b in content or [] if isinstance(b, dict))
 
 
-with tempfile.TemporaryDirectory(prefix='lw-sa-', dir='/tmp') as directory:
+with tempfile.TemporaryDirectory(prefix='ct-sa-', dir='/tmp') as directory:
     root = Path(directory)
     project = root / 'project'
     project.mkdir()

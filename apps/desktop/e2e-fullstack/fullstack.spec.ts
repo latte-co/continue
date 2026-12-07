@@ -1,5 +1,8 @@
 import { expect, test } from "@playwright/test";
-import { RealServerBridge } from "./realServerBridge.mjs";
+import {
+  RealServerBridge,
+  verifyGitEnvIsolation,
+} from "./realServerBridge.mjs";
 
 test.describe("Continue full-stack E2E (real React UI <-> real latte-continue-server)", () => {
   test("drives a real Claude fixture approval turn, writes to disk, and reloads from SQLite", async ({
@@ -164,5 +167,16 @@ test.describe("Continue full-stack E2E (real React UI <-> real latte-continue-se
     } finally {
       await server.close();
     }
+  });
+
+  test("isolates fixture git setup from inherited caller GIT_DIR / GIT_WORK_TREE / GIT_INDEX_FILE", async () => {
+    const result = await verifyGitEnvIsolation();
+    expect(result).toEqual({
+      callerHeadUnchanged: true,
+      callerCommitCount: 1,
+      callerUserName: "Caller",
+      callerStatus: "",
+      fixtureHasDistinctHead: true,
+    });
   });
 });

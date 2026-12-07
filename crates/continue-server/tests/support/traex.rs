@@ -570,8 +570,14 @@ async fn traex_discovery_open_stream_reconnect_resume_and_queue_use_the_selected
     let host = Host::start().await;
     let root = tempfile::tempdir().unwrap();
     let mut client = host.client().await;
-    let Response::Hello { agents, .. } =
-        ask(&mut client, Request::Hello { version: VERSION }).await
+    let Response::Hello { agents, .. } = ask(
+        &mut client,
+        Request::Hello {
+            version: VERSION,
+            timeout_profile: None,
+        },
+    )
+    .await
     else {
         panic!()
     };
@@ -1140,8 +1146,14 @@ async fn traex_queue_metadata_survives_restart_without_an_installed_cli() {
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     let mut client = host.client().await;
-    let Response::Hello { agents, .. } =
-        ask(&mut client, Request::Hello { version: VERSION }).await
+    let Response::Hello { agents, .. } = ask(
+        &mut client,
+        Request::Hello {
+            version: VERSION,
+            timeout_profile: None,
+        },
+    )
+    .await
     else {
         panic!()
     };

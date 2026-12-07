@@ -78,6 +78,17 @@ function laneForRequest(request) {
   return "read";
 }
 
+function sanitizedEnv(overrides = {}) {
+  const clean = { ...process.env };
+  for (const key of Object.keys(clean)) {
+    if (key.startsWith("GIT_")) {
+      delete clean[key];
+    }
+  }
+  delete clean.OPENCODE_CONFIG_CONTENT;
+  return { ...clean, ...overrides };
+}
+
 function resolveServerBinary() {
   if (process.env.CONTINUE_SERVER_BIN) {
     return path.resolve(process.env.CONTINUE_SERVER_BIN);
@@ -197,23 +208,28 @@ export class RealServerBridge {
       "# Fullstack Project\nBaseline line.\n",
       "utf8",
     );
+    const gitEnv = sanitizedEnv({
+      HOME: homeDir,
+      GIT_CONFIG_NOSYSTEM: "1",
+      GIT_CONFIG_GLOBAL: "/dev/null",
+    });
     const git = (args) =>
       execFileSync("git", args, {
         cwd: projectDir,
+        env: gitEnv,
         stdio: "ignore",
       });
     git(["init", "-q", "-b", "main"]);
     git(["config", "user.name", "Fullstack E2E"]);
     git(["config", "user.email", "fullstack@example.test"]);
     git(["add", "README.md"]);
-    git(["commit", "-qm", "initial baseline"]);
+    git(["-c", "commit.gpgsign=false", "commit", "-qm", "initial baseline"]);
 
     const fixtures = path.join(
       REPO_ROOT,
       "crates/continue-server/tests/fixtures",
     );
-    const env = {
-      ...process.env,
+    const env = sanitizedEnv({
       HOME: homeDir,
       CLAUDE_CONFIG_DIR: claudeConfigDir,
       CONTINUE_AGENT_ENV: "inherit",
@@ -222,8 +238,7 @@ export class RealServerBridge {
       CONTINUE_TRAEX: path.join(fixtures, "traex.py"),
       CONTINUE_OPENCODE: path.join(fixtures, "opencode.py"),
       CONTINUE_CURSOR: path.join(fixtures, "cursor.py"),
-    };
-    delete env.OPENCODE_CONFIG_CONTENT;
+    });
 
     const daemon = spawn(binary, ["serve", "--state-dir", stateDir], {
       env,
@@ -432,5 +447,69 @@ export class RealServerBridge {
     for (const dir of [this.stateDir, this.homeDir, this.projectDir]) {
       fs.rmSync(dir, { recursive: true, force: true });
     }
+  }
+}
+
+export async function verifyGitEnvIsolation() {
+  const callerRepo = fs.mkdtempSync("/tmp/ce-caller-");
+  const cleanGitEnv = sanitizedEnv({
+    GIT_CONFIG_NOSYSTEM: "1",
+    GIT_CONFIG_GLOBAL: "/dev/null",
+  });
+  const callerGit = (args) =>
+    execFileSync("git", args, {
+      cwd: callerRepo,
+      env: cleanGitEnv,
+      encoding: "utf8",
+    }).trim();
+
+  const saved = {
+    GIT_DIR: process.env.GIT_DIR,
+    GIT_WORK_TREE: process.env.GIT_WORK_TREE,
+    GIT_INDEX_FILE: process.env.GIT_INDEX_FILE,
+    GIT_COMMON_DIR: process.env.GIT_COMMON_DIR,
+  };
+  let server = null;
+  try {
+    fs.writeFileSync(
+      path.join(callerRepo, "caller.txt"),
+      "untouched\n",
+      "utf8",
+    );
+    callerGit(["init", "-q", "-b", "main"]);
+    callerGit(["config", "user.name", "Caller"]);
+    callerGit(["config", "user.email", "caller@example.test"]);
+    callerGit(["add", "caller.txt"]);
+    callerGit(["-c", "commit.gpgsign=false", "commit", "-qm", "caller base"]);
+    const headBefore = callerGit(["rev-parse", "HEAD"]);
+
+    process.env.GIT_DIR = path.join(callerRepo, ".git");
+    process.env.GIT_WORK_TREE = callerRepo;
+    process.env.GIT_INDEX_FILE = path.join(callerRepo, ".git", "index");
+    process.env.GIT_COMMON_DIR = path.join(callerRepo, ".git");
+
+    server = await RealServerBridge.start();
+
+    const fixtureHead = execFileSync("git", ["rev-parse", "HEAD"], {
+      cwd: server.projectDir,
+      env: cleanGitEnv,
+      encoding: "utf8",
+    }).trim();
+
+    return {
+      callerHeadUnchanged: callerGit(["rev-parse", "HEAD"]) === headBefore,
+      callerCommitCount: Number(callerGit(["rev-list", "--count", "HEAD"])),
+      callerUserName: callerGit(["config", "--local", "user.name"]),
+      callerStatus: callerGit(["status", "--short"]),
+      fixtureHasDistinctHead:
+        fixtureHead.length === 40 && fixtureHead !== headBefore,
+    };
+  } finally {
+    for (const [key, val] of Object.entries(saved)) {
+      if (val === undefined) delete process.env[key];
+      else process.env[key] = val;
+    }
+    if (server) await server.close();
+    fs.rmSync(callerRepo, { recursive: true, force: true });
   }
 }

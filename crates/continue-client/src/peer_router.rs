@@ -79,10 +79,11 @@ async fn host_rpc(client: &Arc<Mutex<Client>>, request: Request) -> Result<Respo
 }
 
 /// Shared end-to-end pre-admission budget across Origin -> Desktop -> Target before a
-/// side-effecting peer mutation may start execution. Together with `Client::exchange` (`25s`),
-/// every initiated RPC settles within `<= 37s`, strictly inside `PeerHub::query` (`42s`) and
-/// CLI socket read timeouts (`50s`).
-pub const PEER_MUTATION_START_BUDGET: Duration = Duration::from_secs(12);
+/// side-effecting peer mutation may start execution. Paired with `TimeoutPolicy`, every
+/// initiated RPC settles strictly inside `PeerHub::query` (`peer_mutation_wait`) and
+/// CLI socket read timeouts (`cli_mutation_timeout`).
+pub const PEER_MUTATION_START_BUDGET: Duration =
+    Duration::from_secs(continue_protocol::timeout::PEER_MUTATION_START_BUDGET_SECS);
 
 async fn host_rpc_before_deadline(
     client: &Arc<Mutex<Client>>,

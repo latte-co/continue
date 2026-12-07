@@ -323,7 +323,14 @@ async fn image_outputs_and_frozen_previews_survive_bridge_reconnect_without_live
     let host = Host::start().await;
     let mut client = host.client().await;
     assert!(matches!(
-        ask(&mut client, Request::Hello { version: VERSION }).await,
+        ask(
+            &mut client,
+            Request::Hello {
+                version: VERSION,
+                timeout_profile: None
+            }
+        )
+        .await,
         Response::Hello {
             change_preview: true,
             ..

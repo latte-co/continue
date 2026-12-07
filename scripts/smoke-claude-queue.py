@@ -25,7 +25,7 @@ args = parser.parse_args()
 binary = str(Path(args.binary).resolve())
 claude = str(Path(args.claude).resolve())
 KEY = 'latte-local-fixture-key'
-with tempfile.TemporaryDirectory(prefix='lw-real-queue-', dir='/tmp') as directory:
+with tempfile.TemporaryDirectory(prefix='ct-real-queue-', dir='/tmp') as directory:
     root = Path(directory)
     project = root / 'project'
     project.mkdir()

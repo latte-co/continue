@@ -47,7 +47,8 @@ impl Worker {
         T: Send + 'static,
         F: FnOnce(Budget) -> Result<T> + Send + 'static,
     {
-        self.run_with_limit(Duration::from_secs(15), work).await
+        self.run_with_limit(crate::timeouts::current().server_skill_worker, work)
+            .await
     }
     async fn run_with_limit<T, F>(&self, limit: Duration, work: F) -> Result<T>
     where

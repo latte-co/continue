@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run the real OpenCode CLI through Latte Work, using a disposable loopback model."""
+"""Run the real OpenCode CLI through Continue, using a disposable loopback model."""
 import argparse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
@@ -302,7 +302,7 @@ export default {
         sock = state / "control.sock"
         while not sock.exists():
             if child.poll() is not None or time.monotonic() >= deadline:
-                raise TimeoutError("isolated Latte Work Server did not start")
+                raise TimeoutError("isolated Continue Server did not start")
             time.sleep(.05)
         with socket.socket(socket.AF_UNIX) as conn:
             conn.settimeout(25)
@@ -830,7 +830,7 @@ def main():
     args = parser.parse_args()
     if args.opencode is None:
         parser.error("install OpenCode 2.x or provide --opencode")
-    with tempfile.TemporaryDirectory(prefix="lw-opencode-", dir="/tmp") as temp, ThreadingHTTPServer(
+    with tempfile.TemporaryDirectory(prefix="ct-opencode-", dir="/tmp") as temp, ThreadingHTTPServer(
         ("127.0.0.1", 0), Model
     ) as llm:
         thread = threading.Thread(target=llm.serve_forever, daemon=True)

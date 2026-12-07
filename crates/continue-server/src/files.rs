@@ -43,7 +43,7 @@ pub async fn reference(root: &Path, path: &str) -> Result<FileEntry> {
     if path.len() > 4096 || path.contains('\0') || !Path::new(path).is_absolute() {
         bail!("请输入不超过 4096 字节的绝对路径");
     }
-    tokio::time::timeout(Duration::from_secs(5), async {
+    tokio::time::timeout(crate::timeouts::current().server_fast, async {
         let target = tokio::fs::canonicalize(path)
             .await
             .context("路径不存在或无法访问")?;
@@ -374,7 +374,7 @@ pub(crate) async fn git(root: &Path, args: &[&str]) -> Result<(String, bool)> {
     let mut errors = Vec::new();
     // A full pipe must end the combined read immediately so the child can be
     // killed; waiting for the other pipe's EOF would deadlock on large output.
-    let read = tokio::time::timeout(Duration::from_secs(10), async {
+    let read = tokio::time::timeout(crate::timeouts::current().snapshot_inventory, async {
         tokio::try_join!(
             async {
                 output.read_to_end(&mut bytes).await?;

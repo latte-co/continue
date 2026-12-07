@@ -4,13 +4,14 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use sha2::{Digest, Sha256};
 use std::{
     collections::HashSet,
-    io::{BufReader, BufWriter, Read, Write},
+    io::{BufReader, BufWriter, Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
     sync::{
         Mutex, OnceLock, RwLock,
         atomic::{AtomicBool, Ordering},
     },
 };
+#[cfg(test)]
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncSeek, AsyncSeekExt, AsyncWriteExt};
 
 struct StartupGcGuard {
@@ -287,10 +288,113 @@ pub fn save_bytes(root: &Path, bytes: &[u8]) -> Result<Object> {
     Ok(object)
 }
 
+/// Typed error emitted when a snapshot scan is aborted via cancel/stall/budget guard.
+#[derive(Debug)]
+pub struct SnapshotCancelled;
+impl std::fmt::Display for SnapshotCancelled {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("快照采集已取消")
+    }
+}
+impl std::error::Error for SnapshotCancelled {}
+
+/// Synchronous single-blocking-unit content-addressed storage for a regular workspace file.
+/// Designed to run inside a bounded parallel `spawn_blocking` worker pool with cooperative
+/// cancellation and periodic chunk progress heartbeats (so hashing large files never false-triggers
+/// stall detection and unmodified >256 KiB files incur zero tempfile writes).
+pub fn save_std_file_batched_cancelable(
+    root: &Path,
+    mut source: std::fs::File,
+    cancel: &AtomicBool,
+    on_progress: &impl Fn(),
+) -> Result<(Object, bool)> {
+    const INLINE_DEDUP_LIMIT: usize = 256 * 1024;
+    const PROGRESS_CHUNK_STRIDE: usize = 16; // 1 MiB per heartbeat
+    let mut digest = Sha256::new();
+    let mut size = 0u64;
+    let mut chunk = [0u8; 64 * 1024];
+    let mut small_buf: Option<Vec<u8>> = Some(Vec::new());
+    let mut chunks_read = 0usize;
+
+    loop {
+        if cancel.load(Ordering::Acquire) {
+            return Err(SnapshotCancelled.into());
+        }
+        let n = source.read(&mut chunk)?;
+        if n == 0 {
+            break;
+        }
+        digest.update(&chunk[..n]);
+        size += n as u64;
+        if let Some(buf) = small_buf.as_mut() {
+            if buf.len().saturating_add(n) <= INLINE_DEDUP_LIMIT {
+                buf.extend_from_slice(&chunk[..n]);
+            } else {
+                small_buf = None;
+            }
+        }
+        chunks_read += 1;
+        if chunks_read.is_multiple_of(PROGRESS_CHUNK_STRIDE) {
+            on_progress();
+        }
+    }
+
+    if cancel.load(Ordering::Acquire) {
+        return Err(SnapshotCancelled.into());
+    }
+
+    let key = format!("{:x}", digest.finalize());
+    if let Some(buf) = small_buf {
+        if let Some(existing) = existing_object(root, &key, size) {
+            return Ok((existing, false));
+        }
+        let mut temp = tempfile::NamedTempFile::new_in(root)?;
+        temp.as_file_mut().write_all(&buf)?;
+        temp.as_file_mut().flush()?;
+        return publish_inner(temp, root, key, size, false);
+    }
+
+    if let Some(existing) = existing_object(root, &key, size) {
+        return Ok((existing, false));
+    }
+
+    // Genuine cache miss for a >256 KiB file: rewind the already-opened descriptor
+    // (avoiding path re-open TOCTOU) and re-hash the exact bytes copied into the
+    // temporary file so concurrent mutations never publish a mismatched digest.
+    source.seek(SeekFrom::Start(0))?;
+    let mut temp = tempfile::NamedTempFile::new_in(root)?;
+    let mut pass2_digest = Sha256::new();
+    let mut pass2_size = 0u64;
+    chunks_read = 0;
+    {
+        let mut writer = BufWriter::new(temp.as_file_mut());
+        loop {
+            if cancel.load(Ordering::Acquire) {
+                return Err(SnapshotCancelled.into());
+            }
+            let n = source.read(&mut chunk)?;
+            if n == 0 {
+                break;
+            }
+            pass2_digest.update(&chunk[..n]);
+            pass2_size += n as u64;
+            writer.write_all(&chunk[..n])?;
+            chunks_read += 1;
+            if chunks_read.is_multiple_of(PROGRESS_CHUNK_STRIDE) {
+                on_progress();
+            }
+        }
+        writer.flush()?;
+    }
+    let pass2_key = format!("{:x}", pass2_digest.finalize());
+    publish_inner(temp, root, pass2_key, pass2_size, false)
+}
+
 /// Content-addressed storage for seekable workspace files (`tokio::fs::File`).
 /// Files <= 256 KiB deduplicate in memory in a single read pass. Larger files
 /// hash read-only first and check `existing_object` before touching disk, so
 /// unmodified >256 KiB files never allocate or write a temporary snapshot file.
+#[cfg(test)]
 pub async fn save_seekable_file_batched(
     root: &Path,
     mut source: impl AsyncRead + AsyncSeek + Unpin,

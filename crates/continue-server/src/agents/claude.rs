@@ -95,7 +95,7 @@ pub(super) async fn permission_modes(
     modes_from_diagnostic(&diagnostic)
 }
 
-const PERMISSION_PROBE: &str = "latteWorkPermissionProbe";
+const PERMISSION_PROBE: &str = "continuePermissionProbe";
 
 async fn permission_output(binary: &str, args: &[&str]) -> Result<(bool, String, String)> {
     use tokio::io::AsyncReadExt;

@@ -2,17 +2,22 @@
 //! changes the user's index, refs or files. Shared-directory attribution is temporal.
 use crate::{
     files,
-    snapshot_storage::{self, Contents, Object},
+    snapshot_storage::{self, Contents, Object, SnapshotCancelled},
     store::now,
 };
 use anyhow::{Context, Result, bail};
 use continue_protocol::{ChangeSummary, TaskChange};
 use serde::{Deserialize, Serialize};
-use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::{
     collections::BTreeMap,
+    io::Read as _,
     path::{Path, PathBuf},
     process::Stdio,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
+    },
     time::Duration,
 };
 use tokio::{
@@ -426,6 +431,249 @@ fn stream_contents_summary(
         Ok(())
     })?;
     Ok(acc.finish())
+}
+
+fn stream_std_file_summary(
+    mut file: std::fs::File,
+    cancel: &AtomicBool,
+    on_progress: &dyn Fn(),
+) -> Result<StreamedFileSummary> {
+    const PROGRESS_CHUNK_STRIDE: usize = 16; // 1 MiB per heartbeat
+    let mut acc = LineDigestAccumulator::new(false);
+    let mut chunk = [0u8; 64 * 1024];
+    let mut chunks_read = 0usize;
+    loop {
+        if cancel.load(Ordering::Acquire) {
+            return Err(SnapshotCancelled.into());
+        }
+        let n = file.read(&mut chunk)?;
+        if n == 0 {
+            break;
+        }
+        acc.update(&chunk[..n]);
+        chunks_read += 1;
+        if chunks_read.is_multiple_of(PROGRESS_CHUNK_STRIDE) {
+            on_progress();
+        }
+    }
+    Ok(acc.finish())
+}
+
+fn read_std_file_cancelable(
+    mut file: std::fs::File,
+    cancel: &AtomicBool,
+    on_progress: &dyn Fn(),
+) -> Result<Vec<u8>> {
+    const PROGRESS_CHUNK_STRIDE: usize = 16;
+    let mut bytes = Vec::new();
+    let mut chunk = [0u8; 64 * 1024];
+    let mut chunks_read = 0usize;
+    loop {
+        if cancel.load(Ordering::Acquire) {
+            return Err(SnapshotCancelled.into());
+        }
+        let count = file.read(&mut chunk)?;
+        if count == 0 {
+            return Ok(bytes);
+        }
+        bytes.try_reserve(count).context("无法分配文件快照内存")?;
+        bytes.extend_from_slice(&chunk[..count]);
+        chunks_read += 1;
+        if chunks_read.is_multiple_of(PROGRESS_CHUNK_STRIDE) {
+            on_progress();
+        }
+    }
+}
+
+fn open_regular_nofollow(target: &Path) -> std::io::Result<std::fs::File> {
+    std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(nix::libc::O_NOFOLLOW)
+        .open(target)
+}
+
+fn is_symlink_open_error(error: &std::io::Error) -> bool {
+    error.raw_os_error() == Some(nix::libc::ELOOP)
+}
+
+struct ParallelScanConfig {
+    workers: usize,
+    stall_timeout: Duration,
+    total_cap: Duration,
+    external_cancel: Option<Arc<AtomicBool>>,
+    label: &'static str,
+    timeout_message: &'static str,
+    stall_message: &'static str,
+}
+
+async fn run_parallel_scan<T, F>(
+    total: usize,
+    cfg: ParallelScanConfig,
+    worker_fn: F,
+) -> Result<Vec<T>>
+where
+    T: Send + 'static,
+    F: Fn(
+            usize,
+            &mut std::collections::HashMap<PathBuf, bool>,
+            &AtomicBool,
+            &dyn Fn(),
+        ) -> Result<T>
+        + Send
+        + Sync
+        + 'static,
+{
+    if total == 0 {
+        return Ok(Vec::new());
+    }
+    let started = std::time::Instant::now();
+    let cancel = Arc::new(AtomicBool::new(false));
+    let completed = Arc::new(AtomicUsize::new(0));
+    let last_progress_ms = Arc::new(AtomicU64::new(0));
+    let next_idx = Arc::new(AtomicUsize::new(0));
+    let worker_fn = Arc::new(worker_fn);
+    let worker_count = cfg.workers.clamp(1, 8).min(total);
+    let done_notify = Arc::new(tokio::sync::Notify::new());
+    let active_workers = Arc::new(AtomicUsize::new(worker_count));
+
+    let mut handles = Vec::with_capacity(worker_count);
+    for _ in 0..worker_count {
+        let cancel_ref = Arc::clone(&cancel);
+        let completed_ref = Arc::clone(&completed);
+        let progress_ref = Arc::clone(&last_progress_ms);
+        let next_ref = Arc::clone(&next_idx);
+        let fn_ref = Arc::clone(&worker_fn);
+        let active_ref = Arc::clone(&active_workers);
+        let notify_ref = Arc::clone(&done_notify);
+        handles.push(tokio::task::spawn_blocking(move || {
+            let mut checked_dirs = std::collections::HashMap::new();
+            let mut local: Vec<(usize, T)> = Vec::new();
+            let mark_progress = || {
+                let now_ms = started.elapsed().as_millis() as u64;
+                progress_ref.fetch_max(now_ms, Ordering::Release);
+            };
+            let outcome: Result<Vec<(usize, T)>> = (|| {
+                loop {
+                    if cancel_ref.load(Ordering::Acquire) {
+                        return Err(SnapshotCancelled.into());
+                    }
+                    let idx = next_ref.fetch_add(1, Ordering::Relaxed);
+                    if idx >= total {
+                        break;
+                    }
+                    let item = fn_ref(idx, &mut checked_dirs, &cancel_ref, &mark_progress)?;
+                    local.push((idx, item));
+                    completed_ref.fetch_add(1, Ordering::Relaxed);
+                    mark_progress();
+                }
+                Ok(local)
+            })();
+            if outcome.is_err() {
+                cancel_ref.store(true, Ordering::Release);
+            }
+            if active_ref.fetch_sub(1, Ordering::AcqRel) == 1 {
+                notify_ref.notify_one();
+            }
+            outcome
+        }));
+    }
+
+    let stall_ms = cfg.stall_timeout.as_millis() as u64;
+    let poll_interval = Duration::from_millis(40);
+    loop {
+        if active_workers.load(Ordering::Acquire) == 0 {
+            break;
+        }
+        if cfg
+            .external_cancel
+            .as_ref()
+            .is_some_and(|c| c.load(Ordering::Acquire))
+        {
+            cancel.store(true, Ordering::Release);
+            tracing::info!(
+                target: "continue_server::snapshot",
+                label = cfg.label,
+                duration_ms = started.elapsed().as_millis() as u64,
+                completed_files = completed.load(Ordering::Relaxed),
+                total_files = total,
+                "workspace snapshot scan cancelled by caller"
+            );
+            return Err(SnapshotCancelled.into());
+        }
+        let elapsed = started.elapsed();
+        let now_ms = elapsed.as_millis() as u64;
+        if elapsed >= cfg.total_cap {
+            cancel.store(true, Ordering::Release);
+            tracing::error!(
+                target: "continue_server::snapshot",
+                label = cfg.label,
+                duration_ms = now_ms,
+                completed_files = completed.load(Ordering::Relaxed),
+                total_files = total,
+                max_ms = cfg.total_cap.as_millis() as u64,
+                "workspace snapshot scan exceeded total cap"
+            );
+            bail!("{}", cfg.timeout_message);
+        }
+        let last_ms = last_progress_ms.load(Ordering::Acquire);
+        if now_ms.saturating_sub(last_ms) >= stall_ms {
+            cancel.store(true, Ordering::Release);
+            tracing::error!(
+                target: "continue_server::snapshot",
+                label = cfg.label,
+                duration_ms = now_ms,
+                completed_files = completed.load(Ordering::Relaxed),
+                total_files = total,
+                stall_ms = stall_ms,
+                "workspace snapshot scan stalled with zero file progress"
+            );
+            bail!("{}", cfg.stall_message);
+        }
+        tokio::select! {
+            _ = done_notify.notified() => {}
+            _ = tokio::time::sleep(poll_interval) => {}
+        }
+    }
+
+    let mut ordered: Vec<Option<T>> = (0..total).map(|_| None).collect();
+    for handle in handles {
+        let batch = handle.await.context("快照扫描线程异常退出")??;
+        for (idx, value) in batch {
+            ordered[idx] = Some(value);
+        }
+    }
+    ordered
+        .into_iter()
+        .map(|slot| slot.context("快照扫描结果缺失"))
+        .collect()
+}
+
+async fn inventory_cancelable(
+    root: &Path,
+    excluded: Option<&Path>,
+    budget: Duration,
+    external_cancel: Option<&Arc<AtomicBool>>,
+) -> Result<(Vec<String>, bool)> {
+    if external_cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+        return Err(SnapshotCancelled.into());
+    }
+    let deadline = tokio::time::Instant::now() + budget;
+    let inv_fut = inventory_with(root, excluded);
+    tokio::pin!(inv_fut);
+    loop {
+        if external_cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+            return Err(SnapshotCancelled.into());
+        }
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            bail!("枚举工作区文件超时");
+        }
+        let step = remaining.min(Duration::from_millis(50));
+        tokio::select! {
+            res = &mut inv_fut => return res,
+            _ = tokio::time::sleep(step) => {}
+        }
+    }
 }
 
 async fn stream_disk_file_summary(
@@ -1742,30 +1990,52 @@ impl Snapshot {
     }
     #[cfg(test)]
     pub async fn capture_stored(root: &Path, storage: &Path) -> Result<Self> {
-        Self::capture_core(root, Some(storage), true, None).await
+        Self::capture_core(root, Some(storage), true, None, None).await
     }
+    #[cfg(test)]
     pub async fn capture_stored_with_base(
         root: &Path,
         storage: &Path,
         base: Option<&Self>,
     ) -> Result<Self> {
-        Self::capture_core(root, Some(storage), true, base).await
+        Self::capture_core(root, Some(storage), true, base, None).await
+    }
+    pub async fn capture_stored_with_base_cancelable(
+        root: &Path,
+        storage: &Path,
+        base: Option<&Self>,
+        cancel: Option<Arc<AtomicBool>>,
+    ) -> Result<Self> {
+        Self::capture_core(root, Some(storage), true, base, cancel).await
     }
     pub async fn capture_ephemeral_stored(root: &Path, storage: &Path) -> Result<Self> {
-        Self::capture_core(root, Some(storage), false, None).await
+        Self::capture_core(root, Some(storage), false, None, None).await
     }
     #[cfg(test)]
     pub async fn capture(root: &Path) -> Result<Self> {
-        Self::capture_core(root, None, false, None).await
+        Self::capture_core(root, None, false, None, None).await
     }
     async fn capture_core(
         root: &Path,
         storage: Option<&Path>,
         persist_manifest: bool,
         base_for_delta: Option<&Self>,
+        external_cancel: Option<Arc<AtomicBool>>,
     ) -> Result<Self> {
+        enum CapturedEntry {
+            Missing,
+            Truncated,
+            File {
+                mode: u32,
+                bytes: Contents,
+                inserted: bool,
+                cache_hit: bool,
+            },
+        }
+        let policy = crate::timeouts::current();
         let capture_started = std::time::Instant::now();
-        let captured = tokio::time::timeout(Duration::from_secs(12), async {
+        let total_cap = policy.snapshot_max;
+        let captured: Result<(Self, usize, usize, usize)> = async {
             // Git keeps its tracked/ignored-file semantics. Ordinary directories
             // use a symlink-free inventory. Both retain every readable file.
             let excluded = storage.and_then(Path::parent);
@@ -1774,8 +2044,19 @@ impl Snapshot {
                 !excluded.is_some_and(|state| canonical_root.starts_with(state)),
                 "项目目录位于 Server 状态目录内，无法安全采集文件快照"
             );
-            let (paths, inventory_truncated) = inventory_with(root, excluded).await?;
-            let scanned_files = paths.len();
+            let (raw_paths, inventory_truncated) = inventory_cancelable(
+                root,
+                excluded,
+                policy.snapshot_inventory.min(total_cap),
+                external_cancel.as_ref(),
+            )
+            .await?;
+            let mut seen = std::collections::HashSet::with_capacity(raw_paths.len());
+            let unique_paths: Vec<String> = raw_paths
+                .into_iter()
+                .filter(|p| seen.insert(p.clone()))
+                .collect();
+            let scanned_files = unique_paths.len();
             let root_metadata = std::fs::metadata(root)?;
             let mut snapshot = Self {
                 at: now(),
@@ -1788,90 +2069,163 @@ impl Snapshot {
                 truncated: inventory_truncated,
                 unavailable: None,
             };
-            let mut checked_dirs: std::collections::HashMap<PathBuf, bool> =
-                std::collections::HashMap::new();
+
+            let remaining_cap = total_cap.saturating_sub(capture_started.elapsed());
+            if remaining_cap.is_zero() {
+                bail!("读取任务变更基线超时");
+            }
+            let root_owned = root.to_owned();
+            let canonical_owned = canonical_root.clone();
+            let storage_owned = storage.map(Path::to_owned);
+            let paths_arc = Arc::new(unique_paths);
+            let worker_paths = Arc::clone(&paths_arc);
+
+            let entries = run_parallel_scan(
+                scanned_files,
+                ParallelScanConfig {
+                    workers: policy.snapshot_workers,
+                    stall_timeout: policy.snapshot_stall,
+                    total_cap: remaining_cap,
+                    external_cancel: external_cancel.clone(),
+                    label: "capture_core",
+                    timeout_message: "读取任务变更基线超时",
+                    stall_message: "读取任务变更基线停滞超时",
+                },
+                move |idx, checked_dirs, cancel, on_progress| {
+                    let path = worker_paths[idx].as_str();
+                    let target = root_owned.join(path);
+                    let metadata = match target.symlink_metadata() {
+                        Ok(metadata) => metadata,
+                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                            return Ok(CapturedEntry::Missing);
+                        }
+                        Err(error) => return Err(error.into()),
+                    };
+                    if metadata.file_type().is_symlink() {
+                        return Ok(CapturedEntry::Truncated);
+                    }
+                    if !verify_contained_regular_parent(
+                        &root_owned,
+                        &canonical_owned,
+                        path,
+                        checked_dirs,
+                    )? {
+                        return Ok(CapturedEntry::Missing);
+                    }
+                    if !metadata.is_file() {
+                        return Ok(CapturedEntry::Truncated);
+                    }
+                    // Authoritative Undo baselines always verify actual content bytes
+                    // (never trusting mtime/size alone against same-size in-place edits).
+                    let file = match open_regular_nofollow(&target) {
+                        Ok(f) => f,
+                        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                            return Ok(CapturedEntry::Missing);
+                        }
+                        Err(err) if is_symlink_open_error(&err) => {
+                            return Ok(CapturedEntry::Truncated);
+                        }
+                        Err(err) => return Err(err.into()),
+                    };
+                    let fmeta = file.metadata()?;
+                    if !fmeta.is_file() {
+                        return Ok(CapturedEntry::Truncated);
+                    }
+                    let (bytes, inserted, cache_hit) = if let Some(storage_dir) = &storage_owned {
+                        let (object, inserted) =
+                            snapshot_storage::save_std_file_batched_cancelable(
+                                storage_dir,
+                                file,
+                                cancel,
+                                &on_progress,
+                            )?;
+                        (Contents::Object(object), inserted, !inserted)
+                    } else {
+                        let raw = read_std_file_cancelable(file, cancel, on_progress)?;
+                        (Contents::Legacy(raw), false, false)
+                    };
+                    Ok(CapturedEntry::File {
+                        mode: fmeta.mode(),
+                        bytes,
+                        inserted,
+                        cache_hit,
+                    })
+                },
+            )
+            .await?;
+
             let mut cache_hits = 0usize;
             let mut new_objects = 0usize;
             let mut any_dir_sync_needed = false;
-
-            for path in &paths {
-                let path = path.as_str();
-                if snapshot.files.contains_key(path) {
-                    continue;
-                }
-                let target = root.join(path);
-                let metadata = match target.symlink_metadata() {
-                    Ok(metadata) => metadata,
-                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                        snapshot.files.insert(path.into(), None);
-                        continue;
+            for (path, entry) in paths_arc.iter().zip(entries) {
+                match entry {
+                    CapturedEntry::Missing => {
+                        snapshot.files.insert(path.clone(), None);
                     }
-                    Err(error) => return Err(error.into()),
-                };
-                if metadata.file_type().is_symlink() {
-                    snapshot.truncated = true;
-                    continue;
-                }
-                if !verify_contained_regular_parent(root, &canonical_root, path, &mut checked_dirs)?
-                {
-                    snapshot.files.insert(path.into(), None);
-                    continue;
-                }
-                if !metadata.is_file() {
-                    snapshot.truncated = true;
-                    continue;
-                }
-
-                // Authoritative Undo baselines always verify actual content bytes
-                // (never trusting mtime/size alone against same-size in-place edits).
-                let Some(file) =
-                    if_present(tokio::fs::File::open(&target).await.map_err(Into::into))?
-                else {
-                    snapshot.files.insert(path.into(), None);
-                    continue;
-                };
-                let bytes = if let Some(storage_dir) = storage {
-                    let (object, inserted) =
-                        snapshot_storage::save_seekable_file_batched(storage_dir, file).await?;
-                    if inserted {
-                        new_objects += 1;
-                        any_dir_sync_needed = true;
-                    } else {
-                        cache_hits += 1;
+                    CapturedEntry::Truncated => {
+                        snapshot.truncated = true;
                     }
-                    Contents::Object(object)
-                } else {
-                    Contents::Legacy(read_chunks(file).await?)
-                };
-                snapshot.modes.insert(path.into(), metadata.mode());
-                snapshot.files.insert(path.into(), Some(bytes));
+                    CapturedEntry::File {
+                        mode,
+                        bytes,
+                        inserted,
+                        cache_hit,
+                    } => {
+                        if inserted {
+                            new_objects += 1;
+                            any_dir_sync_needed = true;
+                        }
+                        if cache_hit {
+                            cache_hits += 1;
+                        }
+                        snapshot.modes.insert(path.clone(), mode);
+                        snapshot.files.insert(path.clone(), Some(bytes));
+                    }
+                }
+            }
+
+            if external_cancel
+                .as_ref()
+                .is_some_and(|c| c.load(Ordering::Acquire))
+            {
+                return Err(SnapshotCancelled.into());
             }
             let root_metadata = std::fs::metadata(root)?;
             if snapshot.root_identity != Some((root_metadata.dev(), root_metadata.ino())) {
                 bail!("项目目录在采集时已改变，请核对工作区");
             }
-            if let Some(storage_dir) = storage
-                && any_dir_sync_needed
-            {
-                let dir_owned = storage_dir.to_owned();
-                tokio::task::spawn_blocking(move || snapshot_storage::sync_dir(&dir_owned))
-                    .await
-                    .context("同步快照目录失败")??;
-            }
-            let persisted = if persist_manifest {
-                let base_clone = base_for_delta.cloned();
-                tokio::task::spawn_blocking(move || snapshot.persist_with_base(base_clone.as_ref()))
+            let finalize_budget = total_cap
+                .saturating_sub(capture_started.elapsed())
+                .max(Duration::from_secs(2));
+            let persisted = tokio::time::timeout(finalize_budget, async {
+                if let Some(storage_dir) = storage
+                    && any_dir_sync_needed
+                {
+                    let dir_owned = storage_dir.to_owned();
+                    tokio::task::spawn_blocking(move || snapshot_storage::sync_dir(&dir_owned))
+                        .await
+                        .context("同步快照目录失败")??;
+                }
+                let out = if persist_manifest {
+                    let base_clone = base_for_delta.cloned();
+                    tokio::task::spawn_blocking(move || {
+                        snapshot.persist_with_base(base_clone.as_ref())
+                    })
                     .await
                     .context("保存快照对象失败")??
-            } else {
-                snapshot
-            };
-            Ok::<_, anyhow::Error>((persisted, scanned_files, cache_hits, new_objects))
-        })
+                } else {
+                    snapshot
+                };
+                Ok::<_, anyhow::Error>(out)
+            })
+            .await
+            .map_err(|_| anyhow::anyhow!("读取任务变更基线超时"))??;
+            Ok((persisted, scanned_files, cache_hits, new_objects))
+        }
         .await;
         let elapsed_ms = capture_started.elapsed().as_millis() as u64;
         match captured {
-            Ok(Ok((snapshot, scanned_files, cache_hits, new_objects))) => {
+            Ok((snapshot, scanned_files, cache_hits, new_objects)) => {
                 if elapsed_ms >= 1_000 {
                     tracing::warn!(
                         target: "continue_server::snapshot",
@@ -1879,33 +2233,36 @@ impl Snapshot {
                         scanned_files = scanned_files,
                         cache_hits = cache_hits,
                         new_objects = new_objects,
+                        workers = policy.snapshot_workers,
                         stored = storage.is_some(),
                         "slow workspace snapshot capture"
                     );
                 }
                 Ok(snapshot)
             }
-            Ok(Err(err)) => {
-                tracing::error!(
-                    target: "continue_server::snapshot",
-                    duration_ms = elapsed_ms,
-                    stored = storage.is_some(),
-                    "workspace snapshot capture failed: {err:#}"
-                );
+            Err(err) => {
+                if !err.is::<SnapshotCancelled>() {
+                    tracing::error!(
+                        target: "continue_server::snapshot",
+                        duration_ms = elapsed_ms,
+                        workers = policy.snapshot_workers,
+                        stall_ms = policy.snapshot_stall.as_millis() as u64,
+                        max_ms = total_cap.as_millis() as u64,
+                        stored = storage.is_some(),
+                        "workspace snapshot capture failed: {err:#}"
+                    );
+                }
                 Err(err)
-            }
-            Err(_) => {
-                tracing::error!(
-                    target: "continue_server::snapshot",
-                    duration_ms = elapsed_ms,
-                    stored = storage.is_some(),
-                    "workspace snapshot capture timed out after 12s"
-                );
-                bail!("读取任务变更基线超时")
             }
         }
     }
     pub async fn summary(&self, root: &Path) -> Result<ChangeSummary> {
+        enum ScannedLive {
+            NotInCurrent,
+            PresentMissing,
+            Truncated,
+            File(StreamedFileSummary),
+        }
         if self.manifest.is_none() && self.delta_manifest.is_none() && self.unavailable.is_some() {
             return Ok(self.empty_summary());
         }
@@ -1928,9 +2285,17 @@ impl Snapshot {
         {
             bail!("项目目录已改变，无法确认本轮变更");
         }
+        let policy = crate::timeouts::current();
         let summary_started = std::time::Instant::now();
-        let outcome = tokio::time::timeout(Duration::from_secs(12), async {
-            let (current_list, mut current_truncated) = inventory_with(root, excluded).await?;
+        let sync_cap = policy.snapshot_sync_max;
+        let outcome: Result<ChangeSummary> = async {
+            let (current_list, mut current_truncated) = inventory_cancelable(
+                root,
+                excluded,
+                policy.snapshot_inventory.min(sync_cap),
+                None,
+            )
+            .await?;
             let current_set: std::collections::BTreeSet<String> =
                 current_list.into_iter().collect();
             let mut all_paths: Vec<String> = before
@@ -1942,195 +2307,247 @@ impl Snapshot {
             all_paths.sort();
             all_paths.dedup();
 
-            let mut result = before.empty_summary();
-            let mut rev_digests: Vec<String> = Vec::new();
-            let mut checked_dirs: std::collections::HashMap<PathBuf, bool> =
-                std::collections::HashMap::new();
-
-            for path in all_paths {
-                let old = before.files.get(&path).and_then(Option::as_ref);
-                let mut live_summary: Option<StreamedFileSummary> = None;
-                let mut present_in_current = false;
-                if current_set.contains(&path) {
-                    let target = root.join(&path);
+            // Pass 1: bounded parallel hash/size/line scan over live workspace files.
+            let remaining_cap = sync_cap.saturating_sub(summary_started.elapsed());
+            if remaining_cap.is_zero() {
+                bail!("读取任务变更摘要超时");
+            }
+            let current_flags: Vec<bool> =
+                all_paths.iter().map(|p| current_set.contains(p)).collect();
+            let paths_arc = Arc::new(all_paths);
+            let flags_arc = Arc::new(current_flags);
+            let root_owned = root.to_owned();
+            let canonical_owned = canonical_root.clone();
+            let w_paths = Arc::clone(&paths_arc);
+            let w_flags = Arc::clone(&flags_arc);
+            let scanned = run_parallel_scan(
+                paths_arc.len(),
+                ParallelScanConfig {
+                    workers: policy.snapshot_workers,
+                    stall_timeout: policy.snapshot_stall,
+                    total_cap: remaining_cap,
+                    external_cancel: None,
+                    label: "summary_pass1",
+                    timeout_message: "读取任务变更摘要超时",
+                    stall_message: "读取任务变更摘要停滞超时",
+                },
+                move |idx, checked_dirs, cancel, on_progress| {
+                    if !w_flags[idx] {
+                        return Ok(ScannedLive::NotInCurrent);
+                    }
+                    let path = w_paths[idx].as_str();
+                    let target = root_owned.join(path);
                     match target.symlink_metadata() {
                         Ok(meta) => {
                             if meta.file_type().is_symlink() || !meta.is_file() {
-                                current_truncated = true;
-                                continue;
+                                return Ok(ScannedLive::Truncated);
                             }
                             if verify_contained_regular_parent(
-                                root,
-                                &canonical_root,
-                                &path,
-                                &mut checked_dirs,
+                                &root_owned,
+                                &canonical_owned,
+                                path,
+                                checked_dirs,
                             )? {
-                                if let Some(file) = if_present(
-                                    tokio::fs::File::open(&target).await.map_err(Into::into),
-                                )? {
-                                    present_in_current = true;
-                                    // Pass 1 streams hash/size/line count with zero line-hash
-                                    // buffering so unchanged and newly added files stay O(1) RAM.
-                                    live_summary =
-                                        Some(stream_disk_file_summary(file, false).await?);
-                                } else {
-                                    present_in_current = true;
+                                match open_regular_nofollow(&target) {
+                                    Ok(file) => {
+                                        if !file.metadata()?.is_file() {
+                                            return Ok(ScannedLive::Truncated);
+                                        }
+                                        let sum =
+                                            stream_std_file_summary(file, cancel, on_progress)?;
+                                        Ok(ScannedLive::File(sum))
+                                    }
+                                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                                        Ok(ScannedLive::PresentMissing)
+                                    }
+                                    Err(err) if is_symlink_open_error(&err) => {
+                                        Ok(ScannedLive::Truncated)
+                                    }
+                                    Err(err) => Err(err.into()),
                                 }
                             } else {
-                                present_in_current = true;
+                                Ok(ScannedLive::PresentMissing)
                             }
                         }
                         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                            present_in_current = true;
+                            Ok(ScannedLive::PresentMissing)
                         }
-                        Err(err) => return Err(err.into()),
+                        Err(err) => Err(err.into()),
                     }
-                }
+                },
+            )
+            .await?;
 
-                match (old, live_summary.as_ref()) {
-                    (None, None) => continue,
-                    (Some(old_contents), Some(new_sum))
-                        if old_contents.len() as u64 == new_sum.size
-                            && old_contents.digest() == new_sum.sha256 =>
-                    {
-                        continue;
-                    }
-                    (Some(_), None) if !present_in_current && current_truncated => {
-                        result.truncated = true;
-                        continue;
-                    }
-                    (None, Some(_)) if !before.files.contains_key(&path) && before.truncated => {
-                        result.truncated = true;
-                        continue;
-                    }
-                    (Some(old_contents), Some(new_sum)) => {
-                        let (added, removed, old_sha) = if new_sum.is_binary {
-                            (None, None, old_contents.digest())
-                        } else {
+            let pass2_remaining = sync_cap
+                .saturating_sub(summary_started.elapsed())
+                .max(Duration::from_secs(2));
+            tokio::time::timeout(pass2_remaining, async {
+                let mut result = before.empty_summary();
+                let mut rev_digests: Vec<String> = Vec::new();
+
+                for (path, scan) in paths_arc.iter().zip(scanned) {
+                    let path = path.clone();
+                    let old = before.files.get(&path).and_then(Option::as_ref);
+                    let (live_summary, present_in_current) = match scan {
+                        ScannedLive::NotInCurrent => (None, false),
+                        ScannedLive::PresentMissing => (None, true),
+                        ScannedLive::Truncated => {
+                            current_truncated = true;
+                            continue;
+                        }
+                        ScannedLive::File(sum) => (Some(sum), true),
+                    };
+
+                    match (old, live_summary.as_ref()) {
+                        (None, None) => continue,
+                        (Some(old_contents), Some(new_sum))
+                            if old_contents.len() as u64 == new_sum.size
+                                && old_contents.digest() == new_sum.sha256 =>
+                        {
+                            continue;
+                        }
+                        (Some(_), None) if !present_in_current && current_truncated => {
+                            result.truncated = true;
+                            continue;
+                        }
+                        (None, Some(_))
+                            if !before.files.contains_key(&path) && before.truncated =>
+                        {
+                            result.truncated = true;
+                            continue;
+                        }
+                        (Some(old_contents), Some(new_sum)) => {
+                            let (added, removed, old_sha) = if new_sum.is_binary {
+                                (None, None, old_contents.digest())
+                            } else {
+                                let old_clone = old_contents.clone();
+                                let old_sum = tokio::task::spawn_blocking(move || {
+                                    stream_contents_summary(&old_clone, true)
+                                })
+                                .await??;
+                                if old_sum.is_binary {
+                                    (None, None, old_sum.sha256)
+                                } else {
+                                    let target = root.join(&path);
+                                    let new_with_lines = if let Some(file) = if_present(
+                                        tokio::fs::File::open(&target).await.map_err(Into::into),
+                                    )? {
+                                        stream_disk_file_summary(file, true).await?
+                                    } else {
+                                        stream_disk_file_summary(
+                                            tokio::fs::File::open(&target).await?,
+                                            true,
+                                        )
+                                        .await?
+                                    };
+                                    let (a, r) = if let Some(exact) =
+                                        try_exact_pair_line_stats(&old_sum, &new_with_lines)
+                                    {
+                                        exact
+                                    } else {
+                                        match git_numstat_contents_and_file(old_contents, &target)
+                                            .await
+                                        {
+                                            Ok(stats) => stats,
+                                            Err(_) => compute_line_stats(
+                                                Some(&old_sum),
+                                                Some(&new_with_lines),
+                                            ),
+                                        }
+                                    };
+                                    (a, r, old_sum.sha256)
+                                }
+                            };
+                            match (added, removed) {
+                                (Some(a), Some(r)) => {
+                                    result.added = result.added.saturating_add(a);
+                                    result.removed = result.removed.saturating_add(r);
+                                }
+                                _ => result.binary_files = result.binary_files.saturating_add(1),
+                            }
+                            rev_digests.push(format!("{}:{}", old_sha, new_sum.sha256));
+                            result.entries.push(TaskChange {
+                                path,
+                                status: "M".into(),
+                                added,
+                                removed,
+                                // Live workspace entries compare against mutable disk state and
+                                // must never advertise an immutable diff cache key.
+                                diff_key: None,
+                            });
+                        }
+                        (None, Some(new_sum)) => {
+                            let (added, removed) = compute_line_stats(None, Some(new_sum));
+                            match (added, removed) {
+                                (Some(a), Some(r)) => {
+                                    result.added = result.added.saturating_add(a);
+                                    result.removed = result.removed.saturating_add(r);
+                                }
+                                _ => result.binary_files = result.binary_files.saturating_add(1),
+                            }
+                            rev_digests.push(format!(":{}", new_sum.sha256));
+                            result.entries.push(TaskChange {
+                                path,
+                                status: "A".into(),
+                                added,
+                                removed,
+                                diff_key: None,
+                            });
+                        }
+                        (Some(old_contents), None) => {
                             let old_clone = old_contents.clone();
                             let old_sum = tokio::task::spawn_blocking(move || {
-                                stream_contents_summary(&old_clone, true)
+                                stream_contents_summary(&old_clone, false)
                             })
                             .await??;
-                            if old_sum.is_binary {
-                                (None, None, old_sum.sha256)
-                            } else {
-                                let target = root.join(&path);
-                                let new_with_lines = if let Some(file) = if_present(
-                                    tokio::fs::File::open(&target).await.map_err(Into::into),
-                                )? {
-                                    stream_disk_file_summary(file, true).await?
-                                } else {
-                                    stream_disk_file_summary(
-                                        tokio::fs::File::open(&target).await?,
-                                        true,
-                                    )
-                                    .await?
-                                };
-                                let (a, r) = if let Some(exact) =
-                                    try_exact_pair_line_stats(&old_sum, &new_with_lines)
-                                {
-                                    exact
-                                } else {
-                                    match git_numstat_contents_and_file(old_contents, &target).await
-                                    {
-                                        Ok(stats) => stats,
-                                        Err(_) => compute_line_stats(
-                                            Some(&old_sum),
-                                            Some(&new_with_lines),
-                                        ),
-                                    }
-                                };
-                                (a, r, old_sum.sha256)
+                            let (added, removed) = compute_line_stats(Some(&old_sum), None);
+                            match (added, removed) {
+                                (Some(a), Some(r)) => {
+                                    result.added = result.added.saturating_add(a);
+                                    result.removed = result.removed.saturating_add(r);
+                                }
+                                _ => result.binary_files = result.binary_files.saturating_add(1),
                             }
-                        };
-                        match (added, removed) {
-                            (Some(a), Some(r)) => {
-                                result.added = result.added.saturating_add(a);
-                                result.removed = result.removed.saturating_add(r);
-                            }
-                            _ => result.binary_files = result.binary_files.saturating_add(1),
+                            rev_digests.push(format!("{}:", old_sum.sha256));
+                            result.entries.push(TaskChange {
+                                path,
+                                status: "D".into(),
+                                added,
+                                removed,
+                                diff_key: None,
+                            });
                         }
-                        rev_digests.push(format!("{}:{}", old_sha, new_sum.sha256));
-                        result.entries.push(TaskChange {
-                            path,
-                            status: "M".into(),
-                            added,
-                            removed,
-                            // Live workspace entries compare against mutable disk state and
-                            // must never advertise an immutable diff cache key.
-                            diff_key: None,
-                        });
-                    }
-                    (None, Some(new_sum)) => {
-                        let (added, removed) = compute_line_stats(None, Some(new_sum));
-                        match (added, removed) {
-                            (Some(a), Some(r)) => {
-                                result.added = result.added.saturating_add(a);
-                                result.removed = result.removed.saturating_add(r);
-                            }
-                            _ => result.binary_files = result.binary_files.saturating_add(1),
-                        }
-                        rev_digests.push(format!(":{}", new_sum.sha256));
-                        result.entries.push(TaskChange {
-                            path,
-                            status: "A".into(),
-                            added,
-                            removed,
-                            diff_key: None,
-                        });
-                    }
-                    (Some(old_contents), None) => {
-                        let old_clone = old_contents.clone();
-                        let old_sum = tokio::task::spawn_blocking(move || {
-                            stream_contents_summary(&old_clone, false)
-                        })
-                        .await??;
-                        let (added, removed) = compute_line_stats(Some(&old_sum), None);
-                        match (added, removed) {
-                            (Some(a), Some(r)) => {
-                                result.added = result.added.saturating_add(a);
-                                result.removed = result.removed.saturating_add(r);
-                            }
-                            _ => result.binary_files = result.binary_files.saturating_add(1),
-                        }
-                        rev_digests.push(format!("{}:", old_sum.sha256));
-                        result.entries.push(TaskChange {
-                            path,
-                            status: "D".into(),
-                            added,
-                            removed,
-                            diff_key: None,
-                        });
                     }
                 }
-            }
-            let after_meta = std::fs::metadata(root)?;
-            if before.root_identity.is_some()
-                && before.root_identity != Some((after_meta.dev(), after_meta.ino()))
-            {
-                bail!("项目目录在采集时已改变，请核对工作区");
-            }
-            result.truncated |= current_truncated;
-            result.rev = Some(compute_summary_rev_with_digests(&result, &rev_digests));
-            Ok::<_, anyhow::Error>(result)
-        })
+                let after_meta = std::fs::metadata(root)?;
+                if before.root_identity.is_some()
+                    && before.root_identity != Some((after_meta.dev(), after_meta.ino()))
+                {
+                    bail!("项目目录在采集时已改变，请核对工作区");
+                }
+                result.truncated |= current_truncated;
+                result.rev = Some(compute_summary_rev_with_digests(&result, &rev_digests));
+                Ok::<_, anyhow::Error>(result)
+            })
+            .await
+            .map_err(|_| anyhow::anyhow!("读取任务变更摘要超时"))?
+        }
         .await;
         match outcome {
-            Ok(Ok(summary)) => {
+            Ok(summary) => {
                 let elapsed_ms = summary_started.elapsed().as_millis() as u64;
                 if elapsed_ms >= 1_000 {
                     tracing::warn!(
                         target: "continue_server::snapshot",
                         duration_ms = elapsed_ms,
                         changed_files = summary.entries.len(),
+                        workers = policy.snapshot_workers,
                         "slow read-only streaming change summary"
                     );
                 }
                 Ok(summary)
             }
-            Ok(Err(err)) => Err(err),
-            Err(_) => bail!("读取任务变更摘要超时"),
+            Err(err) => Err(err),
         }
     }
     async fn compare_loaded(&self, current: &Self) -> Result<ChangeSummary> {
@@ -2880,7 +3297,7 @@ async fn no_index_with_mode(
         .kill_on_drop(true)
         .spawn()?;
     let stdout = child.stdout.take().context("git stdout missing")?;
-    let mut bytes = tokio::time::timeout(Duration::from_secs(10), async {
+    let mut bytes = tokio::time::timeout(crate::timeouts::current().snapshot_inventory, async {
         if stats {
             read_chunks(stdout).await
         } else {
@@ -4231,5 +4648,147 @@ mod tests {
                 "{name} frozen summary vs patch -"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn parallel_capture_and_summary_are_deterministic_with_large_file_cache_hits() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = tempfile::tempdir().unwrap();
+        let storage = snapshot_storage::prepare(&state.path().join("objects")).unwrap();
+        let repo = dir.path();
+
+        for i in 0..32usize {
+            let subdir = repo.join(format!("pkg_{:02}/nested", i % 4));
+            std::fs::create_dir_all(&subdir).unwrap();
+            let path = subdir.join(format!("file_{i:02}.txt"));
+            let body = if i == 0 {
+                // Exceeds LARGE_FILE_CACHE_THRESHOLD (256 KiB) to exercise read-only hash cache hits.
+                "cached-large-line\n".repeat(20_000)
+            } else {
+                format!("line-a-{i}\nline-b-{i}\n")
+            };
+            std::fs::write(&path, body).unwrap();
+        }
+        let first = Snapshot::capture_stored(repo, &storage).await.unwrap();
+        let second = Snapshot::capture_stored_with_base(repo, &storage, Some(&first))
+            .await
+            .unwrap();
+        let first_loaded = first.materialized().unwrap();
+        let second_loaded = second.materialized().unwrap();
+        assert_eq!(first_loaded.files.len(), 32);
+        assert!(!first_loaded.truncated);
+        assert!(
+            first_loaded.files == second_loaded.files,
+            "parallel capture must produce identical file contents"
+        );
+        assert_eq!(first_loaded.modes, second_loaded.modes);
+
+        std::fs::write(repo.join("pkg_01/nested/file_01.txt"), "changed\n").unwrap();
+        std::fs::remove_file(repo.join("pkg_02/nested/file_02.txt")).unwrap();
+        std::fs::write(repo.join("pkg_03/nested/added.txt"), "new-line\n").unwrap();
+
+        let summary = second.summary(repo).await.unwrap();
+        assert!(!summary.truncated);
+        let paths: Vec<(&str, &str)> = summary
+            .entries
+            .iter()
+            .map(|e| (e.path.as_str(), e.status.as_str()))
+            .collect();
+        assert_eq!(
+            paths,
+            vec![
+                ("pkg_01/nested/file_01.txt", "M"),
+                ("pkg_02/nested/file_02.txt", "D"),
+                ("pkg_03/nested/added.txt", "A"),
+            ]
+        );
+
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(
+                repo.join("pkg_00/nested/file_00.txt"),
+                repo.join("link.txt"),
+            )
+            .unwrap();
+            let with_symlink = Snapshot::capture_stored(repo, &storage)
+                .await
+                .unwrap()
+                .materialized()
+                .unwrap();
+            assert!(with_symlink.truncated);
+            assert!(!with_symlink.files.contains_key("link.txt"));
+        }
+    }
+
+    #[tokio::test]
+    async fn parallel_scan_detects_stall_and_completes_when_progress_continues() {
+        // Continuous progress across items longer than stall_timeout must succeed.
+        let ok = run_parallel_scan(
+            6,
+            ParallelScanConfig {
+                workers: 2,
+                stall_timeout: Duration::from_millis(120),
+                total_cap: Duration::from_secs(3),
+                external_cancel: None,
+                label: "test_progress",
+                timeout_message: "total cap exceeded",
+                stall_message: "stalled without progress",
+            },
+            |idx, _dirs, _cancel, on_progress| {
+                std::thread::sleep(Duration::from_millis(55));
+                on_progress();
+                Ok(idx * 10)
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(ok, vec![0, 10, 20, 30, 40, 50]);
+
+        // A worker that stalls without heartbeat past stall_timeout must fail with stall_message.
+        let err = run_parallel_scan(
+            2,
+            ParallelScanConfig {
+                workers: 2,
+                stall_timeout: Duration::from_millis(100),
+                total_cap: Duration::from_secs(5),
+                external_cancel: None,
+                label: "test_stall",
+                timeout_message: "total cap exceeded",
+                stall_message: "stalled without progress",
+            },
+            |_idx, _dirs, cancel, _on_progress| {
+                let deadline = std::time::Instant::now() + Duration::from_secs(2);
+                while !cancel.load(Ordering::Acquire) && std::time::Instant::now() < deadline {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Ok(())
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("stalled without progress"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn cancelable_snapshot_capture_aborts_immediately_on_external_cancel() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = tempfile::tempdir().unwrap();
+        let storage = snapshot_storage::prepare(&state.path().join("objects")).unwrap();
+        for i in 0..8usize {
+            std::fs::write(dir.path().join(format!("f_{i}.txt")), "hello\n").unwrap();
+        }
+        let cancel = Arc::new(AtomicBool::new(true));
+        let err =
+            Snapshot::capture_stored_with_base_cancelable(dir.path(), &storage, None, Some(cancel))
+                .await
+                .err()
+                .expect("pre-cancelled snapshot should fail");
+        assert!(
+            err.chain().any(|cause| cause.is::<SnapshotCancelled>()),
+            "expected SnapshotCancelled in error chain, got: {err:#}"
+        );
     }
 }

@@ -1,10 +1,7 @@
 //! Standalone `continue-log` E2E: verifies bounded rotation, secret redaction,
 //! bootstrap error persistence, and real child-process stderr ring capture through
 //! the public `continue_log` API.
-use continue_log::{
-    DEFAULT_STDERR_RING_BYTES, LogConfig, RotatingWriter, clip_utf8, redact_secrets,
-    write_bootstrap_error,
-};
+use continue_log::{LogConfig, RotatingWriter, clip_utf8, redact_secrets, write_bootstrap_error};
 use std::fs;
 use tracing_core::Level;
 
@@ -72,7 +69,7 @@ async fn stderr_tail_captures_bounded_redacted_child_output() {
         .spawn()
         .unwrap();
     let stderr = child.stderr.take().unwrap();
-    let tail = continue_log::StderrTail::spawn(stderr, DEFAULT_STDERR_RING_BYTES);
+    let tail = continue_log::StderrTail::spawn(stderr, continue_log::DEFAULT_STDERR_RING_BYTES);
     let status = child.wait().await.unwrap();
     assert!(status.success());
     // Allow reader task to observe EOF.

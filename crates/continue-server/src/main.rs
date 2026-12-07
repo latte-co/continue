@@ -24,6 +24,7 @@ mod sources;
 mod store;
 mod task_changes;
 mod terminal;
+mod timeouts;
 mod upgrade;
 use anyhow::{Context, Result, bail};
 use continue_protocol::{AgentInfo, MAX_FRAME, Request, Response, VERSION};
@@ -1265,6 +1266,7 @@ async fn execute_decoded_request(
     service: &Service,
     ready: &std::sync::atomic::AtomicBool,
     hello_anchor_slot: &HelloAnchorSlot,
+    conn_timeout_policy: &Mutex<continue_protocol::TimeoutPolicy>,
     claims: &Mutex<upgrade::ConnectionClaims>,
     decoded: std::result::Result<Request, serde_json::Error>,
     provider_err: Option<anyhow::Error>,
@@ -1313,11 +1315,20 @@ async fn execute_decoded_request(
         }
     } else {
         match decoded {
-            Ok(Request::Hello { version }) => {
+            Ok(Request::Hello {
+                version,
+                timeout_profile,
+            }) => {
                 if version == VERSION {
                     ready.store(true, std::sync::atomic::Ordering::SeqCst);
                     if let Ok(mut anchor) = hello_anchor_slot.lock() {
                         *anchor = Some((tokio::time::Instant::now(), std::time::SystemTime::now()));
+                    }
+                    if let Some(profile) = timeout_profile {
+                        let resolved = timeouts::adopt_client_profile(profile);
+                        if let Ok(mut guard) = conn_timeout_policy.lock() {
+                            *guard = resolved;
+                        }
                     }
                     let discovered_agents = service.agents_list().await;
                     Response::Hello {
@@ -1421,20 +1432,28 @@ async fn execute_decoded_request(
             }
             Ok(request) if ready.load(std::sync::atomic::Ordering::SeqCst) => {
                 let hello_anchor = hello_anchor_slot.lock().ok().and_then(|g| *g);
+                let active_policy = conn_timeout_policy
+                    .lock()
+                    .ok()
+                    .map(|g| *g)
+                    .unwrap_or_else(timeouts::daemon_policy);
                 let result = match admission {
                     Ok(admission) => {
-                        dispatch_reserved_at(
-                            service,
-                            request,
-                            claims,
-                            admission,
-                            DispatchFrameContext {
-                                allow_queue: false,
-                                received_at,
-                                hello_anchor,
-                                send_start_deadline: None,
-                                caller_liveness,
-                            },
+                        timeouts::scope(
+                            active_policy,
+                            dispatch_reserved_at(
+                                service,
+                                request,
+                                claims,
+                                admission,
+                                DispatchFrameContext {
+                                    allow_queue: false,
+                                    received_at,
+                                    hello_anchor,
+                                    send_start_deadline: None,
+                                    caller_liveness,
+                                },
+                            ),
                         )
                         .await
                     }
@@ -1546,6 +1565,7 @@ async fn connection_tracked(
     let mut lines = FramedRead::new(reader, LinesCodec::new_with_max_length(MAX_FRAME));
     let ready = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let hello_anchor: Arc<HelloAnchorSlot> = Arc::new(Mutex::new(None));
+    let conn_timeout_policy = Arc::new(Mutex::new(timeouts::daemon_policy()));
     let claims = Arc::new(Mutex::new(upgrade::ConnectionClaims::default()));
     let conn_providers: Arc<Mutex<HashMap<String, continue_protocol::TurnProvider>>> =
         Arc::default();
@@ -1599,6 +1619,7 @@ async fn connection_tracked(
     let seq_service = service.clone();
     let seq_ready = Arc::clone(&ready);
     let seq_anchor = Arc::clone(&hello_anchor);
+    let seq_timeout_policy = Arc::clone(&conn_timeout_policy);
     let seq_claims = Arc::clone(&claims);
     let seq_providers = Arc::clone(&conn_providers);
     let seq_out = out_tx.clone();
@@ -1656,6 +1677,7 @@ async fn connection_tracked(
                 &seq_service,
                 &seq_ready,
                 &seq_anchor,
+                &seq_timeout_policy,
                 &seq_claims,
                 decoded,
                 provider_err,
@@ -1865,6 +1887,7 @@ async fn connection_tracked(
                     let svc = service.clone();
                     let ready_ref = Arc::clone(&ready);
                     let anchor_ref = Arc::clone(&hello_anchor);
+                    let timeout_ref = Arc::clone(&conn_timeout_policy);
                     let claims_ref = Arc::clone(&claims);
                     let liveness_ref = caller_liveness.clone();
                     let sub_ref = sub_handle.clone();
@@ -1877,6 +1900,7 @@ async fn connection_tracked(
                             &svc,
                             &ready_ref,
                             &anchor_ref,
+                            &timeout_ref,
                             &claims_ref,
                             decoded,
                             provider_err,
@@ -4532,16 +4556,19 @@ async fn dispatch_admitted(
             Response::Ok
         }
         Request::Cancel { session_id } => {
-            let control = s
+            let (control, snapshot_cancel) = s
                 .runs
                 .lock()
                 .map_err(|_| anyhow::anyhow!("run lock poisoned"))?
                 .get(&session_id)
-                .map(|run| run.control.clone())
+                .map(|run| (run.control.clone(), Arc::clone(&run.snapshot_cancel)))
                 .context("此会话没有运行中的任务")?;
+            // Abort any pre-launch workspace snapshot immediately so Stop never waits
+            // behind slow disk scanning before Control::Interrupt is processed.
+            snapshot_cancel.store(true, std::sync::atomic::Ordering::Release);
             let (reply, receive) = oneshot::channel();
             control.send(Control::Interrupt { reply }).await?;
-            tokio::time::timeout(Duration::from_secs(15), receive)
+            tokio::time::timeout(timeouts::current().server_control, receive)
                 .await??
                 .map_err(anyhow::Error::msg)?;
             Response::Ok
@@ -4940,7 +4967,7 @@ async fn dispatch_admitted(
             offset,
         } => {
             let _permit = image_preview::permit()?;
-            let chunk = tokio::time::timeout(Duration::from_secs(20), async {
+            let chunk = tokio::time::timeout(timeouts::current().server_heavy, async {
                 use continue_protocol::ChangePreviewTarget;
                 match target {
                     ChangePreviewTarget::Turn {
@@ -5318,7 +5345,11 @@ mod send_admission_tests {
             .write_all(
                 format!(
                     "{}\n",
-                    serde_json::to_string(&Request::Hello { version: VERSION }).unwrap()
+                    serde_json::to_string(&Request::Hello {
+                        version: VERSION,
+                        timeout_profile: None
+                    })
+                    .unwrap()
                 )
                 .as_bytes(),
             )
@@ -5589,6 +5620,7 @@ mod send_admission_tests {
                 safe_to_close: Arc::default(),
                 session_open: Arc::default(),
                 last_client_poll: Arc::default(),
+                snapshot_cancel: Arc::default(),
             },
         );
         let config = service
@@ -5764,6 +5796,7 @@ mod send_admission_tests {
                     safe_to_close: Arc::new(std::sync::atomic::AtomicBool::new(true)),
                     session_open: Arc::new(std::sync::atomic::AtomicBool::new(true)),
                     last_client_poll: Arc::default(),
+                    snapshot_cancel: Arc::default(),
                 },
             );
 
@@ -6141,7 +6174,11 @@ mod skill_admission_tests {
         let (mut client_a, server_a) = UnixStream::pair().unwrap();
         let svc_a = service.clone();
         let server_task_a = tokio::spawn(async move { connection(server_a, svc_a).await });
-        let hello = serde_json::to_vec(&Request::Hello { version: VERSION }).unwrap();
+        let hello = serde_json::to_vec(&Request::Hello {
+            version: VERSION,
+            timeout_profile: None,
+        })
+        .unwrap();
         client_a.write_all(&hello).await.unwrap();
         client_a.write_all(b"\n").await.unwrap();
         let notice_req_a = serde_json::to_vec(&Request::DeliverPeerSessionNotice {
@@ -6490,7 +6527,11 @@ mod skill_admission_tests {
             in_flight.clone(),
         ));
 
-        let mut hello = serde_json::to_vec(&Request::Hello { version: VERSION }).unwrap();
+        let mut hello = serde_json::to_vec(&Request::Hello {
+            version: VERSION,
+            timeout_profile: None,
+        })
+        .unwrap();
         hello.push(b'\n');
         client_stream.write_all(&hello).await.unwrap();
         let (client_reader, mut client_writer) = client_stream.into_split();

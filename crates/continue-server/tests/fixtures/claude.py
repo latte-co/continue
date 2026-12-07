@@ -17,7 +17,7 @@ def managed_user_prompt(text: str) -> None:
     managed_record('managed-hook-inputs', {'event': 'UserPromptSubmit', 'prompt': text})
 
 managed_record('claude-invocations', {
-    'kind': 'prediction' if prediction_process else 'probe' if any(a.startswith('--permission-mode=latteWorkPermissionProbe') for a in sys.argv) else 'help' if '--help' in sys.argv else 'version' if '--version' in sys.argv else 'main',
+    'kind': 'prediction' if prediction_process else 'probe' if any(a.startswith('--permission-mode=continuePermissionProbe') for a in sys.argv) else 'help' if '--help' in sys.argv else 'version' if '--version' in sys.argv else 'main',
     'pid': os.getpid(),
 })
 if '--version' in sys.argv:
@@ -26,7 +26,7 @@ if '--help' in sys.argv:
     if os.environ.get('LATTE_FIXTURE_PERMISSION_HELP') in ('hidden', 'unsupported'):
         if any(arg.startswith('--permission-mode=') for arg in sys.argv):
             if os.environ['LATTE_FIXTURE_PERMISSION_HELP']=='hidden':
-                print("error: option '--permission-mode <mode>' argument 'latteWorkPermissionProbe' is invalid. Allowed choices are acceptEdits, auto, bypassPermissions, manual, dontAsk, plan.",file=sys.stderr)
+                print("error: option '--permission-mode <mode>' argument 'continuePermissionProbe' is invalid. Allowed choices are acceptEdits, auto, bypassPermissions, manual, dontAsk, plan.",file=sys.stderr)
             else:
                 print("error: unknown option '--permission-mode'",file=sys.stderr)
             sys.exit(1)

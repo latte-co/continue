@@ -66,7 +66,7 @@ fn valid_path(path: &str) -> Result<()> {
     Ok(())
 }
 pub async fn info(root: &Path) -> Result<GitInfo> {
-    tokio::time::timeout(Duration::from_secs(20), async {
+    tokio::time::timeout(crate::timeouts::current().server_heavy, async {
         command(root, &["rev-parse", "--show-prefix"]).await?;
         let (branch_res, head_res, refs_res, upstream_res) = tokio::join!(
             command(root, &["symbolic-ref", "--quiet", "--short", "HEAD"]),
@@ -629,7 +629,8 @@ async fn discover_submodules_for(
 }
 
 pub async fn discover_repositories(project_root: &Path) -> Result<(Vec<GitRepository>, bool)> {
-    discover_repositories_bounded(project_root, Duration::from_secs(10)).await
+    discover_repositories_bounded(project_root, crate::timeouts::current().server_git_discover)
+        .await
 }
 
 async fn discover_repositories_bounded(
@@ -949,7 +950,7 @@ pub async fn commits(
     head: Option<&str>,
     offset: u32,
 ) -> Result<(Option<String>, Vec<GitCommit>, bool)> {
-    tokio::time::timeout(Duration::from_secs(20), async {
+    tokio::time::timeout(crate::timeouts::current().server_heavy, async {
         command(root, &["rev-parse", "--show-prefix"]).await?;
         let head = match head {
             Some(oid) if valid_oid(oid) => Some(commit(root, oid).await?),
@@ -1122,7 +1123,7 @@ pub async fn review(
     scope: GitReviewScope,
     reference: Option<&str>,
 ) -> Result<GitReview> {
-    tokio::time::timeout(Duration::from_secs(25), async {
+    tokio::time::timeout(crate::timeouts::current().server_heavy, async {
         let head = if scope == GitReviewScope::Commit {
             let reference = reference.context("请选择要查看的提交")?;
             if !valid_oid(reference) {
@@ -1339,7 +1340,7 @@ pub async fn diff(
     path: &str,
     full_context: bool,
 ) -> Result<(String, bool)> {
-    tokio::time::timeout(Duration::from_secs(20), async {
+    tokio::time::timeout(crate::timeouts::current().server_heavy, async {
         valid_path(path)?;
         if matches!(scope, GitReviewScope::Worktree | GitReviewScope::Staged)
             && commit(root, "HEAD").await.ok().as_deref() != head

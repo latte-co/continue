@@ -15,6 +15,7 @@ import type {
   Request,
   Response,
   ServerEvent,
+  TimeoutProfile,
 } from "./protocol";
 import {
   clearHostCapabilities as clearExtraCapabilities,
@@ -29,6 +30,7 @@ export interface Host {
   auth?: "none" | "identity_file" | "password";
   identity_file?: string | null;
   port?: number | null;
+  timeout_profile?: TimeoutProfile;
 }
 export const localHost: Host = {
   id: "local",

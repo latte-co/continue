@@ -4,7 +4,7 @@ mod unix_e2e {
     use continue_client::{Client, CloseReceipt, request_with_app_agent_config};
     use continue_protocol::{
         AgentEnvironment, ProviderAuth, ProviderProtocol, ProviderSnapshot, Request, Response,
-        TurnProvider,
+        TimeoutPolicy, TimeoutProfile, TurnProvider,
         lifecycle::{RESOURCE_BATCH_LIMIT, Resource},
     };
     use std::{
@@ -12,6 +12,7 @@ mod unix_e2e {
         os::unix::fs::PermissionsExt,
         path::{Path, PathBuf},
         sync::atomic::{AtomicUsize, Ordering},
+        time::Duration,
     };
     use tokio::sync::Mutex;
 
@@ -232,6 +233,147 @@ if req.get("method") == "hello":
         assert_eq!(closed.len(), 135);
         assert!(!closed.contains(&"busy-3".to_owned()));
         assert!(closed.contains(&"term-1".to_owned()));
+    }
+
+    #[tokio::test]
+    async fn timeout_profile_handshake_propagation_multiplex_clone_and_tiered_budgets() {
+        let dir = TempDir::new();
+        let hello_log = dir.path().join("hello.json");
+        let bridge = write_script(
+            dir.path(),
+            "timeout-bridge",
+            &format!(
+                r#"#!/usr/bin/env python3
+import json, pathlib, sys, threading, time
+
+hello_log = pathlib.Path({:?})
+out_lock = threading.Lock()
+def send_frame(obj):
+    with out_lock:
+        print(json.dumps(obj), flush=True)
+
+for raw in sys.stdin:
+    msg = json.loads(raw)
+    if "request" in msg:
+        req_id = msg["id"]
+        req = msg["request"]
+        method = req.get("method")
+        if method == "projects":
+            def delayed_projects(rid):
+                time.sleep(3.8)
+                send_frame({{"id": rid, "response": {{"kind": "projects", "projects": []}}}})
+            threading.Thread(target=delayed_projects, args=(req_id,), daemon=True).start()
+        elif method == "changes":
+            def delayed_changes(rid):
+                time.sleep(3.3)
+                send_frame({{"id": rid, "response": {{"kind": "changes", "entries": [], "truncated": False}}}})
+            threading.Thread(target=delayed_changes, args=(req_id,), daemon=True).start()
+        elif method == "poll_sync":
+            def delayed_poll(rid, sid):
+                time.sleep(3.3)
+                send_frame({{
+                    "id": rid,
+                    "response": {{
+                        "kind": "events",
+                        "session": {{
+                            "id": sid,
+                            "project_id": "p1",
+                            "title": "Demo",
+                            "agent": "claude",
+                            "native_id": None,
+                            "status": "ready",
+                            "created_at": 1,
+                        }},
+                        "events": [],
+                        "has_more": False,
+                    }},
+                }})
+            threading.Thread(target=delayed_poll, args=(req_id, req["session_id"]), daemon=True).start()
+        else:
+            raise AssertionError(f"unexpected mux request: {{req}}")
+        continue
+
+    if msg.get("method") == "hello":
+        hello_log.write_text(json.dumps(msg))
+        send_frame({{
+            "kind": "hello",
+            "version": 1,
+            "server_id": "srv-timeout",
+            "multiplexed_rpc": True,
+            "agents": [],
+        }})
+    else:
+        raise AssertionError(f"unexpected pre-mux request: {{msg}}")
+"#,
+                hello_log.to_str().unwrap(),
+            ),
+        );
+
+        let mut client =
+            Client::local_with_profile(&bridge, Some(dir.path()), TimeoutProfile::SlowDisk)
+                .await
+                .unwrap();
+
+        let hello_seen: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&hello_log).unwrap()).unwrap();
+        assert_eq!(hello_seen["timeout_profile"], "slow_disk");
+        assert_eq!(
+            client.timeout_policy(),
+            TimeoutPolicy::from_env_with_profile(Some(TimeoutProfile::SlowDisk))
+        );
+
+        // set_timeout_policy normalizes sub-floor values to safe production minimums
+        // (`client_fast >= 3s`, `client_heavy >= 30s`).
+        let clamped_input = TimeoutPolicy {
+            client_fast: Duration::from_millis(120),
+            client_heavy: Duration::from_millis(800),
+            ..TimeoutPolicy::default()
+        };
+        let mut expected = clamped_input;
+        expected.normalize();
+        assert_eq!(expected.client_fast, Duration::from_secs(3));
+        assert_eq!(expected.client_heavy, Duration::from_secs(30));
+        client.set_timeout_policy(clamped_input);
+        assert_eq!(client.timeout_policy(), expected);
+
+        let mut fast_lane = client
+            .try_clone_multiplexed()
+            .expect("multiplexed handle should clone");
+        let mut heavy_lane = client
+            .try_clone_multiplexed()
+            .expect("multiplexed handle should clone");
+        let mut poll_lane = client
+            .try_clone_multiplexed()
+            .expect("multiplexed handle should clone");
+        assert_eq!(fast_lane.timeout_policy(), expected);
+
+        // Run all three semantic tiers concurrently on one multiplexed tunnel:
+        // - Fast (`projects`, 3s budget) times out cleanly at 3s without breaking the tunnel;
+        // - HeavyIo (`changes`, 30s budget) succeeds at 3.3s;
+        // - LongPoll (`poll_sync` with wait_ms = 2000ms -> 3s + 2s = 5s budget) succeeds at 3.3s.
+        let (fast_res, heavy_res, poll_res) = tokio::join!(
+            fast_lane.request(Request::Projects),
+            heavy_lane.request(Request::Changes {
+                project_id: "p1".into(),
+            }),
+            poll_lane.request(Request::PollSync {
+                session_id: "s1".into(),
+                after: 0.0,
+                ack_session_rev: None,
+                ack_prediction_id: None,
+                wait_ms: Some(2_000),
+            }),
+        );
+
+        let fast_err = fast_res.unwrap_err();
+        assert!(
+            fast_err.to_string().contains("超时"),
+            "expected Fast tier timeout, got: {fast_err}"
+        );
+        assert!(matches!(heavy_res.unwrap(), Response::Changes { .. }));
+        assert!(matches!(poll_res.unwrap(), Response::Events { .. }));
+        assert!(!client.is_broken());
+        assert!(!fast_lane.is_broken());
     }
 }
 

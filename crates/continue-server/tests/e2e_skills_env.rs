@@ -817,7 +817,14 @@ async fn skill_import_copies_full_packages_and_rejects_unsafe_content_without_pr
     let host = Host::start_with_environment(&[("HOME", home.path().as_os_str())]).await;
     let mut client = host.client().await;
     assert!(matches!(
-        ask(&mut client, Request::Hello { version: VERSION }).await,
+        ask(
+            &mut client,
+            Request::Hello {
+                version: VERSION,
+                timeout_profile: None
+            }
+        )
+        .await,
         Response::Hello {
             skill_management: true,
             ..
@@ -965,7 +972,14 @@ async fn skill_file_upload_installs_globally_and_rejects_foreign_attachment_path
     let host = Host::start_with_environment(&[("HOME", home.path().as_os_str())]).await;
     let mut client = host.client().await;
     assert!(matches!(
-        ask(&mut client, Request::Hello { version: VERSION }).await,
+        ask(
+            &mut client,
+            Request::Hello {
+                version: VERSION,
+                timeout_profile: None
+            }
+        )
+        .await,
         Response::Hello {
             skill_file_import: true,
             ..

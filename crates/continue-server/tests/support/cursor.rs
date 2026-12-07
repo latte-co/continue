@@ -102,8 +102,14 @@ async fn cursor_catalog_open_and_two_process_turns_preserve_native_identity() {
     let host = Host::start().await;
     let root = tempfile::tempdir().unwrap();
     let mut client = host.client().await;
-    let Response::Hello { agents, .. } =
-        ask(&mut client, Request::Hello { version: VERSION }).await
+    let Response::Hello { agents, .. } = ask(
+        &mut client,
+        Request::Hello {
+            version: VERSION,
+            timeout_profile: None,
+        },
+    )
+    .await
     else {
         panic!("hello")
     };

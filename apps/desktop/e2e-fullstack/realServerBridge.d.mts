@@ -14,3 +14,11 @@ export declare class RealServerBridge {
   readStateFile(relativePath: string): string | null;
   close(): Promise<void>;
 }
+
+export declare function verifyGitEnvIsolation(): Promise<{
+  callerHeadUnchanged: boolean;
+  callerCommitCount: number;
+  callerUserName: string;
+  callerStatus: string;
+  fixtureHasDistinctHead: boolean;
+}>;

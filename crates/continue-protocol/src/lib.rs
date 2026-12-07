@@ -1,8 +1,10 @@
 //! Versioned, agent-independent desktop/host wire contract.
 pub mod lifecycle;
 pub mod peer;
+pub mod timeout;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+pub use timeout::{RpcTier, TimeoutPolicy, TimeoutProfile, rpc_tier, rpc_tier_for_method};
 use ts_rs::TS;
 
 pub const VERSION: u32 = 1;
@@ -814,6 +816,9 @@ pub struct ComposerPredictionSnapshot {
 pub enum Request {
     Hello {
         version: u32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        timeout_profile: Option<TimeoutProfile>,
     },
     /// Read an existing memory-only prediction; never starts inference.
     ComposerPrediction {
@@ -2273,7 +2278,31 @@ mod tests {
     #[test]
     fn contract_uses_explicit_tag_and_rejects_unknown_method() {
         let request: Request = serde_json::from_str(r#"{"method":"hello","version":1}"#).unwrap();
-        assert!(matches!(request, Request::Hello { version: 1 }));
+        assert!(matches!(
+            request,
+            Request::Hello {
+                version: 1,
+                timeout_profile: None
+            }
+        ));
+        assert_eq!(
+            serde_json::to_string(&Request::Hello {
+                version: 1,
+                timeout_profile: None,
+            })
+            .unwrap(),
+            r#"{"method":"hello","version":1}"#
+        );
+        let scaled_hello: Request =
+            serde_json::from_str(r#"{"method":"hello","version":1,"timeout_profile":"slow_disk"}"#)
+                .unwrap();
+        assert!(matches!(
+            scaled_hello,
+            Request::Hello {
+                version: 1,
+                timeout_profile: Some(TimeoutProfile::SlowDisk)
+            }
+        ));
         assert!(serde_json::from_str::<Request>(r#"{"method":"shell","command":"rm"}"#).is_err());
         assert!(!Status::Unknown.active());
         assert!(Status::Waiting.active());

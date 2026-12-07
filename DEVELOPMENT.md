@@ -616,7 +616,7 @@ Reopening reconciles events without replaying prompts.
 
 - `make package`: build the release server and desktop, ad-hoc sign, then create the DMG.
 - `make package-dmg`: package the existing signed release app without rebuilding it.
-- Output: `$CARGO_TARGET_DIR/release/bundle/dmg/Latte-Work-<version>-<arch>.dmg`
+- Output: `$CARGO_TARGET_DIR/release/bundle/dmg/Continue-<version>-<arch>.dmg`
   and the adjacent `.dmg.sha256`. The default target directory is this checkout's `target/`.
   Version and architecture come from the app bundle and Mach-O binary, not hardcoded release names.
 
@@ -2159,7 +2159,7 @@ localhost-upstream, actual model, native desktop and real SSH evidence are separ
 
 ## OpenCode integration
 
-Install OpenCode 2.x on each execution host and restart Latte Work Server.
+Install OpenCode 2.x on each execution host and restart Continue Server.
 Bind an App Provider or use the host's native OpenCode configuration and login.
 Discovery uses host PATH or `CONTINUE_OPENCODE` and rejects 1.x. Local and SSH
 use the same host adapter.
@@ -2470,3 +2470,30 @@ Histogram + Myers line diffing (zero snapshot writes, zero temporary diff direct
   `AttachmentChunkBase64` payloads in Base64 across SSH and Tauri `RawValue` IPC while
   remaining transparent to Rust `Client::request` callers and falling back to byte arrays
   for legacy servers.
+
+## Unified timeout policy and parallel workspace snapshots
+
+`continue_protocol::timeout` defines a shared `TimeoutPolicy` with five semantic classes
+(`Fast`, `LongPoll`, `Control`, `HeavyIo`, plus decoupled `AsyncSnapshot`) and three
+per-host profiles (`TimeoutProfile::Standard` 1x, `SlowDisk` 2x, `HighLatency` 3x) persisted
+as `timeout_profile` in `hosts.json` (defaulting to `standard` on legacy records) and
+editable per host in Settings. During the v1 `Hello` handshake, non-standard clients
+advertise `timeout_profile` (omitted for `standard` for wire-v1 compatibility) so the server
+binds a task-local `TimeoutPolicy` per request and raises daemon background snapshot budgets
+via monotonic `max_with`. `TimeoutPolicy::normalize()` clamps every value to safe min/max
+bounds and enforces strict non-inversion invariants across client/server, peer-bridge, and
+sync-snapshot budgets (`server_* < client_*`, `peer_read_wait > peer_lock_wait + client_control`,
+`peer_mutation_wait > peer_mutation_start + client_control`, and
+`snapshot_sync_max < server_heavy`). Operators and CI can override defaults safely via
+`CONTINUE_TIMEOUT_SCALE`, `CONTINUE_TIMEOUT_{FAST,CONTROL,HEAVY}_SECS`,
+`CONTINUE_SNAPSHOT_{STALL,MAX,SYNC_MAX,INVENTORY}_SECS`, and `CONTINUE_SNAPSHOT_WORKERS`
+(bounded `1..=8`).
+
+Workspace snapshots (`Snapshot::capture_core`) and live `Snapshot::summary()` Pass 1 hash
+regular files in a bounded `spawn_blocking` worker pool (`4..=8` workers, single blocking
+unit per file, lock-free atomic work index, per-worker directory containment cache) guarded
+by a progress-heartbeat watchdog: scans continue past slow-disk latency as long as files or
+1 MiB chunks keep advancing, fail fast on genuine I/O stalls (`snapshot_stall`, default 8s)
+or overall caps (`snapshot_max` 60s / `snapshot_sync_max` 40s), and abort immediately with
+`SnapshotCancelled` when a turn is stopped (`Cancel`) before Agent launch so `Undo` stays
+consistent without launching an orphaned turn.

@@ -78,7 +78,7 @@ impl Askpass {
             .map_err(|e| e.to_string())?
             .as_nanos();
         let directory =
-            std::env::temp_dir().join(format!("lw-a-{:x}-{stamp:x}", std::process::id()));
+            std::env::temp_dir().join(format!("ct-a-{:x}-{stamp:x}", std::process::id()));
         std::fs::create_dir(&directory).map_err(|e| e.to_string())?;
         let socket = directory.join("socket");
         let listener = (|| -> std::io::Result<UnixListener> {
@@ -132,6 +132,8 @@ struct Host {
     identity_file: Option<String>,
     #[serde(default)]
     port: Option<u16>,
+    #[serde(default)]
+    timeout_profile: continue_protocol::TimeoutProfile,
 }
 #[tauri::command]
 async fn connect_host(
@@ -402,11 +404,12 @@ async fn open_host_client(
                 socket: &challenge.as_ref().ok_or("请输入 SSH 密码")?.socket,
             },
         };
-        let result = Client::ssh_with_auth(
+        let result = Client::ssh_with_profile(
             ssh,
             host.server_path.as_deref().unwrap_or(""),
             host.port,
             auth,
+            host.timeout_profile,
         )
         .await;
         drop(challenge);
@@ -427,7 +430,9 @@ async fn open_host_client(
         }
         result.map_err(|e| format!("{e:#}"))
     } else {
-        connect_local(app).await
+        Client::local_with_profile(&local_binary(app)?, None, host.timeout_profile)
+            .await
+            .map_err(|e| format!("{e:#}"))
     }?;
     Ok(client)
 }
@@ -463,8 +468,7 @@ fn local_binary(app: &tauri::AppHandle) -> Result<PathBuf, String> {
         binary = resource.join("latte-continue-server");
     }
     if cfg!(debug_assertions)
-        && let Ok(path) =
-            std::env::var("CONTINUE_SERVER").or_else(|_| std::env::var("CONTINUE_SERVER"))
+        && let Ok(path) = std::env::var("CONTINUE_SERVER")
     {
         binary = PathBuf::from(path);
     }
@@ -2280,6 +2284,7 @@ mod reveal_path_tests {
     #[test]
     fn changed_host_ids_reports_only_added_removed_or_modified_hosts() {
         use super::{Host, SshAuthMode, changed_host_ids};
+        use continue_protocol::TimeoutProfile;
         let host = |id: &str, ssh: &str| Host {
             id: id.into(),
             name: id.into(),
@@ -2288,6 +2293,7 @@ mod reveal_path_tests {
             auth: SshAuthMode::None,
             identity_file: None,
             port: None,
+            timeout_profile: TimeoutProfile::Standard,
         };
         let previous = vec![host("alpha", "dev@alpha"), host("beta", "dev@beta")];
         let next = vec![
@@ -2299,6 +2305,12 @@ mod reveal_path_tests {
         assert_eq!(
             changed_host_ids(&next, &[host("alpha", "dev@alpha")]),
             vec!["beta", "gamma"]
+        );
+        let mut slow_alpha = host("alpha", "dev@alpha");
+        slow_alpha.timeout_profile = TimeoutProfile::SlowDisk;
+        assert_eq!(
+            changed_host_ids(&[host("alpha", "dev@alpha")], &[slow_alpha]),
+            vec!["alpha"]
         );
     }
 }
@@ -2789,7 +2801,7 @@ mod tests {
     async fn archive_snapshot_reads_all_child_pages_without_opening_or_sending() {
         use std::os::unix::fs::PermissionsExt;
         let directory =
-            std::env::temp_dir().join(format!("lw-archive-pages-{}", uuid::Uuid::new_v4()));
+            std::env::temp_dir().join(format!("ct-archive-pages-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir(&directory).unwrap();
         let binary = directory.join("bridge");
         std::fs::write(&binary, r#"#!/usr/bin/env python3
@@ -2884,6 +2896,10 @@ for line in sys.stdin:
         )
         .unwrap();
         assert!(matches!(host.auth, SshAuthMode::None));
+        assert_eq!(
+            host.timeout_profile,
+            continue_protocol::TimeoutProfile::Standard
+        );
         let json = serde_json::to_string(&Host {
             auth: SshAuthMode::Password,
             ..host

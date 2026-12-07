@@ -45,7 +45,7 @@ def kill_agent_groups(server_pid):
 report = {'cli_version': subprocess.check_output([codex, '--version'], text=True, timeout=5).strip(),
           'binary_sha256': hashlib.sha256(Path(binary).read_bytes()).hexdigest(),
           'live': args.live or args.live_tools, 'checks': []}
-with tempfile.TemporaryDirectory(prefix='lw-codex-', dir='/tmp') as directory:
+with tempfile.TemporaryDirectory(prefix='ct-codex-', dir='/tmp') as directory:
     root = Path(directory)
     project = root / 'project'
     project.mkdir()

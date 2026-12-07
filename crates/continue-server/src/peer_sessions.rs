@@ -332,7 +332,12 @@ impl PeerHub {
                 }
             }
         }
-        let wait_budget = Duration::from_secs(if is_mutation { 42 } else { 18 });
+        let policy = crate::timeouts::current();
+        let wait_budget = if is_mutation {
+            policy.peer_mutation_wait
+        } else {
+            policy.peer_read_wait
+        };
         match tokio::time::timeout(wait_budget, rx).await {
             Ok(Ok(result)) => Ok(result),
             Ok(Err(_)) => bail!("跨设备桥接连接在响应前断开"),

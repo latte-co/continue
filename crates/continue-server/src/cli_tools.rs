@@ -121,10 +121,15 @@ enum CliCommand {
 
 impl CliCommand {
     fn client_timeout_secs(&self) -> u64 {
+        let policy = crate::timeouts::current();
         match self {
-            Self::Wait { timeout_secs, .. } => (*timeout_secs).clamp(1, 300).saturating_add(25),
-            Self::Send { .. } | Self::Event { .. } | Self::Watch { .. } => 50,
-            _ => 22,
+            Self::Wait { timeout_secs, .. } => (*timeout_secs)
+                .clamp(1, 300)
+                .saturating_add(policy.client_control.as_secs()),
+            Self::Send { .. } | Self::Event { .. } | Self::Watch { .. } => {
+                policy.cli_mutation_timeout.as_secs()
+            }
+            _ => policy.cli_read_timeout.as_secs(),
         }
     }
 }

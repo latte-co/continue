@@ -84,8 +84,14 @@ async fn opencode_rejects_v1_at_discovery() {
         Host::start_with_environment(&[("LATTE_TEST_OPENCODE_VERSION", OsStr::new("1.19.5"))])
             .await;
     let mut client = host.client().await;
-    let Response::Hello { agents, .. } =
-        ask(&mut client, Request::Hello { version: VERSION }).await
+    let Response::Hello { agents, .. } = ask(
+        &mut client,
+        Request::Hello {
+            version: VERSION,
+            timeout_profile: None,
+        },
+    )
+    .await
     else {
         panic!("hello")
     };

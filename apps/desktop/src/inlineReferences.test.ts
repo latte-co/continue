@@ -45,13 +45,13 @@ describe("classifyInlineCode", () => {
   it("detects external absolute and home-relative paths", () => {
     for (const [raw, path, line] of [
       [
-        "/Users/bytedance/Downloads/Latte-Work-0.1.0-arm64.dmg",
-        "/Users/bytedance/Downloads/Latte-Work-0.1.0-arm64.dmg",
+        "/Users/bytedance/Downloads/Continue-0.1.0-arm64.dmg",
+        "/Users/bytedance/Downloads/Continue-0.1.0-arm64.dmg",
         undefined,
       ],
       [
-        "~/Downloads/Latte-Work-0.1.0-arm64.dmg",
-        "~/Downloads/Latte-Work-0.1.0-arm64.dmg",
+        "~/Downloads/Continue-0.1.0-arm64.dmg",
+        "~/Downloads/Continue-0.1.0-arm64.dmg",
         undefined,
       ],
       ["/tmp/latte/state/control.sock:5", "/tmp/latte/state/control.sock", "5"],

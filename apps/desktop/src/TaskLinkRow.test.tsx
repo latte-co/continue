@@ -9,14 +9,14 @@ it("loads the site's own icon without sending the conversation URL or referrer",
   const { container } = render(
     <TaskLinkRow
       url="https://github.com/latte-co/continue?tab=readme"
-      title="Latte Work"
+      title="Continue"
     />,
   );
   const icon = container.querySelector("img")!;
   expect(icon.getAttribute("src")).toBe("https://github.com/favicon.ico");
   expect(icon.getAttribute("referrerpolicy")).toBe("no-referrer");
   expect(
-    screen.getByRole("link", { name: "Latte Work" }).getAttribute("href"),
+    screen.getByRole("link", { name: "Continue" }).getAttribute("href"),
   ).toBe("https://github.com/latte-co/continue?tab=readme");
   expect(icon.classList.contains("is-ready")).toBe(false);
   fireEvent.load(icon);

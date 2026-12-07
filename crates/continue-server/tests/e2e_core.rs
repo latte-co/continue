@@ -170,8 +170,26 @@ async fn singleton_multi_client_reconnect_approval_dedup_and_resume() {
         r => panic!("{r:?}"),
     };
     assert_eq!(
-        hello(ask(&mut a, Request::Hello { version: VERSION }).await),
-        hello(ask(&mut b, Request::Hello { version: VERSION }).await)
+        hello(
+            ask(
+                &mut a,
+                Request::Hello {
+                    version: VERSION,
+                    timeout_profile: None
+                }
+            )
+            .await
+        ),
+        hello(
+            ask(
+                &mut b,
+                Request::Hello {
+                    version: VERSION,
+                    timeout_profile: None
+                }
+            )
+            .await
+        )
     );
     let status = Command::new(env!("CARGO_BIN_EXE_latte-continue-server"))
         .args(["serve", "--state-dir"])
@@ -1781,7 +1799,7 @@ async fn update_project_directory_guards_terminals_and_preserves_claude_resume_f
 async fn default_state_dir_uses_latte_continue_data_under_home() {
     use std::os::unix::fs::PermissionsExt;
     let home = tempfile::Builder::new()
-        .prefix("lw-home-")
+        .prefix("ct-home-")
         .tempdir_in("/tmp")
         .unwrap();
     let project_dir = home.path().join("my-local-repo");

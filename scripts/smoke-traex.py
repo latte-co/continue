@@ -24,7 +24,7 @@ traex = str(Path(args.traex).resolve())
 report = {'cli_version': subprocess.check_output([traex, '--version'], text=True, timeout=5).strip(),
           'binary_sha256': hashlib.sha256(Path(binary).read_bytes()).hexdigest(),
           'live': args.live or args.live_tools, 'checks': []}
-with tempfile.TemporaryDirectory(prefix='lw-traex-', dir='/tmp') as directory:
+with tempfile.TemporaryDirectory(prefix='ct-traex-', dir='/tmp') as directory:
     root = Path(directory)
     project = root / 'project'
     project.mkdir()

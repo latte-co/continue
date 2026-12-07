@@ -111,7 +111,7 @@ async fn upgrade_local_coordinator_replaces_idle_build_once_for_concurrent_clien
     use serde_json::json;
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
     let directory = tempfile::Builder::new()
-        .prefix("lw-upgrade-")
+        .prefix("ct-upgrade-")
         .tempdir_in("/tmp")
         .unwrap();
     let dir = directory.path().to_path_buf();
@@ -211,7 +211,7 @@ async fn upgrade_local_coordinator_replaces_idle_build_once_for_concurrent_clien
 async fn upgrade_legacy_daemon_returns_actionable_error_without_stopping_it() {
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
     let directory = tempfile::Builder::new()
-        .prefix("lw-legacy-")
+        .prefix("ct-legacy-")
         .tempdir_in("/tmp")
         .unwrap();
     let listener = tokio::net::UnixListener::bind(directory.path().join("control.sock")).unwrap();
@@ -256,7 +256,7 @@ async fn upgrade_busy_daemon_defers_replacement_and_still_requires_compatible_he
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
     for compatible in [true, false] {
         let directory = tempfile::Builder::new()
-            .prefix("lw-defer-")
+            .prefix("ct-defer-")
             .tempdir_in("/tmp")
             .unwrap();
         let listener =
@@ -460,7 +460,7 @@ async fn busy_server_with_one_pending_close_releases_other_owned_processes() {
         .map(PathBuf::from);
     let binary = baseline.as_deref().unwrap_or(current);
     let directory = tempfile::Builder::new()
-        .prefix("lw-")
+        .prefix("ct-")
         .tempdir_in("/tmp")
         .unwrap();
     let fixture = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/claude.py");
@@ -1392,7 +1392,7 @@ async fn disconnected_app_quit_preserves_remote_execution_and_reattaches_without
 #[tokio::test]
 async fn orphan_daemon_exits_when_control_socket_is_removed_while_idle() {
     let dir = tempfile::Builder::new()
-        .prefix("lw-orphan-")
+        .prefix("ct-orphan-")
         .tempdir_in("/tmp")
         .unwrap();
     let env = [("CONTINUE_ORPHAN_CHECK_MS", std::ffi::OsStr::new("50"))];

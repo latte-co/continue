@@ -23,7 +23,7 @@ impl Host {
     }
     pub async fn start_with_environment(env: &[(&str, &std::ffi::OsStr)]) -> Self {
         let directory = tempfile::Builder::new()
-            .prefix("lw-")
+            .prefix("ct-")
             .tempdir_in("/tmp")
             .unwrap();
         fixture_bridge::prepare(

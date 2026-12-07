@@ -11,7 +11,7 @@ fn install_cursor(path: &Path) {
 
 async fn discovery_host(binary: &Path, incompatible: bool, explicit: bool) -> Host {
     let directory = tempfile::Builder::new()
-        .prefix("lw-")
+        .prefix("ct-")
         .tempdir_in("/tmp")
         .unwrap();
     let home = directory.path().join("home");
@@ -49,7 +49,14 @@ async fn discovery_host(binary: &Path, incompatible: bool, explicit: bool) -> Ho
 }
 
 async fn cursor_available(client: &mut Client) -> bool {
-    let Response::Hello { agents, .. } = ask(client, Request::Hello { version: VERSION }).await
+    let Response::Hello { agents, .. } = ask(
+        client,
+        Request::Hello {
+            version: VERSION,
+            timeout_profile: None,
+        },
+    )
+    .await
     else {
         panic!("hello")
     };
@@ -568,7 +575,7 @@ async fn cursor_review_permission_denied_path_entry_does_not_hide_later_cli() {
     let second = usable.path().join("cursor-agent");
     install_cursor(&second);
     let directory = tempfile::Builder::new()
-        .prefix("lw-")
+        .prefix("ct-")
         .tempdir_in("/tmp")
         .unwrap();
     let home = directory.path().join("home");

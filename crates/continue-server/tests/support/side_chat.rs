@@ -8,7 +8,14 @@ async fn side_chat_forks_while_parent_waits_and_resumes_independently() {
         let root = tempfile::tempdir().unwrap();
         let mut client = host.client().await;
         assert!(matches!(
-            ask(&mut client, Request::Hello { version: 1 }).await,
+            ask(
+                &mut client,
+                Request::Hello {
+                    version: 1,
+                    timeout_profile: None
+                }
+            )
+            .await,
             Response::Hello {
                 side_chat_inherit_permission: true,
                 ..

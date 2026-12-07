@@ -16,7 +16,7 @@ parser.add_argument('--binary', default='target/debug/latte-continue-server')
 parser.add_argument('--approval', action='store_true')
 args = parser.parse_args()
 binary = str(Path(args.binary).resolve())
-with tempfile.TemporaryDirectory(prefix='lw-live-', dir='/tmp') as state, tempfile.TemporaryDirectory(prefix='lw-proj-', dir='/tmp') as project:
+with tempfile.TemporaryDirectory(prefix='ct-live-', dir='/tmp') as state, tempfile.TemporaryDirectory(prefix='ct-proj-', dir='/tmp') as project:
     target = Path(project, 'approval.txt').resolve()
     if args.approval:
         settings = Path(project, '.claude')

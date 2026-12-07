@@ -3,7 +3,10 @@ pub mod peer_router;
 
 use anyhow::{Context, Result, bail};
 use continue_protocol::lifecycle::{RESOURCE_BATCH_LIMIT, Resource};
-use continue_protocol::{MAX_FRAME, Request, Response, VERSION};
+use continue_protocol::{
+    MAX_FRAME, Request, Response, RpcTier, TimeoutPolicy, TimeoutProfile, VERSION, rpc_tier,
+    rpc_tier_for_method,
+};
 use futures_util::{StreamExt, future::BoxFuture};
 use std::{
     collections::HashMap,
@@ -575,6 +578,7 @@ pub struct Client {
     server_id: String,
     connected_instant: tokio::time::Instant,
     connected_wall: std::time::SystemTime,
+    timeout_policy: TimeoutPolicy,
 }
 
 pub enum SshAuthentication<'a> {
@@ -585,12 +589,19 @@ pub enum SshAuthentication<'a> {
 
 impl Client {
     pub async fn local(binary: &Path, state: Option<&Path>) -> Result<Self> {
+        Self::local_with_profile(binary, state, TimeoutProfile::Standard).await
+    }
+    pub async fn local_with_profile(
+        binary: &Path,
+        state: Option<&Path>,
+        profile: TimeoutProfile,
+    ) -> Result<Self> {
         let mut command = Command::new(binary);
         command.arg("connect-local");
         if let Some(state) = state {
             command.arg("--state-dir").arg(state);
         }
-        Self::spawn(command).await
+        Self::spawn(command, Some(profile)).await
     }
     /// Cleanup reaches the existing local daemon without initiating an upgrade.
     pub async fn local_cleanup(binary: &Path, state: Option<&Path>) -> Result<Self> {
@@ -599,7 +610,7 @@ impl Client {
         if let Some(state) = state {
             command.arg("--state-dir").arg(state);
         }
-        Self::spawn(command).await
+        Self::spawn(command, None).await
     }
     pub async fn ssh(host: &str, binary: &str) -> Result<Self> {
         Self::ssh_with_auth(host, binary, None, SshAuthentication::OpenSsh).await
@@ -610,18 +621,37 @@ impl Client {
         port: Option<u16>,
         auth: SshAuthentication<'_>,
     ) -> Result<Self> {
+        Self::ssh_with_profile(host, binary, port, auth, TimeoutProfile::Standard).await
+    }
+    pub async fn ssh_with_profile(
+        host: &str,
+        binary: &str,
+        port: Option<u16>,
+        auth: SshAuthentication<'_>,
+        profile: TimeoutProfile,
+    ) -> Result<Self> {
         let command = ssh_command(host, binary, port, auth)?;
-        Self::spawn(command).await.map_err(|err| {
+        Self::spawn(command, Some(profile)).await.map_err(|err| {
             tracing::error!(
                 target: "continue_client::ssh",
                 host = host,
                 port = ?port,
+                timeout_profile = profile.as_str(),
                 "SSH transport initialization failed: {err:#}"
             );
             err.context("SSH 连接失败；请确认主机指纹已在终端验证，并检查认证方式和远程 Server")
         })
     }
-    async fn spawn(mut command: Command) -> Result<Self> {
+    pub fn timeout_policy(&self) -> TimeoutPolicy {
+        self.timeout_policy
+    }
+    pub fn set_timeout_policy(&mut self, policy: TimeoutPolicy) {
+        let mut policy = policy;
+        policy.normalize();
+        self.timeout_policy = policy;
+    }
+    async fn spawn(mut command: Command, host_profile: Option<TimeoutProfile>) -> Result<Self> {
+        let timeout_policy = TimeoutPolicy::from_env_with_profile(host_profile);
         let mut child = command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -666,8 +696,17 @@ impl Client {
             server_id: String::new(),
             connected_instant: tokio::time::Instant::now(),
             connected_wall: std::time::SystemTime::now(),
+            timeout_policy,
         };
-        let hello = match client.request(Request::Hello { version: VERSION }).await {
+        let advertised_profile =
+            (timeout_policy.profile != TimeoutProfile::Standard).then_some(timeout_policy.profile);
+        let hello = match client
+            .request(Request::Hello {
+                version: VERSION,
+                timeout_profile: advertised_profile,
+            })
+            .await
+        {
             Ok(resp) => resp,
             Err(err) => {
                 tokio::time::sleep(Duration::from_millis(15)).await;
@@ -788,6 +827,7 @@ impl Client {
             server_id: self.server_id.clone(),
             connected_instant: self.connected_instant,
             connected_wall: self.connected_wall,
+            timeout_policy: self.timeout_policy,
         })
     }
     pub fn supports_binary_base64(&self) -> bool {
@@ -873,7 +913,8 @@ impl Client {
     pub async fn request(&mut self, request: Request) -> Result<Response> {
         self.validate_request_capabilities(&request)?;
         let request = self.upgrade_wire_request(request);
-        let mut response: Response = self.exchange(&request).await?;
+        let tier = rpc_tier(&request);
+        let mut response: Response = self.exchange_with_tier(&request, Some(tier)).await?;
         response
             .decode_binary_base64()
             .context("响应二进制数据解码失败")?;
@@ -887,7 +928,8 @@ impl Client {
     ) -> Result<Box<serde_json::value::RawValue>> {
         self.validate_request_capabilities(&request)?;
         let request = self.upgrade_wire_request(request);
-        self.exchange_raw(&request).await
+        let tier = rpc_tier(&request);
+        self.exchange_raw_with_tier(&request, Some(tier)).await
     }
     fn validate_request_capabilities(&self, request: &Request) -> Result<()> {
         if self.is_broken() {
@@ -1179,22 +1221,35 @@ impl Client {
         &mut self,
         request: &Q,
     ) -> Result<R> {
-        let line = self.exchange_line(request).await?;
-        Ok(serde_json::from_str::<R>(&line)?)
+        self.exchange_with_tier(request, None).await
     }
-    async fn exchange_raw<Q: serde::Serialize>(
+    async fn exchange_with_tier<Q: serde::Serialize, R: serde::de::DeserializeOwned>(
         &mut self,
         request: &Q,
+        explicit_tier: Option<RpcTier>,
+    ) -> Result<R> {
+        let line = self.exchange_line(request, explicit_tier).await?;
+        Ok(serde_json::from_str::<R>(&line)?)
+    }
+    async fn exchange_raw_with_tier<Q: serde::Serialize>(
+        &mut self,
+        request: &Q,
+        explicit_tier: Option<RpcTier>,
     ) -> Result<Box<serde_json::value::RawValue>> {
-        let line = self.exchange_line(request).await?;
+        let line = self.exchange_line(request, explicit_tier).await?;
         Ok(serde_json::value::RawValue::from_string(line)?)
     }
-    async fn exchange_line<Q: serde::Serialize>(&mut self, request: &Q) -> Result<String> {
+    async fn exchange_line<Q: serde::Serialize>(
+        &mut self,
+        request: &Q,
+        explicit_tier: Option<RpcTier>,
+    ) -> Result<String> {
         if self.is_broken() {
             bail!("连接已失效，请重新连接；任务不会自动重发");
         }
         let started = std::time::Instant::now();
         let mut method_tag = String::from("unknown");
+        let mut parsed_wait_ms: Option<u64> = None;
         let mux_handle = match &self.transport {
             ClientTransport::Multiplexed(mux) => Some(Arc::clone(mux)),
             ClientTransport::Sequential(_) | ClientTransport::Duplex(_) => None,
@@ -1205,13 +1260,16 @@ impl Client {
             let mut data = serde_json::to_vec(&MultiplexedOutbound { id, request })?;
             if let Ok(serde_json::Value::Object(map)) =
                 serde_json::from_slice::<serde_json::Value>(&data[..data.len().min(640)])
-                && let Some(m) = map
-                    .get("request")
-                    .and_then(|r| r.get("method"))
-                    .and_then(|v| v.as_str())
+                && let Some(req_obj) = map.get("request")
             {
-                method_tag = m.to_owned();
+                if let Some(m) = req_obj.get("method").and_then(|v| v.as_str()) {
+                    method_tag = m.to_owned();
+                }
+                parsed_wait_ms = req_obj.get("wait_ms").and_then(|v| v.as_u64());
             }
+            let tier =
+                explicit_tier.unwrap_or_else(|| rpc_tier_for_method(&method_tag, parsed_wait_ms));
+            let rpc_timeout = self.timeout_policy.client_timeout(tier);
             if data.len() > MAX_FRAME {
                 bail!("请求过大");
             }
@@ -1233,16 +1291,21 @@ impl Client {
                 mux.kill_transport();
                 bail!("Host 连接已关闭");
             }
-            let result = tokio::time::timeout(Duration::from_secs(25), reply_rx).await;
+            let result = tokio::time::timeout(rpc_timeout, reply_rx).await;
             let elapsed_ms = started.elapsed().as_millis() as u64;
             match result {
                 Ok(Ok(line)) => {
                     slot_guard.disarmed = true;
-                    if elapsed_ms >= 2_000 && method_tag != "sync_session_states" {
+                    if elapsed_ms >= 2_000
+                        && method_tag != "sync_session_states"
+                        && !matches!(tier, RpcTier::LongPoll { .. })
+                    {
                         tracing::warn!(
                             target: "continue_client::rpc",
                             server_id = %self.server_id,
                             method = %method_tag,
+                            tier = tier.as_str(),
+                            timeout_ms = rpc_timeout.as_millis() as u64,
                             request_id = id,
                             duration_ms = elapsed_ms,
                             "slow multiplexed host RPC completed"
@@ -1257,6 +1320,7 @@ impl Client {
                         target: "continue_client::rpc",
                         server_id = %self.server_id,
                         method = %method_tag,
+                        tier = tier.as_str(),
                         request_id = id,
                         duration_ms = elapsed_ms,
                         stderr = %stderr,
@@ -1272,10 +1336,12 @@ impl Client {
                         target: "continue_client::rpc",
                         server_id = %self.server_id,
                         method = %method_tag,
+                        tier = tier.as_str(),
+                        timeout_ms = rpc_timeout.as_millis() as u64,
                         request_id = id,
                         duration_ms = elapsed_ms,
                         stderr = %stderr,
-                        "multiplexed host RPC timed out after 25s (transport preserved)"
+                        "multiplexed host RPC timed out (transport preserved)"
                     );
                     bail!("Host 响应超时；请求可能已执行，请重连查看状态");
                 }
@@ -1287,16 +1353,21 @@ impl Client {
         let mut data = serde_json::to_vec(request)?;
         if let Ok(serde_json::Value::Object(map)) =
             serde_json::from_slice::<serde_json::Value>(&data[..data.len().min(512)])
-            && let Some(m) = map.get("method").and_then(|v| v.as_str())
         {
-            method_tag = m.to_owned();
+            if let Some(m) = map.get("method").and_then(|v| v.as_str()) {
+                method_tag = m.to_owned();
+            }
+            parsed_wait_ms = map.get("wait_ms").and_then(|v| v.as_u64());
         }
+        let tier =
+            explicit_tier.unwrap_or_else(|| rpc_tier_for_method(&method_tag, parsed_wait_ms));
+        let rpc_timeout = self.timeout_policy.client_timeout(tier);
         if data.len() > MAX_FRAME {
             bail!("请求过大");
         }
         data.push(b'\n');
         self.broken = true;
-        let result = tokio::time::timeout(Duration::from_secs(25), async {
+        let result = tokio::time::timeout(rpc_timeout, async {
             let line = match &mut self.transport {
                 ClientTransport::Sequential(seq) => {
                     seq.input.write_all(&data).await?;
@@ -1373,9 +1444,11 @@ impl Client {
                             target: "continue_client::rpc",
                             server_id = %self.server_id,
                             method = %method_tag,
+                            tier = tier.as_str(),
+                            timeout_ms = rpc_timeout.as_millis() as u64,
                             duration_ms = elapsed_ms,
                             stderr = %stderr,
-                            "host RPC timed out after 25s; transport terminated"
+                            "host RPC timed out; transport terminated"
                         );
                         bail!("Host 响应超时；请求可能已执行，请重连查看状态")
                     }
@@ -1822,7 +1895,7 @@ fn ssh_mux_socket_path(
             fnv = fnv.wrapping_mul(0x100000001b3);
         }
     }
-    let candidate = mux_dir.join(format!("lw-{fnv:016x}"));
+    let candidate = mux_dir.join(format!("ct-{fnv:016x}"));
     // macOS / BSD `sun_path` caps Unix domain socket paths around 104 bytes.
     (candidate.as_os_str().len() < 96).then_some(candidate)
 }
@@ -1965,7 +2038,7 @@ for line in sys.stdin:
         print(json.dumps({'kind':'projects','projects':[]}),flush=True)
 "#,
         ]);
-        let mut client = Client::spawn(command).await.unwrap();
+        let mut client = Client::spawn(command, None).await.unwrap();
         let error = client
             .request(Request::Send {
                 session_id: "s".into(),
@@ -2004,7 +2077,7 @@ for line in sys.stdin:
         print(json.dumps({'kind':'accepted','duplicate':False}),flush=True)
 "#,
         ]);
-        let mut client = Client::spawn(command).await.unwrap();
+        let mut client = Client::spawn(command, None).await.unwrap();
         let error = client
             .request(Request::Send {
                 session_id: "side".into(),
@@ -2054,7 +2127,7 @@ for line in sys.stdin:
         print(json.dumps({'kind':'projects','projects':[]}),flush=True)
 "#,
         ]);
-        let mut client = Client::spawn(command).await.unwrap();
+        let mut client = Client::spawn(command, None).await.unwrap();
         assert!(
             tokio::time::timeout(Duration::from_millis(50), client.request(Request::Projects))
                 .await
@@ -2234,7 +2307,7 @@ while line := sys.stdin.readline():
             print(json.dumps({'kind':'projects','projects':[{'id':'p1','name':'Demo','path':'/tmp/demo'}]}), flush=True)
 "#,
         ]);
-        let mut client = Client::spawn(command).await.unwrap();
+        let mut client = Client::spawn(command, None).await.unwrap();
         assert!(client.supports_peer_sessions());
         let seen = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let seen_handler = seen.clone();
@@ -2309,7 +2382,7 @@ while line := sys.stdin.readline():
 "#,
         ]);
         let client = Arc::new(tokio::sync::Mutex::new(
-            Client::spawn(command).await.unwrap(),
+            Client::spawn(command, None).await.unwrap(),
         ));
         let slow_resolver: crate::peer_router::LaunchConfigResolver = Arc::new(|_agent| {
             Box::pin(async {
@@ -2465,7 +2538,7 @@ for line in sys.stdin:
         })
 "#,
         ]);
-        let mut primary = Client::spawn(command).await.unwrap();
+        let mut primary = Client::spawn(command, None).await.unwrap();
         let mut control = primary.try_clone_multiplexed().expect("mux clone");
         assert!(
             tokio::time::timeout(
@@ -2582,7 +2655,7 @@ while line := sys.stdin.readline():
             print(json.dumps({'kind':'projects','projects':[{'id':'p-ok','name':'OK','path':'/tmp/ok'}]}), flush=True)
 "#,
         ]);
-        let mut client = Client::spawn(command).await.unwrap();
+        let mut client = Client::spawn(command, None).await.unwrap();
         let delivered_texts = Arc::new(StdMutex::new(Vec::<String>::new()));
         let delivered_clone = delivered_texts.clone();
         let enabled = client
@@ -2687,7 +2760,7 @@ for line in sys.stdin:
         sys.exit(0)
 "#,
         ]);
-        let mut client = Client::spawn(command).await.unwrap();
+        let mut client = Client::spawn(command, None).await.unwrap();
         assert!(client.supports_event_stream());
         let mut rx = client
             .subscribe_events()

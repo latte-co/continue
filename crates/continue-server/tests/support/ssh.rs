@@ -43,7 +43,14 @@ async fn global_skills_over_real_ssh_are_isolated_reversible_and_reconnectable()
     let mut client = Client::ssh("latte-skill-test", binary).await.unwrap();
     assert_ne!(client.server_id(), local.client().await.server_id());
     assert!(matches!(
-        ask(&mut client, Request::Hello { version: VERSION }).await,
+        ask(
+            &mut client,
+            Request::Hello {
+                version: VERSION,
+                timeout_profile: None
+            }
+        )
+        .await,
         Response::Hello {
             skill_management: true,
             ..

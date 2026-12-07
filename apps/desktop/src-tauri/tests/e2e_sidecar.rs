@@ -72,7 +72,10 @@ async fn prepared_sidecar_connect_local_claims_vetoes_drain_closes_and_shuts_dow
         .await
         .expect("connect-local against prepared sidecar");
     let hello = primary
-        .request(Request::Hello { version: VERSION })
+        .request(Request::Hello {
+            version: VERSION,
+            timeout_profile: None,
+        })
         .await
         .expect("hello handshake");
     let server_id = match hello {

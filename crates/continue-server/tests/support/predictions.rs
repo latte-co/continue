@@ -295,7 +295,14 @@ async fn codex_composer_predictions_are_isolated_source_bound_read_only_and_not_
             .await;
     let mut client = host.client().await;
     assert!(matches!(
-        ask(&mut client, Request::Hello { version: VERSION }).await,
+        ask(
+            &mut client,
+            Request::Hello {
+                version: VERSION,
+                timeout_profile: None
+            }
+        )
+        .await,
         Response::Hello {
             composer_predictions: true,
             ..

@@ -1,7 +1,7 @@
 //! Source inventories come only from explicit reference manifests and observed tools.
 use anyhow::{Context, Result, bail};
 use continue_protocol::{EventKind, FileEntry, SourceKind, TaskSource};
-use std::{path::Path, time::Duration};
+use std::path::Path;
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
 const MARKER: &str = "\n文件引用（相对路径基于当前项目根目录；绝对路径位于当前执行主机。仅引用路径，按当前权限读取）：\n";
 const COMPACT_MARKER: &str = "\n引用（相对项目；绝对路径在当前主机，按现有权限读取）：\n";
@@ -90,7 +90,7 @@ pub fn event_sources(event: &EventKind) -> Vec<TaskSource> {
     }
 }
 pub async fn preview(target: &Path, offset: u64) -> Result<continue_protocol::Response> {
-    tokio::time::timeout(Duration::from_secs(5), async {
+    tokio::time::timeout(crate::timeouts::current().server_heavy, async {
         let metadata = tokio::fs::metadata(target).await?;
         if metadata.is_dir() {
             if offset != 0 {

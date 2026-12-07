@@ -1,7 +1,8 @@
 //! Protocol contract E2E: exported TypeScript types, v1 wire compatibility, and lifecycle envelopes.
 use continue_protocol::{
     AgentEnvironment, Effort, EventKind, MAX_FRAME, ProviderAuth, ProviderProtocol,
-    ProviderSnapshot, Request, Response, Session, Status, TurnProvider, VERSION, lifecycle,
+    ProviderSnapshot, Request, Response, RpcTier, Session, Status, TimeoutPolicy, TimeoutProfile,
+    TurnProvider, VERSION, lifecycle, rpc_tier,
 };
 use std::{path::PathBuf, process::Command};
 
@@ -101,6 +102,7 @@ fn exported_typescript_protocol_matches_checked_in_ui_contract_without_leaking_l
         // Positive sentinels verify our quoted wire-tag format matches ts-rs output.
         assert!(text.contains("\"projects\""));
         assert!(text.contains("\"hello\""));
+        assert!(text.contains("export type TimeoutProfile"));
         for forbidden in &forbidden_wire_tags {
             assert!(
                 !text.contains(forbidden.as_str()),
@@ -233,4 +235,76 @@ fn v1_wire_envelopes_preserve_backward_compatible_defaults_and_secret_debug_reda
     let event_back: EventKind =
         serde_json::from_str(&serde_json::to_string(&event).unwrap()).unwrap();
     assert!(matches!(event_back, EventKind::Text { text } if text == "ok"));
+}
+
+#[test]
+fn timeout_policy_profiles_enforce_non_inversion_invariants_and_hello_wire_compat() {
+    // Omitted `timeout_profile` stays wire-identical to legacy v1 Hello frames.
+    let legacy_hello = Request::Hello {
+        version: VERSION,
+        timeout_profile: None,
+    };
+    let legacy_wire = serde_json::to_string(&legacy_hello).unwrap();
+    assert_eq!(legacy_wire, r#"{"method":"hello","version":1}"#);
+    assert!(matches!(
+        serde_json::from_str::<Request>(&legacy_wire).unwrap(),
+        Request::Hello {
+            version: 1,
+            timeout_profile: None
+        }
+    ));
+
+    let profiled_hello = Request::Hello {
+        version: VERSION,
+        timeout_profile: Some(TimeoutProfile::SlowDisk),
+    };
+    let profiled_wire = serde_json::to_string(&profiled_hello).unwrap();
+    assert!(profiled_wire.contains("\"timeout_profile\":\"slow_disk\""));
+    assert_eq!(rpc_tier(&profiled_hello), RpcTier::Control);
+
+    let poll_sync = Request::PollSync {
+        session_id: "s1".into(),
+        after: 0.0,
+        ack_session_rev: None,
+        ack_prediction_id: None,
+        wait_ms: Some(10_000),
+    };
+    assert_eq!(rpc_tier(&poll_sync), RpcTier::LongPoll { wait_ms: 10_000 });
+
+    for profile in [
+        TimeoutProfile::Standard,
+        TimeoutProfile::SlowDisk,
+        TimeoutProfile::HighLatency,
+    ] {
+        let policy = TimeoutPolicy::for_profile(profile);
+        assert!(
+            policy.server_fast < policy.client_fast,
+            "{profile:?}: server_fast must stay below client_fast"
+        );
+        assert!(
+            policy.server_control < policy.client_control,
+            "{profile:?}: server_control must stay below client_control"
+        );
+        assert!(
+            policy.server_heavy < policy.client_heavy,
+            "{profile:?}: server_heavy must stay below client_heavy"
+        );
+        assert!(
+            policy.snapshot_sync_max < policy.server_heavy,
+            "{profile:?}: snapshot_sync_max must stay below server_heavy"
+        );
+        assert!(
+            policy.peer_read_wait > policy.peer_lock_wait + policy.client_control,
+            "{profile:?}: peer_read_wait must outlive peer_lock_wait + client_control"
+        );
+        assert!(
+            policy.peer_mutation_wait > policy.peer_mutation_start + policy.client_control,
+            "{profile:?}: peer_mutation_wait must outlive peer_mutation_start + client_control"
+        );
+        assert!(
+            policy.client_timeout_for(&poll_sync)
+                >= policy.client_fast + std::time::Duration::from_secs(10),
+            "{profile:?}: LongPoll budget must cover client_fast + wait_ms"
+        );
+    }
 }

@@ -546,7 +546,7 @@ for line in sys.stdin:
         use std::os::unix::fs::PermissionsExt;
         for failure in ["none", "last", "mixed"] {
             let directory =
-                std::env::temp_dir().join(format!("lw-quit-batches-{}", uuid::Uuid::new_v4()));
+                std::env::temp_dir().join(format!("ct-quit-batches-{}", uuid::Uuid::new_v4()));
             std::fs::create_dir(&directory).unwrap();
             let binary = directory.join("bridge");
             std::fs::write(
