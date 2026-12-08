@@ -944,7 +944,11 @@ export function Sidebar({
               (item) => item.kind === "waiting",
             );
             const unreadCompleted = listedSessions.some(
-              (s) => s.status === "completed" && s.unread,
+              (s) =>
+                (s.status === "completed" ||
+                  s.status === "ready" ||
+                  s.status === "stopped") &&
+                s.unread,
             );
             const toggle = () => {
               setExpandedProjects((old) => ({

@@ -1877,3 +1877,97 @@ it("reconciles in-flight manual project expansion fetches with newer HOST_SESSIO
     }),
   );
 });
+
+it("transitions side-chat running and background-task signals into unread solid dots on rows and collapsed folders", () => {
+  // 1. Side chat running (`•••`) on a settled conversation -> completes (`unread: true`) -> unread solid dot (`●`),
+  // including when the parent conversation itself is in `ready` or `stopped` state.
+  for (const parentStatus of ["completed", "ready", "stopped"] as const) {
+    const sideRunning: Session = {
+      ...session(parentStatus, false),
+      side_chat_status: "running",
+    };
+    const view = render(<Sidebar state={state([sideRunning])} />);
+    const projectButton = screen.getByRole("button", { name: "Project" });
+    const row = screen.getByRole("button", { name: "Task" });
+    expect(
+      within(row)
+        .getByRole("img", { name: "执行中" })
+        .classList.contains("ui-signal-dots"),
+    ).toBe(true);
+
+    // Collapse folder while side chat is running -> folder shows running dots.
+    fireEvent.click(projectButton);
+    expect(
+      within(projectButton).getByRole("img", { name: "项目中有对话执行中" }),
+    ).toBeTruthy();
+
+    // Side chat settles -> collapsed folder transitions to unread dot (`项目中有未读完成回复`).
+    const sideSettledUnread: Session = {
+      ...session(parentStatus, true),
+      side_chat_status: undefined,
+    };
+    view.rerender(<Sidebar state={state([sideSettledUnread])} />);
+    expect(
+      within(projectButton).queryByRole("img", { name: "项目中有对话执行中" }),
+    ).toBeNull();
+    const folderUnread = within(projectButton).getByRole("img", {
+      name: "项目中有未读完成回复",
+    });
+    expect(folderUnread.classList.contains("ui-signal-unread")).toBe(true);
+
+    // Expand folder -> session row displays the unread solid dot (`●`).
+    fireEvent.click(projectButton);
+    const rowUnread = within(
+      screen.getByRole("button", { name: "Task" }),
+    ).getByRole("img", { name: "未读" });
+    expect(rowUnread.classList.contains("ui-signal-unread")).toBe(true);
+    cleanup();
+  }
+
+  // 2. Background task / subagent running (`>_`) -> completes (`agent_session_busy: false, unread: true`) -> unread solid dot (`●`).
+  const bgRunning: Session = {
+    ...session("completed", false),
+    agent_session_open: true,
+    agent_session_busy: true,
+  };
+  const view = render(<Sidebar state={state([bgRunning])} />);
+  const projectButton = screen.getByRole("button", { name: "Project" });
+  expect(
+    within(screen.getByRole("button", { name: "Task" })).getByRole("img", {
+      name: "后台执行中",
+    }),
+  ).toBeTruthy();
+
+  fireEvent.click(projectButton);
+  expect(
+    within(projectButton).getByRole("img", { name: "项目中有后台任务执行中" }),
+  ).toBeTruthy();
+
+  const bgSettledUnread: Session = {
+    ...session("completed", true),
+    agent_session_open: true,
+    agent_session_busy: false,
+  };
+  view.rerender(<Sidebar state={state([bgSettledUnread])} />);
+  expect(
+    within(projectButton).queryByRole("img", {
+      name: "项目中有后台任务执行中",
+    }),
+  ).toBeNull();
+  expect(
+    within(projectButton)
+      .getByRole("img", { name: "项目中有未读完成回复" })
+      .classList.contains("ui-signal-unread"),
+  ).toBe(true);
+
+  fireEvent.click(projectButton);
+  const settledRow = screen.getByRole("button", { name: "Task" });
+  expect(
+    within(settledRow).queryByRole("img", { name: "后台执行中" }),
+  ).toBeNull();
+  expect(
+    within(settledRow)
+      .getByRole("img", { name: "未读" })
+      .classList.contains("ui-signal-unread"),
+  ).toBe(true);
+});

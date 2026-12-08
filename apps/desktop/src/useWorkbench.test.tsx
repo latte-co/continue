@@ -15,8 +15,11 @@ import {
 } from "./connectionErrors";
 import { useWorkbench } from "./useWorkbench";
 import {
+  openSideChatTab,
+  openSubagents,
   SIDEBAR_HANDLE_WIDTH,
   STAGE_ISLAND_INSET,
+  updateWorkspace,
   WORKSPACE_HANDLE_WIDTH,
 } from "./workspaceState";
 import { HOST_STREAM_EVENT, ServerRequestError } from "./api";
@@ -7837,4 +7840,188 @@ it("does not revert a completed foreground conversation back to running when an 
   });
   expect(pollSyncCalls).toBe(2);
   expect(view.result.current.events.map((e) => e.seq)).toEqual([10, 11, 12]);
+});
+
+it("preserves foreground unread dot when side chat or background work finishes with its pane hidden and clears when viewed", async () => {
+  unread = false;
+  focused = true;
+  let current: Session = {
+    ...session(),
+    id: "s-side-bg-unread",
+    status: "completed",
+    unread: false,
+    agent_session_open: true,
+    agent_session_busy: false,
+    side_chat_status: undefined,
+  };
+  let stateSeq = 1;
+  let runtimeSeq = 1;
+  mocks.connect.mockResolvedValue({
+    kind: "hello",
+    server_id: "srv-side-bg-unread",
+    agents: [
+      {
+        id: "claude",
+        name: "Claude Code",
+        available: true,
+        detail: "fixture",
+        provider_protocols: ["anthropic_messages"],
+      },
+    ],
+    event_stream: true,
+    multiplexed_rpc: true,
+    incremental_sync: true,
+    history_window: true,
+  });
+  const base = mocks.request.getMockImplementation()!;
+  mocks.request.mockImplementation(async (host: string, r: Request) => {
+    if (r.method === "sessions")
+      return { kind: "sessions", sessions: [current] };
+    if (r.method === "subscribe_host") {
+      return {
+        kind: "session_states",
+        server_id: "srv-side-bg-unread",
+        state_seq: stateSeq,
+        runtime_seq: runtimeSeq,
+        reset: true,
+        patches: [],
+        upserts: [{ session: current, last_event_seq: 1, updated_at: 1 }],
+      };
+    }
+    if (r.method === "set_focus_session") return { kind: "ok" };
+    if (r.method === "history") {
+      return {
+        kind: "history",
+        session: current,
+        events: [
+          {
+            seq: 1,
+            at: 1,
+            session_id: "s-side-bg-unread",
+            event: { kind: "user", text: "Hello", request_id: "req-1" },
+          },
+        ],
+        has_more: false,
+        needs_earlier: false,
+        before: null,
+        composer_prediction: null,
+      };
+    }
+    if (
+      r.method === "mark_session_unread" &&
+      r.session_id === "s-side-bg-unread"
+    ) {
+      current = { ...current, unread: r.unread };
+      return { kind: "session", session: current };
+    }
+    if (r.method === "session" && r.session_id === "s-side-bg-unread") {
+      return { kind: "session", session: current };
+    }
+    return base(host, r);
+  });
+
+  const view = renderHook(useWorkbench);
+  await act(async () => {});
+  await act(async () =>
+    view.result.current.openSession({ ...current, hostId: "local" }),
+  );
+  expect(view.result.current.session?.unread).toBe(false);
+  expect(view.result.current.workspace.visible).toBe(false);
+
+  const pushSessionUpdate = async (next: Session, events: Event[] = []) => {
+    current = next;
+    stateSeq += 1;
+    runtimeSeq += 1;
+    await act(async () => {
+      window.dispatchEvent(
+        new CustomEvent(HOST_STREAM_EVENT, {
+          detail: {
+            host_id: "local",
+            server_id: "srv-side-bg-unread",
+            event: {
+              kind: "session_states",
+              server_id: "srv-side-bg-unread",
+              state_seq: stateSeq,
+              runtime_seq: runtimeSeq,
+              reset: false,
+              patches: [],
+              upserts: [{ session: current, last_event_seq: 1, updated_at: 2 }],
+            },
+          },
+        }),
+      );
+      window.dispatchEvent(
+        new CustomEvent(HOST_STREAM_EVENT, {
+          detail: {
+            host_id: "local",
+            server_id: "srv-side-bg-unread",
+            event: {
+              kind: "session_events",
+              session_id: "s-side-bg-unread",
+              session: current,
+              events,
+              has_more: false,
+              composer_prediction: null,
+            },
+          },
+        }),
+      );
+    });
+  };
+
+  // 1. Side chat runs while workspace is closed, then finishes -> unread stays true until Side Chat tab is opened.
+  await pushSessionUpdate({ ...current, side_chat_status: "running" });
+  expect(view.result.current.session?.side_chat_status).toBe("running");
+
+  await pushSessionUpdate({
+    ...current,
+    side_chat_status: undefined,
+    unread: true,
+  });
+  expect(view.result.current.session?.side_chat_status).toBeUndefined();
+  expect(view.result.current.session?.unread).toBe(true);
+  expect(acknowledgements()).toHaveLength(0);
+
+  // Opening the Side Chat tab immediately acknowledges unread -> false.
+  await act(async () => {
+    openSideChatTab(view.result.current.workspaceId, "side-1", true);
+  });
+  expect(acknowledgements()).toHaveLength(1);
+  expect(view.result.current.session?.unread).toBe(false);
+
+  // When the Side Chat tab IS already open and visible, finishing another side-chat turn auto-acknowledges immediately.
+  await pushSessionUpdate({ ...current, side_chat_status: "running" });
+  await pushSessionUpdate({
+    ...current,
+    side_chat_status: undefined,
+    unread: true,
+  });
+  expect(acknowledgements()).toHaveLength(2);
+  expect(view.result.current.session?.unread).toBe(false);
+
+  // 2. Close workspace; background task runs (`agent_session_busy: true`) and finishes -> unread stays true until Subagents pane opens.
+  await act(async () => {
+    updateWorkspace(view.result.current.workspaceId, { visible: false });
+  });
+  await pushSessionUpdate({
+    ...current,
+    agent_session_busy: true,
+    unread: false,
+  });
+  expect(view.result.current.session?.agent_session_busy).toBe(true);
+
+  await pushSessionUpdate({
+    ...current,
+    agent_session_busy: false,
+    unread: true,
+  });
+  expect(view.result.current.session?.agent_session_busy).toBe(false);
+  expect(view.result.current.session?.unread).toBe(true);
+  expect(acknowledgements()).toHaveLength(2);
+
+  await act(async () => {
+    openSubagents(view.result.current.workspaceId);
+  });
+  expect(acknowledgements()).toHaveLength(3);
+  expect(view.result.current.session?.unread).toBe(false);
 });
