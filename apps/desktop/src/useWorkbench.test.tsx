@@ -30,6 +30,7 @@ import type {
   Request,
   Response as ProtocolResponse,
   Session,
+  SessionStatePatch,
 } from "./protocol";
 const mocks = vi.hoisted(() => ({
   request: vi.fn(),
@@ -8024,4 +8025,306 @@ it("preserves foreground unread dot when side chat or background work finishes w
   });
   expect(acknowledgements()).toHaveLength(3);
   expect(view.result.current.session?.unread).toBe(false);
+});
+
+async function setupUnreadReviewFixture(
+  id: string,
+  initial: Partial<Session> = {},
+) {
+  unread = false;
+  focused = true;
+  let row: Session = {
+    ...session(),
+    id,
+    status: "completed",
+    unread: false,
+    ...initial,
+  };
+  let seq = 1;
+  let lastEventSeq = 1;
+  let hold = false;
+  let finishReceipt: (() => void) | undefined;
+  let receipts = 0;
+  const base = mocks.request.getMockImplementation()!;
+  mocks.connect.mockResolvedValue({
+    kind: "hello",
+    server_id: `fixture-srv-${id}`,
+    agents: [
+      {
+        id: "claude",
+        name: "Claude Code",
+        available: true,
+        detail: "fixture",
+        provider_protocols: ["anthropic_messages"],
+      },
+    ],
+    history_window: true,
+    event_stream: true,
+    multiplexed_rpc: true,
+    incremental_sync: true,
+  });
+  const allEvents: Event[] = [
+    {
+      seq: 1,
+      at: 1,
+      session_id: id,
+      event: { kind: "user", request_id: "old", text: "previous turn" },
+    },
+  ];
+  const buildState = (
+    reset: boolean,
+    related: SessionStatePatch[] = [],
+  ): Extract<ProtocolResponse, { kind: "session_states" }> => ({
+    kind: "session_states",
+    server_id: `fixture-srv-${id}`,
+    reset,
+    state_seq: seq,
+    runtime_seq: 1,
+    patches: reset
+      ? []
+      : [
+          ...related,
+          {
+            id: row.id,
+            project_id: row.project_id,
+            status: row.status,
+            unread: row.unread,
+            archived: row.archived,
+            updated_at: seq,
+            last_event_seq: lastEventSeq,
+            agent_session_open: row.agent_session_open,
+            agent_session_busy: row.agent_session_busy,
+            ...(row.side_chat_status
+              ? { side_chat_status: row.side_chat_status }
+              : {}),
+          },
+        ],
+    upserts: reset
+      ? [{ session: { ...row }, last_event_seq: lastEventSeq, updated_at: seq }]
+      : [],
+  });
+  mocks.request.mockImplementation(async (host: string, req: Request) => {
+    if (req.method === "sessions")
+      return { kind: "sessions", sessions: [{ ...row }] };
+    if (req.method === "subscribe_host" || req.method === "sync_session_states")
+      return buildState(req.method === "subscribe_host");
+    if (req.method === "history") {
+      return {
+        kind: "history",
+        session: { ...row },
+        events: [...allEvents],
+        has_more: false,
+        before: null,
+        needs_earlier: false,
+      };
+    }
+    if (req.method === "poll" || req.method === "poll_sync") {
+      return {
+        kind: "events",
+        session: { ...row },
+        events: allEvents.filter((e) => e.seq > req.after),
+        has_more: false,
+      };
+    }
+    if (req.method === "set_focus_session") return { kind: "ok" };
+    if (req.method === "session")
+      return { kind: "session", session: { ...row } };
+    if (req.method === "send" || req.method === "send_queued")
+      return { kind: "accepted", duplicate: false };
+    if (req.method === "mark_session_unread") {
+      receipts++;
+      row = { ...row, unread: req.unread };
+      const ack = { kind: "session" as const, session: { ...row } };
+      if (hold) {
+        hold = false;
+        return new Promise((resolve) => {
+          finishReceipt = () => resolve(ack);
+        });
+      }
+      return ack;
+    }
+    return base(host, req);
+  });
+  const hook = renderHook(useWorkbench);
+  await act(async () => {});
+  await act(async () =>
+    hook.result.current.openSession({ ...row, hostId: "local" }),
+  );
+  await act(async () =>
+    updateWorkspace(hook.result.current.workspaceId, {
+      tabs: [],
+      current: "",
+      visible: false,
+      expanded: false,
+      conversationActive: false,
+    }),
+  );
+  const emit = (event: object) =>
+    window.dispatchEvent(
+      new CustomEvent(HOST_STREAM_EVENT, {
+        detail: {
+          host_id: "local",
+          server_id: `fixture-srv-${id}`,
+          event,
+        },
+      }),
+    );
+  return {
+    hook,
+    receipts: () => receipts,
+    serverUnread: () => row.unread,
+    holdOneReceipt: () => {
+      hold = true;
+    },
+    finishReceipt: async () => {
+      expect(finishReceipt).toBeTypeOf("function");
+      await act(async () => finishReceipt!());
+    },
+    push: async (
+      changes: Partial<Session>,
+      events: Event[] = [],
+      related: SessionStatePatch[] = [],
+    ) => {
+      row = { ...row, ...changes };
+      seq++;
+      if (events.length) lastEventSeq = events.at(-1)!.seq;
+      allEvents.push(...events);
+      const focusFrame = {
+        kind: "session_events",
+        session_id: id,
+        session: { ...row },
+        events,
+        has_more: false,
+        composer_prediction: null,
+      };
+      await act(async () => {
+        emit(buildState(false, related));
+        emit(focusFrame);
+      });
+    },
+  };
+}
+
+it("acknowledges the main reply when a short foreground turn finishes in one pushed batch", async () => {
+  const f = await setupUnreadReviewFixture("s-short-fg");
+  const v = f.hook.result;
+  expect(v.current.workspace.visible).toBe(false);
+  let ok = false;
+  await act(async () => {
+    ok = await v.current.send("Short request", null, null, null);
+  });
+  expect(ok).toBe(true);
+  expect(v.current.session?.status).toBe("running");
+  await f.push(
+    { status: "completed", agent_session_busy: false, unread: true },
+    [
+      {
+        seq: 2,
+        at: 2,
+        session_id: "s-short-fg",
+        event: { kind: "user", request_id: "fast", text: "Short request" },
+      },
+      {
+        seq: 3,
+        at: 3,
+        session_id: "s-short-fg",
+        event: { kind: "state", status: "running", message: null },
+      },
+      {
+        seq: 4,
+        at: 4,
+        session_id: "s-short-fg",
+        event: { kind: "text", text: "Done." },
+      },
+      {
+        seq: 5,
+        at: 5,
+        session_id: "s-short-fg",
+        event: { kind: "state", status: "completed", message: null },
+      },
+    ],
+  );
+  await act(async () => {
+    await vi.advanceTimersByTimeAsync(650);
+  });
+  expect(v.current.events.map((e) => e.seq)).toContain(5);
+  expect(v.current.session?.status).toBe("completed");
+  expect(v.current.session?.unread).toBe(false);
+  expect(f.receipts()).toBe(1);
+});
+
+it("does not acknowledge side B while the user is reading side A", async () => {
+  const f = await setupUnreadReviewFixture("s-multi-side");
+  const v = f.hook.result;
+  await act(async () => {
+    openSideChatTab(v.current.workspaceId, "side-B", false);
+  });
+  await act(async () => {
+    openSideChatTab(v.current.workspaceId, "side-A", false);
+  });
+  expect(v.current.workspace.current).toBe("sideChat:side-A");
+  const sideB: SessionStatePatch = {
+    id: "side-B",
+    parent_session_id: "s-multi-side",
+    project_id: "p",
+    archived: false,
+    updated_at: 2,
+    last_event_seq: 2,
+    unread: false,
+    status: "running",
+  };
+  await f.push({ side_chat_status: "running", unread: false }, [], [sideB]);
+  await f.push(
+    { side_chat_status: undefined, unread: true },
+    [],
+    [
+      {
+        ...sideB,
+        updated_at: 3,
+        last_event_seq: 3,
+        unread: true,
+        status: "completed",
+      },
+    ],
+  );
+  expect(v.current.workspace.current).toBe("sideChat:side-A");
+  expect(f.receipts()).toBe(0);
+  expect(f.serverUnread()).toBe(true);
+  expect(v.current.session?.unread).toBe(true);
+  await act(async () => {
+    openSideChatTab(v.current.workspaceId, "side-B", false);
+  });
+  expect(f.receipts()).toBe(1);
+  expect(f.serverUnread()).toBe(false);
+  expect(v.current.session?.unread).toBe(false);
+});
+
+it("keeps the new side-chat unread when an older read receipt returns at the same main transcript sequence", async () => {
+  const f = await setupUnreadReviewFixture("s-late-ack", {
+    status: "running",
+    agent_session_busy: true,
+  });
+  const v = f.hook.result;
+  expect(v.current.workspace.visible).toBe(false);
+  f.holdOneReceipt();
+  await f.push(
+    { status: "completed", agent_session_busy: false, unread: true },
+    [
+      {
+        seq: 2,
+        at: 2,
+        session_id: "s-late-ack",
+        event: { kind: "state", status: "completed", message: null },
+      },
+    ],
+  );
+  expect(f.receipts()).toBe(1);
+  expect(f.serverUnread()).toBe(false);
+  await f.push({ unread: false, side_chat_status: "running" });
+  await f.push({ side_chat_status: undefined, unread: true });
+  expect(v.current.session?.unread).toBe(true);
+  await f.finishReceipt();
+  expect(f.receipts()).toBe(1);
+  expect(f.serverUnread()).toBe(true);
+  expect(v.current.session?.unread).toBe(true);
 });
