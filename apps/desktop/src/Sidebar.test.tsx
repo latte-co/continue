@@ -13,7 +13,11 @@ import { Sidebar } from "./Sidebar";
 import { useState } from "react";
 import { SidebarToggle } from "./SidebarToggle";
 import type { Workbench } from "./useWorkbench";
-import type { Session } from "./protocol";
+import type {
+  Request as ProtocolRequest,
+  Response as ProtocolResponse,
+  Session,
+} from "./protocol";
 import {
   HOST_SESSION_STATES_EVENT,
   SESSION_STATES_RESET_LIMIT,
@@ -1760,4 +1764,116 @@ it("commits each background project reconcile before releasing its tracker so ar
   ).toBeNull();
   expect(screen.getByRole("button", { name: "Project A Live" })).toBeTruthy();
   expect(screen.getByRole("button", { name: "Project B Live" })).toBeTruthy();
+});
+
+it("reconciles in-flight manual project expansion fetches with newer HOST_SESSION_STATES_EVENT completions", async () => {
+  localStorage.setItem(
+    "continue.project-expansion.v1",
+    JSON.stringify({ "local:p-bg": false }),
+  );
+  const bgRunning: Session = {
+    ...session("running"),
+    id: "bg-expand-s",
+    project_id: "p-bg",
+    title: "Background Running Task",
+    unread: false,
+    agent_session_busy: true,
+  };
+  let bgFetchCalls = 0;
+  let resolveExpandFetch!: (value: ProtocolResponse) => void;
+  mocks.request.mockImplementation(
+    (_host: string, req: ProtocolRequest): Promise<ProtocolResponse> => {
+      if (req.method === "sessions" && req.project_id === "p-bg") {
+        bgFetchCalls += 1;
+        if (bgFetchCalls === 2) {
+          return new Promise((resolve) => {
+            resolveExpandFetch = resolve;
+          });
+        }
+        return Promise.resolve({ kind: "sessions", sessions: [bgRunning] });
+      }
+      if (req.method === "recent_sessions") {
+        return Promise.resolve({
+          kind: "recent_sessions",
+          sessions: [],
+          next: null,
+        });
+      }
+      return Promise.resolve({ kind: "sessions", sessions: [] });
+    },
+  );
+
+  const openSession = vi.fn();
+  const base: Workbench = {
+    ...state([session("completed")]),
+    openSession,
+    projects: [
+      { hostId: "local", id: "p", name: "Active Project", path: "/active" },
+      { hostId: "local", id: "p-bg", name: "Bg Project", path: "/bg" },
+    ],
+    supportsIncrementalSync: () => true,
+  };
+  render(<Sidebar state={base} />);
+
+  await waitFor(() => {
+    expect(bgFetchCalls).toBe(1);
+  });
+
+  // Expanding the collapsed background project triggers `loadProjectSessions`.
+  fireEvent.click(screen.getByRole("button", { name: "Bg Project" }));
+  await waitFor(() => {
+    expect(resolveExpandFetch).toBeTypeOf("function");
+  });
+
+  // Turn completes via HOST_SESSION_STATES_EVENT before the manual fetch resolves.
+  await act(async () => {
+    window.dispatchEvent(
+      new CustomEvent(HOST_SESSION_STATES_EVENT, {
+        detail: {
+          hostId: "local",
+          frame: {
+            kind: "session_states",
+            server_id: "srv-bg-expand",
+            state_seq: 2,
+            runtime_seq: 2,
+            reset: false,
+            patches: [],
+            upserts: [
+              {
+                session: {
+                  ...bgRunning,
+                  status: "completed",
+                  unread: true,
+                  agent_session_busy: false,
+                },
+                updated_at: 2,
+                last_event_seq: 10,
+              },
+            ],
+          },
+        },
+      }),
+    );
+  });
+
+  // Late response carrying the stale pre-completion "running" snapshot must not overwrite completion.
+  await act(async () => {
+    resolveExpandFetch({ kind: "sessions", sessions: [bgRunning] });
+  });
+
+  const archiveButton = screen.getByRole("button", {
+    name: "归档 Background Running Task",
+  }) as HTMLButtonElement;
+  expect(archiveButton.disabled).toBe(false);
+  fireEvent.click(
+    screen.getAllByRole("button", { name: "Background Running Task" })[0],
+  );
+  expect(openSession).toHaveBeenCalledWith(
+    expect.objectContaining({
+      id: "bg-expand-s",
+      status: "completed",
+      unread: true,
+      agent_session_busy: false,
+    }),
+  );
 });

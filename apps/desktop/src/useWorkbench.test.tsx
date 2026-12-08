@@ -7351,3 +7351,490 @@ it("restores live host version fence when saveSshHost fails before replacing tra
     ],
   ).toBeUndefined();
 });
+
+it("keeps the selected conversation usable when an SSH edit rejects after an in-flight open succeeds", async () => {
+  unread = false;
+  const ssh = {
+    id: "remote",
+    name: "Remote",
+    ssh: "fixture-host",
+    server_path: null,
+  };
+  mocks.loadHosts.mockResolvedValue([{ id: "local", name: "Local" }, ssh]);
+  let nativeOpen = false;
+  let finishOpen!: () => void;
+  let rejectHandshake!: (error: Error) => void;
+  const row = (): Session => ({ ...session(), agent_session_open: nativeOpen });
+  const base = mocks.request.getMockImplementation()!;
+  mocks.request.mockImplementation(async (host: string, r: Request) => {
+    if (host === "remote") {
+      if (r.method === "sessions")
+        return { kind: "sessions", sessions: [row()] };
+      if (r.method === "poll")
+        return { kind: "events", session: row(), events: [], has_more: false };
+      if (r.method === "open_agent_session") {
+        if (nativeOpen) return { kind: "ok" };
+        return new Promise((resolve) => {
+          finishOpen = () => {
+            nativeOpen = true;
+            resolve({ kind: "ok" });
+          };
+        });
+      }
+    }
+    return base(host, r);
+  });
+  const view = renderHook(useWorkbench);
+  await act(async () => {});
+  await act(async () =>
+    view.result.current.openSession({ ...row(), hostId: "remote" }),
+  );
+  const readState = () =>
+    view.result.current.agentSessionState({
+      ...view.result.current.sessions.find((s) => s.id === "s")!,
+      hostId: "remote",
+    });
+  expect(readState()).toBe("opening");
+  mocks.connect.mockImplementationOnce(
+    () =>
+      new Promise((_, reject) => {
+        rejectHandshake = reject;
+      }),
+  );
+  let failedEdit!: Promise<unknown>;
+  await act(async () => {
+    failedEdit = view.result.current
+      .saveSshHost({ ...ssh, port: 2222 })
+      .catch((e) => e);
+  });
+  await act(async () => finishOpen());
+  await act(async () => {
+    rejectHandshake(new Error("SSH handshake rejected"));
+    await failedEdit;
+  });
+  await act(async () => {
+    await vi.advanceTimersByTimeAsync(30_000);
+  });
+  expect(view.result.current.isHostConnected("remote")).toBe(true);
+  expect(
+    view.result.current.sessions.find((s) => s.id === "s")?.agent_session_open,
+  ).toBe(true);
+  expect(readState()).toBe("open");
+});
+
+it("retains a newer background completion when the open verification poll returns late", async () => {
+  unread = false;
+  const a: Session = {
+    ...session(),
+    status: "running",
+    agent_session_busy: true,
+  };
+  const b: Session = { ...session(), id: "t" };
+  let currentA = a;
+  let finishOldPoll!: () => void;
+  const frame = (stateSeq: number, rows: Session[], reset: boolean) => ({
+    kind: "session_states" as const,
+    server_id: "srv",
+    state_seq: stateSeq,
+    runtime_seq: stateSeq,
+    reset,
+    patches: [],
+    upserts: rows.map((item) => ({
+      session: item,
+      last_event_seq: stateSeq,
+      updated_at: stateSeq,
+    })),
+  });
+  mocks.connect.mockResolvedValue({
+    kind: "hello",
+    server_id: "srv",
+    agents: [
+      {
+        id: "claude",
+        name: "Claude Code",
+        available: true,
+        detail: "fixture",
+        provider_protocols: ["anthropic_messages"],
+      },
+    ],
+    event_stream: true,
+    multiplexed_rpc: true,
+    incremental_sync: true,
+  });
+  const base = mocks.request.getMockImplementation()!;
+  mocks.request.mockImplementation(async (host: string, r: Request) => {
+    if (r.method === "sessions")
+      return { kind: "sessions", sessions: [currentA, b] };
+    if (r.method === "subscribe_host") return frame(1, [currentA, b], true);
+    if (r.method === "sync_session_states") return frame(2, [], false);
+    if (r.method === "set_focus_session") return { kind: "ok" };
+    if (r.method === "poll" || r.method === "poll_sync") {
+      const events = {
+        kind: "events" as const,
+        session: r.session_id === "s" ? currentA : b,
+        events: [],
+        has_more: false,
+      };
+      if (
+        r.method === "poll" &&
+        r.after === Number.MAX_SAFE_INTEGER &&
+        r.session_id === "s"
+      ) {
+        return new Promise((resolve) => {
+          finishOldPoll = () => resolve(events);
+        });
+      }
+      return events;
+    }
+    return base(host, r);
+  });
+  const view = renderHook(useWorkbench);
+  await act(async () => {});
+  await act(async () =>
+    view.result.current.openSession({ ...a, hostId: "local" }),
+  );
+  expect(finishOldPoll).toBeTypeOf("function");
+  await act(async () =>
+    view.result.current.openSession({ ...b, hostId: "local" }),
+  );
+  currentA = {
+    ...a,
+    status: "completed",
+    agent_session_busy: false,
+    unread: true,
+  };
+  await act(async () => {
+    window.dispatchEvent(
+      new CustomEvent(HOST_STREAM_EVENT, {
+        detail: {
+          host_id: "local",
+          server_id: "srv",
+          event: frame(2, [currentA], false),
+        },
+      }),
+    );
+  });
+  const readA = () => view.result.current.sessions.find((s) => s.id === "s");
+  expect(readA()?.status).toBe("completed");
+  await act(async () => finishOldPoll());
+  expect(view.result.current.sessionId).toBe("t");
+  expect(readA()).toMatchObject({
+    status: "completed",
+    agent_session_busy: false,
+    unread: true,
+  });
+});
+
+it("does not revert a completed foreground conversation back to running when open verification or side-chat refresh resolves late", async () => {
+  unread = false;
+  focused = true;
+  const initial: Session = {
+    ...session(),
+    status: "running",
+    agent_session_open: false,
+    agent_session_busy: true,
+    side_chat_status: "running",
+  };
+  let current = initial;
+  let finishOpenVerifyPoll!: () => void;
+  let finishSideParentRead!: () => void;
+  mocks.connect.mockResolvedValue({
+    kind: "hello",
+    server_id: "srv-fg-late",
+    agents: [
+      {
+        id: "claude",
+        name: "Claude Code",
+        available: true,
+        detail: "fixture",
+        provider_protocols: ["anthropic_messages"],
+      },
+    ],
+    event_stream: true,
+    multiplexed_rpc: true,
+    incremental_sync: true,
+    history_window: true,
+  });
+  const base = mocks.request.getMockImplementation()!;
+  mocks.request.mockImplementation(async (host: string, r: Request) => {
+    if (r.method === "sessions")
+      return { kind: "sessions", sessions: [current] };
+    if (r.method === "subscribe_host") {
+      return {
+        kind: "session_states",
+        server_id: "srv-fg-late",
+        state_seq: 1,
+        runtime_seq: 1,
+        reset: true,
+        patches: [],
+        upserts: [{ session: current, last_event_seq: 10, updated_at: 1 }],
+      };
+    }
+    if (r.method === "set_focus_session") return { kind: "ok" };
+    if (r.method === "history") {
+      return {
+        kind: "history",
+        session: current,
+        events: [
+          {
+            seq: 10,
+            at: 10,
+            session_id: "s",
+            event: { kind: "user", text: "Check status", request_id: "req-1" },
+          },
+        ],
+        has_more: false,
+        needs_earlier: false,
+        before: null,
+        composer_prediction: null,
+      };
+    }
+    if (r.method === "poll" && r.after === Number.MAX_SAFE_INTEGER) {
+      const staleOpenSnapshot = {
+        ...initial,
+        agent_session_open: true,
+      };
+      return new Promise((resolve) => {
+        finishOpenVerifyPoll = () =>
+          resolve({
+            kind: "events",
+            session: staleOpenSnapshot,
+            events: [],
+            has_more: false,
+          });
+      });
+    }
+    if (r.method === "session" && r.session_id === "s") {
+      const staleSideSnapshot = {
+        ...initial,
+        agent_session_open: true,
+        side_chat_status: "completed" as const,
+      };
+      return new Promise((resolve) => {
+        finishSideParentRead = () =>
+          resolve({ kind: "session", session: staleSideSnapshot });
+      });
+    }
+    return base(host, r);
+  });
+
+  const view = renderHook(useWorkbench);
+  await act(async () => {});
+  await act(async () =>
+    view.result.current.openSession({ ...initial, hostId: "local" }),
+  );
+  expect(finishOpenVerifyPoll).toBeTypeOf("function");
+  act(() => {
+    view.result.current.notifySideChatStatus("local", "p", "s", "completed");
+  });
+  expect(finishSideParentRead).toBeTypeOf("function");
+
+  // Foreground turn finishes via pushed SessionEvents before either slow Read RPC returns.
+  current = {
+    ...initial,
+    status: "completed",
+    agent_session_open: false,
+    agent_session_busy: false,
+    unread: false,
+  };
+  await act(async () => {
+    window.dispatchEvent(
+      new CustomEvent(HOST_STREAM_EVENT, {
+        detail: {
+          host_id: "local",
+          server_id: "srv-fg-late",
+          event: {
+            kind: "session_events",
+            session_id: "s",
+            session: current,
+            events: [
+              {
+                seq: 11,
+                at: 11,
+                session_id: "s",
+                event: { kind: "state", status: "completed", message: null },
+              },
+            ],
+            has_more: false,
+            composer_prediction: null,
+          },
+        },
+      }),
+    );
+  });
+  expect(view.result.current.session?.status).toBe("completed");
+
+  // Neither late point read may revert status/busy back to running, while still
+  // merging verified `agent_session_open` and settled `side_chat_status`.
+  await act(async () => finishOpenVerifyPoll());
+  expect(view.result.current.session).toMatchObject({
+    status: "completed",
+    agent_session_open: true,
+    agent_session_busy: false,
+  });
+  expect(
+    view.result.current.agentSessionState({
+      ...view.result.current.session!,
+      hostId: "local",
+    }),
+  ).toBe("open");
+
+  await act(async () => finishSideParentRead());
+  expect(view.result.current.session).toMatchObject({
+    status: "completed",
+    agent_session_open: true,
+    agent_session_busy: false,
+    side_chat_status: "completed",
+  });
+});
+
+it("does not revert a completed foreground conversation back to running when an in-flight compensation poll_sync resolves after SessionStates", async () => {
+  unread = false;
+  const runningRow: Session = {
+    ...session(),
+    status: "running",
+    agent_session_busy: true,
+  };
+  let current = runningRow;
+  let resolveStalePollSync!: (value: ProtocolResponse) => void;
+  let pollSyncCalls = 0;
+  mocks.connect.mockResolvedValue({
+    kind: "hello",
+    server_id: "srv-comp-poll",
+    agents: [
+      {
+        id: "claude",
+        name: "Claude Code",
+        available: true,
+        detail: "fixture",
+        provider_protocols: ["anthropic_messages"],
+      },
+    ],
+    event_stream: true,
+    multiplexed_rpc: true,
+    incremental_sync: true,
+    history_window: true,
+  });
+  const base = mocks.request.getMockImplementation()!;
+  mocks.request.mockImplementation(async (host: string, r: Request) => {
+    if (r.method === "sessions")
+      return { kind: "sessions", sessions: [current] };
+    if (r.method === "subscribe_host") {
+      return {
+        kind: "session_states",
+        server_id: "srv-comp-poll",
+        state_seq: 1,
+        runtime_seq: 1,
+        reset: true,
+        patches: [],
+        upserts: [{ session: current, last_event_seq: 10, updated_at: 1 }],
+      };
+    }
+    if (r.method === "set_focus_session") return { kind: "ok" };
+    if (r.method === "history") {
+      return {
+        kind: "history",
+        session: current,
+        events: [
+          {
+            seq: 10,
+            at: 10,
+            session_id: "s",
+            event: { kind: "user", text: "Run task", request_id: "req-comp" },
+          },
+        ],
+        has_more: false,
+        needs_earlier: false,
+        before: null,
+        composer_prediction: null,
+      };
+    }
+    if (r.method === "poll_sync") {
+      pollSyncCalls += 1;
+      if (pollSyncCalls === 1) {
+        return new Promise<ProtocolResponse>((resolve) => {
+          resolveStalePollSync = resolve;
+        });
+      }
+      return {
+        kind: "events",
+        session: current,
+        events: [
+          {
+            seq: 11,
+            at: 11,
+            session_id: "s",
+            event: { kind: "text", text: "Done." },
+          },
+          {
+            seq: 12,
+            at: 12,
+            session_id: "s",
+            event: { kind: "state", status: "completed", message: null },
+          },
+        ],
+        has_more: false,
+        composer_prediction: null,
+      };
+    }
+    return base(host, r);
+  });
+
+  const view = renderHook(useWorkbench);
+  await act(async () => {});
+  await act(async () =>
+    view.result.current.openSession({ ...runningRow, hostId: "local" }),
+  );
+
+  // Trigger the 10s active compensation `poll_sync`, which hangs in flight on the Read lane.
+  await act(async () => {
+    await vi.advanceTimersByTimeAsync(10_000);
+  });
+  expect(pollSyncCalls).toBe(1);
+  expect(resolveStalePollSync).toBeTypeOf("function");
+
+  // Turn completes on the server; SessionStates arrives first on the Sync stream.
+  current = {
+    ...runningRow,
+    status: "completed",
+    agent_session_busy: false,
+    unread: true,
+  };
+  await act(async () => {
+    window.dispatchEvent(
+      new CustomEvent(HOST_STREAM_EVENT, {
+        detail: {
+          host_id: "local",
+          server_id: "srv-comp-poll",
+          event: {
+            kind: "session_states",
+            server_id: "srv-comp-poll",
+            state_seq: 2,
+            runtime_seq: 2,
+            reset: false,
+            patches: [],
+            upserts: [{ session: current, last_event_seq: 12, updated_at: 2 }],
+          },
+        },
+      }),
+    );
+  });
+  expect(view.result.current.session?.status).toBe("completed");
+
+  // Resolve the stale pre-completion poll_sync (`status: "running"`, no new events).
+  // It must NOT revert `session.status` back to "running", and must immediately catch up to seq 12.
+  await act(async () => {
+    resolveStalePollSync({
+      kind: "events",
+      session: runningRow,
+      events: [],
+      has_more: false,
+    });
+  });
+  expect(view.result.current.session).toMatchObject({
+    status: "completed",
+    agent_session_busy: false,
+  });
+  expect(pollSyncCalls).toBe(2);
+  expect(view.result.current.events.map((e) => e.seq)).toEqual([10, 11, 12]);
+});

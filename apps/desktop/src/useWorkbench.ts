@@ -145,10 +145,20 @@ type HostSyncWatermark = {
 type SessionSyncWatermark = {
   stateSeq: number;
   runtimeSeq: number;
+  order?: number;
   archived?: boolean;
   projectId?: string;
   session?: Session;
   patch?: Extract<Response, { kind: "session_states" }>["patches"][number];
+};
+
+type SessionReadSnapshot = {
+  serverId: string | undefined;
+  stateSeq: number;
+  runtimeSeq: number;
+  lastEventSeq: number;
+  localMutationGen: number;
+  hadHostWatermark: boolean;
 };
 
 type SessionsFetchSnapshot = {
@@ -364,6 +374,9 @@ export function useWorkbench() {
   }
   const [projectId, setProjectId] = useState("");
   const [sessions, setSessions] = useState<Session[]>([]);
+  const sessionsRef = useRef(sessions);
+  sessionsRef.current = sessions;
+  const pinCacheRef = useRef<Record<string, Session[]>>({});
   const [sessionId, setSessionId] = useState("");
   const [draftWorkspaceId, setDraftWorkspaceId] = useState(() =>
     crypto.randomUUID(),
@@ -402,8 +415,9 @@ export function useWorkbench() {
     new BoundedMap<string, SessionSyncWatermark>(MAX_SESSION_META_ENTRIES),
   );
   const localMutationSeq = useRef(0);
+  const appliedSessionOrder = useRef(0);
   const localSessionMutations = useRef(
-    new BoundedMap<string, { gen: number; session: Session }>(
+    new BoundedMap<string, { gen: number; order: number; session: Session }>(
       MAX_SESSION_META_ENTRIES,
     ),
   );
@@ -696,11 +710,13 @@ export function useWorkbench() {
           frame.reset && frame.upserts.length < SESSION_STATES_RESET_LIMIT,
       });
       for (const upsert of frame.upserts) {
+        appliedSessionOrder.current += 1;
         sessionSyncWatermarks.current.set(
           JSON.stringify([targetHostId, upsert.session.id]),
           {
             stateSeq: frame.state_seq,
             runtimeSeq: frame.runtime_seq,
+            order: appliedSessionOrder.current,
             archived: upsert.session.archived,
             projectId: upsert.session.project_id,
             session: upsert.session,
@@ -708,11 +724,13 @@ export function useWorkbench() {
         );
       }
       for (const patch of frame.patches) {
+        appliedSessionOrder.current += 1;
         sessionSyncWatermarks.current.set(
           JSON.stringify([targetHostId, patch.id]),
           {
             stateSeq: frame.state_seq,
             runtimeSeq: frame.runtime_seq,
+            order: appliedSessionOrder.current,
             archived: patch.archived,
             projectId: patch.project_id,
             patch,
@@ -726,12 +744,13 @@ export function useWorkbench() {
       // earlier completion for session A must still apply A while filtering out B.
       let resyncStateSeq = Math.min(prev.stateSeq, frame.state_seq);
       let resyncRuntimeSeq = Math.min(prev.runtimeSeq, frame.runtime_seq);
+      let sawBehindKnownEvents = false;
       const classifySession = (
         sessionId: string,
+        itemLastEventSeq: number,
       ): "apply" | "stale" | "crossed" => {
-        const wm = sessionSyncWatermarks.current.get(
-          JSON.stringify([targetHostId, sessionId]),
-        ) ?? {
+        const key = JSON.stringify([targetHostId, sessionId]);
+        const wm = sessionSyncWatermarks.current.get(key) ?? {
           stateSeq: prev.resetStateSeq,
           runtimeSeq: prev.resetRuntimeSeq,
         };
@@ -749,25 +768,38 @@ export function useWorkbench() {
           resyncRuntimeSeq = Math.min(resyncRuntimeSeq, wm.runtimeSeq);
           return "crossed";
         }
+        const knownEventSeq = Math.max(
+          knownSessionMeta.current.get(key)?.lastEventSeq ?? 0,
+          foregroundCursors.current.get(key) ?? 0,
+        );
+        if (itemLastEventSeq > 0 && itemLastEventSeq < knownEventSeq) {
+          sawBehindKnownEvents = true;
+          return "stale";
+        }
         return "apply";
       };
       let sawCrossed = false;
       const keptUpserts = frame.upserts.filter((upsert) => {
-        const verdict = classifySession(upsert.session.id);
+        const verdict = classifySession(
+          upsert.session.id,
+          upsert.last_event_seq,
+        );
         if (verdict === "crossed") sawCrossed = true;
         return verdict === "apply";
       });
       const keptPatches = frame.patches.filter((patch) => {
-        const verdict = classifySession(patch.id);
+        const verdict = classifySession(patch.id, patch.last_event_seq);
         if (verdict === "crossed") sawCrossed = true;
         return verdict === "apply";
       });
       for (const upsert of keptUpserts) {
+        appliedSessionOrder.current += 1;
         sessionSyncWatermarks.current.set(
           JSON.stringify([targetHostId, upsert.session.id]),
           {
             stateSeq: frame.state_seq,
             runtimeSeq: frame.runtime_seq,
+            order: appliedSessionOrder.current,
             archived: upsert.session.archived,
             projectId: upsert.session.project_id,
             session: upsert.session,
@@ -777,9 +809,11 @@ export function useWorkbench() {
       for (const patch of keptPatches) {
         const key = JSON.stringify([targetHostId, patch.id]);
         const prevWm = sessionSyncWatermarks.current.get(key);
+        appliedSessionOrder.current += 1;
         sessionSyncWatermarks.current.set(key, {
           stateSeq: frame.state_seq,
           runtimeSeq: frame.runtime_seq,
+          order: appliedSessionOrder.current,
           archived: patch.archived,
           projectId: patch.project_id,
           ...(prevWm?.session
@@ -795,6 +829,8 @@ export function useWorkbench() {
           frame.state_seq > prev.stateSeq);
       if (sawCrossed || hostCrossed) {
         triggerUnifiedResync(resyncStateSeq, resyncRuntimeSeq);
+      } else if (sawBehindKnownEvents) {
+        hostCompensationTriggers.current.get(targetHostId)?.();
       }
       if (
         frame.state_seq >= prev.stateSeq &&
@@ -978,6 +1014,7 @@ export function useWorkbench() {
     });
   }, []);
   const [pinCache, setPinCache] = useState(readPinnedCache);
+  pinCacheRef.current = pinCache;
   const pendingSession = useRef<{
     hostId: string;
     projectId: string;
@@ -1372,6 +1409,98 @@ export function useWorkbench() {
   );
   const openSessionChecks = useRef(new Set<string>());
   const [openCheckTick, setOpenCheckTick] = useState(0);
+  const [fenceRestoreTick, setFenceRestoreTick] = useState(0);
+  function captureSessionReadSnapshot(
+    targetHostId: string,
+    targetSessionId: string,
+  ): SessionReadSnapshot {
+    const key = JSON.stringify([targetHostId, targetSessionId]);
+    const hostWm = hostSyncWatermarks.current.get(targetHostId);
+    const sWm = sessionSyncWatermarks.current.get(key);
+    const meta = knownSessionMeta.current.get(key);
+    const fgCursor = foregroundCursors.current.get(key) ?? 0;
+    return {
+      serverId: hostHellos.current.get(targetHostId)?.server_id,
+      stateSeq: sWm?.stateSeq ?? hostWm?.resetStateSeq ?? 0,
+      runtimeSeq: sWm?.runtimeSeq ?? hostWm?.resetRuntimeSeq ?? 0,
+      lastEventSeq: Math.max(meta?.lastEventSeq ?? 0, fgCursor),
+      localMutationGen: localSessionMutations.current.get(key)?.gen ?? 0,
+      hadHostWatermark: hostWm !== undefined,
+    };
+  }
+  function inspectSessionReadAdvance(
+    targetHostId: string,
+    targetSessionId: string,
+    snap: SessionReadSnapshot,
+  ) {
+    const key = JSON.stringify([targetHostId, targetSessionId]);
+    const hostWm = hostSyncWatermarks.current.get(targetHostId);
+    const sWm = sessionSyncWatermarks.current.get(key);
+    const meta = knownSessionMeta.current.get(key);
+    const fgCursor = foregroundCursors.current.get(key) ?? 0;
+    const localMut = localSessionMutations.current.get(key);
+    const curLastEventSeq = Math.max(meta?.lastEventSeq ?? 0, fgCursor);
+    const stateAdvanced =
+      sWm !== undefined &&
+      (snap.hadHostWatermark
+        ? sWm.stateSeq > snap.stateSeq
+        : hostWm !== undefined && sWm.stateSeq > hostWm.resetStateSeq);
+    const runtimeAdvanced =
+      sWm !== undefined &&
+      (snap.hadHostWatermark
+        ? sWm.runtimeSeq > snap.runtimeSeq
+        : hostWm !== undefined && sWm.runtimeSeq > hostWm.resetRuntimeSeq);
+    const baselineSettledDuringRead =
+      !snap.hadHostWatermark &&
+      sWm !== undefined &&
+      ((sWm.session !== undefined && !isSessionStatusActive(sWm.session)) ||
+        (sWm.patch !== undefined &&
+          sWm.patch.status !== "running" &&
+          sWm.patch.status !== "waiting" &&
+          sWm.patch.agent_session_busy !== true));
+    const eventsAdvanced =
+      snap.hadHostWatermark && curLastEventSeq > snap.lastEventSeq;
+    const localMutAdvanced = (localMut?.gen ?? 0) > snap.localMutationGen;
+    return {
+      stateAdvanced,
+      runtimeAdvanced,
+      baselineSettledDuringRead,
+      eventsAdvanced,
+      localMutAdvanced,
+      anyAdvanced:
+        stateAdvanced || runtimeAdvanced || eventsAdvanced || localMutAdvanced,
+      curLastEventSeq,
+    };
+  }
+  function resolveLatestSession(
+    targetHostId: string,
+    fallback: Session,
+  ): Session {
+    const key = JSON.stringify([targetHostId, fallback.id]);
+    const inSessions =
+      selection.current.hostId === targetHostId &&
+      selection.current.projectId === fallback.project_id
+        ? sessionsRef.current.find((s) => s.id === fallback.id)
+        : undefined;
+    const inPinned = (pinCacheRef.current[targetHostId] ?? []).find(
+      (s) => s.id === fallback.id,
+    );
+    let latest = inSessions ?? inPinned ?? fallback;
+    const sWm = sessionSyncWatermarks.current.get(key);
+    const localMut = localSessionMutations.current.get(key);
+    const syncOrder = sWm?.order ?? 0;
+    const mutOrder = localMut?.order ?? 0;
+    if (mutOrder > syncOrder && localMut) {
+      latest = localMut.session;
+    } else if (syncOrder > 0 && sWm) {
+      if (sWm.session) {
+        latest = sWm.session;
+      } else if (sWm.patch) {
+        latest = applySessionPatch(latest, sWm.patch);
+      }
+    }
+    return latest;
+  }
   function consumeOpenSessionCheck(targetHostId: string, value: Session) {
     const key = agentSessionKey(targetHostId, value.id);
     if (
@@ -2037,7 +2166,7 @@ export function useWorkbench() {
     async function maybeAcknowledgeRead(
       currentSession: Session,
       hasMore: boolean,
-    ): Promise<Session> {
+    ): Promise<{ session: Session; updated: boolean }> {
       if (
         !markingRead &&
         currentSession.unread &&
@@ -2048,20 +2177,40 @@ export function useWorkbench() {
         foregroundPage.current !== "skills"
       ) {
         markingRead = true;
+        const ackSnap = captureSessionReadSnapshot(hostId, sessionId);
         try {
           const read = await request(hostId, {
             method: "mark_session_unread",
             session_id: sessionId,
             unread: false,
           });
-          if (!disposed && read.kind === "session") return read.session;
+          if (!disposed && read.kind === "session") {
+            const adv = inspectSessionReadAdvance(hostId, sessionId, ackSnap);
+            if (!adv.anyAdvanced) {
+              return { session: read.session, updated: true };
+            }
+            const latest = resolveLatestSession(hostId, read.session);
+            if (
+              !adv.eventsAdvanced &&
+              !["running", "waiting"].includes(latest.status)
+            ) {
+              return {
+                session: latest.unread ? { ...latest, unread: false } : latest,
+                updated: latest.unread,
+              };
+            }
+            return { session: latest, updated: false };
+          }
         } catch {
           // Retry ordinary acknowledgement errors; transport failures notify the host owner.
         } finally {
           markingRead = false;
         }
       }
-      return currentSession;
+      return {
+        session: resolveLatestSession(hostId, currentSession),
+        updated: false,
+      };
     }
     function recordKnownMeta(currentSession: Session, seq: number) {
       const prev = knownSessionMeta.current.get(scope);
@@ -2071,20 +2220,60 @@ export function useWorkbench() {
         unread: currentSession.unread,
       });
     }
+    function isEventsSessionStale(
+      frameSession: Session,
+      frameMaxEventSeq: number,
+      fromPush: boolean,
+      readSnap?: SessionReadSnapshot,
+    ): boolean {
+      if (fromPush) {
+        const curKnownSeq = Math.max(
+          knownSessionMeta.current.get(scope)?.lastEventSeq ?? 0,
+          cursor,
+        );
+        return (
+          frameMaxEventSeq > 0 &&
+          curKnownSeq > Math.max(cursor, frameMaxEventSeq)
+        );
+      }
+      if (!readSnap) return false;
+      const adv = inspectSessionReadAdvance(hostId, sessionId, readSnap);
+      if (
+        adv.baselineSettledDuringRead &&
+        isSessionStatusActive(frameSession)
+      ) {
+        return true;
+      }
+      if (!adv.anyAdvanced) return false;
+      return !(frameMaxEventSeq > adv.curLastEventSeq && !adv.localMutAdvanced);
+    }
     async function applyEventsFrame(
       r: Extract<Response, { kind: "events" }>,
       epoch: number,
       fromPush: boolean,
       usePollSync: boolean,
       activeHello: Extract<Response, { kind: "hello" }> | undefined,
+      readSnap?: SessionReadSnapshot,
     ) {
       if (!currentPredictionFrame(r)) return;
-      consumePrediction(r, epoch);
-      cursor = Math.max(cursor, r.events.at(-1)?.seq ?? cursor);
+      const frameMaxEventSeq = r.events.at(-1)?.seq ?? 0;
+      const staleSessionFrame = isEventsSessionStale(
+        r.session,
+        frameMaxEventSeq,
+        fromPush,
+        readSnap,
+      );
+      consumePrediction(
+        staleSessionFrame
+          ? { ...r, session: resolveLatestSession(hostId, r.session) }
+          : r,
+        epoch,
+      );
+      cursor = Math.max(cursor, frameMaxEventSeq || cursor);
       foregroundCursors.current.set(scope, cursor);
       lastSyncedConnectionVersions.current.set(scope, connectionVersion);
-      if (r.session_rev) lastSessionRev = r.session_rev;
-      if (!r.prediction_unchanged) {
+      if (r.session_rev && !staleSessionFrame) lastSessionRev = r.session_rev;
+      if (!r.prediction_unchanged && !staleSessionFrame) {
         lastPredictionKey = r.composer_prediction
           ? `${r.composer_prediction.status}:${r.composer_prediction.source_request_id ?? ""}:${r.composer_prediction.generation_id ?? ""}`
           : undefined;
@@ -2137,18 +2326,29 @@ export function useWorkbench() {
       if (fromPush && cursor >= pendingGraceSeq) {
         clearGraceTimer();
       }
-      // Publish incoming pushed state immediately before acknowledging read so
-      // streaming output renders with zero extra round-trip latency.
-      if (fromPush) {
+      let nextSession: Session;
+      if (staleSessionFrame) {
+        if (fromPush) {
+          scheduleGraceCompensation(FOCUSED_PUSH_GRACE_MS);
+        }
+        nextSession = resolveLatestSession(hostId, r.session);
+        lastObservedSession = nextSession;
+      } else {
+        // Publish incoming state immediately before acknowledging read so
+        // streaming output renders with zero extra round-trip latency and a slow
+        // read acknowledgement never clobbers newer concurrent session updates.
         lastObservedSession = r.session;
         recordKnownMeta(r.session, cursor);
         updateSession(hostId, r.session);
+        const ack = await maybeAcknowledgeRead(r.session, r.has_more);
+        if (disposed) return;
+        nextSession = ack.session;
+        lastObservedSession = nextSession;
+        if (ack.updated) {
+          recordKnownMeta(nextSession, cursor);
+          updateSession(hostId, nextSession);
+        }
       }
-      const nextSession = await maybeAcknowledgeRead(r.session, r.has_more);
-      if (disposed) return;
-      lastObservedSession = nextSession;
-      recordKnownMeta(nextSession, cursor);
-      updateSession(hostId, nextSession);
       consumeOpenSessionCheck(hostId, nextSession);
       const predictionPending =
         r.composer_prediction?.status === "pending" ||
@@ -2229,6 +2429,7 @@ export function useWorkbench() {
         const activeHello = hostHellos.current.get(hostId);
         const usePollSync =
           !initialWindow && activeHello?.incremental_sync === true;
+        const readSnap = captureSessionReadSnapshot(hostId, sessionId);
         const r = await request(
           hostId,
           initialWindow
@@ -2269,8 +2470,6 @@ export function useWorkbench() {
         )
           return;
         if (r.kind === "history") {
-          if (livePredictionFrame) consumePrediction(r, epoch);
-          else harvestPredictionSend(predictionSendScope, r.events, sessionId);
           const next = r.before;
           if (
             r.has_more &&
@@ -2279,17 +2478,36 @@ export function useWorkbench() {
             throw new Error("对话分页未前进，请重试");
           before = next ?? before;
           replay = appendEvents(r.events, replay);
+          const replayMaxSeq = replay.at(-1)?.seq ?? 0;
+          const staleHistorySession = isEventsSessionStale(
+            r.session,
+            replayMaxSeq,
+            false,
+            readSnap,
+          );
+          if (livePredictionFrame) {
+            consumePrediction(
+              staleHistorySession
+                ? { ...r, session: resolveLatestSession(hostId, r.session) }
+                : r,
+              epoch,
+            );
+          } else {
+            harvestPredictionSend(predictionSendScope, r.events, sessionId);
+          }
           if (r.needs_earlier && r.has_more) {
             timer = setTimeout(() => void poll(), 0);
             return;
           }
-          cursor = Math.max(cursor, replay.at(-1)?.seq ?? 0);
+          cursor = Math.max(cursor, replayMaxSeq);
           foregroundCursors.current.set(scope, cursor);
           lastSyncedConnectionVersions.current.set(scope, connectionVersion);
-          if (r.composer_prediction) {
-            lastPredictionKey = `${r.composer_prediction.status}:${r.composer_prediction.source_request_id ?? ""}:${r.composer_prediction.generation_id ?? ""}`;
-          } else {
-            lastPredictionKey = undefined;
+          if (!staleHistorySession) {
+            if (r.composer_prediction) {
+              lastPredictionKey = `${r.composer_prediction.status}:${r.composer_prediction.source_request_id ?? ""}:${r.composer_prediction.generation_id ?? ""}`;
+            } else {
+              lastPredictionKey = undefined;
+            }
           }
           activeEventsRef.current = { scope, events: replay };
           activeEarlierRef.current = {
@@ -2301,15 +2519,26 @@ export function useWorkbench() {
           setEvents(replay);
           setHasEarlierHistory(r.has_more);
           setHistoryReadyScope(scope);
-          let nextSession = r.session;
-          if (useEventStream) {
+          let nextSession: Session;
+          if (staleHistorySession) {
+            nextSession = resolveLatestSession(hostId, r.session);
+            lastObservedSession = nextSession;
+          } else {
+            nextSession = r.session;
+            lastObservedSession = nextSession;
+            recordKnownMeta(nextSession, cursor);
             updateSession(hostId, nextSession);
-            nextSession = await maybeAcknowledgeRead(nextSession, false);
-            if (disposed) return;
+            if (useEventStream) {
+              const ack = await maybeAcknowledgeRead(nextSession, false);
+              if (disposed) return;
+              nextSession = ack.session;
+              lastObservedSession = nextSession;
+              if (ack.updated) {
+                recordKnownMeta(nextSession, cursor);
+                updateSession(hostId, nextSession);
+              }
+            }
           }
-          lastObservedSession = nextSession;
-          recordKnownMeta(nextSession, cursor);
-          updateSession(hostId, nextSession);
           consumeOpenSessionCheck(hostId, nextSession);
           replay = [];
           initialWindow = false;
@@ -2319,6 +2548,7 @@ export function useWorkbench() {
           if (useEventStream) {
             queueFocusSession(hostId, sessionId, cursor);
             const predictionPending =
+              !staleHistorySession &&
               r.composer_prediction?.status === "pending";
             const sessionActive =
               nextSession.status === "running" ||
@@ -2336,7 +2566,14 @@ export function useWorkbench() {
           return;
         }
         if (r.kind === "events") {
-          await applyEventsFrame(r, epoch, false, usePollSync, activeHello);
+          await applyEventsFrame(
+            r,
+            epoch,
+            false,
+            usePollSync,
+            activeHello,
+            readSnap,
+          );
         }
       } catch (e) {
         if (!disposed && !(e instanceof HostConnectionError)) {
@@ -2451,12 +2688,19 @@ export function useWorkbench() {
     };
     const onWindowFocus = () => {
       if (!useEventStream || disposed || replaying) return;
-      if (lastObservedSession?.unread && !lastObservedActive) {
-        void maybeAcknowledgeRead(lastObservedSession, false).then((next) => {
-          if (!disposed && next !== lastObservedSession) {
-            lastObservedSession = next;
-            recordKnownMeta(next, cursor);
-            setSessions((previous) => replaceSessionIfChanged(previous, next));
+      const candidate = lastObservedSession
+        ? resolveLatestSession(hostId, lastObservedSession)
+        : undefined;
+      if (
+        candidate?.unread &&
+        !isSessionStatusActive(candidate) &&
+        !lastObservedActive
+      ) {
+        void maybeAcknowledgeRead(candidate, false).then((ack) => {
+          if (!disposed && ack.updated) {
+            lastObservedSession = ack.session;
+            recordKnownMeta(ack.session, cursor);
+            updateSession(hostId, ack.session);
           }
         });
       }
@@ -2513,7 +2757,14 @@ export function useWorkbench() {
         queueFocusSession(hostId, null, null);
       }
     };
-  }, [sessionId, projectId, hostId, connected, hostConnectionVersions[hostId]]);
+  }, [
+    sessionId,
+    projectId,
+    hostId,
+    connected,
+    hostConnectionVersions[hostId],
+    fenceRestoreTick,
+  ]);
   useEffect(() => {
     if (!native || !sessionId) return;
     const targetHost = hostId,
@@ -2599,6 +2850,7 @@ export function useWorkbench() {
                 ? acknowledgement.message
                 : "Agent 会话准备失败，请重试",
             );
+          const pollSnap = captureSessionReadSnapshot(targetHost, targetId);
           const result = await request(targetHost, {
             method: "poll",
             session_id: targetId,
@@ -2621,7 +2873,28 @@ export function useWorkbench() {
                 : "Agent 会话尚未打开，请重试",
             );
           evidence.current.set(key, evidenceVersion);
-          updateSession(targetHost, result.session);
+          const adv = inspectSessionReadAdvance(targetHost, targetId, pollSnap);
+          const staleAgainstBaseline =
+            adv.baselineSettledDuringRead &&
+            isSessionStatusActive(result.session);
+          if (!adv.anyAdvanced && !staleAgainstBaseline) {
+            updateSession(targetHost, result.session);
+          } else if (!adv.runtimeAdvanced) {
+            const latest = resolveLatestSession(targetHost, result.session);
+            if (!latest.archived && !latest.agent_close_pending) {
+              const patched: Session = {
+                ...latest,
+                agent_session_open: result.session.agent_session_open,
+                ...(latest.native_id === null &&
+                result.session.native_id !== null
+                  ? { native_id: result.session.native_id }
+                  : {}),
+              };
+              if (!sameSession(latest, patched)) {
+                updateSession(targetHost, patched);
+              }
+            }
+          }
           clearAgentSessionTransition(key);
         })
         .catch((e) => {
@@ -2662,15 +2935,18 @@ export function useWorkbench() {
     session?.archived,
     session?.agent_close_pending,
     openCheckTick,
+    fenceRestoreTick,
     restoreVersions[hostId],
     hostConnectionVersions[hostId],
   ]);
   function updateSession(targetHostId: string, value: Session) {
     localMutationSeq.current += 1;
+    appliedSessionOrder.current += 1;
     localSessionMutations.current.set(
       JSON.stringify([targetHostId, value.id]),
       {
         gen: localMutationSeq.current,
+        order: appliedSessionOrder.current,
         session: value,
       },
     );
@@ -2726,6 +3002,7 @@ export function useWorkbench() {
     }
     const connectionVersion = connectionVersions.current.get(targetHostId);
     const server = hostHellos.current.get(targetHostId)?.server_id;
+    const readSnap = captureSessionReadSnapshot(targetHostId, parentId);
     void request(targetHostId, {
       method: "session",
       session_id: parentId,
@@ -2740,7 +3017,21 @@ export function useWorkbench() {
           hostHellos.current.get(targetHostId)?.server_id !== server
         )
           return;
-        updateSession(targetHostId, result.session);
+        const adv = inspectSessionReadAdvance(targetHostId, parentId, readSnap);
+        const staleAgainstBaseline =
+          adv.baselineSettledDuringRead &&
+          isSessionStatusActive(result.session);
+        if (!adv.anyAdvanced && !staleAgainstBaseline) {
+          updateSession(targetHostId, result.session);
+        } else if (!adv.stateAdvanced) {
+          const latest = resolveLatestSession(targetHostId, result.session);
+          if (latest.side_chat_status !== result.session.side_chat_status) {
+            updateSession(targetHostId, {
+              ...latest,
+              side_chat_status: result.session.side_chat_status,
+            });
+          }
+        }
       })
       .catch(() => {
         /* Periodic session polling reconciles transient errors. */
@@ -2855,15 +3146,25 @@ export function useWorkbench() {
       projectId: target.project_id,
       id: target.id,
     };
+    const targetKey = JSON.stringify([target.hostId, target.id]);
+    const targetHostWm = hostSyncWatermarks.current.get(target.hostId);
+    const targetSessionWm = sessionSyncWatermarks.current.get(targetKey);
+    const seededTarget =
+      targetHostWm &&
+      targetSessionWm &&
+      (targetSessionWm.stateSeq > targetHostWm.resetStateSeq ||
+        targetSessionWm.runtimeSeq > targetHostWm.resetRuntimeSeq)
+        ? resolveLatestSession(target.hostId, target)
+        : target;
     if (
       target.hostId === current.hostId &&
       target.project_id === current.projectId
     ) {
       pendingSession.current = null;
       setSessions((old) =>
-        old.some((s) => s.id === target.id) ? old : [target, ...old],
+        old.some((s) => s.id === target.id) ? old : [seededTarget, ...old],
       );
-    } else setSessions([target]);
+    } else setSessions([seededTarget]);
     selectedSessionId.current = target.id;
     const scope = JSON.stringify([target.hostId, target.id]);
     openSessionChecks.current.add(scope);
@@ -3381,6 +3682,7 @@ export function useWorkbench() {
           ...currentHostConnectionVersions.current,
           [value.id]: previousVersion,
         };
+        setFenceRestoreTick((tick) => tick + 1);
       }
       throw error;
     }
