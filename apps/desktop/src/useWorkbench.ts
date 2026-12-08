@@ -1360,6 +1360,46 @@ export function useWorkbench() {
   const [agentSessionTransitions, setAgentSessionTransitions] = useState<
     Record<string, AgentSessionTransition>
   >({});
+  const unmounted = useRef(false);
+  useEffect(() => {
+    unmounted.current = false;
+    return () => {
+      unmounted.current = true;
+    };
+  }, []);
+  const inFlightAgentOpens = useRef(
+    new Map<string, { token: string; promise: Promise<void> }>(),
+  );
+  const openSessionChecks = useRef(new Set<string>());
+  const [openCheckTick, setOpenCheckTick] = useState(0);
+  function consumeOpenSessionCheck(targetHostId: string, value: Session) {
+    const key = agentSessionKey(targetHostId, value.id);
+    if (
+      openSessionChecks.current.delete(key) &&
+      value.agent !== "cursor" &&
+      value.agent_session_open === false &&
+      !value.archived &&
+      !value.agent_close_pending
+    ) {
+      setOpenCheckTick((tick) => tick + 1);
+    }
+  }
+  function clearAgentSessionTransition(key: string, pendingOnly = false) {
+    setAgentSessionTransitions((old) => {
+      const current = old[key];
+      if (!current) return old;
+      if (
+        pendingOnly &&
+        current.phase !== "opening" &&
+        current.phase !== "restoring"
+      ) {
+        return old;
+      }
+      const next = { ...old };
+      delete next[key];
+      return next;
+    });
+  }
   // Native-open evidence is reserved for a live Agent process. Cursor Open
   // prepares only its Host actor; idle per-turn sessions have no native process.
   const openedEvidence = useRef(
@@ -1510,6 +1550,27 @@ export function useWorkbench() {
   function updateProjects(id: string, values: Project[]) {
     setCatalog((old) => ({ ...old, [id]: values }));
   }
+  function reconcileConnectedHost(targetId: string, nextServerId: string) {
+    const oldServer = seenServers.current.get(targetId);
+    const serverChanged = Boolean(oldServer && oldServer !== nextServerId);
+    if (serverChanged) {
+      clearHostHistory(targetId);
+      clearSubagentHostCache(targetId, nextServerId);
+      clearHostSessionMeta(targetId);
+    }
+    if (lostHosts.current.delete(targetId) || serverChanged) {
+      const nextRestore = (currentRestoreVersions.current[targetId] ?? 0) + 1;
+      currentRestoreVersions.current = {
+        ...currentRestoreVersions.current,
+        [targetId]: nextRestore,
+      };
+      setRestoreVersions((old) => ({
+        ...old,
+        [targetId]: nextRestore,
+      }));
+    }
+    seenServers.current.set(targetId, nextServerId);
+  }
   function initializeHost(target: Host, force = false, password?: string) {
     const hello = !force && cachedHello(target);
     if (hello)
@@ -1528,10 +1589,12 @@ export function useWorkbench() {
         ([id]) => id !== target.id,
       ),
     );
+    let replacedTransport = false;
     const promise = (async (): Promise<HostInitialization> => {
       const hello = await connectWithPrompt(target, !force, password);
       if (hello.kind !== "hello")
         throw new Error(hello.kind === "error" ? hello.message : "连接失败");
+      replacedTransport = true;
       const result = await request(target.id, { method: "projects" });
       if (result.kind !== "projects") throw new Error("无法加载主机项目");
       // Publish both identities synchronously before React commits the new version.
@@ -1544,16 +1607,28 @@ export function useWorkbench() {
       if (selection.current.hostId === target.id) invalidatePrediction();
       setHostConnectionVersions((old) => ({ ...old, [target.id]: version }));
       return { hello, projects: result.projects, reused: false };
-    })().finally(() => {
-      if (initializingHosts.current.get(key) === promise)
-        initializingHosts.current.delete(key);
-    });
+    })()
+      .catch((error) => {
+        if (replacedTransport) {
+          liveHosts.current.delete(target.id);
+          lostHosts.current.add(target.id);
+          if (selection.current.hostId === target.id) {
+            setConnected(false);
+          }
+        }
+        throw error;
+      })
+      .finally(() => {
+        if (initializingHosts.current.get(key) === promise)
+          initializingHosts.current.delete(key);
+      });
     initializingHosts.current.set(key, promise);
     return promise;
   }
   async function refreshHost(target: Host, force = true) {
     try {
       const result = await initializeHost(target, force);
+      reconcileConnectedHost(target.id, result.hello.server_id);
       connectedHosts.current.add(target.id);
       liveHosts.current.add(target.id);
       updateProjects(target.id, result.projects);
@@ -1564,6 +1639,12 @@ export function useWorkbench() {
       }
     } catch (e) {
       liveHosts.current.delete(target.id);
+      lostHosts.current.add(target.id);
+      currentHostConnectionVersions.current = Object.fromEntries(
+        Object.entries(currentHostConnectionVersions.current).filter(
+          ([id]) => id !== target.id,
+        ),
+      );
       setHostErrors((old) => ({ ...old, [target.id]: message(e) }));
       if (target.id === selection.current.hostId) {
         setConnected(false);
@@ -1580,6 +1661,7 @@ export function useWorkbench() {
       void initializeHost(target)
         .then((result) => {
           if (!disposed) {
+            reconcileConnectedHost(target.id, result.hello.server_id);
             connectedHosts.current.add(target.id);
             liveHosts.current.add(target.id);
             updateProjects(target.id, result.projects);
@@ -1611,22 +1693,7 @@ export function useWorkbench() {
     void initializeHost(host, force)
       .then(({ hello: r, projects: hostProjects, reused }) => {
         if (disposed) return;
-        const oldServer = seenServers.current.get(host.id);
-        if (oldServer && oldServer !== r.server_id) {
-          clearHostHistory(host.id);
-          clearSubagentHostCache(host.id, r.server_id);
-          clearHostSessionMeta(host.id);
-        }
-        if (
-          lostHosts.current.delete(host.id) ||
-          (oldServer && oldServer !== r.server_id)
-        ) {
-          setRestoreVersions((old) => ({
-            ...old,
-            [host.id]: (old[host.id] ?? 0) + 1,
-          }));
-        }
-        seenServers.current.set(host.id, r.server_id);
+        reconcileConnectedHost(host.id, r.server_id);
         setServerId(r.server_id);
         setAgents(r.agents);
         let missingProject = false;
@@ -2075,13 +2142,14 @@ export function useWorkbench() {
       if (fromPush) {
         lastObservedSession = r.session;
         recordKnownMeta(r.session, cursor);
-        setSessions((previous) => replaceSessionIfChanged(previous, r.session));
+        updateSession(hostId, r.session);
       }
       const nextSession = await maybeAcknowledgeRead(r.session, r.has_more);
       if (disposed) return;
       lastObservedSession = nextSession;
       recordKnownMeta(nextSession, cursor);
-      setSessions((previous) => replaceSessionIfChanged(previous, nextSession));
+      updateSession(hostId, nextSession);
+      consumeOpenSessionCheck(hostId, nextSession);
       const predictionPending =
         r.composer_prediction?.status === "pending" ||
         (r.prediction_unchanged === true &&
@@ -2235,17 +2303,14 @@ export function useWorkbench() {
           setHistoryReadyScope(scope);
           let nextSession = r.session;
           if (useEventStream) {
-            setSessions((previous) =>
-              replaceSessionIfChanged(previous, nextSession),
-            );
+            updateSession(hostId, nextSession);
             nextSession = await maybeAcknowledgeRead(nextSession, false);
             if (disposed) return;
           }
           lastObservedSession = nextSession;
           recordKnownMeta(nextSession, cursor);
-          setSessions((previous) =>
-            replaceSessionIfChanged(previous, nextSession),
-          );
+          updateSession(hostId, nextSession);
+          consumeOpenSessionCheck(hostId, nextSession);
           replay = [];
           initialWindow = false;
           replaying = false;
@@ -2450,19 +2515,27 @@ export function useWorkbench() {
     };
   }, [sessionId, projectId, hostId, connected, hostConnectionVersions[hostId]]);
   useEffect(() => {
-    if (
-      !native ||
-      !connected ||
-      lostHosts.current.has(hostId) ||
-      !sessionId ||
-      !session ||
-      session.archived ||
-      session.agent_close_pending
-    )
-      return;
+    if (!native || !sessionId) return;
     const targetHost = hostId,
       targetId = sessionId;
     const key = agentSessionKey(targetHost, targetId);
+    if (
+      !connected ||
+      lostHosts.current.has(targetHost) ||
+      !session ||
+      session.archived ||
+      session.agent_close_pending
+    ) {
+      if (
+        !connected ||
+        lostHosts.current.has(targetHost) ||
+        session?.archived ||
+        session?.agent_close_pending
+      ) {
+        clearAgentSessionTransition(key, true);
+      }
+      return;
+    }
     const closeVersion = closedVersions.current.get(key) ?? 0;
     const restoreVersion = restoreVersions[targetHost] ?? 0;
     const connectionVersion = hostConnectionVersions[targetHost] ?? 0;
@@ -2474,83 +2547,121 @@ export function useWorkbench() {
     if (
       (perTurn || session.agent_session_open === true) &&
       evidence.current.get(key) === evidenceVersion
-    )
+    ) {
+      clearAgentSessionTransition(key);
       return;
+    }
     const needsRestore =
       evidence.current.has(key) &&
       evidence.current.get(key) !== evidenceVersion;
-    if (session.agent_session_open !== true || needsRestore)
-      setAgentSessionTransitions((old) => ({
-        ...old,
-        [key]: {
-          phase: evidence.current.has(key) ? "restoring" : "opening",
-        },
-      }));
-    let disposed = false;
-    const stale = () =>
-      disposed ||
+    const phase: "opening" | "restoring" = evidence.current.has(key)
+      ? "restoring"
+      : "opening";
+    if (session.agent_session_open !== true || needsRestore) {
+      setAgentSessionTransitions((old) =>
+        old[key]?.phase === phase && !old[key]?.error
+          ? old
+          : {
+              ...old,
+              [key]: { phase },
+            },
+      );
+    }
+    const expectedAgent = session.agent;
+    const token = JSON.stringify([
+      evidenceVersion,
+      closeVersion,
+      expectedAgent,
+    ]);
+    const fenced = () =>
+      unmounted.current ||
       !liveHosts.current.has(targetHost) ||
       lostHosts.current.has(targetHost) ||
       (currentRestoreVersions.current[targetHost] ?? 0) !== restoreVersion ||
       currentHostConnectionVersions.current[targetHost] !== connectionVersion ||
       (closedVersions.current.get(key) ?? 0) !== closeVersion;
-    void request(targetHost, {
-      method: "open_agent_session",
-      session_id: targetId,
-    })
-      .then(async (acknowledgement) => {
-        if (stale()) return;
-        if (acknowledgement.kind !== "ok")
-          throw new Error(
-            acknowledgement.kind === "error"
-              ? acknowledgement.message
-              : "Agent 会话准备失败，请重试",
-          );
-        const result = await request(targetHost, {
-          method: "poll",
-          session_id: targetId,
-          after: Number.MAX_SAFE_INTEGER,
-        });
-        if (stale()) return;
-        if (
-          result.kind !== "events" ||
-          result.session.id !== targetId ||
-          result.session.agent !== session.agent ||
-          result.session.archived ||
-          result.session.agent_close_pending ||
-          (result.session.agent_session_open !== true &&
-            !(perTurn && result.session.agent_session_open === false))
-        )
-          throw new Error(
-            result.kind === "events" &&
-              result.session.agent_session_open === undefined
-              ? "当前 Server 未提供会话状态，请更新 Server"
-              : "Agent 会话尚未打开，请重试",
-          );
-        evidence.current.set(key, evidenceVersion);
-        updateSession(targetHost, result.session);
-        setAgentSessionTransitions((old) => {
-          const next = { ...old };
-          delete next[key];
-          return next;
-        });
+    const isStillSelected = () =>
+      !unmounted.current &&
+      selection.current.hostId === targetHost &&
+      selectedSessionId.current === targetId;
+
+    const existing = inFlightAgentOpens.current.get(key);
+    if (!existing || existing.token !== token) {
+      const promise = request(targetHost, {
+        method: "open_agent_session",
+        session_id: targetId,
       })
-      .catch((e) => {
-        if (stale()) return;
-        setAgentSessionTransitions((old) => ({
-          ...old,
-          [key]: { phase: "error", error: message(e) },
-        }));
-      });
+        .then(async (acknowledgement) => {
+          if (fenced()) return;
+          if (acknowledgement.kind !== "ok")
+            throw new Error(
+              acknowledgement.kind === "error"
+                ? acknowledgement.message
+                : "Agent 会话准备失败，请重试",
+            );
+          const result = await request(targetHost, {
+            method: "poll",
+            session_id: targetId,
+            after: Number.MAX_SAFE_INTEGER,
+          });
+          if (fenced()) return;
+          if (
+            result.kind !== "events" ||
+            result.session.id !== targetId ||
+            result.session.agent !== expectedAgent ||
+            result.session.archived ||
+            result.session.agent_close_pending ||
+            (result.session.agent_session_open !== true &&
+              !(perTurn && result.session.agent_session_open === false))
+          )
+            throw new Error(
+              result.kind === "events" &&
+                result.session.agent_session_open === undefined
+                ? "当前 Server 未提供会话状态，请更新 Server"
+                : "Agent 会话尚未打开，请重试",
+            );
+          evidence.current.set(key, evidenceVersion);
+          updateSession(targetHost, result.session);
+          clearAgentSessionTransition(key);
+        })
+        .catch((e) => {
+          if (fenced()) return;
+          if (isStillSelected()) {
+            setAgentSessionTransitions((old) => ({
+              ...old,
+              [key]: { phase: "error", error: message(e) },
+            }));
+          } else {
+            clearAgentSessionTransition(key, true);
+          }
+        })
+        .finally(() => {
+          if (inFlightAgentOpens.current.get(key)?.promise === promise) {
+            inFlightAgentOpens.current.delete(key);
+          }
+        });
+      inFlightAgentOpens.current.set(key, { token, promise });
+    }
+
     return () => {
-      disposed = true;
+      const replacingSameSelection =
+        isStillSelected() &&
+        liveHosts.current.has(targetHost) &&
+        !lostHosts.current.has(targetHost) &&
+        (closedVersions.current.get(key) ?? 0) === closeVersion;
+      if (!replacingSameSelection) {
+        clearAgentSessionTransition(key, true);
+      }
     };
   }, [
     hostId,
     sessionId,
     connected,
+    session?.id,
+    session?.agent,
     session?.archived,
     session?.agent_close_pending,
+    openCheckTick,
     restoreVersions[hostId],
     hostConnectionVersions[hostId],
   ]);
@@ -2660,6 +2771,8 @@ export function useWorkbench() {
         result.session.agent_session_open === false)
     ) {
       const key = JSON.stringify([targetHostId, action.session_id]);
+      openSessionChecks.current.delete(key);
+      inFlightAgentOpens.current.delete(key);
       openedEvidence.current.delete(key);
       preparedEvidence.current.delete(key);
       setAgentSessionTransitions((old) => {
@@ -2753,6 +2866,7 @@ export function useWorkbench() {
     } else setSessions([target]);
     selectedSessionId.current = target.id;
     const scope = JSON.stringify([target.hostId, target.id]);
+    openSessionChecks.current.add(scope);
     const cached = historyCache.get(scope);
     const cachedHasEarlier = historyCache.hasEarlier(scope);
     const cachedBefore = historyCache.before(scope);
@@ -3217,6 +3331,7 @@ export function useWorkbench() {
       const target = hosts.find((h) => h.id === projectHostId);
       if (!target) throw new Error("请选择项目所在主机");
       const initialization = await initializeHost(target);
+      reconcileConnectedHost(target.id, initialization.hello.server_id);
       connectedHosts.current.add(target.id);
       liveHosts.current.add(target.id);
       updateProjects(target.id, initialization.projects);
@@ -3251,11 +3366,29 @@ export function useWorkbench() {
     }
   }
   async function saveSshHost(value: Host, password?: string) {
-    const result = await initializeHost(value, true, password);
+    const previousVersion = currentHostConnectionVersions.current[value.id];
+    let result: HostInitialization;
+    try {
+      result = await initializeHost(value, true, password);
+    } catch (error) {
+      if (
+        previousVersion !== undefined &&
+        liveHosts.current.has(value.id) &&
+        connectionVersions.current.get(value.id) === previousVersion &&
+        currentHostConnectionVersions.current[value.id] === undefined
+      ) {
+        currentHostConnectionVersions.current = {
+          ...currentHostConnectionVersions.current,
+          [value.id]: previousVersion,
+        };
+      }
+      throw error;
+    }
     const updated = hosts.some((host) => host.id === value.id)
       ? hosts.map((host) => (host.id === value.id ? value : host))
       : [...hosts, value];
     await saveHosts(updated);
+    reconcileConnectedHost(value.id, result.hello.server_id);
     connectedHosts.current.add(value.id);
     liveHosts.current.add(value.id);
     updateProjects(value.id, result.projects);
@@ -3281,6 +3414,25 @@ export function useWorkbench() {
     hostSyncWatermarks.current.delete(id);
     hostCrossedWatermarks.current.delete(id);
     focusQueues.current.delete(id);
+    const hostKeyPrefix = `[${JSON.stringify(id)},`;
+    for (const key of Array.from(openSessionChecks.current)) {
+      if (key.startsWith(hostKeyPrefix)) openSessionChecks.current.delete(key);
+    }
+    for (const key of Array.from(inFlightAgentOpens.current.keys())) {
+      if (key.startsWith(hostKeyPrefix)) inFlightAgentOpens.current.delete(key);
+    }
+    setAgentSessionTransitions((old) => {
+      let changed = false;
+      const next: Record<string, AgentSessionTransition> = {};
+      for (const [key, value] of Object.entries(old)) {
+        if (key.startsWith(hostKeyPrefix)) {
+          changed = true;
+        } else {
+          next[key] = value;
+        }
+      }
+      return changed ? next : old;
+    });
     clearHostSessionMeta(id);
     clearHostHistory(id);
     clearSubagentHostCache(id);
@@ -3424,6 +3576,8 @@ export function useWorkbench() {
         closedSessionIds.map((sid) => JSON.stringify([targetHostId, sid])),
       );
       for (const key of closedKeys) {
+        openSessionChecks.current.delete(key);
+        inFlightAgentOpens.current.delete(key);
         openedEvidence.current.delete(key);
         preparedEvidence.current.delete(key);
         closedVersions.current.set(

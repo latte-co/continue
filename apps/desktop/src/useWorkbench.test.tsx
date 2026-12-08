@@ -7047,3 +7047,307 @@ it("does not resurrect an archived session when a stale current-project sessions
     "stale-list-b",
   ]);
 });
+
+it("clears restoring state when navigating away during process restart and returning after turn completion", async () => {
+  unread = false;
+  const liveRows = new Map<string, Session>([
+    [
+      "s",
+      { ...session(), id: "s", status: "completed", agent_session_open: false },
+    ],
+    [
+      "t",
+      { ...session(), id: "t", status: "completed", agent_session_open: true },
+    ],
+  ]);
+  const pendingOpens = new Map<string, () => void>();
+  const base = mocks.request.getMockImplementation()!;
+  mocks.request.mockImplementation(async (host: string, r: Request) => {
+    if (r.method === "sessions") {
+      return { kind: "sessions", sessions: Array.from(liveRows.values()) };
+    }
+    if (r.method === "poll" || r.method === "poll_sync") {
+      return {
+        kind: "events",
+        session: liveRows.get(r.session_id)!,
+        events: [],
+        has_more: false,
+      };
+    }
+    if (r.method === "open_agent_session") {
+      if (liveRows.get(r.session_id)?.agent_session_open) {
+        return { kind: "ok" };
+      }
+      return new Promise((resolve) => {
+        pendingOpens.set(r.session_id, () => {
+          const cur = liveRows.get(r.session_id)!;
+          liveRows.set(r.session_id, { ...cur, agent_session_open: true });
+          resolve({ kind: "ok" });
+        });
+      });
+    }
+    return base(host, r);
+  });
+
+  const { result } = renderHook(useWorkbench);
+  const stateOf = (id: string) => {
+    const row =
+      result.current.sessions.find((s) => s.id === id) ?? liveRows.get(id)!;
+    return result.current.agentSessionState({ ...row, hostId: "local" });
+  };
+  await act(async () => {});
+
+  // 1. First open of "s" records openedEvidence for the current connection.
+  await act(async () =>
+    result.current.openSession({ ...liveRows.get("s")!, hostId: "local" }),
+  );
+  expect(stateOf("s")).toBe("opening");
+  await act(async () => pendingOpens.get("s")!());
+  expect(stateOf("s")).toBe("open");
+
+  // 2. Switch to "t" while "s" restarts its native process for a reconfigured turn.
+  await act(async () =>
+    result.current.openSession({ ...liveRows.get("t")!, hostId: "local" }),
+  );
+  liveRows.set("s", {
+    ...liveRows.get("s")!,
+    status: "running",
+    agent_session_open: false,
+  });
+
+  // 3. Re-select "s" while its new native process is still initializing -> "restoring"
+  //    (even before the background project list refresh has updated cached `sessions`).
+  pendingOpens.delete("s");
+  await act(async () =>
+    result.current.openSession({ ...liveRows.get("s")!, hostId: "local" }),
+  );
+  expect(stateOf("s")).toBe("restoring");
+  expect(pendingOpens.has("s")).toBe(true);
+
+  // 4. Navigate away to "t" before open_agent_session("s") finishes:
+  //    "s" must immediately clear its foreground "restoring" transition so the
+  //    sidebar never stays stuck showing recovery dots after the turn completes.
+  await act(async () =>
+    result.current.openSession({ ...liveRows.get("t")!, hostId: "local" }),
+  );
+  expect(
+    result.current.agentSessionTransitions[JSON.stringify(["local", "s"])],
+  ).toBeUndefined();
+  expect(stateOf("s")).toBe("closed");
+
+  // 5. On the server, "s"'s native process finishes init and its turn completes.
+  liveRows.set("s", {
+    ...liveRows.get("s")!,
+    status: "completed",
+    agent_session_open: true,
+  });
+  await act(async () => pendingOpens.get("s")!());
+  expect(stateOf("s")).toBe("open");
+  expect(result.current.sessions.find((s) => s.id === "s")?.status).toBe(
+    "completed",
+  );
+
+  // 6. Returning to "s" must remain "open" (never wedged on "restoring") without
+  //    sending an extra open_agent_session RPC.
+  const openCountBeforeReturn = mocks.request.mock.calls.filter(
+    ([, r]) => r.method === "open_agent_session" && r.session_id === "s",
+  ).length;
+  await act(async () =>
+    result.current.openSession({
+      ...result.current.sessions.find((s) => s.id === "s")!,
+      hostId: "local",
+    }),
+  );
+  expect(stateOf("s")).toBe("open");
+  expect(
+    result.current.agentSessionTransitions[JSON.stringify(["local", "s"])],
+  ).toBeUndefined();
+  expect(
+    mocks.request.mock.calls.filter(
+      ([, r]) => r.method === "open_agent_session" && r.session_id === "s",
+    ),
+  ).toHaveLength(openCountBeforeReturn);
+});
+
+it("deduplicates in-flight recovery across tab switches and reconciles background host reconnects", async () => {
+  unread = false;
+  mocks.loadHosts.mockResolvedValue([
+    { id: "local", name: "Local" },
+    { id: "remote", name: "Devbox", ssh: "devbox" },
+  ]);
+  const opened = new Set<string>(["local:s", "local:t", "remote:r"]);
+  const rowsFor = (host: string): Session[] =>
+    host === "remote"
+      ? [
+          {
+            ...session(),
+            id: "r",
+            agent_session_open: opened.has("remote:r"),
+          },
+        ]
+      : ["s", "t"].map((id) => ({
+          ...session(),
+          id,
+          agent_session_open: opened.has(`local:${id}`),
+        }));
+  const finishOpen = new Map<string, () => void>();
+  const base = mocks.request.getMockImplementation()!;
+  mocks.request.mockImplementation(async (host: string, r: Request) => {
+    if (r.method === "sessions") {
+      return { kind: "sessions", sessions: rowsFor(host) };
+    }
+    if (r.method === "poll" || r.method === "poll_sync") {
+      return {
+        kind: "events",
+        session: rowsFor(host).find((s) => s.id === r.session_id)!,
+        events: [],
+        has_more: false,
+      };
+    }
+    if (r.method === "open_agent_session") {
+      const key = `${host}:${r.session_id}`;
+      return new Promise((resolve) => {
+        finishOpen.set(key, () => {
+          opened.add(key);
+          resolve({ kind: "ok" });
+        });
+      });
+    }
+    return base(host, r);
+  });
+
+  const { result } = renderHook(useWorkbench);
+  await act(async () => {});
+
+  // Open remote "r" first, then switch to local "s".
+  await act(async () =>
+    result.current.openSession({ ...rowsFor("remote")[0], hostId: "remote" }),
+  );
+  await act(async () => finishOpen.get("remote:r")!());
+  expect(
+    result.current.agentSessionState({
+      ...rowsFor("remote")[0],
+      hostId: "remote",
+    }),
+  ).toBe("open");
+
+  await act(async () =>
+    result.current.openSession({ ...rowsFor("local")[0], hostId: "local" }),
+  );
+  await act(async () => finishOpen.get("local:s")!());
+
+  // Disconnect both local and background remote, then let auto-recovery reconnect both.
+  opened.delete("local:s");
+  opened.delete("remote:r");
+  finishOpen.clear();
+  act(() => {
+    window.dispatchEvent(
+      new CustomEvent(HOST_DISCONNECTED_EVENT, {
+        detail: new HostConnectionError("local", "local lost"),
+      }),
+    );
+    window.dispatchEvent(
+      new CustomEvent(HOST_DISCONNECTED_EVENT, {
+        detail: new HostConnectionError("remote", "remote lost"),
+      }),
+    );
+  });
+  await act(async () => {
+    await vi.advanceTimersByTimeAsync(5000);
+  });
+  expect(
+    result.current.agentSessionState({
+      ...rowsFor("local")[0],
+      hostId: "local",
+    }),
+  ).toBe("restoring");
+
+  // Rapidly switch local "s" -> "t" -> "s" while "s" recovery is still in flight.
+  const sOpensDuringRecovery = () =>
+    mocks.request.mock.calls.filter(
+      ([h, r]) =>
+        h === "local" &&
+        r.method === "open_agent_session" &&
+        r.session_id === "s",
+    ).length;
+  const countBeforeSwitch = sOpensDuringRecovery();
+  await act(async () =>
+    result.current.openSession({ ...rowsFor("local")[1], hostId: "local" }),
+  );
+  expect(
+    result.current.agentSessionTransitions[JSON.stringify(["local", "s"])],
+  ).toBeUndefined();
+  await act(async () =>
+    result.current.openSession({ ...rowsFor("local")[0], hostId: "local" }),
+  );
+  expect(sOpensDuringRecovery()).toBe(countBeforeSwitch);
+  expect(
+    result.current.agentSessionState({
+      ...rowsFor("local")[0],
+      hostId: "local",
+    }),
+  ).toBe("restoring");
+  await act(async () => finishOpen.get("local:s")!());
+  expect(
+    result.current.agentSessionState({
+      ...rowsFor("local")[0],
+      hostId: "local",
+    }),
+  ).toBe("open");
+
+  // Now select remote "r" (which reconnected while non-selected): must immediately
+  // enter restoring and complete cleanly without getting blocked by lostHosts.
+  await act(async () =>
+    result.current.openSession({ ...rowsFor("remote")[0], hostId: "remote" }),
+  );
+  expect(
+    result.current.agentSessionState({
+      ...rowsFor("remote")[0],
+      hostId: "remote",
+    }),
+  ).toBe("restoring");
+  await act(async () => finishOpen.get("remote:r")!());
+  expect(
+    result.current.agentSessionState({
+      ...rowsFor("remote")[0],
+      hostId: "remote",
+    }),
+  ).toBe("open");
+});
+
+it("restores live host version fence when saveSshHost fails before replacing transport", async () => {
+  const remote = {
+    id: "remote",
+    name: "Remote",
+    ssh: "fixture-host",
+    server_path: null,
+  };
+  mocks.loadHosts.mockResolvedValue([{ id: "local", name: "Local" }, remote]);
+  const hook = renderHook(useWorkbench);
+  await act(async () => {});
+
+  const connectBase = mocks.connect.getMockImplementation()!;
+  mocks.connect.mockImplementationOnce(async () => {
+    throw new Error("SSH handshake rejected");
+  });
+  await act(async () => {
+    await expect(
+      hook.result.current.saveSshHost({ ...remote, port: 2222 }),
+    ).rejects.toThrow("SSH handshake rejected");
+  });
+  mocks.connect.mockImplementation(connectBase);
+
+  // The existing live remote connection was never replaced and must remain usable
+  // for opening and polling conversations without getting stuck in opening/restoring.
+  await act(async () =>
+    hook.result.current.openSession({ ...session(), hostId: "remote" }),
+  );
+  expect(
+    hook.result.current.agentSessionState({ ...session(), hostId: "remote" }),
+  ).toBe("open");
+  expect(
+    hook.result.current.agentSessionTransitions[
+      JSON.stringify(["remote", "s"])
+    ],
+  ).toBeUndefined();
+});
