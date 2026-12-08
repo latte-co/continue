@@ -58,13 +58,21 @@ const SIDE_CLOSE_PENDING: &str = "本地侧边聊天已关闭，后台写入待�
 const RECONFIGURE_BLOCKED: &str = "当前会话仍有后台任务或待确认状态，无法更换模型、Provider、权限或思考强度；请沿用当前配置发送，消息未发送";
 
 #[derive(Debug)]
-struct PreLaunchStopPersistError(String);
+struct PreLaunchStopPersistError {
+    request_id: String,
+    message: String,
+}
 impl std::fmt::Display for PreLaunchStopPersistError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.0)
+        f.write_str(&self.message)
     }
 }
 impl std::error::Error for PreLaunchStopPersistError {}
+
+struct PendingPreLaunchStop {
+    request_id: String,
+    initial_error: Option<String>,
+}
 
 #[derive(Debug)]
 pub struct AdmissionUnknown;
@@ -2946,23 +2954,24 @@ async fn accept_turn_with_peer_guard(
     }
     .await;
     if cancelled_before_launch {
-        if let Err(error) = db(database, |s| {
-            s.record_confirmed_not_started(
-                &session.id,
-                &turn.request_id,
-                crate::store::ConfirmedNotStarted::CancelledBeforeLaunch,
-            )?;
-            if !s.queue_state(&session.id)?.0 {
-                s.pause_queue(&session.id, Some("当前执行已停止，队列已暂停"))?;
-            }
-            s.state(&session.id, Status::Stopped, Some("已停止".into()))
-        }) {
+        let sid = session.id.clone();
+        let req_id = turn.request_id.clone();
+        if let Err(error) = db_async(database, move |s| {
+            s.finalize_pre_launch_stop(&sid, &req_id, "当前执行已停止，队列已暂停", "已停止")
+        })
+        .await
+        {
             tracing::error!(
                 target: "continue_server::runtime",
                 session_id = %session.id,
+                request_id = %turn.request_id,
                 "cannot persist pre-launch stopped state: {error:#}"
             );
-            return Err(PreLaunchStopPersistError(format!("停止状态保存失败：{error}")).into());
+            return Err(PreLaunchStopPersistError {
+                request_id: turn.request_id,
+                message: format!("停止状态保存失败：{error}"),
+            }
+            .into());
         }
         return Ok(true);
     }
@@ -3017,6 +3026,7 @@ async fn receive_turn(
         session_open,
         allow_queue,
         pending_inputs,
+        false,
         configs,
         admission,
         None,
@@ -3037,6 +3047,7 @@ async fn receive_turn_with_peer_guard(
     session_open: &Arc<AtomicBool>,
     allow_queue: bool,
     pending_inputs: bool,
+    pending_pre_launch_stop: bool,
     configs: &mut HashMap<String, LaunchConfig>,
     admission: &Guard,
     peer_guard: Option<(tokio::time::Instant, &crate::peer_sessions::CallerLiveness)>,
@@ -3065,6 +3076,13 @@ async fn receive_turn_with_peer_guard(
         agents::cursor::validate_prompt(&turn.text)
             .map_err(|error| reject_turn(admission, &turn.request_id, error.to_string()))?;
     }
+    if pending_pre_launch_stop && !allow_queue {
+        return Err(reject_turn(
+            admission,
+            &turn.request_id,
+            "上一次停止状态尚未保存，请先重试停止".into(),
+        ));
+    }
     if pending_inputs && !allow_queue {
         return Err(reject_turn(
             admission,
@@ -3075,6 +3093,7 @@ async fn receive_turn_with_peer_guard(
     if allow_queue {
         let queued = db(database, |d| d.queued(&session.id))?;
         let busy = pending_inputs
+            || pending_pre_launch_stop
             || db(database, |d| Ok(d.session(&session.id)?.status.active()))?
             || process.as_ref().is_some_and(|p| !p.can_start_turn());
         // An idle foreground can accept same-config input while its children run.
@@ -3224,7 +3243,7 @@ async fn actor(
     let mut opening: Vec<oneshot::Sender<Result<(), String>>> = Vec::new();
     let mut idle_since: Option<tokio::time::Instant> = None;
     let mut idle_recheck_at: Option<tokio::time::Instant> = None;
-    let mut pre_launch_stop_error: Option<String> = None;
+    let mut pending_pre_launch_stop: Option<PendingPreLaunchStop> = None;
     let idle_ttl = idle_session_ttl();
     let secret_lease = crate::peer_sessions::ActiveSecretLease::new();
     loop {
@@ -3406,22 +3425,34 @@ async fn actor(
                             return Err(error);
                         }
                         process = None;
+                        let pending_req_id = pending_pre_launch_stop
+                            .as_ref()
+                            .map(|pending| pending.request_id.clone());
                         db(&database, |d| {
-                            d.pause_queue(&session.id, Some("当前执行已停止，队列已暂停"))?;
                             d.end_subagents(
                                 &session.id,
                                 continue_protocol::SubagentStatus::Stopped,
                             )?;
-                            d.state(
-                                &session.id,
-                                Status::Stopped,
-                                Some("已停止后台任务；已执行的文件改动不会撤销。".into()),
-                            )
+                            if let Some(req_id) = pending_req_id.as_deref() {
+                                d.finalize_pre_launch_stop(
+                                    &session.id,
+                                    req_id,
+                                    "当前执行已停止，队列已暂停",
+                                    "已停止后台任务；已执行的文件改动不会撤销。",
+                                )
+                            } else {
+                                d.pause_queue(&session.id, Some("当前执行已停止，队列已暂停"))?;
+                                d.state(
+                                    &session.id,
+                                    Status::Stopped,
+                                    Some("已停止后台任务；已执行的文件改动不会撤销。".into()),
+                                )
+                            }
                         })?;
+                        pending_pre_launch_stop = None;
                         let _ = reply.send(Ok(()));
                         Ok(())
                     } else if let Some(p) = process.as_mut().filter(|p| p.turn_active) {
-                        pre_launch_stop_error = None;
                         if p.stopping {
                             if p.stop_reply.is_none() {
                                 p.stop_reply = Some(reply);
@@ -3447,11 +3478,40 @@ async fn actor(
                                 }
                             }
                         }
-                    } else {
-                        if let Some(stop_err) = pre_launch_stop_error.take() {
+                    } else if let Some(pending) = pending_pre_launch_stop.as_mut() {
+                        if let Some(stop_err) = pending.initial_error.take() {
                             let _ = reply.send(Err(stop_err));
                             return Ok(());
                         }
+                        let sid = session.id.clone();
+                        let req_id = pending.request_id.clone();
+                        match db_async(&database, move |d| {
+                            d.finalize_pre_launch_stop(
+                                &sid,
+                                &req_id,
+                                "当前执行已停止，队列已暂停",
+                                "已停止",
+                            )
+                        })
+                        .await
+                        {
+                            Ok(()) => {
+                                pending_pre_launch_stop = None;
+                                let _ = reply.send(Ok(()));
+                                Ok(())
+                            }
+                            Err(error) => {
+                                tracing::error!(
+                                    target: "continue_server::runtime",
+                                    session_id = %session.id,
+                                    request_id = %pending.request_id,
+                                    "cannot persist retried pre-launch stopped state: {error:#}"
+                                );
+                                let _ = reply.send(Err(format!("停止状态保存失败：{error}")));
+                                Ok(())
+                            }
+                        }
+                    } else {
                         let result = if !forwarded.is_empty() {
                             match pause_result {
                                 Ok(()) => {
@@ -3552,6 +3612,7 @@ async fn actor(
                     let config=*config;
                     secret_lease.pin_config(&config);
                     let prepared = (|| {
+                        if pending_pre_launch_stop.is_some() { bail!("上一次停止状态尚未保存，请先重试停止"); }
                         if immediate.is_some() { bail!("正在发送，请稍后重试"); }
                         if !interrupt && !forwarded.is_empty() { bail!("Agent 尚有已交付的消息待处理，请稍后重试"); }
                         if let Some(p) = process.as_ref() {
@@ -3647,6 +3708,7 @@ async fn actor(
                             QueueAction::Reorder {expected,order} => d.reorder_queue(&session.id,&expected,&order)?,
                             QueueAction::Clear => {d.clear_queue(&session.id)?;queued_configs.clear();},
                             QueueAction::Resume {configs} => {
+                                if pending_pre_launch_stop.is_some() { bail!("上一次停止状态尚未保存，请先重试停止"); }
                                 let entries=d.queued(&session.id)?;
                                 if entries.len()!=configs.len() || entries.iter().any(|(e,_)|!configs.contains_key(&e.request_id)) {bail!("队列已变化，请刷新后继续");}
                                 d.resume_queue(&session.id, !entries.is_empty() && process.is_none())?;
@@ -3663,7 +3725,8 @@ async fn actor(
                     })
                     .unwrap_or(false);
                     safe_to_close.store(
-                        queue_idle
+                        pending_pre_launch_stop.is_none()
+                            && queue_idle
                             && immediate.is_none()
                             && forwarded.is_empty()
                             && process.as_ref().is_none_or(Process::idle_for_close),
@@ -3687,11 +3750,10 @@ async fn actor(
                         continue;
                     }
                     safe_to_close.store(false, Ordering::SeqCst);
-                    pre_launch_stop_error = None;
                     secret_lease.pin_config(&turn.config);
                     let mut reply = Some(reply);
                     let peer_guard = start_deadline.map(|dl| (dl, &caller_liveness));
-                    let result = receive_turn_with_peer_guard(&mut process, &database, &binary, &session, &path, turn, &session_open, allow_queue, !forwarded.is_empty() || immediate.is_some(), &mut queued_configs, &admission, peer_guard, Some(&snapshot_cancel), || {
+                    let result = receive_turn_with_peer_guard(&mut process, &database, &binary, &session, &path, turn, &session_open, allow_queue, !forwarded.is_empty() || immediate.is_some(), pending_pre_launch_stop.is_some(), &mut queued_configs, &admission, peer_guard, Some(&snapshot_cancel), || {
                         if let Some(reply) = reply.take() {
                             let _ = reply.send(Ok(Response::Accepted { duplicate: false }));
                         }
@@ -3701,7 +3763,10 @@ async fn actor(
                     } else if let Err(error) = result
                         && let Some(stop_err) = error.downcast_ref::<PreLaunchStopPersistError>()
                     {
-                        pre_launch_stop_error = Some(stop_err.0.clone());
+                        pending_pre_launch_stop = Some(PendingPreLaunchStop {
+                            request_id: stop_err.request_id.clone(),
+                            initial_error: Some(stop_err.message.clone()),
+                        });
                     }
                     // The decoded attempt ends here, not when its sender times out.
                     drop(admission);
@@ -3709,11 +3774,13 @@ async fn actor(
                 }
                 Some(Control::Cancel { reply, only_if_idle }) => {
                     if !only_if_idle { forwarded.clear(); let _=db(&database,|d|d.uncertain_forwarded(&session.id)); }
-                    if only_if_idle && (immediate.is_some() || !forwarded.is_empty() || process.as_ref().is_some_and(|p| p.turn_active || p.interrupt_ack_pending || !p.state.pending.is_empty() || !p.adapter.can_reconfigure()) || db(&database,|d|Ok(!d.queue_state(&session.id)?.0 && !d.queued(&session.id)?.is_empty())).unwrap_or(true)) {
+                    if only_if_idle && (pending_pre_launch_stop.is_some() || immediate.is_some() || !forwarded.is_empty() || process.as_ref().is_some_and(|p| p.turn_active || p.interrupt_ack_pending || !p.state.pending.is_empty() || !p.adapter.can_reconfigure()) || db(&database,|d|Ok(!d.queue_state(&session.id)?.0 && !d.queued(&session.id)?.is_empty())).unwrap_or(true)) {
                         if let Some(reply) = reply { let _ = reply.send(Err("会话有运行任务、审批或后台任务，请确认后关闭".into())); }
                         continue;
                     }
-                    let _ = db(&database, |d| d.pause_queue(&session.id,Some("当前执行已停止，队列已暂停")));
+                    if pending_pre_launch_stop.is_none() {
+                        let _ = db(&database, |d| d.pause_queue(&session.id,Some("当前执行已停止，队列已暂停")));
+                    }
                     if let Some(pending) = immediate.take() {
                         let _ = pending.reply.send(Err("发送已取消，消息保留在队列".into()));
                     }
@@ -3730,6 +3797,28 @@ async fn actor(
                         result.is_err()
                     } else { false };
                     process = None;
+                    if !close_unconfirmed
+                        && let Some(pending) = pending_pre_launch_stop.as_ref()
+                    {
+                        let sid = session.id.clone();
+                        let req_id = pending.request_id.clone();
+                        if let Err(error) = db_async(&database, move |s| {
+                            s.finalize_pre_launch_stop(
+                                &sid,
+                                &req_id,
+                                "当前执行已停止，队列已暂停",
+                                "已停止",
+                            )
+                        })
+                        .await
+                        {
+                            safe_to_close.store(false, Ordering::SeqCst);
+                            if let Some(reply) = reply {
+                                let _ = reply.send(Err(format!("停止状态保存失败：{error}")));
+                            }
+                            continue;
+                        }
+                    }
                     if let Err(error) =
                         finish_turn(&database, &session.id, &path, true, background_pending).await
                     {
@@ -4245,6 +4334,7 @@ async fn actor(
                 }
             }
             if immediate.is_some()
+                && pending_pre_launch_stop.is_none()
                 && !status.active()
                 && forwarded.is_empty()
                 && process.as_ref().is_none_or(Process::can_start_turn)
@@ -4320,7 +4410,10 @@ async fn actor(
                         let _ = reply.send(result.map_err(|e| e.to_string()));
                     } else if let Err(error) = result {
                         if let Some(stop_err) = error.downcast_ref::<PreLaunchStopPersistError>() {
-                            pre_launch_stop_error = Some(stop_err.0.clone());
+                            pending_pre_launch_stop = Some(PendingPreLaunchStop {
+                                request_id: stop_err.request_id.clone(),
+                                initial_error: Some(stop_err.message.clone()),
+                            });
                         } else {
                             return Err(error);
                         }
@@ -4342,6 +4435,7 @@ async fn actor(
                 };
             if !paused
                 && !queue_empty
+                && pending_pre_launch_stop.is_none()
                 && immediate.is_none()
                 && forwarded.is_empty()
                 && !status.active()
@@ -4380,7 +4474,10 @@ async fn actor(
                 .await
                 {
                     if let Some(stop_err) = error.downcast_ref::<PreLaunchStopPersistError>() {
-                        pre_launch_stop_error = Some(stop_err.0.clone());
+                        pending_pre_launch_stop = Some(PendingPreLaunchStop {
+                            request_id: stop_err.request_id.clone(),
+                            initial_error: Some(stop_err.message.clone()),
+                        });
                     } else {
                         return Err(error);
                     }
@@ -4419,7 +4516,8 @@ async fn actor(
         let queue_idle = snap
             .as_ref()
             .is_some_and(|s| s.queue_paused || s.queue_empty);
-        let is_safe_to_close = queue_idle
+        let is_safe_to_close = pending_pre_launch_stop.is_none()
+            && queue_idle
             && immediate.is_none()
             && forwarded.is_empty()
             && process.as_ref().is_none_or(Process::idle_for_close);

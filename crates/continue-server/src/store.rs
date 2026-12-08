@@ -3790,6 +3790,77 @@ impl Store {
         }
         Ok(())
     }
+    /// Atomically persists a pre-launch cancellation in one immediate write transaction:
+    /// marks `request_id` as `CancelledBeforeLaunch`, pauses the session queue if not
+    /// already paused, updates `sessions.status` to `Stopped` (preserving `unread`
+    /// semantics), and appends the `State(Stopped)` event. Either every write commits
+    /// together or SQLite rolls back completely so subsequent retries remain safe.
+    pub fn finalize_pre_launch_stop(
+        &mut self,
+        session_id: &str,
+        request_id: &str,
+        pause_reason: &str,
+        stop_message: &str,
+    ) -> Result<()> {
+        let tx = self
+            .db
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let changed = tx.execute(
+            "UPDATE requests SET confirmed_not_started=?3 WHERE session_id=?1 AND id=?2
+             AND confirmed_not_started IS NULL",
+            params![
+                session_id,
+                request_id,
+                ConfirmedNotStarted::CancelledBeforeLaunch.as_str(),
+            ],
+        )?;
+        if changed != 1 {
+            bail!("Agent 未启动证据未能保存到当前请求；不能确认安全重试");
+        }
+        let already_paused: bool = tx
+            .query_row(
+                "SELECT paused FROM message_queue_state WHERE session_id=?1",
+                [session_id],
+                |r| r.get(0),
+            )
+            .optional()?
+            .unwrap_or(false);
+        if !already_paused {
+            tx.execute(
+                "INSERT INTO message_queue_state(session_id,paused,reason) VALUES (?1,1,?2)
+                 ON CONFLICT(session_id) DO UPDATE SET paused=1,reason=excluded.reason",
+                params![session_id, pause_reason],
+            )?;
+        }
+        let raw_session: String = tx
+            .query_row("SELECT data FROM sessions WHERE id=?1", [session_id], |r| {
+                r.get(0)
+            })
+            .optional()?
+            .context("会话不存在")?;
+        let mut session: Session = serde_json::from_str(&raw_session)?;
+        if session.status.active() {
+            session.unread = true;
+        }
+        session.status = Status::Stopped;
+        tx.execute(
+            "UPDATE sessions SET data=?2 WHERE id=?1",
+            params![session_id, serde_json::to_string(&session)?],
+        )?;
+        tx.execute(
+            "INSERT INTO events(session_id,at,data) VALUES (?1,?2,?3)",
+            params![
+                session_id,
+                now(),
+                serde_json::to_string(&EventKind::State {
+                    status: Status::Stopped,
+                    message: Some(stop_message.into()),
+                })?
+            ],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
     /// NULL and unrecognized evidence remain conservative, including old rows.
     pub fn has_possibly_started_request(&self, id: &str) -> Result<bool> {
         Ok(self.db.query_row(
@@ -4895,6 +4966,126 @@ mod tests {
             .begin(&fresh.id, "turn-3", "third", None, None, None, None)
             .unwrap();
         assert!(!store.first_request(&fresh.id).unwrap());
+    }
+    #[test]
+    fn finalize_pre_launch_stop_is_atomic_and_retryable() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut store = super::Store::open(&directory.path().join("state.sqlite")).unwrap();
+        let project = store.add_project(directory.path()).unwrap();
+        let session = store.create_session(project.id, "claude".into()).unwrap();
+        store
+            .begin(&session.id, "turn-1", "first", None, None, None, None)
+            .unwrap();
+        assert_eq!(
+            store.session(&session.id).unwrap().status,
+            super::Status::Running
+        );
+        assert_eq!(store.queue_state(&session.id).unwrap(), (false, None));
+
+        // Inject a failure on the final `sessions` status update: every prior write in the
+        // transaction (`confirmed_not_started`, `message_queue_state`) must roll back cleanly.
+        store
+            .db
+            .execute_batch(
+                "CREATE TRIGGER fail_stopped_session_update
+                 BEFORE UPDATE ON sessions
+                 WHEN NEW.data LIKE '%\"stopped\"%'
+                 BEGIN
+                     SELECT RAISE(ABORT, 'injected session stop failure');
+                 END;",
+            )
+            .unwrap();
+        let err = store
+            .finalize_pre_launch_stop(
+                &session.id,
+                "turn-1",
+                "当前执行已停止，队列已暂停",
+                "已停止",
+            )
+            .unwrap_err();
+        assert!(err.to_string().contains("injected session stop failure"));
+        assert!(store.has_possibly_started_request(&session.id).unwrap());
+        assert_eq!(store.queue_state(&session.id).unwrap(), (false, None));
+        assert_eq!(
+            store.session(&session.id).unwrap().status,
+            super::Status::Running
+        );
+        let (events, _) = store.events(&session.id, 0.0).unwrap();
+        assert!(!events.iter().any(|e| matches!(
+            &e.event,
+            continue_protocol::EventKind::State {
+                status: super::Status::Stopped,
+                ..
+            }
+        )));
+        store
+            .db
+            .execute_batch("DROP TRIGGER fail_stopped_session_update;")
+            .unwrap();
+
+        // Inject a failure on the final `events` insert: still zero partial writes.
+        store
+            .db
+            .execute_batch(
+                "CREATE TRIGGER fail_stopped_event_insert
+                 BEFORE INSERT ON events
+                 WHEN NEW.data LIKE '%\"stopped\"%'
+                 BEGIN
+                     SELECT RAISE(ABORT, 'injected event stop failure');
+                 END;",
+            )
+            .unwrap();
+        let err = store
+            .finalize_pre_launch_stop(
+                &session.id,
+                "turn-1",
+                "当前执行已停止，队列已暂停",
+                "已停止",
+            )
+            .unwrap_err();
+        assert!(err.to_string().contains("injected event stop failure"));
+        assert!(store.has_possibly_started_request(&session.id).unwrap());
+        assert_eq!(store.queue_state(&session.id).unwrap(), (false, None));
+        assert_eq!(
+            store.session(&session.id).unwrap().status,
+            super::Status::Running
+        );
+        store
+            .db
+            .execute_batch("DROP TRIGGER fail_stopped_event_insert;")
+            .unwrap();
+
+        // Once the fault clears, retrying with the same request ID commits all writes together.
+        store
+            .finalize_pre_launch_stop(
+                &session.id,
+                "turn-1",
+                "当前执行已停止，队列已暂停",
+                "已停止",
+            )
+            .unwrap();
+        assert!(!store.has_possibly_started_request(&session.id).unwrap());
+        assert_eq!(
+            store.queue_state(&session.id).unwrap(),
+            (true, Some("当前执行已停止，队列已暂停".into()))
+        );
+        let stopped = store.session(&session.id).unwrap();
+        assert_eq!(stopped.status, super::Status::Stopped);
+        assert!(stopped.unread);
+        let (events, _) = store.events(&session.id, 0.0).unwrap();
+        assert!(matches!(
+            events.last().map(|e| &e.event),
+            Some(continue_protocol::EventKind::State {
+                status: super::Status::Stopped,
+                message: Some(msg),
+            }) if msg == "已停止"
+        ));
+
+        // The next actually-executing turn still qualifies as `first_request` for task baseline.
+        store
+            .begin(&session.id, "turn-2", "second", None, None, None, None)
+            .unwrap();
+        assert!(store.first_request(&session.id).unwrap());
     }
     #[test]
     fn admission_returns_source_user_sequence_without_replaying_duplicates() {

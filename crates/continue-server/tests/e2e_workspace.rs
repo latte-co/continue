@@ -1857,3 +1857,221 @@ async fn pre_launch_cancel_on_first_turn_allows_second_turn_to_establish_task_ba
         summary.entries
     );
 }
+
+#[tokio::test]
+async fn pre_launch_cancel_retries_after_sqlite_write_lock_and_recovers_stopped_and_queue() {
+    use std::os::unix::fs::PermissionsExt;
+    let project = tempfile::tempdir().unwrap();
+    let bin_dir = tempfile::tempdir().unwrap();
+    let real_git =
+        String::from_utf8(Command::new("which").arg("git").output().unwrap().stdout).unwrap();
+    let real_git = real_git.trim();
+    let gate_dir = tempfile::tempdir().unwrap();
+    let entered_marker = gate_dir.path().join("entered");
+    let done_marker = gate_dir.path().join("done");
+    let git_wrapper = bin_dir.path().join("git");
+    std::fs::write(
+        &git_wrapper,
+        format!(
+            "#!/bin/sh\nif [ ! -f \"{done}\" ]; then\n  touch \"{entered}\"\n  touch \"{done}\"\n  sleep 2\nfi\nexec \"{real_git}\" \"$@\"\n",
+            done = done_marker.display(),
+            entered = entered_marker.display(),
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&git_wrapper, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let path_env = format!(
+        "{}:{}",
+        bin_dir.path().display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    let host = Host::start_with_environment(&[("PATH", std::ffi::OsStr::new(&path_env))]).await;
+    std::fs::write(project.path().join("task.txt"), "before\n").unwrap();
+
+    let mut client = host.client().await;
+    let id = session(&mut client, project.path()).await;
+
+    // Turn 1: send prompt and wait until pre-launch snapshot inventory is in progress.
+    assert!(matches!(
+        send(&mut client, &id, "locked-pre-cancel-1", "task-edit").await,
+        Response::Accepted { .. }
+    ));
+    let marker_deadline = Instant::now() + Duration::from_secs(5);
+    while !entered_marker.exists() {
+        assert!(
+            Instant::now() < marker_deadline,
+            "pre-launch snapshot never entered git inventory"
+        );
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+
+    // Hold an external SQLite write lock so the initial pre-launch stop persist fails.
+    let db_path = host.directory.path().join("state.sqlite");
+    let locker = rusqlite::Connection::open(&db_path).unwrap();
+    locker.execute_batch("BEGIN IMMEDIATE;").unwrap();
+
+    let first_cancel = ask(
+        &mut client,
+        Request::Cancel {
+            session_id: id.clone(),
+        },
+    )
+    .await;
+    assert!(
+        matches!(&first_cancel, Response::Error { message, .. } if message.contains("locked") || message.contains("停止状态保存失败")),
+        "first cancel under SQLite write lock must fail honestly, got: {first_cancel:?}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(project.path().join("task.txt")).unwrap(),
+        "before\n",
+        "pre-launch cancel must abort before launching the Agent"
+    );
+
+    // Verify atomic rollback: zero partial writes occurred while the write lock was held.
+    let (recorded_not_started, paused): (Option<String>, bool) = {
+        let reader = rusqlite::Connection::open(&db_path).unwrap();
+        let not_started: Option<String> = reader
+            .query_row(
+                "SELECT confirmed_not_started FROM requests WHERE session_id=?1 AND id=?2",
+                rusqlite::params![&id, "locked-pre-cancel-1"],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let paused: bool = reader
+            .query_row(
+                "SELECT paused FROM message_queue_state WHERE session_id=?1",
+                [&id],
+                |r| r.get(0),
+            )
+            .unwrap_or(false);
+        (not_started, paused)
+    };
+    assert_eq!(recorded_not_started, None);
+    assert!(!paused);
+
+    // Release the external write lock.
+    locker.execute_batch("ROLLBACK;").unwrap();
+    drop(locker);
+
+    // A direct non-queued Send while the pre-launch stop is unpersisted must be rejected,
+    // while a queued SendQueued enqueues safely without losing the pending stop, and
+    // resuming the queue before retrying Cancel must be rejected.
+    let direct_send = send(&mut client, &id, "direct-before-retry", "task-edit").await;
+    assert!(
+        matches!(direct_send, Response::Error { .. }),
+        "direct non-queued Send before retrying failed pre-launch stop must fail, got: {direct_send:?}"
+    );
+    let queued_send = ask(
+        &mut client,
+        Request::SendQueued {
+            session_id: id.clone(),
+            request_id: "queued-after-lock-2".into(),
+            text: "task-edit".into(),
+            model: None,
+            effort: None,
+            permission_mode: None,
+            provider: Some(continue_protocol::TurnProvider::Cli),
+        },
+    )
+    .await;
+    assert!(
+        matches!(queued_send, Response::MessageQueued { duplicate: false }),
+        "SendQueued while stop is pending must enqueue safely, got: {queued_send:?}"
+    );
+    let premature_resume = ask(
+        &mut client,
+        Request::ResumeMessageQueue {
+            session_id: id.clone(),
+            provider: Some(continue_protocol::TurnProvider::Cli),
+        },
+    )
+    .await;
+    assert!(
+        matches!(premature_resume, Response::Error { .. }),
+        "resuming queue before retrying failed pre-launch stop must be rejected, got: {premature_resume:?}"
+    );
+
+    // Retry Cancel now that the write lock is released: must succeed and persist atomically.
+    let second_cancel = ask(
+        &mut client,
+        Request::Cancel {
+            session_id: id.clone(),
+        },
+    )
+    .await;
+    assert!(
+        matches!(second_cancel, Response::Ok),
+        "second cancel after lock release must succeed, got: {second_cancel:?}"
+    );
+
+    // Immediately querying session status after Ok must already observe Stopped.
+    let Response::Session { session: stopped } = ask(
+        &mut client,
+        Request::Session {
+            session_id: id.clone(),
+        },
+    )
+    .await
+    else {
+        panic!("session response")
+    };
+    assert_eq!(stopped.status, Status::Stopped);
+
+    // Queue must be paused with our queued follow-up waiting.
+    let Response::MessageQueue {
+        entries, paused, ..
+    } = ask(
+        &mut client,
+        Request::MessageQueue {
+            session_id: id.clone(),
+        },
+    )
+    .await
+    else {
+        panic!("queue response")
+    };
+    assert!(paused);
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].request_id, "queued-after-lock-2");
+
+    // Resuming the queue must dispatch the queued message, run it to completion,
+    // and establish the session's task-level baseline.
+    let resumed = ask(
+        &mut client,
+        Request::ResumeMessageQueue {
+            session_id: id.clone(),
+            provider: Some(continue_protocol::TurnProvider::Cli),
+        },
+    )
+    .await;
+    assert!(
+        matches!(resumed, Response::MessageQueue { paused: false, .. }),
+        "resuming queue after recovered stop must succeed, got: {resumed:?}"
+    );
+    wait(&mut client, &id, Status::Completed).await;
+
+    let Response::ChangeSummary { summary } = ask(
+        &mut client,
+        Request::ChangeSummary {
+            project_id: stopped.project_id,
+            session_id: Some(id),
+            path: None,
+            offset: None,
+            ack_rev: None,
+        },
+    )
+    .await
+    else {
+        panic!("change summary response")
+    };
+    assert!(
+        summary.unavailable.is_none(),
+        "recovered queued turn must establish task baseline, got unavailable: {:?}",
+        summary.unavailable
+    );
+    assert!(
+        summary.entries.iter().any(|e| e.path == "task.txt"),
+        "task summary must include task.txt change from resumed queued turn, got: {:?}",
+        summary.entries
+    );
+}
