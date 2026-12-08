@@ -4616,7 +4616,8 @@ button.user-inline-reference:focus-visible {
 .approval-card.question-card {
   max-height: min(54dvh, 440px);
 }
-.approval-dock[data-multi="true"] .approval-card {
+.approval-dock[data-multi="true"]
+  .approval-card:not(:has(.approval-parameters[open])) {
   max-height: min(34dvh, 272px);
 }
 .approval-card > .activity-well {

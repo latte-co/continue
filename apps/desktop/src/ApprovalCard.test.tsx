@@ -181,7 +181,7 @@ it("keeps the approval card non-scrolling and pins decision buttons while scroll
   style.textContent = styleCss;
   document.head.appendChild(style);
   try {
-    const { container } = render(
+    const { container, rerender } = render(
       <section className="approval-dock">
         <ApprovalCard
           request={{
@@ -215,6 +215,48 @@ it("keeps the approval card non-scrolling and pins decision buttons while scroll
 
     expect(screen.getByRole("button", { name: "拒绝" })).toBeTruthy();
     expect(screen.getByRole("button", { name: "允许一次" })).toBeTruthy();
+
+    // With multiple pending approvals (`data-multi="true"`), expanding `操作参数` must lift the card's max-height
+    // from `min(34dvh, 272px)` to `min(54dvh, 440px)` so decision buttons stay unclipped at 960x640.
+    rerender(
+      <section className="approval-dock" data-multi="true">
+        <ApprovalCard
+          request={{
+            kind: "approval",
+            request_id: "bash-long-1",
+            tool: "Bash",
+            input: { command: `bash -euo pipefail -c '\n${longCommand}\n'` },
+          }}
+          onDecision={vi.fn()}
+        />
+        <ApprovalCard
+          request={{
+            kind: "approval",
+            request_id: "bash-long-2",
+            tool: "Bash",
+            input: { command: "pwd" },
+          }}
+          onDecision={vi.fn()}
+        />
+      </section>,
+    );
+    const [firstCard, secondCard] = Array.from(
+      container.querySelectorAll<HTMLElement>(".approval-card"),
+    );
+    expect(window.getComputedStyle(firstCard).maxHeight).toBe(
+      "min(34dvh, 272px)",
+    );
+    const firstParams = firstCard.querySelector<HTMLDetailsElement>(
+      ".approval-parameters",
+    )!;
+    firstParams.open = true;
+    firstParams.setAttribute("open", "");
+    expect(window.getComputedStyle(firstCard).maxHeight).toBe(
+      "min(54dvh, 440px)",
+    );
+    expect(window.getComputedStyle(secondCard).maxHeight).toBe(
+      "min(34dvh, 272px)",
+    );
   } finally {
     style.remove();
   }
