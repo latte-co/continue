@@ -784,7 +784,23 @@ export type Request =
       provider?: TurnProvider;
     }
   | { method: "pin_session"; session_id: string; pinned: boolean }
-  | { method: "mark_session_unread"; session_id: string; unread: boolean }
+  | {
+      method: "mark_session_unread";
+      session_id: string;
+      unread: boolean;
+      /**
+       * Event-sequence frontier the client had observed when it created a
+       * read receipt. When present, the server rejects a stale
+       * `unread: false` if the main conversation advanced before delivery.
+       */
+      expected_last_event_seq?: number;
+      /**
+       * Global session-state frontier the client had observed when it
+       * created the receipt. A newer unread transition on this session or
+       * one of its side chats supersedes the stale receipt.
+       */
+      expected_state_seq?: number;
+    }
   | { method: "archive_session"; session_id: string; archived: boolean }
   | {
       method: "create_session";

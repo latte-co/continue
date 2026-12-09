@@ -2458,7 +2458,13 @@ Histogram + Myers line diffing (zero snapshot writes, zero temporary diff direct
   `(state_seq, runtime_seq)` watermarks (`SessionStatePatch` for status/unread/runtime
   transitions, `SessionStateUpsert` for new, renamed, pinned, or unarchived sessions, and
   automatic `reset` fallback across `server_id` changes) while refreshing `active_session_id`
-  liveness. Long-poll waits do not hold the lifecycle draining read fence and wake
+  liveness. `MarkSessionUnread` read receipts optionally carry the client-observed
+  `expected_last_event_seq` and `expected_state_seq` frontiers; the server rejects a stale
+  `unread: false` when newer main events or a newer parent/side-chat unread generation has
+  advanced past those frontiers. Automatic receipts are deferred until the main conversation
+  or the relevant side/background pane is actually visible, so opening one side chat does not
+  clear reminders for unseen siblings. Long-poll waits do not hold the lifecycle draining read
+  fence and wake
   immediately on `PrepareUpgrade` or daemon shutdown. `PollSync`, `ChangeSummary`, and
   `GitReview` accept revision/prediction acknowledgements (retaining active polling while a
   composer prediction remains `pending` even under `prediction_unchanged`, and waking on
