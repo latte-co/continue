@@ -423,3 +423,59 @@ it("prunes the exited draft's transient fallback when transitioning to a session
   });
   expect(hook.result.current.model).toBe("opus");
 });
+
+it("adopts the newly created session's locked provider_selection immediately even when the first send fails", () => {
+  const hook = renderHook(
+    ({ session, sending, conversationKey }) =>
+      useAgentPreferences(
+        "devbox",
+        "claude",
+        "p1",
+        session,
+        sending,
+        conversationKey,
+      ),
+    {
+      initialProps: {
+        session: undefined as Session | undefined,
+        sending: false,
+        conversationKey: "new-task",
+      },
+    },
+  );
+  // Draft starts with providerSelection = null (following Environment Default Provider A).
+  expect(hook.result.current.providerSelection).toBeNull();
+  act(() => {
+    hook.result.current.chooseModel("provider-a-opus");
+    hook.result.current.chooseEffort("high");
+  });
+
+  const lockedSession = savedSession(null, null, {
+    id: "s-locked",
+    provider_selection: { mode: "provider", provider_id: "provider-a" },
+    provider_name: "Provider A",
+  });
+
+  // `create_session` succeeds while `sending` is true, then `send_queued` fails (`sending` -> false).
+  hook.rerender({
+    session: lockedSession,
+    sending: true,
+    conversationKey: "s-locked",
+  });
+  expect(hook.result.current.providerSelection).toEqual({
+    mode: "provider",
+    provider_id: "provider-a",
+  });
+
+  hook.rerender({
+    session: lockedSession,
+    sending: false,
+    conversationKey: "s-locked",
+  });
+  expect(hook.result.current.providerSelection).toEqual({
+    mode: "provider",
+    provider_id: "provider-a",
+  });
+  expect(hook.result.current.model).toBe("provider-a-opus");
+  expect(hook.result.current.effort).toBe("high");
+});

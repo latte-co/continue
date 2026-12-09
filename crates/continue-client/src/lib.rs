@@ -1599,6 +1599,7 @@ where
 /// requests resolve the session's locked Provider selection without an extra round-trip.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SessionLaunchTarget {
+    pub session_id: Option<String>,
     pub agent: String,
     pub provider_selection: Option<continue_protocol::ProviderSelection>,
     pub provider_name: Option<String>,
@@ -1607,6 +1608,7 @@ pub struct SessionLaunchTarget {
 impl SessionLaunchTarget {
     pub fn from_session(session: &continue_protocol::Session) -> Self {
         Self {
+            session_id: Some(session.id.clone()),
             agent: session.agent.clone(),
             provider_selection: session.provider_selection.clone(),
             provider_name: session.provider_name.clone(),
@@ -1626,7 +1628,19 @@ where
     F: FnOnce(String) -> Fut,
     Fut: std::future::Future<Output = Result<continue_protocol::TurnProvider>>,
 {
+    let request_session_id = match &request {
+        Request::Send { session_id, .. }
+        | Request::SendQueued { session_id, .. }
+        | Request::DispatchQueuedMessage { session_id, .. }
+        | Request::ResumeMessageQueue { session_id, .. }
+        | Request::OpenAgentSession { session_id, .. }
+        | Request::SkillInfo { session_id, .. }
+        | Request::RenameSession { session_id, .. }
+        | Request::SubagentHistory { session_id, .. } => Some(session_id.clone()),
+        _ => None,
+    };
     let known = known_agent.map(|agent| SessionLaunchTarget {
+        session_id: request_session_id,
         agent,
         provider_selection: None,
         provider_name: None,
@@ -1661,6 +1675,7 @@ where
             provider_selection,
             ..
         } => SessionLaunchTarget {
+            session_id: None,
             agent: agent.clone(),
             provider_selection: provider_selection.clone(),
             provider_name: None,
@@ -1673,7 +1688,8 @@ where
         | Request::SkillInfo { session_id, .. }
         | Request::RenameSession { session_id, .. }
         | Request::SubagentHistory { session_id, .. } => {
-            if let Some(cached) = known_session {
+            if let Some(mut cached) = known_session {
+                cached.session_id = Some(session_id.clone());
                 cached
             } else {
                 match target
@@ -1696,7 +1712,41 @@ where
         }
         _ => bail!("此请求不接受本轮 Provider 配置"),
     };
-    let config = resolve(launch_target).await?;
+    let config = match resolve(launch_target).await {
+        Ok(config) => config,
+        Err(error) => {
+            if let Request::SubagentHistory {
+                session_id,
+                task_id,
+                after,
+                source,
+                ..
+            } = request
+            {
+                // Persisted SQLite subagent history remains readable even after a
+                // locked Provider is deleted or unavailable; omit `provider` so the
+                // server serves its SQLite cache without native disk re-import.
+                let response = target
+                    .lock()
+                    .await
+                    .request(Request::SubagentHistory {
+                        session_id,
+                        task_id,
+                        after,
+                        source,
+                        provider: None,
+                    })
+                    .await?;
+                return match response {
+                    Response::SubagentHistory { .. } | Response::Error { .. } => {
+                        Ok((response, learned_session))
+                    }
+                    _ => bail!("远程执行响应格式不匹配"),
+                };
+            }
+            return Err(error);
+        }
+    };
     let response = request_with_launch_config(target, request, config).await?;
     Ok((response, learned_session))
 }
@@ -1754,9 +1804,7 @@ async fn request_with_launch_config(
     {
         bail!("此 Server 不支持自定义 Agent 环境变量，请更新 Server 后重新连接；请求未发送");
     }
-    let config_digest = if is_models
-        || (is_skill_info && !matches!(config, continue_protocol::TurnProvider::Configured { .. }))
-    {
+    let config_digest = if is_models || is_skill_info {
         None
     } else {
         turn_provider_digest(&config)
@@ -1784,8 +1832,15 @@ async fn request_with_launch_config(
         } => Request::SkillInfo {
             session_id,
             name,
-            provider: matches!(&config, continue_protocol::TurnProvider::Configured { .. })
-                .then_some(wire_config),
+            provider: match &config {
+                continue_protocol::TurnProvider::Configured { environment, .. } => {
+                    Some(continue_protocol::TurnProvider::Configured {
+                        provider: None,
+                        environment: environment.clone(),
+                    })
+                }
+                _ => None,
+            },
         },
         Request::Models {
             agent,
@@ -2880,5 +2935,100 @@ for line in sys.stdin:
             .unwrap();
         assert!(matches!(disc, TransportEvent::Disconnected(_)));
         assert!(client.is_broken());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn subagent_history_degrades_to_cached_read_when_locked_provider_is_deleted() {
+        let mut command = Command::new("python3");
+        command.args([
+            "-u",
+            "-c",
+            r#"
+import sys, json
+for line in sys.stdin:
+    msg = json.loads(line)
+    method = msg.get('method')
+    if method == 'hello':
+        print(json.dumps({'kind': 'hello', 'version': 1, 'server_id': 'sub-srv', 'agents': []}), flush=True)
+    elif method == 'session':
+        print(json.dumps({
+            'kind': 'session',
+            'session': {
+                'id': msg['session_id'],
+                'project_id': 'p1',
+                'title': 'Locked',
+                'agent': 'claude',
+                'status': 'completed',
+                'created_at': 1.0,
+                'provider_selection': {'mode': 'provider', 'provider_id': 'deleted-prov'},
+                'provider_name': 'Deleted Relay',
+            },
+        }), flush=True)
+    elif method == 'subagent_history':
+        assert msg.get('provider') is None, f"expected degraded None provider, got {msg.get('provider')}"
+        print(json.dumps({
+            'kind': 'subagent_history',
+            'events': [],
+            'has_more': False,
+            'after': None,
+            'source_has_more': False,
+            'incomplete': False,
+            'source': 'native',
+        }), flush=True)
+    elif method == 'send':
+        raise AssertionError('send must never reach server when locked provider resolution fails')
+"#,
+        ]);
+        let client = tokio::sync::Mutex::new(Client::spawn(command, None).await.unwrap());
+
+        // 1. Reading SubagentHistory degrades cleanly to `provider: None` when the locked Provider was deleted.
+        let (history_resp, learned) = request_with_known_session_config(
+            &client,
+            None,
+            Request::SubagentHistory {
+                provider: None,
+                session_id: "s-deleted".into(),
+                task_id: "task-1".into(),
+                after: None,
+                source: None,
+            },
+            |info| async move {
+                assert_eq!(info.session_id.as_deref(), Some("s-deleted"));
+                anyhow::bail!(
+                    "当前对话锁定的 Provider「{}」已删除或不可用",
+                    info.provider_name.as_deref().unwrap_or_default()
+                )
+            },
+        )
+        .await
+        .unwrap();
+        assert!(matches!(history_resp, Response::SubagentHistory { .. }));
+        let (_, cached_target) = learned.expect("learned session launch target");
+
+        // 2. Sending a new turn on the same session still fails closed before sending over the wire.
+        let send_err = request_with_known_session_config(
+            &client,
+            Some(cached_target),
+            Request::Send {
+                provider: None,
+                session_id: "s-deleted".into(),
+                request_id: "req-blocked".into(),
+                text: "retry".into(),
+                model: None,
+                effort: None,
+                permission_mode: None,
+            },
+            |info| async move {
+                anyhow::bail!(
+                    "当前对话锁定的 Provider「{}」已删除或不可用",
+                    info.provider_name.as_deref().unwrap_or_default()
+                )
+            },
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(send_err.contains("Deleted Relay"));
     }
 }

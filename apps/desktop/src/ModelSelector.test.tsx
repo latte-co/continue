@@ -10,7 +10,7 @@ import {
 import { afterEach, beforeAll, expect, it, vi } from "vitest";
 import { createRef } from "react";
 import { ModelPicker, type ModelPickerHandle } from "./ModelPicker";
-import { ModelSelector } from "./ModelSelector";
+import { ModelSelector, type ModelOption } from "./ModelSelector";
 import type { Response } from "./protocol";
 
 const request = vi.hoisted(() => vi.fn());
@@ -578,4 +578,112 @@ it("renders checkmarks only on active choices and keeps non-1M variant chevrons 
   expect(icons).toHaveLength(2);
   expect(icons[0]?.classList.contains("model-option-check")).toBe(true);
   expect(icons[1]?.classList.contains("model-option-chevron")).toBe(true);
+});
+
+it("supports pure-keyboard Provider switching and 200K / 1M context window toggling", () => {
+  const onChange = vi.fn();
+  const onProviderChange = vi.fn();
+  const contextOptions: ModelOption[] = [
+    {
+      value: "claude-opus-4-6",
+      label: "Claude Opus 4.6",
+      contextWindow: 200_000,
+      variants: [
+        {
+          value: "claude-opus-4-6",
+          label: "默认",
+          contextWindow: 200_000,
+        },
+        {
+          value: "claude-opus-4-6[1m]",
+          label: "1M",
+          contextWindow: 1_000_000,
+        },
+      ],
+    },
+  ];
+  const view = render(
+    <ModelSelector
+      value="claude-opus-4-6"
+      options={contextOptions}
+      onChange={onChange}
+      effort={null}
+      levels={[]}
+      onEffortChange={vi.fn()}
+      providerLabel="Relay Gateway"
+      providerValue="p-relay"
+      providerOptions={[
+        { value: "cli", label: "沿用 Agent CLI 配置" },
+        { value: "p-relay", label: "Relay Gateway" },
+        { value: "p-anthropic", label: "Anthropic Official" },
+      ]}
+      allowProviderSwitch
+      onProviderChange={onProviderChange}
+      disabled={false}
+    />,
+  );
+
+  const modelTrigger = screen.getByRole("button", { name: "Model" });
+  fireEvent.keyDown(modelTrigger, { key: "ArrowDown" });
+  const opusOption = screen.getByRole("menuitemradio", {
+    name: "Claude Opus 4.6",
+  });
+  expect(document.activeElement).toBe(opusOption);
+
+  // 1. Tab reaches the 200K / 1M context radio group, and ArrowRight / ArrowLeft toggles 1M <-> 200K.
+  fireEvent.keyDown(window, { key: "Tab" });
+  const radio200k = screen.getByRole("radio", { name: "200K" });
+  const radio1m = screen.getByRole("radio", { name: "1M" });
+  expect(document.activeElement).toBe(radio200k);
+
+  fireEvent.keyDown(window, { key: "ArrowRight" });
+  expect(onChange).toHaveBeenLastCalledWith("claude-opus-4-6[1m]");
+  expect(document.activeElement).toBe(radio1m);
+
+  view.rerender(
+    <ModelSelector
+      value="claude-opus-4-6[1m]"
+      options={contextOptions}
+      onChange={onChange}
+      effort={null}
+      levels={[]}
+      onEffortChange={vi.fn()}
+      providerLabel="Relay Gateway"
+      providerValue="p-relay"
+      providerOptions={[
+        { value: "cli", label: "沿用 Agent CLI 配置" },
+        { value: "p-relay", label: "Relay Gateway" },
+        { value: "p-anthropic", label: "Anthropic Official" },
+      ]}
+      allowProviderSwitch
+      onProviderChange={onProviderChange}
+      disabled={false}
+    />,
+  );
+  fireEvent.keyDown(window, { key: "ArrowLeft" });
+  expect(onChange).toHaveBeenLastCalledWith("claude-opus-4-6");
+
+  // 2. ArrowUp from context radio returns to model list, and another ArrowUp reaches Provider switcher.
+  fireEvent.keyDown(window, { key: "ArrowUp" });
+  expect(document.activeElement?.getAttribute("role")).toBe("menuitemradio");
+  fireEvent.keyDown(window, { key: "ArrowUp" });
+  const providerTrigger = screen.getByRole("button", {
+    name: "切换模型提供商",
+  });
+  expect(document.activeElement).toBe(providerTrigger);
+
+  // 3. Enter opens Provider list in-place, ArrowDown + Enter selects "Anthropic Official" via keyboard.
+  fireEvent.keyDown(window, { key: "Enter" });
+  expect(document.activeElement).toBe(
+    screen.getByRole("menuitemradio", { name: "Relay Gateway" }),
+  );
+  fireEvent.keyDown(window, { key: "ArrowDown" });
+  expect(document.activeElement).toBe(
+    screen.getByRole("menuitemradio", { name: "Anthropic Official" }),
+  );
+  fireEvent.keyDown(window, { key: "Enter" });
+  expect(onProviderChange).toHaveBeenCalledWith("p-anthropic");
+  expect(
+    screen.getByRole("menuitemradio", { name: "Claude Opus 4.6" }),
+  ).toBeTruthy();
 });

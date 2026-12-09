@@ -523,7 +523,8 @@ export function ModelSelector({
     const resize = () => close();
     const key = (e: KeyboardEvent) => {
       if (e.isComposing) return;
-      const inSearch = document.activeElement === searchInput.current;
+      const activeEl = document.activeElement as HTMLElement | null;
+      const inSearch = activeEl === searchInput.current;
       if (
         inSearch &&
         [" ", "Home", "End", "ArrowLeft", "ArrowRight"].includes(e.key)
@@ -548,48 +549,25 @@ export function ModelSelector({
       }
       hideHint();
       e.stopImmediatePropagation();
-      if (e.key === "Tab") {
-        close(false);
-        return;
-      }
-      e.preventDefault();
-      if (e.key === "Escape" || e.key === "ArrowLeft") {
-        if (e.key === "Escape" && inSearch && searchQuery.length > 0) {
-          setSearchQuery("");
-          return;
-        }
-        if (submenuOpen) {
-          anchor()?.focus();
-          hideHint();
-          showSubmenu(null);
-          return;
-        }
-        if (e.key === "Escape" && pickingProvider) {
-          setPickingProvider(false);
-          setSearchQuery("");
-          providerTrigger.current?.focus();
-          return;
-        }
-        if (e.key === "Escape") close();
-        return;
-      }
-      if (e.key === "ArrowRight") {
-        const model = (document.activeElement as HTMLElement)?.dataset
-          .variantModel;
-        if (model) showSubmenu(`model:${model}`, true);
-        return;
-      }
 
       if (effortOpen) {
+        if (e.key === "Tab") {
+          close(false);
+          return;
+        }
+        e.preventDefault();
+        if (e.key === "Escape") {
+          close();
+          return;
+        }
+        if (e.key === "ArrowLeft" || e.key === "ArrowRight") return;
         const buttons = Array.from(
           effortMenu.current?.querySelectorAll<HTMLButtonElement>(
             "button[role='menuitemradio']:not(:disabled)",
           ) ?? [],
         );
         if (!buttons.length) return;
-        const index = buttons.indexOf(
-          document.activeElement as HTMLButtonElement,
-        );
+        const index = buttons.indexOf(activeEl as HTMLButtonElement);
         if (e.key === "Enter" || e.key === " ") {
           (buttons[index] ?? buttons[0])?.click();
           return;
@@ -608,53 +586,223 @@ export function ModelSelector({
         return;
       }
 
-      const inSubmenu = submenu.current?.contains(document.activeElement);
-      const root = inSubmenu
-        ? submenu.current
-        : menu.current?.querySelector(".model-menu-options");
-      const buttons = Array.from(
-        root?.querySelectorAll<HTMLButtonElement>(
-          "button[role='menuitemradio']:not(:disabled)",
-        ) ?? [],
+      const listOptions = Array.from(
+        menu.current
+          ?.querySelector(".model-menu-options")
+          ?.querySelectorAll<HTMLButtonElement>(
+            "button[role='menuitemradio']:not(:disabled)",
+          ) ?? [],
       );
-      if (!buttons.length) {
-        if (
-          e.key === "Enter" &&
-          providerTrigger.current &&
-          document.activeElement === providerTrigger.current
-        ) {
-          providerTrigger.current.click();
+      const contextRadios = Array.from(
+        menu.current
+          ?.querySelector(".model-menu-context-bar")
+          ?.querySelectorAll<HTMLButtonElement>(
+            "button[role='radio']:not(:disabled)",
+          ) ?? [],
+      );
+      const preferredListOption =
+        listOptions.find((btn) => btn === activeEl) ??
+        listOptions.find(
+          (btn) => btn.getAttribute("aria-checked") === "true",
+        ) ??
+        listOptions[0];
+      const preferredContextRadio =
+        contextRadios.find((btn) => btn === activeEl) ??
+        contextRadios.find(
+          (btn) => btn.getAttribute("aria-checked") === "true",
+        ) ??
+        contextRadios[0];
+      const inContextBar = Boolean(
+        activeEl && contextRadios.includes(activeEl as HTMLButtonElement),
+      );
+
+      if (e.key === "Tab") {
+        const zones: HTMLElement[] = [];
+        if (providerTrigger.current && !providerTrigger.current.disabled) {
+          zones.push(providerTrigger.current);
+        }
+        if (searchInput.current && !searchInput.current.disabled) {
+          zones.push(searchInput.current);
+        }
+        if (preferredListOption) {
+          zones.push(preferredListOption);
+        }
+        if (preferredContextRadio) {
+          zones.push(preferredContextRadio);
+        }
+        if (!zones.length) {
+          close(false);
+          return;
+        }
+        e.preventDefault();
+        showSubmenu(null);
+        const currentZoneIdx = zones.findIndex(
+          (zone) =>
+            zone === activeEl ||
+            (zone === preferredListOption &&
+              (listOptions.includes(activeEl as HTMLButtonElement) ||
+                Boolean(submenu.current?.contains(activeEl)))) ||
+            (zone === preferredContextRadio && inContextBar),
+        );
+        const delta = e.shiftKey ? -1 : 1;
+        const nextZoneIdx =
+          currentZoneIdx < 0
+            ? e.shiftKey
+              ? zones.length - 1
+              : 0
+            : (currentZoneIdx + delta + zones.length) % zones.length;
+        const target = zones[nextZoneIdx];
+        target?.focus();
+        if (target instanceof HTMLButtonElement) {
+          target.scrollIntoView({ block: "nearest" });
         }
         return;
       }
-      const index = buttons.indexOf(
-        document.activeElement as HTMLButtonElement,
-      );
+
+      e.preventDefault();
+      if (e.key === "Escape") {
+        if (inSearch && searchQuery.length > 0) {
+          setSearchQuery("");
+          return;
+        }
+        if (submenuOpen) {
+          anchor()?.focus();
+          hideHint();
+          showSubmenu(null);
+          return;
+        }
+        if (pickingProvider) {
+          setPickingProvider(false);
+          setSearchQuery("");
+          providerTrigger.current?.focus();
+          return;
+        }
+        close();
+        return;
+      }
+
+      if (inContextBar) {
+        if (e.key === "ArrowLeft" || e.key === "ArrowRight") {
+          const currentIdx = Math.max(
+            0,
+            contextRadios.indexOf(activeEl as HTMLButtonElement),
+          );
+          const nextIdx =
+            (currentIdx +
+              (e.key === "ArrowRight" ? 1 : -1) +
+              contextRadios.length) %
+            contextRadios.length;
+          const nextRadio = contextRadios[nextIdx];
+          nextRadio?.focus();
+          nextRadio?.click();
+          return;
+        }
+        if (e.key === "Enter" || e.key === " ") {
+          (activeEl as HTMLButtonElement).click();
+          return;
+        }
+        if (e.key === "Home") {
+          contextRadios[0]?.focus();
+          contextRadios[0]?.click();
+          return;
+        }
+        if (e.key === "End") {
+          const last = contextRadios[contextRadios.length - 1];
+          last?.focus();
+          last?.click();
+          return;
+        }
+      }
+
+      if (e.key === "ArrowLeft") {
+        if (submenuOpen) {
+          anchor()?.focus();
+          hideHint();
+          showSubmenu(null);
+        }
+        return;
+      }
+      if (e.key === "ArrowRight") {
+        const model = activeEl?.dataset.variantModel;
+        if (model) showSubmenu(`model:${model}`, true);
+        return;
+      }
+
+      const inSubmenu = submenu.current?.contains(activeEl);
+      if (inSubmenu) {
+        const subButtons = Array.from(
+          submenu.current?.querySelectorAll<HTMLButtonElement>(
+            "button[role='menuitemradio']:not(:disabled)",
+          ) ?? [],
+        );
+        if (!subButtons.length) return;
+        const index = subButtons.indexOf(activeEl as HTMLButtonElement);
+        if (e.key === "Enter" || e.key === " ") {
+          (subButtons[index] ?? subButtons[0])?.click();
+          return;
+        }
+        const next =
+          e.key === "Home"
+            ? 0
+            : e.key === "End"
+              ? subButtons.length - 1
+              : index < 0
+                ? 0
+                : (index +
+                    (e.key === "ArrowDown" ? 1 : -1) +
+                    subButtons.length) %
+                  subButtons.length;
+        subButtons[next]?.focus();
+        subButtons[next]?.scrollIntoView({ block: "nearest" });
+        return;
+      }
+
+      const verticalStops: HTMLButtonElement[] = [];
+      if (providerTrigger.current && !providerTrigger.current.disabled) {
+        verticalStops.push(providerTrigger.current);
+      }
+      verticalStops.push(...listOptions);
+      if (preferredContextRadio) {
+        verticalStops.push(preferredContextRadio);
+      }
+      if (!verticalStops.length) return;
+
+      const index = verticalStops.indexOf(activeEl as HTMLButtonElement);
       if (e.key === "Enter" || e.key === " ") {
-        if (
-          providerTrigger.current &&
-          document.activeElement === providerTrigger.current
-        ) {
+        if (providerTrigger.current && activeEl === providerTrigger.current) {
           providerTrigger.current.click();
           return;
         }
-        (buttons[index] ?? buttons[0])?.click();
+        const target =
+          index >= 0
+            ? verticalStops[index]
+            : (preferredListOption ?? verticalStops[0]);
+        target?.click();
         return;
       }
+
       const next =
         e.key === "Home"
-          ? 0
+          ? listOptions.length > 0
+            ? verticalStops.indexOf(listOptions[0])
+            : 0
           : e.key === "End"
-            ? buttons.length - 1
+            ? listOptions.length > 0
+              ? verticalStops.indexOf(listOptions[listOptions.length - 1])
+              : verticalStops.length - 1
             : index < 0
               ? e.key === "ArrowUp"
-                ? buttons.length - 1
-                : 0
-              : (index + (e.key === "ArrowDown" ? 1 : -1) + buttons.length) %
-                buttons.length;
-      buttons[next]?.focus();
-      buttons[next]?.scrollIntoView({ block: "nearest" });
-      if (!inSubmenu) showSubmenu(null);
+                ? verticalStops.length - 1
+                : listOptions.length > 0
+                  ? verticalStops.indexOf(listOptions[0])
+                  : 0
+              : (index +
+                  (e.key === "ArrowDown" ? 1 : -1) +
+                  verticalStops.length) %
+                verticalStops.length;
+      verticalStops[next]?.focus();
+      verticalStops[next]?.scrollIntoView({ block: "nearest" });
+      showSubmenu(null);
     };
 
     document.addEventListener("pointerdown", outside);

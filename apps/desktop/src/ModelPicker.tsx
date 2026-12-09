@@ -35,6 +35,18 @@ function getAgentProvidersFn():
   }
 }
 
+function getAuthorizeHostProviderFn():
+  | ((hostId: string, agent: string, providerId: string) => Promise<void>)
+  | undefined {
+  try {
+    return typeof api.authorizeHostProvider === "function"
+      ? api.authorizeHostProvider
+      : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 export interface ModelPickerHandle {
   /** Null means opened; an error preserves the command draft. */
   openMenu: (
@@ -223,8 +235,14 @@ export function ModelPicker({
   const [providersState, setProvidersState] = useState<{
     hostId: string;
     configVersion: number;
-    catalog: ProvidersCatalog;
+    status: "loaded" | "unavailable" | "error";
+    catalog?: ProvidersCatalog;
+    error?: string;
   }>();
+  const [error, setError] = useState("");
+  const [retry, setRetry] = useState(0);
+  const [loading, setLoading] = useState(false);
+  const [settledRetry, setSettledRetry] = useState(-1);
   const lastResolvedSelectionRef = useRef<ProviderSelection | null>(null);
   const [settledModels, setSettledModels] = useState<
     Record<string, SettledModelEntry>
@@ -270,41 +288,81 @@ export function ModelPicker({
 
   // Load compatible App Providers for New Chat Provider switching & Default Provider resolution
   const supportsAppProviders = Boolean(providerProtocols?.length);
+  const fetchAgentProviders =
+    !isProviderLocked && supportsAppProviders
+      ? getAgentProvidersFn()
+      : undefined;
   useEffect(() => {
-    const fetchAgentProviders =
-      !isProviderLocked && supportsAppProviders
-        ? getAgentProvidersFn()
-        : undefined;
     if (!fetchAgentProviders || !connected || settingsOpen) {
       return;
     }
     let disposed = false;
-    void fetchAgentProviders(hostId)
+    void Promise.resolve()
+      .then(() => fetchAgentProviders(hostId))
       .then((res) => {
-        if (!disposed && res.kind === "providers") {
-          setProvidersState({ hostId, configVersion, catalog: res });
+        if (disposed) return;
+        if (res && res.kind === "providers") {
+          setProvidersState({
+            hostId,
+            configVersion,
+            status: "loaded",
+            catalog: res,
+          });
+        } else {
+          setProvidersState({
+            hostId,
+            configVersion,
+            status: "unavailable",
+          });
         }
       })
-      .catch(() => {
-        /* Provider catalog errors surface through models RPC or Settings. */
+      .catch((err) => {
+        if (disposed) return;
+        if (err instanceof TypeError && !("__TAURI_INTERNALS__" in window)) {
+          setProvidersState({
+            hostId,
+            configVersion,
+            status: "unavailable",
+          });
+          return;
+        }
+        setProvidersState({
+          hostId,
+          configVersion,
+          status: "error",
+          error: message(err) || "无法加载 Provider 配置",
+        });
       });
     return () => {
       disposed = true;
     };
   }, [
+    fetchAgentProviders,
     hostId,
     configVersion,
-    isProviderLocked,
-    supportsAppProviders,
     connected,
     settingsOpen,
+    retry,
   ]);
 
-  const currentProvidersCatalog =
+  const currentProvidersEntry =
     providersState?.hostId === hostId &&
     providersState.configVersion === configVersion
-      ? providersState.catalog
+      ? providersState
       : undefined;
+  const currentProvidersCatalog =
+    currentProvidersEntry?.status === "loaded"
+      ? currentProvidersEntry.catalog
+      : undefined;
+  const providersLoading = Boolean(
+    fetchAgentProviders && connected && !settingsOpen && !currentProvidersEntry,
+  );
+  const providersError =
+    !isProviderLocked &&
+    activeProviderSelection === null &&
+    currentProvidersEntry?.status === "error"
+      ? (currentProvidersEntry.error ?? "无法加载 Provider 配置")
+      : "";
 
   const compatibleProviders =
     currentProvidersCatalog && providerProtocols?.length
@@ -347,10 +405,7 @@ export function ModelPicker({
   const effortLevels = matchesSelectedModel
     ? catalog?.effort_levels
     : undefined;
-  const [error, setError] = useState("");
-  const [retry, setRetry] = useState(0);
-  const [loading, setLoading] = useState(false);
-  const [settledRetry, setSettledRetry] = useState(-1);
+  const effectiveError = error || providersError;
   const effortCommand = useRef<{
     scope: string;
     model: string | null;
@@ -371,8 +426,8 @@ export function ModelPicker({
     {
       id: `models:${hostId}:${projectId}:${agent}`,
       title: "模型列表刷新失败",
-      error: connected && !settingsOpen ? error : "",
-      pending: connected && !settingsOpen && loading,
+      error: connected && !settingsOpen ? effectiveError : "",
+      pending: connected && !settingsOpen && (loading || providersLoading),
       action: { label: "重新加载模型", run: () => setRetry((v) => v + 1) },
     },
   ]);
@@ -567,10 +622,32 @@ export function ModelPicker({
         name: defaultBoundProvider.name,
       };
     }
-    if (providerProtocols !== undefined) {
+    if (supportsAppProviders && fetchAgentProviders) {
+      if (
+        !currentProvidersEntry ||
+        currentProvidersEntry.status === "error" ||
+        catalog?.provider != null
+      ) {
+        return {
+          selection: null,
+          name: catalog?.provider ?? null,
+        };
+      }
       return {
         selection: { mode: "cli" },
-        name: catalog?.provider ?? CLI_PROVIDER_LABEL,
+        name: CLI_PROVIDER_LABEL,
+      };
+    }
+    if (providerProtocols !== undefined) {
+      if (catalog?.provider != null) {
+        return {
+          selection: null,
+          name: catalog.provider,
+        };
+      }
+      return {
+        selection: { mode: "cli" },
+        name: CLI_PROVIDER_LABEL,
       };
     }
     return {
@@ -578,6 +655,13 @@ export function ModelPicker({
       name: catalog?.provider ?? null,
     };
   })();
+
+  const needsDefaultProviderResolution =
+    !isProviderLocked &&
+    supportsAppProviders &&
+    activeProviderSelection === null;
+  const defaultProviderSettled =
+    !needsDefaultProviderResolution || resolvedProvider.selection !== null;
 
   lastResolvedSelectionRef.current = resolvedProvider.selection;
 
@@ -603,6 +687,7 @@ export function ModelPicker({
   );
   const ready =
     !staleRememberedProvider &&
+    defaultProviderSettled &&
     !!usableCatalog &&
     providerFallback === undefined &&
     (!value || usableCatalog.models.includes(value)) &&
@@ -794,22 +879,48 @@ export function ModelPicker({
         }
         onProviderChange={(nextId) => {
           if (isProviderLocked || !onProviderSelectionChange) return;
-          const nextSelection: ProviderSelection =
-            nextId === "cli"
-              ? { mode: "cli" }
-              : { mode: "provider", provider_id: nextId };
-          onProviderSelectionChange(nextSelection);
+          if (nextId === "cli") {
+            onProviderSelectionChange({ mode: "cli" });
+            return;
+          }
+          const authFn = getAuthorizeHostProviderFn();
+          if (authFn && hostId !== "local") {
+            void Promise.resolve(authFn(hostId, agent, nextId))
+              .then(() => {
+                onProviderSelectionChange({
+                  mode: "provider",
+                  provider_id: nextId,
+                });
+              })
+              .catch((err) => {
+                if (
+                  err instanceof TypeError &&
+                  !("__TAURI_INTERNALS__" in window)
+                ) {
+                  onProviderSelectionChange({
+                    mode: "provider",
+                    provider_id: nextId,
+                  });
+                  return;
+                }
+                setError(message(err) || "无法授权当前主机使用所选 Provider");
+              });
+            return;
+          }
+          onProviderSelectionChange({ mode: "provider", provider_id: nextId });
         }}
         onOpen={() => {
-          if (loading) return;
+          if (loading || providersLoading) return;
           setLoading(true);
           setRetry((v) => v + 1);
         }}
-        notice={usableCatalog && error ? "刷新失败，使用上次列表" : undefined}
+        notice={
+          usableCatalog && effectiveError ? "刷新失败，使用上次列表" : undefined
+        }
         status={
-          usableCatalog
+          usableCatalog && defaultProviderSettled
             ? undefined
-            : !loading && error
+            : !(loading || providersLoading) && effectiveError
               ? "模型刷新失败，重新打开可重试"
               : "正在刷新模型…"
         }

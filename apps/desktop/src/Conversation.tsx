@@ -340,7 +340,9 @@ export function Conversation({
     effectiveConversationKey,
   );
   const { model, effort, permissionMode } = preferences;
-  const activeProviderSelection = preferences.providerSelection ?? null;
+  const activeProviderSelection = session
+    ? (session.provider_selection ?? null)
+    : (preferences.providerSelection ?? null);
   const [resolvedProvider, setResolvedProvider] = useState<{
     selection: import("./protocol").ProviderSelection | null;
     name: string | null;
@@ -361,8 +363,14 @@ export function Conversation({
     projectPath,
     activeProviderSelection,
   );
+  const providerSelectionReady =
+    Boolean(session) ||
+    !agent?.provider_protocols?.length ||
+    Boolean(activeProviderSelection ?? resolvedProvider.selection);
   const modelReady =
-    modelReadiness?.scope === modelScope && modelReadiness.ready;
+    providerSelectionReady &&
+    modelReadiness?.scope === modelScope &&
+    modelReadiness.ready;
   useEffect(() => {
     if (modelReady) onModelReady?.();
   }, [modelReady, onModelReady]);

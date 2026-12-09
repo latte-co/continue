@@ -2820,8 +2820,8 @@ async fn dispatch_admitted(
         Request::AgentCommands {
             agent,
             project_id,
+            provider_selection,
             provider,
-            ..
         } => {
             let binary = s.agent_binary(&agent).await?;
             let project = s.read_pool.read(move |d| d.project(&project_id)).await?;
@@ -2829,11 +2829,31 @@ async fn dispatch_admitted(
                 .command_probes
                 .try_acquire()
                 .context("命令列表正在加载，请稍后重试")?;
-            let config = s
-                .providers
-                .lock()
-                .map_err(|_| anyhow::anyhow!("Provider 配置锁异常"))?
-                .turn_config(&agent, None, provider)?;
+            let config = {
+                let store = s
+                    .providers
+                    .lock()
+                    .map_err(|_| anyhow::anyhow!("Provider 配置锁异常"))?;
+                let effective_provider = match (provider, provider_selection) {
+                    (Some(explicit), _) => Some(explicit),
+                    (None, None) => None,
+                    (None, Some(continue_protocol::ProviderSelection::Cli)) => {
+                        Some(continue_protocol::TurnProvider::Cli)
+                    }
+                    (
+                        None,
+                        Some(continue_protocol::ProviderSelection::Provider { provider_id }),
+                    ) => {
+                        let snapshot = store.snapshot(&agent, &provider_id).with_context(|| {
+                            format!("当前 Server 未配置 Provider「{provider_id}」")
+                        })?;
+                        Some(continue_protocol::TurnProvider::Snapshot(Box::new(
+                            snapshot,
+                        )))
+                    }
+                };
+                store.turn_config(&agent, None, effective_provider)?
+            };
             let (commands, skill_paths) =
                 runtime::commands(&binary, &agent, &project.path, &config).await?;
             if let Some(paths) = skill_paths {
@@ -2852,7 +2872,7 @@ async fn dispatch_admitted(
             agent,
             model,
             project_id,
-            ..
+            provider_selection,
         } => {
             let project = match project_id {
                 Some(id) => Some(s.read_pool.read(move |d| d.project(&id)).await?),
@@ -2862,7 +2882,7 @@ async fn dispatch_admitted(
                 .providers
                 .lock()
                 .map_err(|_| anyhow::anyhow!("Provider 配置锁异常"))?
-                .models(&agent, model.as_deref())?;
+                .models_for_selection(&agent, model.as_deref(), provider_selection.as_ref())?;
             if agents::has_native_models(&agent)
                 && matches!(&response, Response::Models { provider: None, .. })
             {
@@ -4322,40 +4342,41 @@ async fn dispatch_admitted(
                 let accepted = db(&s.database, |d| {
                     d.child_provider_fingerprint(&session_id, &task_id)
                 })?;
-                let config = s
-                    .providers
-                    .lock()
-                    .map_err(|_| anyhow::anyhow!("Provider 配置锁异常"))?
-                    .turn_config(&session.agent, None, provider)?;
                 // A legacy request with no snapshot is only safe when it also
                 // used native defaults. A changed/unknown context serves cache.
                 if accepted == Some(fingerprint.clone())
-                    && (fingerprint.is_some() || config.provider.is_none())
                     && let Some(parent) = session.native_id
                 {
-                    let (child, (project, former_paths)) = db(&s.database, |d| {
-                        Ok((
-                            d.subagent(&session_id, &task_id)?,
-                            d.project_with_former_paths(&session.project_id)?,
-                        ))
-                    })?;
-                    let permit = agents::child_read_permit()?;
-                    if let Some(page) = agents::child_history(
-                        std::path::PathBuf::from(project.path),
-                        former_paths,
-                        parent,
-                        child.native_id,
-                        session_id.clone(),
-                        config,
-                        cursor,
-                        permit,
-                    )
-                    .await?
-                    {
-                        source_has_more = page.has_more;
-                        db(&s.database, |d| {
-                            d.cache_child_history(&session_id, &task_id, &page)
+                    let config = s
+                        .providers
+                        .lock()
+                        .map_err(|_| anyhow::anyhow!("Provider 配置锁异常"))?
+                        .turn_config(&session.agent, None, provider)?;
+                    if fingerprint.is_some() || config.provider.is_none() {
+                        let (child, (project, former_paths)) = db(&s.database, |d| {
+                            Ok((
+                                d.subagent(&session_id, &task_id)?,
+                                d.project_with_former_paths(&session.project_id)?,
+                            ))
                         })?;
+                        let permit = agents::child_read_permit()?;
+                        if let Some(page) = agents::child_history(
+                            std::path::PathBuf::from(project.path),
+                            former_paths,
+                            parent,
+                            child.native_id,
+                            session_id.clone(),
+                            config,
+                            cursor,
+                            permit,
+                        )
+                        .await?
+                        {
+                            source_has_more = page.has_more;
+                            db(&s.database, |d| {
+                                d.cache_child_history(&session_id, &task_id, &page)
+                            })?;
+                        }
                     }
                 }
             }
@@ -7459,5 +7480,102 @@ mod skill_admission_tests {
             .unwrap();
         assert_eq!(cli_session.provider_name, None);
         assert!(validate_locked_session_provider(&cli_session, &cli_cfg).is_ok());
+    }
+
+    #[tokio::test]
+    async fn subagent_history_serves_sqlite_cache_when_provider_snapshot_is_unavailable() {
+        let state_dir = tempfile::tempdir().unwrap();
+        let proj_dir = tempfile::tempdir().unwrap();
+        let service = send_admission_tests::service(state_dir.path());
+        let proj = db(&service.database, |d| d.add_project(proj_dir.path())).unwrap();
+        let (session, task_id) = db(&service.database, |d| {
+            let mut s = d.create_session_with_provider(
+                proj.id.clone(),
+                "claude".into(),
+                Some(continue_protocol::ProviderSelection::Provider {
+                    provider_id: "deleted-prov".into(),
+                }),
+                Some("Deleted Relay".into()),
+            )?;
+            s.native_id = Some("native-parent-del".into());
+            d.save(&s)?;
+            d.begin(
+                &s.id,
+                "req-1",
+                "run subagent",
+                None,
+                None,
+                Some("sha256-deleted-provider-fingerprint"),
+                None,
+            )?;
+            d.event(
+                &s.id,
+                continue_protocol::EventKind::Subagent {
+                    update: continue_protocol::SubagentUpdate {
+                        id: "sub-native-1".into(),
+                        tool_use_id: None,
+                        title: Some("Cached subagent".into()),
+                        agent_type: Some("Explore".into()),
+                        status: Some(continue_protocol::SubagentStatus::Completed),
+                        summary: Some("done".into()),
+                        last_tool: None,
+                    },
+                },
+            )?;
+            let (subagents, _) = d.subagents(&s.id)?;
+            let task_id = subagents[0].id.clone();
+            d.cache_child_history(
+                &s.id,
+                &task_id,
+                &agents::ChildHistoryPage {
+                    events: vec![continue_protocol::Event {
+                        seq: 1.0,
+                        session_id: s.id.clone(),
+                        at: 2.0,
+                        content_size: None,
+                        event: continue_protocol::EventKind::Text {
+                            text: "persisted child output".into(),
+                        },
+                    }],
+                    cursor: agents::ChildHistoryCursor {
+                        identity: "cursor-1".into(),
+                        offset: 64,
+                        has_more: true,
+                        pending_tail: false,
+                        handbacks: Default::default(),
+                    },
+                    has_more: true,
+                },
+            )?;
+            Ok((s, task_id))
+        })
+        .unwrap();
+
+        let mut claims = upgrade::ConnectionClaims::default();
+        let resp = dispatch(
+            &service,
+            Request::SubagentHistory {
+                provider: None,
+                session_id: session.id,
+                task_id,
+                after: None,
+                source: None,
+            },
+            &mut claims,
+        )
+        .await
+        .unwrap();
+        match resp {
+            Response::SubagentHistory { events, .. } => {
+                assert_eq!(events.len(), 1);
+                match &events[0].event {
+                    continue_protocol::EventKind::Text { text } => {
+                        assert_eq!(text, "persisted child output");
+                    }
+                    other => panic!("expected cached text event, got {other:?}"),
+                }
+            }
+            other => panic!("expected SubagentHistory response, got {other:?}"),
+        }
     }
 }

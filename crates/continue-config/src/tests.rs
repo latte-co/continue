@@ -549,6 +549,23 @@ fn launch_for_host_selection_decouples_explicit_provider_and_cli_from_default_bi
         other => panic!("expected configured CLI with env, got {other:?}"),
     }
 
+    // Remote hosts cannot receive `alt_id`'s credentials until the user explicitly authorizes
+    // `alt_id` on that host (and per-session requests must also match the local session record).
+    let unauthorized_err = store
+        .launch_for_host_selection(
+            "devbox",
+            "claude",
+            Some(&ProviderSelection::Provider {
+                provider_id: alt_id.clone(),
+            }),
+            Some("Alt Gateway"),
+        )
+        .unwrap_err()
+        .to_string();
+    assert!(unauthorized_err.contains("未获授权"));
+
+    store.authorize_host_provider("devbox", &alt_id).unwrap();
+
     // Explicit Provider selection chooses `alt_id` without mutating the Default Provider.
     match store
         .launch_for_host_selection(
@@ -571,11 +588,75 @@ fn launch_for_host_selection_decouples_explicit_provider_and_cli_from_default_bi
         other => panic!("expected configured alt provider, got {other:?}"),
     }
 
+    // Session-scoped resolution rejects unrecorded or mismatched remote sessions even when the
+    // Provider was authorized for another session on the same SSH host.
+    let unrecorded_session_err = store
+        .launch_for_host_session(
+            "devbox",
+            Some("s-unrecorded"),
+            "claude",
+            Some(&ProviderSelection::Provider {
+                provider_id: alt_id.clone(),
+            }),
+            Some("Alt Gateway"),
+        )
+        .unwrap_err()
+        .to_string();
+    assert!(unrecorded_session_err.contains("未在本地授权"));
+
+    store
+        .record_host_session_provider(
+            "devbox",
+            "s-alt",
+            ProviderSelection::Provider {
+                provider_id: alt_id.clone(),
+            },
+        )
+        .unwrap();
+    store
+        .record_host_session_provider("devbox", "s-cli", ProviderSelection::Cli)
+        .unwrap();
+
+    // Attempting to hijack a CLI-locked session by echoing `alt_id`, `default_id`, or `None` fails closed.
+    for spoofed in [
+        Some(ProviderSelection::Provider {
+            provider_id: alt_id.clone(),
+        }),
+        Some(ProviderSelection::Provider {
+            provider_id: default_id.clone(),
+        }),
+        None,
+    ] {
+        let spoof_err = store
+            .launch_for_host_session("devbox", Some("s-cli"), "claude", spoofed.as_ref(), None)
+            .unwrap_err()
+            .to_string();
+        assert!(spoof_err.contains("不一致"));
+    }
+
+    // Another SSH host that was never authorized for `default_id` or `alt_id` gets zero credentials.
+    assert!(
+        store
+            .launch_for_host_session(
+                "untrusted-ssh",
+                Some("s-alt"),
+                "claude",
+                Some(&ProviderSelection::Provider {
+                    provider_id: default_id.clone(),
+                }),
+                None,
+            )
+            .is_err()
+    );
+
     // Deleting a session-locked Provider fails closed instead of silently falling back to default/CLI.
     store.delete(&alt_id).unwrap();
+    drop(store);
+    let store = ProviderStore::open(directory.path(), None).unwrap();
     let err = store
-        .launch_for_host_selection(
+        .launch_for_host_session(
             "devbox",
+            Some("s-alt"),
             "claude",
             Some(&ProviderSelection::Provider {
                 provider_id: alt_id,

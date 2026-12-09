@@ -357,8 +357,9 @@ async fn connect_host(
                 },
                 |info| async {
                     providers::with_readonly_store(app.clone(), move |store| {
-                        store.launch_for_host_selection(
+                        store.launch_for_host_session(
                             &target,
+                            info.session_id.as_deref(),
                             &info.agent,
                             info.provider_selection.as_ref(),
                             info.provider_name.as_deref(),
@@ -672,8 +673,9 @@ fn peer_handler_for_host(
                     let app = app_local.clone();
                     Box::pin(async move {
                         providers::with_readonly_store(app, move |store| {
-                            store.launch_for_host_selection(
+                            store.launch_for_host_session(
                                 "local",
+                                info.session_id.as_deref(),
                                 &info.agent,
                                 info.provider_selection.as_ref(),
                                 info.provider_name.as_deref(),
@@ -768,8 +770,9 @@ fn peer_handler_for_host(
                         let provider_host = provider_host.clone();
                         Box::pin(async move {
                             providers::with_readonly_store(app, move |store| {
-                                store.launch_for_host_selection(
+                                store.launch_for_host_session(
                                     &provider_host,
+                                    info.session_id.as_deref(),
                                     &info.agent,
                                     info.provider_selection.as_ref(),
                                     info.provider_name.as_deref(),
@@ -1497,8 +1500,9 @@ async fn host_request(
             request,
             |info| async move {
                 providers::with_readonly_store(app, move |store| {
-                    store.launch_for_host_selection(
+                    store.launch_for_host_session(
                         &provider_host,
+                        info.session_id.as_deref(),
                         &info.agent,
                         info.provider_selection.as_ref(),
                         info.provider_name.as_deref(),
@@ -1521,6 +1525,70 @@ async fn host_request(
                 Ok(resp)
             }
             Err(err) => Err(err),
+        }
+    } else if let Request::CreateSession {
+        project_id,
+        agent,
+        provider_selection,
+        provider_name,
+    } = request
+    {
+        let (effective_selection, effective_name) = providers::prepare_create_session(
+            app.clone(),
+            host_id.clone(),
+            agent.clone(),
+            provider_selection,
+            provider_name,
+        )
+        .await?;
+        let created = client
+            .lock()
+            .await
+            .request(Request::CreateSession {
+                project_id,
+                agent,
+                provider_selection: Some(effective_selection.clone()),
+                provider_name: effective_name,
+            })
+            .await;
+        match created {
+            Ok(Response::Session { session }) => {
+                providers::verify_and_record_created_session(
+                    app.clone(),
+                    host_id.clone(),
+                    effective_selection,
+                    &session,
+                )
+                .await?;
+                Ok(Response::Session { session })
+            }
+            other => other,
+        }
+    } else if let Request::OpenSideChat {
+        session_id: parent_id,
+        side_id,
+    } = request
+    {
+        let opened = client
+            .lock()
+            .await
+            .request(Request::OpenSideChat {
+                session_id: parent_id.clone(),
+                side_id,
+            })
+            .await;
+        match opened {
+            Ok(Response::Session { session }) => {
+                providers::verify_and_record_side_chat(
+                    app.clone(),
+                    host_id.clone(),
+                    parent_id,
+                    &session,
+                )
+                .await?;
+                Ok(Response::Session { session })
+            }
+            other => other,
         }
     } else {
         client.lock().await.request(request).await
@@ -2681,6 +2749,7 @@ pub fn run() {
             providers::save_agent_environment,
             providers::fetch_provider_models,
             providers::bind_agent_provider,
+            providers::authorize_host_provider,
             providers::agent_providers,
             load_hosts,
             save_hosts,

@@ -267,6 +267,12 @@ export function useAgentPreferences(
           ...state,
           source,
           conversationKey: normalizedConversationKey,
+          selection: session
+            ? {
+                ...state.selection,
+                providerSelection: session.provider_selection ?? null,
+              }
+            : state.selection,
           transientModels: nextTransientModels,
           transientProviders: nextTransientProviders,
         }
@@ -335,6 +341,9 @@ export function useAgentPreferences(
 
   return {
     ...active.selection,
+    providerSelection: session
+      ? (session.provider_selection ?? null)
+      : active.selection.providerSelection,
     error: active.error,
     chooseProviderSelection: (providerSelection: ProviderSelection | null) =>
       choose({ providerSelection, model: null }),

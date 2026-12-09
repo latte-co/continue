@@ -11,11 +11,13 @@ import type { Response } from "./protocol";
 const mocks = vi.hoisted(() => ({
   request: vi.fn(),
   agentProviders: vi.fn(),
+  authorizeHostProvider: vi.fn().mockResolvedValue(undefined),
   selector: vi.fn((_props: unknown) => null),
 }));
 vi.mock("./api", () => ({
   request: mocks.request,
   agentProviders: mocks.agentProviders,
+  authorizeHostProvider: mocks.authorizeHostProvider,
   message: String,
 }));
 vi.mock("./ModelSelector", () => ({ ModelSelector: mocks.selector }));
@@ -1509,8 +1511,16 @@ it("resolves Environment Default Provider, switches compatible Providers in New 
     { value: "p-anthropic", label: "Anthropic Official" },
   ]);
 
-  // Switch Provider in New Chat -> emits `{ mode: "provider", provider_id: "p-anthropic" }`
-  act(() => draftProps.onProviderChange("p-anthropic"));
+  // Switch Provider in New Chat on SSH host -> authorizes host first, then emits `{ mode: "provider", provider_id: "p-anthropic" }`
+  mocks.authorizeHostProvider.mockResolvedValueOnce(undefined);
+  await act(async () => {
+    draftProps.onProviderChange("p-anthropic");
+  });
+  expect(mocks.authorizeHostProvider).toHaveBeenCalledWith(
+    "devbox",
+    "claude",
+    "p-anthropic",
+  );
   expect(onProviderSelectionChange).toHaveBeenCalledWith({
     mode: "provider",
     provider_id: "p-anthropic",
@@ -1576,4 +1586,98 @@ it("resolves Environment Default Provider, switches compatible Providers in New 
   };
   expect(lockedProps.allowProviderSwitch).toBe(false);
   expect(lockedProps.providerLabel).toBe("Anthropic Official");
+});
+
+it("blocks readiness and never emits CLI while Default Provider bindings are still loading after models arrive", async () => {
+  let resolveProviders!: (res: Response) => void;
+  mocks.agentProviders.mockImplementation(
+    () =>
+      new Promise<Response>((resolve) => {
+        resolveProviders = resolve;
+      }),
+  );
+  mocks.request.mockResolvedValue({
+    kind: "models",
+    models: ["relay/opus"],
+    provider: "Relay Gateway",
+    default_model: "relay/opus",
+    effort_levels: ["high"],
+    model_labels: {},
+  });
+
+  const onReadyChange = vi.fn();
+  const onResolvedProviderChange = vi.fn();
+  render(
+    <ModelPicker
+      hostId="devbox"
+      projectId="proj-race"
+      agent="claude"
+      conversationKey="new-task"
+      connected
+      settingsOpen={false}
+      preserveUnavailableModel={false}
+      providerProtocols={["anthropic_messages"]}
+      providerLocked={false}
+      providerSelection={null}
+      onReadyChange={onReadyChange}
+      onResolvedProviderChange={onResolvedProviderChange}
+      value="relay/opus"
+      onChange={vi.fn()}
+      effort={null}
+      onEffortChange={vi.fn()}
+      disabled={false}
+    />,
+  );
+  await act(async () => {});
+
+  // `models` has already returned "Relay Gateway", while `agentProviders` is still in flight:
+  // `ready` must remain false and `onResolvedProviderChange` must never resolve `{ mode: "cli" }`.
+  expect(onReadyChange).toHaveBeenLastCalledWith(
+    expect.objectContaining({ ready: false }),
+  );
+  for (const [resolved] of onResolvedProviderChange.mock.calls) {
+    expect(resolved.selection).not.toEqual({ mode: "cli" });
+  }
+  expect(onResolvedProviderChange).toHaveBeenLastCalledWith({
+    selection: null,
+    name: "Relay Gateway",
+  });
+
+  // Once `agentProviders` finishes, Default Provider `p-relay` locks in and `ready` flips true.
+  await act(async () => {
+    resolveProviders({
+      kind: "providers",
+      providers: [
+        {
+          id: "p-relay",
+          name: "Relay Gateway",
+          protocol: "anthropic_messages",
+          base_url: "https://relay.example.com",
+          auth: "api_key",
+          model: "relay/opus",
+          models: [],
+          has_credential: true,
+          model_labels: {},
+          models_1m: [],
+          revision: "rev-1",
+        },
+      ],
+      bindings: [
+        {
+          host_id: "devbox",
+          agent: "claude",
+          provider_id: "p-relay",
+          provider_revision: "rev-1",
+        },
+      ],
+    });
+  });
+
+  expect(onResolvedProviderChange).toHaveBeenLastCalledWith({
+    selection: { mode: "provider", provider_id: "p-relay" },
+    name: "Relay Gateway",
+  });
+  expect(onReadyChange).toHaveBeenLastCalledWith(
+    expect.objectContaining({ ready: true }),
+  );
 });

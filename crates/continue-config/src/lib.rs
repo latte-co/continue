@@ -12,14 +12,21 @@ use serde::{Deserialize, Serialize};
 #[cfg(unix)]
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fs::{File, OpenOptions},
     io::{Read, Write},
     path::{Path, PathBuf},
     time::{Duration, Instant},
 };
 pub use validation::validate_provider;
-const MAX_CONFIG: u64 = 128 * 1024;
+const MAX_CONFIG: u64 = 512 * 1024;
+const MAX_HOST_SESSIONS: usize = 1024;
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct HostSessionProvider {
+    session_id: String,
+    selection: ProviderSelection,
+}
 
 // Keep schema 2 readable so existing App installations migrate without dropping associations.
 #[derive(Clone, Serialize, Deserialize)]
@@ -39,6 +46,10 @@ struct Config {
     #[serde(default)]
     host_bindings: BTreeMap<String, BTreeMap<String, String>>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    host_authorized_providers: BTreeMap<String, BTreeSet<String>>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    host_session_providers: BTreeMap<String, Vec<HostSessionProvider>>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     agent_environments: BTreeMap<String, BTreeMap<String, AgentEnvironment>>,
     providers: Vec<Record>,
 }
@@ -49,6 +60,8 @@ impl Default for Config {
             bindings: BTreeMap::new(),
             active_id: None,
             host_bindings: BTreeMap::new(),
+            host_authorized_providers: BTreeMap::new(),
+            host_session_providers: BTreeMap::new(),
             agent_environments: BTreeMap::new(),
             providers: vec![],
         }
@@ -185,8 +198,83 @@ impl Config {
             .cloned()
             .unwrap_or_default())
     }
+    fn session_provider(&self, host: &str, session_id: &str) -> Option<&ProviderSelection> {
+        self.host_session_providers
+            .get(host)?
+            .iter()
+            .find(|entry| entry.session_id == session_id)
+            .map(|entry| &entry.selection)
+    }
+    fn is_new_chat_provider_authorized(&self, host: &str, provider_id: &str) -> bool {
+        host == "local"
+            || self
+                .bindings(host)
+                .is_some_and(|bindings| bindings.values().any(|bound| bound == provider_id))
+            || self
+                .host_authorized_providers
+                .get(host)
+                .is_some_and(|authorized| authorized.contains(provider_id))
+    }
+    fn is_host_provider_authorized(&self, host: &str, provider_id: &str) -> bool {
+        self.is_new_chat_provider_authorized(host, provider_id)
+            || self
+                .host_session_providers
+                .get(host)
+                .is_some_and(|entries| {
+                    entries.iter().any(|entry| {
+                        matches!(
+                            &entry.selection,
+                            ProviderSelection::Provider { provider_id: id } if id == provider_id
+                        )
+                    })
+                })
+    }
+    fn resolve_new_session_selection(
+        &self,
+        host: &str,
+        agent: &str,
+        selection: Option<&ProviderSelection>,
+        provider_name_hint: Option<&str>,
+    ) -> Result<(ProviderSelection, Option<String>)> {
+        validate_id(host)?;
+        validate_id(agent)?;
+        match selection {
+            Some(ProviderSelection::Cli) => Ok((ProviderSelection::Cli, None)),
+            Some(ProviderSelection::Provider { provider_id }) => {
+                validate_id(provider_id)?;
+                if !self.is_new_chat_provider_authorized(host, provider_id) {
+                    bail!("当前主机未获授权使用所选 Provider 凭据");
+                }
+                let record = self
+                    .providers
+                    .iter()
+                    .find(|r| &r.metadata.id == provider_id)
+                    .with_context(|| {
+                        match provider_name_hint.map(str::trim).filter(|s| !s.is_empty()) {
+                            Some(name) => format!("所选 Provider「{name}」不存在或已删除"),
+                            None => "所选 Provider 不存在或已删除".into(),
+                        }
+                    })?;
+                Ok((
+                    ProviderSelection::Provider {
+                        provider_id: provider_id.clone(),
+                    },
+                    Some(record.metadata.name.clone()),
+                ))
+            }
+            None => match self.snapshot_for_host(host, agent)? {
+                Some(snapshot) => Ok((
+                    ProviderSelection::Provider {
+                        provider_id: snapshot.provider.id,
+                    },
+                    Some(snapshot.provider.name),
+                )),
+                None => Ok((ProviderSelection::Cli, None)),
+            },
+        }
+    }
     fn launch_for_host(&self, host: &str, agent: &str) -> Result<TurnProvider> {
-        self.launch_for_host_selection(host, agent, None, None)
+        self.launch_for_host_session(host, None, agent, None, None)
     }
     fn launch_for_host_selection(
         &self,
@@ -195,9 +283,41 @@ impl Config {
         selection: Option<&ProviderSelection>,
         provider_name_hint: Option<&str>,
     ) -> Result<TurnProvider> {
+        self.launch_for_host_session(host, None, agent, selection, provider_name_hint)
+    }
+    fn launch_for_host_session(
+        &self,
+        host: &str,
+        session_id: Option<&str>,
+        agent: &str,
+        selection: Option<&ProviderSelection>,
+        provider_name_hint: Option<&str>,
+    ) -> Result<TurnProvider> {
         validate_id(host)?;
         validate_id(agent)?;
-        let provider = match selection {
+        let authorized_selection = if let Some(sid) = session_id {
+            validate_id(sid)?;
+            if let Some(recorded) = self.session_provider(host, sid) {
+                if selection != Some(recorded) {
+                    bail!("远端主机回传的会话 Provider 与本地授权记录不一致，已拒绝下发凭据");
+                }
+                Some(recorded)
+            } else {
+                if host != "local" && matches!(selection, Some(ProviderSelection::Provider { .. }))
+                {
+                    bail!("主机「{host}」上的当前对话未在本地授权使用该 Provider，已拒绝下发凭据");
+                }
+                selection
+            }
+        } else {
+            if let Some(ProviderSelection::Provider { provider_id }) = selection
+                && !self.is_host_provider_authorized(host, provider_id)
+            {
+                bail!("当前主机未获授权使用所选 Provider 凭据");
+            }
+            selection
+        };
+        let provider = match authorized_selection {
             None => self.snapshot_for_host(host, agent)?,
             Some(ProviderSelection::Cli) => None,
             Some(ProviderSelection::Provider { provider_id }) => {
@@ -279,6 +399,19 @@ impl ProviderView {
     pub fn environments_for_host(&self, host: &str) -> Result<BTreeMap<String, AgentEnvironment>> {
         self.config.environments_for_host(host)
     }
+    pub fn session_provider(&self, host: &str, session_id: &str) -> Option<&ProviderSelection> {
+        self.config.session_provider(host, session_id)
+    }
+    pub fn resolve_new_session_selection(
+        &self,
+        host: &str,
+        agent: &str,
+        selection: Option<&ProviderSelection>,
+        provider_name_hint: Option<&str>,
+    ) -> Result<(ProviderSelection, Option<String>)> {
+        self.config
+            .resolve_new_session_selection(host, agent, selection, provider_name_hint)
+    }
     pub fn launch_for_host(&self, host: &str, agent: &str) -> Result<TurnProvider> {
         self.config.launch_for_host(host, agent)
     }
@@ -291,6 +424,17 @@ impl ProviderView {
     ) -> Result<TurnProvider> {
         self.config
             .launch_for_host_selection(host, agent, selection, provider_name_hint)
+    }
+    pub fn launch_for_host_session(
+        &self,
+        host: &str,
+        session_id: Option<&str>,
+        agent: &str,
+        selection: Option<&ProviderSelection>,
+        provider_name_hint: Option<&str>,
+    ) -> Result<TurnProvider> {
+        self.config
+            .launch_for_host_session(host, session_id, agent, selection, provider_name_hint)
     }
     pub fn model_endpoint(&self, draft: ProviderDraft) -> Result<discovery::ModelEndpoint> {
         self.config.model_endpoint(draft)
@@ -401,6 +545,93 @@ impl ProviderStore {
         self.persist(next)?;
         Ok(environment)
     }
+    pub fn session_provider(&self, host: &str, session_id: &str) -> Option<&ProviderSelection> {
+        self.config.session_provider(host, session_id)
+    }
+    pub fn resolve_new_session_selection(
+        &self,
+        host: &str,
+        agent: &str,
+        selection: Option<&ProviderSelection>,
+        provider_name_hint: Option<&str>,
+    ) -> Result<(ProviderSelection, Option<String>)> {
+        self.config
+            .resolve_new_session_selection(host, agent, selection, provider_name_hint)
+    }
+    pub fn authorize_host_provider(&mut self, host: &str, provider_id: &str) -> Result<()> {
+        validate_id(host)?;
+        validate_id(provider_id)?;
+        if !self
+            .config
+            .providers
+            .iter()
+            .any(|r| r.metadata.id == provider_id)
+        {
+            bail!("Provider 不存在");
+        }
+        if host == "local" {
+            return Ok(());
+        }
+        if self
+            .config
+            .host_authorized_providers
+            .get(host)
+            .is_some_and(|set| set.contains(provider_id))
+        {
+            return Ok(());
+        }
+        let mut next = self.config.clone();
+        next.host_authorized_providers
+            .entry(host.into())
+            .or_default()
+            .insert(provider_id.into());
+        self.persist(next)?;
+        Ok(())
+    }
+    pub fn record_host_session_provider(
+        &mut self,
+        host: &str,
+        session_id: &str,
+        selection: ProviderSelection,
+    ) -> Result<()> {
+        validate_id(host)?;
+        validate_id(session_id)?;
+        if let ProviderSelection::Provider { provider_id } = &selection {
+            validate_id(provider_id)?;
+            if !self.config.is_host_provider_authorized(host, provider_id) {
+                bail!("当前主机未获授权使用所选 Provider 凭据");
+            }
+            if !self
+                .config
+                .providers
+                .iter()
+                .any(|r| &r.metadata.id == provider_id)
+            {
+                bail!("Provider 不存在");
+            }
+        }
+        if host == "local" {
+            return Ok(());
+        }
+        if let Some(existing) = self.config.session_provider(host, session_id) {
+            if existing == &selection {
+                return Ok(());
+            }
+            bail!("当前对话已存在锁定的本地 Provider 授权记录，不能覆盖");
+        }
+        let mut next = self.config.clone();
+        let entries = next.host_session_providers.entry(host.into()).or_default();
+        if entries.len() >= MAX_HOST_SESSIONS {
+            let overflow = entries.len() + 1 - MAX_HOST_SESSIONS;
+            entries.drain(0..overflow);
+        }
+        entries.push(HostSessionProvider {
+            session_id: session_id.into(),
+            selection,
+        });
+        self.persist(next)?;
+        Ok(())
+    }
     pub fn launch_for_host(&self, host: &str, agent: &str) -> Result<TurnProvider> {
         self.config.launch_for_host(host, agent)
     }
@@ -413,6 +644,17 @@ impl ProviderStore {
     ) -> Result<TurnProvider> {
         self.config
             .launch_for_host_selection(host, agent, selection, provider_name_hint)
+    }
+    pub fn launch_for_host_session(
+        &self,
+        host: &str,
+        session_id: Option<&str>,
+        agent: &str,
+        selection: Option<&ProviderSelection>,
+        provider_name_hint: Option<&str>,
+    ) -> Result<TurnProvider> {
+        self.config
+            .launch_for_host_session(host, session_id, agent, selection, provider_name_hint)
     }
     pub fn bind(&mut self, host: &str, agent: &str, id: Option<String>) -> Result<Response> {
         validate_id(host)?;
@@ -438,6 +680,8 @@ impl ProviderStore {
             next.bindings.clear();
         } else {
             next.host_bindings.remove(host);
+            next.host_authorized_providers.remove(host);
+            next.host_session_providers.remove(host);
         }
         next.agent_environments.remove(host);
         self.persist(next)?;
@@ -459,6 +703,11 @@ impl ProviderStore {
         }
         next.host_bindings
             .retain(|_, bindings| !bindings.is_empty());
+        for authorized in next.host_authorized_providers.values_mut() {
+            authorized.remove(id);
+        }
+        next.host_authorized_providers
+            .retain(|_, authorized| !authorized.is_empty());
         if next.active_id.as_deref() == Some(id) {
             next.active_id = None;
         }
@@ -615,6 +864,43 @@ fn validate_config(config: &Config) -> Result<()> {
         for (agent, environment) in agents {
             validate_id(agent)?;
             environment::validate_stored_agent_environment(environment)?;
+        }
+    }
+    if config.host_authorized_providers.len() > 256 {
+        bail!("授权主机数量超出限制");
+    }
+    for (host, authorized) in &config.host_authorized_providers {
+        validate_id(host)?;
+        if host == "local" {
+            bail!("本机关联无需单独保存远程主机授权");
+        }
+        for id in authorized {
+            validate_id(id)?;
+            if !ids.contains(id) {
+                bail!("授权的 Provider 不存在");
+            }
+        }
+    }
+    if config.host_session_providers.len() > 256 {
+        bail!("会话授权主机数量超出限制");
+    }
+    for (host, sessions) in &config.host_session_providers {
+        validate_id(host)?;
+        if host == "local" {
+            bail!("本机会话无需单独保存远程主机授权");
+        }
+        if sessions.len() > MAX_HOST_SESSIONS {
+            bail!("单主机会话授权数量超出限制");
+        }
+        let mut seen = std::collections::HashSet::with_capacity(sessions.len());
+        for entry in sessions {
+            validate_id(&entry.session_id)?;
+            if !seen.insert(&entry.session_id) {
+                bail!("会话 Provider 授权记录重复");
+            }
+            if let ProviderSelection::Provider { provider_id } = &entry.selection {
+                validate_id(provider_id)?;
+            }
         }
     }
     Ok(())
