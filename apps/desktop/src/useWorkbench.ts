@@ -163,6 +163,7 @@ type SessionReadSnapshot = {
   observedStateSeq: number;
   runtimeSeq: number;
   lastEventSeq: number;
+  hasLastEventSeq: boolean;
   status: Session["status"] | undefined;
   sideChatStatus: Session["side_chat_status"] | undefined;
   localMutationGen: number;
@@ -1591,6 +1592,8 @@ export function useWorkbench() {
     const sWm = sessionSyncWatermarks.current.get(key);
     const meta = knownSessionMeta.current.get(key);
     const fgCursor = foregroundCursors.current.get(key) ?? 0;
+    const hasLastEventSeq =
+      meta !== undefined || foregroundCursors.current.has(key);
     const current = findCurrentKnownSession(targetHostId, targetSessionId);
     const serverId = hostHellos.current.get(targetHostId)?.server_id;
     const observedStateSeq = hostWm
@@ -1604,6 +1607,7 @@ export function useWorkbench() {
       observedStateSeq,
       runtimeSeq: sWm?.runtimeSeq ?? hostWm?.resetRuntimeSeq ?? 0,
       lastEventSeq: Math.max(meta?.lastEventSeq ?? 0, fgCursor),
+      hasLastEventSeq,
       status: current?.status,
       sideChatStatus: current?.side_chat_status,
       localMutationGen: localSessionMutations.current.get(key)?.gen ?? 0,
@@ -1613,10 +1617,84 @@ export function useWorkbench() {
   }
   function readReceiptFrontier(snap: SessionReadSnapshot) {
     return {
-      expected_last_event_seq: snap.lastEventSeq,
-      expected_state_seq:
-        snap.observedStateSeq > 0 ? snap.observedStateSeq : undefined,
+      ...(snap.hasLastEventSeq
+        ? { expected_last_event_seq: snap.lastEventSeq }
+        : {}),
+      ...(snap.observedStateSeq > 0
+        ? { expected_state_seq: snap.observedStateSeq }
+        : {}),
     };
+  }
+  async function refreshObservedStateFrontier(
+    targetHostId: string,
+    targetSessionId: string,
+  ): Promise<boolean> {
+    const hello = hostHellos.current.get(targetHostId);
+    if (hello?.incremental_sync !== true) return false;
+    const serverId = hello.server_id;
+    const hostWm = hostSyncWatermarks.current.get(targetHostId);
+    const wm = hostWm?.serverId === serverId ? hostWm : undefined;
+    const sessionWm = sessionSyncWatermarks.current.get(
+      JSON.stringify([targetHostId, targetSessionId]),
+    );
+    const stateSeq = Math.min(
+      wm?.stateSeq ?? sessionWm?.stateSeq ?? 0,
+      sessionWm?.stateSeq ?? wm?.stateSeq ?? 0,
+    );
+    const runtimeSeq = Math.min(
+      wm?.runtimeSeq ?? sessionWm?.runtimeSeq ?? 0,
+      sessionWm?.runtimeSeq ?? wm?.runtimeSeq ?? 0,
+    );
+    try {
+      const result = await request(targetHostId, {
+        method: "sync_session_states",
+        server_id: serverId,
+        after_state_seq: stateSeq,
+        after_runtime_seq: runtimeSeq,
+      });
+      if (result.kind !== "session_states" || result.server_id !== serverId) {
+        return false;
+      }
+      applyHostStateFrameRef.current(targetHostId, result);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+  async function requestReadReceiptWithRecovery(
+    targetHostId: string,
+    targetSessionId: string,
+    snap: SessionReadSnapshot,
+    canRetry: () => boolean,
+  ): Promise<{ response: Response; snapshot: SessionReadSnapshot }> {
+    const send = (current: SessionReadSnapshot) =>
+      request(targetHostId, {
+        method: "mark_session_unread",
+        session_id: targetSessionId,
+        unread: false,
+        ...readReceiptFrontier(current),
+      });
+    let snapshot = snap;
+    let response = await send(snapshot);
+    if (response.kind === "session" && response.session.unread && canRetry()) {
+      const previous = snapshot;
+      const refreshed = await refreshObservedStateFrontier(
+        targetHostId,
+        targetSessionId,
+      );
+      if (refreshed && canRetry()) {
+        const next = captureSessionReadSnapshot(targetHostId, targetSessionId);
+        const advanced =
+          next.observedStateSeq > previous.observedStateSeq ||
+          next.stateSeq > previous.stateSeq ||
+          (next.hasLastEventSeq && next.lastEventSeq > previous.lastEventSeq);
+        if (advanced) {
+          snapshot = next;
+          response = await send(snapshot);
+        }
+      }
+    }
+    return { response, snapshot };
   }
   function inspectSessionReadAdvance(
     targetHostId: string,
@@ -1668,6 +1746,31 @@ export function useWorkbench() {
         unreadAdvanced,
       curLastEventSeq,
     };
+  }
+  function isSettledReadAckSession(
+    targetHostId: string,
+    targetSessionId: string,
+  ): boolean {
+    const current = findCurrentKnownSession(targetHostId, targetSessionId);
+    return (
+      current !== undefined &&
+      current.status !== "running" &&
+      current.status !== "waiting"
+    );
+  }
+  function isSameReadAckConnection(
+    targetHostId: string,
+    serverId: string | undefined,
+    connectionVersion: number | undefined,
+    currentConnectionVersion: number | undefined,
+  ): boolean {
+    return (
+      liveHosts.current.has(targetHostId) &&
+      connectionVersions.current.get(targetHostId) === connectionVersion &&
+      currentHostConnectionVersions.current[targetHostId] ===
+        currentConnectionVersion &&
+      hostHellos.current.get(targetHostId)?.server_id === serverId
+    );
   }
   function resolveLatestSession(
     targetHostId: string,
@@ -2533,6 +2636,8 @@ export function useWorkbench() {
     let deferredPushSeq = 0;
     let deferredPushDirty = false;
     const connectionVersion = hostConnectionVersions[hostId] ?? 0;
+    const currentConnectionVersion =
+      currentHostConnectionVersions.current[hostId];
     const sourceServer = hostHellos.current.get(hostId)?.server_id;
     const predictionScope = JSON.stringify([
       hostId,
@@ -2688,14 +2793,29 @@ export function useWorkbench() {
         markingRead = true;
         const ackSnap = captureSessionReadSnapshot(hostId, sessionId);
         try {
-          const read = await request(hostId, {
-            method: "mark_session_unread",
-            session_id: sessionId,
-            unread: false,
-            ...readReceiptFrontier(ackSnap),
-          });
+          const { response: read, snapshot: usedSnap } =
+            await requestReadReceiptWithRecovery(
+              hostId,
+              sessionId,
+              ackSnap,
+              () =>
+                !disposed &&
+                isSameReadAckConnection(
+                  hostId,
+                  sourceServer,
+                  connectionVersion,
+                  currentConnectionVersion,
+                ) &&
+                selection.current.hostId === hostId &&
+                selectedSessionId.current === sessionId &&
+                document.visibilityState === "visible" &&
+                document.hasFocus() &&
+                isMainConversationVisible() &&
+                !hasActiveDeferredUnread(scope) &&
+                isSettledReadAckSession(hostId, sessionId),
+            );
           if (!disposed && read.kind === "session") {
-            const adv = inspectSessionReadAdvance(hostId, sessionId, ackSnap);
+            const adv = inspectSessionReadAdvance(hostId, sessionId, usedSnap);
             if (!adv.anyAdvanced && !hasActiveDeferredUnread(scope)) {
               return { session: read.session, updated: true };
             }
@@ -3631,19 +3751,53 @@ export function useWorkbench() {
         /* Periodic session polling reconciles transient errors. */
       });
   }
-  async function sessionAction(targetHostId: string, action: Request) {
+  async function sessionAction(
+    targetHostId: string,
+    action: Request,
+    options?: { visibilityGuardedRead?: boolean },
+  ) {
     const readSnap =
       action.method === "mark_session_unread" && !action.unread
         ? captureSessionReadSnapshot(targetHostId, action.session_id)
         : undefined;
-    const requestAction: Request =
-      action.method === "mark_session_unread" && !action.unread
-        ? {
-            ...action,
-            ...(readSnap ? readReceiptFrontier(readSnap) : {}),
-          }
-        : action;
-    const result = await request(targetHostId, requestAction);
+    const readConnection = readSnap
+      ? {
+          serverId: hostHellos.current.get(targetHostId)?.server_id,
+          version: connectionVersions.current.get(targetHostId),
+          currentVersion: currentHostConnectionVersions.current[targetHostId],
+        }
+      : undefined;
+    let result: Response;
+    if (action.method === "mark_session_unread" && !action.unread && readSnap) {
+      const recovered = await requestReadReceiptWithRecovery(
+        targetHostId,
+        action.session_id,
+        readSnap,
+        () => {
+          if (!liveHosts.current.has(targetHostId)) return false;
+          if (options?.visibilityGuardedRead !== true) return true;
+          const key = JSON.stringify([targetHostId, action.session_id]);
+          return (
+            isSameReadAckConnection(
+              targetHostId,
+              readConnection?.serverId,
+              readConnection?.version,
+              readConnection?.currentVersion,
+            ) &&
+            selection.current.hostId === targetHostId &&
+            selectedSessionId.current === action.session_id &&
+            document.visibilityState === "visible" &&
+            document.hasFocus() &&
+            isMainConversationVisible() &&
+            !hasActiveDeferredUnread(key) &&
+            isSettledReadAckSession(targetHostId, action.session_id)
+          );
+        },
+      );
+      result = recovered.response;
+    } else {
+      result = await request(targetHostId, action);
+    }
     let response = result;
     if (
       (action.method === "close_agent_session" &&
@@ -3713,6 +3867,7 @@ export function useWorkbench() {
     }
     let nextSession: Session | undefined;
     let preserveUnread = false;
+    let keepUnreadReminder = false;
     if (action.method === "mark_session_unread") {
       const unreadKey = JSON.stringify([targetHostId, action.session_id]);
       if (action.unread) {
@@ -3744,6 +3899,10 @@ export function useWorkbench() {
             (adv.eventsAdvanced ||
               adv.unreadAdvanced ||
               (adv.stateAdvanced && (mainTurnSettled || sideTurnSettled))));
+        keepUnreadReminder =
+          options?.visibilityGuardedRead === true &&
+          hasActiveDeferredUnread(unreadKey);
+        preserveUnread = preserveUnread || keepUnreadReminder;
         if (!preserveUnread) {
           observeUnreadEpoch(unreadKey, false);
           deferredUnreadReasons.current.delete(unreadKey);
@@ -3766,9 +3925,10 @@ export function useWorkbench() {
         if (action.unread) {
           nextSession = { ...latest, unread: true };
         } else if (preserveUnread) {
-          nextSession = result.session.unread
-            ? { ...latest, unread: true }
-            : latest;
+          nextSession =
+            result.session.unread || keepUnreadReminder
+              ? { ...latest, unread: true }
+              : latest;
         } else {
           nextSession = { ...latest, unread: false };
         }
@@ -3805,13 +3965,41 @@ export function useWorkbench() {
     const ackSnap = captureSessionReadSnapshot(hostId, sessionId);
     const expectedServer = hostHellos.current.get(hostId)?.server_id;
     const connVer = connectionVersions.current.get(hostId);
-    void request(hostId, {
-      method: "mark_session_unread",
-      session_id: sessionId,
-      unread: false,
-      ...readReceiptFrontier(ackSnap),
-    })
-      .then((read) => {
+    const currentConnVer = currentHostConnectionVersions.current[hostId];
+    const stillViewing = () => {
+      if (cancelled) return false;
+      if (
+        !isSameReadAckConnection(
+          hostId,
+          expectedServer,
+          connVer,
+          currentConnVer,
+        )
+      ) {
+        return false;
+      }
+      if (
+        selection.current.hostId !== hostId ||
+        selectedSessionId.current !== sessionId
+      ) {
+        return false;
+      }
+      if (hasActiveDeferredUnread(key)) return false;
+      if (document.visibilityState !== "visible" || !document.hasFocus()) {
+        return false;
+      }
+      if (!isSettledReadAckSession(hostId, sessionId)) return false;
+      return mainVisible
+        ? isMainConversationVisible()
+        : activeVisibleSideChatId() === visibleSide;
+    };
+    void requestReadReceiptWithRecovery(
+      hostId,
+      sessionId,
+      ackSnap,
+      stillViewing,
+    )
+      .then(({ response: read, snapshot: usedSnap }) => {
         if (
           cancelled ||
           read.kind !== "session" ||
@@ -3821,7 +4009,7 @@ export function useWorkbench() {
         ) {
           return;
         }
-        const adv = inspectSessionReadAdvance(hostId, sessionId, ackSnap);
+        const adv = inspectSessionReadAdvance(hostId, sessionId, usedSnap);
         if (!adv.anyAdvanced && !hasActiveDeferredUnread(key)) {
           updateSession(hostId, read.session);
           return;
@@ -3898,17 +4086,21 @@ export function useWorkbench() {
       if (
         latestUnread &&
         connected &&
+        document.visibilityState === "visible" &&
+        document.hasFocus() &&
         (revealMain || isMainConversationVisible()) &&
         !["running", "waiting"].includes(latest.status) &&
         !hasActiveDeferredUnread(targetKey)
       ) {
-        const ackSnap = captureSessionReadSnapshot(target.hostId, target.id);
-        void sessionAction(target.hostId, {
-          method: "mark_session_unread",
-          session_id: target.id,
-          unread: false,
-          ...readReceiptFrontier(ackSnap),
-        }).catch((e) => setError(message(e)));
+        void sessionAction(
+          target.hostId,
+          {
+            method: "mark_session_unread",
+            session_id: target.id,
+            unread: false,
+          },
+          { visibilityGuardedRead: true },
+        ).catch((e) => setError(message(e)));
       }
       return;
     }

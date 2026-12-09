@@ -17,7 +17,13 @@ import {
 import { useWorkbench } from "./useWorkbench";
 import { openSideChatTab, updateWorkspace } from "./workspaceState";
 import { HOST_STREAM_EVENT } from "./api";
-import type { SessionStatePatch, Event, Request, Session } from "./protocol";
+import type {
+  SessionStatePatch,
+  Event,
+  Request,
+  Response as ProtocolResponse,
+  Session,
+} from "./protocol";
 const mocks = vi.hoisted(() => ({
   request: vi.fn(),
   connect: vi.fn(),
@@ -260,6 +266,10 @@ async function reviewFixture(
       });
     },
   };
+}
+
+async function flushReadRecovery() {
+  for (let i = 0; i < 20; i++) await Promise.resolve();
 }
 
 it.each(["settings", "expanded workspace"] as const)(
@@ -515,5 +525,258 @@ it.each(["pin_session", "rename_session", "mark_session_unread"] as const)(
     } else {
       expect(v.current.session?.unread).toBe(true);
     }
+  },
+);
+
+it("does not invent an event frontier for an unloaded recent session", async () => {
+  const base = mocks.request.getMockImplementation()!;
+  const readRequests: Request[] = [];
+  mocks.request.mockImplementation(async (host, req) => {
+    if (req.method === "mark_session_unread") {
+      readRequests.push(req);
+      return {
+        kind: "session",
+        session: { ...session(), id: "recent-unloaded", unread: false },
+      };
+    }
+    return base(host, req);
+  });
+  const hook = renderHook(useWorkbench);
+  await act(async () => {});
+  await act(async () => {
+    await hook.result.current.sessionAction("local", {
+      method: "mark_session_unread",
+      session_id: "recent-unloaded",
+      unread: false,
+    });
+  });
+  expect(readRequests).toHaveLength(1);
+  const read = readRequests[0];
+  expect(read.method).toBe("mark_session_unread");
+  if (read.method === "mark_session_unread") {
+    expect(read.expected_last_event_seq).toBeUndefined();
+    expect(read.expected_state_seq).toBeUndefined();
+  }
+});
+
+it("refreshes a stale state frontier and retries a rejected read receipt once", async () => {
+  const f = await reviewFixture();
+  const v = f.hook.result;
+  focused = false;
+  await f.push({ unread: true });
+
+  const base = mocks.request.getMockImplementation()!;
+  let reads = 0;
+  let recoverySyncs = 0;
+  let firstStateSeq = 0;
+  let recovering = false;
+  mocks.request.mockImplementation(async (host, req) => {
+    if (req.method === "mark_session_unread") {
+      reads++;
+      if (reads === 1) {
+        firstStateSeq = req.expected_state_seq ?? 0;
+        recovering = true;
+        return {
+          kind: "session",
+          session: { ...v.current.session!, unread: true },
+        };
+      }
+      return {
+        kind: "session",
+        session: { ...v.current.session!, unread: false },
+      };
+    }
+    if (req.method === "sync_session_states" && recovering) {
+      recoverySyncs++;
+      recovering = false;
+      return {
+        kind: "session_states",
+        server_id: "fixture-srv",
+        reset: false,
+        state_seq: firstStateSeq + 1,
+        runtime_seq: 1,
+        patches: [],
+        upserts: [],
+      };
+    }
+    return base(host, req);
+  });
+
+  await act(async () => {
+    await v.current.sessionAction("local", {
+      method: "mark_session_unread",
+      session_id: "s",
+      unread: false,
+    });
+  });
+
+  expect(reads).toBe(2);
+  expect(recoverySyncs).toBe(1);
+  expect(v.current.session?.unread).toBe(false);
+});
+
+it("does not retry an automatic read through a newly revealed unread side chat", async () => {
+  const f = await reviewFixture();
+  const v = f.hook.result;
+  await act(async () => {
+    updateWorkspace(v.current.workspaceId, {
+      tabs: [{ id: "subagents", kind: "subagents" }],
+      current: "subagents",
+      visible: true,
+      expanded: false,
+      conversationActive: false,
+    });
+  });
+  focused = false;
+  await f.push({ unread: true });
+
+  const base = mocks.request.getMockImplementation()!;
+  let reads = 0;
+  let recoverySyncs = 0;
+  let recovering = false;
+  mocks.request.mockImplementation(async (host, req: Request) => {
+    if (req.method === "mark_session_unread") {
+      reads++;
+      if (reads === 1) {
+        recovering = true;
+        return {
+          kind: "session",
+          session: { ...v.current.session!, unread: true },
+        };
+      }
+      return {
+        kind: "session",
+        session: { ...v.current.session!, unread: false },
+      };
+    }
+    if (req.method === "sync_session_states" && recovering) {
+      recovering = false;
+      recoverySyncs++;
+      const child: SessionStatePatch = {
+        id: "side-B",
+        parent_session_id: "s",
+        project_id: "p",
+        archived: false,
+        updated_at: 3,
+        last_event_seq: 3,
+        unread: true,
+        status: "completed",
+      };
+      return {
+        kind: "session_states",
+        server_id: "fixture-srv",
+        reset: false,
+        state_seq: (req.after_state_seq ?? 1) + 1,
+        runtime_seq: req.after_runtime_seq,
+        patches: [child],
+        upserts: [],
+      };
+    }
+    return base(host, req);
+  });
+
+  focused = true;
+  await act(async () => {
+    v.current.openSession({ ...v.current.session!, hostId: "local" });
+    await flushReadRecovery();
+  });
+
+  expect([reads, recoverySyncs, v.current.session?.unread]).toEqual([
+    1,
+    1,
+    true,
+  ]);
+
+  await act(async () => {
+    openSideChatTab(v.current.workspaceId, "side-B", false);
+    await flushReadRecovery();
+  });
+
+  expect(reads).toBe(2);
+  expect(v.current.session?.unread).toBe(false);
+});
+
+it.each(["focus loss", "new turn", "effect cleanup"] as const)(
+  "does not retry a read receipt after %s during recovery",
+  async (interruption) => {
+    const f = await reviewFixture({
+      status: "running",
+      agent_session_busy: true,
+    });
+    const v = f.hook.result;
+    await act(async () => v.current.setModal("settings"));
+    await f.push({
+      status: "completed",
+      unread: true,
+      agent_session_busy: false,
+    });
+
+    const base = mocks.request.getMockImplementation()!;
+    let reads = 0;
+    let recoverySyncs = 0;
+    let recovering = false;
+    let afterState = 0;
+    let resolveFirst: ((response: ProtocolResponse) => void) | undefined;
+    let resolveSync: ((response: ProtocolResponse) => void) | undefined;
+    mocks.request.mockImplementation((host, req: Request) => {
+      if (req.method === "mark_session_unread") {
+        reads++;
+        recovering = true;
+        return new Promise<ProtocolResponse>((resolve) => {
+          resolveFirst = resolve;
+        });
+      }
+      if (req.method === "sync_session_states" && recovering) {
+        recovering = false;
+        recoverySyncs++;
+        afterState = req.after_state_seq;
+        return new Promise<ProtocolResponse>((resolve) => {
+          resolveSync = resolve;
+        });
+      }
+      return base(host, req);
+    });
+
+    await act(async () => {
+      v.current.setModal(null);
+      await flushReadRecovery();
+    });
+    expect(reads).toBe(1);
+
+    await act(async () => {
+      resolveFirst!({
+        kind: "session",
+        session: { ...v.current.session!, unread: true },
+      });
+      await flushReadRecovery();
+    });
+    expect(recoverySyncs).toBe(1);
+
+    if (interruption === "focus loss") {
+      focused = false;
+    } else if (interruption === "new turn") {
+      await f.push({
+        status: "running",
+        unread: true,
+        agent_session_busy: true,
+      });
+    } else {
+      await f.push({ unread: false });
+    }
+
+    await act(async () => {
+      resolveSync!({
+        kind: "session_states",
+        server_id: "fixture-srv",
+        reset: false,
+        state_seq: afterState + 1,
+        runtime_seq: 1,
+        patches: [],
+        upserts: [],
+      });
+      await flushReadRecovery();
+    });
+
+    expect(reads).toBe(1);
   },
 );

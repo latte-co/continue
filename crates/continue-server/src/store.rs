@@ -9469,6 +9469,16 @@ mod read_receipt_races {
             .unwrap();
         assert!(stale.unread);
 
+        let zero_frontier = store
+            .mark_session_unread_observed(&main.id, false, Some(0.0), Some(f64::MAX))
+            .unwrap();
+        assert!(zero_frontier.unread);
+
+        let unknown_frontier = store
+            .mark_session_unread_observed(&main.id, false, None, Some(f64::MAX))
+            .unwrap();
+        assert!(!unknown_frontier.unread);
+
         let current = store
             .mark_session_unread_observed(&main.id, false, Some(after as f64), None)
             .unwrap();
