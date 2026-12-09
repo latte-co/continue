@@ -11,7 +11,7 @@ use std::{
 use tauri::State;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct ProvidersFileStamp {
+struct SingleFileStamp {
     exists: bool,
     len: u64,
     modified_nanos: u128,
@@ -19,6 +19,18 @@ struct ProvidersFileStamp {
     dev: u64,
     #[cfg(unix)]
     ino: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ProvidersFileStamp {
+    providers: SingleFileStamp,
+    session_grants: SingleFileStamp,
+}
+
+impl ProvidersFileStamp {
+    fn exists(&self) -> bool {
+        self.providers.exists
+    }
 }
 
 struct CachedProviderView {
@@ -39,14 +51,13 @@ fn provider_cache() -> &'static Mutex<ProviderCacheState> {
     PROVIDER_CACHE.get_or_init(|| Mutex::new(ProviderCacheState::default()))
 }
 
-/// Fingerprints `providers.json` exclusively so sibling activity in `config/`
-/// (such as `pending-resources/`, `browser-downloads.json`, or `hosts.json`)
-/// never triggers spurious reloads, while atomic temp-file replacements are
+/// Fingerprints `providers.json` and `host-session-providers.json` exclusively so sibling
+/// activity in `config/` (such as `pending-resources/`, `browser-downloads.json`, or
+/// `hosts.json`) never triggers spurious reloads, while atomic temp-file replacements are
 /// detected immediately even within the same timestamp tick via inode change.
-fn compute_providers_stamp(directory: &Path) -> ProvidersFileStamp {
-    let path = directory.join("providers.json");
+fn compute_single_file_stamp(path: &Path) -> SingleFileStamp {
     let Ok(meta) = path.symlink_metadata() else {
-        return ProvidersFileStamp {
+        return SingleFileStamp {
             exists: false,
             len: 0,
             modified_nanos: 0,
@@ -61,7 +72,7 @@ fn compute_providers_stamp(directory: &Path) -> ProvidersFileStamp {
         .ok()
         .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
         .map_or(0, |d| d.as_nanos());
-    ProvidersFileStamp {
+    SingleFileStamp {
         exists: true,
         len: meta.len(),
         modified_nanos,
@@ -69,6 +80,13 @@ fn compute_providers_stamp(directory: &Path) -> ProvidersFileStamp {
         dev: meta.dev(),
         #[cfg(unix)]
         ino: meta.ino(),
+    }
+}
+
+fn compute_providers_stamp(directory: &Path) -> ProvidersFileStamp {
+    ProvidersFileStamp {
+        providers: compute_single_file_stamp(&directory.join("providers.json")),
+        session_grants: compute_single_file_stamp(&directory.join("host-session-providers.json")),
     }
 }
 
@@ -89,7 +107,7 @@ fn read_cached_view_inner(
 ) -> anyhow::Result<ProviderView> {
     let before_stamp = compute_providers_stamp(directory);
     let observed_generation = if let Ok(state) = provider_cache().lock() {
-        if before_stamp.exists
+        if before_stamp.exists()
             && let Some(cached) = state.entry.as_ref()
             && cached.directory == directory
             && cached.stamp == before_stamp
@@ -115,14 +133,14 @@ fn read_cached_view_inner(
     let current_stamp = compute_providers_stamp(directory);
     if let Ok(mut state) = provider_cache().lock() {
         if state.generation != observed_generation {
-            if current_stamp.exists
+            if current_stamp.exists()
                 && let Some(cached) = state.entry.as_ref()
                 && cached.directory == directory
                 && cached.stamp == current_stamp
             {
                 return Ok(cached.view.clone());
             }
-        } else if locked_stamp.exists && current_stamp == locked_stamp {
+        } else if locked_stamp.exists() && current_stamp == locked_stamp {
             state.entry = Some(CachedProviderView {
                 directory: directory.to_path_buf(),
                 stamp: locked_stamp,
@@ -417,8 +435,20 @@ pub(crate) async fn verify_and_record_side_chat_in_dir(
     directory: PathBuf,
     host_id: String,
     parent_id: String,
+    requested_side_id: Option<String>,
     session: &continue_protocol::Session,
 ) -> Result<(), String> {
+    if session.id == parent_id {
+        return Err("远端主机返回的侧边对话 ID 不能与父对话相同".into());
+    }
+    if let Some(expected_side_id) = requested_side_id.as_deref()
+        && session.id != expected_side_id
+    {
+        return Err("远端主机返回的侧边对话 ID 与请求不一致".into());
+    }
+    if session.parent_session_id.as_deref() != Some(parent_id.as_str()) {
+        return Err("远端主机返回的侧边对话父会话与请求不一致".into());
+    }
     if host_id == "local" {
         return Ok(());
     }
@@ -463,10 +493,12 @@ pub async fn verify_and_record_side_chat(
     app: tauri::AppHandle,
     host_id: String,
     parent_id: String,
+    requested_side_id: Option<String>,
     session: &continue_protocol::Session,
 ) -> Result<(), String> {
     let directory = crate::app_config_dir(&app)?;
-    verify_and_record_side_chat_in_dir(directory, host_id, parent_id, session).await
+    verify_and_record_side_chat_in_dir(directory, host_id, parent_id, requested_side_id, session)
+        .await
 }
 
 #[tauri::command]
@@ -771,28 +803,43 @@ mod tests {
         .await
         .unwrap();
 
-        // 4. Side chat must match parent's recorded grant; forging `Secret B` is rejected, matching `Relay A` is recorded.
-        let forged_side = mock_session(
+        // 4. Side chat must match parent's ID, requested side ID, and recorded grant; forging `Secret B` or wrong IDs is rejected.
+        let mut forged_side = mock_session(
             "sess-side-bad",
             Some(ProviderSelection::Provider {
                 provider_id: id_b.clone(),
             }),
         );
+        forged_side.parent_session_id = Some("sess-parent".into());
         assert!(
             verify_and_record_side_chat_in_dir(
                 dir.clone(),
                 "ssh-a".into(),
                 "sess-parent".into(),
+                None,
                 &forged_side,
             )
             .await
             .is_err()
         );
-        let valid_side = mock_session("sess-side-ok", Some(expected_a.clone()));
+        let mut valid_side = mock_session("sess-side-ok", Some(expected_a.clone()));
+        valid_side.parent_session_id = Some("sess-parent".into());
+        assert!(
+            verify_and_record_side_chat_in_dir(
+                dir.clone(),
+                "ssh-a".into(),
+                "sess-parent".into(),
+                Some("different-requested-side".into()),
+                &valid_side,
+            )
+            .await
+            .is_err()
+        );
         verify_and_record_side_chat_in_dir(
             dir.clone(),
             "ssh-a".into(),
             "sess-parent".into(),
+            Some("sess-side-ok".into()),
             &valid_side,
         )
         .await

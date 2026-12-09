@@ -643,6 +643,12 @@ pub async fn execute_query_with_deadline(
                 .await
                 {
                     Ok(Response::Session { session }) => {
+                        if session.id != session_id {
+                            return QueryResult::Error {
+                                code: "protocol_mismatch".into(),
+                                message: "目标主机返回的会话 ID 与请求不一致".into(),
+                            };
+                        }
                         crate::SessionLaunchTarget::from_session(&session)
                     }
                     Ok(Response::Error { code, message }) => {

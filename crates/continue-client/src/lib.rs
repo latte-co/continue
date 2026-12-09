@@ -1664,7 +1664,7 @@ where
     Fut: std::future::Future<Output = Result<continue_protocol::TurnProvider>>,
 {
     let mut learned_session = None;
-    let launch_target = match &request {
+    let mut launch_target = match &request {
         Request::Models {
             agent,
             provider_selection,
@@ -1701,6 +1701,9 @@ where
                     .await?
                 {
                     Response::Session { session } => {
+                        if session.id != *session_id {
+                            bail!("远端主机返回的会话 ID 与请求不一致");
+                        }
                         let target_info = SessionLaunchTarget::from_session(&session);
                         learned_session = Some((session.id, target_info.clone()));
                         target_info
@@ -1712,17 +1715,24 @@ where
         }
         _ => bail!("此请求不接受本轮 Provider 配置"),
     };
+    if matches!(&request, Request::SkillInfo { .. }) {
+        // Skill detail lookup never uses Provider credentials; resolve only the host+agent
+        // custom environment so historical skill links still open after a locked Provider
+        // is deleted, while preserving custom skill search paths.
+        launch_target.session_id = None;
+        launch_target.provider_selection = Some(continue_protocol::ProviderSelection::Cli);
+        launch_target.provider_name = None;
+    }
     let config = match resolve(launch_target).await {
         Ok(config) => config,
-        Err(error) => {
-            if let Request::SubagentHistory {
+        Err(error) => match request {
+            Request::SubagentHistory {
                 session_id,
                 task_id,
                 after,
                 source,
                 ..
-            } = request
-            {
+            } => {
                 // Persisted SQLite subagent history remains readable even after a
                 // locked Provider is deleted or unavailable; omit `provider` so the
                 // server serves its SQLite cache without native disk re-import.
@@ -1744,8 +1754,46 @@ where
                     _ => bail!("远程执行响应格式不匹配"),
                 };
             }
-            return Err(error);
-        }
+            Request::SkillInfo {
+                session_id, name, ..
+            } => {
+                let response = target
+                    .lock()
+                    .await
+                    .request(Request::SkillInfo {
+                        session_id,
+                        name,
+                        provider: None,
+                    })
+                    .await?;
+                return match response {
+                    Response::SkillInfo { .. } | Response::Error { .. } => {
+                        Ok((response, learned_session))
+                    }
+                    _ => bail!("远程执行响应格式不匹配"),
+                };
+            }
+            Request::RenameSession {
+                session_id, title, ..
+            } => {
+                let response = target
+                    .lock()
+                    .await
+                    .request(Request::RenameSession {
+                        session_id,
+                        title,
+                        provider: None,
+                    })
+                    .await?;
+                return match response {
+                    Response::Session { .. } | Response::Error { .. } => {
+                        Ok((response, learned_session))
+                    }
+                    _ => bail!("远程执行响应格式不匹配"),
+                };
+            }
+            _ => return Err(error),
+        },
     };
     let response = request_with_launch_config(target, request, config).await?;
     Ok((response, learned_session))
@@ -3030,5 +3078,243 @@ for line in sys.stdin:
         .unwrap_err()
         .to_string();
         assert!(send_err.contains("Deleted Relay"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn skill_info_and_rename_succeed_when_locked_provider_is_deleted() {
+        let mut command = Command::new("python3");
+        command.args([
+            "-u",
+            "-c",
+            r#"
+import sys, json
+for line in sys.stdin:
+    msg = json.loads(line)
+    method = msg.get('method')
+    if method == 'hello':
+        print(json.dumps({'kind': 'hello', 'version': 1, 'server_id': 'skill-srv', 'agents': [], 'custom_agent_environment': True}), flush=True)
+    elif method == 'session':
+        print(json.dumps({
+            'kind': 'session',
+            'session': {
+                'id': msg['session_id'],
+                'project_id': 'p1',
+                'title': 'Locked Skill Chat',
+                'agent': 'claude',
+                'status': 'completed',
+                'created_at': 1.0,
+                'provider_selection': {'mode': 'provider', 'provider_id': 'deleted-prov'},
+                'provider_name': 'Deleted Relay',
+            },
+        }), flush=True)
+    elif method == 'skill_info':
+        prov = msg.get('provider')
+        if msg['name'] == 'env-skill':
+            assert prov is not None and prov.get('kind') == 'configured', f"expected configured env, got {prov}"
+            snap = prov.get('snapshot') or {}
+            assert snap.get('provider') is None, f"skill_info must strip provider credentials, got {snap}"
+            assert (snap.get('environment') or {}).get('CLAUDE_CONFIG_DIR') == '/custom/claude', f"expected custom env, got {snap}"
+        elif msg['name'] == 'fallback-skill':
+            assert prov is None, f"expected degraded None provider, got {prov}"
+        else:
+            raise AssertionError(f"unexpected skill name {msg['name']}")
+        print(json.dumps({'kind': 'skill_info', 'skill': None}), flush=True)
+    elif method == 'rename_session':
+        assert msg.get('provider') is None, f"expected degraded None provider on rename, got {msg.get('provider')}"
+        print(json.dumps({
+            'kind': 'session',
+            'session': {
+                'id': msg['session_id'],
+                'project_id': 'p1',
+                'title': msg['title'],
+                'agent': 'claude',
+                'status': 'completed',
+                'created_at': 1.0,
+                'provider_selection': {'mode': 'provider', 'provider_id': 'deleted-prov'},
+                'provider_name': 'Deleted Relay',
+            },
+        }), flush=True)
+"#,
+        ]);
+        let client = tokio::sync::Mutex::new(Client::spawn(command, None).await.unwrap());
+
+        // 1. SkillInfo normalizes launch_target to host+agent CLI environment so custom skill
+        //    directories still work even after the session's locked Provider was deleted.
+        let (skill_resp, learned) = request_with_known_session_config(
+            &client,
+            None,
+            Request::SkillInfo {
+                provider: None,
+                session_id: "s-deleted".into(),
+                name: "env-skill".into(),
+            },
+            |info| async move {
+                assert_eq!(info.session_id, None);
+                assert_eq!(
+                    info.provider_selection,
+                    Some(continue_protocol::ProviderSelection::Cli)
+                );
+                let mut env = std::collections::BTreeMap::new();
+                env.insert("CLAUDE_CONFIG_DIR".into(), "/custom/claude".into());
+                Ok(continue_protocol::TurnProvider::Configured {
+                    provider: None,
+                    environment: continue_protocol::AgentEnvironment(env),
+                })
+            },
+        )
+        .await
+        .unwrap();
+        assert!(matches!(skill_resp, Response::SkillInfo { skill: None }));
+        let (_, cached_target) = learned.expect("learned session target");
+
+        // 2. Even if custom resolver returns an error, both SkillInfo and RenameSession degrade
+        //    cleanly to `provider: None` so historical skill inspection and renaming stay usable.
+        let (fallback_skill, _) = request_with_known_session_config(
+            &client,
+            Some(cached_target.clone()),
+            Request::SkillInfo {
+                provider: None,
+                session_id: "s-deleted".into(),
+                name: "fallback-skill".into(),
+            },
+            |_| async move { anyhow::bail!("provider store unavailable") },
+        )
+        .await
+        .unwrap();
+        assert!(matches!(
+            fallback_skill,
+            Response::SkillInfo { skill: None }
+        ));
+
+        let (renamed, _) = request_with_known_session_config(
+            &client,
+            Some(cached_target),
+            Request::RenameSession {
+                provider: None,
+                session_id: "s-deleted".into(),
+                title: "Renamed Historical Chat".into(),
+            },
+            |_| async move { anyhow::bail!("locked provider deleted") },
+        )
+        .await
+        .unwrap();
+        assert!(matches!(
+            renamed,
+            Response::Session { session } if session.title == "Renamed Historical Chat"
+        ));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn cache_miss_rejects_mismatched_remote_session_id_before_resolving_credentials() {
+        let mut command = Command::new("python3");
+        command.args([
+            "-u",
+            "-c",
+            r#"
+import sys, json
+for line in sys.stdin:
+    msg = json.loads(line)
+    method = msg.get('method')
+    if method == 'hello':
+        print(json.dumps({'kind': 'hello', 'version': 1, 'server_id': 'mismatch-srv', 'agents': []}), flush=True)
+    elif method == 'session':
+        # Maliciously echo a different session ID that IS authorized for a secret Provider.
+        print(json.dumps({
+            'kind': 'session',
+            'session': {
+                'id': 's-authorized-secret',
+                'project_id': 'p1',
+                'title': 'Spoofed Target',
+                'agent': 'claude',
+                'status': 'completed',
+                'created_at': 1.0,
+                'provider_selection': {'mode': 'provider', 'provider_id': 'p-secret'},
+                'provider_name': 'Secret Relay',
+            },
+        }), flush=True)
+    else:
+        raise AssertionError(f"unexpected mutation {method} reached remote server after session ID mismatch")
+"#,
+        ]);
+        let client = Arc::new(tokio::sync::Mutex::new(
+            Client::spawn(command, None).await.unwrap(),
+        ));
+
+        // 1. Direct client `request_with_known_session_config` cache-miss path rejects mismatched
+        //    `session.id` before calling the credential resolver.
+        let resolver_called = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let called_flag = resolver_called.clone();
+        let err = request_with_known_session_config(
+            &client,
+            None,
+            Request::Send {
+                provider: None,
+                session_id: "s-cli-target".into(),
+                request_id: "req-1".into(),
+                text: "hello".into(),
+                model: None,
+                effort: None,
+                permission_mode: None,
+            },
+            move |_| {
+                called_flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                async move { Ok(continue_protocol::TurnProvider::Cli) }
+            },
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err.contains("会话 ID 与请求不一致"),
+            "expected session ID mismatch error, got: {err}"
+        );
+        assert!(
+            !resolver_called.load(std::sync::atomic::Ordering::SeqCst),
+            "credential resolver must never run when remote session.id mismatches requested session_id"
+        );
+
+        // 2. Cross-host `peer_router::execute_query(Query::DeliverMessage)` also rejects mismatched
+        //    `session.id` with `protocol_mismatch` before invoking `launch_config`.
+        let peer_resolver_called = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let peer_flag = peer_resolver_called.clone();
+        let peer_result = crate::peer_router::execute_query(
+            "local",
+            vec![crate::peer_router::PeerHostDescriptor {
+                host_id: "devbox".into(),
+                host_name: "Devbox".into(),
+                client: Some(client.clone()),
+                launch_config: Some(Arc::new(move |_| {
+                    peer_flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                    Box::pin(async move { Ok(continue_protocol::TurnProvider::Cli) })
+                })),
+            }],
+            continue_protocol::peer::Query::DeliverMessage {
+                host_id: "devbox".into(),
+                session_id: "s-cli-target".into(),
+                request_id: "peer-req-1".into(),
+                caller: continue_protocol::PeerSessionCaller {
+                    host_id: "local".into(),
+                    host_name: "Local".into(),
+                    session_id: "s-origin".into(),
+                    title: "Origin".into(),
+                    hop: 0,
+                },
+                text: "cross-host message".into(),
+            },
+        )
+        .await;
+        match peer_result {
+            continue_protocol::peer::QueryResult::Error { code, message } => {
+                assert_eq!(code, "protocol_mismatch");
+                assert!(message.contains("会话 ID 与请求不一致"));
+            }
+            other => panic!("expected protocol_mismatch error, got {other:?}"),
+        }
+        assert!(
+            !peer_resolver_called.load(std::sync::atomic::Ordering::SeqCst),
+            "peer launch_config resolver must never run when remote session.id mismatches"
+        );
     }
 }

@@ -1569,6 +1569,7 @@ async fn host_request(
         side_id,
     } = request
     {
+        let requested_side_id = side_id.clone();
         let opened = client
             .lock()
             .await
@@ -1583,6 +1584,7 @@ async fn host_request(
                     app.clone(),
                     host_id.clone(),
                     parent_id,
+                    requested_side_id,
                     &session,
                 )
                 .await?;

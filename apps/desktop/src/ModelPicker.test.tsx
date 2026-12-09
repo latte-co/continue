@@ -1681,3 +1681,154 @@ it("blocks readiness and never emits CLI while Default Provider bindings are sti
     expect.objectContaining({ ready: true }),
   );
 });
+
+it("blocks readiness during in-flight or failed SSH Provider authorization and cancels superseded switches", async () => {
+  mocks.agentProviders.mockResolvedValue({
+    kind: "providers",
+    providers: [
+      {
+        id: "p-relay",
+        name: "Relay Gateway",
+        protocol: "anthropic_messages",
+        base_url: "https://relay.example.com",
+        auth: "api_key",
+        model: "relay/opus",
+        models: [],
+        has_credential: true,
+        model_labels: {},
+        models_1m: [],
+        revision: "rev-1",
+      },
+      {
+        id: "p-anthropic",
+        name: "Anthropic Official",
+        protocol: "anthropic_messages",
+        base_url: "https://api.anthropic.com",
+        auth: "api_key",
+        model: "claude-opus-4-6",
+        models: [],
+        has_credential: true,
+        model_labels: {},
+        models_1m: [],
+        revision: "rev-2",
+      },
+    ],
+    bindings: [
+      {
+        host_id: "devbox",
+        agent: "claude",
+        provider_id: "p-relay",
+        provider_revision: "rev-1",
+      },
+    ],
+  });
+  mocks.request.mockResolvedValue({
+    kind: "models",
+    models: ["relay/opus"],
+    provider: "Relay Gateway",
+    default_model: "relay/opus",
+    effort_levels: ["high"],
+    model_labels: {},
+  });
+
+  const onReadyChange = vi.fn();
+  const onProviderSelectionChange = vi.fn();
+  const onResolvedProviderChange = vi.fn();
+  render(
+    <ModelPicker
+      hostId="devbox"
+      projectId="proj-ssh-auth"
+      agent="claude"
+      conversationKey="new-task"
+      connected
+      settingsOpen={false}
+      preserveUnavailableModel={false}
+      providerProtocols={["anthropic_messages"]}
+      providerLocked={false}
+      providerSelection={null}
+      onProviderSelectionChange={onProviderSelectionChange}
+      onReadyChange={onReadyChange}
+      onResolvedProviderChange={onResolvedProviderChange}
+      value="relay/opus"
+      onChange={vi.fn()}
+      effort={null}
+      onEffortChange={vi.fn()}
+      disabled={false}
+    />,
+  );
+  await act(async () => {});
+
+  expect(onReadyChange).toHaveBeenLastCalledWith(
+    expect.objectContaining({ ready: true }),
+  );
+
+  // 1. Trigger a manual SSH Provider switch while `authorizeHostProvider` is pending:
+  //    `ready` must immediately drop to `false` and `resolvedProvider.selection` must become `null`
+  //    so the user can never submit under the previous `p-relay` selection.
+  let rejectFirstAuth!: (reason?: unknown) => void;
+  mocks.authorizeHostProvider.mockImplementationOnce(
+    () =>
+      new Promise<void>((_, reject) => {
+        rejectFirstAuth = reject;
+      }),
+  );
+
+  const initialSelectorProps = mocks.selector.mock.calls.at(-1)?.[0] as {
+    onProviderChange: (id: string) => void;
+  };
+  await act(async () => {
+    initialSelectorProps.onProviderChange("p-anthropic");
+  });
+
+  expect(onProviderSelectionChange).not.toHaveBeenCalled();
+  expect(onReadyChange).toHaveBeenLastCalledWith(
+    expect.objectContaining({ ready: false }),
+  );
+  expect(onResolvedProviderChange).toHaveBeenLastCalledWith({
+    selection: null,
+    name: "Anthropic Official",
+  });
+
+  // 2. Reject `authorizeHostProvider` -> `ready` must STAY `false` and never revert to `p-relay`.
+  await act(async () => {
+    rejectFirstAuth(new Error("SSH 主机授权失败"));
+  });
+
+  expect(onProviderSelectionChange).not.toHaveBeenCalled();
+  expect(onReadyChange).toHaveBeenLastCalledWith(
+    expect.objectContaining({ ready: false }),
+  );
+  expect(onResolvedProviderChange).toHaveBeenLastCalledWith({
+    selection: null,
+    name: "Anthropic Official",
+  });
+
+  // 3. Start another slow switch to `p-anthropic`, then immediately switch to `cli` before it settles:
+  //    `cli` takes effect immediately and the stale `p-anthropic` completion is ignored.
+  let resolveStaleAuth!: () => void;
+  mocks.authorizeHostProvider.mockImplementationOnce(
+    () =>
+      new Promise<void>((resolve) => {
+        resolveStaleAuth = resolve;
+      }),
+  );
+  const errorSelectorProps = mocks.selector.mock.calls.at(-1)?.[0] as {
+    onProviderChange: (id: string) => void;
+  };
+  await act(async () => {
+    errorSelectorProps.onProviderChange("p-anthropic");
+  });
+  const pendingSelectorProps = mocks.selector.mock.calls.at(-1)?.[0] as {
+    onProviderChange: (id: string) => void;
+  };
+  await act(async () => {
+    pendingSelectorProps.onProviderChange("cli");
+  });
+  expect(onProviderSelectionChange).toHaveBeenCalledTimes(1);
+  expect(onProviderSelectionChange).toHaveBeenLastCalledWith({ mode: "cli" });
+
+  await act(async () => {
+    resolveStaleAuth();
+  });
+  expect(onProviderSelectionChange).toHaveBeenCalledTimes(1);
+});

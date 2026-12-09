@@ -667,3 +667,121 @@ fn launch_for_host_selection_decouples_explicit_provider_and_cli_from_default_bi
         .to_string();
     assert!(err.contains("Alt Gateway"));
 }
+
+#[test]
+fn ssh_session_grants_persist_beyond_1024_sessions_without_eviction_and_migrate_legacy_inline_map()
+{
+    let directory = tempfile::tempdir().unwrap();
+    let mut store = ProviderStore::open(directory.path(), None).unwrap();
+    let relay_id = save(&mut store, draft("Relay Persistent"));
+    store
+        .authorize_host_provider("devbox", &relay_id)
+        .expect("authorize devbox for Relay Persistent");
+
+    // Record 1,100 SSH sessions on the same host (exceeding the former 1,024 cap) and verify
+    // neither the earliest session (`s-0`) nor later sessions are ever evicted.
+    for idx in 0..1_100 {
+        let selection = if idx % 5 == 1 {
+            ProviderSelection::Cli
+        } else {
+            ProviderSelection::Provider {
+                provider_id: relay_id.clone(),
+            }
+        };
+        store
+            .record_host_session_provider("devbox", &format!("s-{idx}"), selection)
+            .unwrap();
+    }
+    drop(store);
+
+    let providers_raw = std::fs::read_to_string(directory.path().join("providers.json")).unwrap();
+    assert!(
+        !providers_raw.contains("host_session_providers"),
+        "session grants must live in dedicated host-session-providers.json rather than bloating providers.json"
+    );
+    let grants_path = directory.path().join("host-session-providers.json");
+    assert!(grants_path.is_file());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            std::fs::metadata(&grants_path)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+    }
+
+    let reopened = ProviderStore::open(directory.path(), None).unwrap();
+    for idx in [0usize, 2, 512, 1_024, 1_099] {
+        let sid = format!("s-{idx}");
+        let resolved = reopened
+            .launch_for_host_session(
+                "devbox",
+                Some(&sid),
+                "claude",
+                Some(&ProviderSelection::Provider {
+                    provider_id: relay_id.clone(),
+                }),
+                Some("Relay Persistent"),
+            )
+            .unwrap_or_else(|e| panic!("expected session {sid} to retain grant, got {e}"));
+        match resolved {
+            TurnProvider::Snapshot(snap) => assert_eq!(snap.provider.id, relay_id),
+            other => panic!("expected Relay Persistent snapshot for {sid}, got {other:?}"),
+        }
+    }
+    // `s-1` (CLI-locked) also survived past 1,100 sessions and rejects spoofing `relay_id`.
+    let cli_spoof_err = reopened
+        .launch_for_host_session(
+            "devbox",
+            Some("s-1"),
+            "claude",
+            Some(&ProviderSelection::Provider {
+                provider_id: relay_id.clone(),
+            }),
+            None,
+        )
+        .unwrap_err()
+        .to_string();
+    assert!(cli_spoof_err.contains("不一致"));
+    drop(reopened);
+
+    // Verify legacy inline `host_session_providers` inside `providers.json` migrates cleanly into
+    // `host-session-providers.json` when no dedicated file exists yet.
+    std::fs::remove_file(&grants_path).unwrap();
+    let mut legacy_json: serde_json::Value = serde_json::from_str(&providers_raw).unwrap();
+    legacy_json["host_session_providers"] = serde_json::json!({
+        "devbox": [
+            {
+                "session_id": "s-legacy",
+                "selection": { "mode": "provider", "provider_id": relay_id }
+            }
+        ]
+    });
+    std::fs::write(
+        directory.path().join("providers.json"),
+        serde_json::to_vec_pretty(&legacy_json).unwrap(),
+    )
+    .unwrap();
+
+    let mut migrated = ProviderStore::open(directory.path(), None).unwrap();
+    assert_eq!(
+        migrated.session_provider("devbox", "s-legacy"),
+        Some(&ProviderSelection::Provider {
+            provider_id: relay_id.clone(),
+        })
+    );
+    migrated
+        .record_host_session_provider("devbox", "s-post-migration", ProviderSelection::Cli)
+        .unwrap();
+    assert!(grants_path.is_file());
+    assert_eq!(
+        migrated.session_provider("devbox", "s-legacy"),
+        Some(&ProviderSelection::Provider {
+            provider_id: relay_id,
+        })
+    );
+}

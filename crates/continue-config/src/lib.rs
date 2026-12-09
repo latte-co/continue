@@ -16,16 +16,28 @@ use std::{
     fs::{File, OpenOptions},
     io::{Read, Write},
     path::{Path, PathBuf},
+    sync::Arc,
     time::{Duration, Instant},
 };
 pub use validation::validate_provider;
-const MAX_CONFIG: u64 = 512 * 1024;
-const MAX_HOST_SESSIONS: usize = 1024;
+const MAX_CONFIG: u64 = 128 * 1024;
+const SESSION_GRANTS_FILE: &str = "host-session-providers.json";
+const MAX_SESSION_GRANTS_BYTES: u64 = 16 * 1024 * 1024;
+
+type SessionGrantsMap = BTreeMap<String, BTreeMap<String, ProviderSelection>>;
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
-struct HostSessionProvider {
+struct LegacyHostSessionProvider {
     session_id: String,
     selection: ProviderSelection,
+}
+
+#[derive(Serialize, Deserialize)]
+struct SessionGrantsDisk {
+    schema: u32,
+    /// `host_id -> (session_id -> "" for Cli | "<provider_id>" for Provider)`
+    #[serde(default)]
+    hosts: BTreeMap<String, BTreeMap<String, String>>,
 }
 
 // Keep schema 2 readable so existing App installations migrate without dropping associations.
@@ -47,8 +59,8 @@ struct Config {
     host_bindings: BTreeMap<String, BTreeMap<String, String>>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     host_authorized_providers: BTreeMap<String, BTreeSet<String>>,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    host_session_providers: BTreeMap<String, Vec<HostSessionProvider>>,
+    #[serde(rename = "host_session_providers", default, skip_serializing)]
+    legacy_host_session_providers: BTreeMap<String, Vec<LegacyHostSessionProvider>>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     agent_environments: BTreeMap<String, BTreeMap<String, AgentEnvironment>>,
     providers: Vec<Record>,
@@ -61,7 +73,7 @@ impl Default for Config {
             active_id: None,
             host_bindings: BTreeMap::new(),
             host_authorized_providers: BTreeMap::new(),
-            host_session_providers: BTreeMap::new(),
+            legacy_host_session_providers: BTreeMap::new(),
             agent_environments: BTreeMap::new(),
             providers: vec![],
         }
@@ -71,7 +83,9 @@ impl Default for Config {
 /// Intentionally not Debug/Serialize: credentials must never reach the WebView or logs.
 pub struct ProviderStore {
     path: PathBuf,
+    grants_path: PathBuf,
     config: Config,
+    session_grants: Arc<SessionGrantsMap>,
     _lock: File,
 }
 
@@ -81,6 +95,7 @@ pub struct ProviderStore {
 #[derive(Clone)]
 pub struct ProviderView {
     config: Config,
+    session_grants: Arc<SessionGrantsMap>,
 }
 fn regular(path: &Path) -> Result<bool> {
     match path.symlink_metadata() {
@@ -122,6 +137,96 @@ fn read_config(path: &Path) -> Result<Config> {
     }
     validate_config(&config)?;
     Ok(config)
+}
+fn read_session_grants(path: &Path) -> Result<SessionGrantsMap> {
+    if !regular(path)? {
+        return Ok(BTreeMap::new());
+    }
+    #[cfg(unix)]
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+    let mut bytes = vec![];
+    File::open(path)?
+        .take(MAX_SESSION_GRANTS_BYTES + 1)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MAX_SESSION_GRANTS_BYTES {
+        bail!("会话 Provider 授权记录超出大小限制");
+    }
+    let disk: SessionGrantsDisk = serde_json::from_slice(&bytes)
+        .map_err(|_| anyhow::anyhow!("会话 Provider 授权文件格式无效"))?;
+    if disk.schema != 1 {
+        bail!("会话 Provider 授权文件版本无效");
+    }
+    if disk.hosts.len() > 256 {
+        bail!("会话授权主机数量超出限制");
+    }
+    let mut out = SessionGrantsMap::new();
+    for (host, sessions) in disk.hosts {
+        validate_id(&host)?;
+        if host == "local" {
+            bail!("本机会话无需单独保存远程主机授权");
+        }
+        let mut mapped = BTreeMap::new();
+        for (session_id, raw_provider) in sessions {
+            validate_id(&session_id)?;
+            let selection = if raw_provider.is_empty() {
+                ProviderSelection::Cli
+            } else {
+                validate_id(&raw_provider)?;
+                ProviderSelection::Provider {
+                    provider_id: raw_provider,
+                }
+            };
+            mapped.insert(session_id, selection);
+        }
+        if !mapped.is_empty() {
+            out.insert(host, mapped);
+        }
+    }
+    Ok(out)
+}
+fn write_session_grants(path: &Path, grants: &SessionGrantsMap) -> Result<()> {
+    if grants.len() > 256 {
+        bail!("会话授权主机数量超出限制");
+    }
+    let mut hosts = BTreeMap::new();
+    for (host, sessions) in grants {
+        validate_id(host)?;
+        if host == "local" {
+            bail!("本机会话无需单独保存远程主机授权");
+        }
+        if sessions.is_empty() {
+            continue;
+        }
+        let mut encoded = BTreeMap::new();
+        for (session_id, selection) in sessions {
+            validate_id(session_id)?;
+            let value = match selection {
+                ProviderSelection::Cli => String::new(),
+                ProviderSelection::Provider { provider_id } => {
+                    validate_id(provider_id)?;
+                    provider_id.clone()
+                }
+            };
+            encoded.insert(session_id.clone(), value);
+        }
+        hosts.insert(host.clone(), encoded);
+    }
+    if hosts.is_empty() && !path.exists() {
+        return Ok(());
+    }
+    let bytes = serde_json::to_vec(&SessionGrantsDisk { schema: 1, hosts })?;
+    if bytes.len() as u64 > MAX_SESSION_GRANTS_BYTES {
+        bail!("会话 Provider 授权记录超出大小限制");
+    }
+    let mut file = tempfile::NamedTempFile::new_in(path.parent().context("会话授权配置路径无效")?)?;
+    #[cfg(unix)]
+    file.as_file()
+        .set_permissions(std::fs::Permissions::from_mode(0o600))?;
+    file.write_all(&bytes)?;
+    file.as_file().sync_all()?;
+    file.persist(path)
+        .map_err(|_| anyhow::anyhow!("无法保存会话 Provider 授权配置"))?;
+    Ok(())
 }
 impl Config {
     fn bindings(&self, host: &str) -> Option<&BTreeMap<String, String>> {
@@ -198,12 +303,12 @@ impl Config {
             .cloned()
             .unwrap_or_default())
     }
-    fn session_provider(&self, host: &str, session_id: &str) -> Option<&ProviderSelection> {
-        self.host_session_providers
-            .get(host)?
-            .iter()
-            .find(|entry| entry.session_id == session_id)
-            .map(|entry| &entry.selection)
+    fn session_provider<'a>(
+        session_grants: &'a SessionGrantsMap,
+        host: &str,
+        session_id: &str,
+    ) -> Option<&'a ProviderSelection> {
+        session_grants.get(host)?.get(session_id)
     }
     fn is_new_chat_provider_authorized(&self, host: &str, provider_id: &str) -> bool {
         host == "local"
@@ -215,19 +320,21 @@ impl Config {
                 .get(host)
                 .is_some_and(|authorized| authorized.contains(provider_id))
     }
-    fn is_host_provider_authorized(&self, host: &str, provider_id: &str) -> bool {
+    fn is_host_provider_authorized(
+        &self,
+        session_grants: &SessionGrantsMap,
+        host: &str,
+        provider_id: &str,
+    ) -> bool {
         self.is_new_chat_provider_authorized(host, provider_id)
-            || self
-                .host_session_providers
-                .get(host)
-                .is_some_and(|entries| {
-                    entries.iter().any(|entry| {
-                        matches!(
-                            &entry.selection,
-                            ProviderSelection::Provider { provider_id: id } if id == provider_id
-                        )
-                    })
+            || session_grants.get(host).is_some_and(|entries| {
+                entries.values().any(|selection| {
+                    matches!(
+                        selection,
+                        ProviderSelection::Provider { provider_id: id } if id == provider_id
+                    )
                 })
+            })
     }
     fn resolve_new_session_selection(
         &self,
@@ -273,20 +380,34 @@ impl Config {
             },
         }
     }
-    fn launch_for_host(&self, host: &str, agent: &str) -> Result<TurnProvider> {
-        self.launch_for_host_session(host, None, agent, None, None)
+    fn launch_for_host(
+        &self,
+        session_grants: &SessionGrantsMap,
+        host: &str,
+        agent: &str,
+    ) -> Result<TurnProvider> {
+        self.launch_for_host_session(session_grants, host, None, agent, None, None)
     }
     fn launch_for_host_selection(
         &self,
+        session_grants: &SessionGrantsMap,
         host: &str,
         agent: &str,
         selection: Option<&ProviderSelection>,
         provider_name_hint: Option<&str>,
     ) -> Result<TurnProvider> {
-        self.launch_for_host_session(host, None, agent, selection, provider_name_hint)
+        self.launch_for_host_session(
+            session_grants,
+            host,
+            None,
+            agent,
+            selection,
+            provider_name_hint,
+        )
     }
     fn launch_for_host_session(
         &self,
+        session_grants: &SessionGrantsMap,
         host: &str,
         session_id: Option<&str>,
         agent: &str,
@@ -297,7 +418,7 @@ impl Config {
         validate_id(agent)?;
         let authorized_selection = if let Some(sid) = session_id {
             validate_id(sid)?;
-            if let Some(recorded) = self.session_provider(host, sid) {
+            if let Some(recorded) = Self::session_provider(session_grants, host, sid) {
                 if selection != Some(recorded) {
                     bail!("远端主机回传的会话 Provider 与本地授权记录不一致，已拒绝下发凭据");
                 }
@@ -311,7 +432,7 @@ impl Config {
             }
         } else {
             if let Some(ProviderSelection::Provider { provider_id }) = selection
-                && !self.is_host_provider_authorized(host, provider_id)
+                && !self.is_host_provider_authorized(session_grants, host, provider_id)
             {
                 bail!("当前主机未获授权使用所选 Provider 凭据");
             }
@@ -400,7 +521,7 @@ impl ProviderView {
         self.config.environments_for_host(host)
     }
     pub fn session_provider(&self, host: &str, session_id: &str) -> Option<&ProviderSelection> {
-        self.config.session_provider(host, session_id)
+        Config::session_provider(&self.session_grants, host, session_id)
     }
     pub fn resolve_new_session_selection(
         &self,
@@ -413,7 +534,8 @@ impl ProviderView {
             .resolve_new_session_selection(host, agent, selection, provider_name_hint)
     }
     pub fn launch_for_host(&self, host: &str, agent: &str) -> Result<TurnProvider> {
-        self.config.launch_for_host(host, agent)
+        self.config
+            .launch_for_host(&self.session_grants, host, agent)
     }
     pub fn launch_for_host_selection(
         &self,
@@ -422,8 +544,13 @@ impl ProviderView {
         selection: Option<&ProviderSelection>,
         provider_name_hint: Option<&str>,
     ) -> Result<TurnProvider> {
-        self.config
-            .launch_for_host_selection(host, agent, selection, provider_name_hint)
+        self.config.launch_for_host_selection(
+            &self.session_grants,
+            host,
+            agent,
+            selection,
+            provider_name_hint,
+        )
     }
     pub fn launch_for_host_session(
         &self,
@@ -433,8 +560,14 @@ impl ProviderView {
         selection: Option<&ProviderSelection>,
         provider_name_hint: Option<&str>,
     ) -> Result<TurnProvider> {
-        self.config
-            .launch_for_host_session(host, session_id, agent, selection, provider_name_hint)
+        self.config.launch_for_host_session(
+            &self.session_grants,
+            host,
+            session_id,
+            agent,
+            selection,
+            provider_name_hint,
+        )
     }
     pub fn model_endpoint(&self, draft: ProviderDraft) -> Result<discovery::ModelEndpoint> {
         self.config.model_endpoint(draft)
@@ -469,8 +602,9 @@ impl ProviderStore {
             }
         }
         let path = directory.join("providers.json");
+        let grants_path = directory.join(SESSION_GRANTS_FILE);
         let exists = regular(&path)?;
-        let config = if exists {
+        let mut config = if exists {
             read_config(&path)?
         } else if let Some(legacy) = legacy.filter(|p| p != &path) {
             if regular(legacy)? {
@@ -481,12 +615,25 @@ impl ProviderStore {
         } else {
             Config::default()
         };
+        let mut grants = read_session_grants(&grants_path)?;
+        let migrated_inline_grants = !config.legacy_host_session_providers.is_empty();
+        if migrated_inline_grants {
+            for (host, entries) in std::mem::take(&mut config.legacy_host_session_providers) {
+                let host_map = grants.entry(host).or_default();
+                for entry in entries {
+                    host_map.entry(entry.session_id).or_insert(entry.selection);
+                }
+            }
+            write_session_grants(&grants_path, &grants)?;
+        }
         let mut store = Self {
             path,
+            grants_path,
             config,
+            session_grants: Arc::new(grants),
             _lock: lock,
         };
-        if !exists {
+        if !exists || migrated_inline_grants {
             store.persist(store.config.clone())?;
         } else {
             #[cfg(unix)]
@@ -498,12 +645,14 @@ impl ProviderStore {
     pub fn into_view(self) -> ProviderView {
         ProviderView {
             config: self.config,
+            session_grants: self.session_grants,
         }
     }
     /// Clones a lock-free read view from the store's current validated state.
     pub fn view(&self) -> ProviderView {
         ProviderView {
             config: self.config.clone(),
+            session_grants: Arc::clone(&self.session_grants),
         }
     }
     /// Includes every association so a Provider in use cannot be offered for deletion.
@@ -546,7 +695,7 @@ impl ProviderStore {
         Ok(environment)
     }
     pub fn session_provider(&self, host: &str, session_id: &str) -> Option<&ProviderSelection> {
-        self.config.session_provider(host, session_id)
+        Config::session_provider(&self.session_grants, host, session_id)
     }
     pub fn resolve_new_session_selection(
         &self,
@@ -598,7 +747,10 @@ impl ProviderStore {
         validate_id(session_id)?;
         if let ProviderSelection::Provider { provider_id } = &selection {
             validate_id(provider_id)?;
-            if !self.config.is_host_provider_authorized(host, provider_id) {
+            if !self
+                .config
+                .is_host_provider_authorized(&self.session_grants, host, provider_id)
+            {
                 bail!("当前主机未获授权使用所选 Provider 凭据");
             }
             if !self
@@ -613,27 +765,24 @@ impl ProviderStore {
         if host == "local" {
             return Ok(());
         }
-        if let Some(existing) = self.config.session_provider(host, session_id) {
+        if let Some(existing) = Config::session_provider(&self.session_grants, host, session_id) {
             if existing == &selection {
                 return Ok(());
             }
             bail!("当前对话已存在锁定的本地 Provider 授权记录，不能覆盖");
         }
-        let mut next = self.config.clone();
-        let entries = next.host_session_providers.entry(host.into()).or_default();
-        if entries.len() >= MAX_HOST_SESSIONS {
-            let overflow = entries.len() + 1 - MAX_HOST_SESSIONS;
-            entries.drain(0..overflow);
-        }
-        entries.push(HostSessionProvider {
-            session_id: session_id.into(),
-            selection,
-        });
-        self.persist(next)?;
+        let mut next_grants = (*self.session_grants).clone();
+        next_grants
+            .entry(host.into())
+            .or_default()
+            .insert(session_id.into(), selection);
+        write_session_grants(&self.grants_path, &next_grants)?;
+        self.session_grants = Arc::new(next_grants);
         Ok(())
     }
     pub fn launch_for_host(&self, host: &str, agent: &str) -> Result<TurnProvider> {
-        self.config.launch_for_host(host, agent)
+        self.config
+            .launch_for_host(&self.session_grants, host, agent)
     }
     pub fn launch_for_host_selection(
         &self,
@@ -642,8 +791,13 @@ impl ProviderStore {
         selection: Option<&ProviderSelection>,
         provider_name_hint: Option<&str>,
     ) -> Result<TurnProvider> {
-        self.config
-            .launch_for_host_selection(host, agent, selection, provider_name_hint)
+        self.config.launch_for_host_selection(
+            &self.session_grants,
+            host,
+            agent,
+            selection,
+            provider_name_hint,
+        )
     }
     pub fn launch_for_host_session(
         &self,
@@ -653,8 +807,14 @@ impl ProviderStore {
         selection: Option<&ProviderSelection>,
         provider_name_hint: Option<&str>,
     ) -> Result<TurnProvider> {
-        self.config
-            .launch_for_host_session(host, session_id, agent, selection, provider_name_hint)
+        self.config.launch_for_host_session(
+            &self.session_grants,
+            host,
+            session_id,
+            agent,
+            selection,
+            provider_name_hint,
+        )
     }
     pub fn bind(&mut self, host: &str, agent: &str, id: Option<String>) -> Result<Response> {
         validate_id(host)?;
@@ -681,7 +841,12 @@ impl ProviderStore {
         } else {
             next.host_bindings.remove(host);
             next.host_authorized_providers.remove(host);
-            next.host_session_providers.remove(host);
+            if self.session_grants.contains_key(host) {
+                let mut next_grants = (*self.session_grants).clone();
+                next_grants.remove(host);
+                write_session_grants(&self.grants_path, &next_grants)?;
+                self.session_grants = Arc::new(next_grants);
+            }
         }
         next.agent_environments.remove(host);
         self.persist(next)?;
@@ -881,16 +1046,13 @@ fn validate_config(config: &Config) -> Result<()> {
             }
         }
     }
-    if config.host_session_providers.len() > 256 {
+    if config.legacy_host_session_providers.len() > 256 {
         bail!("会话授权主机数量超出限制");
     }
-    for (host, sessions) in &config.host_session_providers {
+    for (host, sessions) in &config.legacy_host_session_providers {
         validate_id(host)?;
         if host == "local" {
             bail!("本机会话无需单独保存远程主机授权");
-        }
-        if sessions.len() > MAX_HOST_SESSIONS {
-            bail!("单主机会话授权数量超出限制");
         }
         let mut seen = std::collections::HashSet::with_capacity(sessions.len());
         for entry in sessions {

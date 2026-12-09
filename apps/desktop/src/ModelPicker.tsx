@@ -243,6 +243,36 @@ export function ModelPicker({
   const [retry, setRetry] = useState(0);
   const [loading, setLoading] = useState(false);
   const [settledRetry, setSettledRetry] = useState(-1);
+  const providerAuthScopeKey = JSON.stringify([
+    hostId,
+    normalizedProjectId,
+    agent,
+    normalizedConversationKey,
+  ]);
+  const providerAuthSeq = useRef(0);
+  const latestProviderAuthScope = useRef(providerAuthScopeKey);
+  if (
+    latestProviderAuthScope.current !== providerAuthScopeKey ||
+    isProviderLocked
+  ) {
+    latestProviderAuthScope.current = providerAuthScopeKey;
+    providerAuthSeq.current += 1;
+  }
+  const [pendingProviderAuth, setPendingProviderAuth] = useState<{
+    scopeKey: string;
+    targetId: string;
+    status: "pending" | "error";
+    error?: string;
+  } | null>(null);
+  const currentProviderAuth =
+    !isProviderLocked && pendingProviderAuth?.scopeKey === providerAuthScopeKey
+      ? pendingProviderAuth
+      : null;
+  const providerAuthLoading = currentProviderAuth?.status === "pending";
+  const providerAuthError =
+    currentProviderAuth?.status === "error"
+      ? (currentProviderAuth.error ?? "无法授权当前主机使用所选 Provider")
+      : "";
   const lastResolvedSelectionRef = useRef<ProviderSelection | null>(null);
   const [settledModels, setSettledModels] = useState<
     Record<string, SettledModelEntry>
@@ -405,7 +435,75 @@ export function ModelPicker({
   const effortLevels = matchesSelectedModel
     ? catalog?.effort_levels
     : undefined;
-  const effectiveError = error || providersError;
+  const effectiveError = providerAuthError || error || providersError;
+
+  function selectProviderOption(nextId: string) {
+    if (isProviderLocked || !onProviderSelectionChange) return;
+    const seq = ++providerAuthSeq.current;
+    const authScope = providerAuthScopeKey;
+    if (nextId === "cli") {
+      setPendingProviderAuth(null);
+      setError("");
+      onProviderSelectionChange({ mode: "cli" });
+      return;
+    }
+    const authFn = getAuthorizeHostProviderFn();
+    if (authFn && hostId !== "local") {
+      setError("");
+      setPendingProviderAuth({
+        scopeKey: authScope,
+        targetId: nextId,
+        status: "pending",
+      });
+      let authPromise: Promise<void>;
+      try {
+        authPromise = Promise.resolve(authFn(hostId, agent, nextId));
+      } catch (syncErr) {
+        authPromise = Promise.reject(syncErr);
+      }
+      void authPromise
+        .then(() => {
+          if (
+            providerAuthSeq.current !== seq ||
+            latestProviderAuthScope.current !== authScope
+          ) {
+            return;
+          }
+          setPendingProviderAuth(null);
+          onProviderSelectionChange({
+            mode: "provider",
+            provider_id: nextId,
+          });
+        })
+        .catch((err) => {
+          if (
+            providerAuthSeq.current !== seq ||
+            latestProviderAuthScope.current !== authScope
+          ) {
+            return;
+          }
+          if (err instanceof TypeError && !("__TAURI_INTERNALS__" in window)) {
+            setPendingProviderAuth(null);
+            onProviderSelectionChange({
+              mode: "provider",
+              provider_id: nextId,
+            });
+            return;
+          }
+          setPendingProviderAuth({
+            scopeKey: authScope,
+            targetId: nextId,
+            status: "error",
+            error: message(err) || "无法授权当前主机使用所选 Provider",
+          });
+        });
+      return;
+    }
+    setPendingProviderAuth(null);
+    setError("");
+    onProviderSelectionChange({ mode: "provider", provider_id: nextId });
+  }
+
   const effortCommand = useRef<{
     scope: string;
     model: string | null;
@@ -427,8 +525,20 @@ export function ModelPicker({
       id: `models:${hostId}:${projectId}:${agent}`,
       title: "模型列表刷新失败",
       error: connected && !settingsOpen ? effectiveError : "",
-      pending: connected && !settingsOpen && (loading || providersLoading),
-      action: { label: "重新加载模型", run: () => setRetry((v) => v + 1) },
+      pending:
+        connected &&
+        !settingsOpen &&
+        (loading || providersLoading || providerAuthLoading),
+      action: {
+        label: "重新加载模型",
+        run: () => {
+          if (currentProviderAuth?.status === "error") {
+            selectProviderOption(currentProviderAuth.targetId);
+            return;
+          }
+          setRetry((v) => v + 1);
+        },
+      },
     },
   ]);
 
@@ -601,6 +711,15 @@ export function ModelPicker({
         (activeProviderSelection?.mode === "cli" ? CLI_PROVIDER_LABEL : null);
       return { selection: activeProviderSelection, name };
     }
+    if (currentProviderAuth) {
+      const matched = compatibleProviders.find(
+        (p) => p.id === currentProviderAuth.targetId,
+      );
+      return {
+        selection: null,
+        name: matched?.name ?? null,
+      };
+    }
     if (activeProviderSelection?.mode === "cli") {
       return { selection: { mode: "cli" }, name: CLI_PROVIDER_LABEL };
     }
@@ -686,6 +805,7 @@ export function ModelPicker({
     activeProviderSelection,
   );
   const ready =
+    !currentProviderAuth &&
     !staleRememberedProvider &&
     defaultProviderSettled &&
     !!usableCatalog &&
@@ -838,8 +958,9 @@ export function ModelPicker({
         ]
       : undefined;
 
-  const activeProviderMenuValue =
-    resolvedProvider.selection?.mode === "provider"
+  const activeProviderMenuValue = currentProviderAuth
+    ? currentProviderAuth.targetId
+    : resolvedProvider.selection?.mode === "provider"
       ? resolvedProvider.selection.provider_id
       : "cli";
 
@@ -848,7 +969,7 @@ export function ModelPicker({
       <ModelSelector
         ref={selector}
         value={providerFallback ?? value ?? ""}
-        options={groupedOptions}
+        options={currentProviderAuth ? [] : groupedOptions}
         onChange={(id) => {
           const next = id || null;
           setSettledModels((current) =>
@@ -877,50 +998,26 @@ export function ModelPicker({
           supportsAppProviders &&
           Boolean(providerMenuOptions && providerMenuOptions.length > 1)
         }
-        onProviderChange={(nextId) => {
-          if (isProviderLocked || !onProviderSelectionChange) return;
-          if (nextId === "cli") {
-            onProviderSelectionChange({ mode: "cli" });
-            return;
-          }
-          const authFn = getAuthorizeHostProviderFn();
-          if (authFn && hostId !== "local") {
-            void Promise.resolve(authFn(hostId, agent, nextId))
-              .then(() => {
-                onProviderSelectionChange({
-                  mode: "provider",
-                  provider_id: nextId,
-                });
-              })
-              .catch((err) => {
-                if (
-                  err instanceof TypeError &&
-                  !("__TAURI_INTERNALS__" in window)
-                ) {
-                  onProviderSelectionChange({
-                    mode: "provider",
-                    provider_id: nextId,
-                  });
-                  return;
-                }
-                setError(message(err) || "无法授权当前主机使用所选 Provider");
-              });
-            return;
-          }
-          onProviderSelectionChange({ mode: "provider", provider_id: nextId });
-        }}
+        onProviderChange={selectProviderOption}
         onOpen={() => {
-          if (loading || providersLoading) return;
+          if (currentProviderAuth?.status === "error") {
+            selectProviderOption(currentProviderAuth.targetId);
+            return;
+          }
+          if (loading || providersLoading || providerAuthLoading) return;
           setLoading(true);
           setRetry((v) => v + 1);
         }}
         notice={
-          usableCatalog && effectiveError ? "刷新失败，使用上次列表" : undefined
+          usableCatalog && !currentProviderAuth && effectiveError
+            ? "刷新失败，使用上次列表"
+            : undefined
         }
         status={
-          usableCatalog && defaultProviderSettled
+          usableCatalog && defaultProviderSettled && !currentProviderAuth
             ? undefined
-            : !(loading || providersLoading) && effectiveError
+            : !(loading || providersLoading || providerAuthLoading) &&
+                effectiveError
               ? "模型刷新失败，重新打开可重试"
               : "正在刷新模型…"
         }
