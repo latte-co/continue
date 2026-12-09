@@ -749,39 +749,59 @@ fn ssh_session_grants_persist_beyond_1024_sessions_without_eviction_and_migrate_
     assert!(cli_spoof_err.contains("不一致"));
     drop(reopened);
 
-    // Verify legacy inline `host_session_providers` inside `providers.json` migrates cleanly into
-    // `host-session-providers.json` when no dedicated file exists yet.
+    // Verify legacy inline `host_session_providers` inside `providers.json` — even when exceeding
+    // the 128 KiB `MAX_CONFIG` limit from intermediate builds — migrates cleanly into
+    // `host-session-providers.json` and shrinks `providers.json` back within `MAX_CONFIG`.
     std::fs::remove_file(&grants_path).unwrap();
     let mut legacy_json: serde_json::Value = serde_json::from_str(&providers_raw).unwrap();
-    legacy_json["host_session_providers"] = serde_json::json!({
-        "devbox": [
-            {
-                "session_id": "s-legacy",
+    let legacy_entries: Vec<serde_json::Value> = (0..1_500)
+        .map(|idx| {
+            serde_json::json!({
+                "session_id": format!("s-legacy-oversized-session-{idx:04}"),
                 "selection": { "mode": "provider", "provider_id": relay_id }
-            }
-        ]
+            })
+        })
+        .collect();
+    legacy_json["host_session_providers"] = serde_json::json!({
+        "devbox": legacy_entries
     });
-    std::fs::write(
-        directory.path().join("providers.json"),
-        serde_json::to_vec_pretty(&legacy_json).unwrap(),
-    )
-    .unwrap();
+    let oversized_legacy_bytes = serde_json::to_vec_pretty(&legacy_json).unwrap();
+    assert!(
+        oversized_legacy_bytes.len() as u64 > MAX_CONFIG,
+        "fixture must exceed 128 KiB MAX_CONFIG, got {} bytes",
+        oversized_legacy_bytes.len()
+    );
+    let providers_path = directory.path().join("providers.json");
+    std::fs::write(&providers_path, &oversized_legacy_bytes).unwrap();
 
-    let mut migrated = ProviderStore::open(directory.path(), None).unwrap();
-    assert_eq!(
-        migrated.session_provider("devbox", "s-legacy"),
-        Some(&ProviderSelection::Provider {
-            provider_id: relay_id.clone(),
-        })
-    );
-    migrated
-        .record_host_session_provider("devbox", "s-post-migration", ProviderSelection::Cli)
-        .unwrap();
+    let migrated_view = ProviderView::open(directory.path(), None).unwrap();
     assert!(grants_path.is_file());
-    assert_eq!(
-        migrated.session_provider("devbox", "s-legacy"),
-        Some(&ProviderSelection::Provider {
-            provider_id: relay_id,
-        })
+    assert!(
+        std::fs::metadata(&providers_path).unwrap().len() <= MAX_CONFIG,
+        "migrated providers.json must shrink back under MAX_CONFIG"
     );
+    assert!(
+        !std::fs::read_to_string(&providers_path)
+            .unwrap()
+            .contains("host_session_providers")
+    );
+    for idx in [0usize, 750, 1_499] {
+        assert_eq!(
+            migrated_view
+                .session_provider("devbox", &format!("s-legacy-oversized-session-{idx:04}")),
+            Some(&ProviderSelection::Provider {
+                provider_id: relay_id.clone(),
+            })
+        );
+    }
+
+    // Plain `providers.json` > 128 KiB without legacy inline session grants must still fail closed.
+    let mut padded = std::fs::read(&providers_path).unwrap();
+    padded.resize(MAX_CONFIG as usize + 128, b' ');
+    std::fs::write(&providers_path, &padded).unwrap();
+    let oversized_err = ProviderStore::open(directory.path(), None)
+        .err()
+        .expect("oversized plain providers.json must be rejected")
+        .to_string();
+    assert!(oversized_err.contains("超出大小限制"));
 }

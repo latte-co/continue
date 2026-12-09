@@ -23,6 +23,10 @@ pub use validation::validate_provider;
 const MAX_CONFIG: u64 = 128 * 1024;
 const SESSION_GRANTS_FILE: &str = "host-session-providers.json";
 const MAX_SESSION_GRANTS_BYTES: u64 = 16 * 1024 * 1024;
+/// Bounded read cap permitted only when migrating an existing `providers.json` that still
+/// contains inline `host_session_providers` from intermediate builds; stripped `providers.json`
+/// must still serialize within `MAX_CONFIG`.
+const MAX_LEGACY_INLINE_CONFIG: u64 = 4 * 1024 * 1024;
 
 type SessionGrantsMap = BTreeMap<String, BTreeMap<String, ProviderSelection>>;
 
@@ -105,17 +109,25 @@ fn regular(path: &Path) -> Result<bool> {
         Err(e) => Err(e.into()),
     }
 }
-fn read_config(path: &Path) -> Result<Config> {
+fn read_config(path: &Path, allow_legacy_inline_grants: bool) -> Result<Config> {
     regular(path)?;
+    let read_limit = if allow_legacy_inline_grants {
+        MAX_LEGACY_INLINE_CONFIG
+    } else {
+        MAX_CONFIG
+    };
     let mut bytes = vec![];
     File::open(path)?
-        .take(MAX_CONFIG + 1)
+        .take(read_limit + 1)
         .read_to_end(&mut bytes)?;
-    if bytes.len() as u64 > MAX_CONFIG {
+    if bytes.len() as u64 > read_limit {
         bail!("Provider 配置超出大小限制");
     }
     let mut config: Config =
         serde_json::from_slice(&bytes).map_err(|_| anyhow::anyhow!("Provider 配置文件格式无效"))?;
+    if bytes.len() as u64 > MAX_CONFIG && config.legacy_host_session_providers.is_empty() {
+        bail!("Provider 配置超出大小限制");
+    }
     if config.schema == 1 {
         config.schema = 2;
         // Schema 1's global selection only applied to Claude when compatible.
@@ -605,10 +617,10 @@ impl ProviderStore {
         let grants_path = directory.join(SESSION_GRANTS_FILE);
         let exists = regular(&path)?;
         let mut config = if exists {
-            read_config(&path)?
+            read_config(&path, true)?
         } else if let Some(legacy) = legacy.filter(|p| p != &path) {
             if regular(legacy)? {
-                read_config(legacy)?
+                read_config(legacy, false)?
             } else {
                 Config::default()
             }
@@ -623,6 +635,9 @@ impl ProviderStore {
                 for entry in entries {
                     host_map.entry(entry.session_id).or_insert(entry.selection);
                 }
+            }
+            if serde_json::to_vec_pretty(&config)?.len() as u64 > MAX_CONFIG {
+                bail!("Provider 配置超出大小限制");
             }
             write_session_grants(&grants_path, &grants)?;
         }

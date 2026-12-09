@@ -1,6 +1,7 @@
 import {
   useEffect,
   useImperativeHandle,
+  useLayoutEffect,
   useRef,
   useState,
   type Ref,
@@ -249,23 +250,38 @@ export function ModelPicker({
     agent,
     normalizedConversationKey,
   ]);
-  const providerAuthSeq = useRef(0);
-  const latestProviderAuthScope = useRef(providerAuthScopeKey);
-  if (
-    latestProviderAuthScope.current !== providerAuthScopeKey ||
-    isProviderLocked
-  ) {
-    latestProviderAuthScope.current = providerAuthScopeKey;
-    providerAuthSeq.current += 1;
-  }
+  const activeProviderAuthRef = useRef<{
+    scopeKey: string;
+    cancelled: boolean;
+  } | null>(null);
+  const [trackedAuthScope, setTrackedAuthScope] =
+    useState(providerAuthScopeKey);
   const [pendingProviderAuth, setPendingProviderAuth] = useState<{
     scopeKey: string;
     targetId: string;
     status: "pending" | "error";
     error?: string;
   } | null>(null);
+  if (trackedAuthScope !== providerAuthScopeKey) {
+    setTrackedAuthScope(providerAuthScopeKey);
+    if (pendingProviderAuth !== null) {
+      setPendingProviderAuth(null);
+    }
+  } else if (isProviderLocked && pendingProviderAuth !== null) {
+    setPendingProviderAuth(null);
+  }
+  useLayoutEffect(() => {
+    return () => {
+      if (activeProviderAuthRef.current) {
+        activeProviderAuthRef.current.cancelled = true;
+        activeProviderAuthRef.current = null;
+      }
+    };
+  }, [providerAuthScopeKey, isProviderLocked]);
   const currentProviderAuth =
-    !isProviderLocked && pendingProviderAuth?.scopeKey === providerAuthScopeKey
+    !isProviderLocked &&
+    trackedAuthScope === providerAuthScopeKey &&
+    pendingProviderAuth?.scopeKey === providerAuthScopeKey
       ? pendingProviderAuth
       : null;
   const providerAuthLoading = currentProviderAuth?.status === "pending";
@@ -439,7 +455,10 @@ export function ModelPicker({
 
   function selectProviderOption(nextId: string) {
     if (isProviderLocked || !onProviderSelectionChange) return;
-    const seq = ++providerAuthSeq.current;
+    if (activeProviderAuthRef.current) {
+      activeProviderAuthRef.current.cancelled = true;
+      activeProviderAuthRef.current = null;
+    }
     const authScope = providerAuthScopeKey;
     if (nextId === "cli") {
       setPendingProviderAuth(null);
@@ -449,6 +468,8 @@ export function ModelPicker({
     }
     const authFn = getAuthorizeHostProviderFn();
     if (authFn && hostId !== "local") {
+      const op = { scopeKey: authScope, cancelled: false };
+      activeProviderAuthRef.current = op;
       setError("");
       setPendingProviderAuth({
         scopeKey: authScope,
@@ -463,12 +484,10 @@ export function ModelPicker({
       }
       void authPromise
         .then(() => {
-          if (
-            providerAuthSeq.current !== seq ||
-            latestProviderAuthScope.current !== authScope
-          ) {
+          if (op.cancelled || activeProviderAuthRef.current !== op) {
             return;
           }
+          activeProviderAuthRef.current = null;
           setPendingProviderAuth(null);
           onProviderSelectionChange({
             mode: "provider",
@@ -476,12 +495,10 @@ export function ModelPicker({
           });
         })
         .catch((err) => {
-          if (
-            providerAuthSeq.current !== seq ||
-            latestProviderAuthScope.current !== authScope
-          ) {
+          if (op.cancelled || activeProviderAuthRef.current !== op) {
             return;
           }
+          activeProviderAuthRef.current = null;
           if (err instanceof TypeError && !("__TAURI_INTERNALS__" in window)) {
             setPendingProviderAuth(null);
             onProviderSelectionChange({
