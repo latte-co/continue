@@ -498,3 +498,91 @@ fn provider_view_releases_os_lock_immediately_for_subsequent_opens_and_writes() 
     };
     assert!(providers.iter().any(|p| p.id == second_id));
 }
+
+#[test]
+fn launch_for_host_selection_decouples_explicit_provider_and_cli_from_default_binding() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut store = ProviderStore::open(directory.path(), None).unwrap();
+    let default_id = save(&mut store, draft("Default Relay"));
+    let alt_id = save(&mut store, draft("Alt Gateway"));
+    store
+        .bind("devbox", "claude", Some(default_id.clone()))
+        .unwrap();
+
+    // Omitted selection uses the Environment's Default Provider.
+    match store
+        .launch_for_host_selection("devbox", "claude", None, None)
+        .unwrap()
+    {
+        TurnProvider::Snapshot(s) => assert_eq!(s.provider.id, default_id),
+        other => panic!("expected default provider snapshot, got {other:?}"),
+    }
+
+    // Explicit CLI selection bypasses the Default Provider while keeping custom ENV.
+    assert!(matches!(
+        store
+            .launch_for_host_selection("devbox", "claude", Some(&ProviderSelection::Cli), None,)
+            .unwrap(),
+        TurnProvider::Cli
+    ));
+    store
+        .save_environment(
+            "devbox",
+            "claude",
+            AgentEnvironment(BTreeMap::from([(
+                "HTTP_PROXY".into(),
+                "http://127.0.0.1:7890".into(),
+            )])),
+        )
+        .unwrap();
+    match store
+        .launch_for_host_selection("devbox", "claude", Some(&ProviderSelection::Cli), None)
+        .unwrap()
+    {
+        TurnProvider::Configured {
+            provider,
+            environment,
+        } => {
+            assert!(provider.is_none());
+            assert_eq!(environment.0["HTTP_PROXY"], "http://127.0.0.1:7890");
+        }
+        other => panic!("expected configured CLI with env, got {other:?}"),
+    }
+
+    // Explicit Provider selection chooses `alt_id` without mutating the Default Provider.
+    match store
+        .launch_for_host_selection(
+            "devbox",
+            "claude",
+            Some(&ProviderSelection::Provider {
+                provider_id: alt_id.clone(),
+            }),
+            Some("Alt Gateway"),
+        )
+        .unwrap()
+    {
+        TurnProvider::Configured {
+            provider: Some(s),
+            environment,
+        } => {
+            assert_eq!(s.provider.id, alt_id);
+            assert_eq!(environment.0["HTTP_PROXY"], "http://127.0.0.1:7890");
+        }
+        other => panic!("expected configured alt provider, got {other:?}"),
+    }
+
+    // Deleting a session-locked Provider fails closed instead of silently falling back to default/CLI.
+    store.delete(&alt_id).unwrap();
+    let err = store
+        .launch_for_host_selection(
+            "devbox",
+            "claude",
+            Some(&ProviderSelection::Provider {
+                provider_id: alt_id,
+            }),
+            Some("Alt Gateway"),
+        )
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("Alt Gateway"));
+}

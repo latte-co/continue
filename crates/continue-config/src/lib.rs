@@ -4,8 +4,8 @@ mod environment;
 mod validation;
 use anyhow::{Context, Result, bail};
 use continue_protocol::{
-    AgentEnvironment, AgentProviderBinding, Provider, ProviderDraft, ProviderSnapshot, Response,
-    TurnProvider,
+    AgentEnvironment, AgentProviderBinding, Provider, ProviderDraft, ProviderSelection,
+    ProviderSnapshot, Response, TurnProvider,
 };
 pub use environment::validate_agent_environment;
 use serde::{Deserialize, Serialize};
@@ -186,7 +186,39 @@ impl Config {
             .unwrap_or_default())
     }
     fn launch_for_host(&self, host: &str, agent: &str) -> Result<TurnProvider> {
-        let provider = self.snapshot_for_host(host, agent)?;
+        self.launch_for_host_selection(host, agent, None, None)
+    }
+    fn launch_for_host_selection(
+        &self,
+        host: &str,
+        agent: &str,
+        selection: Option<&ProviderSelection>,
+        provider_name_hint: Option<&str>,
+    ) -> Result<TurnProvider> {
+        validate_id(host)?;
+        validate_id(agent)?;
+        let provider = match selection {
+            None => self.snapshot_for_host(host, agent)?,
+            Some(ProviderSelection::Cli) => None,
+            Some(ProviderSelection::Provider { provider_id }) => {
+                let record = self
+                    .providers
+                    .iter()
+                    .find(|r| &r.metadata.id == provider_id)
+                    .with_context(|| {
+                        match provider_name_hint.map(str::trim).filter(|s| !s.is_empty()) {
+                            Some(name) => {
+                                format!("当前对话锁定的 Provider「{name}」已删除或不可用")
+                            }
+                            None => "所选 Provider 不存在或已删除".into(),
+                        }
+                    })?;
+                Some(ProviderSnapshot {
+                    provider: record.metadata.clone(),
+                    credential: record.credential.clone(),
+                })
+            }
+        };
         let environment = self
             .agent_environments
             .get(host)
@@ -249,6 +281,16 @@ impl ProviderView {
     }
     pub fn launch_for_host(&self, host: &str, agent: &str) -> Result<TurnProvider> {
         self.config.launch_for_host(host, agent)
+    }
+    pub fn launch_for_host_selection(
+        &self,
+        host: &str,
+        agent: &str,
+        selection: Option<&ProviderSelection>,
+        provider_name_hint: Option<&str>,
+    ) -> Result<TurnProvider> {
+        self.config
+            .launch_for_host_selection(host, agent, selection, provider_name_hint)
     }
     pub fn model_endpoint(&self, draft: ProviderDraft) -> Result<discovery::ModelEndpoint> {
         self.config.model_endpoint(draft)
@@ -361,6 +403,16 @@ impl ProviderStore {
     }
     pub fn launch_for_host(&self, host: &str, agent: &str) -> Result<TurnProvider> {
         self.config.launch_for_host(host, agent)
+    }
+    pub fn launch_for_host_selection(
+        &self,
+        host: &str,
+        agent: &str,
+        selection: Option<&ProviderSelection>,
+        provider_name_hint: Option<&str>,
+    ) -> Result<TurnProvider> {
+        self.config
+            .launch_for_host_selection(host, agent, selection, provider_name_hint)
     }
     pub fn bind(&mut self, host: &str, agent: &str, id: Option<String>) -> Result<Response> {
         validate_id(host)?;

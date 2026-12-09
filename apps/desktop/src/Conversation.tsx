@@ -141,6 +141,8 @@ interface Props {
     model: string | null,
     effort: Effort | null,
     permissionMode: string | null,
+    providerSelection?: import("./protocol").ProviderSelection | null,
+    providerName?: string | null,
   ) => Promise<boolean>;
   cancel: () => void | Promise<boolean>;
   approve: (id: string, allow: boolean) => Promise<void>;
@@ -338,6 +340,14 @@ export function Conversation({
     effectiveConversationKey,
   );
   const { model, effort, permissionMode } = preferences;
+  const activeProviderSelection = preferences.providerSelection ?? null;
+  const [resolvedProvider, setResolvedProvider] = useState<{
+    selection: import("./protocol").ProviderSelection | null;
+    name: string | null;
+  }>({
+    selection: activeProviderSelection,
+    name: session?.provider_name ?? null,
+  });
   const [modelReadiness, setModelReadiness] = useState<{
     scope: string;
     ready: boolean;
@@ -349,6 +359,7 @@ export function Conversation({
     model,
     effort,
     projectPath,
+    activeProviderSelection,
   );
   const modelReady =
     modelReadiness?.scope === modelScope && modelReadiness.ready;
@@ -790,7 +801,20 @@ export function Conversation({
     submission.current = submitted;
     setSending(true);
     try {
-      submitted.accepted = await send(prompt, model, effort, permissionMode);
+      const effectiveSelection =
+        activeProviderSelection ?? resolvedProvider.selection;
+      const effectiveName =
+        session?.provider_name ?? resolvedProvider.name ?? null;
+      submitted.accepted = effectiveSelection
+        ? await send(
+            prompt,
+            model,
+            effort,
+            permissionMode,
+            effectiveSelection,
+            effectiveName,
+          )
+        : await send(prompt, model, effort, permissionMode);
       if (submitted.accepted) {
         if (!submitted.preserveDraft) {
           drafts.clear(draftKey, draft);
@@ -1833,6 +1857,7 @@ export function Conversation({
           projectId={projectId}
           projectPath={projectPath}
           sessionId={session?.id}
+          providerSelection={activeProviderSelection}
           connected={connected}
           hidden={settingsOpen}
           disabled={!projectName || !!session?.archived || queueEditing}
@@ -1895,6 +1920,15 @@ export function Conversation({
                 connected={connected}
                 settingsOpen={settingsOpen}
                 preserveUnavailableModel={!!session}
+                providerProtocols={agent?.provider_protocols}
+                providerLocked={!!session}
+                providerSelection={activeProviderSelection}
+                lockedProviderName={session?.provider_name ?? null}
+                onProviderSelectionChange={preferences.chooseProviderSelection}
+                onProviderSelectionFallback={
+                  preferences.replaceUnsupportedProviderSelection
+                }
+                onResolvedProviderChange={setResolvedProvider}
                 value={model}
                 onChange={preferences.chooseModel}
                 onProviderFallback={preferences.replaceUnsupportedModel}

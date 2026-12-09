@@ -1236,6 +1236,27 @@ fn resolve_request_provider_cache(
     }
 }
 
+fn validate_locked_session_provider(
+    session: &continue_protocol::Session,
+    config: &providers::LaunchConfig,
+) -> Result<()> {
+    match &session.provider_selection {
+        None => Ok(()),
+        Some(continue_protocol::ProviderSelection::Cli) => {
+            if config.provider.is_some() {
+                bail!("当前对话已锁定为沿用 Agent CLI 配置，运行过程中不能切换 Provider");
+            }
+            Ok(())
+        }
+        Some(continue_protocol::ProviderSelection::Provider { provider_id }) => {
+            match &config.provider {
+                Some(p) if &p.metadata.id == provider_id => Ok(()),
+                _ => bail!("当前对话已锁定 Provider，运行过程中不能切换其他 Provider"),
+            }
+        }
+    }
+}
+
 type HelloAnchorSlot = Mutex<Option<(tokio::time::Instant, std::time::SystemTime)>>;
 
 fn bridge_writer_adapter(
@@ -2800,6 +2821,7 @@ async fn dispatch_admitted(
             agent,
             project_id,
             provider,
+            ..
         } => {
             let binary = s.agent_binary(&agent).await?;
             let project = s.read_pool.read(move |d| d.project(&project_id)).await?;
@@ -2830,6 +2852,7 @@ async fn dispatch_admitted(
             agent,
             model,
             project_id,
+            ..
         } => {
             let project = match project_id {
                 Some(id) => Some(s.read_pool.read(move |d| d.project(&id)).await?),
@@ -3636,11 +3659,21 @@ async fn dispatch_admitted(
         Request::ProjectAgentSessions { project_id, after } => {
             runtime::project_agent_sessions(&s.database, &s.runs, &project_id, after.as_deref())?
         }
-        Request::CreateSession { project_id, agent } => {
+        Request::CreateSession {
+            project_id,
+            agent,
+            provider_selection,
+            provider_name,
+        } => {
             s.agent_binary(&agent).await?;
             Response::Session {
                 session: runtime::db_async(&s.database, move |d| {
-                    d.create_session(project_id, agent)
+                    d.create_session_with_provider(
+                        project_id,
+                        agent,
+                        provider_selection,
+                        provider_name,
+                    )
                 })
                 .await?,
             }
@@ -3667,6 +3700,7 @@ async fn dispatch_admitted(
                 .lock()
                 .map_err(|_| anyhow::anyhow!("Provider 配置锁异常"))?
                 .open_config(&session.agent, session.model.as_deref(), provider)?;
+            validate_locked_session_provider(&session, &config)?;
             config.effort = session.effort.filter(|level| {
                 (agents::has_native_models(&session.agent) && config.provider.is_none())
                     || agents::effort_levels(&session.agent, config.model.as_deref())
@@ -3924,6 +3958,27 @@ async fn dispatch_admitted(
                 let path = d.project(&session.project_id)?.path;
                 Ok((session, path))
             })?;
+            if let Err(error) = validate_locked_session_provider(&session, &launch_config) {
+                return Err(runtime::reject_send(
+                    &admission,
+                    &request_id,
+                    error.to_string(),
+                ));
+            }
+            if let Some(continue_protocol::ProviderSelection::Provider { provider_id }) =
+                &session.provider_selection
+                && let Some(p) = &launch_config.provider
+                && &p.metadata.id == provider_id
+                && session.provider_name.as_deref() != Some(p.metadata.name.as_str())
+            {
+                let updated_name = p.metadata.name.clone();
+                let sid = session.id.clone();
+                let _ = db(&s.database, |d| {
+                    let mut current = d.session(&sid)?;
+                    current.provider_name = Some(updated_name);
+                    d.save(&current)
+                });
+            }
             if send_start_deadline.is_some() && caller_liveness.is_disconnected() {
                 return Err(runtime::reject_send(
                     &admission,
@@ -4040,6 +4095,7 @@ async fn dispatch_admitted(
                         .lock()
                         .map_err(|_| anyhow::anyhow!("Provider 配置锁异常"))?
                         .turn_config(&session.agent, entry.model.as_deref(), provider)?;
+                    validate_locked_session_provider(&session, &config)?;
                     config.effort = entry.effort;
                     config.permission_mode = entry.permission_mode;
                     s.resolve_native_model(&session.agent, &path, &mut config)
@@ -4099,6 +4155,7 @@ async fn dispatch_admitted(
                                 entry.model.as_deref(),
                                 provider.clone(),
                             )?;
+                            validate_locked_session_provider(&session, &config)?;
                             config.effort = entry.effort;
                             config.permission_mode = entry.permission_mode;
                             configs.insert(entry.request_id, config);
@@ -7348,5 +7405,59 @@ mod skill_admission_tests {
         .await
         .unwrap();
         assert_eq!(*policy_1.lock().unwrap(), base);
+    }
+
+    #[test]
+    fn locked_session_provider_persists_inherits_to_side_chat_and_blocks_provider_switch() {
+        let state_dir = tempfile::tempdir().unwrap();
+        let proj_dir = tempfile::tempdir().unwrap();
+        let store = store::Store::open(&state_dir.path().join("state.sqlite3")).unwrap();
+        let proj = store.add_project(proj_dir.path()).unwrap();
+
+        let mut parent = store
+            .create_session_with_provider(
+                proj.id.clone(),
+                "claude".into(),
+                Some(continue_protocol::ProviderSelection::Provider {
+                    provider_id: "prov-1".into(),
+                }),
+                Some("Relay Gateway".into()),
+            )
+            .unwrap();
+        assert_eq!(
+            parent.provider_selection,
+            Some(continue_protocol::ProviderSelection::Provider {
+                provider_id: "prov-1".into(),
+            })
+        );
+        assert_eq!(parent.provider_name.as_deref(), Some("Relay Gateway"));
+
+        parent.native_id = Some("native-parent-1".into());
+        store.save(&parent).unwrap();
+        let side = store.open_side_chat(&parent.id, None).unwrap();
+        assert_eq!(side.provider_selection, parent.provider_selection);
+        assert_eq!(side.provider_name, parent.provider_name);
+
+        let cli_cfg = providers::LaunchConfig {
+            environment: Default::default(),
+            provider: None,
+            settings_dir: std::path::PathBuf::new(),
+            model: None,
+            traex_model: None,
+            effort: None,
+            permission_mode: None,
+        };
+        assert!(validate_locked_session_provider(&parent, &cli_cfg).is_err());
+
+        let cli_session = store
+            .create_session_with_provider(
+                proj.id,
+                "claude".into(),
+                Some(continue_protocol::ProviderSelection::Cli),
+                Some("ignored".into()),
+            )
+            .unwrap();
+        assert_eq!(cli_session.provider_name, None);
+        assert!(validate_locked_session_provider(&cli_session, &cli_cfg).is_ok());
     }
 }

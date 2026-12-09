@@ -5,13 +5,35 @@ import {
   useState,
   type Ref,
 } from "react";
-import { request, message } from "./api";
+import * as api from "./api";
 import { useModelConfigVersion } from "./modelConfigVersion";
 import { modelOptions } from "./modelOptions";
 import { modelSelectionScope } from "./modelSelectionScope";
-import { ModelSelector, type ModelSelectorHandle } from "./ModelSelector";
-import type { Effort, Response } from "./protocol";
+import {
+  ModelSelector,
+  type ModelSelectorHandle,
+  type ProviderMenuOption,
+} from "./ModelSelector";
+import type {
+  Effort,
+  ProviderProtocol,
+  ProviderSelection,
+  Response,
+} from "./protocol";
 import { useStatusIssues } from "./statusNotices";
+
+const { request, message } = api;
+
+function getAgentProvidersFn():
+  ((hostId: string) => Promise<Response>) | undefined {
+  try {
+    return typeof api.agentProviders === "function"
+      ? api.agentProviders
+      : undefined;
+  } catch {
+    return undefined;
+  }
+}
 
 export interface ModelPickerHandle {
   /** Null means opened; an error preserves the command draft. */
@@ -22,27 +44,49 @@ export interface ModelPickerHandle {
 }
 
 type Catalog = Extract<Response, { kind: "models" }>;
+type ProvidersCatalog = Extract<Response, { kind: "providers" }>;
 type SettledModelEntry = {
   conversationKey: string;
   hostId: string;
+  projectId: string;
   agent: string;
   model: string;
 };
+
+const CLI_PROVIDER_LABEL = "沿用 Agent CLI 配置";
 const effortContextChanged = "模型设置已变化，请重新打开思考强度菜单。";
 const MAX_SETTLED_SCOPES = 64;
+
+function sameProviderSelection(
+  a: ProviderSelection | null | undefined,
+  b: ProviderSelection | null | undefined,
+): boolean {
+  if (!a && !b) return true;
+  if (!a || !b || a.mode !== b.mode) return false;
+  if (a.mode === "cli" && b.mode === "cli") return true;
+  return (
+    a.mode === "provider" &&
+    b.mode === "provider" &&
+    a.provider_id === b.provider_id
+  );
+}
 
 function updateSettledModels(
   current: Record<string, SettledModelEntry>,
   scope: string,
   conversationKey: string,
   hostId: string,
+  projectId: string,
   agent: string,
   model: string | null,
-  clearHostAgent = false,
+  clearProjectScope = false,
 ): Record<string, SettledModelEntry> {
   const shouldDrop = ([key, entry]: [string, SettledModelEntry]) =>
     key === scope ||
-    (clearHostAgent && entry.hostId === hostId && entry.agent === agent);
+    (clearProjectScope &&
+      entry.hostId === hostId &&
+      entry.agent === agent &&
+      (!projectId || entry.projectId === projectId));
   if (!model) {
     if (!Object.entries(current).some(shouldDrop)) return current;
     return Object.fromEntries(
@@ -51,7 +95,7 @@ function updateSettledModels(
   }
   const existing = current[scope];
   if (
-    !clearHostAgent &&
+    !clearProjectScope &&
     existing &&
     existing.model === model &&
     existing.conversationKey === conversationKey
@@ -65,7 +109,7 @@ function updateSettledModels(
       : entries;
   return Object.fromEntries([
     ...trimmed,
-    [scope, { conversationKey, hostId, agent, model }],
+    [scope, { conversationKey, hostId, projectId, agent, model }],
   ]);
 }
 
@@ -92,6 +136,13 @@ export function ModelPicker({
   connected,
   settingsOpen,
   preserveUnavailableModel = false,
+  providerProtocols,
+  providerLocked,
+  providerSelection,
+  lockedProviderName,
+  onProviderSelectionChange,
+  onProviderSelectionFallback,
+  onResolvedProviderChange,
   value,
   onChange,
   onProviderFallback,
@@ -110,6 +161,16 @@ export function ModelPicker({
   connected: boolean;
   settingsOpen: boolean;
   preserveUnavailableModel?: boolean;
+  providerProtocols?: readonly ProviderProtocol[];
+  providerLocked?: boolean;
+  providerSelection?: ProviderSelection | null;
+  lockedProviderName?: string | null;
+  onProviderSelectionChange?: (selection: ProviderSelection | null) => void;
+  onProviderSelectionFallback?: (selection: ProviderSelection | null) => void;
+  onResolvedProviderChange?: (resolved: {
+    selection: ProviderSelection | null;
+    name: string | null;
+  }) => void;
   value: string | null;
   onChange: (model: string | null) => void;
   onProviderFallback?: (model: string | null) => void;
@@ -123,10 +184,17 @@ export function ModelPicker({
   const selector = useRef<ModelSelectorHandle>(null);
   const configVersion = useModelConfigVersion(hostId, agent);
   const normalizedConversationKey = conversationKey ?? "";
-  const scope = JSON.stringify(
+  const normalizedProjectId = projectId ?? "";
+  const isProviderLocked = providerLocked ?? preserveUnavailableModel;
+  const activeProviderSelection = providerSelection ?? null;
+  const baseScopeItems =
     projectPath === undefined
       ? [hostId, projectId, agent]
-      : [hostId, projectId, projectPath, agent],
+      : [hostId, projectId, projectPath, agent];
+  const scope = JSON.stringify(
+    activeProviderSelection
+      ? [...baseScopeItems, activeProviderSelection]
+      : baseScopeItems,
   );
   const conversationScope = JSON.stringify([scope, normalizedConversationKey]);
   const latestScope = useRef({
@@ -134,6 +202,7 @@ export function ModelPicker({
     conversationKey: normalizedConversationKey,
     preserveUnavailableModel,
     hostId,
+    projectId: normalizedProjectId,
     agent,
   });
   latestScope.current = {
@@ -141,14 +210,22 @@ export function ModelPicker({
     conversationKey: normalizedConversationKey,
     preserveUnavailableModel,
     hostId,
+    projectId: normalizedProjectId,
     agent,
   };
+
   const [loaded, setCatalog] = useState<{
     scope: string;
     configVersion: number;
     model: string | null;
     catalog: Catalog;
   }>();
+  const [providersState, setProvidersState] = useState<{
+    hostId: string;
+    configVersion: number;
+    catalog: ProvidersCatalog;
+  }>();
+  const lastResolvedSelectionRef = useRef<ProviderSelection | null>(null);
   const [settledModels, setSettledModels] = useState<
     Record<string, SettledModelEntry>
   >({});
@@ -156,6 +233,7 @@ export function ModelPicker({
     preserveUnavailableModel,
     conversationKey: normalizedConversationKey,
   });
+
   if (
     draftTracking.preserveUnavailableModel !== preserveUnavailableModel ||
     draftTracking.conversationKey !== normalizedConversationKey
@@ -176,8 +254,86 @@ export function ModelPicker({
           normalizedConversationKey,
         ),
       );
+      if (
+        loaded &&
+        loaded.configVersion === configVersion &&
+        loaded.scope !== scope &&
+        sameProviderSelection(
+          lastResolvedSelectionRef.current,
+          activeProviderSelection,
+        )
+      ) {
+        setCatalog({ ...loaded, scope });
+      }
     }
   }
+
+  // Load compatible App Providers for New Chat Provider switching & Default Provider resolution
+  const supportsAppProviders = Boolean(providerProtocols?.length);
+  useEffect(() => {
+    const fetchAgentProviders =
+      !isProviderLocked && supportsAppProviders
+        ? getAgentProvidersFn()
+        : undefined;
+    if (!fetchAgentProviders || !connected || settingsOpen) {
+      return;
+    }
+    let disposed = false;
+    void fetchAgentProviders(hostId)
+      .then((res) => {
+        if (!disposed && res.kind === "providers") {
+          setProvidersState({ hostId, configVersion, catalog: res });
+        }
+      })
+      .catch(() => {
+        /* Provider catalog errors surface through models RPC or Settings. */
+      });
+    return () => {
+      disposed = true;
+    };
+  }, [
+    hostId,
+    configVersion,
+    isProviderLocked,
+    supportsAppProviders,
+    connected,
+    settingsOpen,
+  ]);
+
+  const currentProvidersCatalog =
+    providersState?.hostId === hostId &&
+    providersState.configVersion === configVersion
+      ? providersState.catalog
+      : undefined;
+
+  const compatibleProviders =
+    currentProvidersCatalog && providerProtocols?.length
+      ? currentProvidersCatalog.providers.filter((p) =>
+          providerProtocols.includes(p.protocol),
+        )
+      : [];
+
+  // If a remembered per-project Provider was deleted or is incompatible with this Agent,
+  // fall back transiently to Environment Default Provider / CLI without erasing storage.
+  const staleRememberedProvider = Boolean(
+    !isProviderLocked &&
+    currentProvidersCatalog &&
+    activeProviderSelection?.mode === "provider" &&
+    !compatibleProviders.some(
+      (p) => p.id === activeProviderSelection.provider_id,
+    ),
+  );
+
+  useEffect(() => {
+    if (staleRememberedProvider) {
+      (onProviderSelectionFallback ?? onProviderSelectionChange)?.(null);
+    }
+  }, [
+    staleRememberedProvider,
+    onProviderSelectionFallback,
+    onProviderSelectionChange,
+  ]);
+
   const settled = Boolean(
     value && settledModels[conversationScope]?.model === value,
   );
@@ -202,6 +358,7 @@ export function ModelPicker({
     isCurrent?: () => boolean;
     resolve: (error: string | null) => void;
   } | null>(null);
+
   useEffect(
     () => () => {
       effortCommand.current?.resolve("思考强度菜单已关闭，请重试。");
@@ -209,6 +366,7 @@ export function ModelPicker({
     },
     [],
   );
+
   useStatusIssues([
     {
       id: `models:${hostId}:${projectId}:${agent}`,
@@ -218,8 +376,9 @@ export function ModelPicker({
       action: { label: "重新加载模型", run: () => setRetry((v) => v + 1) },
     },
   ]);
+
   useEffect(() => {
-    if (!connected || settingsOpen) return;
+    if (!connected || settingsOpen || staleRememberedProvider) return;
     let disposed = false;
     setError("");
     setLoading(true);
@@ -228,6 +387,9 @@ export function ModelPicker({
       agent,
       model: value,
       project_id: projectId ?? null,
+      ...(activeProviderSelection
+        ? { provider_selection: activeProviderSelection }
+        : {}),
     })
       .then((result) => {
         if (result.kind !== "models") throw new Error("无法加载模型列表");
@@ -245,6 +407,7 @@ export function ModelPicker({
                 activeScope.conversationScope,
                 activeScope.conversationKey,
                 activeScope.hostId,
+                activeScope.projectId,
                 activeScope.agent,
                 value,
               ),
@@ -269,12 +432,15 @@ export function ModelPicker({
     projectId,
     projectPath,
     agent,
+    scope,
     configVersion,
     connected,
     settingsOpen,
+    staleRememberedProvider,
     retry,
     value,
   ]);
+
   const usableCatalog =
     !loading && !settingsOpen && connected && (error || matchesSelectedModel)
       ? catalog
@@ -282,6 +448,7 @@ export function ModelPicker({
   // Cached choices can be submitted after a failed refresh. Leave automatic
   // model and effort changes to a successful refresh.
   const freshCatalog = error ? undefined : usableCatalog;
+
   useEffect(() => {
     if (
       !preserveUnavailableModel &&
@@ -294,6 +461,7 @@ export function ModelPicker({
           conversationScope,
           normalizedConversationKey,
           hostId,
+          normalizedProjectId,
           agent,
           value,
         ),
@@ -304,14 +472,17 @@ export function ModelPicker({
     conversationScope,
     normalizedConversationKey,
     hostId,
+    normalizedProjectId,
     agent,
     value,
     freshCatalog,
   ]);
+
   useEffect(() => {
     if (freshCatalog && effort && !freshCatalog.effort_levels.includes(effort))
       onEffortInvalid?.();
   }, [freshCatalog, effort, onEffortInvalid]);
+
   const providerFallback =
     freshCatalog?.provider != null &&
     (!value ||
@@ -322,6 +493,7 @@ export function ModelPicker({
         ? freshCatalog.default_model
         : (freshCatalog.models[0] ?? null)
       : undefined;
+
   useEffect(() => {
     if (providerFallback !== undefined && providerFallback !== value) {
       if (providerFallback && !preserveUnavailableModel) {
@@ -331,6 +503,7 @@ export function ModelPicker({
             conversationScope,
             normalizedConversationKey,
             hostId,
+            normalizedProjectId,
             agent,
             providerFallback,
           ),
@@ -345,10 +518,80 @@ export function ModelPicker({
     conversationScope,
     normalizedConversationKey,
     hostId,
+    normalizedProjectId,
     agent,
     onProviderFallback,
     onChange,
   ]);
+
+  // Resolve effective Provider selection + display name for New Chat lock & header display
+  const defaultBoundProvider = (() => {
+    if (!currentProvidersCatalog || !supportsAppProviders) return undefined;
+    const boundId = currentProvidersCatalog.bindings.find(
+      (b) => b.agent === agent,
+    )?.provider_id;
+    return boundId
+      ? compatibleProviders.find((p) => p.id === boundId)
+      : undefined;
+  })();
+
+  const resolvedProvider: {
+    selection: ProviderSelection | null;
+    name: string | null;
+  } = (() => {
+    if (isProviderLocked) {
+      const name =
+        lockedProviderName ??
+        catalog?.provider ??
+        (activeProviderSelection?.mode === "cli" ? CLI_PROVIDER_LABEL : null);
+      return { selection: activeProviderSelection, name };
+    }
+    if (activeProviderSelection?.mode === "cli") {
+      return { selection: { mode: "cli" }, name: CLI_PROVIDER_LABEL };
+    }
+    if (activeProviderSelection?.mode === "provider") {
+      const matched = compatibleProviders.find(
+        (p) => p.id === activeProviderSelection.provider_id,
+      );
+      return {
+        selection: activeProviderSelection,
+        name: matched?.name ?? catalog?.provider ?? null,
+      };
+    }
+    if (defaultBoundProvider) {
+      return {
+        selection: {
+          mode: "provider",
+          provider_id: defaultBoundProvider.id,
+        },
+        name: defaultBoundProvider.name,
+      };
+    }
+    if (providerProtocols !== undefined) {
+      return {
+        selection: { mode: "cli" },
+        name: catalog?.provider ?? CLI_PROVIDER_LABEL,
+      };
+    }
+    return {
+      selection: null,
+      name: catalog?.provider ?? null,
+    };
+  })();
+
+  lastResolvedSelectionRef.current = resolvedProvider.selection;
+
+  useEffect(() => {
+    onResolvedProviderChange?.(resolvedProvider);
+  }, [
+    resolvedProvider.selection?.mode,
+    resolvedProvider.selection?.mode === "provider"
+      ? resolvedProvider.selection.provider_id
+      : "",
+    resolvedProvider.name,
+    onResolvedProviderChange,
+  ]);
+
   const readyScope = modelSelectionScope(
     hostId,
     projectId,
@@ -356,17 +599,21 @@ export function ModelPicker({
     value,
     effort,
     projectPath,
+    activeProviderSelection,
   );
   const ready =
+    !staleRememberedProvider &&
     !!usableCatalog &&
     providerFallback === undefined &&
     (!value || usableCatalog.models.includes(value)) &&
     (!effort || effortLevels?.includes(effort) === true);
   const canResetEffort =
     !!usableCatalog && !!error && !!effort && !effortLevels?.includes(effort);
+
   useEffect(() => {
     onReadyChange?.({ scope: readyScope, ready });
   }, [readyScope, ready, onReadyChange]);
+
   useImperativeHandle(
     ref,
     () => ({
@@ -397,6 +644,7 @@ export function ModelPicker({
     }),
     [disabled, connected, settingsOpen, scope, value, retry],
   );
+
   useEffect(() => {
     const pending = effortCommand.current;
     if (!pending) return;
@@ -440,11 +688,13 @@ export function ModelPicker({
     canResetEffort,
     error,
   ]);
+
   const options = modelOptions(
     catalog?.models ?? [],
     catalog?.model_labels,
-    agent === "claude",
+    agent === "claude" || catalog?.provider != null,
   ).filter((option) => catalog?.provider == null || option.value !== "");
+
   const groupedOptions = options
     .filter(
       (option) =>
@@ -466,18 +716,48 @@ export function ModelPicker({
           : undefined,
       })),
     }));
+
   if (
     value &&
     catalog &&
     providerFallback === undefined &&
     !catalog.models.includes(value)
-  )
+  ) {
     groupedOptions.push({
       value,
       label: `${value} (unavailable)`,
       contextWindow: undefined,
       variants: undefined,
     });
+  }
+
+  const hasProviderContext =
+    providerProtocols !== undefined ||
+    isProviderLocked ||
+    Boolean(lockedProviderName) ||
+    Boolean(activeProviderSelection) ||
+    Boolean(catalog?.provider);
+
+  const headerProviderLabel = hasProviderContext
+    ? (resolvedProvider.name ??
+      catalog?.provider ??
+      lockedProviderName ??
+      CLI_PROVIDER_LABEL)
+    : "Model";
+
+  const providerMenuOptions: ProviderMenuOption[] | undefined =
+    !isProviderLocked && supportsAppProviders && currentProvidersCatalog
+      ? [
+          { value: "cli", label: CLI_PROVIDER_LABEL },
+          ...compatibleProviders.map((p) => ({ value: p.id, label: p.name })),
+        ]
+      : undefined;
+
+  const activeProviderMenuValue =
+    resolvedProvider.selection?.mode === "provider"
+      ? resolvedProvider.selection.provider_id
+      : "cli";
+
   return (
     <div className="model-picker">
       <ModelSelector
@@ -492,6 +772,7 @@ export function ModelPicker({
               conversationScope,
               normalizedConversationKey,
               hostId,
+              normalizedProjectId,
               agent,
               next,
               true,
@@ -503,6 +784,22 @@ export function ModelPicker({
         levels={effortLevels ?? []}
         canResetEffort={canResetEffort}
         onEffortChange={onEffortChange}
+        providerLabel={headerProviderLabel}
+        providerValue={activeProviderMenuValue}
+        providerOptions={providerMenuOptions}
+        allowProviderSwitch={
+          !isProviderLocked &&
+          supportsAppProviders &&
+          Boolean(providerMenuOptions && providerMenuOptions.length > 1)
+        }
+        onProviderChange={(nextId) => {
+          if (isProviderLocked || !onProviderSelectionChange) return;
+          const nextSelection: ProviderSelection =
+            nextId === "cli"
+              ? { mode: "cli" }
+              : { mode: "provider", provider_id: nextId };
+          onProviderSelectionChange(nextSelection);
+        }}
         onOpen={() => {
           if (loading) return;
           setLoading(true);

@@ -1595,6 +1595,25 @@ where
     )
 }
 
+/// Known session execution metadata cached by the native host bridge so session-scoped
+/// requests resolve the session's locked Provider selection without an extra round-trip.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionLaunchTarget {
+    pub agent: String,
+    pub provider_selection: Option<continue_protocol::ProviderSelection>,
+    pub provider_name: Option<String>,
+}
+
+impl SessionLaunchTarget {
+    pub fn from_session(session: &continue_protocol::Session) -> Self {
+        Self {
+            agent: session.agent.clone(),
+            provider_selection: session.provider_selection.clone(),
+            provider_name: session.provider_name.clone(),
+        }
+    }
+}
+
 /// Variant of `request_with_app_agent_config` that skips the synchronous `Request::Session`
 /// lookup round-trip when the caller already cached `(host_id, session_id) -> agent`.
 pub async fn request_with_known_agent_config<F, Fut>(
@@ -1607,9 +1626,45 @@ where
     F: FnOnce(String) -> Fut,
     Fut: std::future::Future<Output = Result<continue_protocol::TurnProvider>>,
 {
-    let mut learned_session_agent = None;
-    let agent = match &request {
-        Request::Models { agent, .. } | Request::AgentCommands { agent, .. } => agent.clone(),
+    let known = known_agent.map(|agent| SessionLaunchTarget {
+        agent,
+        provider_selection: None,
+        provider_name: None,
+    });
+    let (resp, learned) =
+        request_with_known_session_config(target, known, request, |info| resolve(info.agent))
+            .await?;
+    Ok((resp, learned.map(|(sid, info)| (sid, info.agent))))
+}
+
+/// Resolve Provider + custom `AgentEnvironment` honoring any explicit pre-session
+/// `provider_selection` or durable session-locked `provider_selection`.
+pub async fn request_with_known_session_config<F, Fut>(
+    target: &tokio::sync::Mutex<Client>,
+    known_session: Option<SessionLaunchTarget>,
+    request: Request,
+    resolve: F,
+) -> Result<(Response, Option<(String, SessionLaunchTarget)>)>
+where
+    F: FnOnce(SessionLaunchTarget) -> Fut,
+    Fut: std::future::Future<Output = Result<continue_protocol::TurnProvider>>,
+{
+    let mut learned_session = None;
+    let launch_target = match &request {
+        Request::Models {
+            agent,
+            provider_selection,
+            ..
+        }
+        | Request::AgentCommands {
+            agent,
+            provider_selection,
+            ..
+        } => SessionLaunchTarget {
+            agent: agent.clone(),
+            provider_selection: provider_selection.clone(),
+            provider_name: None,
+        },
         Request::Send { session_id, .. }
         | Request::SendQueued { session_id, .. }
         | Request::DispatchQueuedMessage { session_id, .. }
@@ -1618,7 +1673,7 @@ where
         | Request::SkillInfo { session_id, .. }
         | Request::RenameSession { session_id, .. }
         | Request::SubagentHistory { session_id, .. } => {
-            if let Some(cached) = known_agent {
+            if let Some(cached) = known_session {
                 cached
             } else {
                 match target
@@ -1630,8 +1685,9 @@ where
                     .await?
                 {
                     Response::Session { session } => {
-                        learned_session_agent = Some((session.id, session.agent.clone()));
-                        session.agent
+                        let target_info = SessionLaunchTarget::from_session(&session);
+                        learned_session = Some((session.id, target_info.clone()));
+                        target_info
                     }
                     Response::Error { message, .. } => bail!("{message}"),
                     _ => bail!("会话响应格式不匹配"),
@@ -1640,9 +1696,9 @@ where
         }
         _ => bail!("此请求不接受本轮 Provider 配置"),
     };
-    let config = resolve(agent).await?;
+    let config = resolve(launch_target).await?;
     let response = request_with_launch_config(target, request, config).await?;
-    Ok((response, learned_session_agent))
+    Ok((response, learned_session))
 }
 
 async fn request_with_snapshot(
@@ -1720,6 +1776,7 @@ async fn request_with_launch_config(
         } => Request::AgentCommands {
             agent,
             project_id,
+            provider_selection: None,
             provider: Some(wire_config),
         },
         Request::SkillInfo {
@@ -1734,6 +1791,7 @@ async fn request_with_launch_config(
             agent,
             model,
             project_id,
+            ..
         } => {
             let (provider, environment) = match config {
                 continue_protocol::TurnProvider::Cli

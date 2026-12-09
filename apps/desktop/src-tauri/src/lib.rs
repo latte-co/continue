@@ -40,7 +40,7 @@ pub struct Connections {
     pub owned_instances: Mutex<HashMap<(String, continue_protocol::lifecycle::Resource), String>>,
     passwords: Mutex<HashMap<String, CachedPassword>>,
     turns: Mutex<HashMap<(String, String), String>>,
-    session_agents: Mutex<HashMap<(String, String), String>>,
+    session_agents: Mutex<HashMap<(String, String), continue_client::SessionLaunchTarget>>,
     terminals: Mutex<HashSet<(String, String)>>,
     admission: RwLock<()>,
     agent_admission: Mutex<HashMap<String, Arc<Mutex<()>>>>,
@@ -345,19 +345,24 @@ async fn connect_host(
                 break;
             }
             let target = host.id.clone();
-            let known_agent = state.session_agents.lock().await.get(&key).cloned();
+            let known_session = state.session_agents.lock().await.get(&key).cloned();
             // Open is idempotent and contains no prompt. A surviving daemon keeps
             // the exact process; a restarted daemon resumes the persisted native ID.
-            if let Ok((_, Some((sid, agent)))) = continue_client::request_with_known_agent_config(
+            if let Ok((_, Some((sid, info)))) = continue_client::request_with_known_session_config(
                 &client,
-                known_agent,
+                known_session,
                 Request::OpenAgentSession {
                     session_id: key.1,
                     provider: None,
                 },
-                |agent| async {
+                |info| async {
                     providers::with_readonly_store(app.clone(), move |store| {
-                        store.launch_for_host(&target, &agent)
+                        store.launch_for_host_selection(
+                            &target,
+                            &info.agent,
+                            info.provider_selection.as_ref(),
+                            info.provider_name.as_deref(),
+                        )
                     })
                     .await
                     .map_err(anyhow::Error::msg)
@@ -369,7 +374,7 @@ async fn connect_host(
                     .session_agents
                     .lock()
                     .await
-                    .insert((host.id.clone(), sid), agent);
+                    .insert((host.id.clone(), sid), info);
             }
         }
     });
@@ -663,11 +668,16 @@ fn peer_handler_for_host(
                 host_id: "local".into(),
                 host_name: local_name,
                 client: local_lane,
-                launch_config: Some(Arc::new(move |agent| {
+                launch_config: Some(Arc::new(move |info| {
                     let app = app_local.clone();
                     Box::pin(async move {
                         providers::with_readonly_store(app, move |store| {
-                            store.launch_for_host("local", &agent)
+                            store.launch_for_host_selection(
+                                "local",
+                                &info.agent,
+                                info.provider_selection.as_ref(),
+                                info.provider_name.as_deref(),
+                            )
                         })
                         .await
                     })
@@ -753,12 +763,17 @@ fn peer_handler_for_host(
                     host_id,
                     host_name: effective_name,
                     client: lane,
-                    launch_config: Some(Arc::new(move |agent| {
+                    launch_config: Some(Arc::new(move |info| {
                         let app = app_remote.clone();
                         let provider_host = provider_host.clone();
                         Box::pin(async move {
                             providers::with_readonly_store(app, move |store| {
-                                store.launch_for_host(&provider_host, &agent)
+                                store.launch_for_host_selection(
+                                    &provider_host,
+                                    &info.agent,
+                                    info.provider_selection.as_ref(),
+                                    info.provider_name.as_deref(),
+                                )
                             })
                             .await
                         })
@@ -801,14 +816,14 @@ async fn remember_server_event_agents(
             for entry in upserts {
                 cache.insert(
                     (host_id.to_owned(), entry.session.id.clone()),
-                    entry.session.agent.clone(),
+                    continue_client::SessionLaunchTarget::from_session(&entry.session),
                 );
             }
         }
         continue_protocol::ServerEvent::SessionEvents { session, .. } => {
             state.session_agents.lock().await.insert(
                 (host_id.to_owned(), session.id.clone()),
-                session.agent.clone(),
+                continue_client::SessionLaunchTarget::from_session(session),
             );
         }
         continue_protocol::ServerEvent::SessionResyncRequired { .. } => {}
@@ -1180,7 +1195,7 @@ async fn remember_session_agents(state: &Connections, host_id: &str, response: &
         | Response::History { session, .. } => {
             cache.insert(
                 (host_id.to_owned(), session.id.clone()),
-                session.agent.clone(),
+                continue_client::SessionLaunchTarget::from_session(session),
             );
         }
         Response::Sessions { sessions }
@@ -1189,7 +1204,7 @@ async fn remember_session_agents(state: &Connections, host_id: &str, response: &
             for session in sessions {
                 cache.insert(
                     (host_id.to_owned(), session.id.clone()),
-                    session.agent.clone(),
+                    continue_client::SessionLaunchTarget::from_session(session),
                 );
             }
         }
@@ -1197,7 +1212,7 @@ async fn remember_session_agents(state: &Connections, host_id: &str, response: &
             for entry in sessions {
                 cache.insert(
                     (host_id.to_owned(), entry.session.id.clone()),
-                    entry.session.agent.clone(),
+                    continue_client::SessionLaunchTarget::from_session(&entry.session),
                 );
             }
         }
@@ -1205,7 +1220,7 @@ async fn remember_session_agents(state: &Connections, host_id: &str, response: &
             for entry in upserts {
                 cache.insert(
                     (host_id.to_owned(), entry.session.id.clone()),
-                    entry.session.agent.clone(),
+                    continue_client::SessionLaunchTarget::from_session(&entry.session),
                 );
             }
         }
@@ -1459,7 +1474,7 @@ async fn host_request(
             | Request::SubagentHistory { .. }
             | Request::RenameSession { .. }
     ) {
-        let known_agent = match &request {
+        let known_session = match &request {
             Request::Send { session_id, .. }
             | Request::SendQueued { session_id, .. }
             | Request::DispatchQueuedMessage { session_id, .. }
@@ -1476,13 +1491,18 @@ async fn host_request(
             _ => None,
         };
         let provider_host = host_id.clone();
-        let outcome = continue_client::request_with_known_agent_config(
+        let outcome = continue_client::request_with_known_session_config(
             &client,
-            known_agent,
+            known_session,
             request,
-            |agent| async move {
+            |info| async move {
                 providers::with_readonly_store(app, move |store| {
-                    store.launch_for_host(&provider_host, &agent)
+                    store.launch_for_host_selection(
+                        &provider_host,
+                        &info.agent,
+                        info.provider_selection.as_ref(),
+                        info.provider_name.as_deref(),
+                    )
                 })
                 .await
                 .map_err(anyhow::Error::msg)
@@ -1491,12 +1511,12 @@ async fn host_request(
         .await;
         match outcome {
             Ok((resp, learned)) => {
-                if let Some((sid, agent)) = learned {
+                if let Some((sid, info)) = learned {
                     state
                         .session_agents
                         .lock()
                         .await
-                        .insert((host_id.clone(), sid), agent);
+                        .insert((host_id.clone(), sid), info);
                 }
                 Ok(resp)
             }

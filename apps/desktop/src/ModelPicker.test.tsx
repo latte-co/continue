@@ -10,9 +10,14 @@ import { ModelPicker } from "./ModelPicker";
 import type { Response } from "./protocol";
 const mocks = vi.hoisted(() => ({
   request: vi.fn(),
+  agentProviders: vi.fn(),
   selector: vi.fn((_props: unknown) => null),
 }));
-vi.mock("./api", () => ({ request: mocks.request, message: String }));
+vi.mock("./api", () => ({
+  request: mocks.request,
+  agentProviders: mocks.agentProviders,
+  message: String,
+}));
 vi.mock("./ModelSelector", () => ({ ModelSelector: mocks.selector }));
 afterEach(() => {
   cleanup();
@@ -1343,7 +1348,7 @@ it("clears settled draft models after transitioning to a session without refetch
     expect.objectContaining({ ready: false }),
   );
 
-  // 5. On P2, user manually switches to "model-c" then "model-a"; returning to P1 treats "model-a" as a fresh cross-project choice and falls back to "model-b".
+  // 5. On P2, user manually switches to "model-c" then "model-a"; per-project preferences isolate P2 from P1's held unavailable "model-a" until P1 itself changes or opens a new draft.
   view.rerender(<Harness projectId="p2" conversationKey="new-task" />);
   await act(async () => {});
   await act(async () => {
@@ -1353,21 +1358,222 @@ it("clears settled draft models after transitioning to a session without refetch
     lastCall.onChange("model-c");
   });
   await act(async () => {});
+  expect(ready).toHaveBeenLastCalledWith(
+    expect.objectContaining({ ready: true }),
+  );
+  view.rerender(<Harness projectId="p1" conversationKey="new-task" />);
+  await act(async () => {});
+  expect(mocks.selector).toHaveBeenLastCalledWith(
+    expect.objectContaining({
+      value: "model-a",
+      options: expect.arrayContaining([
+        expect.objectContaining({
+          value: "model-a",
+          label: "model-a (unavailable)",
+        }),
+      ]),
+    }),
+    undefined,
+  );
+  expect(ready).toHaveBeenLastCalledWith(
+    expect.objectContaining({ ready: false }),
+  );
+  // Explicitly switching P1 to "model-b" saves P1's choice and unblocks P1 while leaving P2 on "model-c".
   await act(async () => {
     const lastCall = mocks.selector.mock.calls.at(-1)?.[0] as {
       onChange: (value: string) => void;
     };
-    lastCall.onChange("model-a");
+    lastCall.onChange("model-b");
   });
   await act(async () => {});
-  view.rerender(<Harness projectId="p1" conversationKey="new-task" />);
-  await act(async () => {});
-  await act(async () => {});
-  expect(mocks.selector).toHaveBeenLastCalledWith(
-    expect.objectContaining({ value: "model-b" }),
-    undefined,
-  );
   expect(ready).toHaveBeenLastCalledWith(
     expect.objectContaining({ ready: true }),
   );
+  view.rerender(<Harness projectId="p2" conversationKey="new-task" />);
+  await act(async () => {});
+  expect(mocks.selector).toHaveBeenLastCalledWith(
+    expect.objectContaining({ value: "model-c" }),
+    undefined,
+  );
+});
+
+it("resolves Environment Default Provider, switches compatible Providers in New Chat, and locks Provider once a Session exists", async () => {
+  mocks.agentProviders.mockResolvedValue({
+    kind: "providers",
+    providers: [
+      {
+        id: "p-relay",
+        name: "Relay Gateway",
+        protocol: "anthropic_messages",
+        base_url: "https://relay.example.com",
+        auth: "auth_token",
+        model: "relay/opus",
+        models: [],
+        has_secret: true,
+      },
+      {
+        id: "p-anthropic",
+        name: "Anthropic Official",
+        protocol: "anthropic_messages",
+        base_url: "https://api.anthropic.com",
+        auth: "api_key",
+        model: "claude-opus-4-6",
+        models: [],
+        has_secret: true,
+      },
+      {
+        id: "p-openai",
+        name: "OpenAI Responses",
+        protocol: "responses",
+        base_url: "https://api.openai.com/v1",
+        auth: "auth_token",
+        model: "gpt-5",
+        models: [],
+        has_secret: true,
+      },
+    ],
+    bindings: [{ agent: "claude", provider_id: "p-relay", target: null }],
+  });
+  mocks.request.mockImplementation(
+    async (
+      _host: string,
+      req: { provider_selection?: { mode: string; provider_id?: string } },
+    ) => {
+      if (
+        req.provider_selection?.mode === "provider" &&
+        req.provider_selection.provider_id === "p-anthropic"
+      ) {
+        return {
+          kind: "models",
+          models: ["claude-opus-4-6"],
+          provider: "Anthropic Official",
+          default_model: "claude-opus-4-6",
+          effort_levels: ["high"],
+          model_labels: { "claude-opus-4-6": "claude-opus" },
+        };
+      }
+      return {
+        kind: "models",
+        models: ["relay/opus"],
+        provider: "Relay Gateway",
+        default_model: "relay/opus",
+        effort_levels: ["high"],
+        model_labels: {},
+      };
+    },
+  );
+
+  const onProviderSelectionChange = vi.fn();
+  const onResolvedProviderChange = vi.fn();
+  const onChange = vi.fn();
+  const view = render(
+    <ModelPicker
+      hostId="devbox"
+      projectId="proj-1"
+      agent="claude"
+      conversationKey="new-task"
+      connected
+      settingsOpen={false}
+      preserveUnavailableModel={false}
+      providerProtocols={["anthropic_messages"]}
+      providerLocked={false}
+      providerSelection={null}
+      onProviderSelectionChange={onProviderSelectionChange}
+      onResolvedProviderChange={onResolvedProviderChange}
+      value={null}
+      onChange={onChange}
+      effort={null}
+      onEffortChange={vi.fn()}
+      disabled={false}
+    />,
+  );
+  await act(async () => {});
+  await act(async () => {});
+
+  // Filters out incompatible `responses` provider and resolves Default Provider `p-relay`
+  expect(onResolvedProviderChange).toHaveBeenLastCalledWith({
+    selection: { mode: "provider", provider_id: "p-relay" },
+    name: "Relay Gateway",
+  });
+  const draftProps = mocks.selector.mock.calls.at(-1)?.[0] as {
+    allowProviderSwitch: boolean;
+    providerLabel: string;
+    providerOptions: { value: string; label: string }[];
+    onProviderChange: (id: string) => void;
+  };
+  expect(draftProps.allowProviderSwitch).toBe(true);
+  expect(draftProps.providerLabel).toBe("Relay Gateway");
+  expect(draftProps.providerOptions).toEqual([
+    { value: "cli", label: "沿用 Agent CLI 配置" },
+    { value: "p-relay", label: "Relay Gateway" },
+    { value: "p-anthropic", label: "Anthropic Official" },
+  ]);
+
+  // Switch Provider in New Chat -> emits `{ mode: "provider", provider_id: "p-anthropic" }`
+  act(() => draftProps.onProviderChange("p-anthropic"));
+  expect(onProviderSelectionChange).toHaveBeenCalledWith({
+    mode: "provider",
+    provider_id: "p-anthropic",
+  });
+
+  view.rerender(
+    <ModelPicker
+      hostId="devbox"
+      projectId="proj-1"
+      agent="claude"
+      conversationKey="new-task"
+      connected
+      settingsOpen={false}
+      preserveUnavailableModel={false}
+      providerProtocols={["anthropic_messages"]}
+      providerLocked={false}
+      providerSelection={{ mode: "provider", provider_id: "p-anthropic" }}
+      onProviderSelectionChange={onProviderSelectionChange}
+      onResolvedProviderChange={onResolvedProviderChange}
+      value={null}
+      onChange={onChange}
+      effort={null}
+      onEffortChange={vi.fn()}
+      disabled={false}
+    />,
+  );
+  await act(async () => {});
+  expect(mocks.request).toHaveBeenCalledWith("devbox", {
+    method: "models",
+    agent: "claude",
+    model: null,
+    project_id: "proj-1",
+    provider_selection: { mode: "provider", provider_id: "p-anthropic" },
+  });
+
+  // Once Session is created (`providerLocked: true`), Provider switching is disabled
+  view.rerender(
+    <ModelPicker
+      hostId="devbox"
+      projectId="proj-1"
+      agent="claude"
+      conversationKey="sess-1"
+      connected
+      settingsOpen={false}
+      preserveUnavailableModel
+      providerProtocols={["anthropic_messages"]}
+      providerLocked
+      providerSelection={{ mode: "provider", provider_id: "p-anthropic" }}
+      lockedProviderName="Anthropic Official"
+      onProviderSelectionChange={onProviderSelectionChange}
+      onResolvedProviderChange={onResolvedProviderChange}
+      value="claude-opus-4-6"
+      onChange={onChange}
+      effort={null}
+      onEffortChange={vi.fn()}
+      disabled={false}
+    />,
+  );
+  await act(async () => {});
+  const lockedProps = mocks.selector.mock.calls.at(-1)?.[0] as {
+    allowProviderSwitch: boolean;
+    providerLabel: string;
+  };
+  expect(lockedProps.allowProviderSwitch).toBe(false);
+  expect(lockedProps.providerLabel).toBe("Anthropic Official");
 });
