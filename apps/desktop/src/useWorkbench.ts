@@ -153,6 +153,7 @@ type SessionSyncWatermark = {
   order?: number;
   archived?: boolean;
   projectId?: string;
+  lastEventSeq?: number;
   unreadSeq?: number;
   backgroundUnreadSeq?: number;
   session?: Session;
@@ -166,9 +167,11 @@ type SessionReadSnapshot = {
   runtimeSeq: number;
   lastEventSeq: number;
   hasLastEventSeq: boolean;
+  syncedLastEventSeq: number | undefined;
   knownLastEventSeq: number;
   hasKnownLastEventSeq: boolean;
-  unreadGenerationSeq: number | undefined;
+  parentUnreadSeq: number | undefined;
+  sideUnreadGenerationSeq: number | undefined;
   unreadSideIds: ReadonlySet<string>;
   backgroundUnreadSeq: number | undefined;
   status: Session["status"] | undefined;
@@ -500,7 +503,22 @@ export function useWorkbench() {
     new BoundedMap<string, true>(MAX_SESSION_META_ENTRIES),
   );
   const [readCatchUpTick, setReadCatchUpTick] = useState(0);
+  const [focusVisibilityTick, setFocusVisibilityTick] = useState(0);
   const lastReadEffectSelection = useRef<string | null>(null);
+  const lastReadEffectFocusTick = useRef(0);
+  useEffect(() => {
+    const bump = () => {
+      if (document.visibilityState === "visible" && document.hasFocus()) {
+        setFocusVisibilityTick((tick) => tick + 1);
+      }
+    };
+    window.addEventListener("focus", bump);
+    document.addEventListener("visibilitychange", bump);
+    return () => {
+      window.removeEventListener("focus", bump);
+      document.removeEventListener("visibilitychange", bump);
+    };
+  }, []);
   function observeUnreadEpoch(key: string, unread: boolean, forceBump = false) {
     const prev = lastObservedUnread.current.get(key) ?? false;
     lastObservedUnread.current.set(key, unread);
@@ -552,6 +570,12 @@ export function useWorkbench() {
     }
     for (const key of Array.from(unreadEpochs.current.keys())) {
       if (key.startsWith(prefix)) unreadEpochs.current.delete(key);
+    }
+    for (const key of Array.from(completedReadEpochs.current.keys())) {
+      if (key.startsWith(prefix)) completedReadEpochs.current.delete(key);
+    }
+    for (const key of Array.from(readCatchUpPending.current.keys())) {
+      if (key.startsWith(prefix)) readCatchUpPending.current.delete(key);
     }
     if (clearSyncedVersions) {
       for (const key of Array.from(
@@ -825,6 +849,7 @@ export function useWorkbench() {
             order: appliedSessionOrder.current,
             archived: upsert.session.archived,
             projectId: upsert.session.project_id,
+            lastEventSeq: upsert.last_event_seq,
             unreadSeq: upsert.unread_seq,
             backgroundUnreadSeq: upsert.background_unread_seq,
             session: upsert.session,
@@ -841,6 +866,7 @@ export function useWorkbench() {
             order: appliedSessionOrder.current,
             archived: patch.archived,
             projectId: patch.project_id,
+            lastEventSeq: patch.last_event_seq,
             unreadSeq: patch.unread_seq,
             backgroundUnreadSeq: patch.background_unread_seq,
             patch,
@@ -912,6 +938,7 @@ export function useWorkbench() {
             order: appliedSessionOrder.current,
             archived: upsert.session.archived,
             projectId: upsert.session.project_id,
+            lastEventSeq: upsert.last_event_seq,
             unreadSeq: upsert.unread_seq,
             backgroundUnreadSeq: upsert.background_unread_seq,
             session: upsert.session,
@@ -928,6 +955,7 @@ export function useWorkbench() {
           order: appliedSessionOrder.current,
           archived: patch.archived,
           projectId: patch.project_id,
+          lastEventSeq: patch.last_event_seq,
           unreadSeq: patch.unread_seq ?? prevWm?.unreadSeq,
           backgroundUnreadSeq:
             patch.background_unread_seq ?? prevWm?.backgroundUnreadSeq,
@@ -1703,7 +1731,8 @@ export function useWorkbench() {
     const current = findCurrentKnownSession(targetHostId, targetSessionId);
     const serverId = hostHellos.current.get(targetHostId)?.server_id;
     const unreadSideIds = new Set<string>();
-    let unreadGenerationSeq = sWm?.unreadSeq ?? meta?.unreadSeq;
+    const parentUnreadSeq = sWm?.unreadSeq ?? meta?.unreadSeq;
+    let sideUnreadGenerationSeq: number | undefined;
     const childPrefix = `[${JSON.stringify(targetHostId)},`;
     for (const [childKey, child] of knownSideChats.current.entries()) {
       if (
@@ -1715,8 +1744,8 @@ export function useWorkbench() {
       }
       unreadSideIds.add((JSON.parse(childKey) as [string, string])[1]);
       if (child.unreadSeq !== undefined) {
-        unreadGenerationSeq = Math.max(
-          unreadGenerationSeq ?? 0,
+        sideUnreadGenerationSeq = Math.max(
+          sideUnreadGenerationSeq ?? 0,
           child.unreadSeq,
         );
       }
@@ -1733,10 +1762,12 @@ export function useWorkbench() {
       runtimeSeq: sWm?.runtimeSeq ?? hostWm?.resetRuntimeSeq ?? 0,
       lastEventSeq: fgCursor,
       hasLastEventSeq,
+      syncedLastEventSeq: sWm?.lastEventSeq,
       knownLastEventSeq: Math.max(meta?.lastEventSeq ?? 0, fgCursor),
       hasKnownLastEventSeq:
         meta !== undefined || foregroundCursors.current.has(key),
-      unreadGenerationSeq,
+      parentUnreadSeq,
+      sideUnreadGenerationSeq,
       unreadSideIds,
       backgroundUnreadSeq:
         sWm?.backgroundUnreadSeq ?? meta?.backgroundUnreadSeq,
@@ -1832,13 +1863,33 @@ export function useWorkbench() {
           previous.backgroundUnreadSeq !== undefined &&
           next.backgroundUnreadSeq !== undefined &&
           next.backgroundUnreadSeq > previous.backgroundUnreadSeq;
-        const unreadGenerationAdvanced =
-          (previous.unreadGenerationSeq !== undefined &&
-            next.unreadGenerationSeq !== undefined &&
-            next.unreadGenerationSeq > previous.unreadGenerationSeq) ||
+        const sideUnreadGenerationAdvanced =
+          (previous.sideUnreadGenerationSeq !== undefined &&
+            next.sideUnreadGenerationSeq !== undefined &&
+            next.sideUnreadGenerationSeq > previous.sideUnreadGenerationSeq) ||
           [...next.unreadSideIds].some(
             (sideId) => !previous.unreadSideIds.has(sideId),
           );
+        // When `session_events`, `history`, or `poll_sync` delivers a completed
+        // main turn before `session_states` catches up, syncing the state
+        // frontier advances `parentUnreadSeq` together with `syncedLastEventSeq`
+        // up to the already-delivered transcript cursor. Allow recovery to
+        // retry that already-viewed main turn while still blocking retries on
+        // unseen main events, side chats, background completions, or peer
+        // unread toggles that did not advance the delivered transcript.
+        const syncedEventsCaughtUpToDelivered =
+          previous.hasLastEventSeq &&
+          next.syncedLastEventSeq !== undefined &&
+          next.syncedLastEventSeq <= previous.lastEventSeq &&
+          (previous.syncedLastEventSeq === undefined ||
+            next.syncedLastEventSeq > previous.syncedLastEventSeq);
+        const parentUnreadGenerationAdvanced =
+          previous.parentUnreadSeq !== undefined &&
+          next.parentUnreadSeq !== undefined &&
+          next.parentUnreadSeq > previous.parentUnreadSeq &&
+          !syncedEventsCaughtUpToDelivered;
+        const unreadGenerationAdvanced =
+          sideUnreadGenerationAdvanced || parentUnreadGenerationAdvanced;
         if (backgroundGenerationAdvanced) {
           // The server can advance the unread generation for a background
           // completion without adding a transcript event. Preserve that unseen
@@ -2871,7 +2922,11 @@ export function useWorkbench() {
     const cachedHasEarlier = historyCache.hasEarlier(scope);
     const cachedBefore = historyCache.before(scope);
     let cursor = cached?.at(-1)?.seq ?? 0;
-    foregroundCursors.current.set(scope, cursor);
+    if (cached !== undefined) {
+      foregroundCursors.current.set(scope, cursor);
+    } else {
+      foregroundCursors.current.delete(scope);
+    }
     let lastSessionRev: string | undefined;
     let lastPredictionKey: string | undefined;
     let lastObservedSession: Session | undefined;
@@ -3088,6 +3143,16 @@ export function useWorkbench() {
             );
           if (!disposed && read.kind === "session") {
             const adv = inspectSessionReadAdvance(hostId, sessionId, usedSnap);
+            const currentSnap = captureSessionReadSnapshot(hostId, sessionId);
+            const rejectedNeedsEventCatchUp =
+              read.session.unread &&
+              (currentSnap.knownLastEventSeq > currentSnap.lastEventSeq ||
+                currentSnap.lastEventSeq > usedSnap.lastEventSeq);
+            if (adv.eventsAdvanced || rejectedNeedsEventCatchUp) {
+              readCatchUpPending.current.set(scope, true);
+            } else {
+              readCatchUpPending.current.delete(scope);
+            }
             if (
               !read.session.unread &&
               !adv.anyAdvanced &&
@@ -3117,6 +3182,13 @@ export function useWorkbench() {
         } finally {
           markingRead = false;
           readReceiptsInFlight.current.delete(scope);
+          if (
+            !disposed &&
+            readCatchUpPending.current.has(scope) &&
+            isReadCatchUpReady(captureSessionReadSnapshot(hostId, sessionId))
+          ) {
+            setReadCatchUpTick((tick) => tick + 1);
+          }
         }
       }
       return {
@@ -3251,6 +3323,17 @@ export function useWorkbench() {
         }
         nextSession = resolveLatestSession(hostId, r.session);
         lastObservedSession = nextSession;
+        const knownSeq = knownSessionMeta.current.get(scope)?.lastEventSeq ?? 0;
+        if (!r.has_more && nextSession.unread && cursor >= knownSeq) {
+          const ack = await maybeAcknowledgeRead(nextSession, false);
+          if (disposed) return;
+          nextSession = ack.session;
+          lastObservedSession = nextSession;
+          if (ack.updated) {
+            recordKnownMeta(nextSession, cursor);
+            updateSession(hostId, nextSession);
+          }
+        }
       } else {
         // Publish incoming state immediately before acknowledging read so
         // streaming output renders with zero extra round-trip latency and a slow
@@ -3450,6 +3533,18 @@ export function useWorkbench() {
           if (staleHistorySession) {
             nextSession = resolveLatestSession(hostId, r.session);
             lastObservedSession = nextSession;
+            const knownSeq =
+              knownSessionMeta.current.get(scope)?.lastEventSeq ?? 0;
+            if (useEventStream && nextSession.unread && cursor >= knownSeq) {
+              const ack = await maybeAcknowledgeRead(nextSession, false);
+              if (disposed) return;
+              nextSession = ack.session;
+              lastObservedSession = nextSession;
+              if (ack.updated) {
+                recordKnownMeta(nextSession, cursor);
+                updateSession(hostId, nextSession);
+              }
+            }
           } else {
             nextSession = r.session;
             lastObservedSession = nextSession;
@@ -3627,7 +3722,8 @@ export function useWorkbench() {
       consumeViewedDeferredUnread(scope);
       if (
         candidate?.unread &&
-        !isSessionStatusActive(candidate) &&
+        candidate.status !== "running" &&
+        candidate.status !== "waiting" &&
         candidate.side_chat_status !== "running" &&
         candidate.side_chat_status !== "waiting" &&
         !sending.current
@@ -4056,6 +4152,7 @@ export function useWorkbench() {
         }
       : undefined;
     let result: Response;
+    let usedReadSnap = readSnap;
     if (action.method === "mark_session_unread" && !action.unread && readSnap) {
       const recovered = await requestReadReceiptWithRecovery(
         targetHostId,
@@ -4083,6 +4180,7 @@ export function useWorkbench() {
         },
       );
       result = recovered.response;
+      usedReadSnap = recovered.snapshot;
     } else {
       result = await request(targetHostId, action);
     }
@@ -4162,8 +4260,12 @@ export function useWorkbench() {
         observeUnreadEpoch(unreadKey, true, true);
         ensureDeferredUnread(unreadKey).manual = true;
       } else {
-        const adv = readSnap
-          ? inspectSessionReadAdvance(targetHostId, action.session_id, readSnap)
+        const adv = usedReadSnap
+          ? inspectSessionReadAdvance(
+              targetHostId,
+              action.session_id,
+              usedReadSnap,
+            )
           : undefined;
         const latest =
           result.kind === "session"
@@ -4248,11 +4350,19 @@ export function useWorkbench() {
   }, [events, hostId, sessionId]);
   useEffect(() => {
     const key = JSON.stringify([hostId, sessionId]);
+    if (!sessionId) {
+      lastReadEffectSelection.current = key;
+      return;
+    }
+    if (!connected || !session) return;
+    if (document.visibilityState !== "visible" || !document.hasFocus()) return;
     const selectionChanged = lastReadEffectSelection.current !== key;
     lastReadEffectSelection.current = key;
-    if (!sessionId || !connected || !session?.unread) return;
+    const focusRegained =
+      lastReadEffectFocusTick.current !== focusVisibilityTick;
+    lastReadEffectFocusTick.current = focusVisibilityTick;
+    if (!session.unread) return;
     if (session.status === "running" || session.status === "waiting") return;
-    if (document.visibilityState !== "visible" || !document.hasFocus()) return;
     const mainVisible = isMainConversationVisible();
     const visibleSide = activeVisibleSideChatId();
     const backgroundVisible = isWorkspacePaneOpenForKind("subagents");
@@ -4265,14 +4375,16 @@ export function useWorkbench() {
     if (catchUpPending && !catchUpReady) return;
     if (
       mainVisible &&
-      selectionChanged &&
+      (selectionChanged || focusRegained) &&
       !catchUpPending &&
-      ackSnap.knownLastEventSeq > ackSnap.lastEventSeq
+      (!ackSnap.hasLastEventSeq ||
+        ackSnap.knownLastEventSeq > ackSnap.lastEventSeq)
     ) {
       readCatchUpPending.current.set(key, true);
       return;
     }
-    if (!consumed && !selectionChanged && !catchUpReady) return;
+    if (!consumed && !selectionChanged && !catchUpReady && !focusRegained)
+      return;
     if (completedReadEpochs.current.get(key) === ackSnap.unreadEpoch) {
       readCatchUpPending.current.delete(key);
       return;
@@ -4375,6 +4487,7 @@ export function useWorkbench() {
     hostId,
     sessionId,
     connected,
+    session?.id,
     session?.unread,
     session?.status,
     session?.agent_session_busy,
@@ -4388,6 +4501,7 @@ export function useWorkbench() {
     standaloneSideChat,
     deferredUnreadTick,
     readCatchUpTick,
+    focusVisibilityTick,
   ]);
   function openSession(
     target: HostedSession,
