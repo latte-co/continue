@@ -21,13 +21,13 @@
   --text-sm: 12px;
   --text-md: 13px;
   --text-lg: 14px;
-  --text-body: 14.5px;
+  --text-body: 14px;
   --text-subheading: 15px;
   --text-brand: 17px;
   --text-heading: 18px;
   --text-page-title: 20px;
   --leading-ui: 1.48;
-  --leading-content: 1.7;
+  --leading-content: 1.65;
 
   /* Spacing Rhythm */
   --space-1: 4px;

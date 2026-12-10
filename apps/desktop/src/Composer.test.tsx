@@ -2966,10 +2966,14 @@ it("aligns composer input typography with session message body typography", () =
     expect(body).toContain("font-weight: var(--weight-content)");
   }
 
-  expect(ruleBody(".composer-rich-input h3")).toContain("font-size: 15.5px");
+  expect(ruleBody(".composer-rich-input h3")).toContain("font-size: 14.5px");
   expect(
     ruleBody(
       ".composer-rich-input h4,\n.composer-rich-input h5,\n.composer-rich-input h6",
     ),
   ).toContain("font-size: var(--text-body)");
+  expect(ruleBody(".section-heading")).toContain("font-size: var(--text-sm)");
+  expect(ruleBody(".session-row")).toContain("font-size: 13.5px");
+  expect(ruleBody(".new-task")).toContain("font-size: 13.5px");
+  expect(ruleBody(".sidebar-footer > button")).toContain("font-size: 13.5px");
 });

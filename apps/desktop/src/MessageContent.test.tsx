@@ -680,6 +680,19 @@ describe("MessageContent GFM tables and inline <br> formatting", () => {
         expect(computed.textDecoration).toBe("none");
       }
       expect(getComputedStyle(proseLink).textDecoration).toBe("none");
+      // Inline code uses a borderless soft surface pill in prose, composer, and table cells.
+      const markdownCodeRule = styleCss.match(
+        /(?:^|\}\s*)\.markdown code\s*\{([^}]*)\}/,
+      );
+      expect(markdownCodeRule?.[1]).toContain("box-shadow: none");
+      const composerCodeRule = styleCss.match(
+        /(?:^|\}\s*)\.composer-rich-input :not\(pre\) > code\s*\{([^}]*)\}/,
+      );
+      expect(composerCodeRule?.[1]).toContain("box-shadow: none");
+      const tableCodeRule = styleCss.match(
+        /\.markdown td > code:not\(\.inline-code-ref\),\s*\.markdown td \.markdown-cell-block > code:not\(\.inline-code-ref\)\s*\{([^}]*)\}/,
+      );
+      expect(tableCodeRule?.[1]).toContain("border: none");
     } finally {
       styleEl.remove();
     }

@@ -230,11 +230,12 @@ the subpixel:
 ### Typography & Strict Two-Family Specification
 
 - **5-Step Type Scale**: `11px` (`--text-xs` micro metadata/badges) · `12px`
-  (`--text-sm` labels/toolbars/code/descriptions) · `13px` (`--text-md` default UI,
-  lists, tool rows) · `14px` (`--text-lg` UI primary actions &
-  user bubbles) / `14.5px` (`--text-body` Markdown prose, composer editor & tables, `line-height: 1.7`) ·
+  (`--text-sm` sidebar section labels/toolbars/code/descriptions) · `13px` (`--text-md`
+  default UI, lists, tool rows) / `13.5px` (unified sidebar navigation actions, project
+  rows, session rows, and footer) · `14px` (`--text-lg` / `--text-body` unified across
+  Markdown prose, SideChat, user bubbles, and composer editor, `line-height: 1.65`) ·
   `18px` (`--text-heading` page titles; `15px` `--text-subheading` for modal/pane
-  headers; `20px` `--text-page-title` for welcome hero; `18.5px / 16.5px / 15.5px / 14.5px`
+  headers; `20px` `--text-page-title` for welcome hero; `17px / 15.5px / 14.5px / 14px`
   for Markdown `h1`–`h4+` headings).
 - **Strict Two-Family Font Norm (`fonts.css` + `tokens.css` + `appearance.ts`)**:
   To prevent visual fragmentation across dense Chinese + English engineering screens,
@@ -245,18 +246,19 @@ the subpixel:
   1. **Unified Primary Sans-Serif (`--font-ui`, inherited by `--font-content` via default `contentFont: "inherit"`)**:
      - Stack: `-apple-system, BlinkMacSystemFont, "SF Pro Text", "Inter Variable", "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei UI", sans-serif` (`--weight-ui: 500`, `--weight-content: 400`, `--weight-content-emphasis: 600`).
      - Covers **95% of the interface**: sidebar navigation, topbars, welcome screen,
-       assistant/SideChat Markdown headings & prose (`14.5px`, `line-height: 1.7`,
+       assistant/SideChat Markdown headings & prose (`14px`, `line-height: 1.65`,
        with `strong` rendered at `600` in high-contrast `--color-text-strong`),
        GFM data tables, composer controls, `ModelPicker` (`claude-opus[1m]`,
        fixed-width `auto / high`), `AgentPicker` / `.agent-badge` (`Claude Code`), host labels
        (`Devbox`), status `<Badge>`s, turn elapsed summaries (`用时 53秒`), phase step
        counts (`· 71 步`), timestamps (`今天 16:43`), and usage readouts.
-     - **"Dim the Ink, Keep the Weight" (`减色不减骨`)**: Navigation rows (`14px` top
-       actions, `13.5px` section headers and project rows, `13px` session rows) hold
-       full-bodied `500` strokes paired with `1.75–1.85px` icons, expressing hierarchy
-       via ink luminosity (`88%` primary ink vs `--color-text-secondary`) rather than
-       frail `400` hairlines, with polarity-aware smoothing (`antialiased` in dark mode;
-       `auto` in light mode).
+     - **"Dim the Ink, Keep the Weight" (`减色不减骨`)**: Sidebar section labels
+       (`12px`, `--color-text-muted`) recede quietly above unified `13.5px`
+       interactive navigation rows (top actions, project rows, session rows, footer),
+       holding full-bodied `500` strokes paired with `1.75–1.85px` icons, expressing
+       hierarchy via ink luminosity (`88%` primary ink vs `--color-text-secondary`)
+       rather than frail `400` hairlines, with polarity-aware smoothing (`antialiased`
+       in dark mode; `auto` in light mode).
      - **Tabular Numerals Without Font Switching**: Align counts, timestamps, durations,
        slider values, and table metrics via `font-variant-numeric: tabular-nums` on
        `--font-ui` — **never** switch UI labels or Chinese text to `--font-code` merely
