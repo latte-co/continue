@@ -119,7 +119,7 @@ async function reviewFixture(
   };
   let seq = 1;
   let lastEventSeq = 1;
-  let unreadSeq = 7;
+  let backgroundUnreadSeq = 7;
   let receipts = 0;
   const base = mocks.request.getMockImplementation()!;
   mocks.connect.mockResolvedValue({
@@ -139,7 +139,11 @@ async function reviewFixture(
       event: { kind: "user", request_id: "old", text: "previous turn" },
     },
   ];
-  const state = (reset: boolean, related: SessionStatePatch[] = []) => ({
+  const state = (
+    reset: boolean,
+    related: SessionStatePatch[] = [],
+    includeParent = true,
+  ) => ({
     kind: "session_states",
     server_id: "fixture-srv",
     reset,
@@ -149,28 +153,32 @@ async function reviewFixture(
       ? []
       : [
           ...related,
-          {
-            id: row.id,
-            project_id: row.project_id,
-            status: row.status,
-            unread: row.unread,
-            archived: row.archived,
-            updated_at: seq,
-            last_event_seq: lastEventSeq,
-            unread_seq: unreadSeq,
-            agent_session_open: row.agent_session_open,
-            agent_session_busy: row.agent_session_busy,
-            ...(row.side_chat_status
-              ? { side_chat_status: row.side_chat_status }
-              : {}),
-          },
+          ...(includeParent
+            ? [
+                {
+                  id: row.id,
+                  project_id: row.project_id,
+                  status: row.status,
+                  unread: row.unread,
+                  archived: row.archived,
+                  updated_at: seq,
+                  last_event_seq: lastEventSeq,
+                  background_unread_seq: backgroundUnreadSeq,
+                  agent_session_open: row.agent_session_open,
+                  agent_session_busy: row.agent_session_busy,
+                  ...(row.side_chat_status
+                    ? { side_chat_status: row.side_chat_status }
+                    : {}),
+                },
+              ]
+            : []),
         ],
     upserts: reset
       ? [
           {
             session: { ...row },
             last_event_seq: lastEventSeq,
-            unread_seq: unreadSeq,
+            background_unread_seq: backgroundUnreadSeq,
             updated_at: seq,
           },
         ]
@@ -254,6 +262,27 @@ async function reviewFixture(
       await act(async () => {
         emit(state(false, related));
         if (hook.result.current.sessionId === row.id) emit(focusFrame);
+      });
+    },
+    emitSessionEvents: async (changes: Partial<Session>, events: Event[]) => {
+      row = { ...row, ...changes };
+      if (events.length) lastEventSeq = events.at(-1)!.seq;
+      allEvents.push(...events);
+      await act(async () => {
+        emit({
+          kind: "session_events",
+          session_id: "s",
+          session: { ...row },
+          events,
+          has_more: false,
+          composer_prediction: null,
+        });
+      });
+    },
+    pushChildState: async (patch: SessionStatePatch) => {
+      seq++;
+      await act(async () => {
+        emit(state(false, [patch], false));
       });
     },
   };
@@ -534,7 +563,7 @@ it("keeps an already-unread background completion protected until the tasks pane
         unread: true,
         updated_at: newerState,
         last_event_seq: 1,
-        unread_seq: 8,
+        background_unread_seq: 8,
         agent_session_open: true,
         agent_session_busy: false,
       };
@@ -579,5 +608,171 @@ it("keeps an already-unread background completion protected until the tasks pane
 
   expect(reads).toHaveLength(2);
   expect(durableUnread).toBe(false);
+  expect(v.current.session?.unread).toBe(false);
+});
+
+it("does not treat an already-observed main completion as a new background generation", async () => {
+  const f = await reviewFixture({ status: "running", unread: false });
+  const v = f.hook.result;
+  const base = mocks.request.getMockImplementation()!;
+  const reads: Array<number | undefined> = [];
+  let durableUnread = true;
+  let recovering = false;
+  let newerState = 0;
+  let syncCount = 0;
+  mocks.request.mockImplementation(async (host, r: Request) => {
+    if (r.method === "mark_session_unread" && !r.unread) {
+      reads.push(r.expected_state_seq);
+      if (reads.length === 1) {
+        newerState = (r.expected_state_seq ?? 1) + 1;
+        recovering = true;
+        durableUnread = true;
+      } else {
+        durableUnread = false;
+      }
+      return {
+        kind: "session",
+        session: { ...v.current.session!, unread: durableUnread },
+      };
+    }
+    if (r.method === "sync_session_states" && recovering) {
+      recovering = false;
+      syncCount++;
+      return {
+        kind: "session_states",
+        server_id: "fixture-srv",
+        reset: false,
+        state_seq: newerState,
+        runtime_seq: 1,
+        patches: [
+          {
+            id: "s",
+            project_id: "p",
+            archived: false,
+            status: "completed",
+            unread: true,
+            updated_at: newerState,
+            last_event_seq: 2,
+            background_unread_seq: 7,
+            agent_session_open: true,
+            agent_session_busy: false,
+          },
+        ],
+        upserts: [],
+      };
+    }
+    if (
+      r.method === "poll" ||
+      r.method === "poll_sync" ||
+      r.method === "history"
+    ) {
+      return new Promise(() => {});
+    }
+    return base(host, r);
+  });
+
+  await act(async () => {
+    await f.emitSessionEvents({ status: "completed", unread: true }, [
+      {
+        seq: 2,
+        at: 2,
+        session_id: "s",
+        event: { kind: "state", status: "completed", message: null },
+      },
+    ]);
+    await flushReadRecovery();
+  });
+  await act(async () => {
+    await vi.advanceTimersByTimeAsync(1200);
+  });
+
+  expect([reads.length, syncCount, durableUnread]).toEqual([2, 1, false]);
+  expect(v.current.session?.unread).toBe(false);
+});
+
+it("does not leave a background reminder after viewing the settled side chat", async () => {
+  const f = await reviewFixture({ unread: true }, "local", false);
+  const v = f.hook.result;
+  const base = mocks.request.getMockImplementation()!;
+  await f.pushChildState(childPatch("running", false, 2));
+
+  const reads: Array<number | undefined> = [];
+  let durableUnread = true;
+  let recovering = false;
+  let newerState = 0;
+  let syncCount = 0;
+  mocks.request.mockImplementation(async (host, r: Request) => {
+    if (r.method === "mark_session_unread" && !r.unread) {
+      reads.push(r.expected_state_seq);
+      if (reads.length === 1) {
+        newerState = (r.expected_state_seq ?? 2) + 1;
+        recovering = true;
+        durableUnread = true;
+      } else {
+        durableUnread = false;
+      }
+      return {
+        kind: "session",
+        session: { ...v.current.session!, unread: durableUnread },
+      };
+    }
+    if (r.method === "sync_session_states" && recovering) {
+      recovering = false;
+      syncCount++;
+      return {
+        kind: "session_states",
+        server_id: "fixture-srv",
+        reset: false,
+        state_seq: newerState,
+        runtime_seq: 1,
+        patches: [
+          childPatch("completed", true, newerState),
+          {
+            id: "s",
+            project_id: "p",
+            archived: false,
+            status: "completed",
+            unread: true,
+            updated_at: newerState,
+            last_event_seq: 1,
+            background_unread_seq: 7,
+            agent_session_open: true,
+            agent_session_busy: false,
+          },
+        ],
+        upserts: [],
+      };
+    }
+    if (
+      r.method === "poll" ||
+      r.method === "poll_sync" ||
+      r.method === "history"
+    ) {
+      return new Promise(() => {});
+    }
+    return base(host, r);
+  });
+
+  focused = true;
+  await act(async () => {
+    openSideChatTab(v.current.workspaceId, "side-B", false);
+    updateWorkspace(v.current.workspaceId, {
+      visible: true,
+      expanded: true,
+      conversationActive: false,
+    });
+    await flushReadRecovery();
+    await v.current.sessionAction("local", {
+      method: "mark_session_unread",
+      session_id: "s",
+      unread: false,
+    });
+    await flushReadRecovery();
+  });
+  await act(async () => {
+    await vi.advanceTimersByTimeAsync(1200);
+  });
+
+  expect([reads.length, syncCount, durableUnread]).toEqual([2, 1, false]);
   expect(v.current.session?.unread).toBe(false);
 });

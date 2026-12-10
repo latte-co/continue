@@ -358,7 +358,7 @@ pub struct SessionStatePatch {
     pub last_event_seq: i64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
-    pub unread_seq: Option<f64>,
+    pub background_unread_seq: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub native_id: Option<String>,
@@ -393,7 +393,7 @@ pub struct SessionStateUpsert {
     pub last_event_seq: i64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
-    pub unread_seq: Option<f64>,
+    pub background_unread_seq: Option<f64>,
 }
 impl Effort {
     pub const fn as_str(self) -> &'static str {

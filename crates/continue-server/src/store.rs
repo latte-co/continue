@@ -732,7 +732,8 @@ impl Store {
                 last_event_seq INTEGER NOT NULL DEFAULT 0,
                 state_seq INTEGER NOT NULL DEFAULT 0,
                 meta_seq INTEGER NOT NULL DEFAULT 0,
-                unread_seq INTEGER NOT NULL DEFAULT 0
+                unread_seq INTEGER NOT NULL DEFAULT 0,
+                background_unread_seq INTEGER NOT NULL DEFAULT 0
             );",
         )?;
         if !migration.query_row(
@@ -762,6 +763,16 @@ impl Store {
         )? {
             migration.execute(
                 "ALTER TABLE session_activity ADD COLUMN unread_seq INTEGER NOT NULL DEFAULT 0",
+                [],
+            )?;
+        }
+        if !migration.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('session_activity') WHERE name='background_unread_seq')",
+            [],
+            |row| row.get::<_, bool>(0),
+        )? {
+            migration.execute(
+                "ALTER TABLE session_activity ADD COLUMN background_unread_seq INTEGER NOT NULL DEFAULT 0",
                 [],
             )?;
         }
@@ -1138,7 +1149,7 @@ impl Store {
             }
             let after_i64 = i64::try_from(after_state_seq).unwrap_or(i64::MAX);
             let mut stmt = self.db.prepare_cached(
-                "SELECT s.data, a.updated_at, a.last_event_seq, a.meta_seq, a.unread_seq
+                "SELECT s.data, a.updated_at, a.last_event_seq, a.meta_seq, a.background_unread_seq
                  FROM session_activity a
                  JOIN sessions s ON s.id = a.session_id
                  WHERE a.state_seq > ?1
@@ -1175,7 +1186,7 @@ impl Store {
                 }
                 if !rt_ids.is_empty() {
                     let mut single_stmt = self.db.prepare_cached(
-                        "SELECT s.data, a.updated_at, a.last_event_seq, a.meta_seq, a.unread_seq
+                        "SELECT s.data, a.updated_at, a.last_event_seq, a.meta_seq, a.background_unread_seq
                          FROM session_activity a
                          JOIN sessions s ON s.id = a.session_id
                          WHERE a.session_id = ?1
@@ -1223,7 +1234,7 @@ impl Store {
                             session,
                             updated_at,
                             last_event_seq,
-                            unread_seq: Some(unread_seq as f64),
+                            background_unread_seq: Some(unread_seq as f64),
                         });
                     } else {
                         patches.push(SessionStatePatch {
@@ -1235,7 +1246,7 @@ impl Store {
                             pinned_at: session.pinned_at,
                             updated_at,
                             last_event_seq,
-                            unread_seq: Some(unread_seq as f64),
+                            background_unread_seq: Some(unread_seq as f64),
                             native_id: session.native_id,
                             parent_session_id: session.parent_session_id,
                             side_chat_status: session.side_chat_status,
@@ -1261,7 +1272,7 @@ impl Store {
         // Initial connect, server restart, or burst > 256 rows: return bounded baseline.
         let (_, rt_seq) = self.state_hub.current_watermarks();
         let mut baseline_stmt = self.db.prepare_cached(
-            "SELECT s.data, a.updated_at, a.last_event_seq, a.unread_seq
+            "SELECT s.data, a.updated_at, a.last_event_seq, a.background_unread_seq
              FROM session_activity a
              JOIN sessions s ON s.id = a.session_id
              WHERE a.session_id NOT IN (SELECT session_id FROM side_chats)
@@ -1301,7 +1312,7 @@ impl Store {
                     session,
                     updated_at,
                     last_event_seq,
-                    unread_seq: Some(unread_seq as f64),
+                    background_unread_seq: Some(unread_seq as f64),
                 },
             )
             .collect();
@@ -2382,7 +2393,8 @@ impl Store {
                 tx.execute(
                     "UPDATE session_activity
                      SET state_seq = (SELECT seq FROM state_seq_counter WHERE id = 1),
-                         unread_seq = (SELECT seq FROM state_seq_counter WHERE id = 1)
+                         unread_seq = (SELECT seq FROM state_seq_counter WHERE id = 1),
+                         background_unread_seq = (SELECT seq FROM state_seq_counter WHERE id = 1)
                      WHERE session_id = ?1",
                     [&target_id],
                 )?;
@@ -9424,6 +9436,17 @@ mod read_receipt_races {
             .unwrap()
     }
 
+    fn background_unread_seq(store: &Store, id: &str) -> i64 {
+        store
+            .db
+            .query_row(
+                "SELECT background_unread_seq FROM session_activity WHERE session_id=?1",
+                [id],
+                |row| row.get(0),
+            )
+            .unwrap()
+    }
+
     fn last_event_seq(store: &Store, id: &str) -> i64 {
         store
             .db
@@ -9536,6 +9559,7 @@ mod read_receipt_races {
             .unwrap();
         store.state(&session.id, Status::Completed, None).unwrap();
         assert!(store.session(&session.id).unwrap().unread);
+        assert_eq!(background_unread_seq(&store, &session.id), 0);
 
         let before_event = last_event_seq(&store, &session.id);
         let before_state: i64 = store
@@ -9547,6 +9571,7 @@ mod read_receipt_races {
             )
             .unwrap();
         let before_unread = unread_seq(&store, &session.id);
+        let before_background = background_unread_seq(&store, &session.id);
 
         store
             .update_background_task(&session.id, task(SubagentStatus::Completed))
@@ -9554,6 +9579,7 @@ mod read_receipt_races {
 
         assert!(store.session(&session.id).unwrap().unread);
         assert!(unread_seq(&store, &session.id) > before_unread);
+        assert!(background_unread_seq(&store, &session.id) > before_background);
         let stale = store
             .mark_session_unread_observed(
                 &session.id,
