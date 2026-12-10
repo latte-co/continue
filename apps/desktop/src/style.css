@@ -5015,10 +5015,21 @@ button.user-inline-reference:focus-visible {
   position: sticky;
   left: 0;
   z-index: 1;
-  background: var(--color-sidebar);
+  background: var(--workspace-bg);
 }
-.workspace-tab.conversation-tab.active {
-  background: var(--color-selected);
+.workspace-tab.conversation-tab:hover {
+  background:
+    linear-gradient(var(--color-hover), var(--color-hover)), var(--workspace-bg);
+}
+.workspace-tab.conversation-tab.active,
+.workspace-tab.conversation-tab.active:hover {
+  background:
+    linear-gradient(var(--color-row-selected), var(--color-row-selected)),
+    var(--workspace-bg);
+}
+[data-theme="light"] .workspace-tab.conversation-tab.active,
+[data-theme="light"] .workspace-tab.conversation-tab.active:hover {
+  background: var(--color-canvas);
 }
 .workspace-tab.conversation-tab > [role="tab"] {
   padding-right: 10px;

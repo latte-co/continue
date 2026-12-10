@@ -12,6 +12,7 @@ import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { MAX_RETAINED_IDLE_WORKSPACE_PAGES, Workspace } from "./Workspace";
 import { useState } from "react";
 import { StatusCenter } from "./StatusCenter";
+import styleCss from "./style.css?inline";
 import {
   updateWorkspace,
   readWorkspace,
@@ -1186,6 +1187,32 @@ it("preserves open tabs across inactive and unanswered conversations until expli
   ).toBe("true");
   expect(screen.getByText("Unanswered side chat")).toBeTruthy();
   expect(screen.getByText("Shell kept-shell")).toBeTruthy();
+});
+
+it("aligns the sticky conversation tab surface with sibling workspace tabs in dark and light themes", () => {
+  const inactiveRule = styleCss.match(
+    /\.workspace-tab\.conversation-tab\s*\{([^}]*)\}/,
+  );
+  expect(inactiveRule?.[1]).toContain("background: var(--workspace-bg);");
+  expect(inactiveRule?.[1]).not.toContain("--color-sidebar");
+
+  const hoverRule = styleCss.match(
+    /\.workspace-tab\.conversation-tab:hover\s*\{([^}]*)\}/,
+  );
+  expect(hoverRule?.[1]).toContain("var(--color-hover)");
+  expect(hoverRule?.[1]).toContain("var(--workspace-bg)");
+
+  const activeRule = styleCss.match(
+    /\.workspace-tab\.conversation-tab\.active,\s*\.workspace-tab\.conversation-tab\.active:hover\s*\{([^}]*)\}/,
+  );
+  expect(activeRule?.[1]).toContain("var(--color-row-selected)");
+  expect(activeRule?.[1]).toContain("var(--workspace-bg)");
+  expect(activeRule?.[1]).not.toContain("--color-selected");
+
+  const lightActiveRule = styleCss.match(
+    /\[data-theme="light"\]\s*\.workspace-tab\.conversation-tab\.active,\s*\[data-theme="light"\]\s*\.workspace-tab\.conversation-tab\.active:hover\s*\{([^}]*)\}/,
+  );
+  expect(lightActiveRule?.[1]).toContain("background: var(--color-canvas);");
 });
 
 it("switches idle terminal directory via topbar menu, persists recent directories, and spawns a new tab automatically when foreground_busy is true", async () => {
