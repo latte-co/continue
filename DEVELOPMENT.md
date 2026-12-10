@@ -2472,9 +2472,11 @@ Histogram + Myers line diffing (zero snapshot writes, zero temporary diff direct
   generations stay dismissed until that side runs again or its unread generation advances,
   and an independently settled background reminder is tracked for every owner, including
   unselected sessions, and remains protected through coalesced main/side updates until the
-  task pane is viewed. A refused receipt never marks its unread epoch complete; when metadata
-  still advertises undelivered events, the client retries after the foreground cursor catches
-  up. Recovery retries preserve the original observed event frontier and stop when sync
+  task pane is viewed or an authoritative `unread: false` acknowledges that generation. A
+  refused receipt never marks its unread epoch complete; when the delivered cursor advanced
+  during the request or metadata still advertises undelivered events, the client retries once
+  the in-flight slot is released and the foreground has caught up. Recovery retries preserve
+  the original observed event frontier and stop when sync
   discovers newer events, a newer parent/side generation, or another unseen pane; a newly
   settled background task also advances an already-unread owner's generation. Long-poll waits
   do not

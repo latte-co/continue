@@ -183,6 +183,7 @@ type DeferredUnreadState = {
   anySideChat: boolean;
   background: boolean;
   backgroundProtected: boolean;
+  backgroundUnreadSeq?: number;
   manual: boolean;
   mainHidden: boolean;
 };
@@ -1060,14 +1061,19 @@ export function useWorkbench() {
       const isSelected =
         prevSelectedBeforeFrame !== undefined &&
         upsert.session.id === prevSelectedBeforeFrame.id;
+      if (!isSelected) {
+        acknowledgeBackgroundUnread(
+          upsertKey,
+          upsert.session.unread,
+          upsert.background_unread_seq,
+        );
+      }
       if (
         backgroundGenerationAdvanced &&
         !isSelected &&
         upsert.session.unread
       ) {
-        const entry = ensureDeferredUnread(upsertKey);
-        entry.background = true;
-        entry.backgroundProtected = true;
+        protectBackgroundUnread(upsertKey, upsert.background_unread_seq);
       }
       observeUnreadEpoch(upsertKey, upsert.session.unread);
       if (isSelected && prevSelectedBeforeFrame) {
@@ -1081,6 +1087,7 @@ export function useWorkbench() {
             itemLastEventSeq: upsert.last_event_seq,
             prevKnownLastEventSeq: prevSelectedKnownLastEventSeq,
             backgroundGenerationAdvanced,
+            backgroundUnreadSeq: upsert.background_unread_seq,
             settledSideIds: settledSideIdsByParent.get(upsert.session.id),
           },
         );
@@ -1107,10 +1114,15 @@ export function useWorkbench() {
       const isSelected =
         prevSelectedBeforeFrame !== undefined &&
         patch.id === prevSelectedBeforeFrame.id;
+      if (!isSelected) {
+        acknowledgeBackgroundUnread(
+          patchKey,
+          patch.unread,
+          patch.background_unread_seq,
+        );
+      }
       if (backgroundGenerationAdvanced && !isSelected && patch.unread) {
-        const entry = ensureDeferredUnread(patchKey);
-        entry.background = true;
-        entry.backgroundProtected = true;
+        protectBackgroundUnread(patchKey, patch.background_unread_seq);
       }
       observeUnreadEpoch(patchKey, patch.unread);
       if (isSelected && prevSelectedBeforeFrame) {
@@ -1124,6 +1136,7 @@ export function useWorkbench() {
             itemLastEventSeq: patch.last_event_seq,
             prevKnownLastEventSeq: prevSelectedKnownLastEventSeq,
             backgroundGenerationAdvanced,
+            backgroundUnreadSeq: patch.background_unread_seq,
             settledSideIds: settledSideIdsByParent.get(patch.id),
           },
         );
@@ -1830,9 +1843,7 @@ export function useWorkbench() {
           // The server can advance the unread generation for a background
           // completion without adding a transcript event. Preserve that unseen
           // pane even when the state frame carried no patch to observe.
-          const entry = ensureDeferredUnread(deferredKey);
-          entry.background = true;
-          entry.backgroundProtected = true;
+          protectBackgroundUnread(deferredKey, next.backgroundUnreadSeq);
         }
         const newDeferredReason = hasNewDeferredUnreadReason(
           deferredKey,
@@ -2066,6 +2077,34 @@ export function useWorkbench() {
     setDeferredUnreadTick((tick) => tick + 1);
     return entry;
   }
+  function protectBackgroundUnread(key: string, unreadSeq?: number) {
+    const entry = ensureDeferredUnread(key);
+    entry.background = true;
+    entry.backgroundProtected = true;
+    if (unreadSeq !== undefined) entry.backgroundUnreadSeq = unreadSeq;
+  }
+  function acknowledgeBackgroundUnread(
+    key: string,
+    sessionUnread: boolean,
+    unreadSeq: number | undefined,
+  ) {
+    if (sessionUnread) return;
+    const entry = deferredUnreadReasons.current.get(key);
+    if (!entry?.background) return;
+    if (
+      entry.backgroundUnreadSeq !== undefined &&
+      unreadSeq !== undefined &&
+      unreadSeq < entry.backgroundUnreadSeq
+    ) {
+      return;
+    }
+    entry.background = false;
+    entry.backgroundProtected = false;
+    entry.backgroundUnreadSeq = undefined;
+    completedReadEpochs.current.delete(key);
+    pruneEmptyDeferredUnread(key);
+    setDeferredUnreadTick((tick) => tick + 1);
+  }
   function pruneEmptyDeferredUnread(key: string) {
     if (!hasActiveDeferredUnread(key)) {
       deferredUnreadReasons.current.delete(key);
@@ -2099,6 +2138,7 @@ export function useWorkbench() {
     if (entry.background && isWorkspacePaneOpenForKind("subagents")) {
       entry.background = false;
       entry.backgroundProtected = false;
+      entry.backgroundUnreadSeq = undefined;
       changed = true;
       completedReadEpochs.current.delete(key);
     }
@@ -2159,6 +2199,7 @@ export function useWorkbench() {
       itemLastEventSeq?: number;
       prevKnownLastEventSeq?: number;
       backgroundGenerationAdvanced?: boolean;
+      backgroundUnreadSeq?: number;
     },
   ) {
     if (
@@ -2181,9 +2222,7 @@ export function useWorkbench() {
     if (backgroundGenerationAdvanced) {
       // Preserve an independently hidden task result even when this frame also
       // contains visible main content or a settled side chat.
-      const entry = ensureDeferredUnread(key);
-      entry.background = true;
-      entry.backgroundProtected = true;
+      protectBackgroundUnread(key, options?.backgroundUnreadSeq);
     }
     const incomingEvents = options?.events;
     const hasMainTurnState =
@@ -4245,8 +4284,8 @@ export function useWorkbench() {
     const expectedServer = hostHellos.current.get(hostId)?.server_id;
     const connVer = connectionVersions.current.get(hostId);
     const currentConnVer = currentHostConnectionVersions.current[hostId];
-    const stillViewing = () => {
-      if (cancelled) return false;
+    const stillViewing = (ignoreEffectCancellation = false) => {
+      if (cancelled && !ignoreEffectCancellation) return false;
       if (
         !isSameReadAckConnection(
           hostId,
@@ -4281,25 +4320,17 @@ export function useWorkbench() {
       stillViewing,
     )
       .then(({ response: read, snapshot: usedSnap }) => {
-        if (
-          cancelled ||
-          read.kind !== "session" ||
-          !liveHosts.current.has(hostId) ||
-          connectionVersions.current.get(hostId) !== connVer ||
-          hostHellos.current.get(hostId)?.server_id !== expectedServer
-        ) {
+        if (!stillViewing(true) || read.kind !== "session") {
           return;
         }
         const adv = inspectSessionReadAdvance(hostId, sessionId, usedSnap);
         const currentSnap = captureSessionReadSnapshot(hostId, sessionId);
-        const rejectedWithUndeliveredEvents =
+        const rejectedNeedsEventCatchUp =
           read.session.unread &&
-          currentSnap.knownLastEventSeq > currentSnap.lastEventSeq;
-        if (adv.eventsAdvanced || rejectedWithUndeliveredEvents) {
+          (currentSnap.knownLastEventSeq > currentSnap.lastEventSeq ||
+            currentSnap.lastEventSeq > usedSnap.lastEventSeq);
+        if (adv.eventsAdvanced || rejectedNeedsEventCatchUp) {
           readCatchUpPending.current.set(key, true);
-          if (isReadCatchUpReady(currentSnap)) {
-            setReadCatchUpTick((tick) => tick + 1);
-          }
         } else {
           readCatchUpPending.current.delete(key);
         }
@@ -4330,6 +4361,12 @@ export function useWorkbench() {
       })
       .finally(() => {
         readReceiptsInFlight.current.delete(key);
+        if (
+          readCatchUpPending.current.has(key) &&
+          isReadCatchUpReady(captureSessionReadSnapshot(hostId, sessionId))
+        ) {
+          setReadCatchUpTick((tick) => tick + 1);
+        }
       });
     return () => {
       cancelled = true;
