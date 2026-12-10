@@ -236,6 +236,7 @@ export type SessionStatePatch = {
   pinned_at?: number;
   updated_at: number;
   last_event_seq: number;
+  unread_seq?: number;
   native_id?: string;
   parent_session_id?: string;
   side_chat_status?: Status;
@@ -249,6 +250,7 @@ export type SessionStateUpsert = {
   session: Session;
   updated_at: number;
   last_event_seq: number;
+  unread_seq?: number;
 };
 export type ExecutionPhase = "waiting" | "thinking" | "replying";
 export type ContextUsage = {

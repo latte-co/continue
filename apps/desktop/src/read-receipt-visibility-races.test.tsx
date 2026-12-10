@@ -102,6 +102,7 @@ afterEach(() => {
 async function reviewFixture(
   initial: Partial<Session> = {},
   testHost = "local",
+  startFocused = true,
 ) {
   if (testHost !== "local")
     mocks.loadHosts.mockResolvedValue([
@@ -109,7 +110,7 @@ async function reviewFixture(
       { id: testHost, name: "Devbox", target: "devbox" },
     ]);
   unread = false;
-  focused = true;
+  focused = startFocused;
   let row: Session = {
     ...session(),
     status: "completed",
@@ -118,6 +119,7 @@ async function reviewFixture(
   };
   let seq = 1;
   let lastEventSeq = 1;
+  let unreadSeq = 7;
   let receipts = 0;
   const base = mocks.request.getMockImplementation()!;
   mocks.connect.mockResolvedValue({
@@ -155,6 +157,7 @@ async function reviewFixture(
             archived: row.archived,
             updated_at: seq,
             last_event_seq: lastEventSeq,
+            unread_seq: unreadSeq,
             agent_session_open: row.agent_session_open,
             agent_session_busy: row.agent_session_busy,
             ...(row.side_chat_status
@@ -163,7 +166,14 @@ async function reviewFixture(
           },
         ],
     upserts: reset
-      ? [{ session: { ...row }, last_event_seq: lastEventSeq, updated_at: seq }]
+      ? [
+          {
+            session: { ...row },
+            last_event_seq: lastEventSeq,
+            unread_seq: unreadSeq,
+            updated_at: seq,
+          },
+        ]
       : [],
   });
   mocks.request.mockImplementation(async (host, req: Request) => {
@@ -487,4 +497,87 @@ it("keeps side B unread when it finished while another parent was selected", asy
     true,
     true,
   ]);
+});
+
+it("keeps an already-unread background completion protected until the tasks pane is viewed", async () => {
+  const f = await reviewFixture({ unread: true }, "local", false);
+  const v = f.hook.result;
+  const base = mocks.request.getMockImplementation()!;
+  const reads: Array<number | undefined> = [];
+  let durableUnread = true;
+  let recovering = false;
+  let newerState = 0;
+  let syncCount = 0;
+  mocks.request.mockImplementation(async (host, r: Request) => {
+    if (r.method === "mark_session_unread" && !r.unread) {
+      reads.push(r.expected_state_seq);
+      if (reads.length === 1) {
+        newerState = (r.expected_state_seq ?? 1) + 1;
+        recovering = true;
+        durableUnread = true;
+      } else {
+        durableUnread = false;
+      }
+      return {
+        kind: "session",
+        session: { ...v.current.session!, unread: durableUnread },
+      };
+    }
+    if (r.method === "sync_session_states" && recovering) {
+      recovering = false;
+      syncCount++;
+      const parent: SessionStatePatch = {
+        id: "s",
+        project_id: "p",
+        archived: false,
+        status: "completed",
+        unread: true,
+        updated_at: newerState,
+        last_event_seq: 1,
+        unread_seq: 8,
+        agent_session_open: true,
+        agent_session_busy: false,
+      };
+      return {
+        kind: "session_states",
+        server_id: "fixture-srv",
+        reset: false,
+        state_seq: newerState,
+        runtime_seq: 1,
+        patches: [parent],
+        upserts: [],
+      };
+    }
+    if (
+      r.method === "poll" ||
+      r.method === "poll_sync" ||
+      r.method === "history"
+    ) {
+      return new Promise(() => {});
+    }
+    return base(host, r);
+  });
+
+  focused = true;
+  await act(async () => {
+    v.current.openSession({ ...v.current.session!, hostId: "local" });
+    await flushReadRecovery();
+  });
+
+  expect([reads.length, syncCount, durableUnread]).toEqual([1, 1, true]);
+
+  await act(async () => {
+    updateWorkspace(v.current.workspaceId, {
+      tabs: [{ id: "subagents", kind: "subagents" }],
+      current: "subagents",
+      visible: true,
+      expanded: true,
+      conversationActive: false,
+    });
+    await flushReadRecovery();
+  });
+
+  expect(reads).toHaveLength(2);
+  expect(durableUnread).toBe(false);
+  expect(v.current.session?.unread).toBe(false);
 });

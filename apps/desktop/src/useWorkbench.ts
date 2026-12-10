@@ -153,6 +153,7 @@ type SessionSyncWatermark = {
   order?: number;
   archived?: boolean;
   projectId?: string;
+  unreadSeq?: number;
   session?: Session;
   patch?: Extract<Response, { kind: "session_states" }>["patches"][number];
 };
@@ -164,6 +165,7 @@ type SessionReadSnapshot = {
   runtimeSeq: number;
   lastEventSeq: number;
   hasLastEventSeq: boolean;
+  unreadSeq: number | undefined;
   status: Session["status"] | undefined;
   sideChatStatus: Session["side_chat_status"] | undefined;
   localMutationGen: number;
@@ -207,6 +209,7 @@ type HostCompensationOptions = {
 
 type KnownSessionMeta = {
   lastEventSeq?: number;
+  unreadSeq?: number;
   active: boolean;
   unread: boolean;
 };
@@ -803,6 +806,7 @@ export function useWorkbench() {
             order: appliedSessionOrder.current,
             archived: upsert.session.archived,
             projectId: upsert.session.project_id,
+            unreadSeq: upsert.unread_seq,
             session: upsert.session,
           },
         );
@@ -817,6 +821,7 @@ export function useWorkbench() {
             order: appliedSessionOrder.current,
             archived: patch.archived,
             projectId: patch.project_id,
+            unreadSeq: patch.unread_seq,
             patch,
           },
         );
@@ -886,6 +891,7 @@ export function useWorkbench() {
             order: appliedSessionOrder.current,
             archived: upsert.session.archived,
             projectId: upsert.session.project_id,
+            unreadSeq: upsert.unread_seq,
             session: upsert.session,
           },
         );
@@ -900,6 +906,7 @@ export function useWorkbench() {
           order: appliedSessionOrder.current,
           archived: patch.archived,
           projectId: patch.project_id,
+          unreadSeq: patch.unread_seq ?? prevWm?.unreadSeq,
           ...(prevWm?.session
             ? { session: applySessionPatch(prevWm.session, patch) }
             : {}),
@@ -1004,6 +1011,8 @@ export function useWorkbench() {
     let observedSelectedInFrame = false;
     for (const upsert of effectiveFrame.upserts) {
       const upsertKey = JSON.stringify([targetHostId, upsert.session.id]);
+      const previousUnreadSeq =
+        knownSessionMeta.current.get(upsertKey)?.unreadSeq;
       observeUnreadEpoch(upsertKey, upsert.session.unread);
       if (
         prevSelectedBeforeFrame &&
@@ -1018,18 +1027,25 @@ export function useWorkbench() {
             fromStateSync: true,
             itemLastEventSeq: upsert.last_event_seq,
             prevKnownLastEventSeq: prevSelectedKnownLastEventSeq,
+            unreadGenerationAdvanced:
+              previousUnreadSeq !== undefined &&
+              upsert.unread_seq !== undefined &&
+              upsert.unread_seq > previousUnreadSeq,
             settledSideIds: settledSideIdsByParent.get(upsert.session.id),
           },
         );
       }
       knownSessionMeta.current.set(upsertKey, {
         lastEventSeq: upsert.last_event_seq,
+        unreadSeq: upsert.unread_seq ?? previousUnreadSeq,
         active: isSessionStatusActive(upsert.session),
         unread: upsert.session.unread,
       });
     }
     for (const patch of effectiveFrame.patches) {
       const patchKey = JSON.stringify([targetHostId, patch.id]);
+      const previousUnreadSeq =
+        knownSessionMeta.current.get(patchKey)?.unreadSeq;
       observeUnreadEpoch(patchKey, patch.unread);
       if (prevSelectedBeforeFrame && patch.id === prevSelectedBeforeFrame.id) {
         observedSelectedInFrame = true;
@@ -1041,12 +1057,17 @@ export function useWorkbench() {
             fromStateSync: true,
             itemLastEventSeq: patch.last_event_seq,
             prevKnownLastEventSeq: prevSelectedKnownLastEventSeq,
+            unreadGenerationAdvanced:
+              previousUnreadSeq !== undefined &&
+              patch.unread_seq !== undefined &&
+              patch.unread_seq > previousUnreadSeq,
             settledSideIds: settledSideIdsByParent.get(patch.id),
           },
         );
       }
       knownSessionMeta.current.set(patchKey, {
         lastEventSeq: patch.last_event_seq,
+        unreadSeq: patch.unread_seq ?? previousUnreadSeq,
         active:
           patch.status === "running" ||
           patch.status === "waiting" ||
@@ -1616,6 +1637,7 @@ export function useWorkbench() {
       runtimeSeq: sWm?.runtimeSeq ?? hostWm?.resetRuntimeSeq ?? 0,
       lastEventSeq: Math.max(meta?.lastEventSeq ?? 0, fgCursor),
       hasLastEventSeq,
+      unreadSeq: sWm?.unreadSeq ?? meta?.unreadSeq,
       status: current?.status,
       sideChatStatus: current?.side_chat_status,
       localMutationGen: localSessionMutations.current.get(key)?.gen ?? 0,
@@ -1701,6 +1723,16 @@ export function useWorkbench() {
           next.hasLastEventSeq &&
           (!previous.hasLastEventSeq ||
             next.lastEventSeq > previous.lastEventSeq);
+        const unreadGenerationAdvanced =
+          previous.unreadSeq !== undefined &&
+          next.unreadSeq !== undefined &&
+          next.unreadSeq > previous.unreadSeq;
+        if (unreadGenerationAdvanced && !eventsDiscovered) {
+          // The server can advance the unread generation for a background
+          // completion without adding a transcript event. Preserve that unseen
+          // pane even when the state frame carried no patch to observe.
+          ensureDeferredUnread(deferredKey).background = true;
+        }
         const newDeferredReason = hasNewDeferredUnreadReason(
           deferredKey,
           deferredBefore,
@@ -2006,6 +2038,7 @@ export function useWorkbench() {
       fromStateSync?: boolean;
       itemLastEventSeq?: number;
       prevKnownLastEventSeq?: number;
+      unreadGenerationAdvanced?: boolean;
     },
   ) {
     if (
@@ -2067,6 +2100,15 @@ export function useWorkbench() {
     const mainEventAdvancedFromSync =
       options?.fromStateSync === true &&
       (options.itemLastEventSeq ?? 0) > (options.prevKnownLastEventSeq ?? 0);
+    if (
+      options?.unreadGenerationAdvanced === true &&
+      prev?.unread &&
+      !mainEventAdvancedFromSync
+    ) {
+      // A settled background task can advance the unread generation without a
+      // new transcript event even though the boolean was already true.
+      ensureDeferredUnread(key).background = true;
+    }
     if (mainEventAdvancedFromSync && !isMainConversationVisible()) {
       ensureDeferredUnread(key).mainHidden = true;
     }
@@ -2913,6 +2955,7 @@ export function useWorkbench() {
       const prev = knownSessionMeta.current.get(scope);
       knownSessionMeta.current.set(scope, {
         lastEventSeq: Math.max(prev?.lastEventSeq ?? 0, seq),
+        unreadSeq: prev?.unreadSeq,
         active: isSessionStatusActive(currentSession),
         unread: currentSession.unread,
       });
