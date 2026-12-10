@@ -51,6 +51,13 @@ export type WorkspaceTab = {
   | { id: string; kind: "browser"; url: string; title: string }
   | {
       id: string;
+      kind: "htmlPreview";
+      path: string;
+      title: string;
+      source: "project" | "local";
+    }
+  | {
+      id: string;
       kind: "terminal";
       terminal: TerminalInfo;
       sessionId?: string;
@@ -285,24 +292,33 @@ export function readWorkspace(key: string): WorkspaceState {
                       typeof tab.title === "string" &&
                       typeof tab.url === "string" &&
                       (tab.url === "" || webLink(tab.url) !== null)
-                    : tab.kind === "turnChanges"
-                      ? typeof tab.requestId === "string" &&
-                        !!tab.requestId &&
-                        tab.requestId.length <= 256 &&
-                        typeof tab.sessionId === "string" &&
-                        !!tab.sessionId &&
+                    : tab.kind === "htmlPreview"
+                      ? !!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(
+                          tab.id,
+                        ) &&
+                        typeof tab.path === "string" &&
+                        !!tab.path &&
                         typeof tab.title === "string" &&
-                        (tab.file === undefined || typeof tab.file === "string")
-                      : tab.kind === "subagent"
-                        ? typeof tab.taskId === "string" &&
-                          !!tab.taskId &&
-                          typeof tab.title === "string"
-                        : tab.kind === "terminal" &&
-                          tab.terminal?.id === tab.id &&
-                          typeof tab.terminal.project_id === "string" &&
-                          typeof tab.terminal.title === "string" &&
-                          (tab.sessionId === undefined ||
-                            typeof tab.sessionId === "string");
+                        (tab.source === "project" || tab.source === "local")
+                      : tab.kind === "turnChanges"
+                        ? typeof tab.requestId === "string" &&
+                          !!tab.requestId &&
+                          tab.requestId.length <= 256 &&
+                          typeof tab.sessionId === "string" &&
+                          !!tab.sessionId &&
+                          typeof tab.title === "string" &&
+                          (tab.file === undefined ||
+                            typeof tab.file === "string")
+                        : tab.kind === "subagent"
+                          ? typeof tab.taskId === "string" &&
+                            !!tab.taskId &&
+                            typeof tab.title === "string"
+                          : tab.kind === "terminal" &&
+                            tab.terminal?.id === tab.id &&
+                            typeof tab.terminal.project_id === "string" &&
+                            typeof tab.terminal.title === "string" &&
+                            (tab.sessionId === undefined ||
+                              typeof tab.sessionId === "string");
         if (valid) ids.add(tab.id);
         return valid;
       });
@@ -808,6 +824,61 @@ export function openBrowser(workspaceId: string, value = "", newTab = false) {
   });
 }
 
+function htmlPreviewTitle(path: string): string {
+  const clean = path.replace(/\/+$/, "");
+  return clean.split("/").at(-1) || path;
+}
+
+export function openHtmlPreview(
+  workspaceId: string,
+  target: {
+    path: string;
+    source: "project" | "local";
+    title?: string;
+    hostId?: string;
+    hostName?: string;
+    project?: Project;
+  },
+  newTab = true,
+) {
+  const cleanPath = target.path.trim();
+  if (!cleanPath) return;
+  updateWorkspace(workspaceId, (state) => {
+    const existing = !newTab
+      ? state.tabs.find(
+          (tab) =>
+            tab.kind === "htmlPreview" &&
+            tab.source === target.source &&
+            tab.path === cleanPath &&
+            (tab.hostId ?? "") === (target.hostId ?? "") &&
+            (tab.project?.id ?? "") === (target.project?.id ?? ""),
+        )
+      : undefined;
+    if (
+      !existing &&
+      state.tabs.filter((tab) => tab.kind === "htmlPreview").length >= 32
+    )
+      throw new Error("最多打开 32 个 HTML 预览标签");
+    const id = existing?.id ?? crypto.randomUUID();
+    const tab: WorkspaceTab = {
+      id,
+      kind: "htmlPreview",
+      path: cleanPath,
+      source: target.source,
+      title: target.title?.trim() || htmlPreviewTitle(cleanPath),
+      ...(target.hostId ? { hostId: target.hostId } : {}),
+      ...(target.hostName ? { hostName: target.hostName } : {}),
+      ...(target.project ? { project: target.project } : {}),
+    };
+    return {
+      tabs: existing ? state.tabs : [...state.tabs, tab],
+      current: id,
+      visible: true,
+      conversationActive: false,
+    };
+  });
+}
+
 export function openTaskInfo(workspaceId: string) {
   updateWorkspace(workspaceId, (state) => ({
     tabs: state.tabs.some((tab) => tab.id === "taskInfo")
@@ -932,6 +1003,10 @@ export function syncProjectInWorkspaces(
       }
       if (tabPathChanged) {
         if (nextTab.kind === "artifact" && !nextTab.path.startsWith("/")) {
+          keyChanged = true;
+          return [];
+        }
+        if (nextTab.kind === "htmlPreview" && nextTab.source === "project") {
           keyChanged = true;
           return [];
         }

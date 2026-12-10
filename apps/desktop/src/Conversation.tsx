@@ -31,6 +31,7 @@ import {
   useState,
 } from "react";
 import { MessageActionsProvider } from "./MessageContent";
+import type { HtmlPreviewRequest } from "./messageActions";
 import { useSessionMessageActions } from "./useSessionMessageActions";
 import { DraftStore, useDraft, type Draft } from "./drafts";
 import { useStatusIssues } from "./statusNotices";
@@ -102,6 +103,7 @@ interface Props {
   openSubagents?: () => void;
   openTurnChanges?: (changes: TurnChanges, path?: string) => void;
   openFile?: (path: string) => void;
+  openHtmlPreview?: (target: HtmlPreviewRequest) => void;
   openModelSettings?: () => void;
   drafts: DraftStore;
   agent?: AgentInfo;
@@ -189,6 +191,7 @@ export function Conversation({
   focusRequest,
   openTurnChanges,
   openFile,
+  openHtmlPreview,
   openModelSettings,
   drafts,
   agent,
@@ -482,6 +485,7 @@ export function Conversation({
     projectRoot: project?.path,
     events,
     openFile,
+    openHtmlPreview,
     reportError: setInlineRefError,
   });
   const stopGeneration = useRef(0);

@@ -16,6 +16,7 @@ import {
   Square,
 } from "lucide-react";
 import { MessageActionsProvider, MessageContent } from "./MessageContent";
+import type { HtmlPreviewRequest } from "./messageActions";
 import { WorkingStatus } from "./WorkingStatus";
 import type { Event, Subagent, SubagentStatus } from "./protocol";
 import { useSessionMessageActions } from "./useSessionMessageActions";
@@ -299,6 +300,7 @@ export function SubagentsPanel({
   projectPath,
   parentEvents,
   openFile,
+  openHtmlPreview,
   active = false,
   connected = true,
 }: {
@@ -311,6 +313,7 @@ export function SubagentsPanel({
   projectPath?: string;
   parentEvents?: readonly Event[];
   openFile?: (path: string) => void;
+  openHtmlPreview?: (target: HtmlPreviewRequest) => void;
   active?: boolean;
   connected?: boolean;
 }) {
@@ -537,6 +540,7 @@ export function SubagentsPanel({
     events: transcript.events,
     parentEvents,
     openFile,
+    openHtmlPreview,
     reportError: setInlineRefError,
   });
 

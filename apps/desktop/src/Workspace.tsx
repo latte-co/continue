@@ -1,12 +1,15 @@
 import { SourcePreview } from "./SourcePreview";
 import { BrowserPane } from "./BrowserPane";
+import { HtmlPreviewPane } from "./HtmlPreviewPane";
 import { SiteIcon } from "./SiteIcon";
 import { TaskChangesView } from "./TaskChangesView";
 import { ChangesView } from "./ChangesView";
+import type { HtmlPreviewRequest } from "./messageActions";
 import {
   openSubagent,
   openArtifact,
   openBrowser,
+  openHtmlPreview,
   openSideChatTab,
   readWorkspace,
   requestSideChatFocus,
@@ -173,6 +176,7 @@ const labels = {
   sideChat: "侧边聊天",
   artifact: "文件产物",
   browser: "浏览器",
+  htmlPreview: "HTML 预览",
   terminal: "终端",
   files: "文件",
   diff: "变更",
@@ -230,6 +234,7 @@ const icons = {
   sideChat: MessageCircle,
   artifact: FileText,
   browser: Globe2,
+  htmlPreview: Globe2,
   subagents: Bot,
   terminal: TerminalSquare,
   files: Files,
@@ -250,6 +255,7 @@ export function Workspace({
   sessionId,
   parentEvents,
   openFile,
+  openHtmlPreview: onOpenHtmlPreview,
   lastTurnVersion,
   conversationTitle = "对话",
   sidebarOpen = true,
@@ -273,6 +279,7 @@ export function Workspace({
   sessionId?: string;
   parentEvents?: readonly Event[];
   openFile?: (path: string) => void;
+  openHtmlPreview?: (target: HtmlPreviewRequest) => void;
   lastTurnVersion?: string;
   conversationTitle?: string;
   sidebarOpen?: boolean;
@@ -349,6 +356,7 @@ export function Workspace({
             sessionId={selected ? sessionId : page.sessionId}
             parentEvents={selected ? parentEvents : undefined}
             openFile={selected ? openFile : undefined}
+            openHtmlPreview={selected ? onOpenHtmlPreview : undefined}
             lastTurnVersion={selected ? lastTurnVersion : undefined}
             conversationTitle={selected ? conversationTitle : ""}
             sidebarOpen={sidebarOpen}
@@ -383,6 +391,7 @@ const WorkspacePage = memo(function WorkspacePage({
   sessionId,
   parentEvents,
   openFile,
+  openHtmlPreview: onOpenHtmlPreview,
   lastTurnVersion,
   conversationTitle,
   sidebarOpen,
@@ -412,6 +421,7 @@ const WorkspacePage = memo(function WorkspacePage({
   sessionId?: string;
   parentEvents?: readonly Event[];
   openFile?: (path: string) => void;
+  openHtmlPreview?: (target: HtmlPreviewRequest) => void;
   lastTurnVersion?: string;
   conversationTitle: string;
   sidebarOpen: boolean;
@@ -1115,7 +1125,9 @@ const WorkspacePage = memo(function WorkspacePage({
                 ? `${tab.terminal.title} (${badge}) · ${tab.hostName ?? hostName}`
                 : `${tab.terminal.title} · ${tab.hostName ?? hostName}`;
             })()
-          : tab.kind === "turnChanges" || tab.kind === "browser"
+          : tab.kind === "turnChanges" ||
+              tab.kind === "browser" ||
+              tab.kind === "htmlPreview"
             ? tab.title
             : labels[tab.kind];
   return (
@@ -1657,6 +1669,18 @@ const WorkspacePage = memo(function WorkspacePage({
                   active && !conversationActive && current === tab.id && !menu
                 }
               />
+            ) : tab.kind === "htmlPreview" ? (
+              <HtmlPreviewPane
+                hostId={tabHostId}
+                project={tabProject}
+                tab={tab}
+                active={
+                  active &&
+                  !conversationActive &&
+                  current === tab.id &&
+                  (tab.source === "local" || connected)
+                }
+              />
             ) : tab.kind === "terminal" ? (
               <TerminalPane
                 hostId={tabHostId}
@@ -1756,6 +1780,7 @@ const WorkspacePage = memo(function WorkspacePage({
                 projectPath={project?.path}
                 parentEvents={parentEvents}
                 openFile={openFile}
+                openHtmlPreview={onOpenHtmlPreview}
                 connected={connected}
                 active={
                   active &&
@@ -1807,6 +1832,23 @@ const WorkspacePage = memo(function WorkspacePage({
                     }),
                   )
                 }
+                openHtmlPreview={(target) => {
+                  try {
+                    openHtmlPreview(
+                      workspaceId,
+                      {
+                        ...target,
+                        hostId: tabHostId,
+                        hostName: tab.hostName ?? hostName,
+                        project:
+                          target.source === "project" ? tabProject : undefined,
+                      },
+                      true,
+                    );
+                  } catch (e) {
+                    setError(message(e));
+                  }
+                }}
                 active={
                   active &&
                   !conversationActive &&

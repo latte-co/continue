@@ -941,3 +941,70 @@ it("renders project PDF files in the right-hand file browser via SourcePreview w
   expect(screen.getByRole("button", { name: "系统预览" })).toBeTruthy();
   expect(screen.queryByText("此格式可使用系统预览打开。")).toBeNull();
 });
+
+it("toggles HTML preview in WorkspaceFiles and exposes HTML open choices on right-click in the file tree", async () => {
+  const html = "<!doctype html><html><body><h2>Preview</h2></body></html>";
+  const openHtmlPreview = vi.fn();
+  mocks.invoke.mockResolvedValue(undefined);
+  mocks.request.mockImplementation(async (_host, r) => {
+    if (r.method === "files") {
+      return {
+        kind: "files",
+        entries: [
+          { name: "demo.html", path: "demo.html", directory: false },
+          { name: "notes.txt", path: "notes.txt", directory: false },
+        ],
+      };
+    }
+    if (r.method === "read_file") {
+      return { kind: "content", text: html, truncated: false };
+    }
+    return { kind: "files", entries: [] };
+  });
+
+  render(
+    <WorkspaceFiles
+      hostId="local"
+      project={{ id: "p", name: "Project", path: "/project" }}
+      active
+      tab="files"
+      path=""
+      file="demo.html"
+      navigate={() => {}}
+      openHtmlPreview={openHtmlPreview}
+    />,
+  );
+
+  // Opens as source in files tab, then toggles rendered HTML preview.
+  expect(
+    (await screen.findByRole("region", { name: "文件内容" })).textContent,
+  ).toContain("<h2>Preview</h2>");
+  fireEvent.click(screen.getByRole("button", { name: "预览 HTML" }));
+  const frame = screen.getByTitle("HTML 预览");
+  expect(frame.getAttribute("sandbox")).toBe("");
+  expect(frame.getAttribute("srcdoc")).toBe(html);
+
+  // Header buttons open in new built-in tab or system browser.
+  fireEvent.click(screen.getByRole("button", { name: "在内置新标签页中打开" }));
+  expect(openHtmlPreview).toHaveBeenCalledWith({
+    path: "demo.html",
+    source: "project",
+  });
+  fireEvent.click(screen.getByRole("button", { name: "在系统浏览器中打开" }));
+  await waitFor(() =>
+    expect(mocks.invoke).toHaveBeenCalledWith("open_path", {
+      path: "/project/demo.html",
+    }),
+  );
+
+  // Right-clicking demo.html in the file tree pops up the hyperlink-style open menu.
+  const treeEntry = await screen.findByRole("button", { name: "demo.html" });
+  fireEvent.contextMenu(treeEntry);
+  expect(
+    screen.getAllByRole("menuitem").map((item) => item.textContent?.trim()),
+  ).toEqual(["在内置新标签页中打开", "在系统浏览器中打开", "查看源码"]);
+  fireEvent.click(
+    screen.getByRole("menuitem", { name: "在内置新标签页中打开" }),
+  );
+  expect(openHtmlPreview).toHaveBeenCalledTimes(2);
+});

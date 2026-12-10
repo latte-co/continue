@@ -35,6 +35,7 @@ import {
   Folder,
   FolderOpen,
   Globe,
+  Globe2,
   MessageCircle,
   Save,
 } from "lucide-react";
@@ -64,7 +65,8 @@ import {
 } from "./messageActions";
 import type { PathReference } from "./sessionPathResolver";
 import type { SourceData } from "./sourceLoader";
-import { webLink } from "./browserLinks";
+import { readLinkTarget, webLink } from "./browserLinks";
+import { isHtmlFile } from "./fileTypes";
 
 export function CopyButton({
   text,
@@ -213,11 +215,65 @@ function projectRelative(
     ? `${full.slice(base.length + 1)}${trailingSlash}`
     : null;
 }
-function openInlineReference(
+function resolveHtmlPreviewTarget(
+  reference: PathReference,
+  actions: MessageActions,
+): { path: string; source: "project" | "local" } | null {
+  if (reference.path.endsWith("/") || !isHtmlFile(reference.path)) return null;
+  if (reference.kind === "projectPath") {
+    return { path: reference.path, source: "project" };
+  }
+  const relative = projectRelative(actions.projectRoot, reference.path);
+  if (relative) {
+    return { path: relative, source: "project" };
+  }
+  return actions.localHost ? { path: reference.path, source: "local" } : null;
+}
+
+function openHtmlInSystemBrowser(
   reference: PathReference,
   actions: MessageActions,
   report: (text: string) => void,
 ) {
+  if (!actions.localHost) return;
+  if (reference.kind === "projectPath" && actions.projectRoot === undefined) {
+    return;
+  }
+  const target =
+    reference.kind === "projectPath"
+      ? absolutePath(actions.projectRoot, reference.path)
+      : reference.path;
+  void invoke("open_path", { path: target }).catch((e) => report(message(e)));
+}
+
+function openInlineReference(
+  reference: PathReference,
+  actions: MessageActions,
+  report: (text: string) => void,
+  options?: { forceNewTab?: boolean },
+) {
+  if (
+    !reference.path.endsWith("/") &&
+    isHtmlFile(reference.path) &&
+    actions.openHtmlPreview
+  ) {
+    const htmlTarget = resolveHtmlPreviewTarget(reference, actions);
+    const target = options?.forceNewTab ? "internal" : readLinkTarget();
+    const canOpenSystem =
+      Boolean(actions.localHost) &&
+      (reference.kind === "externalPath" || actions.projectRoot !== undefined);
+    if (target === "system" && canOpenSystem) {
+      openHtmlInSystemBrowser(reference, actions, report);
+      return;
+    }
+    if (htmlTarget) {
+      actions.openHtmlPreview({
+        ...htmlTarget,
+        newTab: Boolean(options?.forceNewTab),
+      });
+      return;
+    }
+  }
   if (reference.kind === "projectPath") {
     actions.openFile?.(reference.path);
     return;
@@ -353,23 +409,82 @@ function inlineRefMenuItems(
   const runAction: RunWithResolved = runWithResolved ?? ((fn) => fn(reference));
   const directory = reference.path.endsWith("/");
   const file = !directory;
+  const isHtml = file && isHtmlFile(reference.path);
   const items: InlineRefMenuItem[] = [];
-  // The open action exists only where something can actually open: the file
-  // tab for project paths (or absolutes inside the root), or the guarded
-  // system opener for other local absolutes. Remote paths stay copy-only.
-  const openable =
-    reference.kind === "projectPath" ||
-    actions.localHost ||
-    (actions.openFile !== undefined &&
-      projectRelative(actions.projectRoot, reference.path) !== null);
-  if (openable)
-    items.push({
-      key: "open",
-      icon: directory ? <FolderOpen size={16} /> : <FileText size={16} />,
-      label: "打开文件",
-      run: () =>
-        runAction((resolved) => openInlineReference(resolved, actions, report)),
-    });
+  if (isHtml) {
+    const canOpenInternal =
+      actions.openHtmlPreview !== undefined &&
+      resolveHtmlPreviewTarget(reference, actions) !== null;
+    const canOpenSystem =
+      Boolean(actions.localHost) &&
+      (reference.kind === "externalPath" || actions.projectRoot !== undefined);
+    const canOpenSourceFile =
+      actions.openFile !== undefined &&
+      (reference.kind === "projectPath" ||
+        projectRelative(actions.projectRoot, reference.path) !== null);
+    if (canOpenInternal) {
+      items.push({
+        key: "open-html-internal",
+        icon: <Globe2 size={16} />,
+        label: "在内置新标签页中打开",
+        run: () =>
+          runAction((resolved) => {
+            const target = resolveHtmlPreviewTarget(resolved, actions);
+            if (target) {
+              actions.openHtmlPreview?.({ ...target, newTab: true });
+            }
+          }),
+      });
+    }
+    if (canOpenSystem) {
+      items.push({
+        key: "open-html-system",
+        icon: <ExternalLink size={16} />,
+        label: "在系统浏览器中打开",
+        run: () =>
+          runAction((resolved) =>
+            openHtmlInSystemBrowser(resolved, actions, report),
+          ),
+      });
+    }
+    if (canOpenInternal || canOpenSystem) {
+      items.push({ key: "sep-html", separator: true });
+    }
+    if (canOpenSourceFile) {
+      items.push({
+        key: "open",
+        icon: <FileText size={16} />,
+        label: "查看源码",
+        run: () =>
+          runAction((resolved) => {
+            const target =
+              resolved.kind === "projectPath"
+                ? resolved.path
+                : projectRelative(actions.projectRoot, resolved.path);
+            if (target) actions.openFile?.(target);
+          }),
+      });
+    }
+  } else {
+    // The open action exists only where something can actually open: the file
+    // tab for project paths (or absolutes inside the root), or the guarded
+    // system opener for other local absolutes. Remote paths stay copy-only.
+    const openable =
+      reference.kind === "projectPath" ||
+      actions.localHost ||
+      (actions.openFile !== undefined &&
+        projectRelative(actions.projectRoot, reference.path) !== null);
+    if (openable)
+      items.push({
+        key: "open",
+        icon: directory ? <FolderOpen size={16} /> : <FileText size={16} />,
+        label: "打开文件",
+        run: () =>
+          runAction((resolved) =>
+            openInlineReference(resolved, actions, report),
+          ),
+      });
+  }
   if (actions.localHost) {
     // Without a project root the resolved editor target would be the bare
     // relative path and always fail, so hide the item instead.
@@ -557,15 +672,19 @@ function InlineCodeRef({ children }: { children?: ReactNode }) {
     return <code>{children}</code>;
   const report = actions.reportError ?? (() => undefined);
   const directory = reference.path.endsWith("/");
+  const isHtml = !directory && isHtmlFile(reference.path);
   const local = reference.kind === "externalPath";
-  const title = local
-    ? actions.localHost
-      ? "打开文件，右键查看更多操作"
-      : "点击复制路径，右键查看更多操作"
-    : "在工作区中打开，右键查看更多操作";
-  const open = () =>
+  const title =
+    isHtml && (actions.openHtmlPreview || actions.localHost)
+      ? "打开 HTML，右键选择打开方式"
+      : local
+        ? actions.localHost
+          ? "打开文件，右键查看更多操作"
+          : "点击复制路径，右键查看更多操作"
+        : "在工作区中打开，右键查看更多操作";
+  const open = (forceNewTab = false) =>
     runWithResolved((resolved) =>
-      openInlineReference(resolved, actions, report),
+      openInlineReference(resolved, actions, report, { forceNewTab }),
     );
   // Codex-style hover: reveal the full path (resolved against the project
   // root or active session `cd` directory when known) plus a muted hint.
@@ -577,11 +696,13 @@ function InlineCodeRef({ children }: { children?: ReactNode }) {
     ? `${tipPath} (${reference.line.includes("-") ? "lines" : "line"} ${reference.line})`
     : tipPath;
   const tipHint =
-    reference.kind === "projectPath"
-      ? "左键在工作区打开 · 右键更多操作"
-      : actions.localHost
-        ? "左键打开 · 右键更多操作"
-        : "点击复制路径 · 右键更多操作";
+    isHtml && (actions.openHtmlPreview || actions.localHost)
+      ? "左键预览 HTML · 右键选择打开方式"
+      : reference.kind === "projectPath"
+        ? "左键在工作区打开 · 右键更多操作"
+        : actions.localHost
+          ? "左键打开 · 右键更多操作"
+          : "点击复制路径 · 右键更多操作";
   const items = inlineRefMenuItems(reference, actions, report, runWithResolved);
   return (
     <code className="inline-code-ref">
@@ -589,9 +710,16 @@ function InlineCodeRef({ children }: { children?: ReactNode }) {
         className="inline-ref-button"
         aria-label={title}
         aria-describedby={hover && !point ? tipId : undefined}
-        onClick={() => {
+        onClick={(event) => {
           cancelHover();
-          open();
+          open(event.metaKey || event.ctrlKey);
+        }}
+        onAuxClick={(event) => {
+          if (isHtml && event.button === 1) {
+            event.preventDefault();
+            cancelHover();
+            open(true);
+          }
         }}
         onMouseEnter={(event) => scheduleHover(event.currentTarget)}
         onMouseLeave={cancelHover}
@@ -684,6 +812,7 @@ function MarkdownLink({
   if (reference.kind === "projectPath" && !actions.openFile) return inert;
   if (reference.kind === "externalPath" && !provided) return inert;
   const report = actions.reportError ?? (() => undefined);
+  const isHtml = !reference.path.endsWith("/") && isHtmlFile(reference.path);
   return (
     <>
       <button
@@ -692,11 +821,23 @@ function MarkdownLink({
         title={reference.path}
         onMouseEnter={triggerResolve}
         onFocus={triggerResolve}
-        onClick={() =>
+        onClick={(event) =>
           runWithResolved((resolved) =>
-            openInlineReference(resolved, actions, report),
+            openInlineReference(resolved, actions, report, {
+              forceNewTab: event.metaKey || event.ctrlKey,
+            }),
           )
         }
+        onAuxClick={(event) => {
+          if (isHtml && event.button === 1) {
+            event.preventDefault();
+            runWithResolved((resolved) =>
+              openInlineReference(resolved, actions, report, {
+                forceNewTab: true,
+              }),
+            );
+          }
+        }}
         onContextMenu={(event) => {
           event.preventDefault();
           triggerResolve();
@@ -897,7 +1038,23 @@ export function UserInlineReferenceChip({
           type="button"
           className="composer-inline-reference user-inline-reference"
           title={reference.path}
-          onClick={() => openInlineReference(pathRef, actions, report)}
+          onClick={(event) =>
+            openInlineReference(pathRef, actions, report, {
+              forceNewTab: event.metaKey || event.ctrlKey,
+            })
+          }
+          onAuxClick={(event) => {
+            if (
+              !reference.directory &&
+              isHtmlFile(pathRef.path) &&
+              event.button === 1
+            ) {
+              event.preventDefault();
+              openInlineReference(pathRef, actions, report, {
+                forceNewTab: true,
+              });
+            }
+          }}
           onContextMenu={openMenu}
         >
           {content}

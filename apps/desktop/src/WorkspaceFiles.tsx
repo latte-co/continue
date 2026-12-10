@@ -3,16 +3,27 @@ import { SourcePreview } from "./SourcePreview";
 import {
   FilePreviewError,
   FileTextView,
+  isHtmlFile,
   isMarkdownFile,
   isRichPreviewFile,
 } from "./FileTextView";
 import { useEffect, useState } from "react";
-import { Code2, Eye, Folders, RefreshCw, WrapText } from "lucide-react";
+import { invoke } from "@tauri-apps/api/core";
+import {
+  Code2,
+  ExternalLink,
+  Eye,
+  Folders,
+  Globe2,
+  RefreshCw,
+  WrapText,
+} from "lucide-react";
 import type { FileEntry, Project } from "./protocol";
 import { request, message } from "./api";
 import { ChangesView } from "./ChangesView";
 import { WorkspaceFileTree } from "./WorkspaceFileTree";
 import { useFileTreeWidth } from "./useFileTreeWidth";
+import { useStatusIssues } from "./statusNotices";
 import {
   Badge,
   EmptyState,
@@ -45,6 +56,7 @@ export function WorkspaceFiles({
   sessionId,
   markdownPreviewRequest,
   clearMarkdownPreviewRequest,
+  openHtmlPreview,
 }: {
   hostId: string;
   project: Project;
@@ -57,6 +69,10 @@ export function WorkspaceFiles({
   sessionId?: string;
   markdownPreviewRequest?: number;
   clearMarkdownPreviewRequest?: () => void;
+  openHtmlPreview?: (target: {
+    path: string;
+    source: "project" | "local";
+  }) => void;
 }) {
   const [closing, setClosing] = useState(false);
   const active = visible && !closing;
@@ -69,6 +85,7 @@ export function WorkspaceFiles({
   );
   const [content, setContent] = useState("");
   const [error, setError] = useState("");
+  const [actionError, setActionError] = useState("");
   const [truncated, setTruncated] = useState(false);
   const [revision, refresh] = useState(0);
   const [loading, setLoading] = useState(false);
@@ -81,6 +98,53 @@ export function WorkspaceFiles({
     reference?.path,
     file,
   ]);
+  const [htmlState, setHtmlState] = useState(() => ({
+    scope: fileScope,
+    enabled: false,
+  }));
+  const htmlPreview =
+    isHtmlFile(file) && htmlState.scope === fileScope && htmlState.enabled;
+  useEffect(() => {
+    setHtmlState((current) =>
+      current.scope === fileScope
+        ? current
+        : { scope: fileScope, enabled: false },
+    );
+  }, [fileScope]);
+  useStatusIssues([
+    {
+      id: `workspace-files-open:${hostId}:${project.id}`,
+      title: "打开 HTML 失败",
+      error: active ? actionError : "",
+      action: { label: "知道了", run: () => setActionError("") },
+    },
+  ]);
+  const resolveHtmlTarget = (
+    targetPath: string,
+  ): { path: string; source: "project" | "local" } | null => {
+    if (!targetPath || !isHtmlFile(targetPath)) return null;
+    if (!reference && !targetPath.startsWith("/")) {
+      return { path: targetPath, source: "project" };
+    }
+    const root = project.path.replace(/\/+$/, "");
+    if (root && targetPath.startsWith(`${root}/`)) {
+      return { path: targetPath.slice(root.length + 1), source: "project" };
+    }
+    if (hostId === "local" && targetPath.startsWith("/")) {
+      return { path: targetPath, source: "local" };
+    }
+    return null;
+  };
+  const openInSystemBrowser = (targetPath: string) => {
+    if (hostId !== "local") return;
+    const absolute = targetPath.startsWith("/")
+      ? targetPath
+      : `${project.path.replace(/\/+$/, "")}/${targetPath.replace(/^\/+/, "")}`;
+    setActionError("");
+    void invoke("open_path", { path: absolute }).catch((cause) =>
+      setActionError(message(cause)),
+    );
+  };
   const [markdownState, setMarkdownState] = useState(() => ({
     scope: fileScope,
     request: markdownPreviewRequest,
@@ -249,12 +313,51 @@ export function WorkspaceFiles({
               {markdown ? <Code2 size={15} /> : <Eye size={15} />}
             </IconButton>
           )}
+          {isHtmlFile(file) && (
+            <>
+              <IconButton
+                size="sm"
+                label={htmlPreview ? "查看源码" : "预览 HTML"}
+                active={htmlPreview}
+                aria-pressed={htmlPreview}
+                disabled={!active}
+                onClick={() =>
+                  setHtmlState({ scope: fileScope, enabled: !htmlPreview })
+                }
+              >
+                {htmlPreview ? <Code2 size={15} /> : <Eye size={15} />}
+              </IconButton>
+              {openHtmlPreview && resolveHtmlTarget(file) && (
+                <IconButton
+                  size="sm"
+                  label="在内置新标签页中打开"
+                  disabled={!active}
+                  onClick={() => {
+                    const target = resolveHtmlTarget(file);
+                    if (target) openHtmlPreview(target);
+                  }}
+                >
+                  <Globe2 size={15} />
+                </IconButton>
+              )}
+              {hostId === "local" && (
+                <IconButton
+                  size="sm"
+                  label="在系统浏览器中打开"
+                  disabled={!active}
+                  onClick={() => openInSystemBrowser(file)}
+                >
+                  <ExternalLink size={15} />
+                </IconButton>
+              )}
+            </>
+          )}
           <IconButton
             size="sm"
             label="自动换行"
             active={wrap}
             aria-pressed={wrap}
-            disabled={markdown || isRichPreviewFile(file)}
+            disabled={markdown || htmlPreview || isRichPreviewFile(file)}
             onClick={() => setWrap((value) => !value)}
           >
             <WrapText size={15} />
@@ -297,6 +400,7 @@ export function WorkspaceFiles({
               embedded
               wrap={wrap}
               markdown={markdown}
+              html={htmlPreview}
             />
           ) : loading ? (
             <StateBlock kind="loading">正在读取…</StateBlock>
@@ -311,6 +415,7 @@ export function WorkspaceFiles({
               content={content}
               wrap={wrap}
               markdown={markdown}
+              html={htmlPreview}
             />
           )}
         </div>
@@ -346,6 +451,17 @@ export function WorkspaceFiles({
                 file: nextFile,
                 path: nextFile.split("/").slice(0, -1).join("/"),
               })
+            }
+            openHtmlPreview={
+              openHtmlPreview
+                ? (nextFile) => {
+                    const target = resolveHtmlTarget(nextFile);
+                    if (target) openHtmlPreview(target);
+                  }
+                : undefined
+            }
+            openExternalHtml={
+              hostId === "local" ? openInSystemBrowser : undefined
             }
           />
         </nav>

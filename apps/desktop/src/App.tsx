@@ -12,6 +12,7 @@ import { request, message } from "./api";
 import { closeSideChat, SideChat, sideDraftKey } from "./SideChat";
 import { Conversation } from "./Conversation";
 import { isMarkdownFile } from "./FileTextView";
+import type { HtmlPreviewRequest } from "./messageActions";
 import { supportsSideChatAgent } from "./composerActions";
 import { Workspace } from "./Workspace";
 import { Sidebar } from "./Sidebar";
@@ -29,6 +30,7 @@ import { IconButton, SplitHandle, StageIsland, Topbar } from "./ui";
 import { latestTurnChanges } from "./transcript";
 import {
   openWorkspaceResource,
+  openHtmlPreview,
   openTaskInfo,
   openSideChatTab,
   sideChatId,
@@ -97,6 +99,26 @@ export default function App() {
     resize,
     setRetry,
   } = workbench;
+  const openProjectHtmlPreview = useCallback(
+    (target: HtmlPreviewRequest) => {
+      try {
+        openHtmlPreview(
+          workbench.workspaceId,
+          {
+            path: target.path,
+            source: target.source,
+            hostId,
+            hostName: host?.name,
+            project: target.source === "project" ? project : undefined,
+          },
+          target.newTab ?? true,
+        );
+      } catch (cause) {
+        setError(message(cause));
+      }
+    },
+    [workbench.workspaceId, hostId, host?.name, project, setError],
+  );
   const dialogOpen =
     !!workbench.passwordPrompt || !!workbench.standaloneSideChat;
   const merged = panel && workbench.workspace.expanded && !skillsOpen;
@@ -435,6 +457,7 @@ export default function App() {
                     );
                 }}
                 openFile={openProjectFile}
+                openHtmlPreview={openProjectHtmlPreview}
                 openModelSettings={() => {
                   workbench.setSettingsReturnToProject(false);
                   workbench.setSettingsTab("providers");
@@ -550,6 +573,7 @@ export default function App() {
               sessionId={session?.id}
               parentEvents={events}
               openFile={openProjectFile}
+              openHtmlPreview={openProjectHtmlPreview}
               canOpenSideChat={canOpenSide}
               closeSideChat={
                 session
@@ -577,6 +601,7 @@ export default function App() {
                         serverId={workbench.serverId}
                         projectPath={project?.path}
                         openFile={openProjectFile}
+                        openHtmlPreview={openProjectHtmlPreview}
                         drafts={drafts}
                         active={active && !workbench.modal && !dialogOpen}
                         connected={connected}

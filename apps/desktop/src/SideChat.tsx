@@ -11,6 +11,7 @@ import { message, request, ServerRequestError } from "./api";
 import { DraftStore, useDraft, type Draft } from "./drafts";
 import { AnnotatedMessage, AnnotationSummary } from "./AnnotationUI";
 import { MessageActionsProvider } from "./MessageContent";
+import type { HtmlPreviewRequest } from "./messageActions";
 import { useSessionMessageActions } from "./useSessionMessageActions";
 import {
   annotationError,
@@ -310,6 +311,7 @@ type SideChatComponentProps = {
   serverId?: string;
   projectPath?: string;
   openFile?: (path: string) => void;
+  openHtmlPreview?: (target: HtmlPreviewRequest) => void;
   drafts: DraftStore;
   active: boolean;
   connected: boolean;
@@ -334,6 +336,7 @@ function SideChatPane({
   serverId,
   projectPath,
   openFile,
+  openHtmlPreview,
   drafts,
   active,
   connected,
@@ -386,6 +389,7 @@ function SideChatPane({
     events: effectiveEvents,
     parentEvents,
     openFile,
+    openHtmlPreview,
     reportError: setError,
   });
   const [confirming, setConfirming] = useState<string>();

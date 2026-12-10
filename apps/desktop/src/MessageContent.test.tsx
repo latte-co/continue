@@ -1046,3 +1046,175 @@ describe("MessageContent CJK emphasis flanking and single-tilde range safety", (
     expect(container.textContent).toContain("FC-045~FC-055");
   });
 });
+
+describe("MessageContent HTML file open menu and preview dispatch", () => {
+  const menuLabels = () =>
+    screen
+      .getAllByRole("menuitem")
+      .map((item) => item.textContent?.trim() ?? "");
+
+  it("shows hyperlink-style open choices when right-clicking a local project HTML reference", () => {
+    const openFile = vi.fn();
+    const openHtmlPreview = vi.fn();
+    const readProjectFile = vi.fn();
+    mocks.invoke.mockResolvedValue(undefined);
+
+    render(
+      <MessageActionsProvider
+        value={{
+          openFile,
+          openHtmlPreview,
+          localHost: true,
+          projectRoot: "/repo",
+          readProjectFile,
+        }}
+      >
+        <MessageContent text={"查看原型 `.tmp/ui-preview/demo.html`。"} />
+      </MessageActionsProvider>,
+    );
+
+    const chip = screen.getByRole("button", {
+      name: "打开 HTML，右键选择打开方式",
+    });
+
+    // Left click defaults to built-in HTML preview (reusing tab).
+    fireEvent.click(chip);
+    expect(openHtmlPreview).toHaveBeenCalledWith({
+      path: ".tmp/ui-preview/demo.html",
+      source: "project",
+      newTab: false,
+    });
+
+    // Cmd/Ctrl+click forces a new built-in tab.
+    fireEvent.click(chip, { metaKey: true });
+    expect(openHtmlPreview).toHaveBeenLastCalledWith({
+      path: ".tmp/ui-preview/demo.html",
+      source: "project",
+      newTab: true,
+    });
+
+    // Right click shows hyperlink-style open choices before file actions.
+    fireEvent.contextMenu(chip);
+    expect(menuLabels()).toEqual([
+      "在内置新标签页中打开",
+      "在系统浏览器中打开",
+      "查看源码",
+      "在 VS Code 中打开",
+      "另存为...",
+      "复制路径",
+      "复制文件内容",
+    ]);
+
+    fireEvent.click(
+      screen.getByRole("menuitem", { name: "在内置新标签页中打开" }),
+    );
+    expect(openHtmlPreview).toHaveBeenLastCalledWith({
+      path: ".tmp/ui-preview/demo.html",
+      source: "project",
+      newTab: true,
+    });
+
+    fireEvent.contextMenu(chip);
+    fireEvent.click(
+      screen.getByRole("menuitem", { name: "在系统浏览器中打开" }),
+    );
+    expect(mocks.invoke).toHaveBeenCalledWith("open_path", {
+      path: "/repo/.tmp/ui-preview/demo.html",
+    });
+
+    fireEvent.contextMenu(chip);
+    fireEvent.click(screen.getByRole("menuitem", { name: "查看源码" }));
+    expect(openFile).toHaveBeenCalledWith(".tmp/ui-preview/demo.html");
+  });
+
+  it("supports hyperlink-style open choices for local external HTML files and markdown links", () => {
+    const openFile = vi.fn();
+    const openHtmlPreview = vi.fn();
+    mocks.invoke.mockResolvedValue(undefined);
+
+    render(
+      <MessageActionsProvider
+        value={{
+          openFile,
+          openHtmlPreview,
+          localHost: true,
+          projectRoot: "/repo",
+        }}
+      >
+        <MessageContent
+          text={"外部文件 `/tmp/report.htm` 和链接 [预览](docs/index.html)。"}
+        />
+      </MessageActionsProvider>,
+    );
+
+    const externalChip = screen.getByRole("button", {
+      name: "打开 HTML，右键选择打开方式",
+    });
+    fireEvent.contextMenu(externalChip);
+    expect(menuLabels()).toEqual([
+      "在内置新标签页中打开",
+      "在系统浏览器中打开",
+      "在 VS Code 中打开",
+      "另存为...",
+      "复制路径",
+      "复制文件内容",
+      "在访达中显示",
+    ]);
+    fireEvent.click(
+      screen.getByRole("menuitem", { name: "在内置新标签页中打开" }),
+    );
+    expect(openHtmlPreview).toHaveBeenCalledWith({
+      path: "/tmp/report.htm",
+      source: "local",
+      newTab: true,
+    });
+
+    const mdLink = screen.getByRole("button", { name: "预览" });
+    fireEvent.contextMenu(mdLink);
+    expect(menuLabels().slice(0, 3)).toEqual([
+      "在内置新标签页中打开",
+      "在系统浏览器中打开",
+      "查看源码",
+    ]);
+    fireEvent.click(
+      screen.getByRole("menuitem", { name: "在系统浏览器中打开" }),
+    );
+    expect(mocks.invoke).toHaveBeenCalledWith("open_path", {
+      path: "/repo/docs/index.html",
+    });
+  });
+
+  it("hides system browser option for remote SSH HTML files while keeping built-in preview", () => {
+    const openFile = vi.fn();
+    const openHtmlPreview = vi.fn();
+
+    render(
+      <MessageActionsProvider
+        value={{
+          openFile,
+          openHtmlPreview,
+          localHost: false,
+          projectRoot: "/srv/repo",
+        }}
+      >
+        <MessageContent text={"远程页面 `dist/index.html`。"} />
+      </MessageActionsProvider>,
+    );
+
+    const chip = screen.getByRole("button");
+    fireEvent.contextMenu(chip);
+    expect(menuLabels()).toEqual([
+      "在内置新标签页中打开",
+      "查看源码",
+      "复制路径",
+    ]);
+    fireEvent.click(
+      screen.getByRole("menuitem", { name: "在内置新标签页中打开" }),
+    );
+    expect(openHtmlPreview).toHaveBeenCalledWith({
+      path: "dist/index.html",
+      source: "project",
+      newTab: true,
+    });
+  });
+});

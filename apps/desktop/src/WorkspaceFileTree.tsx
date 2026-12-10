@@ -1,6 +1,15 @@
 import { useEffect, useState } from "react";
-import { ChevronDown, ChevronRight, FileText, Folder } from "lucide-react";
+import {
+  ChevronDown,
+  ChevronRight,
+  ExternalLink,
+  FileText,
+  Folder,
+  Globe2,
+} from "lucide-react";
 import { message, request } from "./api";
+import { isHtmlFile } from "./fileTypes";
+import { InlineRefMenu, type InlineRefMenuItem } from "./InlineRefMenu";
 import type { FileEntry } from "./protocol";
 import { useStatusIssues } from "./statusNotices";
 
@@ -14,6 +23,8 @@ interface TreeProps {
   active: boolean;
   revision: number;
   openFile: (path: string) => void;
+  openHtmlPreview?: (path: string) => void;
+  openExternalHtml?: (path: string) => void;
 }
 
 export function WorkspaceFileTree(props: TreeProps) {
@@ -111,9 +122,41 @@ function Entry({ entry, ...props }: TreeProps & { entry: FileEntry }) {
     props.directoryPath === entry.path ||
     !!props.directoryPath?.startsWith(`${entry.path}/`);
   const [expanded, setExpanded] = useState(containsFile);
+  const [point, setPoint] = useState<{ x: number; y: number } | null>(null);
   useEffect(() => {
     if (containsFile) setExpanded(true);
   }, [props.file, props.directoryPath, containsFile]);
+  const isHtml = !entry.directory && isHtmlFile(entry.path);
+  const menuItems: InlineRefMenuItem[] = [];
+  if (isHtml) {
+    if (props.openHtmlPreview) {
+      menuItems.push({
+        key: "open-html-internal",
+        icon: <Globe2 size={16} />,
+        label: "在内置新标签页中打开",
+        run: () => props.openHtmlPreview?.(entry.path),
+      });
+    }
+    if (props.openExternalHtml) {
+      menuItems.push({
+        key: "open-html-system",
+        icon: <ExternalLink size={16} />,
+        label: "在系统浏览器中打开",
+        run: () => props.openExternalHtml?.(entry.path),
+      });
+    }
+    if (menuItems.length > 0) {
+      menuItems.push(
+        { key: "sep-html", separator: true },
+        {
+          key: "open",
+          icon: <FileText size={16} />,
+          label: "查看源码",
+          run: () => props.openFile(entry.path),
+        },
+      );
+    }
+  }
   return (
     <li>
       <button
@@ -128,6 +171,14 @@ function Entry({ entry, ...props }: TreeProps & { entry: FileEntry }) {
             ? setExpanded((value) => !value)
             : props.openFile(entry.path)
         }
+        onContextMenu={
+          menuItems.length > 0
+            ? (event) => {
+                event.preventDefault();
+                setPoint({ x: event.clientX, y: event.clientY });
+              }
+            : undefined
+        }
       >
         {entry.directory ? (
           <>
@@ -139,6 +190,14 @@ function Entry({ entry, ...props }: TreeProps & { entry: FileEntry }) {
         )}
         <span>{entry.name}</span>
       </button>
+      {point && menuItems.length > 0 && (
+        <InlineRefMenu
+          point={point}
+          label={`文件操作：${entry.name}`}
+          items={menuItems}
+          close={() => setPoint(null)}
+        />
+      )}
       {entry.directory && (
         <Directory {...props} path={entry.path} expanded={expanded} />
       )}
