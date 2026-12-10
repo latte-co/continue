@@ -16,6 +16,7 @@ import "./composerCommands.css";
 import { Badge } from "./ui";
 import type { SkillInfo } from "./protocol";
 import {
+  type Editor,
   Extension,
   type JSONContent,
   Node as TiptapNode,
@@ -30,8 +31,9 @@ import {
   TableHeader,
   TableRow,
 } from "@tiptap/extension-table";
-import type { Node as ProseMirrorNode } from "@tiptap/pm/model";
-import { NodeSelection, TextSelection } from "@tiptap/pm/state";
+import type { Node as ProseMirrorNode, ResolvedPos } from "@tiptap/pm/model";
+import { AllSelection, NodeSelection, TextSelection } from "@tiptap/pm/state";
+import { CellSelection } from "@tiptap/pm/tables";
 import { EditorContent, useEditor } from "@tiptap/react";
 import StarterKit from "@tiptap/starter-kit";
 import { invoke } from "@tauri-apps/api/core";
@@ -569,6 +571,398 @@ const ConfiguredStarterKit = StarterKit.configure({
 const ConfiguredTaskItem = TaskItem.configure({ nested: true });
 const ConfiguredTable = Table.configure({ resizable: false });
 
+interface AncestorTableInfo {
+  tableDepth: number;
+  tablePos: number;
+  tableNode: ProseMirrorNode;
+  rowDepth: number;
+  rowIndex: number;
+  rowNode: ProseMirrorNode;
+  cellDepth: number;
+  cellIndex: number;
+  cellPos: number;
+  cellNode: ProseMirrorNode;
+}
+
+function isTableContentEmpty(node: ProseMirrorNode): boolean {
+  let hasContent = false;
+  node.descendants((child) => {
+    if (hasContent) return false;
+    if (child.isText) {
+      if ((child.text ?? "").trim().length > 0) {
+        hasContent = true;
+        return false;
+      }
+      return;
+    }
+    if (
+      child.type.name === "referenceChip" ||
+      child.type.name === "linkPill" ||
+      child.type.name === "commandPill"
+    ) {
+      hasContent = true;
+      return false;
+    }
+  });
+  return !hasContent;
+}
+
+function findEnclosingTable($pos: ResolvedPos): {
+  tableDepth: number;
+  tablePos: number;
+  tableNode: ProseMirrorNode;
+} | null {
+  for (let d = $pos.depth; d > 0; d--) {
+    const node = $pos.node(d);
+    if (node.type.name === "table") {
+      return {
+        tableDepth: d,
+        tablePos: $pos.before(d),
+        tableNode: node,
+      };
+    }
+  }
+  return null;
+}
+
+function findAncestorTable($pos: ResolvedPos): AncestorTableInfo | null {
+  let tableDepth = -1;
+  let rowDepth = -1;
+  let cellDepth = -1;
+  for (let d = $pos.depth; d > 0; d--) {
+    const name = $pos.node(d).type.name;
+    if (cellDepth === -1 && (name === "tableCell" || name === "tableHeader")) {
+      cellDepth = d;
+    } else if (rowDepth === -1 && name === "tableRow") {
+      rowDepth = d;
+    } else if (name === "table") {
+      tableDepth = d;
+      break;
+    }
+  }
+  if (tableDepth === -1 || rowDepth === -1 || cellDepth === -1) return null;
+  return {
+    tableDepth,
+    tablePos: $pos.before(tableDepth),
+    tableNode: $pos.node(tableDepth),
+    rowDepth,
+    rowIndex: $pos.index(tableDepth),
+    rowNode: $pos.node(rowDepth),
+    cellDepth,
+    cellIndex: $pos.index(rowDepth),
+    cellPos: $pos.before(cellDepth),
+    cellNode: $pos.node(cellDepth),
+  };
+}
+
+function tableCellPositions(
+  tableNode: ProseMirrorNode,
+  tablePos: number,
+): number[] {
+  const positions: number[] = [];
+  let rowPos = tablePos + 1;
+  for (let r = 0; r < tableNode.childCount; r++) {
+    const row = tableNode.child(r);
+    let cellPos = rowPos + 1;
+    for (let c = 0; c < row.childCount; c++) {
+      positions.push(cellPos);
+      cellPos += row.child(c).nodeSize;
+    }
+    rowPos += row.nodeSize;
+  }
+  return positions;
+}
+
+function deleteTableRange(
+  editor: Editor,
+  from: number,
+  to: number,
+  direction: "backward" | "forward",
+): boolean {
+  const { state } = editor;
+  const tr = state.tr;
+  if (from <= 0 && to >= state.doc.content.size) {
+    tr.replaceWith(
+      0,
+      state.doc.content.size,
+      state.schema.nodes.paragraph.create(),
+    );
+    tr.setSelection(TextSelection.create(tr.doc, 1));
+  } else {
+    tr.delete(from, to);
+    const clamped = Math.min(from, tr.doc.content.size);
+    const bias =
+      direction === "backward"
+        ? clamped > 0
+          ? -1
+          : 1
+        : clamped < tr.doc.content.size
+          ? 1
+          : -1;
+    tr.setSelection(TextSelection.near(tr.doc.resolve(clamped), bias));
+  }
+  editor.view.dispatch(tr.scrollIntoView());
+  return true;
+}
+
+function selectEntireTable(
+  editor: Editor,
+  tablePos: number,
+  tableNode: ProseMirrorNode,
+): boolean {
+  const cells = tableCellPositions(tableNode, tablePos);
+  if (!cells.length) return false;
+  const sel = CellSelection.create(
+    editor.state.doc,
+    cells[0],
+    cells[cells.length - 1],
+  );
+  editor.view.dispatch(editor.state.tr.setSelection(sel).scrollIntoView());
+  return true;
+}
+
+function handleTableDeletion(
+  editor: Editor,
+  direction: "backward" | "forward",
+  isModified = false,
+): boolean {
+  const { state } = editor;
+  const { selection, doc } = state;
+
+  if (
+    selection instanceof NodeSelection &&
+    selection.node.type.name === "table"
+  ) {
+    return deleteTableRange(editor, selection.from, selection.to, direction);
+  }
+
+  if (selection instanceof AllSelection) {
+    let hasTable = false;
+    doc.forEach((child) => {
+      if (child.type.name === "table") hasTable = true;
+    });
+    if (hasTable) {
+      return deleteTableRange(editor, 0, doc.content.size, direction);
+    }
+    return false;
+  }
+
+  if (selection instanceof CellSelection) {
+    const table = findEnclosingTable(selection.$anchorCell);
+    if (!table) return false;
+    const totalCells = tableCellPositions(
+      table.tableNode,
+      table.tablePos,
+    ).length;
+    if (selection.ranges.length >= totalCells) {
+      return deleteTableRange(
+        editor,
+        table.tablePos,
+        table.tablePos + table.tableNode.nodeSize,
+        direction,
+      );
+    }
+    let allSelectedEmpty = true;
+    selection.forEachCell((cell) => {
+      if (!isTableContentEmpty(cell)) allSelectedEmpty = false;
+    });
+    if (allSelectedEmpty) {
+      if (isTableContentEmpty(table.tableNode)) {
+        return deleteTableRange(
+          editor,
+          table.tablePos,
+          table.tablePos + table.tableNode.nodeSize,
+          direction,
+        );
+      }
+      if (selection.isRowSelection()) {
+        return editor.commands.deleteRow();
+      }
+      if (selection.isColSelection()) {
+        return editor.commands.deleteColumn();
+      }
+    }
+    return false;
+  }
+
+  if (!selection.empty) {
+    const fromTable = findAncestorTable(selection.$from);
+    const toTable = findAncestorTable(selection.$to);
+    if (!fromTable && !toTable) {
+      let hasTable = false;
+      doc.nodesBetween(selection.from, selection.to, (node) => {
+        if (node.type.name === "table") {
+          hasTable = true;
+          return false;
+        }
+      });
+      if (
+        hasTable &&
+        selection.from <= 1 &&
+        selection.to >= doc.content.size - 1
+      ) {
+        return deleteTableRange(editor, 0, doc.content.size, direction);
+      }
+      return false;
+    }
+    if (fromTable && toTable && fromTable.tablePos === toTable.tablePos) {
+      const cells = tableCellPositions(fromTable.tableNode, fromTable.tablePos);
+      if (cells.length > 0) {
+        const firstCell = doc.nodeAt(cells[0]);
+        const lastCell = doc.nodeAt(cells[cells.length - 1]);
+        const firstTextStart = firstCell ? cells[0] + 2 : fromTable.tablePos;
+        const lastTextEnd = lastCell
+          ? cells[cells.length - 1] + lastCell.nodeSize - 2
+          : fromTable.tablePos + fromTable.tableNode.nodeSize;
+        if (selection.from <= firstTextStart && selection.to >= lastTextEnd) {
+          return deleteTableRange(
+            editor,
+            fromTable.tablePos,
+            fromTable.tablePos + fromTable.tableNode.nodeSize,
+            direction,
+          );
+        }
+      }
+      return false;
+    }
+    const deleteFrom =
+      fromTable && selection.from <= fromTable.tablePos + 4
+        ? fromTable.tablePos
+        : selection.from;
+    const deleteTo =
+      toTable &&
+      selection.to >= toTable.tablePos + toTable.tableNode.nodeSize - 4
+        ? toTable.tablePos + toTable.tableNode.nodeSize
+        : selection.to;
+    if (deleteFrom !== selection.from || deleteTo !== selection.to) {
+      return deleteTableRange(editor, deleteFrom, deleteTo, direction);
+    }
+    return false;
+  }
+
+  const info = findAncestorTable(selection.$from);
+  if (info) {
+    if (isTableContentEmpty(info.tableNode)) {
+      return deleteTableRange(
+        editor,
+        info.tablePos,
+        info.tablePos + info.tableNode.nodeSize,
+        direction,
+      );
+    }
+
+    const $from = selection.$from;
+    const atCellStart =
+      $from.parentOffset === 0 && $from.index(info.cellDepth) === 0;
+    const atCellEnd =
+      $from.parentOffset === $from.parent.content.size &&
+      $from.index(info.cellDepth) === info.cellNode.childCount - 1;
+
+    if (direction === "backward" && atCellStart) {
+      if (
+        info.rowIndex > 0 &&
+        isTableContentEmpty(info.rowNode) &&
+        info.tableNode.childCount > 1
+      ) {
+        let rPos = info.tablePos + 1;
+        for (let r = 0; r < info.rowIndex - 1; r++) {
+          rPos += info.tableNode.child(r).nodeSize;
+        }
+        const prevRow = info.tableNode.child(info.rowIndex - 1);
+        const targetPos = rPos + prevRow.nodeSize - 3;
+        const deleted = editor.commands.deleteRow();
+        if (deleted) {
+          const nextDoc = editor.state.doc;
+          const clamped = Math.min(targetPos, nextDoc.content.size);
+          editor.view.dispatch(
+            editor.state.tr
+              .setSelection(TextSelection.near(nextDoc.resolve(clamped), -1))
+              .scrollIntoView(),
+          );
+        }
+        return deleted;
+      }
+
+      if (!isModified && (info.rowIndex > 0 || info.cellIndex > 0)) {
+        const cells = tableCellPositions(info.tableNode, info.tablePos);
+        const currentIdx = cells.indexOf(info.cellPos);
+        if (currentIdx > 0) {
+          const prevCellPos = cells[currentIdx - 1];
+          const prevCell = doc.nodeAt(prevCellPos);
+          if (prevCell) {
+            const endPos = prevCellPos + prevCell.nodeSize - 2;
+            editor.view.dispatch(
+              state.tr
+                .setSelection(TextSelection.near(doc.resolve(endPos), -1))
+                .scrollIntoView(),
+            );
+            return true;
+          }
+        }
+      }
+      return false;
+    }
+
+    if (direction === "forward" && atCellEnd) {
+      if (
+        info.rowIndex > 0 &&
+        isTableContentEmpty(info.rowNode) &&
+        info.tableNode.childCount > 1
+      ) {
+        return editor.commands.deleteRow();
+      }
+      return false;
+    }
+
+    return false;
+  }
+
+  const $from = selection.$from;
+  if ($from.depth === 1 && $from.parent.isTextblock) {
+    const blockIndex = $from.index(0);
+    if (
+      direction === "backward" &&
+      $from.parentOffset === 0 &&
+      blockIndex > 0
+    ) {
+      const prevBlock = doc.child(blockIndex - 1);
+      if (prevBlock.type.name === "table") {
+        const prevPos = $from.before(1) - prevBlock.nodeSize;
+        if (isTableContentEmpty(prevBlock)) {
+          return deleteTableRange(
+            editor,
+            prevPos,
+            prevPos + prevBlock.nodeSize,
+            "backward",
+          );
+        }
+        return selectEntireTable(editor, prevPos, prevBlock);
+      }
+    }
+    if (
+      direction === "forward" &&
+      $from.parentOffset === $from.parent.content.size &&
+      blockIndex + 1 < doc.childCount
+    ) {
+      const nextBlock = doc.child(blockIndex + 1);
+      if (nextBlock.type.name === "table") {
+        const nextPos = $from.after(1);
+        if (isTableContentEmpty(nextBlock)) {
+          return deleteTableRange(
+            editor,
+            nextPos,
+            nextPos + nextBlock.nodeSize,
+            "forward",
+          );
+        }
+        return selectEntireTable(editor, nextPos, nextBlock);
+      }
+    }
+  }
+
+  return false;
+}
+
 interface Props {
   value: string;
   references: ComposerReference[];
@@ -928,7 +1322,9 @@ export const ComposerRichInput = forwardRef<InlineReferenceInputHandle, Props>(
                 );
                 return true;
               }
-              if (!selection.empty) return false;
+              if (!selection.empty) {
+                return handleTableDeletion(editor, "backward", false);
+              }
               const before = selection.$from.nodeBefore;
               if (
                 before &&
@@ -943,8 +1339,12 @@ export const ComposerRichInput = forwardRef<InlineReferenceInputHandle, Props>(
                 );
                 return true;
               }
-              return false;
+              return handleTableDeletion(editor, "backward", false);
             },
+            "Mod-Backspace": ({ editor }) =>
+              handleTableDeletion(editor, "backward", true),
+            "Alt-Backspace": ({ editor }) =>
+              handleTableDeletion(editor, "backward", true),
             Delete: ({ editor }) => {
               const { selection } = editor.state;
               if (
@@ -958,7 +1358,9 @@ export const ComposerRichInput = forwardRef<InlineReferenceInputHandle, Props>(
                 );
                 return true;
               }
-              if (!selection.empty) return false;
+              if (!selection.empty) {
+                return handleTableDeletion(editor, "forward", false);
+              }
               const after = selection.$from.nodeAfter;
               if (
                 after &&
@@ -973,8 +1375,12 @@ export const ComposerRichInput = forwardRef<InlineReferenceInputHandle, Props>(
                 );
                 return true;
               }
-              return false;
+              return handleTableDeletion(editor, "forward", false);
             },
+            "Mod-Delete": ({ editor }) =>
+              handleTableDeletion(editor, "forward", true),
+            "Alt-Delete": ({ editor }) =>
+              handleTableDeletion(editor, "forward", true),
             Enter: () => {
               // Plain Enter is strictly owned by Composer (submit or autocomplete menu)
               return true;
@@ -1012,7 +1418,7 @@ export const ComposerRichInput = forwardRef<InlineReferenceInputHandle, Props>(
                   const tableDepth = d - 1;
                   const tableNode = $from.node(tableDepth);
                   const rowIndex = $from.index(tableDepth);
-                  const rowEmpty = ancestor.textContent.trim().length === 0;
+                  const rowEmpty = isTableContentEmpty(ancestor);
                   if (
                     rowEmpty &&
                     rowIndex === tableNode.childCount - 1 &&

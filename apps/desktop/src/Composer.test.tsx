@@ -2737,3 +2737,208 @@ it("aligns inline skill pills on the text baseline without outer outline clippin
     vi.useRealTimers();
   }
 });
+
+it("deletes an empty table in the composer on Backspace or Delete from any cell", async () => {
+  const { TextSelection } = await import("@tiptap/pm/state");
+  render(<Harness hostId="local" />);
+  type("|  |  |  |  |\n| --- | --- | --- | --- |\n|  |  |  |  |");
+
+  const rich = await waitFor(() => {
+    const el = screen.getByRole("textbox", { name: "任务输入" });
+    expect(el.querySelector("table")).not.toBeNull();
+    return el;
+  });
+  const pmEditor = (
+    rich as unknown as {
+      editor: import("@tiptap/core").Editor;
+    }
+  ).editor;
+
+  // Place caret inside the last cell of the last row (matching an emptied 2x4 table).
+  act(() => {
+    const doc = pmEditor.state.doc;
+    pmEditor.view.dispatch(
+      pmEditor.state.tr.setSelection(
+        TextSelection.near(doc.resolve(doc.content.size), -1),
+      ),
+    );
+  });
+
+  fireEvent.keyDown(rich, { key: "Backspace" });
+
+  await waitFor(() => {
+    const box = screen.getByRole("textbox", { name: "任务输入" });
+    expect(box.tagName).toBe("TEXTAREA");
+    expect((box as HTMLTextAreaElement).value).toBe("");
+  });
+});
+
+it("deletes a populated table cleanly via Backspace across cells and empty rows", async () => {
+  const { TextSelection } = await import("@tiptap/pm/state");
+  render(<Harness hostId="local" />);
+  type("| A | B |\n| --- | --- |\n| 1 | 2 |");
+
+  const rich = await waitFor(() => {
+    const el = screen.getByRole("textbox", { name: "任务输入" });
+    expect(el.querySelector("table")).not.toBeNull();
+    return el;
+  });
+  const pmEditor = (
+    rich as unknown as {
+      editor: import("@tiptap/core").Editor;
+    }
+  ).editor;
+
+  // Start at the end of the last cell ("2").
+  act(() => {
+    const doc = pmEditor.state.doc;
+    pmEditor.view.dispatch(
+      pmEditor.state.tr.setSelection(
+        TextSelection.near(doc.resolve(doc.content.size), -1),
+      ),
+    );
+  });
+
+  // Simulate Backspace: inside text, browser deletes the preceding character;
+  // at cell start (parentOffset === 0), ComposerKeyboard handles cell-jump,
+  // empty-row deletion, and empty-table deletion.
+  const pressBackspace = () => {
+    const box = screen.getByRole("textbox", { name: "任务输入" });
+    if (box.tagName === "TEXTAREA") return;
+    const { selection } = pmEditor.state;
+    if (selection.empty && selection.$from.parentOffset > 0) {
+      act(() => {
+        pmEditor.view.dispatch(
+          pmEditor.state.tr.delete(selection.from - 1, selection.from),
+        );
+      });
+    } else {
+      fireEvent.keyDown(box, { key: "Backspace" });
+    }
+  };
+
+  // 1. Delete "2" (cell (1,1) empty) -> 2. Backspace jumps to end of "1"
+  pressBackspace();
+  pressBackspace();
+  expect(pmEditor.state.selection.$from.parent.textContent).toBe("1");
+
+  // 3. Delete "1" (row 1 empty) -> 4. Backspace deletes empty row 1 & moves to end of "B"
+  pressBackspace();
+  pressBackspace();
+  expect(rich.querySelectorAll("tr")).toHaveLength(1);
+  expect(pmEditor.state.selection.$from.parent.textContent).toBe("B");
+
+  // 5. Delete "B" -> 6. Backspace jumps to end of "A"
+  pressBackspace();
+  pressBackspace();
+  expect(pmEditor.state.selection.$from.parent.textContent).toBe("A");
+
+  // 7. Delete "A" (entire table empty) -> 8. Backspace deletes the empty table
+  pressBackspace();
+  pressBackspace();
+
+  await waitFor(() => {
+    const box = screen.getByRole("textbox", { name: "任务输入" });
+    expect(box.tagName).toBe("TEXTAREA");
+    expect((box as HTMLTextAreaElement).value).toBe("");
+  });
+});
+
+it("deletes a table when selected via Select All or full-table CellSelection", async () => {
+  const { AllSelection } = await import("@tiptap/pm/state");
+  const { CellSelection } = await import("@tiptap/pm/tables");
+
+  // 1. AllSelection + Backspace
+  const first = render(<Harness hostId="local" />);
+  type("| 列A | 列B |\n| --- | --- |\n| 1 | 2 |");
+  const rich1 = await waitFor(() => {
+    const el = screen.getByRole("textbox", { name: "任务输入" });
+    expect(el.querySelector("table")).not.toBeNull();
+    return el;
+  });
+  const editor1 = (
+    rich1 as unknown as { editor: import("@tiptap/core").Editor }
+  ).editor;
+  act(() => {
+    editor1.view.dispatch(
+      editor1.state.tr.setSelection(new AllSelection(editor1.state.doc)),
+    );
+  });
+  fireEvent.keyDown(rich1, { key: "Backspace" });
+  await waitFor(() => {
+    const box = screen.getByRole("textbox", { name: "任务输入" });
+    expect(box.tagName).toBe("TEXTAREA");
+    expect((box as HTMLTextAreaElement).value).toBe("");
+  });
+  first.unmount();
+
+  // 2. Full-table CellSelection + Delete
+  render(<Harness hostId="local" />);
+  type("前面文本\n| 列A | 列B |\n| --- | --- |\n| 1 | 2 |");
+  const rich2 = await waitFor(() => {
+    const el = screen.getByRole("textbox", { name: "任务输入" });
+    expect(el.querySelector("table")).not.toBeNull();
+    return el;
+  });
+  const editor2 = (
+    rich2 as unknown as { editor: import("@tiptap/core").Editor }
+  ).editor;
+  act(() => {
+    const doc = editor2.state.doc;
+    const tablePos = doc.child(0).nodeSize;
+    const tableNode = doc.child(1);
+    const firstCellPos = tablePos + 2;
+    const lastRow = tableNode.lastChild!;
+    const lastRowPos = tablePos + tableNode.nodeSize - 1 - lastRow.nodeSize;
+    const lastCellPos =
+      lastRowPos + lastRow.nodeSize - 1 - lastRow.lastChild!.nodeSize;
+    editor2.view.dispatch(
+      editor2.state.tr.setSelection(
+        CellSelection.create(doc, firstCellPos, lastCellPos),
+      ),
+    );
+  });
+  fireEvent.keyDown(rich2, { key: "Delete" });
+  await waitFor(() => {
+    const box = screen.getByRole("textbox", { name: "任务输入" });
+    expect(box.tagName).toBe("TEXTAREA");
+    expect((box as HTMLTextAreaElement).value).toBe("前面文本");
+  });
+});
+
+it("selects and deletes a preceding table when pressing Backspace at the start of the following paragraph", async () => {
+  const { TextSelection } = await import("@tiptap/pm/state");
+  render(<Harness hostId="local" />);
+  type("| 列A | 列B |\n| --- | --- |\n| 1 | 2 |\n后面文本");
+
+  const rich = await waitFor(() => {
+    const el = screen.getByRole("textbox", { name: "任务输入" });
+    expect(el.querySelector("table")).not.toBeNull();
+    return el;
+  });
+  const pmEditor = (
+    rich as unknown as {
+      editor: import("@tiptap/core").Editor;
+    }
+  ).editor;
+
+  // Put caret at start of "后面文本" (right after the table).
+  act(() => {
+    const doc = pmEditor.state.doc;
+    const tableSize = doc.child(0).nodeSize;
+    pmEditor.view.dispatch(
+      pmEditor.state.tr.setSelection(TextSelection.create(doc, tableSize + 1)),
+    );
+  });
+
+  // First Backspace selects the entire non-empty table; second Backspace deletes it.
+  fireEvent.keyDown(rich, { key: "Backspace" });
+  expect(rich.querySelector("table")).not.toBeNull();
+
+  fireEvent.keyDown(rich, { key: "Backspace" });
+  await waitFor(() => {
+    const box = screen.getByRole("textbox", { name: "任务输入" });
+    expect(box.tagName).toBe("TEXTAREA");
+    expect((box as HTMLTextAreaElement).value).toBe("后面文本");
+  });
+});
