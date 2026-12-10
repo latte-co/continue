@@ -14,6 +14,7 @@ import { AppearanceProvider } from "./AppearanceProvider";
 import { AppearanceSettings } from "./AppearanceSettings";
 import {
   APPEARANCE_KEY,
+  APPEARANCE_MIGRATED_KEY,
   applyAppearance,
   contrastRatio,
   defaultAppearance,
@@ -24,7 +25,17 @@ import {
   resolveTheme,
   saveAppearance,
   themeTokens,
+  type ThemeConfig,
+  type ThemeKind,
 } from "./appearance";
+
+function customTheme(
+  kind: ThemeKind,
+  overrides: Partial<ThemeConfig>,
+): ThemeConfig {
+  const { preset: _dropped, ...base } = defaultAppearance()[kind];
+  return { ...base, ...overrides };
+}
 let media: {
   matches: boolean;
   addEventListener: ReturnType<typeof vi.fn>;
@@ -78,6 +89,8 @@ it.each([
   ["uiFont", ["system"]],
   ["codeWeight", "900"],
   ["translucentSidebar", "false"],
+  ["preset", 123],
+  ["preset", ["Continue"]],
 ])("rejects malformed imported %s atomically", (key, value) => {
   const settings = defaultAppearance();
   const input = { ...settings, dark: { ...settings.dark, [key]: value } };
@@ -226,25 +239,25 @@ it("uses user fonts across UI, content and code", () => {
 
 it("migrates untouched legacy Latte palettes while preserving explicit serif choices and imported themes", async () => {
   // Baseline 0271acf user who explicitly selected contentFont: "serif" must NEVER have their serif preference wiped on upgrade.
-  const baselineUserSerif = defaultAppearance();
-  baselineUserSerif.mode = "dark";
-  baselineUserSerif.dark = {
-    ...baselineUserSerif.dark,
-    accent: "#F2F2F2",
-    background: "#181818",
-    foreground: "#F2F2F2",
-    contentFont: "serif",
-    uiWeight: "400",
-    translucentSidebar: true,
-  };
-  baselineUserSerif.light = {
-    ...baselineUserSerif.light,
-    accent: "#2563EB",
-    background: "#FFFFFF",
-    foreground: "#181818",
-    contentFont: "serif",
-    uiWeight: "400",
-    contrast: 75,
+  const baselineUserSerif = {
+    ...defaultAppearance(),
+    mode: "dark" as const,
+    dark: customTheme("dark", {
+      accent: "#F2F2F2",
+      background: "#181818",
+      foreground: "#F2F2F2",
+      contentFont: "serif",
+      uiWeight: "400",
+      translucentSidebar: true,
+    }),
+    light: customTheme("light", {
+      accent: "#2563EB",
+      background: "#FFFFFF",
+      foreground: "#181818",
+      contentFont: "serif",
+      uiWeight: "400",
+      contrast: 75,
+    }),
   };
   localStorage.setItem(APPEARANCE_KEY, JSON.stringify(baselineUserSerif));
 
@@ -252,12 +265,14 @@ it("migrates untouched legacy Latte palettes while preserving explicit serif cho
   expect(migrated.mode).toBe("dark");
   expect(migrated.dark).toEqual({
     ...baselineUserSerif.dark,
+    preset: "Continue",
     ...presets.dark.Continue,
     contentFont: "serif",
     uiWeight: "500",
   });
   expect(migrated.light).toEqual({
     ...baselineUserSerif.light,
+    preset: "Continue",
     ...presets.light.Continue,
     contentFont: "serif",
     uiWeight: "500",
@@ -286,24 +301,28 @@ it("migrates untouched legacy Latte palettes while preserving explicit serif cho
   // Previous interim amber and Warm Obsidian Latte/Continue defaults migrate cleanly to Crisp Obsidian / Pure Daylight,
   // and PR #50 drifted third-party presets migrate once to their official upstream triples.
   localStorage.removeItem("continue.appearance.editorial-v2");
-  const interim = defaultAppearance();
-  interim.dark = {
-    ...interim.dark,
-    accent: "#7CA6F2",
-    background: "#161514",
-    foreground: "#F2F0EC",
-  };
-  interim.light = {
-    ...interim.light,
-    accent: "#5C6BC0",
-    background: "#EFF1F5",
-    foreground: "#1E2030",
+  const interim = {
+    ...defaultAppearance(),
+    dark: customTheme("dark", {
+      accent: "#7CA6F2",
+      background: "#161514",
+      foreground: "#F2F0EC",
+    }),
+    light: customTheme("light", {
+      accent: "#5C6BC0",
+      background: "#EFF1F5",
+      foreground: "#1E2030",
+    }),
   };
   localStorage.setItem(APPEARANCE_KEY, JSON.stringify(interim));
-  expect(readAppearance().settings.dark).toMatchObject(presets.dark.Continue);
-  expect(readAppearance().settings.light).toMatchObject(
-    presets.light.Catppuccin,
-  );
+  expect(readAppearance().settings.dark).toMatchObject({
+    preset: "Continue",
+    ...presets.dark.Continue,
+  });
+  expect(readAppearance().settings.light).toMatchObject({
+    preset: "Catppuccin",
+    ...presets.light.Catppuccin,
+  });
   expect(
     themeTokens(defaultAppearance().dark)["--shadow-composer-focus"],
   ).toContain("0 0 0 1.5px #6EA1F712");
@@ -321,21 +340,19 @@ it("migrates untouched legacy Latte palettes while preserving explicit serif cho
   const importedLegacy = {
     version: 1 as const,
     mode: "dark" as const,
-    dark: {
-      ...defaultAppearance().dark,
+    dark: customTheme("dark", {
       accent: "#F2F2F2",
       background: "#181818",
       foreground: "#F2F2F2",
-      contentFont: "serif" as const,
-      uiWeight: "400" as const,
-    },
-    light: {
-      ...defaultAppearance().light,
+      contentFont: "serif",
+      uiWeight: "400",
+    }),
+    light: customTheme("light", {
       accent: "#2563EB",
       background: "#FFFFFF",
       foreground: "#181818",
-      uiWeight: "400" as const,
-    },
+      uiWeight: "400",
+    }),
   };
   const input = screen.getByLabelText("导入主题 JSON 文件");
   await act(async () =>
@@ -364,22 +381,20 @@ it("preserves user-saved uiWeight 400 and imported historical palettes when upgr
   // 1. User saved custom theme + explicit uiWeight "400" on main (`migrated-v1`).
   const savedOnMainCustom = {
     ...defaultAppearance(),
-    light: {
-      ...defaultAppearance().light,
+    light: customTheme("light", {
       accent: "#1D4ED8",
       background: "#FAFAFA",
       foreground: "#111827",
-      uiFont: "system" as const,
-      uiWeight: "400" as const,
-    },
-    dark: {
-      ...defaultAppearance().dark,
+      uiFont: "system",
+      uiWeight: "400",
+    }),
+    dark: customTheme("dark", {
       accent: "#60A5FA",
       background: "#0F172A",
       foreground: "#F1F5F9",
-      uiFont: "system" as const,
-      uiWeight: "400" as const,
-    },
+      uiFont: "system",
+      uiWeight: "400",
+    }),
   };
   localStorage.setItem(APPEARANCE_KEY, JSON.stringify(savedOnMainCustom));
   localStorage.setItem("continue.appearance.migrated-v1", "1");
@@ -389,22 +404,20 @@ it("preserves user-saved uiWeight 400 and imported historical palettes when upgr
   const savedOnMainHistorical = {
     version: 1 as const,
     mode: "dark" as const,
-    dark: {
-      ...defaultAppearance().dark,
+    dark: customTheme("dark", {
       accent: "#F2F2F2",
       background: "#181818",
       foreground: "#F2F2F2",
-      uiFont: "system" as const,
-      uiWeight: "400" as const,
-    },
-    light: {
-      ...defaultAppearance().light,
+      uiFont: "system",
+      uiWeight: "400",
+    }),
+    light: customTheme("light", {
       accent: "#2563EB",
       background: "#FFFFFF",
       foreground: "#181818",
-      uiFont: "system" as const,
-      uiWeight: "400" as const,
-    },
+      uiFont: "system",
+      uiWeight: "400",
+    }),
   };
   localStorage.setItem(APPEARANCE_KEY, JSON.stringify(savedOnMainHistorical));
   localStorage.setItem("continue.appearance.migrated-v1", "1");
@@ -413,22 +426,20 @@ it("preserves user-saved uiWeight 400 and imported historical palettes when upgr
   // 3. User kept main's built-in preset colors (`v1`) but explicitly saved uiWeight "400" on main (`migrated-v1`).
   const savedOnMainPresetWith400 = {
     ...defaultAppearance(),
-    dark: {
-      ...defaultAppearance().dark,
+    dark: customTheme("dark", {
       accent: "#7CA6F2",
       background: "#161514",
       foreground: "#F2F0EC",
-      uiFont: "system" as const,
-      uiWeight: "400" as const,
-    },
-    light: {
-      ...defaultAppearance().light,
+      uiFont: "system",
+      uiWeight: "400",
+    }),
+    light: customTheme("light", {
       accent: "#5C6BC0",
       background: "#EFF1F5",
       foreground: "#1E2030",
-      uiFont: "system" as const,
-      uiWeight: "400" as const,
-    },
+      uiFont: "system",
+      uiWeight: "400",
+    }),
   };
   localStorage.setItem(
     APPEARANCE_KEY,
@@ -437,38 +448,111 @@ it("preserves user-saved uiWeight 400 and imported historical palettes when upgr
   localStorage.setItem("continue.appearance.migrated-v1", "1");
   const upgraded = readAppearance().settings;
   expect(upgraded.dark).toMatchObject({
+    preset: "Continue",
     ...presets.dark.Continue,
     uiWeight: "400",
   });
   expect(upgraded.light).toMatchObject({
+    preset: "Catppuccin",
     ...presets.light.Catppuccin,
     uiWeight: "400",
   });
 
-  // 4. Upgrading from v3 migrates the previous Material dark triple to the Atom Material palette while preserving custom themes.
-  const v3Material = defaultAppearance();
-  v3Material.dark = {
-    ...v3Material.dark,
-    accent: "#82AAFF",
-    background: "#263238",
-    foreground: "#EEFFFF",
+  // 4. Existing v3 Material users resolve directly to Atom Material without adding a new migration version key,
+  // while custom v3 themes remain untouched.
+  expect(APPEARANCE_MIGRATED_KEY).toBe("continue.appearance.migrated-v3");
+  const v3Material = {
+    ...defaultAppearance(),
+    dark: customTheme("dark", {
+      accent: "#82AAFF",
+      background: "#263238",
+      foreground: "#EEFFFF",
+    }),
   };
   localStorage.clear();
   localStorage.setItem(APPEARANCE_KEY, JSON.stringify(v3Material));
-  localStorage.setItem("continue.appearance.migrated-v3", "1");
-  expect(readAppearance().settings.dark).toMatchObject(presets.dark.Material);
+  localStorage.setItem(APPEARANCE_MIGRATED_KEY, "1");
+  expect(readAppearance().settings.dark).toMatchObject({
+    preset: "Material",
+    ...presets.dark.Material,
+  });
 
-  const v3Custom = defaultAppearance();
-  v3Custom.dark = {
-    ...v3Custom.dark,
-    accent: "#11AA88",
-    background: "#1B2326",
-    foreground: "#ECEFF1",
+  const v3Custom = {
+    ...defaultAppearance(),
+    dark: customTheme("dark", {
+      accent: "#11AA88",
+      background: "#1B2326",
+      foreground: "#ECEFF1",
+    }),
   };
   localStorage.clear();
   localStorage.setItem(APPEARANCE_KEY, JSON.stringify(v3Custom));
-  localStorage.setItem("continue.appearance.migrated-v3", "1");
+  localStorage.setItem(APPEARANCE_MIGRATED_KEY, "1");
   expect(readAppearance().settings.dark).toEqual(v3Custom.dark);
+});
+
+it("resolves tracked official presets directly on load and clears preset when customizing colors", () => {
+  // Stored theme tracking official preset "Material" with stale base colors picks up the latest palette automatically.
+  const stalePreset = {
+    ...defaultAppearance(),
+    dark: {
+      ...defaultAppearance().dark,
+      preset: "Material",
+      accent: "#112233",
+      background: "#223344",
+      foreground: "#DDEEFF",
+      contrast: 65,
+    },
+  };
+  localStorage.setItem(APPEARANCE_KEY, JSON.stringify(stalePreset));
+  localStorage.setItem(APPEARANCE_MIGRATED_KEY, "1");
+  const resolved = readAppearance().settings;
+  expect(resolved.dark).toMatchObject({
+    preset: "Material",
+    ...presets.dark.Material,
+    contrast: 65,
+  });
+
+  // Unknown future preset names fall back cleanly to their explicit colors without failing parse.
+  const futurePresetJson = JSON.stringify({
+    ...defaultAppearance(),
+    dark: {
+      ...customTheme("dark", {
+        accent: "#BD93F9",
+        background: "#282A36",
+        foreground: "#F8F8F2",
+      }),
+      preset: "FuturePreset",
+    },
+  });
+  const parsedFuture = parseAppearance(futurePresetJson);
+  expect(parsedFuture.dark.preset).toBeUndefined();
+  expect(parsedFuture.dark.accent).toBe("#BD93F9");
+
+  // UI: selecting a preset persists `preset`, tweaking contrast keeps it, editing a color clears it.
+  localStorage.clear();
+  render(
+    <AppearanceProvider>
+      <AppearanceSettings />
+    </AppearanceProvider>,
+  );
+  fireEvent.click(screen.getByRole("combobox", { name: "主题预设" }));
+  fireEvent.click(screen.getByRole("option", { name: "Material" }));
+  expect(readAppearance().settings.dark.preset).toBe("Material");
+  expect(readAppearance().settings.dark.accent).toBe(
+    presets.dark.Material.accent,
+  );
+
+  fireEvent.change(screen.getByRole("slider", { name: "对比度" }), {
+    target: { value: "60" },
+  });
+  expect(readAppearance().settings.dark.preset).toBe("Material");
+
+  fireEvent.change(screen.getByRole("textbox", { name: "强调色" }), {
+    target: { value: "#33AA88" },
+  });
+  expect(readAppearance().settings.dark.preset).toBeUndefined();
+  expect(readAppearance().settings.dark.accent).toBe("#33AA88");
 });
 
 it("keeps default text and actions readable with clear editorial hierarchy across every surface in both modes", () => {
@@ -864,8 +948,10 @@ it("opens one file picker and applies the documented JSON without a second impor
 });
 
 it("keeps the current theme on cancellation, oversized files and read failure", async () => {
-  const original = defaultAppearance();
-  original.dark.accent = "#123456";
+  const original = {
+    ...defaultAppearance(),
+    dark: customTheme("dark", { accent: "#123456" }),
+  };
   saveAppearance(original);
   render(
     <AppearanceProvider>
@@ -966,9 +1052,13 @@ it("checks contrast across elevated/card surfaces and boosts derived text when f
     }
   }
 
-  const settings = defaultAppearance();
-  settings.dark.background = "#181818";
-  settings.dark.foreground = "#828282";
+  const settings = {
+    ...defaultAppearance(),
+    dark: customTheme("dark", {
+      background: "#181818",
+      foreground: "#828282",
+    }),
+  };
   const tokens = themeTokens(settings.dark);
   expect(
     contrastRatio(tokens["--color-canvas"], tokens["--color-text"]),

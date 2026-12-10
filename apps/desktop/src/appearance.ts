@@ -9,6 +9,7 @@ export type ThemeKind = "light" | "dark";
 export type FontChoice = "system" | "sans" | "serif" | "mono";
 export type FontWeight = "400" | "500" | "600";
 export interface ThemeConfig {
+  preset?: string;
   accent: string;
   background: string;
   foreground: string;
@@ -81,10 +82,9 @@ interface PresetPalette {
 }
 
 export const APPEARANCE_KEY = "continue.appearance.v1";
-export const APPEARANCE_MIGRATED_KEY = "continue.appearance.migrated-v4";
+export const APPEARANCE_MIGRATED_KEY = "continue.appearance.migrated-v3";
 const LEGACY_MIGRATED_V1_KEY = "continue.appearance.migrated-v1";
 const LEGACY_MIGRATED_V2_KEY = "continue.appearance.migrated-v2";
-const LEGACY_MIGRATED_V3_KEY = "continue.appearance.migrated-v3";
 const INTERIM_EDITORIAL_SERIF_KEY = "continue.appearance.editorial-v2";
 export const APPEARANCE_EVENT = "continue:appearance";
 export const MAX_THEME_BYTES = 32 * 1024;
@@ -1510,8 +1510,39 @@ const LEGACY_V2_PRESET_MIGRATIONS: Record<
   ],
 };
 
-/** v3 preset triples (`continue.appearance.migrated-v3`) whose base palette was updated in v4. */
-const LEGACY_V3_PRESET_MIGRATIONS: Record<
+export type AppearanceMigrationSource = 0 | 1 | 2;
+
+export function findPresetName(
+  kind: ThemeKind,
+  theme: Pick<ThemeConfig, "accent" | "background" | "foreground">,
+): string | undefined {
+  const accent = theme.accent.toUpperCase();
+  const background = theme.background.toUpperCase();
+  const foreground = theme.foreground.toUpperCase();
+  return Object.entries(PRESET_PALETTES[kind]).find(
+    ([, palette]) =>
+      palette.accent === accent &&
+      palette.background === background &&
+      palette.foreground === foreground,
+  )?.[0];
+}
+
+function isOfficialPresetName(
+  kind: ThemeKind,
+  name: string | undefined,
+): name is string {
+  return (
+    typeof name === "string" &&
+    Object.prototype.hasOwnProperty.call(PRESET_PALETTES[kind], name)
+  );
+}
+
+/**
+ * Legacy v3 Material dark triple saved before `ThemeConfig.preset` existed.
+ * Resolved directly on read so existing v3 Material users render with Atom Material
+ * without adding another storage migration version key.
+ */
+const LEGACY_UNTRACKED_PRESET_ALIASES: Record<
   ThemeKind,
   ReadonlyArray<PresetMigrationEntry>
 > = {
@@ -1524,7 +1555,37 @@ const LEGACY_V3_PRESET_MIGRATIONS: Record<
   light: [],
 };
 
-export type AppearanceMigrationSource = 0 | 1 | 2 | 3;
+function syncPresetTheme(kind: ThemeKind, theme: ThemeConfig): ThemeConfig {
+  if (isOfficialPresetName(kind, theme.preset)) {
+    const latest = presets[kind][theme.preset];
+    if (
+      theme.accent !== latest.accent ||
+      theme.background !== latest.background ||
+      theme.foreground !== latest.foreground
+    ) {
+      return { ...theme, ...latest };
+    }
+    return theme;
+  }
+  const legacyAlias = LEGACY_UNTRACKED_PRESET_ALIASES[kind].find(
+    (entry) =>
+      theme.accent === entry.from.accent &&
+      theme.background === entry.from.background &&
+      theme.foreground === entry.from.foreground,
+  );
+  if (legacyAlias) {
+    return {
+      ...theme,
+      preset: legacyAlias.to,
+      ...presets[kind][legacyAlias.to],
+    };
+  }
+  const matched = findPresetName(kind, theme);
+  if (matched) {
+    return { ...theme, preset: matched };
+  }
+  return theme;
+}
 
 function migratePresetTable(
   kind: ThemeKind,
@@ -1537,7 +1598,9 @@ function migratePresetTable(
       theme.background === entry.from.background &&
       theme.foreground === entry.from.foreground,
   );
-  return match ? { ...theme, ...presets[kind][match.to] } : theme;
+  return match
+    ? { ...theme, preset: match.to, ...presets[kind][match.to] }
+    : theme;
 }
 
 function migrateLegacyDefaultTheme(
@@ -1551,13 +1614,10 @@ function migrateLegacyDefaultTheme(
           ...LEGACY_V0_PRESET_MIGRATIONS[kind],
           ...LEGACY_V1_PRESET_MIGRATIONS[kind],
           ...LEGACY_V2_PRESET_MIGRATIONS[kind],
-          ...LEGACY_V3_PRESET_MIGRATIONS[kind],
         ]
       : sourceVersion === 1
         ? LEGACY_V1_PRESET_MIGRATIONS[kind]
-        : sourceVersion === 2
-          ? LEGACY_V2_PRESET_MIGRATIONS[kind]
-          : LEGACY_V3_PRESET_MIGRATIONS[kind];
+        : LEGACY_V2_PRESET_MIGRATIONS[kind];
   return migratePresetTable(kind, theme, entries);
 }
 
@@ -1593,6 +1653,7 @@ export function migrateLegacyAppearance(
 
 export function defaultTheme(kind: ThemeKind): ThemeConfig {
   return {
+    preset: "Continue",
     ...presets[kind].Continue,
     contrast: 50,
     translucentSidebar: false,
@@ -1626,9 +1687,10 @@ function choice(value: unknown, choices: string[]): boolean {
   return typeof value === "string" && choices.includes(value);
 }
 
-function parseTheme(value: unknown): ThemeConfig {
+function parseTheme(value: unknown, kind: ThemeKind): ThemeConfig {
   if (
     !record(value) ||
+    (value.preset !== undefined && typeof value.preset !== "string") ||
     ![value.accent, value.background, value.foreground].every(isColor) ||
     typeof value.contrast !== "number" ||
     !Number.isFinite(value.contrast) ||
@@ -1651,7 +1713,10 @@ function parseTheme(value: unknown): ThemeConfig {
     throw new Error("主题字段无效，请使用从 Continue 复制的主题 JSON。");
   }
   // Copy only known fields; imported data is never interpreted as CSS or HTML.
-  return {
+  const theme: ThemeConfig = {
+    ...(isOfficialPresetName(kind, value.preset)
+      ? { preset: value.preset }
+      : {}),
     accent: String(value.accent).toUpperCase(),
     background: String(value.background).toUpperCase(),
     foreground: String(value.foreground).toUpperCase(),
@@ -1664,6 +1729,7 @@ function parseTheme(value: unknown): ThemeConfig {
     contentWeight: value.contentWeight as FontWeight,
     codeWeight: value.codeWeight as FontWeight,
   };
+  return theme;
 }
 
 export function parseAppearance(text: string): Appearance {
@@ -1685,9 +1751,17 @@ export function parseAppearance(text: string): Appearance {
   return {
     version: 1,
     mode: value.mode as ThemeMode,
-    light: parseTheme(value.light),
-    dark: parseTheme(value.dark),
+    light: parseTheme(value.light, "light"),
+    dark: parseTheme(value.dark, "dark"),
   };
+}
+
+function resolveAppearancePresets(settings: Appearance): Appearance {
+  const light = syncPresetTheme("light", settings.light);
+  const dark = syncPresetTheme("dark", settings.dark);
+  return light === settings.light && dark === settings.dark
+    ? settings
+    : { ...settings, light, dark };
 }
 
 export function readAppearance(): { settings: Appearance; error: string } {
@@ -1698,25 +1772,25 @@ export function readAppearance(): { settings: Appearance; error: string } {
     }
     const parsed = parseAppearance(raw);
     if (readStorageItem(APPEARANCE_MIGRATED_KEY)) {
-      return { settings: parsed, error: "" };
+      return { settings: resolveAppearancePresets(parsed), error: "" };
     }
     const sourceVersion: AppearanceMigrationSource = readStorageItem(
-      LEGACY_MIGRATED_V3_KEY,
+      LEGACY_MIGRATED_V2_KEY,
     )
-      ? 3
-      : readStorageItem(LEGACY_MIGRATED_V2_KEY)
-        ? 2
-        : readStorageItem(LEGACY_MIGRATED_V1_KEY)
-          ? 1
-          : 0;
+      ? 2
+      : readStorageItem(LEGACY_MIGRATED_V1_KEY)
+        ? 1
+        : 0;
     const hadInterimEditorialSerif =
       sourceVersion === 0 &&
       readStorageItem(INTERIM_EDITORIAL_SERIF_KEY) === "1";
     return {
-      settings: migrateLegacyAppearance(
-        parsed,
-        hadInterimEditorialSerif,
-        sourceVersion,
+      settings: resolveAppearancePresets(
+        migrateLegacyAppearance(
+          parsed,
+          hadInterimEditorialSerif,
+          sourceVersion,
+        ),
       ),
       error: "",
     };
@@ -1734,11 +1808,9 @@ export function saveAppearance(settings: Appearance): string {
     writeStorageItem(APPEARANCE_MIGRATED_KEY, "1");
     localStorage.removeItem(LEGACY_MIGRATED_V1_KEY);
     localStorage.removeItem(LEGACY_MIGRATED_V2_KEY);
-    localStorage.removeItem(LEGACY_MIGRATED_V3_KEY);
     localStorage.removeItem(INTERIM_EDITORIAL_SERIF_KEY);
     removeLegacyStorageItem(LEGACY_MIGRATED_V1_KEY);
     removeLegacyStorageItem(LEGACY_MIGRATED_V2_KEY);
-    removeLegacyStorageItem(LEGACY_MIGRATED_V3_KEY);
     removeLegacyStorageItem(INTERIM_EDITORIAL_SERIF_KEY);
     return "";
   } catch {
