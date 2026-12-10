@@ -158,10 +158,12 @@ pub(in crate::agents) async fn models_for_agent(
     if let Some(path) = path {
         command.current_dir(path);
     }
+    let redactor =
+        crate::redaction::for_command(&command, std::env::vars_os(), std::iter::empty::<String>());
     let child = command
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
+        .stderr(Stdio::piped())
         .kill_on_drop(true)
         .process_group(0)
         .spawn()?;
@@ -180,6 +182,15 @@ pub(in crate::agents) async fn models_for_agent(
             .context("App-server stdout missing")?,
         LinesCodec::new_with_max_length(1024 * 1024),
     );
+    let mut stderr = group
+        .child
+        .stderr
+        .take()
+        .context("App-server stderr missing")?;
+    let stderr_task =
+        tokio::spawn(
+            async move { crate::agents::process_io::drain_bounded(&mut stderr, 131072).await },
+        );
     let result = tokio::time::timeout(Duration::from_secs(12), async {
         rpc(
             &mut input,
@@ -255,8 +266,34 @@ pub(in crate::agents) async fn models_for_agent(
         nix::sys::signal::Signal::SIGKILL,
     );
     let _ = group.child.wait().await;
+    let stderr_bytes = stderr_task.await.unwrap_or_default();
+    let stderr = redactor.text(&String::from_utf8_lossy(&stderr_bytes));
+    diagnose_empty_catalog_auth(result, &stderr, codex)
+}
+
+fn diagnose_empty_catalog_auth(
+    result: Result<Response>,
+    stderr: &str,
+    codex: bool,
+) -> Result<Response> {
+    let empty_catalog = matches!(
+        &result,
+        Ok(Response::Models { models, .. }) if models.is_empty()
+    );
+    let auth_failure = [
+        "401 unauthorized",
+        "credential has expired",
+        "credentials have expired",
+        "token has expired",
+    ]
+    .iter()
+    .any(|marker| stderr.to_ascii_lowercase().contains(marker));
+    if !codex && empty_catalog && auth_failure {
+        bail!("Traex 登录凭证已过期或无效，请重新登录 Traex CLI 后刷新模型列表");
+    }
     result
 }
+
 fn codex_catalog(mut entries: Vec<Value>, selected: Option<&str>) -> Result<Response> {
     // Catalog row IDs may differ from the model slug accepted by turn/start.
     // Hidden rows never reach the picker; an incomplete hidden row must not
@@ -505,5 +542,26 @@ mod tests {
             panic!()
         };
         assert_eq!(effort_levels, [Effort::High]);
+    }
+
+    #[test]
+    fn expired_traex_credentials_are_not_hidden_behind_an_empty_catalog() {
+        let empty = || catalog(&[], None);
+        let diagnosed = diagnose_empty_catalog_auth(
+            empty(),
+            "401 Unauthorized: The authentication credential has expired; sign in again.",
+            false,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(diagnosed.contains("登录凭证已过期或无效"));
+        assert!(!diagnosed.contains("sign in again"));
+
+        assert!(diagnose_empty_catalog_auth(empty(), "rate limit exceeded", false).is_ok());
+        assert!(diagnose_empty_catalog_auth(empty(), "HTTP 401 Unauthorized", false).is_err());
+        assert!(
+            diagnose_empty_catalog_auth(empty(), "401 Unauthorized: credential expired", true,)
+                .is_ok()
+        );
     }
 }
