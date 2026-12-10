@@ -2356,9 +2356,28 @@ impl Store {
         let mut owner: Session = serde_json::from_str(&raw)?;
         if owner.status.active()
             || owner.archived
-            || owner.unread
             || (require_started && owner.status == Status::Ready && target_id == session_id)
         {
+            return Ok(false);
+        }
+        if owner.unread {
+            // A new background task or subagent on this session is a new
+            // reminder generation even though `unread` stays true. For a side
+            // chat, the child's own unread generation protects the parent;
+            // advancing the parent here would defeat legacy side fencing.
+            if target_id == session_id {
+                tx.execute(
+                    "UPDATE state_seq_counter SET seq = seq + 1 WHERE id = 1",
+                    [],
+                )?;
+                tx.execute(
+                    "UPDATE session_activity
+                     SET state_seq = (SELECT seq FROM state_seq_counter WHERE id = 1),
+                         unread_seq = (SELECT seq FROM state_seq_counter WHERE id = 1)
+                     WHERE session_id = ?1",
+                    [&target_id],
+                )?;
+            }
             return Ok(false);
         }
         owner.unread = true;
@@ -9483,5 +9502,61 @@ mod read_receipt_races {
             .mark_session_unread_observed(&main.id, false, Some(after as f64), None)
             .unwrap();
         assert!(!current.unread);
+    }
+
+    #[test]
+    fn background_completion_advances_generation_while_owner_is_unread() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("state.sqlite");
+        let mut store = Store::open(&db).unwrap();
+        let project = store.add_project(dir.path()).unwrap();
+        let session = store.create_session(project.id, "claude".into()).unwrap();
+        store
+            .begin(&session.id, "main", "run", None, None, None, None)
+            .unwrap();
+        let task = |status| BackgroundTaskUpdate {
+            id: "bg".into(),
+            tool_use_id: None,
+            title: Some("build".into()),
+            command: None,
+            status: Some(status),
+            summary: None,
+        };
+        store
+            .update_background_task(&session.id, task(SubagentStatus::Running))
+            .unwrap();
+        store.state(&session.id, Status::Completed, None).unwrap();
+        assert!(store.session(&session.id).unwrap().unread);
+
+        let before_event = last_event_seq(&store, &session.id);
+        let before_state: i64 = store
+            .db
+            .query_row(
+                "SELECT seq FROM state_seq_counter WHERE id = 1",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let before_unread = unread_seq(&store, &session.id);
+
+        store
+            .update_background_task(&session.id, task(SubagentStatus::Completed))
+            .unwrap();
+
+        assert!(store.session(&session.id).unwrap().unread);
+        assert!(unread_seq(&store, &session.id) > before_unread);
+        let stale = store
+            .mark_session_unread_observed(
+                &session.id,
+                false,
+                Some(before_event as f64),
+                Some(before_state as f64),
+            )
+            .unwrap();
+        assert!(stale.unread, "stale receipt erased the background reminder");
+
+        drop(store);
+        let reopened = Store::open(&db).unwrap();
+        assert!(reopened.session(&session.id).unwrap().unread);
     }
 }

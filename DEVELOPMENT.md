@@ -2463,8 +2463,10 @@ Histogram + Myers line diffing (zero snapshot writes, zero temporary diff direct
   `unread: false` when newer main events or a newer parent/side-chat unread generation has
   advanced past those frontiers. Automatic receipts are deferred until the main conversation
   or the relevant side/background pane is actually visible, so opening one side chat does not
-  clear reminders for unseen siblings. Long-poll waits do not hold the lifecycle draining read
-  fence and wake
+  clear reminders for unseen siblings. Recovery retries preserve the original observed event
+  frontier and stop when sync discovers newer events or another unseen pane; a newly settled
+  background task also advances an already-unread owner's generation. Long-poll waits do not
+  hold the lifecycle draining read fence and wake
   immediately on `PrepareUpgrade` or daemon shutdown. `PollSync`, `ChangeSummary`, and
   `GitReview` accept revision/prediction acknowledgements (retaining active polling while a
   composer prediction remains `pending` even under `prediction_unchanged`, and waking on

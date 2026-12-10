@@ -179,6 +179,13 @@ type DeferredUnreadState = {
   mainHidden: boolean;
 };
 
+type DeferredUnreadSignature = {
+  sideIds: Set<string>;
+  anySideChat: boolean;
+  background: boolean;
+  mainHidden: boolean;
+};
+
 type KnownSideChatMeta = {
   parentId: string;
   status: Session["status"];
@@ -1583,6 +1590,7 @@ export function useWorkbench() {
   const openSessionChecks = useRef(new Set<string>());
   const [openCheckTick, setOpenCheckTick] = useState(0);
   const [fenceRestoreTick, setFenceRestoreTick] = useState(0);
+  const [deferredUnreadTick, setDeferredUnreadTick] = useState(0);
   function captureSessionReadSnapshot(
     targetHostId: string,
     targetSessionId: string,
@@ -1675,6 +1683,8 @@ export function useWorkbench() {
         ...readReceiptFrontier(current),
       });
     let snapshot = snap;
+    const deferredKey = JSON.stringify([targetHostId, targetSessionId]);
+    const deferredBefore = deferredUnreadSignature(deferredKey);
     let response = await send(snapshot);
     if (response.kind === "session" && response.session.unread && canRetry()) {
       const previous = snapshot;
@@ -1684,12 +1694,26 @@ export function useWorkbench() {
       );
       if (refreshed && canRetry()) {
         const next = captureSessionReadSnapshot(targetHostId, targetSessionId);
-        const advanced =
+        const stateAdvanced =
           next.observedStateSeq > previous.observedStateSeq ||
-          next.stateSeq > previous.stateSeq ||
-          (next.hasLastEventSeq && next.lastEventSeq > previous.lastEventSeq);
-        if (advanced) {
-          snapshot = next;
+          next.stateSeq > previous.stateSeq;
+        const eventsDiscovered =
+          next.hasLastEventSeq &&
+          (!previous.hasLastEventSeq ||
+            next.lastEventSeq > previous.lastEventSeq);
+        const newDeferredReason = hasNewDeferredUnreadReason(
+          deferredKey,
+          deferredBefore,
+        );
+        if (stateAdvanced && !eventsDiscovered && !newDeferredReason) {
+          // Sync can discover newer transcript metadata without delivering the
+          // events themselves. Keep the original observed event frontier so a
+          // retry cannot claim those unseen events were already read.
+          snapshot = {
+            ...next,
+            lastEventSeq: previous.lastEventSeq,
+            hasLastEventSeq: previous.hasLastEventSeq,
+          };
           response = await send(snapshot);
         }
       }
@@ -1860,6 +1884,33 @@ export function useWorkbench() {
       entry.mainHidden
     );
   }
+  function deferredUnreadSignature(key: string): DeferredUnreadSignature {
+    const entry = deferredUnreadReasons.current.get(key);
+    return {
+      sideIds: new Set(entry?.sideIds),
+      anySideChat: entry?.anySideChat ?? false,
+      background: entry?.background ?? false,
+      mainHidden: entry?.mainHidden ?? false,
+    };
+  }
+  function hasNewDeferredUnreadReason(
+    key: string,
+    previous: DeferredUnreadSignature,
+  ): boolean {
+    const entry = deferredUnreadReasons.current.get(key);
+    if (!entry) return false;
+    if (
+      (entry.anySideChat && !previous.anySideChat) ||
+      (entry.background && !previous.background) ||
+      (entry.mainHidden && !previous.mainHidden)
+    ) {
+      return true;
+    }
+    for (const sideId of entry.sideIds) {
+      if (!previous.sideIds.has(sideId)) return true;
+    }
+    return false;
+  }
   function ensureDeferredUnread(key: string): DeferredUnreadState {
     let entry = deferredUnreadReasons.current.get(key);
     if (!entry) {
@@ -1872,6 +1923,7 @@ export function useWorkbench() {
       };
       deferredUnreadReasons.current.set(key, entry);
     }
+    setDeferredUnreadTick((tick) => tick + 1);
     return entry;
   }
   function pruneEmptyDeferredUnread(key: string) {
@@ -1922,6 +1974,26 @@ export function useWorkbench() {
       }
     }
     return ids;
+  }
+  function reconcileKnownSideUnreadReasons(
+    targetHostId: string,
+    parentId: string,
+  ) {
+    const parentKey = JSON.stringify([targetHostId, parentId]);
+    const prefix = `[${JSON.stringify(targetHostId)},`;
+    const existing = deferredUnreadReasons.current.get(parentKey);
+    for (const [childKey, meta] of knownSideChats.current.entries()) {
+      if (!childKey.startsWith(prefix) || meta.parentId !== parentId) continue;
+      const sideId = (JSON.parse(childKey) as [string, string])[1];
+      if (!meta.unread) {
+        existing?.sideIds.delete(sideId);
+        continue;
+      }
+      if (meta.status !== "running" && meta.status !== "waiting") {
+        ensureDeferredUnread(parentKey).sideIds.add(sideId);
+      }
+    }
+    pruneEmptyDeferredUnread(parentKey);
   }
   function observeForegroundUnreadTransition(
     targetHostId: string,
@@ -1981,17 +2053,15 @@ export function useWorkbench() {
     }
     const settledSideIds = options?.settledSideIds;
     if (settledSideIds && settledSideIds.length > 0) {
-      const visibleSide = activeVisibleSideChatId();
       const existing = deferredUnreadReasons.current.get(key);
       if (existing?.anySideChat) {
         existing.anySideChat = false;
       }
       for (const sid of settledSideIds) {
-        if (sid !== visibleSide) {
-          ensureDeferredUnread(key).sideIds.add(sid);
-        }
+        // Record even the visible side. The read-ack effect consumes it on the
+        // next render while leaving every other side ID protected.
+        ensureDeferredUnread(key).sideIds.add(sid);
       }
-      pruneEmptyDeferredUnread(key);
       return;
     }
     const mainEventAdvancedFromSync =
@@ -2032,9 +2102,7 @@ export function useWorkbench() {
       const visibleSide = activeVisibleSideChatId();
       if (candidateSideIds.length > 0) {
         for (const sid of candidateSideIds) {
-          if (sid !== visibleSide) {
-            ensureDeferredUnread(key).sideIds.add(sid);
-          }
+          ensureDeferredUnread(key).sideIds.add(sid);
         }
         pruneEmptyDeferredUnread(key);
       } else if (visibleSide === null) {
@@ -2057,15 +2125,9 @@ export function useWorkbench() {
       incomingEvents.every((e) => e.event.kind === "subagent") ||
       (Boolean(prev.agent_session_busy) && !next.agent_session_busy);
     if (isBackgroundEvents) {
-      if (!isWorkspacePaneOpenForKind("subagents")) {
-        ensureDeferredUnread(key).background = true;
-      } else {
-        const existing = deferredUnreadReasons.current.get(key);
-        if (existing) {
-          existing.background = false;
-          pruneEmptyDeferredUnread(key);
-        }
-      }
+      // Record the reason even while the tasks pane is open. The read-ack
+      // effect consumes it only after confirming that pane is still visible.
+      ensureDeferredUnread(key).background = true;
     }
   }
   function consumeOpenSessionCheck(targetHostId: string, value: Session) {
@@ -3958,7 +4020,8 @@ export function useWorkbench() {
     const key = JSON.stringify([hostId, sessionId]);
     const mainVisible = isMainConversationVisible();
     const visibleSide = activeVisibleSideChatId();
-    if (!mainVisible && visibleSide === null) return;
+    const backgroundVisible = isWorkspacePaneOpenForKind("subagents");
+    if (!mainVisible && visibleSide === null && !backgroundVisible) return;
     const consumed = consumeViewedDeferredUnread(key);
     if (!consumed || hasActiveDeferredUnread(key)) return;
     let cancelled = false;
@@ -3989,9 +4052,11 @@ export function useWorkbench() {
         return false;
       }
       if (!isSettledReadAckSession(hostId, sessionId)) return false;
-      return mainVisible
-        ? isMainConversationVisible()
-        : activeVisibleSideChatId() === visibleSide;
+      if (mainVisible) return isMainConversationVisible();
+      if (visibleSide !== null) {
+        return activeVisibleSideChatId() === visibleSide;
+      }
+      return isWorkspacePaneOpenForKind("subagents");
     };
     void requestReadReceiptWithRecovery(
       hostId,
@@ -4039,6 +4104,8 @@ export function useWorkbench() {
     connected,
     session?.unread,
     session?.status,
+    session?.agent_session_busy,
+    session?.side_chat_status,
     workspace.visible,
     workspace.current,
     workspace.expanded,
@@ -4046,6 +4113,7 @@ export function useWorkbench() {
     workspace.tabs,
     modal,
     standaloneSideChat,
+    deferredUnreadTick,
   ]);
   function openSession(
     target: HostedSession,
@@ -4079,7 +4147,11 @@ export function useWorkbench() {
         pruneEmptyDeferredUnread(targetKey);
       }
     }
+    reconcileKnownSideUnreadReasons(target.hostId, target.id);
     if (target.hostId === current.hostId && target.id === currentSessionId) {
+      if (document.visibilityState === "visible" && document.hasFocus()) {
+        consumeViewedDeferredUnread(targetKey);
+      }
       const latest =
         findCurrentKnownSession(target.hostId, target.id) ?? target;
       const latestUnread = target.unread || latest.unread;
