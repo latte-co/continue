@@ -13,6 +13,7 @@ import { Composer } from "./Composer";
 import { Select } from "./Select";
 import { composerTrigger } from "./composerActions";
 import { referenceMessage } from "./referenceMessage";
+import styleCss from "./style.css?inline";
 const pasteMocks = vi.hoisted(() => ({
   paths: vi.fn(),
   importFile: vi.fn(),
@@ -2941,4 +2942,34 @@ it("selects and deletes a preceding table when pressing Backspace at the start o
     expect(box.tagName).toBe("TEXTAREA");
     expect((box as HTMLTextAreaElement).value).toBe("后面文本");
   });
+});
+
+it("aligns composer input typography with session message body typography", () => {
+  const ruleBody = (selector: string) => {
+    const escaped = selector.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    const match = styleCss.match(
+      new RegExp(`(?:^|\\}\\s*)${escaped}\\s*\\{([^}]*)\\}`),
+    );
+    expect(match, `missing CSS rule for ${selector}`).not.toBeNull();
+    return match![1];
+  };
+
+  for (const selector of [
+    ".messages",
+    ".composer textarea",
+    ".composer-inline-input",
+    ".composer-prediction",
+  ]) {
+    const body = ruleBody(selector);
+    expect(body).toContain("font-size: var(--text-body)");
+    expect(body).toContain("font-family: var(--font-content)");
+    expect(body).toContain("font-weight: var(--weight-content)");
+  }
+
+  expect(ruleBody(".composer-rich-input h3")).toContain("font-size: 15.5px");
+  expect(
+    ruleBody(
+      ".composer-rich-input h4,\n.composer-rich-input h5,\n.composer-rich-input h6",
+    ),
+  ).toContain("font-size: var(--text-body)");
 });

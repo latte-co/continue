@@ -231,8 +231,8 @@ the subpixel:
 
 - **5-Step Type Scale**: `11px` (`--text-xs` micro metadata/badges) · `12px`
   (`--text-sm` labels/toolbars/code/descriptions) · `13px` (`--text-md` default UI,
-  lists, tool rows, composer editor) · `14px` (`--text-lg` UI primary actions &
-  user bubbles) / `14.5px` (`--text-body` Markdown prose & tables, `line-height: 1.7`) ·
+  lists, tool rows) · `14px` (`--text-lg` UI primary actions &
+  user bubbles) / `14.5px` (`--text-body` Markdown prose, composer editor & tables, `line-height: 1.7`) ·
   `18px` (`--text-heading` page titles; `15px` `--text-subheading` for modal/pane
   headers; `20px` `--text-page-title` for welcome hero; `18.5px / 16.5px / 15.5px / 14.5px`
   for Markdown `h1`–`h4+` headings).

@@ -2461,8 +2461,8 @@ button.recent-notice {
   flex-shrink: 0;
 }
 .composer textarea {
-  font-family: var(--font-ui);
-  font-weight: var(--weight-ui);
+  font-family: var(--font-content);
+  font-weight: var(--weight-content);
   caret-color: var(--color-primary);
   resize: none;
   border: 0;
@@ -2474,7 +2474,7 @@ button.recent-notice {
   padding: 0;
   min-height: 1.5em;
   max-height: 200px;
-  font-size: var(--text-md);
+  font-size: var(--text-body);
   line-height: 1.5;
 }
 .composer-inline-input {
@@ -2484,9 +2484,9 @@ button.recent-notice {
   overflow-y: auto;
   outline: none;
   caret-color: var(--color-primary);
-  font-family: var(--font-ui);
-  font-size: var(--text-md);
-  font-weight: var(--weight-ui);
+  font-family: var(--font-content);
+  font-size: var(--text-body);
+  font-weight: var(--weight-content);
   line-height: 1.5;
   white-space: pre-wrap;
   overflow-wrap: anywhere;
@@ -2516,18 +2516,18 @@ button.recent-notice {
   color: var(--color-text);
 }
 .composer-rich-input h1 {
-  font-size: var(--text-heading);
+  font-size: 18.5px;
 }
 .composer-rich-input h2 {
-  font-size: 16px;
+  font-size: 16.5px;
 }
 .composer-rich-input h3 {
-  font-size: 14.5px;
+  font-size: 15.5px;
 }
 .composer-rich-input h4,
 .composer-rich-input h5,
 .composer-rich-input h6 {
-  font-size: var(--text-md);
+  font-size: var(--text-body);
 }
 .composer-rich-input ul,
 .composer-rich-input ol {
@@ -2600,7 +2600,7 @@ button.recent-notice {
     );
   font-family: var(--font-code);
   font-weight: var(--weight-code);
-  font-size: var(--text-sm);
+  font-size: 0.9em;
 }
 .composer-rich-input .composer-md-codeblock {
   position: relative;
@@ -2643,7 +2643,7 @@ button.recent-notice {
   border-spacing: 0;
   border: 1px solid var(--color-border-subtle);
   border-radius: var(--radius-control);
-  font-size: var(--text-sm);
+  font-size: var(--text-md);
   line-height: 1.45;
   font-variant-numeric: tabular-nums;
 }
@@ -2851,10 +2851,10 @@ button.user-inline-reference:focus-visible {
   user-select: none;
   white-space: pre-wrap;
   overflow-wrap: anywhere;
-  font-family: var(--font-ui);
-  font-weight: var(--weight-ui);
-  font-size: var(--text-md);
-  line-height: var(--leading-ui);
+  font-family: var(--font-content);
+  font-weight: var(--weight-content);
+  font-size: var(--text-body);
+  line-height: 1.5;
 }
 .composer-prediction-hint {
   flex: none;
