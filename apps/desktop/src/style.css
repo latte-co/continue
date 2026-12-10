@@ -3083,7 +3083,7 @@ button.user-inline-reference:focus-visible {
     box-shadow var(--duration-fast) ease,
     transform 90ms ease;
 }
-.send:focus-visible:not(.stop) {
+.send:focus-visible {
   box-shadow:
     0 0 0 2px var(--color-composer),
     0 0 0 3px var(--color-focus-ring);
@@ -3103,7 +3103,6 @@ button.user-inline-reference:focus-visible {
 .send.stop {
   background: var(--color-stop);
   color: var(--color-on-stop);
-  box-shadow: var(--shadow-well);
 }
 .send.stop:not(:disabled):hover {
   background: var(--color-stop-hover);
