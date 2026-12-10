@@ -1053,11 +1053,24 @@ export function useWorkbench() {
         knownSessionMeta.current.get(upsertKey)?.unreadSeq;
       const previousBackgroundUnreadSeq =
         knownSessionMeta.current.get(upsertKey)?.backgroundUnreadSeq;
-      observeUnreadEpoch(upsertKey, upsert.session.unread);
+      const backgroundGenerationAdvanced =
+        previousBackgroundUnreadSeq !== undefined &&
+        upsert.background_unread_seq !== undefined &&
+        upsert.background_unread_seq > previousBackgroundUnreadSeq;
+      const isSelected =
+        prevSelectedBeforeFrame !== undefined &&
+        upsert.session.id === prevSelectedBeforeFrame.id;
       if (
-        prevSelectedBeforeFrame &&
-        upsert.session.id === prevSelectedBeforeFrame.id
+        backgroundGenerationAdvanced &&
+        !isSelected &&
+        upsert.session.unread
       ) {
+        const entry = ensureDeferredUnread(upsertKey);
+        entry.background = true;
+        entry.backgroundProtected = true;
+      }
+      observeUnreadEpoch(upsertKey, upsert.session.unread);
+      if (isSelected && prevSelectedBeforeFrame) {
         observedSelectedInFrame = true;
         observeForegroundUnreadTransition(
           targetHostId,
@@ -1067,10 +1080,7 @@ export function useWorkbench() {
             fromStateSync: true,
             itemLastEventSeq: upsert.last_event_seq,
             prevKnownLastEventSeq: prevSelectedKnownLastEventSeq,
-            backgroundGenerationAdvanced:
-              previousBackgroundUnreadSeq !== undefined &&
-              upsert.background_unread_seq !== undefined &&
-              upsert.background_unread_seq > previousBackgroundUnreadSeq,
+            backgroundGenerationAdvanced,
             settledSideIds: settledSideIdsByParent.get(upsert.session.id),
           },
         );
@@ -1090,8 +1100,20 @@ export function useWorkbench() {
         knownSessionMeta.current.get(patchKey)?.unreadSeq;
       const previousBackgroundUnreadSeq =
         knownSessionMeta.current.get(patchKey)?.backgroundUnreadSeq;
+      const backgroundGenerationAdvanced =
+        previousBackgroundUnreadSeq !== undefined &&
+        patch.background_unread_seq !== undefined &&
+        patch.background_unread_seq > previousBackgroundUnreadSeq;
+      const isSelected =
+        prevSelectedBeforeFrame !== undefined &&
+        patch.id === prevSelectedBeforeFrame.id;
+      if (backgroundGenerationAdvanced && !isSelected && patch.unread) {
+        const entry = ensureDeferredUnread(patchKey);
+        entry.background = true;
+        entry.backgroundProtected = true;
+      }
       observeUnreadEpoch(patchKey, patch.unread);
-      if (prevSelectedBeforeFrame && patch.id === prevSelectedBeforeFrame.id) {
+      if (isSelected && prevSelectedBeforeFrame) {
         observedSelectedInFrame = true;
         observeForegroundUnreadTransition(
           targetHostId,
@@ -1101,10 +1123,7 @@ export function useWorkbench() {
             fromStateSync: true,
             itemLastEventSeq: patch.last_event_seq,
             prevKnownLastEventSeq: prevSelectedKnownLastEventSeq,
-            backgroundGenerationAdvanced:
-              previousBackgroundUnreadSeq !== undefined &&
-              patch.background_unread_seq !== undefined &&
-              patch.background_unread_seq > previousBackgroundUnreadSeq,
+            backgroundGenerationAdvanced,
             settledSideIds: settledSideIdsByParent.get(patch.id),
           },
         );
@@ -3030,7 +3049,11 @@ export function useWorkbench() {
             );
           if (!disposed && read.kind === "session") {
             const adv = inspectSessionReadAdvance(hostId, sessionId, usedSnap);
-            if (!adv.anyAdvanced && !hasActiveDeferredUnread(scope)) {
+            if (
+              !read.session.unread &&
+              !adv.anyAdvanced &&
+              !hasActiveDeferredUnread(scope)
+            ) {
               completedReadEpochs.current.set(scope, ackSnap.unreadEpoch);
               return { session: read.session, updated: true };
             }
@@ -4268,17 +4291,23 @@ export function useWorkbench() {
           return;
         }
         const adv = inspectSessionReadAdvance(hostId, sessionId, usedSnap);
-        if (adv.eventsAdvanced) {
+        const currentSnap = captureSessionReadSnapshot(hostId, sessionId);
+        const rejectedWithUndeliveredEvents =
+          read.session.unread &&
+          currentSnap.knownLastEventSeq > currentSnap.lastEventSeq;
+        if (adv.eventsAdvanced || rejectedWithUndeliveredEvents) {
           readCatchUpPending.current.set(key, true);
-          if (
-            isReadCatchUpReady(captureSessionReadSnapshot(hostId, sessionId))
-          ) {
+          if (isReadCatchUpReady(currentSnap)) {
             setReadCatchUpTick((tick) => tick + 1);
           }
         } else {
           readCatchUpPending.current.delete(key);
         }
-        if (!adv.anyAdvanced && !hasActiveDeferredUnread(key)) {
+        if (
+          !read.session.unread &&
+          !adv.anyAdvanced &&
+          !hasActiveDeferredUnread(key)
+        ) {
           completedReadEpochs.current.set(key, ackSnap.unreadEpoch);
           updateSession(hostId, read.session);
           return;
