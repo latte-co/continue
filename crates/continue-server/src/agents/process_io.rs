@@ -1,6 +1,10 @@
 //! Diagnostics draining for child-process pipes.
 
+use anyhow::{Context, Result, bail};
+use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt};
+
+pub(crate) const REAP_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Drain a pipe to EOF while retaining only a bounded prefix for diagnostics.
 ///
@@ -24,6 +28,70 @@ where
         }
     }
     retained
+}
+
+/// Kill and reap a metadata child without waiting for its descendants' pipes.
+pub(crate) async fn reap_child(
+    pid: i32,
+    group: &mut crate::runtime::Group,
+    timeout: Duration,
+) -> Result<()> {
+    let deadline = tokio::time::Instant::now() + timeout;
+    let mut wait_error = None;
+    loop {
+        // A prior `wait().await` may already have reaped the child. Its numeric
+        // PID/PGID must not be signalled after that point.
+        if group.child.id().is_none() {
+            return Ok(());
+        }
+        // Keep the child unreaped while signalling: its PID/PGID cannot be
+        // reused until try_wait returns Some. Repeated signals also catch a
+        // descendant forked just before the previous SIGKILL was delivered.
+        let _ = nix::sys::signal::killpg(
+            nix::unistd::Pid::from_raw(pid),
+            nix::sys::signal::Signal::SIGKILL,
+        );
+        match group.child.try_wait() {
+            Ok(Some(_)) => return Ok(()),
+            Ok(None) => {}
+            Err(error) => {
+                wait_error = Some(error);
+                break;
+            }
+        }
+        if tokio::time::Instant::now() >= deadline {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let _ = group.child.start_kill();
+    if let Some(error) = wait_error {
+        return Err(error).context("元数据进程回收失败");
+    }
+    bail!("元数据进程回收超时")
+}
+
+/// Kill and reap a metadata child, then bound the wait for its stderr pipe.
+pub(crate) async fn reap_probe(
+    pid: i32,
+    group: &mut crate::runtime::Group,
+    mut stderr_task: tokio::task::JoinHandle<Vec<u8>>,
+    timeout: Duration,
+) -> Result<Vec<u8>> {
+    if let Err(error) = reap_child(pid, group, timeout).await {
+        stderr_task.abort();
+        let _ = stderr_task.await;
+        return Err(error);
+    }
+    match tokio::time::timeout(timeout, &mut stderr_task).await {
+        Ok(Ok(bytes)) => Ok(bytes),
+        Ok(Err(error)) => Err(error).context("元数据 stderr 读取任务失败"),
+        Err(_) => {
+            stderr_task.abort();
+            let _ = stderr_task.await;
+            bail!("stderr 读取回收超时");
+        }
+    }
 }
 
 #[cfg(test)]

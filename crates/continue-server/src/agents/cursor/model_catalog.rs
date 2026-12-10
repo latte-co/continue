@@ -12,7 +12,6 @@ use super::{output, spawn_output};
 
 const MAX_MODELS: usize = 256;
 const ACP_TIMEOUT: Duration = Duration::from_secs(12);
-const CLEANUP_TIMEOUT: Duration = Duration::from_secs(2);
 const ACP_OUTPUT_LIMIT: u64 = 512 * 1024;
 
 pub(crate) async fn models(
@@ -42,7 +41,16 @@ pub(crate) async fn models(
         }
         Err(error) => {
             tracing::debug!(%error, "Cursor ACP catalog unavailable; using text models");
-            catalog_text(&output(binary, &["models"], path, environment).await?)
+            let legacy = catalog_text(&output(binary, &["models"], path, environment).await?)?;
+            if selected.is_some_and(|selected| {
+                is_parameterized_model_id(selected) && !response_contains(&legacy, selected)
+            }) {
+                // The text command exposes legacy display IDs, not the canonical
+                // parameterized namespace. Its omission cannot confirm delisting.
+                return Err(error)
+                    .context("ACP 不可用，无法确认当前参数化模型是否可用，请稍后重试");
+            }
+            Ok(legacy)
         }
     }
 }
@@ -139,6 +147,7 @@ fn catalog_text(output: &str) -> Result<Response> {
             break;
         }
         let (id, label) = line.split_once(" - ").context("Cursor 模型目录行无效")?;
+        reject_masked_model_id(id)?;
         if !valid_model_id(id) || label.is_empty() {
             bail!("Cursor 模型 ID/label 无效");
         }
@@ -194,6 +203,22 @@ fn valid_model_id(id: &str) -> bool {
     !id.is_empty() && id.len() <= 512 && !id.chars().any(|c| c.is_control() || c.is_whitespace())
 }
 
+fn is_parameterized_model_id(id: &str) -> bool {
+    id.split_once('[').is_some_and(|(base, suffix)| {
+        !base.is_empty()
+            && suffix.strip_suffix(']').is_some_and(|parameters| {
+                !parameters.is_empty() && !parameters.contains('[') && !parameters.contains(']')
+            })
+    })
+}
+
+fn reject_masked_model_id(id: &str) -> Result<()> {
+    if id.contains(crate::redaction::MASK) {
+        bail!("Cursor 模型 ID 包含脱敏内容，拒绝将其作为可选模型身份");
+    }
+    Ok(())
+}
+
 pub(crate) fn acp_catalog(result: &Value) -> Result<Response> {
     let model_option = result["configOptions"]
         .as_array()
@@ -233,6 +258,7 @@ pub(crate) fn acp_catalog(result: &Value) -> Result<Response> {
             .as_str()
             .or_else(|| choice["modelId"].as_str())
             .context("Cursor ACP 模型 ID 缺失")?;
+        reject_masked_model_id(id)?;
         if !valid_model_id(id) || labels.contains_key(id) || models.len() >= MAX_MODELS {
             bail!("Cursor ACP 模型目录重复、无效或超出限制");
         }
@@ -261,9 +287,29 @@ async fn acp_models(
     path: Option<&str>,
     environment: &AgentEnvironment,
 ) -> Result<Response> {
+    acp_models_with_timeout(binary, path, environment, ACP_TIMEOUT).await
+}
+
+async fn acp_models_with_timeout(
+    binary: &str,
+    path: Option<&str>,
+    environment: &AgentEnvironment,
+    probe_timeout: Duration,
+) -> Result<Response> {
     let cwd = absolute_cwd(path)?;
+    let original_config = cursor_config_dir(environment, path)?;
+    let probe_config = isolated_config_dir(&original_config).await?;
+    let probe_config_value = probe_config
+        .path()
+        .to_str()
+        .context("Cursor ACP 配置临时目录不是有效 UTF-8 路径")?
+        .to_owned();
+    let mut probe_environment = environment.clone();
+    probe_environment
+        .0
+        .insert("CURSOR_CONFIG_DIR".to_owned(), probe_config_value);
     let (mut group, redactor) =
-        spawn_output(binary, &["acp"], path, environment, None, true).await?;
+        spawn_output(binary, &["acp"], path, &probe_environment, None, true).await?;
     let pid = group.pid;
     let mut input = group
         .child
@@ -286,8 +332,7 @@ async fn acp_models(
     let stderr_task = tokio::spawn(async move {
         crate::agents::process_io::drain_bounded(&mut stderr, ACP_OUTPUT_LIMIT as usize).await
     });
-    let mut created_session_id = None;
-    let outcome = tokio::time::timeout(ACP_TIMEOUT, async {
+    let outcome = tokio::time::timeout(probe_timeout, async {
         send_json(
             &mut input,
             json!({
@@ -341,20 +386,22 @@ async fn acp_models(
                 expected = 2;
                 continue;
             }
-            created_session_id = message["result"]["sessionId"]
-                .as_str()
-                .map(str::to_owned);
             return acp_catalog(&message["result"]);
         }
         bail!("Cursor ACP 元数据消息超出限制")
     })
     .await;
 
-    let stderr_bytes = reap_acp_probe(pid, &mut group, stderr_task).await?;
-    if let Some(session_id) = created_session_id {
-        let config = cursor_config_dir(environment, path)?;
-        remove_created_session(&config, &session_id).await?;
-    }
+    let reap_result = crate::agents::process_io::reap_probe(
+        pid,
+        &mut group,
+        stderr_task,
+        crate::agents::process_io::REAP_TIMEOUT,
+    )
+    .await;
+    let cleanup_result = probe_config.close();
+    let stderr_bytes = reap_result?;
+    cleanup_result.context("无法清理 Cursor ACP 临时配置目录")?;
     let stderr = redactor.text(&String::from_utf8_lossy(&stderr_bytes));
     let result = outcome.context("Cursor ACP 模型读取超时")?;
     if let Err(error) = &result
@@ -364,55 +411,6 @@ async fn acp_models(
         tracing::debug!(error = %error, stderr = %summary.trim(), "Cursor ACP catalog probe failed");
     }
     result
-}
-
-async fn reap_acp_probe(
-    pid: i32,
-    group: &mut crate::runtime::Group,
-    mut stderr_task: tokio::task::JoinHandle<Vec<u8>>,
-) -> Result<Vec<u8>> {
-    let deadline = tokio::time::Instant::now() + CLEANUP_TIMEOUT;
-    let mut reaped = false;
-    let mut wait_error = None;
-    while !reaped {
-        // Keep the child unreaped while signalling: its PID/PGID cannot be
-        // reused until try_wait returns Some. Repeated signals also catch a
-        // descendant forked just before the previous SIGKILL was delivered.
-        let _ = nix::sys::signal::killpg(
-            nix::unistd::Pid::from_raw(pid),
-            nix::sys::signal::Signal::SIGKILL,
-        );
-        match group.child.try_wait() {
-            Ok(Some(_)) => reaped = true,
-            Ok(None) => {}
-            Err(error) => {
-                wait_error = Some(error);
-                break;
-            }
-        }
-        if tokio::time::Instant::now() >= deadline {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-    if !reaped {
-        let _ = group.child.start_kill();
-        stderr_task.abort();
-        let _ = stderr_task.await;
-        if let Some(error) = wait_error {
-            return Err(error).context("Cursor ACP 进程回收失败");
-        }
-        bail!("Cursor ACP 进程回收超时");
-    }
-    match tokio::time::timeout(CLEANUP_TIMEOUT, &mut stderr_task).await {
-        Ok(Ok(bytes)) => Ok(bytes),
-        Ok(Err(error)) => Err(error).context("Cursor ACP stderr 读取任务失败"),
-        Err(_) => {
-            stderr_task.abort();
-            let _ = stderr_task.await;
-            bail!("Cursor ACP stderr 读取回收超时");
-        }
-    }
 }
 
 fn cursor_config_dir(environment: &AgentEnvironment, path: Option<&str>) -> Result<PathBuf> {
@@ -430,38 +428,99 @@ fn cursor_config_dir(environment: &AgentEnvironment, path: Option<&str>) -> Resu
                     .filter(|value| !value.is_empty())
                     .map(|home| PathBuf::from(home).join(".cursor"))
             })
-            .context("无法定位 Cursor 配置目录，不能清理 ACP 探针会话")?;
+            .or_else(|| {
+                crate::agent_environment::configured_variable("USERPROFILE", environment)
+                    .filter(|value| !value.is_empty())
+                    .map(|home| PathBuf::from(home).join(".cursor"))
+            })
+            .context("无法定位 Cursor 配置目录，不能建立隔离的 ACP 探针环境")?;
     if configured.is_absolute() {
         return Ok(configured);
     }
     Ok(PathBuf::from(absolute_cwd(path)?).join(configured))
 }
 
-/// Cursor ACP has no session-delete method in current CLI builds. Remove only
-/// the exact directory returned by this probe's `session/new` after reaping.
-async fn remove_created_session(config_dir: &std::path::Path, session_id: &str) -> Result<()> {
-    if session_id.is_empty()
-        || session_id.len() > 64
-        || !session_id
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || c == '-')
-    {
-        bail!("Cursor ACP 返回的会话 ID 无效，拒绝清理");
-    }
-    let directory = config_dir.join("acp-sessions").join(session_id);
-    match tokio::fs::symlink_metadata(&directory).await {
-        Ok(metadata) if metadata.file_type().is_dir() => {}
-        Ok(_) => bail!("Cursor ACP 会话清理目标不是普通目录"),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(error) => {
-            return Err(error).with_context(|| {
-                format!("无法读取 Cursor ACP 探针会话目录：{}", directory.display())
-            });
-        }
-    }
-    tokio::fs::remove_dir_all(&directory)
+/// Give each probe a private ACP session store while exposing the same login,
+/// team, privacy, and model settings through links to the original config.
+/// Cursor has no session-delete method in current builds; deleting this fresh
+/// temporary config never recursively touches a pre-existing user session.
+async fn isolated_config_dir(original: &std::path::Path) -> Result<tempfile::TempDir> {
+    let probe = tempfile::Builder::new()
+        .prefix("continue-cursor-config-")
+        .tempdir()
+        .context("无法创建 Cursor ACP 配置隔离目录")?;
+    tokio::fs::create_dir(probe.path().join("acp-sessions"))
         .await
-        .with_context(|| format!("无法清理 Cursor ACP 探针会话：{}", directory.display()))
+        .context("无法创建 Cursor ACP 临时会话目录")?;
+
+    let mut entries = match tokio::fs::read_dir(original).await {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(probe),
+        Err(error) => {
+            return Err(error)
+                .with_context(|| format!("无法读取 Cursor 配置目录：{}", original.display()));
+        }
+    };
+    while let Some(entry) = entries
+        .next_entry()
+        .await
+        .context("无法遍历 Cursor 配置目录")?
+    {
+        if entry.file_name() == "acp-sessions" {
+            continue;
+        }
+        let file_type = entry.file_type().await?;
+        link_config_entry(
+            &entry.path(),
+            &probe.path().join(entry.file_name()),
+            file_type,
+        )
+        .await
+        .with_context(|| format!("无法链接 Cursor 配置项：{}", entry.path().display()))?;
+    }
+    Ok(probe)
+}
+
+#[cfg(unix)]
+async fn link_config_entry(
+    target: &std::path::Path,
+    link: &std::path::Path,
+    _file_type: std::fs::FileType,
+) -> std::io::Result<()> {
+    tokio::fs::symlink(target, link).await
+}
+
+#[cfg(windows)]
+async fn link_config_entry(
+    target: &std::path::Path,
+    link: &std::path::Path,
+    file_type: std::fs::FileType,
+) -> std::io::Result<()> {
+    let is_dir = if file_type.is_symlink() {
+        tokio::fs::metadata(target)
+            .await
+            .map(|metadata| metadata.is_dir())
+            .unwrap_or(false)
+    } else {
+        file_type.is_dir()
+    };
+    if is_dir {
+        tokio::fs::symlink_dir(target, link).await
+    } else {
+        tokio::fs::symlink_file(target, link).await
+    }
+}
+
+#[cfg(not(any(unix, windows)))]
+async fn link_config_entry(
+    _target: &std::path::Path,
+    _link: &std::path::Path,
+    _file_type: std::fs::FileType,
+) -> std::io::Result<()> {
+    Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "unsupported platform for Cursor config isolation",
+    ))
 }
 
 fn absolute_cwd(path: Option<&str>) -> Result<String> {
@@ -503,6 +562,24 @@ mod tests {
         )]))
     }
 
+    #[test]
+    fn cursor_config_dir_uses_user_profile_when_home_is_unavailable() {
+        let profile = tempfile::tempdir().unwrap();
+        let environment = AgentEnvironment(BTreeMap::from([
+            ("CURSOR_CONFIG_DIR".to_owned(), String::new()),
+            ("XDG_CONFIG_HOME".to_owned(), String::new()),
+            ("HOME".to_owned(), String::new()),
+            (
+                "USERPROFILE".to_owned(),
+                profile.path().to_string_lossy().into_owned(),
+            ),
+        ]));
+        assert_eq!(
+            cursor_config_dir(&environment, None).unwrap(),
+            profile.path().join(".cursor")
+        );
+    }
+
     #[tokio::test]
     async fn acp_probe_reads_canonical_catalog_and_reaps_its_process_group() {
         let (dir, binary) = fixture(
@@ -518,7 +595,7 @@ sleep 30
         let response = acp_models(
             binary.to_str().unwrap(),
             Some(dir.path().to_str().unwrap()),
-            &AgentEnvironment::default(),
+            &environment(&dir.path().join("cursor-config")),
         )
         .await
         .unwrap();
@@ -551,7 +628,7 @@ printf 'Available models\nlegacy - Legacy (default)\n'
             binary.to_str().unwrap(),
             Some(dir.path().to_str().unwrap()),
             None,
-            &AgentEnvironment::default(),
+            &environment(&dir.path().join("cursor-config")),
         )
         .await
         .unwrap();
@@ -568,7 +645,7 @@ printf 'Available models\nlegacy - Legacy (default)\n'
     }
 
     #[tokio::test]
-    async fn acp_catalog_values_are_redacted_before_protocol_parsing() {
+    async fn acp_catalog_rejects_redacted_model_ids_instead_of_listing_them() {
         let secret = "fixture-cursor-token";
         let body = r#"#!/bin/sh
 set -eu
@@ -585,36 +662,44 @@ sleep 30
         environment
             .0
             .insert("CURSOR_FIXTURE_TOKEN".to_owned(), secret.to_owned());
-        let response = acp_models(
+        let error = acp_models(
             binary.to_str().unwrap(),
             Some(dir.path().to_str().unwrap()),
             &environment,
         )
         .await
-        .unwrap();
-        let rendered = format!("{response:?}");
-        assert!(!rendered.contains(secret), "{rendered}");
-        assert!(rendered.contains("[redacted]"), "{rendered}");
+        .unwrap_err()
+        .to_string();
+        assert!(!error.contains(secret), "{error}");
+        assert!(error.contains("脱敏"), "{error}");
+        assert!(catalog_text("Available models\nmodel-[redacted] - Masked\n").is_err());
     }
 
     #[tokio::test]
-    async fn acp_probe_removes_only_its_created_session_directory() {
+    async fn acp_probe_preserves_a_preexisting_directory_with_the_returned_id() {
         let (dir, binary) = fixture(
             r#"#!/bin/sh
 set -eu
+test -f "$CURSOR_CONFIG_DIR/auth.json"
+test ! -L "$CURSOR_CONFIG_DIR/acp-sessions"
 IFS= read -r init
 printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}'
 IFS= read -r new
-session_dir="$CURSOR_CONFIG_DIR/acp-sessions/probe-session"
-mkdir -p "$session_dir"
-printf 'probe' > "$session_dir/store.db"
-printf '%s\n' '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"probe-session","configOptions":[{"id":"model","type":"select","options":[{"value":"canonical","name":"Canonical"}]}]}}'
+printf '%s\n' '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"preexisting-session","configOptions":[{"id":"model","type":"select","options":[{"value":"canonical","name":"Canonical"}]}]}}'
 sleep 30
 "#,
         );
         let config = dir.path().join("cursor-config");
-        let unrelated = config.join("acp-sessions/unrelated-session");
-        std::fs::create_dir_all(&unrelated).unwrap();
+        let preexisting = config.join("acp-sessions/preexisting-session");
+        std::fs::create_dir_all(&preexisting).unwrap();
+        std::fs::write(config.join("auth.json"), b"fixture-auth").unwrap();
+        std::fs::write(
+            preexisting.join("meta.json"),
+            serde_json::to_vec(&json!({"schemaVersion": 1, "cwd": dir.path()})).unwrap(),
+        )
+        .unwrap();
+        std::fs::write(preexisting.join("store.db"), b"keep").unwrap();
+
         let response = acp_models(
             binary.to_str().unwrap(),
             Some(dir.path().to_str().unwrap()),
@@ -623,7 +708,57 @@ sleep 30
         .await
         .unwrap();
         assert!(matches!(response, Response::Models { .. }));
-        assert!(!config.join("acp-sessions/probe-session").exists());
+        assert_eq!(
+            std::fs::read(preexisting.join("store.db")).unwrap(),
+            b"keep"
+        );
+        assert!(preexisting.join("meta.json").exists());
+        assert!(config.join("auth.json").exists());
+    }
+
+    #[tokio::test]
+    async fn exit_before_session_id_cleans_probe_config_without_touching_real_sessions() {
+        let (dir, binary) = fixture(
+            r#"#!/bin/sh
+set -eu
+IFS= read -r init
+printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}'
+IFS= read -r new
+session_dir="$CURSOR_CONFIG_DIR/acp-sessions/session-without-meta"
+mkdir -p "$session_dir"
+printf 'probe' > "$session_dir/store.db"
+printf '%s' "$CURSOR_CONFIG_DIR" > "$CONTINUE_TEST_READY_FILE"
+exit 0
+"#,
+        );
+        let config = dir.path().join("cursor-config");
+        let ready = dir.path().join("session-created");
+        let mut environment = environment(&config);
+        environment.0.insert(
+            "CONTINUE_TEST_READY_FILE".to_owned(),
+            ready.to_string_lossy().into_owned(),
+        );
+        let unrelated = config.join("acp-sessions/unrelated-session");
+        std::fs::create_dir_all(&unrelated).unwrap();
+        std::fs::write(
+            unrelated.join("meta.json"),
+            r#"{"schemaVersion":1,"cwd":"/some/other/workspace"}"#,
+        )
+        .unwrap();
+
+        let error = acp_models(
+            binary.to_str().unwrap(),
+            Some(dir.path().to_str().unwrap()),
+            &environment,
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(ready.exists(), "fixture did not create the probe session");
+        let spawned_config = PathBuf::from(std::fs::read_to_string(&ready).unwrap());
+        assert!(error.contains("退出"), "{error}");
+        assert!(!spawned_config.exists(), "probe config was not removed");
+        assert!(!config.join("acp-sessions/session-without-meta").exists());
         assert!(unrelated.exists());
     }
 
@@ -666,6 +801,30 @@ print(json.dumps({"jsonrpc": "2.0", "id": 2, "result": {
         );
         let error = result.unwrap_err().to_string();
         assert!(error.contains("stderr 读取回收超时"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn acp_failure_does_not_delist_a_parameterized_selection() {
+        let (dir, binary) = fixture(
+            r#"#!/bin/sh
+if [ "$1" = "acp" ]; then
+    exit 1
+fi
+printf 'Available models\nlegacy - Legacy\n'
+"#,
+        );
+        let selected = "canonical[context=300k,reasoning_effort=high]";
+        assert!(is_parameterized_model_id("canonical[fast]"));
+        let error = models(
+            binary.to_str().unwrap(),
+            Some(dir.path().to_str().unwrap()),
+            Some(selected),
+            &environment(&dir.path().join("cursor-config")),
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("无法确认当前参数化模型"), "{error}");
     }
 
     #[tokio::test]

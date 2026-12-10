@@ -18,7 +18,7 @@ pub(in crate::agents) async fn output(binary: &str, args: &[&str]) -> Result<Str
         .spawn()?;
     let pid = child.id().context("App-server PID missing")? as i32;
     let mut group = crate::runtime::Group { child, pid };
-    let result = tokio::time::timeout(Duration::from_secs(5), async {
+    let outcome = tokio::time::timeout(Duration::from_secs(5), async {
         let mut out = Vec::new();
         let mut err = Vec::new();
         let mut stdout = group
@@ -42,14 +42,10 @@ pub(in crate::agents) async fn output(binary: &str, args: &[&str]) -> Result<Str
         }
         Ok(String::from_utf8(out)?)
     })
-    .await
-    .context("App-server 元数据读取超时")?;
-    let _ = nix::sys::signal::killpg(
-        nix::unistd::Pid::from_raw(pid),
-        nix::sys::signal::Signal::SIGKILL,
-    );
-    let _ = group.child.wait().await;
-    result
+    .await;
+    crate::agents::process_io::reap_child(pid, &mut group, crate::agents::process_io::REAP_TIMEOUT)
+        .await?;
+    outcome.context("App-server 元数据读取超时")?
 }
 
 pub(crate) async fn discover() -> (String, AgentInfo) {
@@ -191,7 +187,7 @@ pub(in crate::agents) async fn models_for_agent(
         tokio::spawn(
             async move { crate::agents::process_io::drain_bounded(&mut stderr, 131072).await },
         );
-    let result = tokio::time::timeout(Duration::from_secs(12), async {
+    let outcome = tokio::time::timeout(Duration::from_secs(12), async {
         rpc(
             &mut input,
             1,
@@ -259,14 +255,15 @@ pub(in crate::agents) async fn models_for_agent(
         }
         bail!("App-server 元数据消息超出限制")
     })
-    .await
-    .context("读取 App-server 模型超时")?;
-    let _ = nix::sys::signal::killpg(
-        nix::unistd::Pid::from_raw(pid),
-        nix::sys::signal::Signal::SIGKILL,
-    );
-    let _ = group.child.wait().await;
-    let stderr_bytes = stderr_task.await.unwrap_or_default();
+    .await;
+    let stderr_bytes = crate::agents::process_io::reap_probe(
+        pid,
+        &mut group,
+        stderr_task,
+        crate::agents::process_io::REAP_TIMEOUT,
+    )
+    .await?;
+    let result = outcome.context("读取 App-server 模型超时")?;
     let stderr = redactor.text(&String::from_utf8_lossy(&stderr_bytes));
     diagnose_empty_catalog_auth(result, &stderr, codex)
 }
@@ -563,5 +560,65 @@ mod tests {
             diagnose_empty_catalog_auth(empty(), "401 Unauthorized: credential expired", true,)
                 .is_ok()
         );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn escaped_stderr_descendant_cannot_delay_traex_or_codex_cleanup() {
+        for codex in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let binary = dir.path().join("app-server-fixture");
+            let body = r#"#!/usr/bin/env python3
+import json
+import os
+import pathlib
+import subprocess
+import sys
+
+sys.stdin.readline()
+print(json.dumps({"jsonrpc": "2.0", "id": 1, "result": {}}), flush=True)
+for line in sys.stdin:
+    message = json.loads(line)
+    if message.get("id") != 2:
+        continue
+    child = subprocess.Popen(["sleep", "30"], start_new_session=True)
+    pathlib.Path(os.environ["CONTINUE_TEST_DESCENDANT_PID"]).write_text(str(child.pid), encoding="ascii")
+    print(json.dumps({"jsonrpc": "2.0", "id": 2, "result": {
+        "data": [{"id": "model", "model": "model", "displayName": "Model", "isDefault": True}],
+        "nextCursor": None,
+    }}), flush=True)
+    break
+"#;
+            std::fs::write(&binary, body).unwrap();
+            use std::os::unix::fs::PermissionsExt;
+            let mut permissions = std::fs::metadata(&binary).unwrap().permissions();
+            permissions.set_mode(0o755);
+            std::fs::set_permissions(&binary, permissions).unwrap();
+
+            let pid_file = dir.path().join("descendant.pid");
+            let environment = continue_protocol::AgentEnvironment(BTreeMap::from([(
+                "CONTINUE_TEST_DESCENDANT_PID".to_owned(),
+                pid_file.to_string_lossy().into_owned(),
+            )]));
+            let result = tokio::time::timeout(
+                Duration::from_secs(5),
+                models_for_agent(
+                    binary.to_str().unwrap(),
+                    Some(dir.path().to_str().unwrap()),
+                    None,
+                    codex,
+                    &environment,
+                ),
+            )
+            .await;
+            let descendant_pid: i32 = std::fs::read_to_string(&pid_file).unwrap().parse().unwrap();
+            let _ = nix::sys::signal::kill(
+                nix::unistd::Pid::from_raw(descendant_pid),
+                nix::sys::signal::Signal::SIGKILL,
+            );
+            let result = result.unwrap_or_else(|_| panic!("cleanup hung for codex={codex}"));
+            let error = result.unwrap_err().to_string();
+            assert!(error.contains("stderr 读取回收超时"), "{error}");
+        }
     }
 }
