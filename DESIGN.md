@@ -825,16 +825,18 @@ var(--color-border)`) `.activity-well` containers:
     fixed-width `94px` `Reasoning effort` trigger (`SlidersHorizontal` +
     `auto | low | medium | high | xhigh | max` + `ChevronDown`, preventing
     horizontal layout jitter across effort switches) -> `ComposerAction`.
-  - **Model Trigger & Fixed `268 × 244px` Anchored Popover (`ModelSelector`)**:
+  - **Model Trigger & Content-Sized `268px` Anchored Popover (`ModelSelector`)**:
     - Closed trigger displays only the clean model display name or bracketed
       `1M` context suffix (`claude-opus`, `claude-opus[1m]`), without Provider
       prefixes.
-    - Opening anchors a fixed `268 × 244px` popover `6px` directly above the
-      Model trigger with hidden list scrollbars (`scrollbar-width: none`):
+    - Opening anchors a `268px`-wide popover `6px` directly above the Model
+      trigger whose height adapts to the actual list length up to `8` visible
+      rows (scrollable with hidden list scrollbars `scrollbar-width: none` when
+      more than 8 models are present, and clamped to viewport bounds):
       in New Chat (`!session`), the top header (`🔌 <Provider> ⌄`) toggles an
-      in-place searchable list of compatible Providers without resizing the
-      outer box; once Turn 1 locks the session's `ProviderSelection`, the top
-      header settles into a static non-interactive `.select-menu-title`.
+      in-place searchable list of compatible Providers; once Turn 1 locks the
+      session's `ProviderSelection`, the top header settles into a static
+      non-interactive `.select-menu-title`.
     - Model rows preserve dual `label` + muted raw-ID alias display when
       different, reveal a side `.model-details-tooltip` (`支持的上下文：200K  1M` /
       `200K` / `未提供`), and pair with a bottom `上下文` `<Segmented>` (`200K` /

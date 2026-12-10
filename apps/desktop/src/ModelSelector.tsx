@@ -36,8 +36,43 @@ export type ProviderMenuOption = {
 };
 
 const MODEL_POPOVER_WIDTH = 268;
-const MODEL_POPOVER_HEIGHT = 244;
+const MODEL_POPOVER_MAX_ROWS = 8;
+const MODEL_OPTION_ROW_HEIGHT = 32;
+const MODEL_POPOVER_BASE_CHROME = 48;
+const MODEL_POPOVER_SEARCH_HEIGHT = 30;
+const MODEL_POPOVER_CONTEXT_BAR_HEIGHT = 38;
+const MODEL_POPOVER_STATUS_HEIGHT = 38;
+const MODEL_POPOVER_MAX_OPTIONS_HEIGHT =
+  MODEL_POPOVER_MAX_ROWS * MODEL_OPTION_ROW_HEIGHT;
 const EFFORT_POPOVER_WIDTH = 184;
+
+function computeModelPopoverHeight({
+  rowCount,
+  hasSearch,
+  hasContextBar,
+  hasStatusMessage,
+}: {
+  rowCount: number;
+  hasSearch: boolean;
+  hasContextBar: boolean;
+  hasStatusMessage: boolean;
+}): number {
+  const chrome =
+    MODEL_POPOVER_BASE_CHROME +
+    (hasSearch ? MODEL_POPOVER_SEARCH_HEIGHT : 0) +
+    (hasContextBar ? MODEL_POPOVER_CONTEXT_BAR_HEIGHT : 0);
+  const listHeight =
+    rowCount > 0
+      ? Math.min(
+          MODEL_POPOVER_MAX_OPTIONS_HEIGHT,
+          rowCount * MODEL_OPTION_ROW_HEIGHT +
+            (hasStatusMessage ? MODEL_POPOVER_STATUS_HEIGHT : 0),
+        )
+      : hasStatusMessage
+        ? MODEL_POPOVER_STATUS_HEIGHT
+        : MODEL_OPTION_ROW_HEIGHT;
+  return chrome + listHeight;
+}
 
 function is1MVariant(variant: ModelOption): boolean {
   return (
@@ -270,7 +305,10 @@ export function ModelSelector({
     left: 0,
     top: 0,
     width: MODEL_POPOVER_WIDTH,
-    height: MODEL_POPOVER_HEIGHT,
+    height:
+      MODEL_POPOVER_BASE_CHROME +
+      MODEL_POPOVER_SEARCH_HEIGHT +
+      MODEL_POPOVER_MAX_OPTIONS_HEIGHT,
   });
   const [effortPosition, setEffortPosition] = useState({
     left: 0,
@@ -419,18 +457,29 @@ export function ModelSelector({
     }
   }, [effortOpen, canChooseEffort]);
 
-  // Fixed-size Model Popover anchored 6px directly above the Model button
+  const activeRowCount =
+    pickingProvider && canSwitchProvider
+      ? (providerOptions?.length ?? 0)
+      : visibleOptions.length;
+  const desiredHeight = computeModelPopoverHeight({
+    rowCount: activeRowCount,
+    hasSearch: !status || pickingProvider,
+    hasContextBar: !pickingProvider && hasAny1MOption,
+    hasStatusMessage: !pickingProvider && Boolean(statusMessage),
+  });
+
+  // Model Popover anchored 6px directly above the Model button, adapting to actual item count up to 8 rows
   useLayoutEffect(() => {
     if (!modelOpen || !trigger.current) return;
     const box = trigger.current.getBoundingClientRect();
     const width = Math.min(MODEL_POPOVER_WIDTH, window.innerWidth - 16);
     const above = Math.max(0, box.top - 14);
     const below = Math.max(0, window.innerHeight - box.bottom - 14);
-    const up = above >= MODEL_POPOVER_HEIGHT || above >= below;
+    const up = above >= desiredHeight || above >= below;
     const available = up ? above : below;
     const height = Math.min(
-      MODEL_POPOVER_HEIGHT,
-      available > 0 ? Math.max(160, available) : MODEL_POPOVER_HEIGHT,
+      desiredHeight,
+      available > 0 ? Math.max(120, available) : desiredHeight,
     );
     setPosition({
       left: Math.max(
@@ -441,7 +490,7 @@ export function ModelSelector({
       width,
       height,
     });
-  }, [modelOpen]);
+  }, [modelOpen, desiredHeight]);
 
   // Focus initial checked option when Model Popover opens or switches between Provider/Model views
   useLayoutEffect(() => {
