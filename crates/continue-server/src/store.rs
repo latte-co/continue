@@ -1149,7 +1149,7 @@ impl Store {
             }
             let after_i64 = i64::try_from(after_state_seq).unwrap_or(i64::MAX);
             let mut stmt = self.db.prepare_cached(
-                "SELECT s.data, a.updated_at, a.last_event_seq, a.meta_seq, a.background_unread_seq
+                "SELECT s.data, a.updated_at, a.last_event_seq, a.meta_seq, a.unread_seq, a.background_unread_seq
                  FROM session_activity a
                  JOIN sessions s ON s.id = a.session_id
                  WHERE a.state_seq > ?1
@@ -1165,15 +1165,24 @@ impl Store {
                         r.get::<_, i64>(2)?,
                         r.get::<_, i64>(3)?,
                         r.get::<_, i64>(4)?,
+                        r.get::<_, i64>(5)?,
                     ))
                 })?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
 
             if rows.len() <= 256 {
                 let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
-                let mut parsed: Vec<(Session, f64, i64, u64, i64)> =
+                let mut parsed: Vec<(Session, f64, i64, u64, i64, i64)> =
                     Vec::with_capacity(rows.len() + rt_ids.len());
-                for (data, updated_at, last_event_seq, meta_seq, unread_seq) in rows.drain(..) {
+                for (
+                    data,
+                    updated_at,
+                    last_event_seq,
+                    meta_seq,
+                    unread_seq,
+                    background_unread_seq,
+                ) in rows.drain(..)
+                {
                     let session: Session = serde_json::from_str(&data)?;
                     seen.insert(session.id.clone());
                     parsed.push((
@@ -1182,11 +1191,12 @@ impl Store {
                         last_event_seq,
                         u64::try_from(meta_seq.max(0)).unwrap_or(0),
                         unread_seq,
+                        background_unread_seq,
                     ));
                 }
                 if !rt_ids.is_empty() {
                     let mut single_stmt = self.db.prepare_cached(
-                        "SELECT s.data, a.updated_at, a.last_event_seq, a.meta_seq, a.background_unread_seq
+                        "SELECT s.data, a.updated_at, a.last_event_seq, a.meta_seq, a.unread_seq, a.background_unread_seq
                          FROM session_activity a
                          JOIN sessions s ON s.id = a.session_id
                          WHERE a.session_id = ?1
@@ -1196,18 +1206,25 @@ impl Store {
                         if seen.contains(&sid) {
                             continue;
                         }
-                        if let Some((data, updated_at, last_event_seq, meta_seq, unread_seq)) =
-                            single_stmt
-                                .query_row([&sid], |r| {
-                                    Ok((
-                                        r.get::<_, String>(0)?,
-                                        r.get::<_, f64>(1)?,
-                                        r.get::<_, i64>(2)?,
-                                        r.get::<_, i64>(3)?,
-                                        r.get::<_, i64>(4)?,
-                                    ))
-                                })
-                                .optional()?
+                        if let Some((
+                            data,
+                            updated_at,
+                            last_event_seq,
+                            meta_seq,
+                            unread_seq,
+                            background_unread_seq,
+                        )) = single_stmt
+                            .query_row([&sid], |r| {
+                                Ok((
+                                    r.get::<_, String>(0)?,
+                                    r.get::<_, f64>(1)?,
+                                    r.get::<_, i64>(2)?,
+                                    r.get::<_, i64>(3)?,
+                                    r.get::<_, i64>(4)?,
+                                    r.get::<_, i64>(5)?,
+                                ))
+                            })
+                            .optional()?
                         {
                             let session: Session = serde_json::from_str(&data)?;
                             seen.insert(sid);
@@ -1217,6 +1234,7 @@ impl Store {
                                 last_event_seq,
                                 u64::try_from(meta_seq.max(0)).unwrap_or(0),
                                 unread_seq,
+                                background_unread_seq,
                             ));
                         }
                     }
@@ -1226,15 +1244,18 @@ impl Store {
                 self.project_session_recovery_batch(&mut sessions_only)?;
                 let mut patches = Vec::new();
                 let mut upserts = Vec::new();
-                for (session, (_, updated_at, last_event_seq, meta_seq, unread_seq)) in
-                    sessions_only.into_iter().zip(parsed)
+                for (
+                    session,
+                    (_, updated_at, last_event_seq, meta_seq, unread_seq, background_unread_seq),
+                ) in sessions_only.into_iter().zip(parsed)
                 {
                     if meta_seq > after_state_seq {
                         upserts.push(SessionStateUpsert {
                             session,
                             updated_at,
                             last_event_seq,
-                            background_unread_seq: Some(unread_seq as f64),
+                            unread_seq: Some(unread_seq as f64),
+                            background_unread_seq: Some(background_unread_seq as f64),
                         });
                     } else {
                         patches.push(SessionStatePatch {
@@ -1246,7 +1267,8 @@ impl Store {
                             pinned_at: session.pinned_at,
                             updated_at,
                             last_event_seq,
-                            background_unread_seq: Some(unread_seq as f64),
+                            unread_seq: Some(unread_seq as f64),
+                            background_unread_seq: Some(background_unread_seq as f64),
                             native_id: session.native_id,
                             parent_session_id: session.parent_session_id,
                             side_chat_status: session.side_chat_status,
@@ -1272,7 +1294,7 @@ impl Store {
         // Initial connect, server restart, or burst > 256 rows: return bounded baseline.
         let (_, rt_seq) = self.state_hub.current_watermarks();
         let mut baseline_stmt = self.db.prepare_cached(
-            "SELECT s.data, a.updated_at, a.last_event_seq, a.background_unread_seq
+            "SELECT s.data, a.updated_at, a.last_event_seq, a.unread_seq, a.background_unread_seq
              FROM session_activity a
              JOIN sessions s ON s.id = a.session_id
              WHERE a.session_id NOT IN (SELECT session_id FROM side_chats)
@@ -1294,25 +1316,34 @@ impl Store {
                     r.get::<_, f64>(1)?,
                     r.get::<_, i64>(2)?,
                     r.get::<_, i64>(3)?,
+                    r.get::<_, i64>(4)?,
                 ))
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         let mut sessions_only = Vec::with_capacity(rows.len());
         let mut watermarks = Vec::with_capacity(rows.len());
-        for (data, updated_at, last_event_seq, unread_seq) in rows {
+        for (data, updated_at, last_event_seq, unread_seq, background_unread_seq) in rows {
             sessions_only.push(serde_json::from_str::<Session>(&data)?);
-            watermarks.push((updated_at, last_event_seq, unread_seq));
+            watermarks.push((
+                updated_at,
+                last_event_seq,
+                unread_seq,
+                background_unread_seq,
+            ));
         }
         self.project_session_recovery_batch(&mut sessions_only)?;
         let upserts = sessions_only
             .into_iter()
             .zip(watermarks)
             .map(
-                |(session, (updated_at, last_event_seq, unread_seq))| SessionStateUpsert {
-                    session,
-                    updated_at,
-                    last_event_seq,
-                    background_unread_seq: Some(unread_seq as f64),
+                |(session, (updated_at, last_event_seq, unread_seq, background_unread_seq))| {
+                    SessionStateUpsert {
+                        session,
+                        updated_at,
+                        last_event_seq,
+                        unread_seq: Some(unread_seq as f64),
+                        background_unread_seq: Some(background_unread_seq as f64),
+                    }
                 },
             )
             .collect();
@@ -9458,6 +9489,29 @@ mod read_receipt_races {
             .unwrap()
     }
 
+    fn synced_generations(
+        store: &Store,
+        after_state_seq: u64,
+        id: &str,
+    ) -> (Option<f64>, Option<f64>) {
+        let response = store
+            .sync_session_states("srv", after_state_seq, 0)
+            .unwrap();
+        let continue_protocol::Response::SessionStates {
+            patches, upserts, ..
+        } = response
+        else {
+            panic!("expected incremental session states");
+        };
+        if let Some(patch) = patches.iter().find(|patch| patch.id == id) {
+            (patch.unread_seq, patch.background_unread_seq)
+        } else if let Some(upsert) = upserts.iter().find(|upsert| upsert.session.id == id) {
+            (upsert.unread_seq, upsert.background_unread_seq)
+        } else {
+            panic!("session {id} missing from sync");
+        }
+    }
+
     #[test]
     fn stale_state_frontier_read_preserves_newer_side_unread_until_observed() {
         let (_dir, mut store, main, side) = fixture();
@@ -9473,6 +9527,9 @@ mod read_receipt_races {
         let latest = state_seq(&store);
         assert!(latest > seen);
         assert!(unread_seq(&store, &side.id) > seen as i64);
+        let (side_unread, side_background) = synced_generations(&store, seen, &side.id);
+        assert_eq!(side_unread, Some(unread_seq(&store, &side.id) as f64));
+        assert_eq!(side_background, Some(0.0));
 
         let stale = store
             .mark_session_unread_observed(&main.id, false, None, Some(seen as f64))
@@ -9580,6 +9637,15 @@ mod read_receipt_races {
         assert!(store.session(&session.id).unwrap().unread);
         assert!(unread_seq(&store, &session.id) > before_unread);
         assert!(background_unread_seq(&store, &session.id) > before_background);
+
+        let (synced_unread, synced_background) =
+            synced_generations(&store, before_state as u64, &session.id);
+        assert_eq!(synced_unread, Some(unread_seq(&store, &session.id) as f64));
+        assert_eq!(
+            synced_background,
+            Some(background_unread_seq(&store, &session.id) as f64)
+        );
+
         let stale = store
             .mark_session_unread_observed(
                 &session.id,
