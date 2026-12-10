@@ -1258,6 +1258,7 @@ export const ComposerRichInput = forwardRef<InlineReferenceInputHandle, Props>(
       ReferenceChip,
       ComposerKeyboard,
     ]);
+    const mountedRef = useRef(true);
     const initialContentRef = useRef<JSONContent | null>(null);
     if (initialContentRef.current === null) {
       initialContentRef.current = parseMarkdownToDoc(
@@ -1274,7 +1275,13 @@ export const ComposerRichInput = forwardRef<InlineReferenceInputHandle, Props>(
         extensions: extensionsRef.current,
         content: initialContentRef.current,
         onUpdate: ({ editor: instance }) => {
-          if (syncingExternalRef.current || composingRef.current) return;
+          if (
+            !mountedRef.current ||
+            syncingExternalRef.current ||
+            composingRef.current ||
+            instance.isDestroyed
+          )
+            return;
           const { from, to } = instance.state.selection;
           const serialized = serializeDocWithSelection(
             instance.state.doc,
@@ -1329,7 +1336,13 @@ export const ComposerRichInput = forwardRef<InlineReferenceInputHandle, Props>(
           }
         },
         onSelectionUpdate: ({ editor: instance }) => {
-          if (syncingExternalRef.current || composingRef.current) return;
+          if (
+            !mountedRef.current ||
+            syncingExternalRef.current ||
+            composingRef.current ||
+            instance.isDestroyed
+          )
+            return;
           const { from, to } = instance.state.selection;
           const serialized = serializeDocWithSelection(
             instance.state.doc,
@@ -1376,6 +1389,19 @@ export const ComposerRichInput = forwardRef<InlineReferenceInputHandle, Props>(
 
     const ariaControls = props.autocomplete["aria-controls"];
     const ariaActiveDescendant = props.autocomplete["aria-activedescendant"];
+
+    useLayoutEffect(() => {
+      mountedRef.current = true;
+      return () => {
+        mountedRef.current = false;
+        // Tiptap defers `editor.destroy()` via a timer; lock editability
+        // synchronously on unmount so pending IME/DOM observer flushes cannot
+        // emit stale edits after submission conceals the composer.
+        if (editor && !editor.isDestroyed && editor.isEditable) {
+          editor.setEditable(false, false);
+        }
+      };
+    }, [editor]);
 
     useEffect(() => {
       if (!editor) return;
@@ -1670,11 +1696,12 @@ export const ComposerRichInput = forwardRef<InlineReferenceInputHandle, Props>(
           }}
           onCompositionEnd={() => {
             composingRef.current = false;
-            if (!editor) return;
+            if (!mountedRef.current || !editor || editor.isDestroyed) return;
+            const current = propsRef.current;
             const { from, to } = editor.state.selection;
             const serialized = serializeDocWithSelection(
               editor.state.doc,
-              props.references,
+              current.references,
               from,
               to,
             );
@@ -1696,27 +1723,27 @@ export const ComposerRichInput = forwardRef<InlineReferenceInputHandle, Props>(
             const nextSig = signature(
               serialized.text,
               serialized.references,
-              props.recognizedCommands,
+              current.recognizedCommands,
               nextActiveCmdStart,
             );
             const hasPendingCommandConversion =
-              !!props.recognizedCommands?.size &&
+              !!current.recognizedCommands?.size &&
               serialized.text.includes("/") &&
               countDocCommandPills(editor.state.doc) !==
                 countJsonCommandPills(
                   parseMarkdownToDoc(
                     serialized.text,
                     serialized.references,
-                    props.recognizedCommands,
+                    current.recognizedCommands,
                     nextActiveCmdStart,
                   ),
                 );
             lastSerializedSig.current = hasPendingCommandConversion
               ? ""
               : nextSig;
-            props.onCompositionEnd(serialized.text, triggerOffset);
-            if (!props.disabled) {
-              props.onEdit(serialized.text, serialized.references, caret);
+            current.onCompositionEnd(serialized.text, triggerOffset);
+            if (!current.disabled) {
+              current.onEdit(serialized.text, serialized.references, caret);
             }
           }}
         >

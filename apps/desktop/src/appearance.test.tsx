@@ -444,6 +444,31 @@ it("preserves user-saved uiWeight 400 and imported historical palettes when upgr
     ...presets.light.Catppuccin,
     uiWeight: "400",
   });
+
+  // 4. Upgrading from v3 migrates the previous Material dark triple to the Atom Material palette while preserving custom themes.
+  const v3Material = defaultAppearance();
+  v3Material.dark = {
+    ...v3Material.dark,
+    accent: "#82AAFF",
+    background: "#263238",
+    foreground: "#EEFFFF",
+  };
+  localStorage.clear();
+  localStorage.setItem(APPEARANCE_KEY, JSON.stringify(v3Material));
+  localStorage.setItem("continue.appearance.migrated-v3", "1");
+  expect(readAppearance().settings.dark).toMatchObject(presets.dark.Material);
+
+  const v3Custom = defaultAppearance();
+  v3Custom.dark = {
+    ...v3Custom.dark,
+    accent: "#11AA88",
+    background: "#1B2326",
+    foreground: "#ECEFF1",
+  };
+  localStorage.clear();
+  localStorage.setItem(APPEARANCE_KEY, JSON.stringify(v3Custom));
+  localStorage.setItem("continue.appearance.migrated-v3", "1");
+  expect(readAppearance().settings.dark).toEqual(v3Custom.dark);
 });
 
 it("keeps default text and actions readable with clear editorial hierarchy across every surface in both modes", () => {
@@ -477,8 +502,8 @@ it("keeps default text and actions readable with clear editorial hierarchy acros
   // Official third-party core triples match upstream specifications without synthetic bleaching or cross-polarity swaps.
   expect(presets.dark.Material).toEqual({
     accent: "#82AAFF",
-    background: "#263238",
-    foreground: "#EEFFFF",
+    background: "#212D33",
+    foreground: "#FFFFFF",
   });
   expect(presets.light.Material).toEqual({
     accent: "#2962FF",
@@ -671,7 +696,8 @@ it("keeps default text and actions readable with clear editorial hierarchy acros
   ).toBeGreaterThan(1.03);
   expect(lightTokens["--color-action"].toUpperCase()).toBe("#15171A");
 
-  // Every built-in preset across Dark and Light keeps a strictly monotonic 5-tier ink hierarchy (strong > primary >= secondary >= muted > faint).
+  // Every built-in preset across Dark and Light keeps a monotonic 5-tier ink hierarchy (strong >= primary >= secondary >= muted > faint)
+  // and restrained neutral inline code foreground (never loud accent saturation).
   for (const kind of ["dark", "light"] as const) {
     for (const [name, preset] of Object.entries(presets[kind])) {
       const tokens = themeTokens({
@@ -687,9 +713,19 @@ it("keeps default text and actions readable with clear editorial hierarchy acros
       );
       const cMuted = contrastRatio(tokens["--color-text-muted"], canvas);
       const cFaint = contrastRatio(tokens["--color-text-faint"], canvas);
-      expect(cStrong, `${kind}:${name} strong > primary`).toBeGreaterThan(
-        cPrimary,
-      );
+      const primaryAtPole =
+        tokens["--color-text"].toUpperCase() === "#FFFFFF" ||
+        tokens["--color-text"].toUpperCase() === "#000000";
+      if (primaryAtPole) {
+        expect(
+          cStrong,
+          `${kind}:${name} strong >= primary`,
+        ).toBeGreaterThanOrEqual(cPrimary);
+      } else {
+        expect(cStrong, `${kind}:${name} strong > primary`).toBeGreaterThan(
+          cPrimary,
+        );
+      }
       expect(
         cPrimary,
         `${kind}:${name} primary >= secondary`,
@@ -699,8 +735,49 @@ it("keeps default text and actions readable with clear editorial hierarchy acros
         `${kind}:${name} secondary >= muted`,
       ).toBeGreaterThanOrEqual(cMuted);
       expect(cMuted, `${kind}:${name} muted > faint`).toBeGreaterThan(cFaint);
+      expect(
+        tokens["--color-code-inline-fg"].toLowerCase(),
+        `${kind}:${name} inline code avoids raw accent saturation`,
+      ).not.toBe(tokens["--color-primary"].toLowerCase());
+      expect(
+        contrastRatio(
+          tokens["--color-code-inline-fg"],
+          tokens["--color-code-inline-bg"],
+        ),
+        `${kind}:${name} inline code contrast >= 4.6`,
+      ).toBeGreaterThanOrEqual(4.6);
     }
   }
+
+  // Atom Material dark preset aligns with atom-material.json surfaces, selection border, and syntax/status roles.
+  const materialDark = themeTokens({
+    ...defaultAppearance().dark,
+    ...presets.dark.Material,
+  });
+  expect(materialDark["--color-canvas"]).toBe("#212D33");
+  expect(materialDark["--color-text"]).toBe("#FFFFFF");
+  expect(materialDark["--color-border-strong"].toUpperCase()).toBe("#546E7A");
+  expect(materialDark["--color-code-string"].toUpperCase()).toBe("#C3E88D");
+  expect(materialDark["--color-code-type"].toUpperCase()).toBe("#89DDFF");
+  // Calibrated purple keyword and orange number/warning stay in their Atom Material hue families while clearing WCAG AA on diff rows.
+  const parseHex = (hex: string) => [
+    parseInt(hex.slice(1, 3), 16),
+    parseInt(hex.slice(3, 5), 16),
+    parseInt(hex.slice(5, 7), 16),
+  ];
+  const [kwR, kwG, kwB] = parseHex(materialDark["--color-code-keyword"]);
+  expect(kwB).toBeGreaterThan(kwG);
+  expect(kwR).toBeGreaterThan(kwG);
+  const [warnR, warnG, warnB] = parseHex(materialDark["--color-warning"]);
+  expect(warnR).toBeGreaterThan(warnG);
+  expect(warnG).toBeGreaterThan(warnB);
+  // Sidebar stays closely coupled to the canvas without a heavy dark drop shadow cliff.
+  expect(
+    contrastRatio(
+      materialDark["--color-canvas"],
+      materialDark["--color-sidebar"].slice(0, 7),
+    ),
+  ).toBeLessThan(1.15);
 
   // Built-in third-party presets apply their own official syntax, status, diff, and 16-color ANSI tokens instead of one static global palette.
   const catppuccinDark = themeTokens({

@@ -474,7 +474,7 @@ export const InlineReferenceInput = forwardRef<
   }, [props.value, props.references, props.disabled, props.currentHostId]);
   function edited(finishedComposition = false) {
     const element = root.current;
-    if (!element || composing.current) return;
+    if (!element || composing.current || props.disabled) return;
     const next = read(element, props.references);
     const caret = rememberSelection();
     if (finishedComposition)

@@ -65,9 +65,9 @@
   --icon-size: 15.5px;
 
   /* Neutral Carbon / Pure Daylight + Glacier Ice Blue Defaults (Overridden dynamically by appearance.ts) */
-  --color-shell: #0c0d0f;
+  --color-shell: #0e0f12;
   --color-canvas: #121316;
-  --color-sidebar: #0d0e10;
+  --color-sidebar: #0f1013;
   --color-surface: #181a1e;
   --color-card: #18191d;
   --color-elevated: #1e2026;
@@ -156,7 +156,8 @@
 
   /* 3-Tier Optical Shadows — Bound to theme border tokens for uniform contrast */
   --shadow-island:
-    0 0 0 1px var(--color-border-subtle), -8px 0 24px -8px rgba(0, 0, 0, 0.34);
+    0 0 0 1px color-mix(in srgb, var(--color-border-subtle) 55%, transparent),
+    -2px 0 10px -6px rgba(0, 0, 0, 0.14);
   --shadow-well: inset 0 0 0 1px var(--color-border);
   --shadow-card:
     0 0 0 1px var(--color-border-subtle),

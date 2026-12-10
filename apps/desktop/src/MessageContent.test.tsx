@@ -1,4 +1,5 @@
 // @vitest-environment jsdom
+/// <reference types="vite/client" />
 import {
   act,
   cleanup,
@@ -7,6 +8,7 @@ import {
   screen,
 } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import styleCss from "./style.css?inline";
 import { annotationRange } from "./annotations";
 import {
   MessageActionsProvider,
@@ -593,7 +595,9 @@ describe("MessageContent GFM tables and inline <br> formatting", () => {
       <MessageActionsProvider
         value={{ openFile, localHost: true, projectRoot: "/repo" }}
       >
-        <MessageContent text={markdown} />
+        <div className="markdown">
+          <MessageContent text={markdown} />
+        </div>
       </MessageActionsProvider>,
     );
 
@@ -621,12 +625,64 @@ describe("MessageContent GFM tables and inline <br> formatting", () => {
     // Inline code `<br>` stays literal `<code><br></code>` inside the 4th block!
     expect(blocks[3].querySelector("code")?.textContent).toBe("<br>");
 
-    // Interactive project file chips inside table cells remain clickable.
-    const agentsChip = screen.getAllByRole("button", {
-      name: "在工作区中打开，右键查看更多操作",
-    })[0];
-    fireEvent.click(agentsChip);
-    expect(openFile).toHaveBeenCalledWith("AGENTS.md");
+    const style = document.createElement("style");
+    style.textContent = styleCss;
+    document.head.appendChild(style);
+    try {
+      // Interactive project file chips inside table cells remain clickable and borderless.
+      const agentsChip = screen.getAllByRole("button", {
+        name: "在工作区中打开，右键查看更多操作",
+      })[0];
+      expect(getComputedStyle(agentsChip).boxShadow).toBe("none");
+      expect(getComputedStyle(agentsChip).borderTopStyle).toBe("none");
+      // Restored GFM table column hairlines separate adjacent columns cleanly
+      // (jsdom's cssstyle drops var() inside border-left shorthand, so verify the stylesheet rule directly).
+      expect(styleCss).toMatch(
+        /\.markdown th \+ th,\s*\.markdown td \+ td\s*\{\s*border-left:\s*1px solid var\(--color-border-subtle\);/,
+      );
+      fireEvent.click(agentsChip);
+      expect(openFile).toHaveBeenCalledWith("AGENTS.md");
+    } finally {
+      style.remove();
+    }
+  });
+
+  it("renders clickable file references and links without borders or heavy pill boxes", () => {
+    const openFile = vi.fn();
+    const styleEl = document.createElement("style");
+    styleEl.textContent = styleCss;
+    document.head.appendChild(styleEl);
+    try {
+      render(
+        <MessageActionsProvider
+          value={{ openFile, localHost: true, projectRoot: "/repo" }}
+        >
+          <div className="markdown">
+            <MessageContent
+              text={
+                "查看 `apps/desktop/src/style.css` 和 `https://example.com/docs` 以及 [文档](https://example.com/guide)。"
+              }
+            />
+          </div>
+        </MessageActionsProvider>,
+      );
+      const fileRef = screen.getByRole("button", {
+        name: "在工作区中打开，右键查看更多操作",
+      });
+      const inlineLink = screen.getByRole("link", {
+        name: "https://example.com/docs",
+      });
+      const proseLink = screen.getByRole("link", { name: "文档" });
+      for (const el of [fileRef, inlineLink]) {
+        const computed = getComputedStyle(el);
+        expect(computed.boxShadow).toBe("none");
+        expect(computed.borderTopStyle).toBe("none");
+        expect(computed.textDecoration).toBe("none");
+      }
+      expect(getComputedStyle(proseLink).textDecoration).toBe("none");
+    } finally {
+      styleEl.remove();
+    }
   });
 
   it("never executes or renders arbitrary raw HTML tags outside <br>", () => {

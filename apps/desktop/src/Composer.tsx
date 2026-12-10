@@ -565,9 +565,13 @@ export function Composer(props: Props) {
     setCommands([]);
     setCommandsLoadedScope("");
     setNotice("");
+  }, [catalogScope]);
+  useEffect(() => {
     // A different project never inherits references; moving a project directory
     // drops stale project-relative references while keeping absolute attachments.
-    if (references.scope !== scope) {
+    // Skip concealed submissions so a newly created session never overwrites an
+    // adopted draft with a pre-adoption empty reference list.
+    if (!concealSubmitted && references.scope !== scope) {
       setReferences({
         scope,
         entries: resolveComposerReferences(
@@ -579,7 +583,7 @@ export function Composer(props: Props) {
         ),
       });
     }
-  }, [catalogScope, scope]);
+  }, [scope]);
   useEffect(() => {
     if (!sending && !props.referenceState) {
       setReferences({ scope, entries: [] });
@@ -2113,6 +2117,13 @@ export function Composer(props: Props) {
               autocomplete={autocomplete}
               onEdit={(text, entries, caret) => {
                 if (
+                  disabled ||
+                  sending ||
+                  submitting.current ||
+                  concealSubmitted
+                )
+                  return;
+                if (
                   caret &&
                   !hasRichComposerMarkdown(text, recognizedCommands, null)
                 )
@@ -2192,6 +2203,13 @@ export function Composer(props: Props) {
               disabled={disabled || sending || pasting}
               autocomplete={autocomplete}
               onEdit={(text, entries, caret) => {
+                if (
+                  disabled ||
+                  sending ||
+                  submitting.current ||
+                  concealSubmitted
+                )
+                  return;
                 const nextTrigger =
                   caret && !composing.current
                     ? composerTrigger(text, caret.start)
@@ -2304,6 +2322,13 @@ export function Composer(props: Props) {
               disabled={disabled || sending || pasting}
               onPaste={(event) => void paste(event)}
               onChange={(event) => {
+                if (
+                  disabled ||
+                  sending ||
+                  submitting.current ||
+                  concealSubmitted
+                )
+                  return;
                 const nextValue = event.target.value;
                 const caretOffset = event.target.selectionStart;
                 const nextTrigger = composing.current

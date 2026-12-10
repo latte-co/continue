@@ -2465,6 +2465,77 @@ it("keeps the composer empty when a new-task submission migrates into its create
   expect(p.drafts.get(JSON.stringify(["local", "created"])).text).toBe("");
 });
 
+it("clears rich-mode text, inline references, and attachments when a new-task session resolves with a custom provider selection", async () => {
+  const p = props();
+  let finish!: (value: boolean) => void;
+  p.send.mockImplementationOnce(
+    () =>
+      new Promise<boolean>((resolve) => {
+        finish = resolve;
+      }),
+  );
+  const scope = "local:p:claude";
+  p.drafts.update("new-task", {
+    text: "你看 这个主题\n1. 你需要按照这个json来配置\n2. 左侧的侧边菜单和右侧的对话岛看着层次感太强了\n3. 整体的文字颜色有点太过于强调色了？",
+    references: {
+      scope,
+      entries: [
+        {
+          name: "continue",
+          path: "continue",
+          directory: true,
+          inlineOffset: 3,
+        },
+        {
+          name: "atom-material.json",
+          path: "/tmp/atom-material.json",
+          directory: false,
+          attachmentKind: "file",
+        },
+      ],
+    },
+  });
+  const view = render(<Conversation {...p} session={undefined} />);
+  fireEvent.click(screen.getByRole("button", { name: "发送任务" }));
+  // The created session materializes with a custom provider_selection (changing
+  // Composer's catalogScope) while send_queued is still awaiting confirmation.
+  const createdSession = {
+    ...session("created-provider"),
+    status: "running" as const,
+    provider_selection: {
+      mode: "provider" as const,
+      provider_id: "relay",
+    },
+    provider_name: "Relay",
+  };
+  view.rerender(
+    <Conversation
+      {...p}
+      session={createdSession}
+      events={[
+        {
+          seq: 1,
+          at: 0,
+          session_id: "created-provider",
+          event: {
+            kind: "user",
+            request_id: "r1",
+            text: "你看 这个主题",
+          },
+        },
+      ]}
+    />,
+  );
+  await act(async () => finish(true));
+  await act(async () => {});
+  const createdKey = JSON.stringify(["local", "created-provider"]);
+  expect(p.drafts.get("new-task").text).toBe("");
+  expect(p.drafts.get("new-task").references.entries).toEqual([]);
+  expect(p.drafts.get(createdKey).text).toBe("");
+  expect(p.drafts.get(createdKey).references.entries).toEqual([]);
+  expect(input().value).toBe("");
+});
+
 it("a stale IME-style input event cannot refill the composer after submission", async () => {
   const p = props();
   const key = JSON.stringify(["local", "ime"]);

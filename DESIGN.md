@@ -283,20 +283,21 @@ the subpixel:
      spans (`--color-ansi-0`..`--color-ansi-15`) while stripping non-SGR CSI/OSC/control
      bytes (`0x1B`) so CLI tools never leak missing-glyph tofu boxes.
 - **Markdown GFM Table & Inline Code Readability (`.markdown-table-wrap` + `MessageContent.tsx`)**:
-  - **Semantic Inline Code vs. Interactive File Pills**: Static Markdown inline
-    `<code>` spans use restrained neutral graphite capsules (`--color-code-inline-bg`,
-    `--color-code-inline-fg`, `--color-code-inline-border` — `#202228` / `#E6EAF2`
-    in default dark and `#F2F4F7` / `#1F242D` in default light) so code-dense
-    technical replies stay calm without blue saturation, whereas interactive
-    workspace file pills (`.inline-ref-button`, `.inline-ref-link`) pair
-    `--color-brand-text` with a subtle `--color-brand-soft` tint for immediate
-    clickability recognition.
-  - **Framed `10px` Horizontal-Hairline Scroll Container**: Wrap Markdown `<table>`
+  - **Semantic Inline Code vs. Borderless Interactive References**: Static Markdown
+    inline `<code>` spans across all built-in presets use restrained neutral
+    foreground ink (`--color-code-inline-fg`, calibrated to each theme's neutral
+    ink instead of vivid accent saturation) over `--color-code-inline-bg`, while
+    clickable workspace file references and links (`.inline-ref-button`,
+    `.inline-code-ref .inline-ref-link`, `.markdown a`, `.markdown-file-link`)
+    render borderless with no resting pill box and a softened muted-accent link
+    tint (`color-mix(in srgb, var(--color-brand-text) 58%, var(--color-text-secondary))`),
+    revealing `--color-hover` and an underline on hover/focus.
+  - **Framed `10px` Grid-Hairline Scroll Container**: Wrap Markdown `<table>`
     inside `.markdown-table-wrap` (`border-radius: var(--radius-card); border: 1px solid
     var(--color-border); overflow-x: auto`) while preserving native `display: table;
     width: 100%` layout, top-aligned cells (`vertical-align: top`), clean horizontal
-    row hairlines without noisy vertical column grid lines, distinct `12px` `thead`
-    fill, and subtle even-row / hover tracking.
+    row and vertical column hairlines (`th + th, td + td`), distinct `12px` `thead`
+    fill, restrained neutral cell inline code, and subtle even-row / hover tracking.
   - **Adaptive CJK Column Floors**: Compute content-aware `minWidth` floors per
     `<th>`/`<td>` (`6.5rem–14.5rem` for CJK/prose columns while leaving tiny `#` /
     status columns unconstrained) so CJK category columns never collapse into

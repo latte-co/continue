@@ -2592,7 +2592,12 @@ button.recent-notice {
   border-radius: var(--radius-badge);
   background: var(--color-code-inline-bg, var(--color-hover));
   color: var(--color-code-inline-fg, inherit);
-  box-shadow: inset 0 0 0 1px var(--color-code-inline-border, transparent);
+  box-shadow: inset 0 0 0 1px
+    color-mix(
+      in srgb,
+      var(--color-code-inline-border, transparent) 60%,
+      transparent
+    );
   font-family: var(--font-code);
   font-weight: var(--weight-code);
   font-size: var(--text-sm);
@@ -3817,7 +3822,12 @@ button.user-inline-reference:focus-visible {
   font-size: 0.9em;
   background: var(--color-code-inline-bg, var(--color-hover));
   color: var(--color-code-inline-fg, inherit);
-  box-shadow: inset 0 0 0 1px var(--color-code-inline-border, transparent);
+  box-shadow: inset 0 0 0 1px
+    color-mix(
+      in srgb,
+      var(--color-code-inline-border, transparent) 60%,
+      transparent
+    );
   padding: 1.5px 5.5px;
   border-radius: var(--radius-badge);
 }
@@ -3831,9 +3841,20 @@ button.user-inline-reference:focus-visible {
   padding: 0;
 }
 .markdown a {
-  color: var(--accent);
+  color: color-mix(
+    in srgb,
+    var(--color-brand-text, var(--accent)) 58%,
+    var(--color-text-secondary)
+  );
+  text-decoration: none;
 }
-/* Local-path markdown links: same accent as web links, but as a button. */
+.markdown a:hover,
+.markdown a:focus-visible {
+  color: var(--color-brand-text, var(--accent));
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+/* Local-path markdown links: same softened ink as web links, rendered as a borderless button. */
 .markdown .markdown-file-link {
   background: none;
   border: none;
@@ -3841,12 +3862,19 @@ button.user-inline-reference:focus-visible {
   margin: 0;
   font: inherit;
   text-align: inherit;
-  color: var(--accent);
+  color: color-mix(
+    in srgb,
+    var(--color-brand-text, var(--accent)) 58%,
+    var(--color-text-secondary)
+  );
+  text-decoration: none;
   cursor: pointer;
 }
 .markdown .markdown-file-link:hover,
 .markdown .markdown-file-link:focus-visible {
+  color: var(--color-brand-text, var(--accent));
   text-decoration: underline;
+  text-underline-offset: 2px;
 }
 /* Inert targets (anchors, unknown schemes) must not look clickable. */
 .markdown .markdown-link-inert {
@@ -3866,54 +3894,48 @@ button.user-inline-reference:focus-visible {
   gap: 4px;
   font: inherit;
   border: none;
-  padding: 1.5px 5.5px;
+  padding: 1px 4px;
   margin: 0;
   border-radius: var(--radius-badge);
   font-family: var(--font-code);
   font-weight: var(--weight-code);
   font-size: 0.9em;
-  background: color-mix(
+  background: transparent;
+  box-shadow: none;
+  color: color-mix(
     in srgb,
-    var(--color-brand-soft) 50%,
-    var(--color-code-inline-bg, var(--color-hover))
+    var(--color-brand-text, var(--accent)) 58%,
+    var(--color-text-secondary)
   );
-  box-shadow: inset 0 0 0 1px
-    color-mix(
-      in srgb,
-      var(--color-primary) 26%,
-      var(--color-code-inline-border, transparent)
-    );
-  color: var(--color-brand-text, var(--accent));
+  text-decoration: none;
   cursor: pointer;
   text-align: left;
   overflow-wrap: anywhere;
 }
 .inline-ref-button > svg {
   flex: none;
-  color: var(--color-primary);
+  color: currentColor;
+  opacity: 0.78;
 }
 .inline-ref-button:is(:hover, :focus-visible) {
-  background: var(--color-brand-soft);
+  background: var(--color-hover);
   color: var(--color-brand-text, var(--accent));
   text-decoration: underline;
+  text-underline-offset: 2px;
 }
 .inline-code-ref .inline-ref-link {
   display: inline-flex;
   align-items: center;
   gap: 4px;
-  background: color-mix(
+  background: transparent;
+  box-shadow: none;
+  color: color-mix(
     in srgb,
-    var(--color-brand-soft) 50%,
-    var(--color-code-inline-bg, var(--color-hover))
+    var(--color-brand-text, var(--accent)) 58%,
+    var(--color-text-secondary)
   );
-  box-shadow: inset 0 0 0 1px
-    color-mix(
-      in srgb,
-      var(--color-primary) 26%,
-      var(--color-code-inline-border, transparent)
-    );
-  color: var(--color-brand-text, var(--accent));
-  padding: 1.5px 5.5px;
+  text-decoration: none;
+  padding: 1px 4px;
   border-radius: var(--radius-badge);
   font-family: var(--font-code);
   font-weight: var(--weight-code);
@@ -3922,7 +3944,14 @@ button.user-inline-reference:focus-visible {
 }
 .inline-code-ref .inline-ref-link > svg {
   flex: none;
-  color: var(--color-primary);
+  color: currentColor;
+  opacity: 0.78;
+}
+.inline-code-ref .inline-ref-link:is(:hover, :focus-visible) {
+  background: var(--color-hover);
+  color: var(--color-brand-text, var(--accent));
+  text-decoration: underline;
+  text-underline-offset: 2px;
 }
 .inline-ref-tooltip {
   position: fixed;
@@ -4023,6 +4052,10 @@ button.user-inline-reference:focus-visible {
   background: color-mix(in srgb, var(--color-well) 85%, var(--color-surface));
   border-bottom: 1px solid var(--color-border);
 }
+.markdown th + th,
+.markdown td + td {
+  border-left: 1px solid var(--color-border-subtle);
+}
 .markdown tbody tr + tr td {
   border-top: 1px solid var(--color-border-subtle);
 }
@@ -4038,12 +4071,12 @@ button.user-inline-reference:focus-visible {
 .markdown td > code,
 .markdown td .markdown-cell-block > code:not(.inline-code-ref) {
   font-size: 12px;
-  padding: 1px 5.5px;
+  padding: 1px 5px;
   border-radius: var(--radius-badge);
-  background: var(--color-code-inline-bg, var(--color-input));
-  color: var(--color-code-inline-fg, inherit);
+  background: color-mix(in srgb, var(--color-input) 78%, var(--color-hover));
+  color: inherit;
   box-shadow: none;
-  border: 1px solid var(--color-code-inline-border, var(--color-border-subtle));
+  border: 1px solid var(--color-border-subtle);
   overflow-wrap: break-word;
 }
 .markdown td .inline-code-ref {
@@ -4054,12 +4087,16 @@ button.user-inline-reference:focus-visible {
 .markdown td .inline-code-ref .inline-ref-link {
   font-size: 12px;
   line-height: 1.45;
-  padding: 1px 5.5px;
+  padding: 1px 4px;
   border-radius: var(--radius-badge);
-  background: var(--color-code-inline-bg, var(--color-input));
+  background: transparent;
   box-shadow: none;
-  border: 1px solid var(--color-code-inline-border, var(--color-border-subtle));
+  border: none;
   overflow-wrap: break-word;
+}
+.markdown td .inline-ref-button:is(:hover, :focus-visible),
+.markdown td .inline-code-ref .inline-ref-link:is(:hover, :focus-visible) {
+  background: var(--color-hover);
 }
 .markdown blockquote {
   border-left: 2px solid

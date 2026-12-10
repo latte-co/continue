@@ -294,6 +294,11 @@ export function Conversation({
     preserveDraft?: boolean;
     accepted?: boolean;
   } | null>(null);
+  const pendingNewTaskMigration =
+    submission.current?.key === "new-task" &&
+    !submission.current.preserveDraft &&
+    previousDraftKey.current === "new-task" &&
+    draftKey !== "new-task";
   useLayoutEffect(() => {
     if (
       submission.current?.key === "new-task" &&
@@ -316,13 +321,21 @@ export function Conversation({
     sending &&
     !!currentSubmission &&
     currentSubmission.scope === submissionScope &&
-    (currentSubmission.key === draftKey || migrated.current === draftKey);
+    (currentSubmission.key === draftKey ||
+      migrated.current === draftKey ||
+      pendingNewTaskMigration);
   const concealSubmitted =
     sendingInCurrentScope &&
     !currentSubmission?.preserveDraft &&
     connected &&
     !!currentSubmission &&
-    drafts.isCurrent(draftKey, currentSubmission.draft);
+    (pendingNewTaskMigration
+      ? !draft.text &&
+        !draft.references.entries.length &&
+        !draft.quotes?.length &&
+        !draft.annotations?.length &&
+        !draft.skillCreator
+      : drafts.isCurrent(draftKey, currentSubmission.draft));
   const agentId = session?.agent ?? agent?.id ?? "claude";
   const agentName =
     agent?.id === agentId
