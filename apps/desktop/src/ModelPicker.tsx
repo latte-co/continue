@@ -945,9 +945,9 @@ export function ModelPicker({
 
   if (
     value &&
-    catalog &&
+    freshCatalog &&
     providerFallback === undefined &&
-    !catalog.models.includes(value)
+    !freshCatalog.models.includes(value)
   ) {
     groupedOptions.push({
       value,

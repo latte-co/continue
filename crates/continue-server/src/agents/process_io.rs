@@ -1,7 +1,7 @@
 //! Diagnostics draining for child-process pipes.
 
 use anyhow::{Context, Result, bail};
-use std::time::Duration;
+use std::{process::ExitStatus, time::Duration};
 use tokio::io::{AsyncRead, AsyncReadExt};
 
 pub(crate) const REAP_TIMEOUT: Duration = Duration::from_secs(2);
@@ -35,14 +35,14 @@ pub(crate) async fn reap_child(
     pid: i32,
     group: &mut crate::runtime::Group,
     timeout: Duration,
-) -> Result<()> {
+) -> Result<ExitStatus> {
     let deadline = tokio::time::Instant::now() + timeout;
     let mut wait_error = None;
     loop {
-        // A prior `wait().await` may already have reaped the child. Its numeric
-        // PID/PGID must not be signalled after that point.
+        // The caller must not wait for the child before this cleanup. Once it
+        // has been reaped, its numeric PID/PGID is no longer safe to signal.
         if group.child.id().is_none() {
-            return Ok(());
+            bail!("元数据进程已被提前回收，无法安全清理进程组");
         }
         // Keep the child unreaped while signalling: its PID/PGID cannot be
         // reused until try_wait returns Some. Repeated signals also catch a
@@ -52,7 +52,7 @@ pub(crate) async fn reap_child(
             nix::sys::signal::Signal::SIGKILL,
         );
         match group.child.try_wait() {
-            Ok(Some(_)) => return Ok(()),
+            Ok(Some(status)) => return Ok(status),
             Ok(None) => {}
             Err(error) => {
                 wait_error = Some(error);

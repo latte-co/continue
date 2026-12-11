@@ -119,6 +119,55 @@ it("groups a declared Provider 1M mode as 默认 / 1M, restores it, and keeps th
   );
 });
 
+it("does not mark a historical session model unavailable before its fresh catalog confirms delisting", async () => {
+  mocks.request.mockResolvedValueOnce({
+    kind: "models",
+    models: ["model-a"],
+    provider: null,
+    default_model: "model-a",
+    effort_levels: [],
+    model_labels: {},
+  });
+  const props = {
+    hostId: "local",
+    agent: "cursor",
+    connected: true,
+    settingsOpen: false,
+    preserveUnavailableModel: true,
+    conversationKey: "session-1",
+    value: "model-a",
+    onChange: vi.fn(),
+    effort: null,
+    onEffortChange: vi.fn(),
+    disabled: false,
+  };
+  const view = render(<ModelPicker {...props} />);
+  await act(async () => {});
+
+  let rejectRefresh: ((error: Error) => void) | undefined;
+  mocks.request.mockImplementationOnce(
+    () =>
+      new Promise<Response>((_resolve, reject) => {
+        rejectRefresh = reject;
+      }),
+  );
+  const selected = "canonical[context=300k,reasoning_effort=high]";
+  view.rerender(
+    <ModelPicker {...props} conversationKey="session-2" value={selected} />,
+  );
+  await act(async () => {});
+
+  const selectedOption = () => {
+    const latest = mocks.selector.mock.calls.at(-1)![0] as {
+      options: { value: string; unavailable?: boolean }[];
+    };
+    return latest.options.find((option) => option.value === selected);
+  };
+  expect(selectedOption()?.unavailable).not.toBe(true);
+  await act(async () => rejectRefresh?.(new Error("ACP unavailable")));
+  expect(selectedOption()?.unavailable).not.toBe(true);
+});
+
 it("keeps an already-open draft's model across a Provider update without flashing stale readiness", async () => {
   const onChange = vi.fn();
   const onProviderFallback = vi.fn();

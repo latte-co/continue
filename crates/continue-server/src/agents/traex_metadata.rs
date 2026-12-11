@@ -37,15 +37,20 @@ pub(in crate::agents) async fn output(binary: &str, args: &[&str]) -> Result<Str
         if out.len() + err.len() > 131072 {
             bail!("App-server 元数据超出限制");
         }
-        if !group.child.wait().await?.success() {
-            bail!("App-server 元数据读取失败，请检查 CLI 安装和登录状态");
-        }
         Ok(String::from_utf8(out)?)
     })
     .await;
-    crate::agents::process_io::reap_child(pid, &mut group, crate::agents::process_io::REAP_TIMEOUT)
-        .await?;
-    outcome.context("App-server 元数据读取超时")?
+    let status = crate::agents::process_io::reap_child(
+        pid,
+        &mut group,
+        crate::agents::process_io::REAP_TIMEOUT,
+    )
+    .await?;
+    let output = outcome.context("App-server 元数据读取超时")??;
+    if !status.success() {
+        bail!("App-server 元数据读取失败，请检查 CLI 安装和登录状态");
+    }
+    Ok(output)
 }
 
 pub(crate) async fn discover() -> (String, AgentInfo) {
@@ -620,5 +625,54 @@ for line in sys.stdin:
             let error = result.unwrap_err().to_string();
             assert!(error.contains("stderr 读取回收超时"), "{error}");
         }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn successful_version_probe_still_kills_its_process_group() {
+        let dir = tempfile::tempdir().unwrap();
+        let binary = dir.path().join("version-fixture");
+        let descendant_file = dir.path().join("descendant.pid");
+        let body = r#"#!/bin/sh
+printf 'fixture-version\n'
+sleep 30 >/dev/null 2>&1 &
+printf '%s\n' "$!" > "${0%/*}/descendant.pid"
+exit 0
+"#;
+        std::fs::write(&binary, body).unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        let mut permissions = std::fs::metadata(&binary).unwrap().permissions();
+        permissions.set_mode(0o755);
+        std::fs::set_permissions(&binary, permissions).unwrap();
+
+        assert_eq!(
+            output(binary.to_str().unwrap(), &["--version"])
+                .await
+                .unwrap(),
+            "fixture-version\n"
+        );
+        let descendant_pid: i32 = std::fs::read_to_string(&descendant_file)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        let pid_alive = || {
+            !matches!(
+                nix::sys::signal::kill(nix::unistd::Pid::from_raw(descendant_pid), None,),
+                Err(nix::errno::Errno::ESRCH)
+            )
+        };
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while pid_alive() && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let alive = pid_alive();
+        if alive {
+            let _ = nix::sys::signal::kill(
+                nix::unistd::Pid::from_raw(descendant_pid),
+                nix::sys::signal::Signal::SIGKILL,
+            );
+        }
+        assert!(!alive, "version probe left a same-group descendant alive");
     }
 }
