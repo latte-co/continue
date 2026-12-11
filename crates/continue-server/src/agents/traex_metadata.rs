@@ -37,6 +37,7 @@ pub(in crate::agents) async fn output(binary: &str, args: &[&str]) -> Result<Str
         if out.len() + err.len() > 131072 {
             bail!("App-server 元数据超出限制");
         }
+        crate::agents::process_io::wait_for_exit_without_reaping(pid).await?;
         Ok(String::from_utf8(out)?)
     })
     .await;
@@ -629,7 +630,7 @@ for line in sys.stdin:
 
     #[cfg(unix)]
     #[tokio::test]
-    async fn successful_version_probe_still_kills_its_process_group() {
+    async fn successful_version_probe_waits_for_shutdown_and_kills_group() {
         let dir = tempfile::tempdir().unwrap();
         let binary = dir.path().join("version-fixture");
         let descendant_file = dir.path().join("descendant.pid");
@@ -637,6 +638,8 @@ for line in sys.stdin:
 printf 'fixture-version\n'
 sleep 30 >/dev/null 2>&1 &
 printf '%s\n' "$!" > "${0%/*}/descendant.pid"
+exec >/dev/null 2>&1
+sleep 0.2
 exit 0
 "#;
         std::fs::write(&binary, body).unwrap();
@@ -645,12 +648,7 @@ exit 0
         permissions.set_mode(0o755);
         std::fs::set_permissions(&binary, permissions).unwrap();
 
-        assert_eq!(
-            output(binary.to_str().unwrap(), &["--version"])
-                .await
-                .unwrap(),
-            "fixture-version\n"
-        );
+        let result = output(binary.to_str().unwrap(), &["--version"]).await;
         let descendant_pid: i32 = std::fs::read_to_string(&descendant_file)
             .unwrap()
             .trim()
@@ -673,6 +671,8 @@ exit 0
                 nix::sys::signal::Signal::SIGKILL,
             );
         }
+        let output = result.expect("probe should allow normal delayed shutdown");
+        assert_eq!(output, "fixture-version\n");
         assert!(!alive, "version probe left a same-group descendant alive");
     }
 }

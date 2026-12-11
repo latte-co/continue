@@ -5,6 +5,35 @@ use std::{process::ExitStatus, time::Duration};
 use tokio::io::{AsyncRead, AsyncReadExt};
 
 pub(crate) const REAP_TIMEOUT: Duration = Duration::from_secs(2);
+const WAIT_POLL_INTERVAL: Duration = Duration::from_millis(10);
+
+/// Wait for a metadata child to exit without reaping it.
+///
+/// Keeping the child unreaped preserves the safety of its process-group ID for
+/// the subsequent group cleanup. The caller wraps this in the probe timeout.
+pub(crate) async fn wait_for_exit_without_reaping(pid: i32) -> Result<()> {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        use rustix::process::{Pid, WaitId, WaitIdOptions, waitid};
+
+        let pid = Pid::from_raw(pid).context("元数据进程 PID 无效")?;
+        let options = WaitIdOptions::EXITED | WaitIdOptions::NOHANG | WaitIdOptions::NOWAIT;
+        loop {
+            match waitid(WaitId::Pid(pid), options) {
+                Ok(Some(_)) => return Ok(()),
+                Ok(None) => {}
+                Err(rustix::io::Errno::INTR) => {}
+                Err(error) => return Err(error).context("等待元数据进程退出失败"),
+            }
+            tokio::time::sleep(WAIT_POLL_INTERVAL).await;
+        }
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        let _ = pid;
+        Ok(())
+    }
+}
 
 /// Drain a pipe to EOF while retaining only a bounded prefix for diagnostics.
 ///
@@ -62,7 +91,7 @@ pub(crate) async fn reap_child(
         if tokio::time::Instant::now() >= deadline {
             break;
         }
-        tokio::time::sleep(Duration::from_millis(10)).await;
+        tokio::time::sleep(WAIT_POLL_INTERVAL).await;
     }
     let _ = group.child.start_kill();
     if let Some(error) = wait_error {
