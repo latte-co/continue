@@ -10,6 +10,7 @@ import { renderWithStatus as render } from "./test/renderWithStatus";
 import { afterEach, expect, it, vi } from "vitest";
 import { useState } from "react";
 import { WorkspaceFiles } from "./WorkspaceFiles";
+import { sandboxHtmlDocument } from "./FileTextView";
 const mocks = vi.hoisted(() => ({ request: vi.fn(), invoke: vi.fn() }));
 vi.mock("./api", () => ({ request: mocks.request, message: String }));
 vi.mock("@tauri-apps/api/core", () => ({ invoke: mocks.invoke }));
@@ -982,7 +983,7 @@ it("toggles HTML preview in WorkspaceFiles and exposes HTML open choices on righ
   fireEvent.click(screen.getByRole("button", { name: "预览 HTML" }));
   const frame = screen.getByTitle("HTML 预览");
   expect(frame.getAttribute("sandbox")).toBe("");
-  expect(frame.getAttribute("srcdoc")).toBe(html);
+  expect(frame.getAttribute("srcdoc")).toBe(sandboxHtmlDocument(html));
 
   // Header buttons open in new built-in tab or system browser.
   fireEvent.click(screen.getByRole("button", { name: "在内置新标签页中打开" }));
@@ -1007,6 +1008,67 @@ it("toggles HTML preview in WorkspaceFiles and exposes HTML open choices on righ
     screen.getByRole("menuitem", { name: "在内置新标签页中打开" }),
   );
   expect(openHtmlPreview).toHaveBeenCalledTimes(2);
+
+  // Choosing "查看源码" on the currently previewed HTML file switches it back to source view.
+  fireEvent.contextMenu(treeEntry);
+  fireEvent.click(screen.getByRole("menuitem", { name: "查看源码" }));
+  expect(screen.queryByTitle("HTML 预览")).toBeNull();
+  expect(
+    screen.getByRole("region", { name: "文件内容" }).textContent,
+  ).toContain("<h2>Preview</h2>");
+});
+
+it("omits non-executable HTML open actions for SSH external references outside the project", async () => {
+  const openHtmlPreview = vi.fn();
+  mocks.request.mockImplementation(async (_host, r) => {
+    if (r.method === "preview_source" && r.path === "/tmp/external") {
+      return {
+        kind: "source_directory",
+        entries: [
+          {
+            name: "report.html",
+            path: "/tmp/external/report.html",
+            directory: false,
+          },
+        ],
+      };
+    }
+    return {
+      kind: "source_text",
+      text: "<p>External</p>",
+      truncated: false,
+      total_bytes: 15,
+    };
+  });
+
+  render(
+    <WorkspaceFiles
+      hostId="ssh-host"
+      project={{ id: "p", name: "Project", path: "/srv/project" }}
+      reference={{
+        name: "external",
+        path: "/tmp/external",
+        directory: true,
+      }}
+      active
+      tab="files"
+      path="/tmp/external"
+      file="/tmp/external/report.html"
+      navigate={() => {}}
+      openHtmlPreview={openHtmlPreview}
+    />,
+  );
+
+  expect(
+    screen.queryByRole("button", { name: "在内置新标签页中打开" }),
+  ).toBeNull();
+  expect(
+    screen.queryByRole("button", { name: "在系统浏览器中打开" }),
+  ).toBeNull();
+
+  const treeEntry = await screen.findByRole("button", { name: "report.html" });
+  fireEvent.contextMenu(treeEntry);
+  expect(screen.queryByRole("menu")).toBeNull();
 });
 
 it("collapses the file tree into a narrow slide-over drawer when a file is open and auto-closes on selection", async () => {

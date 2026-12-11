@@ -17,6 +17,7 @@ export function SideChatPaneShell({
   currentId,
   title,
   draft,
+  active = true,
   canManage,
   busy,
   connected,
@@ -29,6 +30,7 @@ export function SideChatPaneShell({
   currentId?: string;
   title: string;
   draft?: boolean;
+  active?: boolean;
   canManage: boolean;
   busy: boolean;
   connected: boolean;
@@ -40,7 +42,10 @@ export function SideChatPaneShell({
   const menuTrigger = useRef<HTMLButtonElement>(null);
   const railId = useId();
   const [menuOpen, setMenuOpen] = useState(false);
-  const rail = useWorkspaceRail(workspaceRef, { defaultWideOpen: false });
+  const rail = useWorkspaceRail(workspaceRef, {
+    defaultWideOpen: false,
+    active,
+  });
 
   return (
     <div

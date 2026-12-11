@@ -604,4 +604,95 @@ describe("Latte UI Kit (src/ui)", () => {
       vi.unstubAllGlobals();
     }
   });
+
+  it("does not swallow Escape for a foreground Dialog when a narrow WorkspaceSideRail is hidden or inert", async () => {
+    const callbacks: ResizeObserverCallback[] = [];
+    vi.stubGlobal(
+      "ResizeObserver",
+      class {
+        constructor(cb: ResizeObserverCallback) {
+          callbacks.push(cb);
+        }
+        observe() {}
+        disconnect() {}
+      },
+    );
+    try {
+      function DialogRailHarness() {
+        const ref = useRef<HTMLDivElement>(null);
+        const [tabHidden, setTabHidden] = useState(false);
+        const [dialogOpen, setDialogOpen] = useState(false);
+        const rail = useWorkspaceRail(ref, {
+          defaultWideOpen: true,
+          defaultNarrowOpen: true,
+          active: !tabHidden,
+        });
+        return (
+          <>
+            <button type="button" onClick={() => setTabHidden((v) => !v)}>
+              切换隐藏
+            </button>
+            <button type="button" onClick={() => setDialogOpen(true)}>
+              打开对话框
+            </button>
+            <div
+              ref={ref}
+              hidden={tabHidden}
+              data-layout={rail.isNarrow ? "narrow" : "wide"}
+            >
+              <WorkspaceSideRail
+                label="文件目录"
+                open={rail.open}
+                narrow={rail.isNarrow}
+                onClose={() => rail.setOpen(false)}
+              >
+                <div>文件项</div>
+              </WorkspaceSideRail>
+            </div>
+            <Dialog
+              open={dialogOpen}
+              title="确认操作"
+              onClose={() => setDialogOpen(false)}
+            >
+              <div>内容</div>
+            </Dialog>
+          </>
+        );
+      }
+
+      const { container } = render(<DialogRailHarness />);
+      await act(async () => {
+        for (const cb of callbacks) {
+          cb(
+            [{ contentRect: { width: 420 } } as ResizeObserverEntry],
+            {} as ResizeObserver,
+          );
+        }
+      });
+      expect(
+        container.querySelector(".ui-workspace-drawer-scrim"),
+      ).toBeTruthy();
+
+      // 1. Open foreground Dialog while narrow rail is open behind it: first Escape closes the Dialog, not the rail.
+      fireEvent.click(screen.getByRole("button", { name: "打开对话框" }));
+      const dialog = screen.getByRole("dialog", { name: "确认操作" });
+      fireEvent.keyDown(dialog, { key: "Escape" });
+      expect(screen.queryByRole("dialog", { name: "确认操作" })).toBeNull();
+      expect(
+        container.querySelector(".ui-workspace-drawer-scrim"),
+      ).toBeTruthy();
+
+      // 2. Hide the workspace tab while its narrow drawer is open, then open Dialog: first Escape closes Dialog.
+      fireEvent.click(screen.getByRole("button", { name: "切换隐藏" }));
+      fireEvent.click(screen.getByRole("button", { name: "打开对话框" }));
+      const secondDialog = screen.getByRole("dialog", { name: "确认操作" });
+      fireEvent.keyDown(secondDialog, { key: "Escape" });
+      expect(screen.queryByRole("dialog", { name: "确认操作" })).toBeNull();
+      expect(
+        container.querySelector(".ui-workspace-drawer-scrim"),
+      ).toBeTruthy();
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
 });

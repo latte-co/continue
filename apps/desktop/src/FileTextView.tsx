@@ -41,6 +41,36 @@ export function FilePreviewError({
   );
 }
 
+const HTML_PREVIEW_GUARD =
+  '<base href="about:blank"><meta http-equiv="Content-Security-Policy" content="default-src \'none\'; style-src \'unsafe-inline\'; img-src data:; font-src data:; media-src data:;">';
+
+const HTML_PROLOG_RE =
+  /^(﻿?(?:\s|<!--[\s\S]*?-->)*)(<!doctype\b[^>]*>)?((?:\s|<!--[\s\S]*?-->)*)(<html\b[^>]*>)?((?:\s|<!--[\s\S]*?-->)*)(<head\b[^>]*>)?/i;
+
+/**
+ * Isolates sandboxed `srcdoc` HTML previews from the desktop app's origin and
+ * directory: prepending `<base href="about:blank">` neutralizes relative URLs
+ * (and supersedes any later `<base>` in the document), while the strict CSP
+ * blocks app-origin and network fetches while allowing inline styles and
+ * embedded `data:` assets.
+ */
+export function sandboxHtmlDocument(content: string): string {
+  const match = HTML_PROLOG_RE.exec(content);
+  if (!match) {
+    return `${HTML_PREVIEW_GUARD}${content}`;
+  }
+  const [prefix, lead, doctype = "", gap1, htmlTag = "", gap2, headTag = ""] =
+    match;
+  const rest = content.slice(prefix.length);
+  if (headTag) {
+    return `${lead}${doctype}${gap1}${htmlTag}${gap2}${headTag}${HTML_PREVIEW_GUARD}${rest}`;
+  }
+  if (htmlTag || doctype) {
+    return `${lead}${doctype}${gap1}${htmlTag}${gap2}<head>${HTML_PREVIEW_GUARD}</head>${rest}`;
+  }
+  return `${lead}${HTML_PREVIEW_GUARD}${rest}`;
+}
+
 export function HtmlPreviewFrame({
   content,
   title = "HTML 预览",
@@ -55,7 +85,7 @@ export function HtmlPreviewFrame({
         title={title}
         sandbox=""
         referrerPolicy="no-referrer"
-        srcDoc={content}
+        srcDoc={sandboxHtmlDocument(content)}
       />
     </div>
   );

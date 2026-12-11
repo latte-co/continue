@@ -1732,7 +1732,35 @@ function parseTheme(value: unknown, kind: ThemeKind): ThemeConfig {
   return theme;
 }
 
-export function parseAppearance(text: string): Appearance {
+function normalizeImportedTheme(
+  kind: ThemeKind,
+  theme: ThemeConfig,
+): ThemeConfig {
+  const legacyAlias = LEGACY_UNTRACKED_PRESET_ALIASES[kind].find(
+    (entry) =>
+      theme.accent === entry.from.accent &&
+      theme.background === entry.from.background &&
+      theme.foreground === entry.from.foreground,
+  );
+  if (legacyAlias) {
+    return {
+      ...theme,
+      preset: legacyAlias.to,
+      ...presets[kind][legacyAlias.to],
+    };
+  }
+  const matched = findPresetName(kind, theme);
+  if (matched) {
+    return theme.preset === matched ? theme : { ...theme, preset: matched };
+  }
+  if (theme.preset !== undefined) {
+    const { preset: _dropped, ...custom } = theme;
+    return custom;
+  }
+  return theme;
+}
+
+function parseAppearanceRaw(text: string): Appearance {
   if (new TextEncoder().encode(text).length > MAX_THEME_BYTES)
     throw new Error("主题文件不能超过 32 KB。");
   let value: unknown;
@@ -1756,6 +1784,15 @@ export function parseAppearance(text: string): Appearance {
   };
 }
 
+export function parseAppearance(text: string): Appearance {
+  const parsed = parseAppearanceRaw(text);
+  return {
+    ...parsed,
+    light: normalizeImportedTheme("light", parsed.light),
+    dark: normalizeImportedTheme("dark", parsed.dark),
+  };
+}
+
 function resolveAppearancePresets(settings: Appearance): Appearance {
   const light = syncPresetTheme("light", settings.light);
   const dark = syncPresetTheme("dark", settings.dark);
@@ -1770,7 +1807,7 @@ export function readAppearance(): { settings: Appearance; error: string } {
     if (!raw) {
       return { settings: defaultAppearance(), error: "" };
     }
-    const parsed = parseAppearance(raw);
+    const parsed = parseAppearanceRaw(raw);
     if (readStorageItem(APPEARANCE_MIGRATED_KEY)) {
       return { settings: resolveAppearancePresets(parsed), error: "" };
     }

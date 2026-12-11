@@ -1051,3 +1051,101 @@ it("still acknowledges read when a runtime update lands while poll_sync is in fl
   expect(f.serverUnread()).toBe(false);
   expect(v.current.session?.unread).toBe(false);
 });
+
+it("does not clear unread when clicking an uncached session again before initial history loads", async () => {
+  const f = await reviewFixture({ status: "completed", unread: false });
+  const v = f.hook.result;
+  const base = mocks.request.getMockImplementation()!;
+  let releaseHistory!: () => void;
+  const waitHistory = new Promise<void>((resolve) => {
+    releaseHistory = resolve;
+  });
+  let serverUnread = true;
+  const sentReceipts: Array<number | undefined> = [];
+  const latestEvents: Event[] = [
+    {
+      seq: 1,
+      at: 1,
+      session_id: "uncached",
+      event: { kind: "user", text: "Hi", request_id: "req-1" },
+    },
+    {
+      seq: 2,
+      at: 2,
+      session_id: "uncached",
+      event: { kind: "text", text: "Reply" },
+    },
+    {
+      seq: 3,
+      at: 3,
+      session_id: "uncached",
+      event: { kind: "state", status: "completed", message: null },
+    },
+  ];
+  mocks.request.mockImplementation(async (h, r: Request) => {
+    if (r.method === "history" && r.session_id === "uncached") {
+      await waitHistory;
+      return {
+        kind: "history",
+        session: {
+          ...session(),
+          id: "uncached",
+          status: "completed",
+          unread: serverUnread,
+        },
+        events: latestEvents,
+        has_more: false,
+        before: null,
+        needs_earlier: false,
+      };
+    }
+    if (
+      r.method === "mark_session_unread" &&
+      r.session_id === "uncached" &&
+      !r.unread
+    ) {
+      sentReceipts.push(r.expected_last_event_seq);
+      if (
+        r.expected_last_event_seq === undefined ||
+        r.expected_last_event_seq >= 3
+      ) {
+        serverUnread = false;
+      }
+      return {
+        kind: "session",
+        session: {
+          ...session(),
+          id: "uncached",
+          status: "completed",
+          unread: serverUnread,
+        },
+      };
+    }
+    return base(h, r);
+  });
+
+  const target = {
+    ...session(),
+    id: "uncached",
+    status: "completed" as const,
+    unread: true,
+    hostId: "local",
+  };
+  await act(async () => {
+    v.current.openSession(target);
+  });
+  // Clicking the same session again before initial history returns must not send an unguarded read receipt.
+  await act(async () => {
+    v.current.openSession(target);
+    await flushReadRecovery();
+  });
+  expect(sentReceipts).toEqual([]);
+  expect(serverUnread).toBe(true);
+
+  await act(async () => {
+    releaseHistory();
+    await flushReadRecovery();
+  });
+  expect(sentReceipts).toEqual([3]);
+  expect(serverUnread).toBe(false);
+});

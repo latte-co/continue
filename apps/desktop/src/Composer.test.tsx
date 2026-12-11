@@ -2945,9 +2945,12 @@ it("selects and deletes a preceding table when pressing Backspace at the start o
 });
 
 it("aligns composer input typography with session message body typography", () => {
+  const normalizedStyleCss = styleCss.replace(/\r\n/g, "\n");
   const ruleBody = (selector: string) => {
-    const escaped = selector.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-    const match = styleCss.match(
+    const escaped = selector
+      .replace(/[.*+?^${}()|[\]\\]/g, "\\$&")
+      .replace(/\s+/g, "\\s+");
+    const match = normalizedStyleCss.match(
       new RegExp(`(?:^|\\}\\s*)${escaped}\\s*\\{([^}]*)\\}`),
     );
     expect(match, `missing CSS rule for ${selector}`).not.toBeNull();

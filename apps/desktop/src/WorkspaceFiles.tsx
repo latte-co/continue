@@ -96,6 +96,7 @@ export function WorkspaceFiles({
   const treeRail = useWorkspaceRail(rootRef, {
     defaultWideOpen: true,
     defaultNarrowOpen: !file,
+    active: active && tab === "files",
   });
   const treeOpen = treeRail.open;
   const [wrap, setWrap] = useState(savedWrap);
@@ -467,11 +468,19 @@ export function WorkspaceFiles({
             revision={revision}
             openFile={(nextFile) => {
               treeRail.closeNarrow();
+              if (nextFile === file && isHtmlFile(nextFile)) {
+                setHtmlState({ scope: fileScope, enabled: false });
+              }
               navigate({
                 file: nextFile,
                 path: nextFile.split("/").slice(0, -1).join("/"),
               });
             }}
+            canOpenHtmlPreview={
+              openHtmlPreview
+                ? (nextFile) => Boolean(resolveHtmlTarget(nextFile))
+                : undefined
+            }
             openHtmlPreview={
               openHtmlPreview
                 ? (nextFile) => {

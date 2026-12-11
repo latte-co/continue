@@ -529,6 +529,44 @@ it("resolves tracked official presets directly on load and clears preset when cu
   expect(parsedFuture.dark.preset).toBeUndefined();
   expect(parsedFuture.dark.accent).toBe("#BD93F9");
 
+  // Importing a JSON whose explicit colors diverge from its `preset` tag drops the stale tag so
+  // immediate rendering and subsequent reopen produce the exact same colors.
+  const modifiedPresetJson = JSON.stringify({
+    ...defaultAppearance(),
+    dark: {
+      ...defaultAppearance().dark,
+      preset: "Material",
+      accent: "#33AA88",
+      background: "#1B2326",
+      foreground: "#ECEFF1",
+    },
+  });
+  const parsedModified = parseAppearance(modifiedPresetJson);
+  expect(parsedModified.dark.preset).toBeUndefined();
+  expect(parsedModified.dark.accent).toBe("#33AA88");
+  localStorage.clear();
+  saveAppearance(parsedModified);
+  expect(readAppearance().settings).toEqual(parsedModified);
+
+  // Importing a legacy v3 Material triple resolves consistently both immediately and on reopen.
+  const legacyMaterialImport = parseAppearance(
+    JSON.stringify({
+      ...defaultAppearance(),
+      dark: customTheme("dark", {
+        accent: "#82AAFF",
+        background: "#263238",
+        foreground: "#EEFFFF",
+      }),
+    }),
+  );
+  expect(legacyMaterialImport.dark).toMatchObject({
+    preset: "Material",
+    ...presets.dark.Material,
+  });
+  localStorage.clear();
+  saveAppearance(legacyMaterialImport);
+  expect(readAppearance().settings).toEqual(legacyMaterialImport);
+
   // UI: selecting a preset persists `preset`, tweaking contrast keeps it, editing a color clears it.
   localStorage.clear();
   render(

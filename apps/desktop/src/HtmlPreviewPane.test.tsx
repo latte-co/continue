@@ -1,6 +1,7 @@
 // @vitest-environment jsdom
 import { cleanup, fireEvent, screen, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { sandboxHtmlDocument } from "./FileTextView";
 import { HtmlPreviewPane } from "./HtmlPreviewPane";
 import { renderWithStatus as render } from "./test/renderWithStatus";
 
@@ -43,7 +44,9 @@ describe("HtmlPreviewPane", () => {
     expect(frame.tagName).toBe("IFRAME");
     expect(frame.getAttribute("sandbox")).toBe("");
     expect(frame.getAttribute("referrerpolicy")).toBe("no-referrer");
-    expect(frame.getAttribute("srcdoc")).toBe(html);
+    expect(frame.getAttribute("srcdoc")).toBe(sandboxHtmlDocument(html));
+    expect(frame.getAttribute("srcdoc")).toContain('<base href="about:blank">');
+    expect(frame.getAttribute("srcdoc")).toContain("Content-Security-Policy");
     expect(
       screen.getByRole("button", { name: "自动换行" }).hasAttribute("disabled"),
     ).toBe(true);
@@ -70,7 +73,9 @@ describe("HtmlPreviewPane", () => {
 
     // Toggle back to rendered HTML preview.
     fireEvent.click(screen.getByRole("button", { name: "预览 HTML" }));
-    expect(screen.getByTitle("HTML 预览").getAttribute("srcdoc")).toBe(html);
+    expect(screen.getByTitle("HTML 预览").getAttribute("srcdoc")).toBe(
+      sandboxHtmlDocument(html),
+    );
   });
 
   it("loads local external HTML files through read_local_text", async () => {
@@ -95,7 +100,7 @@ describe("HtmlPreviewPane", () => {
     );
 
     const frame = await screen.findByTitle("HTML 预览");
-    expect(frame.getAttribute("srcdoc")).toBe(html);
+    expect(frame.getAttribute("srcdoc")).toBe(sandboxHtmlDocument(html));
     expect(mocks.invoke).toHaveBeenCalledWith("read_local_text", {
       path: "/tmp/demo.html",
     });
@@ -132,9 +137,30 @@ describe("HtmlPreviewPane", () => {
     );
 
     const frame = await screen.findByTitle("HTML 预览");
-    expect(frame.getAttribute("srcdoc")).toBe("<p>Remote HTML</p>");
+    expect(frame.getAttribute("srcdoc")).toBe(
+      sandboxHtmlDocument("<p>Remote HTML</p>"),
+    );
     expect(
       screen.queryByRole("button", { name: "在系统浏览器中打开" }),
     ).toBeNull();
+  });
+
+  it("injects base about:blank and strict CSP ahead of document head and base tags", () => {
+    const withHead =
+      '<!doctype html><html><head><base href="/"><img src="./chart.png"></head><body>ok</body></html>';
+    const guarded = sandboxHtmlDocument(withHead);
+    expect(guarded.startsWith("<!doctype html><html><head>")).toBe(true);
+    expect(guarded.indexOf('<base href="about:blank">')).toBeLessThan(
+      guarded.indexOf('<base href="/">'),
+    );
+    expect(guarded).toContain(
+      "default-src 'none'; style-src 'unsafe-inline'; img-src data:; font-src data:; media-src data:;",
+    );
+
+    const commented = '<!-- <head> --><img src="./chart.png">';
+    const guardedComment = sandboxHtmlDocument(commented);
+    expect(guardedComment).toBe(
+      `<!-- <head> --><base href="about:blank"><meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; img-src data:; font-src data:; media-src data:;"><img src="./chart.png">`,
+    );
   });
 });

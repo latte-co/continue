@@ -390,7 +390,10 @@ export function ReviewWorkspace({
 }) {
   const rootRef = useRef<HTMLDivElement>(null);
   const filesRailId = useId();
-  const filesRail = useWorkspaceRail(rootRef, { defaultWideOpen: true });
+  const filesRail = useWorkspaceRail(rootRef, {
+    defaultWideOpen: true,
+    active,
+  });
   const filesVisible = filesRail.open;
   const [selected, select] = useState(initialPath ?? files[0]?.path ?? "");
   const [split, setSplit] = useState(false),

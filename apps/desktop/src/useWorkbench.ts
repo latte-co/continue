@@ -4347,7 +4347,7 @@ export function useWorkbench() {
     if (isReadCatchUpReady(captureSessionReadSnapshot(hostId, sessionId))) {
       setReadCatchUpTick((tick) => tick + 1);
     }
-  }, [events, hostId, sessionId]);
+  }, [events, historyReadyScope, hostId, sessionId]);
   useEffect(() => {
     const key = JSON.stringify([hostId, sessionId]);
     if (!sessionId) {
@@ -4375,12 +4375,14 @@ export function useWorkbench() {
     if (catchUpPending && !catchUpReady) return;
     if (
       mainVisible &&
-      (selectionChanged || focusRegained) &&
       !catchUpPending &&
       (!ackSnap.hasLastEventSeq ||
-        ackSnap.knownLastEventSeq > ackSnap.lastEventSeq)
+        ((selectionChanged || focusRegained) &&
+          ackSnap.knownLastEventSeq > ackSnap.lastEventSeq))
     ) {
-      readCatchUpPending.current.set(key, true);
+      if (consumed || selectionChanged || focusRegained) {
+        readCatchUpPending.current.set(key, true);
+      }
       return;
     }
     if (!consumed && !selectionChanged && !catchUpReady && !focusRegained)
@@ -4552,6 +4554,11 @@ export function useWorkbench() {
         !["running", "waiting"].includes(latest.status) &&
         !hasActiveDeferredUnread(targetKey)
       ) {
+        const ackSnap = captureSessionReadSnapshot(target.hostId, target.id);
+        if (!isReadCatchUpReady(ackSnap)) {
+          readCatchUpPending.current.set(targetKey, true);
+          return;
+        }
         void sessionAction(
           target.hostId,
           {

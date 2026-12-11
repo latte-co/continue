@@ -1599,6 +1599,7 @@ const WorkspacePage = memo(function WorkspacePage({
                 currentId={sideChatId(tab.id)}
                 title={title(tab)}
                 draft={tab.draft}
+                active={active && !conversationActive && current === tab.id}
                 canManage={Boolean(canOpenSideChat && sessionId)}
                 busy={busy}
                 connected={connected}

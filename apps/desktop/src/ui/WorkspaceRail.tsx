@@ -6,6 +6,7 @@ import {
   type ReactNode,
   type RefObject,
 } from "react";
+import { isHiddenOrInert } from "../Modal";
 
 export const WORKSPACE_SPLIT_MIN_WIDTH = 560;
 
@@ -32,12 +33,14 @@ export function useWorkspaceRail(
     defaultNarrowOpen?: boolean;
     minSplitWidth?: number;
     watchKey?: unknown;
+    active?: boolean;
   },
 ) {
   const defaultWideOpen = options?.defaultWideOpen ?? true;
   const defaultNarrowOpen = options?.defaultNarrowOpen ?? false;
   const minSplitWidth = options?.minSplitWidth ?? WORKSPACE_SPLIT_MIN_WIDTH;
   const watchKey = options?.watchKey;
+  const active = options?.active ?? true;
   const [isNarrow, setIsNarrow] = useState(false);
   const [wideOpen, setWideOpen] = useState(defaultWideOpen);
   const [narrowOpen, setNarrowOpen] = useState(defaultNarrowOpen);
@@ -73,16 +76,23 @@ export function useWorkspaceRail(
   const open = isNarrow ? narrowOpen : wideOpen;
 
   useEffect(() => {
-    if (!isNarrow || !narrowOpen) return;
+    if (!isNarrow || !narrowOpen || !active) return;
     const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === "Escape") {
-        event.stopPropagation();
-        setNarrowOpen(false);
+      if (
+        event.isComposing ||
+        event.defaultPrevented ||
+        event.key !== "Escape"
+      ) {
+        return;
       }
+      const el = containerRef.current;
+      if (!el || !el.isConnected || isHiddenOrInert(el)) return;
+      event.preventDefault();
+      setNarrowOpen(false);
     };
-    window.addEventListener("keydown", onKeyDown, true);
-    return () => window.removeEventListener("keydown", onKeyDown, true);
-  }, [isNarrow, narrowOpen]);
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [isNarrow, narrowOpen, active, containerRef]);
 
   const setOpen = (next: boolean | ((prev: boolean) => boolean)) => {
     if (isNarrow) setNarrowOpen(next);

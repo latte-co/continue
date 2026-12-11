@@ -23,6 +23,7 @@ interface TreeProps {
   active: boolean;
   revision: number;
   openFile: (path: string) => void;
+  canOpenHtmlPreview?: (path: string) => boolean;
   openHtmlPreview?: (path: string) => void;
   openExternalHtml?: (path: string) => void;
 }
@@ -129,7 +130,10 @@ function Entry({ entry, ...props }: TreeProps & { entry: FileEntry }) {
   const isHtml = !entry.directory && isHtmlFile(entry.path);
   const menuItems: InlineRefMenuItem[] = [];
   if (isHtml) {
-    if (props.openHtmlPreview) {
+    if (
+      props.openHtmlPreview &&
+      (!props.canOpenHtmlPreview || props.canOpenHtmlPreview(entry.path))
+    ) {
       menuItems.push({
         key: "open-html-internal",
         icon: <Globe2 size={16} />,
