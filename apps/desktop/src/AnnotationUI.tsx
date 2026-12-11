@@ -848,6 +848,62 @@ type MarkRect = { left: number; top: number; width: number; height: number };
 const MARKER_HEIGHT = 20;
 const MARKER_WIDTH = 34;
 
+function findLineTrailingEdge(
+  range: Range,
+  anchorRect: MarkRect,
+  root: HTMLElement,
+  origin: DOMRect,
+): number {
+  let trailing = anchorRect.left + anchorRect.width;
+  const endEl =
+    range.endContainer instanceof Element
+      ? range.endContainer
+      : range.endContainer.parentElement;
+  if (!endEl || !root.contains(endEl)) return trailing;
+
+  // Selections inside a table cell anchor at the right edge of the table so
+  // the marker never covers adjacent columns.
+  const tableWrap = endEl.closest(".markdown-table-wrap, table");
+  if (tableWrap && root.contains(tableWrap)) {
+    const box = tableWrap.getBoundingClientRect();
+    if (box.width > 0) return Math.max(trailing, box.right - origin.left);
+  }
+
+  const block = endEl.closest(
+    "p, li, blockquote, h1, h2, h3, h4, h5, h6, pre, dd, dt",
+  );
+  if (!block || !root.contains(block) || block === root) return trailing;
+
+  const anchorTop = anchorRect.top;
+  const anchorBottom = anchorRect.top + anchorRect.height;
+  const walker = document.createTreeWalker(block, NodeFilter.SHOW_TEXT);
+  for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+    const text = node.textContent ?? "";
+    if (!/\S/.test(text)) continue;
+    const parent = node.parentElement;
+    if (
+      block.tagName === "LI" &&
+      parent &&
+      parent.closest("ul, ol, table") &&
+      block.contains(parent.closest("ul, ol, table"))
+    ) {
+      continue;
+    }
+    const textRange = document.createRange();
+    textRange.selectNodeContents(node);
+    if (typeof textRange.getClientRects !== "function") continue;
+    for (const r of Array.from(textRange.getClientRects())) {
+      if (r.width <= 0 || r.height <= 0) continue;
+      const top = r.top - origin.top;
+      const bottom = r.bottom - origin.top;
+      if (top < anchorBottom - 2 && bottom > anchorTop + 2) {
+        trailing = Math.max(trailing, r.right - origin.left);
+      }
+    }
+  }
+  return trailing;
+}
+
 function collectSegmentClientRects(range: Range, root: HTMLElement): DOMRect[] {
   if (
     range.startContainer !== range.endContainer &&
@@ -1467,9 +1523,15 @@ export const AnnotatedMessage = memo(function AnnotatedMessage({
         }
         if (!rects.length) return [];
         const anchorRect = rects.at(-1)!;
+        const lineTrailing = findLineTrailingEdge(
+          range,
+          anchorRect,
+          root,
+          origin,
+        );
         const markerLeft = Math.max(
           0,
-          Math.min(Math.round(anchorRect.left + anchorRect.width + 6), maxLeft),
+          Math.min(Math.round(lineTrailing + 8), maxLeft),
         );
         let markerTop = Math.round(
           anchorRect.top + (anchorRect.height - MARKER_HEIGHT) / 2,

@@ -8365,14 +8365,14 @@ button.task-info-row:not(:disabled):hover,
   min-height: 0;
   container-type: inline-size;
 }
-.git-review-toolbar {
+.ui-subbar.git-review-toolbar {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
   height: auto;
   min-height: var(--subbar-height);
   gap: var(--space-2);
-  padding: 3px var(--space-2) 3px var(--space-3);
+  padding: 4px var(--space-2) 4px var(--space-3);
   border-bottom: 1px solid var(--color-border-subtle);
   flex-shrink: 0;
 }

@@ -226,4 +226,7 @@ it("keeps filenames unclipped in long diff paths and avoids nested scope borders
     /\.git-review > \.ui-notice-banner\.panel-notice\s*\{[^}]*border-radius:\s*0;[^}]*box-shadow:\s*none;/s,
   );
   expect(styleCss).toMatch(/\.review-file-name\s*\{[^}]*flex:\s*0 0 auto;/s);
+  expect(styleCss).toMatch(
+    /\.ui-subbar\.git-review-toolbar\s*\{[^}]*height:\s*auto;/s,
+  );
 });

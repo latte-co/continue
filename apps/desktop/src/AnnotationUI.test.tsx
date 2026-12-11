@@ -1000,7 +1000,7 @@ it("renders trailing icon pill markers aligned with the selected line and hides 
   // Trailing pill sits to the right of the selected line and vertically centered on that line.
   expect(parseFloat(marker.style.left)).toBe(
     Math.round(
-      parseFloat(highlight.style.left) + parseFloat(highlight.style.width) + 6,
+      parseFloat(highlight.style.left) + parseFloat(highlight.style.width) + 8,
     ),
   );
   expect(parseFloat(marker.style.top)).toBe(
@@ -1009,6 +1009,63 @@ it("renders trailing icon pill markers aligned with the selected line and hides 
         (parseFloat(highlight.style.height) - 20) / 2,
     ),
   );
+});
+
+it("places the marker after the full visual line on a partial-line selection instead of covering following text", () => {
+  const sample = "前半句被注释，后半句不应被标记遮挡。";
+  const quote = "前半句被注释";
+  const origGetClientRects = Range.prototype.getClientRects;
+  const fullLineRect = {
+    left: 20,
+    top: 40,
+    right: 360,
+    bottom: 60,
+    width: 340,
+    height: 20,
+    x: 20,
+    y: 40,
+    toJSON: () => ({}),
+  };
+  const partialRect = {
+    left: 20,
+    top: 40,
+    right: 140,
+    bottom: 60,
+    width: 120,
+    height: 20,
+    x: 20,
+    y: 40,
+    toJSON: () => ({}),
+  };
+  vi.spyOn(Range.prototype, "getClientRects").mockImplementation(function (
+    this: Range,
+  ) {
+    const text = this.toString();
+    if (text === sample) return [fullLineRect] as unknown as DOMRectList;
+    if (text === quote) return [partialRect] as unknown as DOMRectList;
+    return origGetClientRects.call(this);
+  });
+  const view = render(
+    <AnnotatedMessage
+      text={sample}
+      message={2}
+      entries={[
+        {
+          id: "partial-1",
+          quote,
+          comment: "只注了前半句",
+          source: { message: 2, start: 0, end: quote.length },
+        },
+      ]}
+      enabled
+      onSave={() => null}
+      onRemove={vi.fn()}
+    />,
+  );
+  const marker = view.container.querySelector(
+    "button.annotation-marker",
+  ) as HTMLElement;
+  expect(parseFloat(marker.style.left)).toBe(368);
 });
 
 it("anchors downward multi-line and top-clipped selections below the visible selection end inside the scroll container instead of pinning to top: 8px", () => {
