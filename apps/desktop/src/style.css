@@ -4661,9 +4661,12 @@ button.user-inline-reference:focus-visible {
   margin: 4px 0 0;
   font: 12px/1.6 var(--font-code);
 }
-.approval-card:has(.approval-parameters[open]),
-.approval-card.question-card {
+.approval-card:has(.approval-parameters[open]) {
   max-height: min(54dvh, 440px);
+}
+.approval-card.question-card {
+  max-height: min(60dvh, 480px);
+  padding: 10px 12px;
 }
 .approval-dock[data-multi="true"]
   .approval-card:not(:has(.approval-parameters[open])) {
@@ -9052,12 +9055,21 @@ button.task-info-row:not(:disabled):hover,
   font-family: var(--font-ui);
   line-height: var(--leading-ui);
 }
+.question-header {
+  gap: 6px;
+}
+.question-progress {
+  margin-left: auto;
+  font-size: var(--text-xs);
+  font-variant-numeric: tabular-nums;
+  color: var(--color-text-muted);
+}
 .question-fields {
   flex: 0 1 auto;
   min-height: 0;
   overflow-y: auto;
   overscroll-behavior: contain;
-  margin: var(--space-3) 0;
+  margin-top: 8px;
 }
 .question-fields > fieldset:first-child {
   margin-top: 0;
@@ -9065,83 +9077,174 @@ button.task-info-row:not(:disabled):hover,
 .question-fields > fieldset:last-child {
   margin-bottom: 0;
 }
-.question-card .approval-category {
-  flex: 0 0 auto;
-}
 .question-card fieldset {
   border: 0;
   padding: 0;
-  margin: var(--space-4) 0;
+  margin: 12px 0;
   min-width: 0;
 }
-.question-card legend {
+.question-legend {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 6px;
+  width: 100%;
   padding: 0;
   color: var(--color-text);
-  font-size: var(--text-md);
+  font-size: var(--text-sm);
   font-weight: 500;
+  line-height: 1.45;
   overflow-wrap: anywhere;
 }
-.question-card .approval-category {
-  display: flex;
-  align-items: center;
-  gap: var(--space-2);
-  color: var(--color-text-secondary);
-  font-size: var(--text-sm);
+.question-header-tag {
+  flex-shrink: 0;
+  vertical-align: middle;
+}
+.question-legend-text {
+  min-width: 0;
+}
+.question-selection-hint {
+  flex-shrink: 0;
+  font-size: var(--text-xs);
+  font-weight: 400;
+  color: var(--color-text-muted);
 }
 .question-choices {
-  display: grid;
-  gap: var(--space-2);
-  margin-top: var(--space-3);
+  display: flex;
+  flex-direction: column;
+  margin-top: 8px;
+  border-radius: var(--radius-control);
+  background: var(--color-well);
+  box-shadow: var(--shadow-well);
+  overflow: hidden;
+}
+.question-choices > * + * {
+  border-top: 1px solid var(--color-border-subtle);
 }
 .question-choice {
   display: flex;
   align-items: flex-start;
-  gap: var(--space-2);
-  border: 1px solid var(--color-border);
-  border-radius: var(--radius-control);
-  padding: var(--space-3);
+  gap: 8px;
+  padding: 7px 10px;
   cursor: pointer;
+  transition: background var(--duration-fast) ease;
+}
+.question-choice--compact {
+  align-items: center;
 }
 .question-choice:hover {
   background: var(--color-hover);
 }
-.question-choice:has(input:checked) {
-  background: var(--color-selected);
+.question-choice:has(input:checked),
+.question-choice-other.is-checked {
+  background: var(--color-row-selected);
+}
+.question-choice-other.is-checked .question-choice,
+.question-choice-other.is-checked .question-choice:hover {
+  background: transparent;
 }
 .question-choice input {
-  accent-color: var(--color-action);
-  margin-top: 3px;
+  appearance: none;
+  -webkit-appearance: none;
+  width: 14px;
+  height: 14px;
+  margin: 2px 0 0;
   flex-shrink: 0;
+  border: 1.5px solid var(--color-border-strong);
+  background: transparent;
+  position: relative;
+  cursor: pointer;
+  transition:
+    border-color var(--duration-fast) ease,
+    background var(--duration-fast) ease;
 }
-.question-choice span {
+.question-choice--compact input {
+  margin-top: 0;
+}
+.question-choice input[type="radio"] {
+  border-radius: var(--radius-pill);
+}
+.question-choice input[type="checkbox"] {
+  border-radius: 3.5px;
+}
+.question-choice input:focus-visible {
+  outline: none;
+  box-shadow: var(--shadow-focus);
+}
+.question-choice input[type="radio"]:checked {
+  border-color: var(--color-text);
+}
+.question-choice input[type="radio"]:checked::after {
+  content: "";
+  position: absolute;
+  inset: 2.5px;
+  border-radius: var(--radius-pill);
+  background: var(--color-text);
+}
+.question-choice input[type="checkbox"]:checked {
+  border-color: var(--color-text);
+  background: var(--color-text);
+}
+.question-choice input[type="checkbox"]:checked::after {
+  content: "";
+  position: absolute;
+  left: 3.5px;
+  top: 1px;
+  width: 4px;
+  height: 7.5px;
+  border: solid var(--color-canvas);
+  border-width: 0 1.6px 1.6px 0;
+  transform: rotate(42deg);
+}
+.question-choice-copy {
+  flex: 1;
   min-width: 0;
   overflow-wrap: anywhere;
+}
+.question-choice-copy--inline {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 2px 8px;
 }
 .question-choice strong {
   display: block;
   font-size: var(--text-sm);
   font-weight: 500;
+  line-height: 1.38;
+  color: var(--color-text);
 }
 .question-choice small {
   display: block;
-  color: var(--color-text-secondary);
+  color: var(--color-text-muted);
   font-size: var(--text-xs);
-  margin-top: var(--space-1);
+  line-height: 1.45;
+  margin-top: 1px;
 }
-.question-card textarea {
+.question-choice-copy--inline small {
+  margin-top: 0;
+}
+.question-custom-input {
+  padding: 0 10px 8px 32px;
+}
+.question-card textarea.ui-textarea {
   width: 100%;
-  min-height: 72px;
-  margin-top: var(--space-2);
+  min-height: 50px;
+  padding: 6px 9px;
+  background: var(--color-input);
+  font-size: var(--text-sm);
+  line-height: 1.45;
   resize: vertical;
 }
-.question-card fieldset:disabled .question-choice {
+.question-card .question-footer {
+  margin-top: 10px;
+  padding-top: 8px;
+  border-top: 1px solid var(--color-border-subtle);
+}
+.question-card fieldset:disabled .question-choice,
+.question-card fieldset:disabled .question-choice input {
   cursor: default;
   color: var(--color-disabled-text);
-}
-.question-selection-hint {
-  font-size: var(--text-xs);
-  color: var(--color-text-muted);
-  margin: var(--space-1) 0 0;
 }
 .question-record {
   margin: 6px 0 12px 22px;
