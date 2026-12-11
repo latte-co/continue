@@ -257,12 +257,22 @@ function ReviewFileSection({
           {collapsed ? <ChevronRight size={14} /> : <ChevronDown size={14} />}
         </button>
         <FileCode2 size={16} />
-        <strong title={file.path} aria-label={file.path}>
-          <span className="review-directory-prefix">
-            {file.path.slice(0, file.path.lastIndexOf("/") + 1)}
-          </span>
-          {file.path.split("/").at(-1)}
-        </strong>
+        {(() => {
+          const slash = file.path.lastIndexOf("/");
+          const dir = slash >= 0 ? file.path.slice(0, slash) : "";
+          const name = slash >= 0 ? file.path.slice(slash + 1) : file.path;
+          return (
+            <strong title={file.path} aria-label={file.path}>
+              {dir && (
+                <span className="review-directory-prefix">
+                  <span className="review-directory-text">{dir}</span>
+                  <span className="review-directory-sep">/</span>
+                </span>
+              )}
+              <span className="review-file-name">{name}</span>
+            </strong>
+          );
+        })()}
         <DiffStats file={file} />
         <span
           className={`review-file-status status-${file.status}`}

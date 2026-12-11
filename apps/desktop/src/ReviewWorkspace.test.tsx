@@ -8,6 +8,7 @@ import {
   within,
 } from "@testing-library/react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import styleCss from "./style.css?inline";
 import { renderWithStatus as render } from "./test/renderWithStatus";
 import { ReviewWorkspace } from "./ReviewWorkspace";
 import type { GitReviewFile } from "./protocol";
@@ -195,4 +196,34 @@ it("restores cached offscreen code without issuing another read", async () => {
   );
   expect(screen.getByText("+VISIBLE")).toBeTruthy();
   expect(load).toHaveBeenCalledTimes(1);
+});
+
+it("keeps filenames unclipped in long diff paths and avoids nested scope borders or corner-clashing review notices", async () => {
+  const longPath =
+    ".worktrees/continue/fix-theme-table-composer-draft/apps/desktop/src/App.tsx";
+  const load = vi.fn(async (path: string) => patch(path));
+  const { container } = render(
+    <ReviewWorkspace {...defaults} files={[file(longPath)]} loadDiff={load} />,
+  );
+  await screen.findByRole("region", { name: "统一文件差异" });
+
+  const heading = container.querySelector(".git-review-file-heading strong");
+  expect(heading?.textContent).toBe(longPath);
+  expect(heading?.querySelector(".review-directory-text")?.textContent).toBe(
+    ".worktrees/continue/fix-theme-table-composer-draft/apps/desktop/src",
+  );
+  expect(heading?.querySelector(".review-directory-sep")?.textContent).toBe(
+    "/",
+  );
+  expect(heading?.querySelector(".review-file-name")?.textContent).toBe(
+    "App.tsx",
+  );
+
+  expect(styleCss).toMatch(
+    /\.review-scope-summary \.change-scope-trigger\s*\{[^}]*box-shadow:\s*none;/s,
+  );
+  expect(styleCss).toMatch(
+    /\.git-review > \.ui-notice-banner\.panel-notice\s*\{[^}]*border-radius:\s*0;[^}]*box-shadow:\s*none;/s,
+  );
+  expect(styleCss).toMatch(/\.review-file-name\s*\{[^}]*flex:\s*0 0 auto;/s);
 });
