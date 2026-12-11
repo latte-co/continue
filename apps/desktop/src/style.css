@@ -3895,6 +3895,7 @@ button.user-inline-reference:focus-visible {
 .markdown .inline-code-ref {
   display: inline-flex;
   align-items: baseline;
+  font-size: inherit;
   background: none;
   color: inherit;
   box-shadow: none;
@@ -3911,7 +3912,7 @@ button.user-inline-reference:focus-visible {
   border-radius: var(--radius-badge);
   font-family: var(--font-code);
   font-weight: var(--weight-code);
-  font-size: 0.9em;
+  font-size: 0.93em;
   background: transparent;
   box-shadow: none;
   color: color-mix(
@@ -3951,7 +3952,7 @@ button.user-inline-reference:focus-visible {
   border-radius: var(--radius-badge);
   font-family: var(--font-code);
   font-weight: var(--weight-code);
-  font-size: 0.9em;
+  font-size: 0.93em;
   overflow-wrap: anywhere;
 }
 .inline-code-ref .inline-ref-link > svg {

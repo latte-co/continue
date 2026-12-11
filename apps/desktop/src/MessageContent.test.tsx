@@ -685,6 +685,14 @@ describe("MessageContent GFM tables and inline <br> formatting", () => {
         expect(computed.textDecoration).toBe("none");
       }
       expect(getComputedStyle(proseLink).textDecoration).toBe("none");
+      // Prevent nested em shrinkage (.markdown code 0.88em * .inline-ref-* 0.9em = 0.792em)
+      // so inline file/URL references stay optically matched with body prose.
+      const inlineCodeRefRule = styleCss.match(
+        /\.markdown \.inline-code-ref\s*\{([^}]*)\}/,
+      );
+      expect(inlineCodeRefRule?.[1]).toContain("font-size: inherit");
+      expect(getComputedStyle(fileRef).fontSize).toBe("0.93em");
+      expect(getComputedStyle(inlineLink).fontSize).toBe("0.93em");
       // Inline code uses a borderless soft surface pill in prose, composer, and table cells.
       const markdownCodeRule = styleCss.match(
         /(?:^|\}\s*)\.markdown code\s*\{([^}]*)\}/,
