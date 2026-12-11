@@ -368,6 +368,113 @@ function AnnotationInlineEditor({
   );
 }
 
+function AnnotationDetailPopover({
+  entry,
+  number,
+  anchor,
+  bounds,
+  onSave,
+  onRemove,
+  close,
+}: {
+  entry: Annotation;
+  number: number;
+  anchor: Rect;
+  bounds?: Rect;
+  onSave: Change;
+  onRemove: () => void;
+  close: () => void;
+}) {
+  const [isEditing, setIsEditing] = useState(false);
+  const editButton = useRef<HTMLButtonElement>(null);
+  const comment = entry.comment.trim();
+  const focusEditButton = () => {
+    queueMicrotask(() => {
+      if (
+        editButton.current?.isConnected &&
+        !isHiddenOrInert(editButton.current)
+      )
+        editButton.current.focus({ preventScroll: true });
+    });
+  };
+  return (
+    <AnnotationPopover
+      anchor={anchor}
+      label={`注释 ${number}`}
+      maxWidth={440}
+      gap={8}
+      bounds={bounds}
+      className="annotation-detail-popover"
+      close={close}
+    >
+      <div className="annotation-detail">
+        <div className="annotation-detail-header">
+          <div className="annotation-eyebrow">
+            <span className="annotation-index">{number}</span>
+            <span className="annotation-eyebrow-dot" aria-hidden="true">
+              ·
+            </span>
+            <span className="annotation-label">所选文本：</span>
+          </div>
+          {!isEditing && (
+            <div className="annotation-entry-actions">
+              <button
+                ref={editButton}
+                type="button"
+                className="icon-button"
+                aria-label="编辑注释"
+                title="编辑注释"
+                onClick={() => setIsEditing(true)}
+              >
+                <Pencil size={14} />
+              </button>
+              <button
+                type="button"
+                className="icon-button annotation-detail-delete"
+                aria-label="删除注释"
+                title="删除注释"
+                onClick={() => {
+                  onRemove();
+                  close();
+                }}
+              >
+                <Trash2 size={14} />
+              </button>
+            </div>
+          )}
+        </div>
+        <div className="annotation-copy">
+          <blockquote>{entry.quote}</blockquote>
+          <span>用户评论：</span>
+          {isEditing ? (
+            <AnnotationInlineEditor
+              key={entry.id}
+              entry={entry}
+              number={number}
+              disabled={false}
+              onSave={onSave}
+              onCancel={() => {
+                setIsEditing(false);
+                focusEditButton();
+              }}
+            />
+          ) : comment ? (
+            <p>{comment}</p>
+          ) : (
+            <button
+              type="button"
+              className="annotation-detail-empty"
+              onClick={() => setIsEditing(true)}
+            >
+              暂无评论，点击添加…
+            </button>
+          )}
+        </div>
+      </div>
+    </AnnotationPopover>
+  );
+}
+
 export function AnnotationSummary({
   entries,
   onSave,
@@ -736,6 +843,95 @@ function rangeClipSegments(
   });
 }
 
+type MarkRect = { left: number; top: number; width: number; height: number };
+
+const MARKER_HEIGHT = 20;
+const MARKER_WIDTH = 34;
+
+function collectSegmentClientRects(range: Range, root: HTMLElement): DOMRect[] {
+  if (
+    range.startContainer !== range.endContainer &&
+    range.startContainer.nodeType === Node.TEXT_NODE &&
+    range.endContainer.nodeType === Node.TEXT_NODE
+  ) {
+    const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+    walker.currentNode = range.startContainer;
+    const rects: DOMRect[] = [];
+    for (
+      let node: Node | null = walker.currentNode;
+      node;
+      node = walker.nextNode()
+    ) {
+      const startOffset = node === range.startContainer ? range.startOffset : 0;
+      const endOffset =
+        node === range.endContainer
+          ? range.endOffset
+          : (node.textContent?.length ?? 0);
+      const slice = node.textContent?.slice(startOffset, endOffset) ?? "";
+      if (endOffset > startOffset && /\S/.test(slice)) {
+        const sub = document.createRange();
+        sub.setStart(node, startOffset);
+        sub.setEnd(node, endOffset);
+        if (typeof sub.getClientRects === "function") {
+          for (const r of Array.from(sub.getClientRects())) {
+            if (r.width > 0 && r.height > 0) rects.push(r);
+          }
+        }
+      }
+      if (node === range.endContainer) break;
+    }
+    if (rects.length > 0) return rects;
+  }
+  return typeof range.getClientRects === "function"
+    ? Array.from(range.getClientRects()).filter(
+        (r) => r.width > 0 && r.height > 0,
+      )
+    : [];
+}
+
+function mergeLineRects(rects: MarkRect[]): MarkRect[] {
+  if (rects.length <= 1) return rects;
+  // Filter out block-container wrapper rects (e.g. <li> / <ul>) that enclose smaller text line boxes.
+  const filtered = rects.filter(
+    (outer, i) =>
+      !rects.some(
+        (inner, j) =>
+          i !== j &&
+          outer.height > inner.height * 1.45 &&
+          inner.top >= outer.top - 2 &&
+          inner.top + inner.height <= outer.top + outer.height + 2 &&
+          inner.left >= outer.left - 2 &&
+          inner.left + inner.width <= outer.left + outer.width + 2,
+      ),
+  );
+  const sorted = [...filtered].sort((a, b) =>
+    Math.abs(a.top - b.top) > 4 ? a.top - b.top : a.left - b.left,
+  );
+  const merged: MarkRect[] = [];
+  for (const rect of sorted) {
+    const prev = merged.at(-1);
+    if (
+      prev &&
+      Math.abs(prev.top - rect.top) <= 4 &&
+      Math.abs(prev.height - rect.height) <= 6 &&
+      rect.left <= prev.left + prev.width + 6
+    ) {
+      const top = Math.min(prev.top, rect.top);
+      const bottom = Math.max(prev.top + prev.height, rect.top + rect.height);
+      const right = Math.max(prev.left + prev.width, rect.left + rect.width);
+      merged[merged.length - 1] = {
+        left: prev.left,
+        top,
+        width: right - prev.left,
+        height: bottom - top,
+      };
+    } else {
+      merged.push(rect);
+    }
+  }
+  return merged;
+}
+
 function clipRectsForScope(
   range: Range,
   scope: HTMLElement,
@@ -768,9 +964,7 @@ function clipRectsForScope(
     }
     ancestor = ancestor.parentElement;
   }
-  return Array.from(range.getClientRects())
-    .filter((r) => r.width && r.height)
-    .slice(0, limit)
+  const clipped = collectSegmentClientRects(range, root)
     .map((r) => {
       const leftEdge = Number.isFinite(clipLeft)
         ? Math.max(r.left, clipLeft)
@@ -796,6 +990,7 @@ function clipRectsForScope(
       };
     })
     .filter((r) => r.width > 0 && r.height > 0);
+  return mergeLineRects(clipped).slice(0, limit);
 }
 
 type SelectionPlacement = {
@@ -1041,6 +1236,11 @@ export const AnnotatedMessage = memo(function AnnotatedMessage({
     viewport?: Rect;
   } | null>(null);
   const [editing, setEditing] = useState(false);
+  const [activeAnnotation, setActiveAnnotation] = useState<{
+    id: string;
+    anchor: Rect;
+    viewport?: Rect;
+  } | null>(null);
   const [notice, setNotice] = useState("");
   const liveStateRef = useRef({ enabled, editing, message });
   liveStateRef.current = { enabled, editing, message };
@@ -1064,13 +1264,7 @@ export const AnnotatedMessage = memo(function AnnotatedMessage({
       rects: { left: number; top: number; width: number; height: number }[];
     }[]
   >([]);
-  const close = () => {
-    stopSettling();
-    stopWindowMouseUp();
-    setSelection(null);
-    setEditing(false);
-    releaseClick.current = null;
-    clearSelection();
+  const restoreBodyFocusIfNeeded = () => {
     queueMicrotask(() => {
       if (
         document.activeElement === document.body &&
@@ -1080,6 +1274,19 @@ export const AnnotatedMessage = memo(function AnnotatedMessage({
         body.current.focus({ preventScroll: true });
     });
   };
+  const close = () => {
+    stopSettling();
+    stopWindowMouseUp();
+    setSelection(null);
+    setEditing(false);
+    releaseClick.current = null;
+    clearSelection();
+    restoreBodyFocusIfNeeded();
+  };
+  const closeDetail = () => {
+    setActiveAnnotation(null);
+    restoreBodyFocusIfNeeded();
+  };
   useEffect(() => {
     if (!enabled) {
       stopSettling();
@@ -1088,9 +1295,31 @@ export const AnnotatedMessage = memo(function AnnotatedMessage({
       gesture.current = null;
       setSelection(null);
       setEditing(false);
+      setActiveAnnotation(null);
       setNotice("");
     }
   }, [enabled]);
+  useEffect(() => {
+    if (
+      activeAnnotation &&
+      !entries.some((entry) => entry.id === activeAnnotation.id)
+    ) {
+      setActiveAnnotation(null);
+    }
+  }, [activeAnnotation, entries]);
+  const openDetail = (() => {
+    if (!activeAnnotation || !enabled) return null;
+    const index = entries.findIndex(
+      (entry) => entry.id === activeAnnotation.id,
+    );
+    if (index < 0) return null;
+    return {
+      entry: entries[index],
+      number: index + 1,
+      anchor: activeAnnotation.anchor,
+      viewport: activeAnnotation.viewport,
+    };
+  })();
   useEffect(() => {
     if (!selection || editing) return;
     const dismiss = () => {
@@ -1197,7 +1426,18 @@ export const AnnotatedMessage = memo(function AnnotatedMessage({
               ? origin.bottom
               : Infinity,
       };
-      const maxLeft = Math.max(0, container.clientWidth - 18);
+      const viewport = findScrollViewport(root);
+      const extraRightGutter =
+        origin.width > 0 && viewport.right > origin.right
+          ? Math.max(
+              0,
+              Math.min(viewport.right - origin.right - 12, MARKER_WIDTH + 10),
+            )
+          : 0;
+      const maxLeft =
+        container.clientWidth > 0
+          ? Math.max(0, container.clientWidth + extraRightGutter - MARKER_WIDTH)
+          : Infinity;
       const occupied: { left: number; top: number }[] = [];
       const buildMark = (
         entry: Annotation,
@@ -1229,17 +1469,19 @@ export const AnnotatedMessage = memo(function AnnotatedMessage({
         const anchorRect = rects.at(-1)!;
         const markerLeft = Math.max(
           0,
-          Math.min(anchorRect.left + anchorRect.width - 5, maxLeft),
+          Math.min(Math.round(anchorRect.left + anchorRect.width + 6), maxLeft),
         );
-        let markerTop = anchorRect.top - 9;
+        let markerTop = Math.round(
+          anchorRect.top + (anchorRect.height - MARKER_HEIGHT) / 2,
+        );
         while (
           occupied.some(
             (pos) =>
-              Math.abs(pos.left - markerLeft) < 18 &&
-              Math.abs(pos.top - markerTop) < 18,
+              Math.abs(pos.left - markerLeft) < MARKER_WIDTH &&
+              Math.abs(pos.top - markerTop) < MARKER_HEIGHT + 2,
           )
         )
-          markerTop += 18;
+          markerTop += MARKER_HEIGHT + 2;
         occupied.push({ left: markerLeft, top: markerTop });
         return [
           {
@@ -1494,34 +1736,53 @@ export const AnnotatedMessage = memo(function AnnotatedMessage({
         <div className="annotation-marks">
           {marks.map(
             ({ entry, number, rects, markerLeft, markerTop, pending }) => (
-              <div key={entry.id} className="annotation-mark-group">
+              <div
+                key={entry.id}
+                className="annotation-mark-group"
+                data-pending={pending ? "true" : undefined}
+                data-active={
+                  openDetail?.entry.id === entry.id ? "true" : undefined
+                }
+              >
                 {pending ? (
                   <span
                     className="annotation-marker annotation-marker-pending"
                     aria-hidden="true"
                     style={{ left: markerLeft, top: markerTop }}
                   >
-                    {number}
+                    <MessageSquareText
+                      size={11}
+                      strokeWidth={2}
+                      aria-hidden="true"
+                    />
+                    <span>{number}</span>
                   </span>
                 ) : (
                   <button
                     type="button"
                     className="annotation-marker"
-                    aria-label={`编辑注释 ${number}`}
+                    aria-label={`查看注释 ${number}`}
+                    aria-expanded={openDetail?.entry.id === entry.id}
+                    aria-haspopup="dialog"
                     title={entry.comment || entry.quote}
                     style={{ left: markerLeft, top: markerTop }}
                     onClick={(e) => {
                       e.currentTarget.focus({ preventScroll: true });
-                      setSelection({
-                        entry,
+                      setSelection(null);
+                      setEditing(false);
+                      setActiveAnnotation({
+                        id: entry.id,
                         anchor: e.currentTarget.getBoundingClientRect(),
-                        preferBelow: false,
                         viewport: findScrollViewport(body.current),
                       });
-                      setEditing(true);
                     }}
                   >
-                    {number}
+                    <MessageSquareText
+                      size={11}
+                      strokeWidth={2}
+                      aria-hidden="true"
+                    />
+                    <span>{number}</span>
                   </button>
                 )}
                 {rects.map((rect, index) => (
@@ -1540,6 +1801,17 @@ export const AnnotatedMessage = memo(function AnnotatedMessage({
         <p className="annotation-error" role="status">
           {notice}
         </p>
+      )}
+      {openDetail && (
+        <AnnotationDetailPopover
+          entry={openDetail.entry}
+          number={openDetail.number}
+          anchor={openDetail.anchor}
+          bounds={openDetail.viewport}
+          onSave={onSave}
+          onRemove={() => onRemove(openDetail.entry.id)}
+          close={closeDetail}
+        />
       )}
       {selection &&
         enabled &&

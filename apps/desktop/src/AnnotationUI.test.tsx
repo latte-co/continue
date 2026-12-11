@@ -262,8 +262,8 @@ it("keeps same-line annotation markers individually accessible and rejects a cha
       onRemove={vi.fn()}
     />,
   );
-  const first = screen.getByRole("button", { name: "编辑注释 1" });
-  const second = screen.getByRole("button", { name: "编辑注释 2" });
+  const first = screen.getByRole("button", { name: "查看注释 1" });
+  const second = screen.getByRole("button", { name: "查看注释 2" });
   expect(first.style.top).not.toBe(second.style.top);
   view.rerender(
     <AnnotatedMessage
@@ -275,7 +275,7 @@ it("keeps same-line annotation markers individually accessible and rejects a cha
       onRemove={vi.fn()}
     />,
   );
-  expect(screen.queryByRole("button", { name: "编辑注释 1" })).toBeNull();
+  expect(screen.queryByRole("button", { name: "查看注释 1" })).toBeNull();
 });
 
 it("supports keyboard selection and rejects a stale selection after it moves to another message", () => {
@@ -431,8 +431,8 @@ it("suppresses only a selecting gesture's release, not a second click or keyboar
   expect(openFile).toHaveBeenCalledTimes(3);
 });
 
-it.each(["outside", "提交注释", "Escape"])(
-  "restores a surviving annotation marker after %s",
+it.each(["outside", "Escape"])(
+  "restores a surviving annotation marker after closing detail popover via %s",
   async (action) => {
     vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockReturnValue(
       rect as DOMRect,
@@ -447,17 +447,83 @@ it.each(["outside", "提交注释", "Escape"])(
         onRemove={vi.fn()}
       />,
     );
-    const marker = screen.getByRole("button", { name: "编辑注释 1" });
+    const marker = screen.getByRole("button", { name: "查看注释 1" });
     fireEvent.click(marker);
+    expect(screen.getByRole("dialog", { name: "注释 1" })).toBeTruthy();
     if (action === "Escape")
-      fireEvent.keyDown(screen.getByRole("textbox"), { key: "Escape" });
-    else if (action === "outside")
-      fireEvent.pointerDown(document.querySelector(".annotation-backdrop")!);
-    else fireEvent.click(screen.getByRole("button", { name: action }));
+      fireEvent.keyDown(screen.getByRole("dialog", { name: "注释 1" }), {
+        key: "Escape",
+      });
+    else fireEvent.pointerDown(document.querySelector(".annotation-backdrop")!);
     await act(async () => {});
     expect(document.activeElement).toBe(marker);
   },
 );
+
+it("shows both selected quote and user comment in the marker detail popover and supports inline editing", async () => {
+  vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockReturnValue(
+    rect as DOMRect,
+  );
+  function Harness() {
+    const [entries, setEntries] = useState<Annotation[]>([
+      { ...base, comment: "" },
+    ]);
+    return (
+      <AnnotatedMessage
+        text="原文"
+        message={2}
+        entries={entries}
+        enabled
+        onSave={(entry) => {
+          setEntries((prev) =>
+            prev.map((item) => (item.id === entry.id ? entry : item)),
+          );
+          return null;
+        }}
+        onRemove={(id) =>
+          setEntries((prev) => prev.filter((item) => item.id !== id))
+        }
+      />
+    );
+  }
+  const view = render(<Harness />);
+  const marker = screen.getByRole("button", { name: "查看注释 1" });
+  const group = view.container.querySelector(".annotation-mark-group")!;
+  expect(group.getAttribute("data-active")).toBeNull();
+
+  fireEvent.click(marker);
+  expect(group.getAttribute("data-active")).toBe("true");
+  const dialog = screen.getByRole("dialog", { name: "注释 1" });
+  expect(dialog.querySelector("blockquote")?.textContent).toBe("原文");
+  expect(dialog.textContent).toContain("所选文本：");
+  expect(dialog.textContent).toContain("用户评论：");
+
+  // Empty comment offers an inline click-to-add trigger; Escape cancels back to detail view.
+  fireEvent.click(screen.getByRole("button", { name: "暂无评论，点击添加…" }));
+  const input = screen.getByRole("textbox", { name: "编辑注释 1 评论" });
+  fireEvent.keyDown(input, { key: "Escape" });
+  expect(screen.getByRole("dialog", { name: "注释 1" })).toBeTruthy();
+  expect(screen.queryByRole("textbox", { name: "编辑注释 1 评论" })).toBeNull();
+
+  // Clicking the pencil button edits and saves the comment while keeping the detail popover open.
+  fireEvent.click(screen.getByRole("button", { name: "编辑注释" }));
+  fireEvent.change(screen.getByRole("textbox", { name: "编辑注释 1 评论" }), {
+    target: { value: "改成更简洁的表达" },
+  });
+  fireEvent.click(screen.getByRole("button", { name: "提交注释" }));
+  expect(screen.getByRole("dialog", { name: "注释 1" })).toBeTruthy();
+  expect(screen.getByText("改成更简洁的表达")).toBeTruthy();
+  expect(dialog.querySelector("blockquote")?.textContent).toBe("原文");
+
+  // Pressing Escape closes the detail popover and restores focus to the marker.
+  fireEvent.keyDown(screen.getByRole("dialog", { name: "注释 1" }), {
+    key: "Escape",
+  });
+  await act(async () => {});
+  expect(screen.queryByRole("dialog", { name: "注释 1" })).toBeNull();
+  expect(group.getAttribute("data-active")).toBeNull();
+  expect(document.activeElement).toBe(marker);
+});
 
 it("does not steal focus from the activated side-chat composer", async () => {
   const side = vi.fn(() =>
@@ -807,7 +873,7 @@ it("restores focus with preventScroll and never mutates annotated-message paddin
   }
 
   // Open from marker and delete it so trigger disconnects and cleanup runs
-  const marker = screen.getByRole("button", { name: "编辑注释 1" });
+  const marker = screen.getByRole("button", { name: "查看注释 1" });
   fireEvent.click(marker);
   focusCalls.length = 0;
   fireEvent.click(screen.getByRole("button", { name: "删除注释" }));
@@ -888,7 +954,7 @@ it("shows and updates the selection action menu on fast mouse release outside th
   expect(sideChat).toHaveBeenLastCalledWith("划词测试段落");
 });
 
-it("anchors compact 5px-radius token-styled superscript keycap markers at the highlight corner without raw royal-blue fills", () => {
+it("renders trailing icon pill markers aligned with the selected line and hides resting text highlight overlays until active or hovered", () => {
   const sample = "原有 5 个未提交测试改动保持不变";
   const quote = "未提交测试改动";
   const start = sample.indexOf(quote);
@@ -919,16 +985,29 @@ it("anchors compact 5px-radius token-styled superscript keycap markers at the hi
   expect(group).toBeTruthy();
   expect(highlight).toBeTruthy();
   expect(marker).toBeTruthy();
+  expect(marker.querySelector("svg")).toBeTruthy();
+  expect(marker.textContent).toBe("1");
+
+  // Resting text stays clean: full-block highlight stays hidden until pending/active/hovered.
+  expect(window.getComputedStyle(highlight).opacity).toBe("0");
 
   const style = window.getComputedStyle(marker);
-  expect(style.height).toBe("16px");
+  expect(style.height).toBe("20px");
   expect(style.borderRadius).toBe("var(--radius-badge)");
   expect(style.backgroundColor).not.toBe("#2f6fed");
   expect(style.backgroundColor).not.toBe("rgb(47, 111, 237)");
 
-  // Corner superscript sits 9px above the highlight's top edge rather than 18px into the previous line.
+  // Trailing pill sits to the right of the selected line and vertically centered on that line.
+  expect(parseFloat(marker.style.left)).toBe(
+    Math.round(
+      parseFloat(highlight.style.left) + parseFloat(highlight.style.width) + 6,
+    ),
+  );
   expect(parseFloat(marker.style.top)).toBe(
-    parseFloat(highlight.style.top) - 9,
+    Math.round(
+      parseFloat(highlight.style.top) +
+        (parseFloat(highlight.style.height) - 20) / 2,
+    ),
   );
 });
 

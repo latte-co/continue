@@ -640,6 +640,11 @@ describe("MessageContent GFM tables and inline <br> formatting", () => {
       expect(styleCss).toMatch(
         /\.markdown th \+ th,\s*\.markdown td \+ td\s*\{\s*border-left:\s*1px solid var\(--color-border-subtle\);/,
       );
+      // Table data rows keep a uniform surface fill (no zebra striping) and scroll edge fades match --table-bg.
+      expect(styleCss).not.toMatch(/\.markdown tbody tr:nth-child\(even\)/);
+      expect(styleCss).toMatch(
+        /\.markdown-table-wrap\[data-scroll-right\]::after\s*\{[^}]*var\(--table-bg\)/,
+      );
       fireEvent.click(agentsChip);
       expect(openFile).toHaveBeenCalledWith("AGENTS.md");
     } finally {

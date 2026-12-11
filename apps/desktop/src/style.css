@@ -3246,8 +3246,9 @@ button.user-inline-reference:focus-visible {
   overflow-wrap: anywhere;
 }
 .user-message-markdown .markdown-table-wrap {
+  --table-bg: var(--color-card);
   margin: var(--space-2) 0;
-  background: var(--color-card);
+  background: var(--table-bg);
 }
 .user-message-markdown > :first-child {
   margin-top: 0;
@@ -3994,12 +3995,13 @@ button.user-inline-reference:focus-visible {
   height: auto;
 }
 .markdown-table-wrap {
+  --table-bg: color-mix(in srgb, var(--color-card) 52%, var(--color-canvas));
   position: relative;
   margin: 14px 0 18px;
   max-width: 100%;
   border-radius: var(--radius-card);
   border: 1px solid var(--color-border);
-  background: color-mix(in srgb, var(--color-card) 52%, var(--color-canvas));
+  background: var(--table-bg);
   overflow: hidden;
 }
 .markdown-table-scroller {
@@ -4018,11 +4020,11 @@ button.user-inline-reference:focus-visible {
 }
 .markdown-table-wrap[data-scroll-left]::before {
   left: 0;
-  background: linear-gradient(to right, var(--color-canvas), transparent);
+  background: linear-gradient(to right, var(--table-bg), transparent);
 }
 .markdown-table-wrap[data-scroll-right]::after {
   right: 0;
-  background: linear-gradient(to left, var(--color-canvas), transparent);
+  background: linear-gradient(to left, var(--table-bg), transparent);
 }
 .markdown table {
   width: 100%;
@@ -4069,9 +4071,6 @@ button.user-inline-reference:focus-visible {
 }
 .markdown tbody tr + tr td {
   border-top: 1px solid var(--color-border-subtle);
-}
-.markdown tbody tr:nth-child(even) td {
-  background: color-mix(in srgb, var(--color-well) 28%, transparent);
 }
 .markdown tbody tr:hover td {
   background: color-mix(in srgb, var(--color-hover) 55%, transparent);
