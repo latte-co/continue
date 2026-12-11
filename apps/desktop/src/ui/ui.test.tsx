@@ -8,6 +8,7 @@ import {
 } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { useRef, useState } from "react";
+import uiCss from "./ui.css?inline";
 import {
   Badge,
   Button,
@@ -694,5 +695,12 @@ describe("Latte UI Kit (src/ui)", () => {
     } finally {
       vi.unstubAllGlobals();
     }
+  });
+
+  it("aligns Subbar trailing padding with the workspace header 8px right inset", () => {
+    const subbarBlock = uiCss.match(/\.ui-subbar\s*\{([^}]*)\}/)?.[1] ?? "";
+    expect(subbarBlock).toMatch(
+      /padding:\s*0 var\(--space-2\) 0 var\(--space-3\);/,
+    );
   });
 });

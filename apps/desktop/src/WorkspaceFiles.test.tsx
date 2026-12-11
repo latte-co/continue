@@ -196,6 +196,9 @@ it("switches files from the tree and keeps the preview when the tree is hidden",
   expect(headerActions[0]?.getAttribute("aria-label")).toBe("刷新");
   expect(headerActions.at(-1)?.getAttribute("aria-label")).toBe("隐藏文件树");
   expect(headerActions.at(-1)?.dataset.active).toBe("true");
+  expect(
+    headerActions.at(-1)?.querySelector("svg.lucide-list-tree"),
+  ).toBeTruthy();
   const tree = screen.getByRole("navigation", { name: "项目文件树" });
   const selected = await within(tree).findByRole("button", {
     name: "README.md",

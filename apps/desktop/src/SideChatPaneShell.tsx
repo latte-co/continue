@@ -1,5 +1,5 @@
 import { useId, useRef, useState, type ReactNode } from "react";
-import { History, MessageCircle, MoreHorizontal, Pencil } from "lucide-react";
+import { List, MessageCircle, MoreHorizontal, Pencil } from "lucide-react";
 import { SideChatHistory } from "./SideChatHistory";
 import {
   Badge,
@@ -78,7 +78,7 @@ export function SideChatPaneShell({
               disabled={busy}
               onClick={() => setMenuOpen((value) => !value)}
             >
-              <MoreHorizontal size={15.5} aria-hidden="true" />
+              <MoreHorizontal size={15} aria-hidden="true" />
             </IconButton>
             <IconButton
               size="sm"
@@ -90,7 +90,7 @@ export function SideChatPaneShell({
               aria-controls={railId}
               onClick={rail.toggle}
             >
-              <History size={15} aria-hidden="true" />
+              <List size={15} aria-hidden="true" />
             </IconButton>
           </div>
         )}
@@ -142,7 +142,7 @@ export function SideChatPaneShell({
                 parentId={parentId}
                 currentId={currentId}
                 onOpen={(id, tabTitle, customTitle) => {
-                  rail.setOpen(false);
+                  rail.closeNarrow();
                   onOpenHistory(id, tabTitle, customTitle);
                 }}
               />

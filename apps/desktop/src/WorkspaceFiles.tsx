@@ -15,6 +15,7 @@ import {
   Eye,
   Folders,
   Globe2,
+  ListTree,
   RefreshCw,
   WrapText,
 } from "lucide-react";
@@ -385,7 +386,7 @@ export function WorkspaceFiles({
             aria-controls={treeId}
             onClick={treeRail.toggle}
           >
-            <Folders size={15} />
+            <ListTree size={15} aria-hidden="true" />
           </IconButton>
         </div>
       </Subbar>

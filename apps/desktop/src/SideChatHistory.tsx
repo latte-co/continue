@@ -1,5 +1,5 @@
 import { useEffect, useId, useRef, useState } from "react";
-import { History, MessageCircle } from "lucide-react";
+import { List, MessageCircle } from "lucide-react";
 import { message, request, ServerRequestError } from "./api";
 import { MessageTimestamp } from "./MessageTimestamp";
 import type { Session } from "./protocol";
@@ -211,7 +211,7 @@ export function SideChatHistoryButton(props: SideChatHistoryProps) {
         aria-controls={open ? id : undefined}
         onClick={() => setOpen((value) => !value)}
       >
-        <History size={15.5} aria-hidden="true" />
+        <List size={15} aria-hidden="true" />
       </IconButton>
       <Popover
         id={id}

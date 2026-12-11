@@ -205,9 +205,10 @@ the subpixel:
       flat borderless neutral fill (`background: var(--color-selected)`,
       `border-color: transparent`, `color: var(--color-text)`, `box-shadow: none`,
       never brand-blue icon tint) whenever toggled on or holding an open popover/menu.
-      Across workspace `Subbar`s (`min-height: 38px`, `size="sm"` controls:
-      `变更` `ListTree`, `子智能体` `List`, `侧边聊天` `History`, `文件` `Folders`,
-      `浏览器` `MoreHorizontal`), actions follow the canonical left-to-right order
+      Across workspace `Subbar`s (`min-height: 38px`, `padding: 0 8px 0 12px`,
+      `size="sm"` controls with `15px` icons: `子智能体` and `侧边聊天` list rails
+      use `List`; `变更` and `文件` tree rails use `ListTree`; `浏览器` overflow
+      uses `MoreHorizontal`), actions follow the canonical left-to-right order
       `[Refresh / Primary] → [View toggles (源码/预览, 自动换行, 并排差异)] → [More …] → [Right-rail toggle]`,
       anchoring the right-rail/menu toggle in the far-right `8px` slot directly
       aligned beneath the workspace header's global `PanelRight`. Below

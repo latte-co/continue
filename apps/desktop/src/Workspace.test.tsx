@@ -1648,10 +1648,15 @@ it("keeps side-chat actions and history rail inside the pane subbar instead of t
   const historyToggle = within(paneSubbar).getByRole("button", {
     name: "历史",
   });
+  expect(historyToggle.querySelector("svg.lucide-list")).toBeTruthy();
+  expect(historyToggle.getAttribute("aria-pressed")).toBe("false");
   expect(historyToggle.getAttribute("aria-expanded")).toBe("false");
   fireEvent.click(historyToggle);
+  expect(historyToggle.getAttribute("aria-pressed")).toBe("true");
   expect(historyToggle.getAttribute("aria-expanded")).toBe("true");
+  expect(historyToggle.dataset.active).toBe("true");
   const rail = screen.getByRole("complementary", { name: "历史记录" });
+  expect(historyToggle.getAttribute("aria-controls")).toBe(rail.id);
   expect(
     await within(rail).findByRole("button", { name: /历史侧聊记录/ }),
   ).toBeTruthy();

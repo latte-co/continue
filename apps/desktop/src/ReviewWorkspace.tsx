@@ -559,7 +559,7 @@ export function ReviewWorkspace({
             aria-controls={filesRailId}
             onClick={filesRail.toggle}
           >
-            <ListTree size={15} />
+            <ListTree size={15} aria-hidden="true" />
           </IconButton>
         </div>
       </Subbar>

@@ -19,6 +19,7 @@ export default defineConfig({
         /composerCommands\.css$/,
         /tokens\.css/,
         /style\.css\?inline$/,
+        /ui\.css\?inline$/,
       ],
     },
   },
