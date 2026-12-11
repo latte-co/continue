@@ -9122,9 +9122,10 @@ button.task-info-row:not(:disabled):hover,
   border-top: 1px solid var(--color-border-subtle);
 }
 .question-choice {
+  position: relative;
   display: flex;
   align-items: flex-start;
-  gap: 8px;
+  gap: 9px;
   padding: 7px 10px;
   cursor: pointer;
   transition: background var(--duration-fast) ease;
@@ -9143,58 +9144,49 @@ button.task-info-row:not(:disabled):hover,
 .question-choice-other.is-checked .question-choice:hover {
   background: transparent;
 }
-.question-choice input {
-  appearance: none;
-  -webkit-appearance: none;
-  width: 14px;
-  height: 14px;
-  margin: 2px 0 0;
-  flex-shrink: 0;
-  border: 1.5px solid var(--color-border-strong);
-  background: transparent;
-  position: relative;
+.question-choice-input {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  margin: 0;
+  opacity: 0;
   cursor: pointer;
-  transition:
-    border-color var(--duration-fast) ease,
-    background var(--duration-fast) ease;
 }
-.question-choice--compact input {
+.question-card fieldset:disabled .question-choice-input {
+  cursor: default;
+}
+.question-choice-control {
+  width: 16px;
+  height: 16px;
+  margin-top: 1px;
+  flex-shrink: 0;
+  border-radius: var(--radius-badge);
+  background: transparent;
+  box-shadow: inset 0 0 0 1px var(--color-border-strong);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--color-on-action);
+  transition:
+    background var(--duration-fast) ease,
+    box-shadow var(--duration-fast) ease;
+}
+.question-choice:hover .question-choice-control {
+  box-shadow: inset 0 0 0 1px var(--color-text-muted);
+}
+.question-choice-control.is-radio {
+  border-radius: var(--radius-pill);
+}
+.question-choice--compact .question-choice-control {
   margin-top: 0;
 }
-.question-choice input[type="radio"] {
-  border-radius: var(--radius-pill);
+.question-choice-input:checked + .question-choice-control {
+  background: var(--color-action);
+  box-shadow: none;
 }
-.question-choice input[type="checkbox"] {
-  border-radius: 3.5px;
-}
-.question-choice input:focus-visible {
-  outline: none;
-  box-shadow: var(--shadow-focus);
-}
-.question-choice input[type="radio"]:checked {
-  border-color: var(--color-text);
-}
-.question-choice input[type="radio"]:checked::after {
-  content: "";
-  position: absolute;
-  inset: 2.5px;
-  border-radius: var(--radius-pill);
-  background: var(--color-text);
-}
-.question-choice input[type="checkbox"]:checked {
-  border-color: var(--color-text);
-  background: var(--color-text);
-}
-.question-choice input[type="checkbox"]:checked::after {
-  content: "";
-  position: absolute;
-  left: 3.5px;
-  top: 1px;
-  width: 4px;
-  height: 7.5px;
-  border: solid var(--color-canvas);
-  border-width: 0 1.6px 1.6px 0;
-  transform: rotate(42deg);
+.question-choice-input:focus-visible + .question-choice-control {
+  box-shadow: var(--focus-ring);
 }
 .question-choice-copy {
   flex: 1;
@@ -9225,7 +9217,7 @@ button.task-info-row:not(:disabled):hover,
   margin-top: 0;
 }
 .question-custom-input {
-  padding: 0 10px 8px 32px;
+  padding: 0 10px 8px 35px;
 }
 .question-card textarea.ui-textarea {
   width: 100%;

@@ -1,5 +1,5 @@
 import { useRef, useState } from "react";
-import { ChevronRight, MessageCircleQuestion } from "lucide-react";
+import { Check, ChevronRight, MessageCircleQuestion } from "lucide-react";
 import type { Event, QuestionAnswer } from "./protocol";
 import { Badge, Button, TextArea } from "./ui";
 
@@ -139,38 +139,49 @@ export function QuestionCard({
                 )}
               </legend>
               <div className="question-choices">
-                {question.options.map((option, index) => (
-                  <label key={index} className="question-choice">
-                    <input
-                      type={question.multi_select ? "checkbox" : "radio"}
-                      name={`${request.request_id}:${question.id}`}
-                      checked={current.selected.includes(index)}
-                      onChange={() =>
-                        update(question.id, (old) =>
-                          question.multi_select
-                            ? {
-                                ...old,
-                                selected: old.selected.includes(index)
-                                  ? old.selected.filter((i) => i !== index)
-                                  : [...old.selected, index],
-                              }
-                            : { ...old, selected: [index], custom: false },
-                        )
-                      }
-                    />
-                    <span className="question-choice-copy">
-                      <strong>{option.label}</strong>
-                      {option.description && (
-                        <small>{option.description}</small>
-                      )}
-                    </span>
-                  </label>
-                ))}
+                {question.options.map((option, index) => {
+                  const checked = current.selected.includes(index);
+                  return (
+                    <label key={index} className="question-choice">
+                      <input
+                        className="question-choice-input"
+                        type={question.multi_select ? "checkbox" : "radio"}
+                        name={`${request.request_id}:${question.id}`}
+                        checked={checked}
+                        onChange={() =>
+                          update(question.id, (old) =>
+                            question.multi_select
+                              ? {
+                                  ...old,
+                                  selected: old.selected.includes(index)
+                                    ? old.selected.filter((i) => i !== index)
+                                    : [...old.selected, index],
+                                }
+                              : { ...old, selected: [index], custom: false },
+                          )
+                        }
+                      />
+                      <span
+                        className={`question-choice-control${question.multi_select ? "" : " is-radio"}`}
+                        aria-hidden="true"
+                      >
+                        {checked && <Check size={11} strokeWidth={2.75} />}
+                      </span>
+                      <span className="question-choice-copy">
+                        <strong>{option.label}</strong>
+                        {option.description && (
+                          <small>{option.description}</small>
+                        )}
+                      </span>
+                    </label>
+                  );
+                })}
                 <div
                   className={`question-choice-other${current.custom ? " is-checked" : ""}`}
                 >
                   <label className="question-choice question-choice--compact">
                     <input
+                      className="question-choice-input"
                       type={question.multi_select ? "checkbox" : "radio"}
                       name={`${request.request_id}:${question.id}`}
                       checked={current.custom}
@@ -186,6 +197,12 @@ export function QuestionCard({
                         if (willEnable) focusCustomInput(question.id);
                       }}
                     />
+                    <span
+                      className={`question-choice-control${question.multi_select ? "" : " is-radio"}`}
+                      aria-hidden="true"
+                    >
+                      {current.custom && <Check size={11} strokeWidth={2.75} />}
+                    </span>
                     <span className="question-choice-copy question-choice-copy--inline">
                       <strong>其他</strong>
                       <small>填写自己的回答</small>
