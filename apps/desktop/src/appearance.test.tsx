@@ -833,16 +833,38 @@ it("keeps default text and actions readable with clear editorial hierarchy acros
     }
   }
 
-  // Atom Material dark preset aligns with atom-material.json surfaces, selection border, and syntax/status roles.
+  // Atom Material dark preset aligns with atom-material.json canvas/ink/syntax roles while keeping structural surfaces & borders calmly desaturated.
   const materialDark = themeTokens({
     ...defaultAppearance().dark,
     ...presets.dark.Material,
   });
   expect(materialDark["--color-canvas"]).toBe("#212D33");
   expect(materialDark["--color-text"]).toBe("#FFFFFF");
-  expect(materialDark["--color-border-strong"].toUpperCase()).toBe("#546E7A");
+  expect(materialDark["--color-sidebar"].toUpperCase()).toBe("#1E292F");
+  expect(materialDark["--color-composer"].toUpperCase()).toBe("#2C3539");
+  expect(materialDark["--color-border-strong"].toUpperCase()).toBe("#444D52");
   expect(materialDark["--color-code-string"].toUpperCase()).toBe("#C3E88D");
   expect(materialDark["--color-code-type"].toUpperCase()).toBe("#89DDFF");
+  // Every dark preset keeps its sidebar darker than its canvas (no bright-sidebar inversion like legacy Rosé Pine / Solarized).
+  const relativeLuminance = (hex: string) => {
+    const channel = (offset: number) => {
+      const value = parseInt(hex.slice(offset, offset + 2), 16) / 255;
+      return value <= 0.04045
+        ? value / 12.92
+        : ((value + 0.055) / 1.055) ** 2.4;
+    };
+    return 0.2126 * channel(1) + 0.7152 * channel(3) + 0.0722 * channel(5);
+  };
+  for (const [name, preset] of Object.entries(presets.dark)) {
+    const tokens = themeTokens({
+      ...defaultAppearance().dark,
+      ...preset,
+    });
+    expect(
+      relativeLuminance(tokens["--color-sidebar"].slice(0, 7)),
+      `dark:${name} sidebar darker than canvas`,
+    ).toBeLessThan(relativeLuminance(tokens["--color-canvas"]));
+  }
   // Calibrated purple keyword and orange number/warning stay in their Atom Material hue families while clearing WCAG AA on diff rows.
   const parseHex = (hex: string) => [
     parseInt(hex.slice(1, 3), 16),

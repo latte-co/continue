@@ -809,12 +809,30 @@ button.recent-notice {
 .resize-handle.sidebar-resize {
   background: transparent;
   width: 4px;
-  margin-block: var(--radius-island);
-}
-:root[data-translucent-sidebar="true"]
-  .resize-handle.sidebar-resize:not(:hover):not([data-resizing="true"]) {
-  background: var(--color-sidebar);
   margin-block: 0;
+}
+.resize-handle.sidebar-resize::before {
+  content: "";
+  position: absolute;
+  right: 0;
+  inset-block: var(--radius-island);
+  width: 1px;
+  background: transparent;
+  pointer-events: none;
+  transition: background var(--duration-fast) ease;
+}
+.resize-handle.sidebar-resize:hover,
+.resize-handle.sidebar-resize:focus-visible,
+.resize-handle.sidebar-resize[data-resizing="true"] {
+  background: transparent;
+}
+.resize-handle.sidebar-resize:hover::before,
+.resize-handle.sidebar-resize:focus-visible::before,
+.resize-handle.sidebar-resize[data-resizing="true"]::before {
+  background: var(--color-border-strong);
+}
+:root[data-translucent-sidebar="true"] .resize-handle.sidebar-resize {
+  background: var(--color-sidebar);
 }
 .resize-handle:after {
   content: "";

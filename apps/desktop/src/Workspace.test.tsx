@@ -767,6 +767,18 @@ it("opens a side chat draft from the empty workspace without creating a session"
   expect(mocks.request).not.toHaveBeenCalled();
 });
 
+it("renders the left sidebar resize handle as a 1px hairline indicator rather than a 4px solid bar", () => {
+  expect(styleCss).toMatch(
+    /\.resize-handle\.sidebar-resize::before\s*\{[^}]*inset-block:\s*var\(--radius-island\);[^}]*width:\s*1px;/s,
+  );
+  expect(styleCss).toMatch(
+    /\.resize-handle\.sidebar-resize:hover,\s*\.resize-handle\.sidebar-resize:focus-visible,\s*\.resize-handle\.sidebar-resize\[data-resizing="true"\]\s*\{\s*background:\s*transparent;\s*\}/,
+  );
+  expect(styleCss).toMatch(
+    /\.resize-handle\.sidebar-resize:hover::before,\s*\.resize-handle\.sidebar-resize:focus-visible::before,\s*\.resize-handle\.sidebar-resize\[data-resizing="true"\]::before\s*\{\s*background:\s*var\(--color-border-strong\);\s*\}/,
+  );
+});
+
 it("creates side chats from the plus menu and reopens them from the history button", async () => {
   const past = crypto.randomUUID();
   mocks.request.mockImplementation(async (_host: string, r: Request) => {
