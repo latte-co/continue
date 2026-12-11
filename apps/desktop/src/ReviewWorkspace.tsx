@@ -12,7 +12,8 @@ import {
   Columns2,
   FileCode2,
   Folder,
-  PanelRight,
+  GitCompareArrows,
+  ListTree,
   RefreshCw,
   WrapText,
 } from "lucide-react";
@@ -22,7 +23,16 @@ import { ReviewDiff } from "./ReviewDiff";
 import { ReviewImageDiff } from "./ReviewImageDiff";
 import type { ChangeImageLoader } from "./changeImageLoader";
 import { useStatusIssues } from "./statusNotices";
-import { Badge, DiffStat, IconButton, SearchInput, Subbar } from "./ui";
+import { useWorkspaceRail } from "./useWorkspaceRail";
+import { WorkingStatus } from "./WorkingStatus";
+import {
+  Badge,
+  DiffStat,
+  EmptyState,
+  IconButton,
+  SearchInput,
+  Subbar,
+} from "./ui";
 
 type DiffContent = { text: string; truncated: boolean };
 type Loader = (path: string) => Promise<DiffContent>;
@@ -376,10 +386,13 @@ export function ReviewWorkspace({
   loadDiff: Loader;
   loadImage?: ChangeImageLoader;
 }) {
+  const rootRef = useRef<HTMLDivElement>(null);
+  const filesRailId = useId();
+  const filesRail = useWorkspaceRail(rootRef, { defaultWideOpen: true });
+  const filesVisible = filesRail.open;
   const [selected, select] = useState(initialPath ?? files[0]?.path ?? "");
   const [split, setSplit] = useState(false),
-    [wrap, setWrap] = useState(true),
-    [filesVisible, showFiles] = useState(true);
+    [wrap, setWrap] = useState(true);
   const [filter, setFilter] = useState("");
   const [closed, setClosed] = useState(new Set<string>());
   const sections = useRef(new Map<string, HTMLElement>());
@@ -402,10 +415,11 @@ export function ReviewWorkspace({
     [files, filter],
   );
   const tree = useMemo(() => fileTree(filtered), [filtered]);
-  function jump(path: string) {
+  function jump(path: string, closeDrawer = false) {
     navigationLock.current = path;
     select(path);
     navigate((old) => ({ path, revision: old.revision + 1 }));
+    if (closeDrawer) filesRail.closeNarrow();
     sections.current
       .get(path)
       ?.scrollIntoView({ block: "start", behavior: "auto" });
@@ -439,7 +453,7 @@ export function ReviewWorkspace({
                 className={node.path === selectedFile ? "selected" : ""}
                 style={{ paddingLeft: 8 + depth * 12 }}
                 title={node.path}
-                onClick={() => jump(node.path)}
+                onClick={() => jump(node.path, true)}
               >
                 <FileCode2 size={15} />
                 <span className="git-file-path">{node.name}</span>
@@ -482,7 +496,11 @@ export function ReviewWorkspace({
     );
   }
   return (
-    <div className="git-review">
+    <div
+      className="git-review"
+      ref={rootRef}
+      data-layout={filesRail.isNarrow ? "narrow" : "wide"}
+    >
       <Subbar className="git-review-toolbar">
         <div className="review-scope-control">
           {repositoryControl}
@@ -499,7 +517,6 @@ export function ReviewWorkspace({
           {comparisonControl}
         </div>
         <div className="git-review-actions">
-          {additionalActions}
           <IconButton
             size="sm"
             label="刷新变更"
@@ -526,14 +543,18 @@ export function ReviewWorkspace({
           >
             <Columns2 size={15} />
           </IconButton>
+          {additionalActions}
           <IconButton
             size="sm"
             label="文件列表"
+            title={filesVisible ? "收起文件列表" : "展开文件列表"}
             active={filesVisible}
             aria-pressed={filesVisible}
-            onClick={() => showFiles((v) => !v)}
+            aria-expanded={filesVisible}
+            aria-controls={filesRailId}
+            onClick={filesRail.toggle}
           >
-            <PanelRight size={15} />
+            <ListTree size={15} />
           </IconButton>
         </div>
       </Subbar>
@@ -578,13 +599,23 @@ export function ReviewWorkspace({
           }}
         >
           {loading ? (
-            <p className="panel-empty" role="status">
-              正在读取变更…
-            </p>
+            <div className="workspace-pane-empty" role="status">
+              <WorkingStatus label="正在读取变更…" animated />
+            </div>
           ) : unavailable ? (
-            <p className="panel-empty">{unavailable}</p>
+            <div className="workspace-pane-empty">
+              <EmptyState
+                icon={<GitCompareArrows size={20} />}
+                title={unavailable}
+              />
+            </div>
           ) : !files.length ? (
-            <p className="panel-empty">{emptyLabel}</p>
+            <div className="workspace-pane-empty">
+              <EmptyState
+                icon={<GitCompareArrows size={20} />}
+                title={emptyLabel}
+              />
+            </div>
           ) : (
             files.map((file, index) => (
               <ReviewFileSection
@@ -608,8 +639,19 @@ export function ReviewWorkspace({
             ))
           )}
         </div>
+        {filesRail.isNarrow && filesVisible && (
+          <div
+            className="workspace-drawer-scrim"
+            aria-hidden="true"
+            onClick={() => filesRail.setOpen(false)}
+          />
+        )}
         {filesVisible && (
-          <aside className="git-review-files" aria-label="变更文件">
+          <aside
+            id={filesRailId}
+            className="workspace-side-rail git-review-files"
+            aria-label="变更文件"
+          >
             <div style={{ padding: "8px 8px 4px" }}>
               <SearchInput
                 size="sm"

@@ -1591,3 +1591,68 @@ it("evicts abandoned empty draft workspaces and caps idle mounted pages while re
   expect(screen.getAllByRole("tab")).toHaveLength(2);
   expect(screen.getByText("Restored draft side chat")).toBeTruthy();
 });
+
+it("keeps side-chat actions and history rail inside the pane subbar instead of the global tab header", async () => {
+  const past = crypto.randomUUID();
+  mocks.request.mockImplementation(async (_host: string, req: Request) => {
+    if (req.method === "side_chat_history") {
+      return {
+        kind: "side_chat_history",
+        next: null,
+        sessions: [
+          {
+            id: past,
+            title: "历史侧聊记录",
+            created_at: 1,
+            status: "completed",
+            title_requested: true,
+            custom_title: false,
+          },
+        ],
+      };
+    }
+    return { kind: "ok" };
+  });
+  const { container } = render(
+    <Workspace
+      {...props}
+      sessionId="parent"
+      canOpenSideChat
+      renderSideChat={(tab, active) =>
+        active ? <div>Side body {tab.id}</div> : null
+      }
+    />,
+  );
+  fireEvent.click(screen.getByRole("button", { name: "侧边聊天" }));
+
+  const globalHeader = container.querySelector(
+    ".workspace-page > header",
+  ) as HTMLElement;
+  expect(globalHeader).toBeTruthy();
+  expect(
+    within(globalHeader).queryByRole("button", { name: "侧边聊天操作" }),
+  ).toBeNull();
+  expect(
+    within(globalHeader).queryByRole("button", { name: "历史" }),
+  ).toBeNull();
+
+  const paneSubbar = container.querySelector(
+    ".side-chat-subbar",
+  ) as HTMLElement;
+  expect(paneSubbar).toBeTruthy();
+  const paneActionLabels = Array.from(
+    paneSubbar.querySelectorAll(".side-chat-subbar-actions button"),
+  ).map((b) => b.getAttribute("aria-label"));
+  expect(paneActionLabels).toEqual(["侧边聊天操作", "历史"]);
+
+  const historyToggle = within(paneSubbar).getByRole("button", {
+    name: "历史",
+  });
+  expect(historyToggle.getAttribute("aria-expanded")).toBe("false");
+  fireEvent.click(historyToggle);
+  expect(historyToggle.getAttribute("aria-expanded")).toBe("true");
+  const rail = screen.getByRole("complementary", { name: "历史记录" });
+  expect(
+    await within(rail).findByRole("button", { name: /历史侧聊记录/ }),
+  ).toBeTruthy();
+});

@@ -7,7 +7,7 @@ import {
   isMarkdownFile,
   isRichPreviewFile,
 } from "./FileTextView";
-import { useEffect, useState } from "react";
+import { useEffect, useId, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import {
   Code2,
@@ -23,6 +23,7 @@ import { request, message } from "./api";
 import { ChangesView } from "./ChangesView";
 import { WorkspaceFileTree } from "./WorkspaceFileTree";
 import { useFileTreeWidth } from "./useFileTreeWidth";
+import { useWorkspaceRail } from "./useWorkspaceRail";
 import { useStatusIssues } from "./statusNotices";
 import {
   Badge,
@@ -83,13 +84,19 @@ export function WorkspaceFiles({
     },
     () => setClosing(false),
   );
+  const rootRef = useRef<HTMLDivElement>(null);
+  const treeId = useId();
   const [content, setContent] = useState("");
   const [error, setError] = useState("");
   const [actionError, setActionError] = useState("");
   const [truncated, setTruncated] = useState(false);
   const [revision, refresh] = useState(0);
   const [loading, setLoading] = useState(false);
-  const [treeOpen, setTreeOpen] = useState(true);
+  const treeRail = useWorkspaceRail(rootRef, {
+    defaultWideOpen: true,
+    defaultNarrowOpen: !file,
+  });
+  const treeOpen = treeRail.open;
   const [wrap, setWrap] = useState(savedWrap);
   const fileScope = JSON.stringify([
     hostId,
@@ -242,7 +249,11 @@ export function WorkspaceFiles({
     return <ChangesView hostId={hostId} project={project} active={active} />;
 
   return (
-    <div className="workspace-files">
+    <div
+      className="workspace-files"
+      ref={rootRef}
+      data-layout={treeRail.isNarrow ? "narrow" : "wide"}
+    >
       <Subbar className="workspace-file-header">
         <div
           className="workspace-file-path"
@@ -264,7 +275,7 @@ export function WorkspaceFiles({
                 }
                 onClick={() => {
                   navigate({ file: "", path: reference?.path ?? "" });
-                  setTreeOpen(true);
+                  treeRail.setOpen(true);
                 }}
               >
                 {reference?.name ?? project.name}
@@ -365,9 +376,12 @@ export function WorkspaceFiles({
           <IconButton
             size="sm"
             label={treeOpen ? "隐藏文件树" : "显示文件树"}
+            title={treeOpen ? "隐藏文件树" : "显示文件树"}
             active={treeOpen}
             aria-pressed={treeOpen}
-            onClick={() => setTreeOpen((value) => !value)}
+            aria-expanded={treeOpen}
+            aria-controls={treeId}
+            onClick={treeRail.toggle}
           >
             <Folders size={15} />
           </IconButton>
@@ -419,6 +433,13 @@ export function WorkspaceFiles({
             />
           )}
         </div>
+        {treeRail.isNarrow && treeOpen && (
+          <div
+            className="workspace-drawer-scrim"
+            aria-hidden="true"
+            onClick={() => treeRail.setOpen(false)}
+          />
+        )}
         <SplitHandle
           label="调整文件目录宽度"
           className="resize-handle workspace-file-resize"
@@ -426,15 +447,16 @@ export function WorkspaceFiles({
           aria-valuemax={Math.round(treeWidth.maximum)}
           aria-valuenow={treeWidth.width}
           tabIndex={0}
-          hidden={!treeOpen}
+          hidden={!treeOpen || treeRail.isNarrow}
           onPointerDown={treeWidth.onPointerDown}
           onKeyDown={treeWidth.onKeyDown}
         />
         <nav
-          className="workspace-file-tree"
+          id={treeId}
+          className="workspace-side-rail workspace-file-tree"
           aria-label="项目文件树"
           hidden={!treeOpen}
-          style={{ flexBasis: treeWidth.width }}
+          style={treeRail.isNarrow ? undefined : { flexBasis: treeWidth.width }}
         >
           <WorkspaceFileTree
             key={`${hostId}:${project.id}:${project.path}:${reference?.path ?? ""}`}
@@ -446,12 +468,13 @@ export function WorkspaceFiles({
             directoryPath={path}
             active={active && treeOpen}
             revision={revision}
-            openFile={(nextFile) =>
+            openFile={(nextFile) => {
+              treeRail.closeNarrow();
               navigate({
                 file: nextFile,
                 path: nextFile.split("/").slice(0, -1).join("/"),
-              })
-            }
+              });
+            }}
             openHtmlPreview={
               openHtmlPreview
                 ? (nextFile) => {

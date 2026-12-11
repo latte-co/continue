@@ -230,3 +230,63 @@ it("keeps filenames unclipped in long diff paths and avoids nested scope borders
     /\.ui-subbar\.git-review-toolbar\s*\{[^}]*height:\s*auto;/s,
   );
 });
+
+it("orders review actions consistently and switches the file list to a narrow slide-over drawer", async () => {
+  const callbacks: ResizeObserverCallback[] = [];
+  vi.stubGlobal(
+    "ResizeObserver",
+    class {
+      constructor(cb: ResizeObserverCallback) {
+        callbacks.push(cb);
+      }
+      observe() {}
+      disconnect() {}
+    },
+  );
+  const load = vi.fn(async (path: string) => patch(path));
+  const { container } = render(
+    <ReviewWorkspace
+      {...defaults}
+      additionalActions={<button type="button">更多差异选项</button>}
+      loadDiff={load}
+    />,
+  );
+  await screen.findByRole("region", { name: "统一文件差异" });
+
+  const actionButtons = Array.from(
+    container.querySelectorAll(".git-review-actions button"),
+  ).map((b) => b.getAttribute("aria-label") || b.textContent);
+  expect(actionButtons).toEqual([
+    "刷新变更",
+    "自动换行",
+    "并排差异",
+    "更多差异选项",
+    "文件列表",
+  ]);
+
+  const root = container.querySelector(".git-review") as HTMLElement;
+  expect(root.getAttribute("data-layout")).toBe("wide");
+  expect(screen.getByRole("complementary", { name: "变更文件" })).toBeTruthy();
+
+  await act(async () => {
+    for (const cb of callbacks) {
+      cb(
+        [{ contentRect: { width: 420 } } as ResizeObserverEntry],
+        {} as ResizeObserver,
+      );
+    }
+  });
+  expect(root.getAttribute("data-layout")).toBe("narrow");
+  expect(screen.queryByRole("complementary", { name: "变更文件" })).toBeNull();
+
+  const toggle = screen.getByRole("button", { name: "文件列表" });
+  expect(toggle.getAttribute("aria-expanded")).toBe("false");
+  fireEvent.click(toggle);
+  expect(toggle.getAttribute("aria-expanded")).toBe("true");
+  expect(container.querySelector(".workspace-drawer-scrim")).toBeTruthy();
+
+  const nav = screen.getByRole("navigation", { name: "变更目录" });
+  fireEvent.click(within(nav).getByRole("button", { name: /lib.rs/ }));
+  expect(screen.queryByRole("complementary", { name: "变更文件" })).toBeNull();
+  expect(container.querySelector(".workspace-drawer-scrim")).toBeNull();
+});

@@ -1008,3 +1008,57 @@ it("toggles HTML preview in WorkspaceFiles and exposes HTML open choices on righ
   );
   expect(openHtmlPreview).toHaveBeenCalledTimes(2);
 });
+
+it("collapses the file tree into a narrow slide-over drawer when a file is open and auto-closes on selection", async () => {
+  const callbacks: ResizeObserverCallback[] = [];
+  vi.stubGlobal(
+    "ResizeObserver",
+    class {
+      constructor(cb: ResizeObserverCallback) {
+        callbacks.push(cb);
+      }
+      observe() {}
+      disconnect() {}
+    },
+  );
+  mocks.request.mockImplementation(async (_host, r) =>
+    r.method === "read_file"
+      ? { kind: "content", text: `content:${r.path}`, truncated: false }
+      : {
+          kind: "files",
+          entries: [
+            { name: "a.ts", path: "a.ts", directory: false },
+            { name: "b.ts", path: "b.ts", directory: false },
+          ],
+        },
+  );
+  const { container } = render(<Harness tab="files" file="a.ts" />);
+  await screen.findByText("content:a.ts");
+
+  const root = container.querySelector(".workspace-files") as HTMLElement;
+  expect(root.getAttribute("data-layout")).toBe("wide");
+  const tree = container.querySelector(".workspace-file-tree") as HTMLElement;
+  expect(tree.hidden).toBe(false);
+
+  for (const cb of callbacks) {
+    cb(
+      [{ contentRect: { width: 420 } } as ResizeObserverEntry],
+      {} as ResizeObserver,
+    );
+  }
+  await waitFor(() => expect(root.getAttribute("data-layout")).toBe("narrow"));
+  expect(tree.hidden).toBe(true);
+  expect(
+    (container.querySelector(".workspace-file-resize") as HTMLElement).hidden,
+  ).toBe(true);
+
+  fireEvent.click(screen.getByRole("button", { name: "显示文件树" }));
+  expect(tree.hidden).toBe(false);
+  expect(container.querySelector(".workspace-drawer-scrim")).toBeTruthy();
+
+  fireEvent.click(await screen.findByRole("button", { name: "b.ts" }));
+  await screen.findByText("content:b.ts");
+  expect(tree.hidden).toBe(true);
+  expect(container.querySelector(".workspace-drawer-scrim")).toBeNull();
+  vi.unstubAllGlobals();
+});
