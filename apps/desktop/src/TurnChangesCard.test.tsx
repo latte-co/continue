@@ -680,3 +680,56 @@ it("updates the original turn change card in place when undo arrives after an au
   expect(screen.queryByRole("button", { name: "撤销" })).toBeNull();
   expect(screen.getByText("已撤销")).toBeTruthy();
 });
+
+it("collapses all file rows via the header toggle and resets on turn scope change", () => {
+  const threeFiles: TurnChanges = {
+    ...manyChanges,
+    summary: {
+      ...manyChanges.summary,
+      entries: manyChanges.summary.entries.slice(0, 3),
+    },
+  };
+  const view = render(<TurnChangesCard {...props} changes={threeFiles} />);
+  const card = screen.getByRole("region", { name: "本轮文件变更" });
+  expect(document.querySelectorAll(".turn-changes-file")).toHaveLength(3);
+  expect(card.classList.contains("collapsed")).toBe(false);
+
+  const toggle = screen.getByRole("button", { name: "全部折叠" });
+  expect(toggle.getAttribute("aria-expanded")).toBe("true");
+  fireEvent.click(toggle);
+
+  expect(document.querySelectorAll(".turn-changes-file")).toHaveLength(0);
+  expect(card.classList.contains("collapsed")).toBe(true);
+  expect(toggle.getAttribute("aria-expanded")).toBe("false");
+  expect(screen.getByRole("button", { name: "展开文件" })).toBe(toggle);
+  // Header summary and actions stay available while collapsed.
+  expect(screen.getByText("已编辑 3 个文件")).toBeTruthy();
+  expect(screen.getByRole("button", { name: "查看变更" })).toBeTruthy();
+
+  fireEvent.click(toggle);
+  expect(document.querySelectorAll(".turn-changes-file")).toHaveLength(3);
+  expect(card.classList.contains("collapsed")).toBe(false);
+
+  // Also collapses all rows and the disclosure footer on a multi-file card.
+  view.rerender(<TurnChangesCard {...props} changes={manyChanges} />);
+  fireEvent.click(screen.getByRole("button", { name: "再显示 7 个文件" }));
+  expect(document.querySelectorAll(".turn-changes-file")).toHaveLength(10);
+  fireEvent.click(screen.getByRole("button", { name: "全部折叠" }));
+  expect(document.querySelectorAll(".turn-changes-file")).toHaveLength(0);
+  expect(screen.queryByRole("button", { name: "收起文件列表" })).toBeNull();
+
+  // Re-expanding restores the previous expanded file list.
+  fireEvent.click(screen.getByRole("button", { name: "展开文件" }));
+  expect(document.querySelectorAll(".turn-changes-file")).toHaveLength(10);
+
+  // Switching to a different turn scope resets the collapsed state.
+  fireEvent.click(screen.getByRole("button", { name: "全部折叠" }));
+  expect(document.querySelectorAll(".turn-changes-file")).toHaveLength(0);
+  view.rerender(
+    <TurnChangesCard
+      {...props}
+      changes={{ ...manyChanges, request_id: "r-next" }}
+    />,
+  );
+  expect(document.querySelectorAll(".turn-changes-file")).toHaveLength(3);
+});

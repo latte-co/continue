@@ -8205,6 +8205,12 @@ button.task-info-row:not(:disabled):hover,
   border-bottom: 1px solid var(--color-border-subtle);
   background: transparent;
 }
+.turn-changes-card.collapsed > header {
+  border-bottom: 0;
+}
+.turn-changes-collapse {
+  color: var(--color-text-muted);
+}
 .turn-changes-icon {
   display: grid;
   place-items: center;
