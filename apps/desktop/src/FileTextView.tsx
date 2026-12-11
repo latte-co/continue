@@ -1,3 +1,4 @@
+import { useMemo } from "react";
 import { FileQuestion, FileWarning } from "lucide-react";
 import { CodeView } from "./CodeView";
 import { isHtmlFile, isMarkdownFile, isRichPreviewFile } from "./fileTypes";
@@ -41,34 +42,39 @@ export function FilePreviewError({
   );
 }
 
-const HTML_PREVIEW_GUARD =
-  '<base href="about:blank"><meta http-equiv="Content-Security-Policy" content="default-src \'none\'; style-src \'unsafe-inline\'; img-src data:; font-src data:; media-src data:;">';
-
-const HTML_PROLOG_RE =
-  /^(﻿?(?:\s|<!--[\s\S]*?-->)*)(<!doctype\b[^>]*>)?((?:\s|<!--[\s\S]*?-->)*)(<html\b[^>]*>)?((?:\s|<!--[\s\S]*?-->)*)(<head\b[^>]*>)?/i;
+const HTML_PREVIEW_CSP =
+  "default-src 'none'; style-src 'unsafe-inline'; img-src data:; font-src data:; media-src data:;";
 
 /**
  * Isolates sandboxed `srcdoc` HTML previews from the desktop app's origin and
- * directory: prepending `<base href="about:blank">` neutralizes relative URLs
- * (and supersedes any later `<base>` in the document), while the strict CSP
- * blocks app-origin and network fetches while allowing inline styles and
- * embedded `data:` assets.
+ * directory using the real HTML5 parser (`DOMParser`) rather than regex prolog
+ * matching: `<base href="about:blank">` and the strict CSP `<meta>` are always
+ * serialized as the first direct children of `<head>` regardless of document
+ * prolog syntax (XML declarations, quoted `>` in attributes, custom elements
+ * like `<head-banner>` / `<html-shell>`, missing `<head>`, or `<frameset>`).
  */
 export function sandboxHtmlDocument(content: string): string {
-  const match = HTML_PROLOG_RE.exec(content);
-  if (!match) {
-    return `${HTML_PREVIEW_GUARD}${content}`;
+  if (typeof DOMParser === "undefined") {
+    return `<!DOCTYPE html><html><head><base href="about:blank"><meta http-equiv="Content-Security-Policy" content="${HTML_PREVIEW_CSP}"></head><body></body></html>`;
   }
-  const [prefix, lead, doctype = "", gap1, htmlTag = "", gap2, headTag = ""] =
-    match;
-  const rest = content.slice(prefix.length);
-  if (headTag) {
-    return `${lead}${doctype}${gap1}${htmlTag}${gap2}${headTag}${HTML_PREVIEW_GUARD}${rest}`;
+  const doc = new DOMParser().parseFromString(content, "text/html");
+  for (const existingBase of Array.from(doc.querySelectorAll("base"))) {
+    existingBase.remove();
   }
-  if (htmlTag || doctype) {
-    return `${lead}${doctype}${gap1}${htmlTag}${gap2}<head>${HTML_PREVIEW_GUARD}</head>${rest}`;
+  let head = doc.head;
+  if (!head) {
+    head = doc.createElement("head");
+    doc.documentElement.prepend(head);
   }
-  return `${lead}${HTML_PREVIEW_GUARD}${rest}`;
+  const base = doc.createElement("base");
+  base.setAttribute("href", "about:blank");
+  const csp = doc.createElement("meta");
+  csp.setAttribute("http-equiv", "Content-Security-Policy");
+  csp.setAttribute("content", HTML_PREVIEW_CSP);
+  head.prepend(base, csp);
+  const doctype =
+    doc.doctype && doc.compatMode !== "BackCompat" ? "<!DOCTYPE html>" : "";
+  return `${doctype}${doc.documentElement.outerHTML}`;
 }
 
 export function HtmlPreviewFrame({
@@ -78,6 +84,7 @@ export function HtmlPreviewFrame({
   content: string;
   title?: string;
 }) {
+  const srcDoc = useMemo(() => sandboxHtmlDocument(content), [content]);
   return (
     <div className="workspace-html-preview" role="region" aria-label={title}>
       <iframe
@@ -85,7 +92,7 @@ export function HtmlPreviewFrame({
         title={title}
         sandbox=""
         referrerPolicy="no-referrer"
-        srcDoc={sandboxHtmlDocument(content)}
+        srcDoc={srcDoc}
       />
     </div>
   );

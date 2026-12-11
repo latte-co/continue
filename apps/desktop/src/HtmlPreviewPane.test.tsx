@@ -145,22 +145,74 @@ describe("HtmlPreviewPane", () => {
     ).toBeNull();
   });
 
-  it("injects base about:blank and strict CSP ahead of document head and base tags", () => {
-    const withHead =
-      '<!doctype html><html><head><base href="/"><img src="./chart.png"></head><body>ok</body></html>';
-    const guarded = sandboxHtmlDocument(withHead);
-    expect(guarded.startsWith("<!doctype html><html><head>")).toBe(true);
-    expect(guarded.indexOf('<base href="about:blank">')).toBeLessThan(
-      guarded.indexOf('<base href="/">'),
-    );
-    expect(guarded).toContain(
-      "default-src 'none'; style-src 'unsafe-inline'; img-src data:; font-src data:; media-src data:;",
-    );
+  it("always serializes base about:blank and strict CSP as the first direct children of head across arbitrary HTML headers", () => {
+    const cases = [
+      {
+        name: "standard doctype with author base",
+        html: '<!doctype html><html><head><base href="/" target="_top"><style>body > p { color: red; }</style></head><body><p>ok</p><img src="./chart.png"></body></html>',
+        expectStandardsMode: true,
+      },
+      {
+        name: "quoted > inside html and head attributes",
+        html: '<!doctype html><html data-expr="a>b"><head data-note="x>y"><link rel="stylesheet" href="app.css"></head><body><p>ok</p></body></html>',
+        expectStandardsMode: true,
+      },
+      {
+        name: "XML declaration before doctype",
+        html: '<?xml version="1.0" encoding="UTF-8"?>\n<!DOCTYPE html><html><head><link rel="stylesheet" href="app.css"></head><body><p>ok</p></body></html>',
+        expectStandardsMode: true,
+      },
+      {
+        name: "custom hyphenated elements matching head/html prefixes",
+        html: '<head-banner>Title</head-banner><html-shell><p>ok</p><img src="./chart.png"></html-shell>',
+        expectStandardsMode: false,
+      },
+      {
+        name: "html without head tag starting with metadata elements",
+        html: '<!doctype html><html><base href="/"><title>Report</title><style>p { margin: 0; }</style><p>ok</p></html>',
+        expectStandardsMode: true,
+      },
+      {
+        name: "comment containing fake head tag and bare fragment",
+        html: '<!-- <head> --><img src="./chart.png"><p>ok</p>',
+        expectStandardsMode: false,
+      },
+      {
+        name: "frameset document without body",
+        html: '<!doctype html><html><frameset><frame src="./frame.html"></frameset></html>',
+        expectStandardsMode: true,
+      },
+      {
+        name: "leading text before html tag",
+        html: 'hello<html><head><link rel="stylesheet" href="app.css"></head><body><p>ok</p></body></html>',
+        expectStandardsMode: false,
+      },
+    ];
 
-    const commented = '<!-- <head> --><img src="./chart.png">';
-    const guardedComment = sandboxHtmlDocument(commented);
-    expect(guardedComment).toBe(
-      `<!-- <head> --><base href="about:blank"><meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; img-src data:; font-src data:; media-src data:;"><img src="./chart.png">`,
-    );
+    for (const entry of cases) {
+      const guarded = sandboxHtmlDocument(entry.html);
+      const reparsed = new DOMParser().parseFromString(guarded, "text/html");
+      expect(reparsed.head, entry.name).not.toBeNull();
+      const first = reparsed.head.children[0];
+      const second = reparsed.head.children[1];
+      expect(first?.tagName, entry.name).toBe("BASE");
+      expect(first?.getAttribute("href"), entry.name).toBe("about:blank");
+      expect(reparsed.querySelectorAll("base"), entry.name).toHaveLength(1);
+      expect(second?.tagName, entry.name).toBe("META");
+      expect(second?.parentElement, entry.name).toBe(reparsed.head);
+      expect(second?.getAttribute("http-equiv"), entry.name).toBe(
+        "Content-Security-Policy",
+      );
+      expect(second?.getAttribute("content"), entry.name).toBe(
+        "default-src 'none'; style-src 'unsafe-inline'; img-src data:; font-src data:; media-src data:;",
+      );
+      if (entry.expectStandardsMode) {
+        expect(guarded.startsWith("<!DOCTYPE html>"), entry.name).toBe(true);
+      }
+    }
+
+    // Inline CSS child combinators inside <style> must stay unescaped.
+    const guardedStyle = sandboxHtmlDocument(cases[0].html);
+    expect(guardedStyle).toContain("body > p { color: red; }");
   });
 });
