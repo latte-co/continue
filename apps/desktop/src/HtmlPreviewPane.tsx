@@ -1,13 +1,27 @@
 import { useEffect, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
-import { Code2, ExternalLink, Eye, RefreshCw, WrapText } from "lucide-react";
+import {
+  Code2,
+  ExternalLink,
+  Eye,
+  FileText,
+  RefreshCw,
+  WrapText,
+} from "lucide-react";
 import { message, request } from "./api";
 import { useAppClose } from "./appLifecycle";
 import { FilePreviewError, FileTextView } from "./FileTextView";
 import type { Project } from "./protocol";
 import { useStatusIssues } from "./statusNotices";
 import { readStorageItem } from "./storageMigration";
-import { Badge, IconButton, StateBlock, Subbar } from "./ui";
+import {
+  Badge,
+  EmptyState,
+  IconButton,
+  PaneEmpty,
+  StateBlock,
+  Subbar,
+} from "./ui";
 import type { WorkspaceTab } from "./workspaceState";
 
 type HtmlPreviewTab = Extract<WorkspaceTab, { kind: "htmlPreview" }>;
@@ -198,7 +212,12 @@ export function HtmlPreviewPane({
       <div className="workspace-files-body">
         <div className="workspace-file-content">
           {tab.source === "project" && !project ? (
-            <div className="workspace-empty">选择项目后查看此 HTML 文件。</div>
+            <PaneEmpty>
+              <EmptyState
+                icon={<FileText size={20} />}
+                title="选择项目后查看此 HTML 文件。"
+              />
+            </PaneEmpty>
           ) : loading ? (
             <StateBlock kind="loading">正在读取…</StateBlock>
           ) : error ? (

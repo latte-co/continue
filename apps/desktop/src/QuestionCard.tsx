@@ -1,7 +1,7 @@
 import { useRef, useState } from "react";
-import { Check, ChevronRight, MessageCircleQuestion } from "lucide-react";
+import { ChevronRight, MessageCircleQuestion } from "lucide-react";
 import type { Event, QuestionAnswer } from "./protocol";
-import { Badge, Button, TextArea } from "./ui";
+import { Badge, Button, ChoiceIndicator, TextArea } from "./ui";
 
 type QuestionRequest = Extract<Event["event"], { kind: "question" }>;
 type Draft = { selected: number[]; custom: boolean; text: string };
@@ -161,12 +161,11 @@ export function QuestionCard({
                           )
                         }
                       />
-                      <span
-                        className={`question-choice-control${question.multi_select ? "" : " is-radio"}`}
-                        aria-hidden="true"
-                      >
-                        {checked && <Check size={11} strokeWidth={2.75} />}
-                      </span>
+                      <ChoiceIndicator
+                        checked={checked}
+                        shape={question.multi_select ? "square" : "circle"}
+                        className="question-choice-control"
+                      />
                       <span className="question-choice-copy">
                         <strong>{option.label}</strong>
                         {option.description && (
@@ -197,12 +196,11 @@ export function QuestionCard({
                         if (willEnable) focusCustomInput(question.id);
                       }}
                     />
-                    <span
-                      className={`question-choice-control${question.multi_select ? "" : " is-radio"}`}
-                      aria-hidden="true"
-                    >
-                      {current.custom && <Check size={11} strokeWidth={2.75} />}
-                    </span>
+                    <ChoiceIndicator
+                      checked={current.custom}
+                      shape={question.multi_select ? "square" : "circle"}
+                      className="question-choice-control"
+                    />
                     <span className="question-choice-copy question-choice-copy--inline">
                       <strong>其他</strong>
                       <small>填写自己的回答</small>

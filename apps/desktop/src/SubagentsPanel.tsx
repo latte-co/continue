@@ -28,10 +28,6 @@ import { subagentExecutionStatus } from "./executionStatus";
 import { useStatusIssues } from "./statusNotices";
 import { useTaskDisclosure } from "./useTaskDisclosure";
 import {
-  useWorkspaceRail,
-  WORKSPACE_SPLIT_MIN_WIDTH,
-} from "./useWorkspaceRail";
-import {
   CardList,
   EmptyState,
   FloatingPill,
@@ -39,6 +35,9 @@ import {
   NoticeBanner,
   StatusSignal,
   Subbar,
+  useWorkspaceRail,
+  WORKSPACE_SPLIT_MIN_WIDTH,
+  WorkspaceSideRail,
 } from "./ui";
 
 export const SUBAGENTS_SPLIT_MIN_WIDTH = WORKSPACE_SPLIT_MIN_WIDTH;
@@ -755,18 +754,14 @@ export function SubagentsPanel({
             )}
           </div>
         </div>
-        {isNarrow && listVisible && (
-          <div
-            className="workspace-drawer-scrim subagents-drawer-scrim"
-            aria-hidden="true"
-            onClick={() => rail.setOpen(false)}
-          />
-        )}
-        <aside
+        <WorkspaceSideRail
           id={railId}
-          className="workspace-side-rail subagents-rail"
-          aria-label="子智能体列表"
-          hidden={!listVisible}
+          label="子智能体列表"
+          className="subagents-rail"
+          scrimClassName="subagents-drawer-scrim"
+          open={listVisible}
+          narrow={isNarrow}
+          onClose={() => rail.setOpen(false)}
         >
           <SubagentsTaskList
             state={state}
@@ -784,7 +779,7 @@ export function SubagentsPanel({
               onOpen?.(task);
             }}
           />
-        </aside>
+        </WorkspaceSideRail>
       </div>
     </div>
   );

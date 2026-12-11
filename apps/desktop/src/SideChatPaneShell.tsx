@@ -1,8 +1,15 @@
 import { useId, useRef, useState, type ReactNode } from "react";
 import { History, MessageCircle, MoreHorizontal, Pencil } from "lucide-react";
 import { SideChatHistory } from "./SideChatHistory";
-import { useWorkspaceRail } from "./useWorkspaceRail";
-import { Badge, IconButton, MenuRow, Popover, Subbar } from "./ui";
+import {
+  Badge,
+  IconButton,
+  MenuRow,
+  Popover,
+  Subbar,
+  useWorkspaceRail,
+  WorkspaceSideRail,
+} from "./ui";
 
 export function SideChatPaneShell({
   hostId,
@@ -113,23 +120,16 @@ export function SideChatPaneShell({
       )}
       <div className="side-chat-body">
         <div className="side-chat-main">{children}</div>
-        {rail.isNarrow && rail.open && (
-          <div
-            className="workspace-drawer-scrim"
-            aria-hidden="true"
-            onClick={() => rail.setOpen(false)}
-          />
-        )}
         {canManage && parentId && (
-          <aside
+          <WorkspaceSideRail
             id={railId}
-            className="workspace-side-rail side-chat-history-rail"
-            aria-label="历史记录"
-            hidden={!rail.open}
+            label="历史记录"
+            title="历史记录"
+            className="side-chat-history-rail"
+            open={rail.open}
+            narrow={rail.isNarrow}
+            onClose={() => rail.setOpen(false)}
           >
-            <div className="workspace-side-rail-header">
-              <span>历史记录</span>
-            </div>
             {rail.open && (
               <SideChatHistory
                 key={JSON.stringify(["side-chat-history", hostId, parentId])}
@@ -142,7 +142,7 @@ export function SideChatPaneShell({
                 }}
               />
             )}
-          </aside>
+          </WorkspaceSideRail>
         )}
       </div>
     </div>

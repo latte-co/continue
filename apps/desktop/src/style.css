@@ -4596,7 +4596,7 @@ button.user-inline-reference:focus-visible {
     inset 0 0 0 1px
       color-mix(in srgb, var(--color-primary) 34%, var(--color-border)),
     inset 0 1px 0 rgba(255, 255, 255, 0.035);
-  padding: 14px 16px;
+  padding: 10px 12px;
   margin: 14px 0;
 }
 [data-theme="light"] .approval-card {
@@ -4632,7 +4632,7 @@ button.user-inline-reference:focus-visible {
   flex: 0 0 auto;
   display: flex;
   align-items: center;
-  gap: 8px;
+  gap: 6px;
   color: var(--color-text-secondary);
   font-size: var(--text-xs);
 }
@@ -4666,7 +4666,6 @@ button.user-inline-reference:focus-visible {
 }
 .approval-card.question-card {
   max-height: min(60dvh, 480px);
-  padding: 10px 12px;
 }
 .approval-dock[data-multi="true"]
   .approval-card:not(:has(.approval-parameters[open])) {
@@ -4695,8 +4694,10 @@ button.user-inline-reference:focus-visible {
   display: flex;
   align-items: center;
   flex-wrap: wrap;
-  gap: 12px;
-  margin-top: 12px;
+  gap: 8px 12px;
+  margin-top: 10px;
+  padding-top: 8px;
+  border-top: 1px solid var(--color-border-subtle);
 }
 .approval-actions {
   flex: 0 0 auto;
@@ -5630,8 +5631,9 @@ button.user-inline-reference:focus-visible {
   max-height: 4.8em;
   overflow-y: auto;
   overflow-wrap: anywhere;
-  margin: 8px 0 12px;
-  font-size: var(--text-body);
+  margin: 6px 0 10px;
+  font-size: var(--text-sm);
+  line-height: 1.45;
   color: var(--color-text);
   font-weight: 500;
 }
@@ -7495,69 +7497,6 @@ button.danger-soft:not(:disabled):hover {
   height: 100%;
   overflow: hidden;
 }
-/* Unified workspace right-side auxiliary rail & narrow slide-over drawer
-   shared across Changes, Subagents, Side Chat, and Files tabs. */
-.workspace-side-rail {
-  flex: 0 0 236px;
-  min-width: 0;
-  min-height: 0;
-  overflow-y: auto;
-  border-left: 1px solid var(--color-border-subtle);
-  background: var(
-    --workspace-bg,
-    color-mix(in srgb, var(--color-canvas) 78%, var(--color-shell))
-  );
-}
-.workspace-side-rail[hidden] {
-  display: none;
-}
-.workspace-side-rail-header {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  padding: 10px 12px 6px;
-  font-size: var(--text-xs);
-  font-weight: 500;
-  color: var(--color-text-muted);
-  user-select: none;
-}
-.workspace-drawer-scrim,
-.subagents-drawer-scrim {
-  position: absolute;
-  inset: 0;
-  z-index: 11;
-  background: rgba(0, 0, 0, 0.16);
-}
-[data-theme="light"] .workspace-drawer-scrim,
-[data-theme="light"] .subagents-drawer-scrim {
-  background: rgba(24, 24, 22, 0.08);
-}
-:is(
-    .subagents-workspace,
-    .git-review,
-    .workspace-files,
-    .side-chat-workspace
-  )[data-layout="narrow"]
-  .workspace-side-rail {
-  position: absolute;
-  top: 0;
-  right: 0;
-  bottom: 0;
-  width: min(268px, 84%);
-  flex: none;
-  z-index: 12;
-  border-left: 1px solid var(--color-border);
-  background: var(--color-elevated);
-  box-shadow: var(--shadow-popover);
-}
-.workspace-pane-empty {
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  justify-content: center;
-  min-height: 100%;
-  padding: var(--space-5) var(--space-4);
-}
 .subagents-rail {
   width: 236px;
   flex: 0 0 236px;
@@ -9157,36 +9096,13 @@ button.task-info-row:not(:disabled):hover,
   cursor: default;
 }
 .question-choice-control {
-  width: 16px;
-  height: 16px;
   margin-top: 1px;
-  flex-shrink: 0;
-  border-radius: var(--radius-badge);
-  background: transparent;
-  box-shadow: inset 0 0 0 1px var(--color-border-strong);
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  color: var(--color-on-action);
-  transition:
-    background var(--duration-fast) ease,
-    box-shadow var(--duration-fast) ease;
 }
-.question-choice:hover .question-choice-control {
+.question-choice:hover .question-choice-control:not([data-checked="true"]) {
   box-shadow: inset 0 0 0 1px var(--color-text-muted);
-}
-.question-choice-control.is-radio {
-  border-radius: var(--radius-pill);
 }
 .question-choice--compact .question-choice-control {
   margin-top: 0;
-}
-.question-choice-input:checked + .question-choice-control {
-  background: var(--color-action);
-  box-shadow: none;
-}
-.question-choice-input:focus-visible + .question-choice-control {
-  box-shadow: var(--focus-ring);
 }
 .question-choice-copy {
   flex: 1;
@@ -9227,11 +9143,6 @@ button.task-info-row:not(:disabled):hover,
   font-size: var(--text-sm);
   line-height: 1.45;
   resize: vertical;
-}
-.question-card .question-footer {
-  margin-top: 10px;
-  padding-top: 8px;
-  border-top: 1px solid var(--color-border-subtle);
 }
 .question-card fieldset:disabled .question-choice,
 .question-card fieldset:disabled .question-choice input {

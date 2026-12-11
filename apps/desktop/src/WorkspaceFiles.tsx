@@ -23,7 +23,6 @@ import { request, message } from "./api";
 import { ChangesView } from "./ChangesView";
 import { WorkspaceFileTree } from "./WorkspaceFileTree";
 import { useFileTreeWidth } from "./useFileTreeWidth";
-import { useWorkspaceRail } from "./useWorkspaceRail";
 import { useStatusIssues } from "./statusNotices";
 import {
   Badge,
@@ -32,6 +31,8 @@ import {
   SplitHandle,
   StateBlock,
   Subbar,
+  useWorkspaceRail,
+  WorkspaceSideRail,
 } from "./ui";
 import { readStorageItem } from "./storageMigration";
 
@@ -433,13 +434,6 @@ export function WorkspaceFiles({
             />
           )}
         </div>
-        {treeRail.isNarrow && treeOpen && (
-          <div
-            className="workspace-drawer-scrim"
-            aria-hidden="true"
-            onClick={() => treeRail.setOpen(false)}
-          />
-        )}
         <SplitHandle
           label="调整文件目录宽度"
           className="resize-handle workspace-file-resize"
@@ -451,12 +445,15 @@ export function WorkspaceFiles({
           onPointerDown={treeWidth.onPointerDown}
           onKeyDown={treeWidth.onKeyDown}
         />
-        <nav
+        <WorkspaceSideRail
+          as="nav"
           id={treeId}
-          className="workspace-side-rail workspace-file-tree"
-          aria-label="项目文件树"
-          hidden={!treeOpen}
-          style={treeRail.isNarrow ? undefined : { flexBasis: treeWidth.width }}
+          label="项目文件树"
+          className="workspace-file-tree"
+          open={treeOpen}
+          narrow={treeRail.isNarrow}
+          onClose={() => treeRail.setOpen(false)}
+          style={{ flexBasis: treeWidth.width }}
         >
           <WorkspaceFileTree
             key={`${hostId}:${project.id}:${project.path}:${reference?.path ?? ""}`}
@@ -487,7 +484,7 @@ export function WorkspaceFiles({
               hostId === "local" ? openInSystemBrowser : undefined
             }
           />
-        </nav>
+        </WorkspaceSideRail>
       </div>
     </div>
   );

@@ -23,15 +23,17 @@ import { ReviewDiff } from "./ReviewDiff";
 import { ReviewImageDiff } from "./ReviewImageDiff";
 import type { ChangeImageLoader } from "./changeImageLoader";
 import { useStatusIssues } from "./statusNotices";
-import { useWorkspaceRail } from "./useWorkspaceRail";
 import { WorkingStatus } from "./WorkingStatus";
 import {
   Badge,
   DiffStat,
   EmptyState,
   IconButton,
+  PaneEmpty,
   SearchInput,
   Subbar,
+  useWorkspaceRail,
+  WorkspaceSideRail,
 } from "./ui";
 
 type DiffContent = { text: string; truncated: boolean };
@@ -599,23 +601,23 @@ export function ReviewWorkspace({
           }}
         >
           {loading ? (
-            <div className="workspace-pane-empty" role="status">
+            <PaneEmpty role="status">
               <WorkingStatus label="正在读取变更…" animated />
-            </div>
+            </PaneEmpty>
           ) : unavailable ? (
-            <div className="workspace-pane-empty">
+            <PaneEmpty>
               <EmptyState
                 icon={<GitCompareArrows size={20} />}
                 title={unavailable}
               />
-            </div>
+            </PaneEmpty>
           ) : !files.length ? (
-            <div className="workspace-pane-empty">
+            <PaneEmpty>
               <EmptyState
                 icon={<GitCompareArrows size={20} />}
                 title={emptyLabel}
               />
-            </div>
+            </PaneEmpty>
           ) : (
             files.map((file, index) => (
               <ReviewFileSection
@@ -639,44 +641,39 @@ export function ReviewWorkspace({
             ))
           )}
         </div>
-        {filesRail.isNarrow && filesVisible && (
-          <div
-            className="workspace-drawer-scrim"
-            aria-hidden="true"
-            onClick={() => filesRail.setOpen(false)}
-          />
-        )}
-        {filesVisible && (
-          <aside
-            id={filesRailId}
-            className="workspace-side-rail git-review-files"
-            aria-label="变更文件"
-          >
-            <div style={{ padding: "8px 8px 4px" }}>
-              <SearchInput
-                size="sm"
-                aria-label="筛选文件"
-                placeholder="筛选文件…"
-                value={filter}
-                onChange={(event) => {
-                  setFilter(event.target.value);
-                  setClosed(new Set());
-                }}
-              />
-            </div>
-            <div className="git-review-file-count">
-              {filtered.length} / {files.length} 个文件
-            </div>
-            <nav className="git-review-file-list" aria-label="变更目录">
-              {renderTree(tree)}
-              {!loading && !filtered.length && (
-                <p className="panel-notice">
-                  {files.length ? "没有匹配的文件" : "没有变更文件"}
-                </p>
-              )}
-            </nav>
-          </aside>
-        )}
+        <WorkspaceSideRail
+          id={filesRailId}
+          label="变更文件"
+          className="git-review-files"
+          open={filesVisible}
+          narrow={filesRail.isNarrow}
+          unmountWhenClosed
+          onClose={() => filesRail.setOpen(false)}
+        >
+          <div style={{ padding: "8px 8px 4px" }}>
+            <SearchInput
+              size="sm"
+              aria-label="筛选文件"
+              placeholder="筛选文件…"
+              value={filter}
+              onChange={(event) => {
+                setFilter(event.target.value);
+                setClosed(new Set());
+              }}
+            />
+          </div>
+          <div className="git-review-file-count">
+            {filtered.length} / {files.length} 个文件
+          </div>
+          <nav className="git-review-file-list" aria-label="变更目录">
+            {renderTree(tree)}
+            {!loading && !filtered.length && (
+              <p className="panel-notice">
+                {files.length ? "没有匹配的文件" : "没有变更文件"}
+              </p>
+            )}
+          </nav>
+        </WorkspaceSideRail>
       </div>
       <p className="git-review-boundary" title={boundary}>
         {boundary}

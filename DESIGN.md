@@ -31,6 +31,10 @@ import {
   Topbar,
   Subbar,
   SplitHandle,
+  WorkspaceSideRail,
+  PaneEmpty,
+  useWorkspaceRail,
+  WORKSPACE_SPLIT_MIN_WIDTH,
   // 2. Page, Section & Toolbar Layout
   PageContainer,
   PageHeader,
@@ -51,6 +55,7 @@ import {
   Checkbox,
   Slider,
   ColorField,
+  ChoiceIndicator,
   ChoiceGroup,
   // 5. Surfaces, Grouped Lists & Disclosures
   Card,
@@ -87,10 +92,11 @@ import {
 | Module | Primitives | Responsibility & When to Use |
 | --- | --- | --- |
 | `ui/Stage.tsx` | `StageIsland`, `Topbar`, `Subbar`, `SplitHandle` | Right-hand `12px` single stage island (`6px` inset, `overflow: clip; isolation: isolate`), `38px` island topbars (`44px - 6px` aligned with window drag bar), `38px` secondary toolbars, and `1px` orthogonal pane splits. |
+| `ui/WorkspaceRail.tsx` | `WorkspaceSideRail`, `PaneEmpty`, `useWorkspaceRail`, `WORKSPACE_SPLIT_MIN_WIDTH` | Responsive workspace right-hand rail (`236px` docked at `>= 560px`, `min(268px, 84%)` slide-over drawer over scrim at `< 560px` with `Escape` and item-selection dismissal) plus centered `PaneEmpty` zero-data/status wrapper shared across Changes, Subagents, Side Chat, Files, and HTML Preview panes. |
 | `ui/Layout.tsx` | `PageContainer`, `PageHeader`, `Section`, `SectionHeader`, `FilterBar` | Centered page rhythm (`680px` standard / `960px` wide), page title + description + primary CTA, grouped section headers (`icon + title + host + count`), and height-locked horizontal search/filter bars (provides `ControlSizeContext` `"md"`). |
 | `ui/Button.tsx` | `Button`, `IconButton` | All action triggers (`primary`, `elevated`, `subtle`, `ghost`, `danger` across `lg:36`, `md:32`, `sm:28`, `xs:24`), with `busy` spinner, `leading`/`trailing` icons, `active` elevation, and `fullWidth` support. |
 | `ui/Select.tsx` | `Select` | Application-owned dark/light-aware combobox (`size="lg" \| "md" \| "sm"`, `variant="well" \| "ghost"`, `leading` icon, `searchable`, `menuTitle`, `align="start" \| "end"`, full keyboard + IME safety). Re-exported by `src/Select.tsx`. |
-| `ui/Form.tsx` | `Field`, `TextInput`, `InputGroup`, `TextArea`, `SearchInput`, `Switch`, `Checkbox`, `Slider`, `ColorField`, `ChoiceGroup` | Size-locked inputs (`lg:36`, `md:32`, `sm:28`), input + trailing button groups, monospace ENV/code textareas, clearable search inputs, accessible `role="switch"` toggles, optical `Checkbox`, tabular range sliders, `#RRGGBB` color fields, and `role="radiogroup"` choice pills/cards. |
+| `ui/Form.tsx` | `Field`, `TextInput`, `InputGroup`, `TextArea`, `SearchInput`, `Switch`, `Checkbox`, `Slider`, `ColorField`, `ChoiceIndicator`, `ChoiceGroup` | Size-locked inputs (`lg:36`, `md:32`, `sm:28`), input + trailing button groups, monospace ENV/code textareas, clearable search inputs, accessible `role="switch"` toggles, symmetric `16px` checkmark `Checkbox` / `ChoiceIndicator` (circle or rounded square), tabular range sliders, `#RRGGBB` color fields, and `role="radiogroup"` choice pills (`layout="inline"`) or unified hairline-divided matte option lists (`layout="stack"`). |
 | `ui/Surface.tsx` | `Card`, `CardHeader`, `CardFooter`, `CardList`, `Disclosure`, `Well`, `FloatingPill` | `10px` optical cards, dirty-state save footers, `1px` hairline-divided grouped record lists (`CardList`), `<details>` accordions (`Disclosure`), recessed `8px` slots (`Well`), and `28px` elevated floating pills (`FloatingPill`). |
 | `ui/ListRow.tsx` | `ItemRow`, `SettingRow`, `NavRow` | Compact `48–54px` structured record rows (`ItemRow` for Agents, Archived Chats, SSH hosts, Providers), two-column preference rows (`SettingRow`, provides `ControlSizeContext` `"md"`), and matte borderless 2-axis sidebar/nav rows (`NavRow`). |
 | `ui/Segmented.tsx` | `Segmented` | Mode switchers (`Unified / Split`, `源码 / 预览`) with `10px` recessed track and `8px` elevated active thumb (`default:28px` or `md:32px`). |
@@ -199,10 +205,17 @@ the subpixel:
       flat borderless neutral fill (`background: var(--color-selected)`,
       `border-color: transparent`, `color: var(--color-text)`, `box-shadow: none`,
       never brand-blue icon tint) whenever toggled on or holding an open popover/menu.
-      Across workspace `Subbar`s (`子智能体` `List`, `文件` `Folders`, `变更` `PanelRight`,
-      `浏览器` `MoreHorizontal`), transient actions (`刷新`) precede stateful view toggles
-      (`源码/预览`, `自动换行`, `并排差异`) and the right-rail/menu toggle anchors in the
-      far-right `8px` slot directly aligned beneath the workspace header's `PanelRight`.
+      Across workspace `Subbar`s (`min-height: 38px`, `size="sm"` controls:
+      `变更` `ListTree`, `子智能体` `List`, `侧边聊天` `History`, `文件` `Folders`,
+      `浏览器` `MoreHorizontal`), actions follow the canonical left-to-right order
+      `[Refresh / Primary] → [View toggles (源码/预览, 自动换行, 并排差异)] → [More …] → [Right-rail toggle]`,
+      anchoring the right-rail/menu toggle in the far-right `8px` slot directly
+      aligned beneath the workspace header's global `PanelRight`. Below
+      `WORKSPACE_SPLIT_MIN_WIDTH` (`560px`), every `WorkspaceSideRail` transitions
+      from a `236px` docked rail (`--workspace-bg`, `1px` `--color-border-subtle`
+      left border) to a `min(268px, 84%)` elevated slide-over drawer over a
+      `.ui-workspace-drawer-scrim` backdrop that auto-closes on `Escape`, scrim
+      click, or item selection.
     - `danger` & `intent="danger"`: Calibrated crimson keycap (`--color-danger-surface`,
       `--color-danger-border`, `--color-danger-text`) for destructive confirmations
       (`确认移除`, `确认删除`, `卸载`). Row-level delete icons use `variant="ghost"
@@ -291,15 +304,18 @@ the subpixel:
     ink instead of vivid accent saturation) over `--color-code-inline-bg`, while
     clickable workspace file references and links (`.inline-ref-button`,
     `.inline-code-ref .inline-ref-link`, `.markdown a`, `.markdown-file-link`)
-    render borderless with no resting pill box and a softened muted-accent link
-    tint (`color-mix(in srgb, var(--color-brand-text) 58%, var(--color-text-secondary))`),
+    render borderless with no resting pill box, preserve `1em` font-size parity
+    (avoiding nested `em` shrinkage inside `<code>` or prose), and use a softened
+    muted-accent link tint
+    (`color-mix(in srgb, var(--color-brand-text) 58%, var(--color-text-secondary))`),
     revealing `--color-hover` and an underline on hover/focus.
   - **Framed `10px` Grid-Hairline Scroll Container**: Wrap Markdown `<table>`
     inside `.markdown-table-wrap` (`border-radius: var(--radius-card); border: 1px solid
     var(--color-border); overflow-x: auto`) while preserving native `display: table;
     width: 100%` layout, top-aligned cells (`vertical-align: top`), clean horizontal
     row and vertical column hairlines (`th + th, td + td`), distinct `12px` `thead`
-    fill, restrained neutral cell inline code, and subtle even-row / hover tracking.
+    fill, restrained neutral cell inline code, and a uniform `--table-bg` body row
+    surface (no alternating zebra striping) with subtle hover tracking.
   - **Adaptive CJK Column Floors**: Compute content-aware `minWidth` floors per
     `<th>`/`<td>` (`6.5rem–14.5rem` for CJK/prose columns while leaving tiny `#` /
     status columns unconstrained) so CJK category columns never collapse into
@@ -367,6 +383,28 @@ To keep every page visually calm, dense, and cohesive:
    Tuck secondary setup guides (`准备远程设备`), diagnostics (`服务与实例诊断`), and
    manual overrides (`手动输入路径`, `操作参数`) inside `<Disclosure>` rather than
    permanently expanding multi-paragraph instructions inline.
+5. **Compact Dock Cards & Unified Hairline Choice Lists (`ApprovalCard`, `QuestionCard`, `ChoiceGroup`, `ChoiceIndicator`)**:
+   - Pending approvals and interactive questions pinned above the composer share a
+     compact `10px 12px` card rhythm, a `14px` header icon (`gap: 6px`), a `1px`
+     `--color-border-subtle` hairline footer (`margin-top: 10px; padding-top: 8px`),
+     and `size="sm"` (`28px`) decision buttons (`拒绝 / 允许一次`, `跳过 / 提交回答`).
+   - Stacked option lists (`ChoiceGroup layout="stack"`, `QuestionCard` options)
+     group all choices inside **one** `--color-well` + `--shadow-well` container
+     (`border-radius: var(--radius-control); overflow: hidden`) separated by `1px`
+     `--color-border-subtle` hairlines (`7px 10px` row padding, flat
+     `--color-row-selected` checked fill) rather than separate per-option bordered
+     boxes. Custom `其他` entries stay single-line when unselected and reveal an
+     inline nested, auto-focused `<TextArea>` inside the checked row.
+   - Single-select and multi-select indicators share `ChoiceIndicator` (`16px × 16px`
+     flex-centered container: `transparent` + `inset 0 0 0 1px var(--color-border-strong)`
+     at rest, brightening to `--color-text-muted` on row hover, and solid
+     `--color-action` with a centered `11px` `<Check strokeWidth={2.75} />` when
+     selected — circular `--radius-pill` for radio/single-select, rounded square
+     `--radius-badge` for checkbox/multi-select, never subpixel CSS inset dots).
+6. **Resting-Clean Inline Annotations**:
+   Annotated assistant prose uses a restrained underline highlight and compact
+   non-occluding hairline index badge at rest, opening an elevated detail popover
+   on click/hover so mid-line markers never obscure adjacent glyphs or line flow.
 
 ---
 
