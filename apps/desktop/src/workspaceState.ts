@@ -51,6 +51,16 @@ export type WorkspaceTab = {
   | { id: string; kind: "browser"; url: string; title: string }
   | {
       id: string;
+      kind: "canvas";
+      title: string;
+      explicitTitle?: boolean;
+      focusArtboardId?: string;
+      source:
+        | { type: "file"; path: string }
+        | { type: "inline"; format: "html" | "canvas"; code: string };
+    }
+  | {
+      id: string;
       kind: "terminal";
       terminal: TerminalInfo;
       sessionId?: string;
@@ -182,15 +192,47 @@ export function workspaceCacheSizeForTests(): number {
   return cache.size;
 }
 
+function normalizeCanvasPath(path: string): string {
+  return path
+    .trim()
+    .replace(/\\/g, "/")
+    .replace(/\/{2,}/g, "/")
+    .replace(/^\.\//, "")
+    .replace(/^\/+/, "");
+}
+
 function serializeWorkspace(state: WorkspaceState) {
+  const persistedTabs = state.tabs.flatMap<WorkspaceTab>((tab) => {
+    if (tab.kind === "canvas") {
+      if (tab.source.type === "inline") {
+        // Inline HTML snippets can be large; keep file-backed canvas tabs durable.
+        return [];
+      }
+      if (tab.focusArtboardId !== undefined) {
+        const { focusArtboardId: _, ...persistedCanvas } = tab;
+        return [persistedCanvas];
+      }
+      return [tab];
+    }
+    if (tab.kind !== "files" || tab.markdownPreviewRequest === undefined)
+      return [tab];
+    const { markdownPreviewRequest: _, ...persisted } = tab;
+    return [persisted];
+  });
+  const current = persistedTabs.some((tab) => tab.id === state.current)
+    ? state.current
+    : (persistedTabs.at(-1)?.id ?? "");
+  const droppedAllTabs = state.tabs.length > 0 && persistedTabs.length === 0;
+  const visible = droppedAllTabs
+    ? state.expanded
+      ? state.visible
+      : false
+    : state.visible;
   return JSON.stringify({
     ...state,
-    tabs: state.tabs.map((tab) => {
-      if (tab.kind !== "files" || tab.markdownPreviewRequest === undefined)
-        return tab;
-      const { markdownPreviewRequest: _, ...persisted } = tab;
-      return persisted;
-    }),
+    tabs: persistedTabs,
+    current,
+    visible,
   });
 }
 export function workspaceKey(conversation: string) {
@@ -285,24 +327,39 @@ export function readWorkspace(key: string): WorkspaceState {
                       typeof tab.title === "string" &&
                       typeof tab.url === "string" &&
                       (tab.url === "" || webLink(tab.url) !== null)
-                    : tab.kind === "turnChanges"
-                      ? typeof tab.requestId === "string" &&
-                        !!tab.requestId &&
-                        tab.requestId.length <= 256 &&
-                        typeof tab.sessionId === "string" &&
-                        !!tab.sessionId &&
-                        typeof tab.title === "string" &&
-                        (tab.file === undefined || typeof tab.file === "string")
-                      : tab.kind === "subagent"
-                        ? typeof tab.taskId === "string" &&
-                          !!tab.taskId &&
-                          typeof tab.title === "string"
-                        : tab.kind === "terminal" &&
-                          tab.terminal?.id === tab.id &&
-                          typeof tab.terminal.project_id === "string" &&
-                          typeof tab.terminal.title === "string" &&
-                          (tab.sessionId === undefined ||
-                            typeof tab.sessionId === "string");
+                    : tab.kind === "canvas"
+                      ? typeof tab.title === "string" &&
+                        !!tab.source &&
+                        typeof tab.source === "object" &&
+                        ((tab.source.type === "file" &&
+                          typeof tab.source.path === "string" &&
+                          !!tab.source.path &&
+                          tab.source.path.length <= 512 &&
+                          !tab.source.path.includes("..")) ||
+                          (tab.source.type === "inline" &&
+                            (tab.source.format === "html" ||
+                              tab.source.format === "canvas") &&
+                            typeof tab.source.code === "string" &&
+                            tab.source.code.length <= 512 * 1024))
+                      : tab.kind === "turnChanges"
+                        ? typeof tab.requestId === "string" &&
+                          !!tab.requestId &&
+                          tab.requestId.length <= 256 &&
+                          typeof tab.sessionId === "string" &&
+                          !!tab.sessionId &&
+                          typeof tab.title === "string" &&
+                          (tab.file === undefined ||
+                            typeof tab.file === "string")
+                        : tab.kind === "subagent"
+                          ? typeof tab.taskId === "string" &&
+                            !!tab.taskId &&
+                            typeof tab.title === "string"
+                          : tab.kind === "terminal" &&
+                            tab.terminal?.id === tab.id &&
+                            typeof tab.terminal.project_id === "string" &&
+                            typeof tab.terminal.title === "string" &&
+                            (tab.sessionId === undefined ||
+                              typeof tab.sessionId === "string");
         if (valid) ids.add(tab.id);
         return valid;
       });
@@ -808,6 +865,107 @@ export function openBrowser(workspaceId: string, value = "", newTab = false) {
   });
 }
 
+export function openDesignCanvas(
+  workspaceId: string,
+  options: {
+    title: string;
+    explicitTitle?: boolean;
+    focusArtboardId?: string;
+    source:
+      | { type: "file"; path: string }
+      | { type: "inline"; format: "html" | "canvas"; code: string };
+    hostId?: string;
+    hostName?: string;
+    project?: Project;
+  },
+) {
+  const normalizedSource =
+    options.source.type === "file"
+      ? {
+          type: "file" as const,
+          path: normalizeCanvasPath(options.source.path),
+        }
+      : options.source;
+  const filePath =
+    normalizedSource.type === "file" ? normalizedSource.path : null;
+  updateWorkspace(workspaceId, (state) => {
+    const existing =
+      filePath !== null
+        ? state.tabs.find(
+            (tab) =>
+              tab.kind === "canvas" &&
+              tab.source.type === "file" &&
+              normalizeCanvasPath(tab.source.path) === filePath &&
+              (tab.hostId ?? options.hostId) === options.hostId &&
+              (tab.project?.id ?? options.project?.id) === options.project?.id,
+          )
+        : undefined;
+    if (
+      !existing &&
+      state.tabs.filter((tab) => tab.kind === "canvas").length >= 16
+    ) {
+      throw new Error("最多打开 16 个设计画布标签");
+    }
+    const id = existing?.id ?? `canvas:${crypto.randomUUID()}`;
+    return {
+      tabs: existing
+        ? state.tabs.map((tab) =>
+            tab.id === id && tab.kind === "canvas"
+              ? {
+                  ...tab,
+                  source: normalizedSource,
+                  ...(options.focusArtboardId
+                    ? { focusArtboardId: options.focusArtboardId }
+                    : {}),
+                  ...(options.hostId ? { hostId: options.hostId } : {}),
+                  ...(options.hostName ? { hostName: options.hostName } : {}),
+                  ...(options.project ? { project: options.project } : {}),
+                }
+              : tab,
+          )
+        : [
+            ...state.tabs,
+            {
+              id,
+              kind: "canvas",
+              title: options.title,
+              ...(options.explicitTitle ? { explicitTitle: true } : {}),
+              ...(options.focusArtboardId
+                ? { focusArtboardId: options.focusArtboardId }
+                : {}),
+              source: normalizedSource,
+              ...(options.hostId ? { hostId: options.hostId } : {}),
+              ...(options.hostName ? { hostName: options.hostName } : {}),
+              ...(options.project ? { project: options.project } : {}),
+            },
+          ],
+      current: id,
+      visible: true,
+      conversationActive: false,
+    };
+  });
+}
+
+export function setDesignCanvasTitle(
+  workspaceId: string,
+  tabId: string,
+  title: string,
+) {
+  const clean = title.trim().slice(0, 120);
+  if (!clean) return;
+  const existing = readWorkspace(workspaceId).tabs.find(
+    (tab) => tab.kind === "canvas" && tab.id === tabId,
+  );
+  if (existing?.kind !== "canvas" || existing.title === clean) return;
+  updateWorkspace(workspaceId, (state) => ({
+    tabs: state.tabs.map((tab) =>
+      tab.kind === "canvas" && tab.id === tabId
+        ? { ...tab, title: clean }
+        : tab,
+    ),
+  }));
+}
+
 export function openTaskInfo(workspaceId: string) {
   updateWorkspace(workspaceId, (state) => ({
     tabs: state.tabs.some((tab) => tab.id === "taskInfo")
@@ -932,6 +1090,10 @@ export function syncProjectInWorkspaces(
       }
       if (tabPathChanged) {
         if (nextTab.kind === "artifact" && !nextTab.path.startsWith("/")) {
+          keyChanged = true;
+          return [];
+        }
+        if (nextTab.kind === "canvas" && nextTab.source.type === "file") {
           keyChanged = true;
           return [];
         }

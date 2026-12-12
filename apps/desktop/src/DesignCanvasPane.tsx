@@ -1,0 +1,2090 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import {
+  AlertTriangle,
+  ArrowUp,
+  BookOpen,
+  Eye,
+  FileCode2,
+  Hand,
+  LoaderCircle,
+  MessageSquarePlus,
+  MousePointerClick,
+  RotateCcw,
+  RotateCw,
+  Send,
+  SlidersHorizontal,
+  Trash2,
+  X,
+  ZoomIn,
+  ZoomOut,
+} from "lucide-react";
+import { message, request } from "./api";
+import { APPEARANCE_EVENT } from "./appearance";
+import { CodeView } from "./CodeView";
+import {
+  DESIGN_DOC_CANDIDATES,
+  discoverProjectDesignDoc,
+  formatCanvasTaskPrompt,
+  type CanvasSpatialAnnotation,
+  type CanvasTokenOverride,
+  type DesignSystemDocSummary,
+} from "./designSystemDoc";
+import { loadSource } from "./sourceLoader";
+import {
+  buildSandboxedPrototypeDocument,
+  CANVAS_CHANNEL,
+  CANVAS_PROTOCOL_VERSION,
+  classifyTokenValue,
+  extractCssCustomProperties,
+  extractHtmlTitle,
+  formatDesignTitleFromPath,
+  isDesignCanvasFile,
+  MAX_FILE_PROTOTYPE_BYTES,
+  normalizeHexColor,
+  parseDesignCanvasManifest,
+  parseSandboxMessage,
+  readHostThemeSnapshot,
+  resolveManifestRelativePath,
+  splitHtmlArtboards,
+  type ArtboardSpec,
+  type HostOutboundPayload,
+  type InspectedElementInfo,
+} from "./prototypeSandbox";
+import { createSandboxBlobUrl } from "./PrototypePreview";
+import type { Event, Project } from "./protocol";
+import { latestTurnChanges } from "./transcript";
+import type { WorkspaceTab } from "./workspaceState";
+import {
+  Badge,
+  Button,
+  ColorField,
+  EmptyState,
+  IconButton,
+  NoticeBanner,
+  Segmented,
+  Slider,
+  StateBlock,
+  TextInput,
+} from "./ui";
+
+export type CanvasTab = Extract<WorkspaceTab, { kind: "canvas" }>;
+export type CanvasMode = "interact" | "annotate" | "pan";
+
+interface ResolvedArtboard extends ArtboardSpec {
+  resolvedHtml: string;
+  error?: string;
+}
+
+interface PendingAnnotationDraft {
+  artboardId: string;
+  artboardTitle: string;
+  x: number;
+  y: number;
+  element: InspectedElementInfo | null;
+}
+
+const MIN_SCALE = 0.25;
+const MAX_SCALE = 3;
+
+function clamp(value: number, min: number, max: number): number {
+  return Math.min(max, Math.max(min, value));
+}
+
+function parseLengthPx(value: string): { num: number; unit: string } | null {
+  const m = value.trim().match(/^(-?\d+(?:\.\d+)?)(px|rem|em|%)$/);
+  if (!m) return null;
+  const num = Number(m[1]);
+  return Number.isFinite(num) ? { num, unit: m[2] } : null;
+}
+
+function normalizeProjectPath(path: string): string {
+  return path
+    .trim()
+    .replace(/\\/g, "/")
+    .replace(/^\.\//, "")
+    .replace(/^\/+/, "");
+}
+
+/** Collect project-relative paths edited during recent tool calls or latest TurnChanges. */
+function collectTouchedPaths(
+  events: readonly Event[] | undefined,
+): Set<string> {
+  const paths = new Set<string>();
+  if (!events?.length) return paths;
+  const latest = latestTurnChanges(events as Event[]);
+  if (latest) {
+    for (const entry of latest.summary.entries) {
+      if (entry.path) paths.add(normalizeProjectPath(entry.path));
+    }
+  }
+  return paths;
+}
+
+async function readBoundedProjectText(
+  hostId: string,
+  projectId: string,
+  path: string,
+  valid: () => boolean,
+): Promise<{ text: string; truncated: boolean }> {
+  // Prefer `read_file` for standard text files; fall back to chunked `preview_source`
+  // when a large HTML prototype exceeds read_file's 512 KiB text cap (up to 2 MiB).
+  const res = await request(hostId, {
+    method: "read_file",
+    project_id: projectId,
+    path,
+  });
+  if (!valid()) return { text: "", truncated: false };
+  if (res.kind !== "content") {
+    throw new Error("无法读取设计文件，请检查主机 Server 版本");
+  }
+  if (!res.truncated) {
+    return { text: res.text, truncated: false };
+  }
+  const source = await loadSource(
+    hostId,
+    projectId,
+    undefined,
+    path,
+    valid,
+    true,
+  );
+  if (source.size > MAX_FILE_PROTOTYPE_BYTES) {
+    return {
+      text: new TextDecoder().decode(
+        source.bytes.subarray(0, MAX_FILE_PROTOTYPE_BYTES),
+      ),
+      truncated: true,
+    };
+  }
+  return {
+    text: new TextDecoder().decode(source.bytes),
+    truncated: source.truncated,
+  };
+}
+
+interface NumberedAnnotation {
+  annotation: CanvasSpatialAnnotation;
+  index: number;
+}
+
+function ArtboardFrame({
+  board,
+  mode,
+  themeSnapshot,
+  tokenOverrides,
+  reloadSeq,
+  annotations,
+  hoverElement,
+  cameraScale,
+  onReady,
+  onRuntimeError,
+  onDecision,
+  onHoverInspect,
+  onPickAnnotation,
+  onSelectAnnotation,
+  onDragMove,
+  onResizeWidth,
+  onDraggingChange,
+  multiBoard,
+}: {
+  board: ResolvedArtboard;
+  mode: CanvasMode;
+  themeSnapshot: ReturnType<typeof readHostThemeSnapshot>;
+  tokenOverrides: Record<string, string>;
+  reloadSeq: number;
+  annotations: readonly NumberedAnnotation[];
+  hoverElement: InspectedElementInfo | null;
+  cameraScale: number;
+  onReady: (
+    boardId: string,
+    tokens: Record<string, string>,
+    title?: string,
+  ) => void;
+  onRuntimeError: (boardId: string, msg: string) => void;
+  onDecision: (text: string) => void;
+  onHoverInspect: (
+    boardId: string,
+    element: InspectedElementInfo | null,
+  ) => void;
+  onPickAnnotation: (
+    board: ResolvedArtboard,
+    x: number,
+    y: number,
+    element: InspectedElementInfo | null,
+  ) => void;
+  onSelectAnnotation: (id: string) => void;
+  onDragMove?: (boardId: string, dx: number, dy: number) => void;
+  onResizeWidth?: (boardId: string, nextWidth: number) => void;
+  onDraggingChange?: (dragging: boolean) => void;
+  multiBoard: boolean;
+}) {
+  const nonce = useRef(
+    typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
+      ? crypto.randomUUID()
+      : `board-${Math.random().toString(36).slice(2)}`,
+  ).current;
+  const iframeRef = useRef<HTMLIFrameElement>(null);
+  const shieldRef = useRef<HTMLDivElement>(null);
+  const nextInspectReqId = useRef(1);
+  const lastInspectAt = useRef(0);
+  const pendingClick = useRef<{
+    reqId: number;
+    x: number;
+    y: number;
+    timer: ReturnType<typeof setTimeout>;
+  } | null>(null);
+  const activeDragCleanup = useRef<(() => void) | null>(null);
+  const lastDecisionRef = useRef<{ text: string; at: number } | null>(null);
+  const hoverLatest = useRef<InspectedElementInfo | null>(null);
+  hoverLatest.current = hoverElement;
+
+  const clearPendingClick = useCallback(() => {
+    if (pendingClick.current) {
+      clearTimeout(pendingClick.current.timer);
+      pendingClick.current = null;
+    }
+  }, []);
+
+  useEffect(() => {
+    if (mode !== "annotate") clearPendingClick();
+  }, [mode, clearPendingClick]);
+
+  useEffect(() => {
+    return () => {
+      clearPendingClick();
+      activeDragCleanup.current?.();
+      activeDragCleanup.current = null;
+    };
+  }, [clearPendingClick]);
+
+  const postToIframe = useCallback(
+    (payload: HostOutboundPayload) => {
+      const target = iframeRef.current?.contentWindow;
+      if (!target) return;
+      target.postMessage(
+        {
+          ...payload,
+          channel: CANVAS_CHANNEL,
+          version: CANVAS_PROTOCOL_VERSION,
+          nonce,
+        },
+        "*",
+      );
+    },
+    [nonce],
+  );
+
+  const wrappedDoc = useMemo(() => {
+    if (!board.resolvedHtml) return "";
+    return buildSandboxedPrototypeDocument({
+      html: board.resolvedHtml,
+      nonce,
+      theme: themeSnapshot,
+      mode: "workspace",
+      tokenOverrides,
+      forcedTheme:
+        board.theme === "dark" || board.theme === "light"
+          ? board.theme
+          : undefined,
+    });
+    // Live theme & token edits stream via postMessage without reloading the iframe.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [board.resolvedHtml, board.theme, nonce, reloadSeq]);
+
+  const [blobUrl, setBlobUrl] = useState("");
+  useEffect(() => {
+    if (!wrappedDoc) {
+      setBlobUrl("");
+      return;
+    }
+    const url = createSandboxBlobUrl(wrappedDoc);
+    setBlobUrl(url);
+    return () => {
+      if (url && typeof URL.revokeObjectURL === "function") {
+        URL.revokeObjectURL(url);
+      }
+    };
+  }, [wrappedDoc]);
+
+  useEffect(() => {
+    postToIframe({
+      type: "theme",
+      theme:
+        board.theme === "dark" || board.theme === "light"
+          ? board.theme
+          : themeSnapshot.theme,
+      vars: themeSnapshot.vars,
+    });
+  }, [board.theme, themeSnapshot, postToIframe]);
+
+  useEffect(() => {
+    postToIframe({ type: "tokens", tokens: tokenOverrides });
+  }, [tokenOverrides, postToIframe]);
+
+  useEffect(() => {
+    const onMessage = (event: MessageEvent) => {
+      const msg = parseSandboxMessage(
+        event,
+        iframeRef.current?.contentWindow,
+        nonce,
+      );
+      if (!msg) return;
+      if (msg.type === "ready") {
+        onReady(board.id, msg.tokens ?? {}, msg.title);
+        if (Object.keys(tokenOverrides).length > 0) {
+          postToIframe({ type: "tokens", tokens: tokenOverrides });
+        }
+      } else if (msg.type === "runtime-error") {
+        onRuntimeError(board.id, msg.message);
+      } else if (msg.type === "decision") {
+        const now = Date.now();
+        const prev = lastDecisionRef.current;
+        if (
+          prev &&
+          (now - prev.at < 400 ||
+            (prev.text === msg.text && now - prev.at < 2000))
+        ) {
+          return;
+        }
+        lastDecisionRef.current = { text: msg.text, at: now };
+        onDecision(msg.text);
+      } else if (msg.type === "inspect-result") {
+        onHoverInspect(board.id, msg.element);
+        if (
+          pendingClick.current &&
+          pendingClick.current.reqId === msg.requestId
+        ) {
+          const click = pendingClick.current;
+          clearPendingClick();
+          onPickAnnotation(board, click.x, click.y, msg.element);
+        }
+      }
+    };
+    window.addEventListener("message", onMessage);
+    return () => window.removeEventListener("message", onMessage);
+  }, [
+    board,
+    clearPendingClick,
+    nonce,
+    onDecision,
+    onHoverInspect,
+    onPickAnnotation,
+    onReady,
+    onRuntimeError,
+    postToIframe,
+    tokenOverrides,
+  ]);
+
+  const startWindowDrag = (
+    target: HTMLDivElement,
+    pointerId: number,
+    onMove: (e: PointerEvent) => void,
+  ) => {
+    activeDragCleanup.current?.();
+    try {
+      target.setPointerCapture?.(pointerId);
+    } catch {
+      // Synthetic pointer events in tests may not support capture.
+    }
+    onDraggingChange?.(true);
+    const cleanup = () => {
+      window.removeEventListener("pointermove", onMove);
+      window.removeEventListener("pointerup", cleanup);
+      window.removeEventListener("pointercancel", cleanup);
+      window.removeEventListener("blur", cleanup);
+      try {
+        if (target.hasPointerCapture?.(pointerId)) {
+          target.releasePointerCapture(pointerId);
+        }
+      } catch {
+        // Ignore if element already detached.
+      }
+      onDraggingChange?.(false);
+      if (activeDragCleanup.current === cleanup) {
+        activeDragCleanup.current = null;
+      }
+    };
+    activeDragCleanup.current = cleanup;
+    window.addEventListener("pointermove", onMove);
+    window.addEventListener("pointerup", cleanup);
+    window.addEventListener("pointercancel", cleanup);
+    window.addEventListener("blur", cleanup);
+  };
+
+  // Dragging artboard header to reposition in multi-artboard infinite canvas.
+  const handleHeaderPointerDown = (
+    event: React.PointerEvent<HTMLDivElement>,
+  ) => {
+    if (!multiBoard || !onDragMove || event.button !== 0) return;
+    event.stopPropagation();
+    let prevX = event.clientX;
+    let prevY = event.clientY;
+    startWindowDrag(event.currentTarget, event.pointerId, (e) => {
+      const dx = e.clientX - prevX;
+      const dy = e.clientY - prevY;
+      prevX = e.clientX;
+      prevY = e.clientY;
+      onDragMove(board.id, dx, dy);
+    });
+  };
+
+  // Dragging right edge to test responsive breakpoints live (compensated by camera zoom).
+  const handleResizePointerDown = (
+    event: React.PointerEvent<HTMLDivElement>,
+  ) => {
+    if (!multiBoard || !onResizeWidth || event.button !== 0) return;
+    event.stopPropagation();
+    const startX = event.clientX;
+    const startW = board.width;
+    const scale = Math.max(MIN_SCALE, cameraScale || 1);
+    startWindowDrag(event.currentTarget, event.pointerId, (e) => {
+      onResizeWidth(
+        board.id,
+        clamp(Math.round(startW + (e.clientX - startX) / scale), 280, 1920),
+      );
+    });
+  };
+
+  const toLocalCoords = (event: React.MouseEvent<HTMLDivElement>) => {
+    const rect = event.currentTarget.getBoundingClientRect();
+    const cssWidth = multiBoard ? board.width : rect.width || board.width;
+    const cssHeight = multiBoard ? board.height : rect.height || board.height;
+    const scaleX = rect.width > 0 ? cssWidth / rect.width : 1;
+    const scaleY = rect.height > 0 ? cssHeight / rect.height : 1;
+    return {
+      x: Math.max(0, Math.round((event.clientX - rect.left) * scaleX)),
+      y: Math.max(0, Math.round((event.clientY - rect.top) * scaleY)),
+    };
+  };
+
+  const handleShieldMove = (event: React.MouseEvent<HTMLDivElement>) => {
+    if (mode !== "annotate") return;
+    const now = Date.now();
+    if (now - lastInspectAt.current < 45) return;
+    lastInspectAt.current = now;
+    const coords = toLocalCoords(event);
+    const reqId = nextInspectReqId.current++;
+    postToIframe({
+      type: "inspect-at",
+      requestId: reqId,
+      x: coords.x,
+      y: coords.y,
+    });
+  };
+
+  const handleShieldClick = (event: React.MouseEvent<HTMLDivElement>) => {
+    if (mode !== "annotate") return;
+    event.stopPropagation();
+    const coords = toLocalCoords(event);
+    const reqId = nextInspectReqId.current++;
+    clearPendingClick();
+    // Fallback if iframe is still initializing or jsdom doesn't dispatch sandbox postMessage.
+    const timer = setTimeout(() => {
+      if (pendingClick.current && pendingClick.current.reqId === reqId) {
+        const click = pendingClick.current;
+        pendingClick.current = null;
+        onPickAnnotation(board, click.x, click.y, hoverLatest.current);
+      }
+    }, 120);
+    pendingClick.current = { reqId, x: coords.x, y: coords.y, timer };
+    postToIframe({
+      type: "inspect-at",
+      requestId: reqId,
+      x: coords.x,
+      y: coords.y,
+    });
+  };
+
+  const frameBody = board.error ? (
+    <div className="design-artboard-error">
+      <AlertTriangle size={18} />
+      <span>{board.error}</span>
+    </div>
+  ) : (
+    <div className="design-artboard-surface">
+      <iframe
+        ref={iframeRef}
+        key={`${board.id}:${reloadSeq}`}
+        className="design-artboard-iframe"
+        title={board.title}
+        sandbox="allow-scripts"
+        referrerPolicy="no-referrer"
+        src={blobUrl || undefined}
+        srcDoc={blobUrl ? undefined : wrappedDoc}
+      />
+      {mode !== "interact" && (
+        <div
+          ref={shieldRef}
+          className={`design-artboard-shield design-artboard-shield--${mode}`}
+          data-artboard-id={board.id}
+          onMouseMove={handleShieldMove}
+          onMouseLeave={() => onHoverInspect(board.id, null)}
+          onClick={handleShieldClick}
+        >
+          {mode === "annotate" && hoverElement && (
+            <div
+              className="design-inspect-box"
+              style={{
+                left: `${hoverElement.rect.x}px`,
+                top: `${hoverElement.rect.y}px`,
+                width: `${Math.max(4, hoverElement.rect.width)}px`,
+                height: `${Math.max(4, hoverElement.rect.height)}px`,
+              }}
+            >
+              <span
+                className={`design-inspect-tag${hoverElement.rect.y < 28 ? " is-below" : ""}`}
+              >
+                {hoverElement.selector} · {hoverElement.rect.width}×
+                {hoverElement.rect.height}
+              </span>
+            </div>
+          )}
+        </div>
+      )}
+      {annotations.length > 0 && (
+        <div className="design-pin-layer" aria-label="画板标注点">
+          {annotations.map(({ annotation: ann, index: globalNum }) => (
+            <button
+              key={ann.id}
+              type="button"
+              className="design-pin-dot"
+              style={{
+                left: multiBoard
+                  ? `${Math.max(12, Math.min(board.width - 12, ann.x))}px`
+                  : `${Math.max(12, ann.x)}px`,
+                top: multiBoard
+                  ? `${Math.max(12, Math.min(board.height - 12, ann.y))}px`
+                  : `${Math.max(12, ann.y)}px`,
+              }}
+              title={`${globalNum}. ${ann.comment}`}
+              aria-label={`标注 #${globalNum}: ${ann.comment}`}
+              onClick={(e) => {
+                e.stopPropagation();
+                onSelectAnnotation(ann.id);
+              }}
+            >
+              {globalNum}
+            </button>
+          ))}
+        </div>
+      )}
+    </div>
+  );
+
+  if (!multiBoard) {
+    return (
+      <div className="design-single-stage" data-artboard-id={board.id}>
+        {frameBody}
+      </div>
+    );
+  }
+
+  return (
+    <div
+      className="design-artboard-card"
+      data-artboard-id={board.id}
+      style={{
+        left: `${board.x}px`,
+        top: `${board.y}px`,
+        width: `${board.width}px`,
+      }}
+    >
+      <div
+        className="design-artboard-header"
+        onPointerDown={handleHeaderPointerDown}
+        title="拖拽移动画板"
+      >
+        <span className="design-artboard-title">{board.title}</span>
+        <span className="design-artboard-dim">
+          {board.width} × {board.height}
+        </span>
+      </div>
+      <div
+        className="design-artboard-viewport"
+        style={{ height: `${board.height}px` }}
+      >
+        {frameBody}
+      </div>
+      <div
+        className="design-artboard-resize-handle"
+        role="separator"
+        aria-orientation="vertical"
+        aria-label={`调整 ${board.title} 宽度`}
+        title="拖拽调整画板宽度以测试响应式断点"
+        onPointerDown={handleResizePointerDown}
+      />
+    </div>
+  );
+}
+
+/**
+ * First-class Agentic Design Canvas pane (`WorkspaceTab` `kind: "canvas"`).
+ *
+ * - Single standalone `.html` files render zero-chrome full-bleed by default (matching Agy's
+ *   clean right-hand prototype pane), while still supporting Annotate mode, Token Studio,
+ *   `DESIGN.md` contract drawer, and source toggle.
+ * - Multi-artboard `*.canvas.json` manifests (and HTML files with 2+ `data-artboard` sections)
+ *   render on an infinite pan/zoom canvas with draggable & resizable artboards.
+ * - Annotations & live token diffs dispatch structured engineering tasks back to the main
+ *   conversation Composer (or direct send when requested), and `TurnChanges` auto-reloads
+ *   modified files.
+ */
+export function DesignCanvasPane({
+  hostId,
+  project,
+  tab,
+  active,
+  connected,
+  events,
+  lastTurnVersion,
+  onTitleResolved,
+  onOpenFile,
+  onDispatchTask,
+  onDirectSendTask,
+  viewMode,
+  reloadTrigger,
+}: {
+  hostId: string;
+  project?: Project;
+  tab: CanvasTab;
+  active: boolean;
+  connected: boolean;
+  events?: readonly Event[];
+  lastTurnVersion?: string;
+  onTitleResolved?: (title: string) => void;
+  onOpenFile?: (path: string) => void;
+  onDispatchTask?: (taskMarkdown: string) => void;
+  onDirectSendTask?: (taskMarkdown: string) => Promise<boolean> | void;
+  viewMode: "canvas" | "source";
+  reloadTrigger: number;
+}) {
+  const [loading, setLoading] = useState(tab.source.type === "file");
+  const [loadError, setLoadError] = useState("");
+  const [rawSource, setRawSource] = useState(
+    tab.source.type === "inline" ? tab.source.code : "",
+  );
+  const [artboards, setArtboards] = useState<ResolvedArtboard[]>([]);
+  const [manifestTokens, setManifestTokens] = useState<Record<string, string>>(
+    {},
+  );
+  const [runtimeTokens, setRuntimeTokens] = useState<Record<string, string>>(
+    {},
+  );
+  const [tokenOverrides, setTokenOverrides] = useState<Record<string, string>>(
+    {},
+  );
+  const [runtimeErrors, setRuntimeErrors] = useState<Record<string, string>>(
+    {},
+  );
+  const [designDoc, setDesignDoc] = useState<DesignSystemDocSummary | null>(
+    null,
+  );
+  const [designDocPathHint, setDesignDocPathHint] = useState<
+    string | undefined
+  >(undefined);
+  const [syncDesignDoc, setSyncDesignDoc] = useState(false);
+
+  const [canvasMode, setCanvasMode] = useState<CanvasMode>("interact");
+  const [activeDrawer, setActiveDrawer] = useState<
+    "none" | "annotations" | "tokens" | "designDoc"
+  >("none");
+  const [annotations, setAnnotations] = useState<CanvasSpatialAnnotation[]>([]);
+  const [pendingAnnotation, setPendingAnnotation] =
+    useState<PendingAnnotationDraft | null>(null);
+  const [pendingComment, setPendingComment] = useState("");
+  const [hoverByBoard, setHoverByBoard] = useState<
+    Record<string, InspectedElementInfo | null>
+  >({});
+  const [dispatchFeedback, setDispatchFeedback] = useState("");
+  const [sendingDirect, setSendingDirect] = useState(false);
+  const [internalReload, setInternalReload] = useState(0);
+
+  const [themeSnapshot, setThemeSnapshot] = useState(() =>
+    readHostThemeSnapshot(),
+  );
+  useEffect(() => {
+    const sync = () => setThemeSnapshot(readHostThemeSnapshot());
+    window.addEventListener(APPEARANCE_EVENT, sync);
+    return () => window.removeEventListener(APPEARANCE_EVENT, sync);
+  }, []);
+
+  // Infinite canvas camera (pan & zoom) for multi-artboard workspaces.
+  const viewportRef = useRef<HTMLDivElement>(null);
+  const [camera, setCamera] = useState({ x: 36, y: 36, scale: 1 });
+  const [panning, setPanning] = useState(false);
+  const [boardDragging, setBoardDragging] = useState(false);
+  const [sourceTruncated, setSourceTruncated] = useState(false);
+  const panStateRef = useRef<{
+    startX: number;
+    startY: number;
+    originX: number;
+    originY: number;
+  } | null>(null);
+  const panCleanupRef = useRef<(() => void) | null>(null);
+  const feedbackTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  const showFeedback = useCallback((msg: string, ms = 2600) => {
+    if (feedbackTimerRef.current !== null) {
+      clearTimeout(feedbackTimerRef.current);
+    }
+    setDispatchFeedback(msg);
+    feedbackTimerRef.current = setTimeout(() => {
+      feedbackTimerRef.current = null;
+      setDispatchFeedback("");
+    }, ms);
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      if (feedbackTimerRef.current !== null) {
+        clearTimeout(feedbackTimerRef.current);
+      }
+      panCleanupRef.current?.();
+      panCleanupRef.current = null;
+    };
+  }, []);
+
+  const trackedPathsRef = useRef<Set<string>>(new Set());
+  const prevTurnVersionRef = useRef<string | undefined>(lastTurnVersion);
+  const prevReloadRef = useRef(0);
+  const loadedScopeRef = useRef("");
+
+  const effectiveReload = reloadTrigger + internalReload;
+
+  // Reset per-tab annotations & draft overrides when the owning tab, host, or project changes.
+  const tabScopeKey = `${tab.id}\0${hostId}\0${project?.id ?? ""}`;
+  const prevTabScopeRef = useRef(tabScopeKey);
+  useEffect(() => {
+    if (prevTabScopeRef.current === tabScopeKey) return;
+    prevTabScopeRef.current = tabScopeKey;
+    setAnnotations([]);
+    setPendingAnnotation(null);
+    setPendingComment("");
+    setTokenOverrides({});
+    setRuntimeTokens({});
+    setHoverByBoard({});
+    setDesignDocPathHint(undefined);
+    setSyncDesignDoc(false);
+    setSourceTruncated(false);
+    setCamera({ x: 36, y: 36, scale: 1 });
+    loadedScopeRef.current = "";
+  }, [tabScopeKey]);
+
+  // Load inline or file-backed prototype / *.canvas.json manifest.
+  const sourceKey =
+    tab.source.type === "file"
+      ? `file:${tab.source.path}`
+      : `inline:${tab.source.format}:${tab.source.code.length}:${tab.source.code.slice(0, 64)}`;
+  const desiredLoadScope = `${hostId}\0${project?.id ?? ""}\0${connected ? 1 : 0}\0${sourceKey}\0${effectiveReload}`;
+
+  useEffect(() => {
+    if (!active) {
+      return;
+    }
+    if (loadedScopeRef.current === desiredLoadScope) {
+      return;
+    }
+    const isReload = effectiveReload !== prevReloadRef.current;
+    prevReloadRef.current = effectiveReload;
+    let disposed = false;
+    let finished = false;
+    const valid = () => !disposed;
+
+    async function load() {
+      setLoadError("");
+      setRuntimeErrors({});
+      setRuntimeTokens({});
+      setSourceTruncated(false);
+      if (isReload) {
+        // Clear pending token overrides once the underlying file reloads from disk/Agent edits.
+        setTokenOverrides({});
+      }
+      const nextTracked = new Set<string>();
+
+      try {
+        if (tab.source.type === "inline") {
+          setLoading(false);
+          const code = tab.source.code;
+          setRawSource(code);
+          if (tab.source.format === "canvas") {
+            const parsed = parseDesignCanvasManifest(code, tab.title);
+            if (parsed.error || !parsed.manifest) {
+              setLoadError(parsed.error ?? "画布清单无效");
+              setArtboards([]);
+              return;
+            }
+            setDesignDocPathHint(parsed.manifest.designDoc);
+            setManifestTokens(parsed.manifest.tokens);
+            if (!tab.explicitTitle) {
+              onTitleResolved?.(parsed.manifest.title);
+            }
+            const resolved: ResolvedArtboard[] = [];
+            let anyTruncated = false;
+            for (const board of parsed.manifest.artboards) {
+              if (board.html) {
+                resolved.push({ ...board, resolvedHtml: board.html });
+              } else if (board.src && project && connected) {
+                const target = resolveManifestRelativePath(
+                  undefined,
+                  board.src,
+                );
+                if (!target) {
+                  resolved.push({
+                    ...board,
+                    resolvedHtml: "",
+                    error: `画板路径无效：${board.src}`,
+                  });
+                  continue;
+                }
+                nextTracked.add(normalizeProjectPath(target));
+                try {
+                  const file = await readBoundedProjectText(
+                    hostId,
+                    project.id,
+                    target,
+                    valid,
+                  );
+                  if (file.truncated) anyTruncated = true;
+                  resolved.push({ ...board, resolvedHtml: file.text });
+                } catch (e) {
+                  resolved.push({
+                    ...board,
+                    resolvedHtml: "",
+                    error: `无法加载 ${target}：${message(e)}`,
+                  });
+                }
+              } else {
+                resolved.push({
+                  ...board,
+                  resolvedHtml: "",
+                  error: "画板缺少内容或未连接项目主机",
+                });
+              }
+            }
+            if (!valid()) return;
+            setSourceTruncated(anyTruncated);
+            trackedPathsRef.current = nextTracked;
+            setArtboards(resolved);
+            return;
+          }
+
+          // Inline HTML prototype (check for multi-artboard `data-artboard` markers).
+          setDesignDocPathHint(undefined);
+          const extractedTokens = extractCssCustomProperties(code);
+          setManifestTokens(extractedTokens);
+          const htmlTitle = extractHtmlTitle(code);
+          if (!tab.explicitTitle && htmlTitle) {
+            onTitleResolved?.(htmlTitle);
+          }
+          const split = splitHtmlArtboards(
+            code,
+            tab.explicitTitle ? tab.title : (htmlTitle ?? tab.title),
+          );
+          if (split) {
+            setArtboards(
+              split.map((b) => ({ ...b, resolvedHtml: b.html ?? "" })),
+            );
+          } else {
+            setArtboards([
+              {
+                id: "main",
+                title: tab.explicitTitle ? tab.title : (htmlTitle ?? tab.title),
+                html: code,
+                resolvedHtml: code,
+                x: 0,
+                y: 0,
+                width: 720,
+                height: 540,
+              },
+            ]);
+          }
+          trackedPathsRef.current = nextTracked;
+          return;
+        }
+
+        // File-backed prototype or *.canvas.json
+        if (!project || !connected) {
+          setLoading(false);
+          setLoadError("请先连接项目所在主机以加载设计画布。");
+          return;
+        }
+        setLoading(true);
+        const filePath = normalizeProjectPath(tab.source.path);
+        nextTracked.add(filePath);
+        const primary = await readBoundedProjectText(
+          hostId,
+          project.id,
+          filePath,
+          valid,
+        );
+        if (!valid()) return;
+        let anyTruncated = primary.truncated;
+        setRawSource(primary.text);
+
+        if (isDesignCanvasFile(filePath)) {
+          const parsed = parseDesignCanvasManifest(
+            primary.text,
+            formatDesignTitleFromPath(filePath),
+          );
+          if (parsed.error || !parsed.manifest) {
+            setLoadError(parsed.error ?? "画布清单格式无效");
+            setArtboards([]);
+            setLoading(false);
+            return;
+          }
+          setDesignDocPathHint(parsed.manifest.designDoc);
+          setManifestTokens(parsed.manifest.tokens);
+          onTitleResolved?.(parsed.manifest.title);
+          const resolved: ResolvedArtboard[] = [];
+          for (const board of parsed.manifest.artboards) {
+            if (board.html) {
+              resolved.push({ ...board, resolvedHtml: board.html });
+              continue;
+            }
+            if (!board.src) {
+              resolved.push({
+                ...board,
+                resolvedHtml: "",
+                error: "画板未指定 src 或 html",
+              });
+              continue;
+            }
+            const target = resolveManifestRelativePath(filePath, board.src);
+            if (!target) {
+              resolved.push({
+                ...board,
+                resolvedHtml: "",
+                error: `拒绝访问越界路径：${board.src}`,
+              });
+              continue;
+            }
+            nextTracked.add(normalizeProjectPath(target));
+            try {
+              const boardFile = await readBoundedProjectText(
+                hostId,
+                project.id,
+                target,
+                valid,
+              );
+              if (!valid()) return;
+              if (boardFile.truncated) anyTruncated = true;
+              resolved.push({ ...board, resolvedHtml: boardFile.text });
+            } catch (err) {
+              resolved.push({
+                ...board,
+                resolvedHtml: "",
+                error: `读取 ${target} 失败：${message(err)}`,
+              });
+            }
+          }
+          if (!valid()) return;
+          setSourceTruncated(anyTruncated);
+          trackedPathsRef.current = nextTracked;
+          setArtboards(resolved);
+        } else {
+          // Single HTML file (may still contain 2+ `data-artboard` markers).
+          setDesignDocPathHint(undefined);
+          const htmlTitle =
+            extractHtmlTitle(primary.text) ??
+            formatDesignTitleFromPath(filePath);
+          onTitleResolved?.(htmlTitle);
+          setManifestTokens(extractCssCustomProperties(primary.text));
+          const split = splitHtmlArtboards(primary.text, htmlTitle);
+          if (split) {
+            setArtboards(
+              split.map((b) => ({ ...b, resolvedHtml: b.html ?? "" })),
+            );
+          } else {
+            setArtboards([
+              {
+                id: "main",
+                title: htmlTitle,
+                src: filePath,
+                resolvedHtml: primary.text,
+                x: 0,
+                y: 0,
+                width: 720,
+                height: 540,
+              },
+            ]);
+          }
+          setSourceTruncated(anyTruncated);
+          trackedPathsRef.current = nextTracked;
+        }
+      } catch (err) {
+        if (!valid()) return;
+        setLoadError(message(err));
+        setArtboards([]);
+      } finally {
+        if (valid()) {
+          finished = true;
+          loadedScopeRef.current = desiredLoadScope;
+          setLoading(false);
+        }
+      }
+    }
+
+    void load();
+    return () => {
+      disposed = true;
+      if (!finished && loadedScopeRef.current === desiredLoadScope) {
+        loadedScopeRef.current = "";
+      }
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [active, desiredLoadScope]);
+
+  // Discover project DESIGN.md automatically for contract awareness.
+  const manifestPathForDoc =
+    tab.source.type === "file" && isDesignCanvasFile(tab.source.path)
+      ? normalizeProjectPath(tab.source.path)
+      : undefined;
+  useEffect(() => {
+    if (!project || !connected) {
+      setDesignDoc(null);
+      return;
+    }
+    let disposed = false;
+    void discoverProjectDesignDoc(
+      hostId,
+      project.id,
+      designDocPathHint,
+      () => !disposed,
+      manifestPathForDoc,
+    ).then((doc) => {
+      if (!disposed) setDesignDoc(doc);
+    });
+    return () => {
+      disposed = true;
+    };
+  }, [
+    hostId,
+    project?.id,
+    connected,
+    designDocPathHint,
+    manifestPathForDoc,
+    effectiveReload,
+  ]);
+
+  // Auto hot-reload whenever a completed Agent turn modifies any tracked file or DESIGN.md
+  // (including first-time creation of a candidate DESIGN.md file).
+  useEffect(() => {
+    if (!lastTurnVersion || lastTurnVersion === prevTurnVersionRef.current) {
+      prevTurnVersionRef.current = lastTurnVersion;
+      return;
+    }
+    prevTurnVersionRef.current = lastTurnVersion;
+    const touched = collectTouchedPaths(events);
+    if (touched.size === 0) return;
+    const candidateDocPaths = new Set<string>(
+      DESIGN_DOC_CANDIDATES.map((p) => normalizeProjectPath(p)),
+    );
+    if (designDoc?.path) {
+      candidateDocPaths.add(normalizeProjectPath(designDoc.path));
+    }
+    if (designDocPathHint) {
+      const resolvedHint = resolveManifestRelativePath(
+        manifestPathForDoc,
+        designDocPathHint,
+      );
+      if (resolvedHint) {
+        candidateDocPaths.add(normalizeProjectPath(resolvedHint));
+      }
+      candidateDocPaths.add(normalizeProjectPath(designDocPathHint));
+    }
+    const shouldReload =
+      Array.from(trackedPathsRef.current).some((p) => touched.has(p)) ||
+      Array.from(candidateDocPaths).some((p) => touched.has(p));
+    if (shouldReload) {
+      setInternalReload((n) => n + 1);
+    }
+  }, [
+    lastTurnVersion,
+    events,
+    designDoc?.path,
+    designDocPathHint,
+    manifestPathForDoc,
+  ]);
+
+  const multiBoard = artboards.length > 1;
+
+  const focusArtboard = useCallback(
+    (boardId: string) => {
+      const target = artboards.find((b) => b.id === boardId);
+      if (!target) return false;
+      const vw = viewportRef.current?.clientWidth || 720;
+      const vh = viewportRef.current?.clientHeight || 560;
+      const pad = 40;
+      const scale = clamp(
+        Math.min(
+          (vw - pad * 2) / Math.max(120, target.width),
+          (vh - pad * 2) / Math.max(120, target.height + 34),
+        ),
+        MIN_SCALE,
+        1.05,
+      );
+      setCamera({
+        scale,
+        x: Math.round((vw - target.width * scale) / 2 - target.x * scale),
+        y: Math.round(
+          (vh - (target.height + 34) * scale) / 2 - target.y * scale,
+        ),
+      });
+      return true;
+    },
+    [artboards],
+  );
+
+  const fitCanvas = useCallback(() => {
+    if (!artboards.length) {
+      setCamera({ x: 36, y: 36, scale: 1 });
+      return;
+    }
+    const vw = viewportRef.current?.clientWidth || 720;
+    const vh = viewportRef.current?.clientHeight || 560;
+    let minX = Infinity;
+    let minY = Infinity;
+    let maxX = -Infinity;
+    let maxY = -Infinity;
+    for (const b of artboards) {
+      minX = Math.min(minX, b.x);
+      minY = Math.min(minY, b.y);
+      maxX = Math.max(maxX, b.x + b.width);
+      maxY = Math.max(maxY, b.y + b.height + 34);
+    }
+    const spanW = Math.max(120, maxX - minX);
+    const spanH = Math.max(120, maxY - minY);
+    const pad = 40;
+    const scale = clamp(
+      Math.min((vw - pad * 2) / spanW, (vh - pad * 2) / spanH),
+      MIN_SCALE,
+      1.05,
+    );
+    setCamera({
+      scale,
+      x: Math.round((vw - spanW * scale) / 2 - minX * scale),
+      y: Math.round((vh - spanH * scale) / 2 - minY * scale),
+    });
+  }, [artboards]);
+
+  const artboardLayoutKey = useMemo(
+    () => artboards.map((b) => b.id).join("\0"),
+    [artboards],
+  );
+  useEffect(() => {
+    if (!multiBoard) return;
+    if (tab.focusArtboardId && focusArtboard(tab.focusArtboardId)) return;
+    fitCanvas();
+    // Auto-fit when artboard layout, tab scope, or requested focused artboard changes.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [multiBoard, artboardLayoutKey, tabScopeKey, tab.focusArtboardId]);
+
+  // Manifest-declared tokens apply across all artboards on load, overlaid by live Token Studio edits.
+  const isCanvasManifestSource =
+    (tab.source.type === "file" && isDesignCanvasFile(tab.source.path)) ||
+    (tab.source.type === "inline" && tab.source.format === "canvas");
+  const effectiveIframeTokens = useMemo(
+    () =>
+      isCanvasManifestSource
+        ? { ...manifestTokens, ...tokenOverrides }
+        : tokenOverrides,
+    [isCanvasManifestSource, manifestTokens, tokenOverrides],
+  );
+
+  // Merged editable tokens: manifest/HTML tokens + runtime discovered tokens + DESIGN.md tokens.
+  const baseTokens = useMemo(() => {
+    const merged: Record<string, string> = {};
+    if (designDoc) {
+      for (const [k, v] of Object.entries(designDoc.tokens)) {
+        merged[k] = v;
+      }
+    }
+    for (const [k, v] of Object.entries(manifestTokens)) {
+      merged[k] = v;
+    }
+    for (const [k, v] of Object.entries(runtimeTokens)) {
+      if (merged[k] === undefined) merged[k] = v;
+    }
+    return merged;
+  }, [designDoc, manifestTokens, runtimeTokens]);
+
+  const tokenDiffs = useMemo<CanvasTokenOverride[]>(() => {
+    const diffs: CanvasTokenOverride[] = [];
+    for (const [name, value] of Object.entries(tokenOverrides)) {
+      const original = baseTokens[name] ?? "";
+      if (value && value !== original) {
+        diffs.push({ name, original: original || "(未定义)", value });
+      }
+    }
+    return diffs;
+  }, [baseTokens, tokenOverrides]);
+
+  const handleBoardReady = useCallback(
+    (_boardId: string, tokens: Record<string, string>, title?: string) => {
+      if (Object.keys(tokens).length > 0) {
+        setRuntimeTokens((prev) => ({ ...prev, ...tokens }));
+      }
+      if (
+        !multiBoard &&
+        title &&
+        tab.source.type === "inline" &&
+        !tab.explicitTitle
+      ) {
+        onTitleResolved?.(title);
+      }
+    },
+    [multiBoard, onTitleResolved, tab.explicitTitle, tab.source.type],
+  );
+
+  const handleBoardError = useCallback((boardId: string, msg: string) => {
+    setRuntimeErrors((prev) => ({ ...prev, [boardId]: msg }));
+  }, []);
+
+  const handleHoverInspect = useCallback(
+    (boardId: string, element: InspectedElementInfo | null) => {
+      setHoverByBoard((prev) => ({ ...prev, [boardId]: element }));
+    },
+    [],
+  );
+
+  const handlePickAnnotation = useCallback(
+    (
+      board: ResolvedArtboard,
+      x: number,
+      y: number,
+      element: InspectedElementInfo | null,
+    ) => {
+      setPendingAnnotation({
+        artboardId: board.id,
+        artboardTitle: board.title,
+        x,
+        y,
+        element,
+      });
+      setPendingComment("");
+    },
+    [],
+  );
+
+  const commitPendingAnnotation = () => {
+    if (!pendingAnnotation || !pendingComment.trim()) return;
+    const entry: CanvasSpatialAnnotation = {
+      id:
+        typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
+          ? crypto.randomUUID()
+          : `ann-${Date.now()}`,
+      artboardId: pendingAnnotation.artboardId,
+      artboardTitle: pendingAnnotation.artboardTitle,
+      x: pendingAnnotation.x,
+      y: pendingAnnotation.y,
+      comment: pendingComment.trim(),
+      element: pendingAnnotation.element,
+    };
+    setAnnotations((prev) => [...prev, entry]);
+    setPendingAnnotation(null);
+    setPendingComment("");
+  };
+
+  const buildTaskPayload = () =>
+    formatCanvasTaskPrompt({
+      canvasTitle: tab.title,
+      sourcePath: tab.source.type === "file" ? tab.source.path : undefined,
+      designDocPath: designDoc?.path,
+      annotations,
+      tokenOverrides: tokenDiffs,
+      syncDesignDoc,
+    });
+
+  const pendingTaskCount = annotations.length + tokenDiffs.length;
+
+  const handleStageToConversation = () => {
+    if (!onDispatchTask || pendingTaskCount === 0) return;
+    onDispatchTask(buildTaskPayload());
+    showFeedback("已将画布标注任务填入对话输入框", 2600);
+  };
+
+  const handleDirectSend = async () => {
+    if (!onDirectSendTask || pendingTaskCount === 0 || sendingDirect) return;
+    setSendingDirect(true);
+    try {
+      const ok = await onDirectSendTask(buildTaskPayload());
+      if (ok !== false) {
+        setAnnotations([]);
+        setActiveDrawer("none");
+        // Keep live `tokenOverrides` rendered until Agent edits trigger hot-reload so preview does not flash backward.
+        showFeedback("已发送标注任务给 Agent，修改完成后将自动刷新画布", 3200);
+      } else {
+        showFeedback("当前对话暂不可直接发送，可点击「填入对话」暂存", 3200);
+      }
+    } finally {
+      setSendingDirect(false);
+    }
+  };
+
+  const handleViewportPointerDown = (
+    event: React.PointerEvent<HTMLDivElement>,
+  ) => {
+    if (!multiBoard || (canvasMode !== "pan" && event.button !== 1)) return;
+    event.preventDefault();
+    panCleanupRef.current?.();
+    panStateRef.current = {
+      startX: event.clientX,
+      startY: event.clientY,
+      originX: camera.x,
+      originY: camera.y,
+    };
+    setPanning(true);
+    const onMove = (e: PointerEvent) => {
+      const state = panStateRef.current;
+      if (!state) return;
+      setCamera((prev) => ({
+        ...prev,
+        x: state.originX + (e.clientX - state.startX),
+        y: state.originY + (e.clientY - state.startY),
+      }));
+    };
+    const cleanup = () => {
+      panStateRef.current = null;
+      setPanning(false);
+      window.removeEventListener("pointermove", onMove);
+      window.removeEventListener("pointerup", cleanup);
+      window.removeEventListener("pointercancel", cleanup);
+      window.removeEventListener("blur", cleanup);
+      if (panCleanupRef.current === cleanup) {
+        panCleanupRef.current = null;
+      }
+    };
+    panCleanupRef.current = cleanup;
+    window.addEventListener("pointermove", onMove);
+    window.addEventListener("pointerup", cleanup);
+    window.addEventListener("pointercancel", cleanup);
+    window.addEventListener("blur", cleanup);
+  };
+
+  const handleViewportWheel = (event: React.WheelEvent<HTMLDivElement>) => {
+    if (!multiBoard) return;
+    if (event.ctrlKey || event.metaKey) {
+      event.preventDefault();
+      const factor = event.deltaY < 0 ? 1.1 : 0.9;
+      setCamera((prev) => ({
+        ...prev,
+        scale: clamp(
+          Number((prev.scale * factor).toFixed(3)),
+          MIN_SCALE,
+          MAX_SCALE,
+        ),
+      }));
+    } else if (canvasMode === "pan") {
+      setCamera((prev) => ({
+        ...prev,
+        x: prev.x - event.deltaX,
+        y: prev.y - event.deltaY,
+      }));
+    }
+  };
+
+  const handleBoardDragMove = useCallback(
+    (boardId: string, dx: number, dy: number) => {
+      setArtboards((prev) =>
+        prev.map((board) =>
+          board.id === boardId
+            ? {
+                ...board,
+                x: Math.round(board.x + dx / camera.scale),
+                y: Math.round(board.y + dy / camera.scale),
+              }
+            : board,
+        ),
+      );
+    },
+    [camera.scale],
+  );
+
+  const handleBoardResizeWidth = useCallback(
+    (boardId: string, nextWidth: number) => {
+      setArtboards((prev) =>
+        prev.map((board) =>
+          board.id === boardId ? { ...board, width: nextWidth } : board,
+        ),
+      );
+    },
+    [],
+  );
+
+  if (viewMode === "source") {
+    return (
+      <div className="design-canvas-source">
+        <CodeView content={rawSource} wrap />
+      </div>
+    );
+  }
+
+  const numberedAnnotations = useMemo<NumberedAnnotation[]>(
+    () =>
+      annotations.map((annotation, idx) => ({
+        annotation,
+        index: idx + 1,
+      })),
+    [annotations],
+  );
+
+  const runtimeErrorValues = Object.values(runtimeErrors).filter(Boolean);
+
+  return (
+    <div
+      className={`design-canvas-pane${boardDragging || panning ? " is-dragging" : ""}${activeDrawer !== "none" ? " has-drawer" : ""}${pendingAnnotation ? " has-popover" : ""}`}
+      data-mode={canvasMode}
+      data-multi-board={multiBoard ? "true" : "false"}
+    >
+      {loading && artboards.length === 0 ? (
+        <div className="design-canvas-center">
+          <StateBlock kind="loading">
+            <LoaderCircle size={15} className="spin" /> 正在加载设计画布…
+          </StateBlock>
+        </div>
+      ) : loadError ? (
+        <div className="design-canvas-center">
+          <EmptyState
+            icon={<FileCode2 size={22} />}
+            title="无法加载设计画布"
+            description={loadError}
+            action={
+              <Button
+                variant="subtle"
+                size="xs"
+                leading={<RotateCw size={13} />}
+                onClick={() => setInternalReload((n) => n + 1)}
+              >
+                重试
+              </Button>
+            }
+          />
+        </div>
+      ) : (
+        <div
+          ref={viewportRef}
+          className={`design-canvas-viewport${multiBoard ? " is-infinite" : " is-single"}${panning ? " is-panning" : ""}`}
+          style={
+            multiBoard
+              ? {
+                  backgroundPosition: `${((camera.x % 20) + 20) % 20}px ${((camera.y % 20) + 20) % 20}px`,
+                }
+              : undefined
+          }
+          onPointerDown={handleViewportPointerDown}
+          onWheel={handleViewportWheel}
+        >
+          {multiBoard ? (
+            <div
+              className="design-canvas-stage"
+              style={{
+                transform: `translate3d(${camera.x}px, ${camera.y}px, 0) scale(${camera.scale})`,
+              }}
+            >
+              {artboards.map((board) => (
+                <ArtboardFrame
+                  key={board.id}
+                  board={board}
+                  mode={canvasMode}
+                  themeSnapshot={themeSnapshot}
+                  tokenOverrides={effectiveIframeTokens}
+                  reloadSeq={effectiveReload}
+                  annotations={numberedAnnotations.filter(
+                    (item) => item.annotation.artboardId === board.id,
+                  )}
+                  hoverElement={hoverByBoard[board.id] ?? null}
+                  cameraScale={camera.scale}
+                  onReady={handleBoardReady}
+                  onRuntimeError={handleBoardError}
+                  onDecision={(text) => onDispatchTask?.(text)}
+                  onHoverInspect={handleHoverInspect}
+                  onPickAnnotation={handlePickAnnotation}
+                  onSelectAnnotation={() => setActiveDrawer("annotations")}
+                  onDragMove={handleBoardDragMove}
+                  onResizeWidth={handleBoardResizeWidth}
+                  onDraggingChange={setBoardDragging}
+                  multiBoard
+                />
+              ))}
+            </div>
+          ) : (
+            artboards[0] && (
+              <ArtboardFrame
+                board={artboards[0]}
+                mode={canvasMode}
+                themeSnapshot={themeSnapshot}
+                tokenOverrides={effectiveIframeTokens}
+                reloadSeq={effectiveReload}
+                annotations={numberedAnnotations}
+                hoverElement={hoverByBoard[artboards[0].id] ?? null}
+                cameraScale={1}
+                onReady={handleBoardReady}
+                onRuntimeError={handleBoardError}
+                onDecision={(text) => onDispatchTask?.(text)}
+                onHoverInspect={handleHoverInspect}
+                onPickAnnotation={handlePickAnnotation}
+                onSelectAnnotation={() => setActiveDrawer("annotations")}
+                multiBoard={false}
+              />
+            )
+          )}
+
+          {/* Spatial annotation draft composer popover */}
+          {pendingAnnotation && (
+            <div
+              className="design-annotation-popover"
+              role="dialog"
+              aria-label="添加画布标注任务"
+            >
+              <div className="design-annotation-popover-head">
+                <div className="design-annotation-target">
+                  <strong>{pendingAnnotation.artboardTitle}</strong>
+                  <span>
+                    {pendingAnnotation.element
+                      ? `${pendingAnnotation.element.selector} · ${pendingAnnotation.element.rect.width}×${pendingAnnotation.element.rect.height}`
+                      : `坐标 (${pendingAnnotation.x}, ${pendingAnnotation.y})`}
+                  </span>
+                </div>
+                <IconButton
+                  size="xs"
+                  label="取消标注"
+                  onClick={() => setPendingAnnotation(null)}
+                >
+                  <X size={13} />
+                </IconButton>
+              </div>
+              {pendingAnnotation.element && (
+                <div className="design-annotation-meta">
+                  {[
+                    pendingAnnotation.element.styles.fontSize,
+                    pendingAnnotation.element.styles.fontWeight
+                      ? `w${pendingAnnotation.element.styles.fontWeight}`
+                      : "",
+                    pendingAnnotation.element.styles.color,
+                  ]
+                    .filter(Boolean)
+                    .join(" · ")}
+                </div>
+              )}
+              <textarea
+                className="design-annotation-input"
+                aria-label="设计修改任务描述"
+                autoFocus
+                rows={2}
+                placeholder="输入修改任务（如：提亮次级字到 #C8C8CC、去掉 1px 边框）…"
+                value={pendingComment}
+                onChange={(e) => setPendingComment(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === "Escape") {
+                    e.preventDefault();
+                    setPendingAnnotation(null);
+                  } else if (e.key === "Enter" && !e.shiftKey) {
+                    e.preventDefault();
+                    commitPendingAnnotation();
+                  }
+                }}
+              />
+              <div className="design-annotation-popover-foot">
+                <Button
+                  variant="ghost"
+                  size="xs"
+                  onClick={() => setPendingAnnotation(null)}
+                >
+                  取消
+                </Button>
+                <Button
+                  variant="primary"
+                  size="xs"
+                  disabled={!pendingComment.trim()}
+                  leading={<ArrowUp size={12} />}
+                  onClick={commitPendingAnnotation}
+                >
+                  添加标注
+                </Button>
+              </div>
+            </div>
+          )}
+
+          {/* Side drawer for Annotations / Token Studio / DESIGN.md contract */}
+          {activeDrawer !== "none" && (
+            <aside
+              className="design-canvas-drawer"
+              aria-label={
+                activeDrawer === "annotations"
+                  ? "画布标注任务"
+                  : activeDrawer === "tokens"
+                    ? "Design Token 调参"
+                    : "DESIGN.md 设计规范"
+              }
+            >
+              <div className="design-drawer-head">
+                <strong>
+                  {activeDrawer === "annotations"
+                    ? `标注任务 (${annotations.length})`
+                    : activeDrawer === "tokens"
+                      ? `Token 调参 (${Object.keys(baseTokens).length})`
+                      : `DESIGN.md 规范`}
+                </strong>
+                <IconButton
+                  size="xs"
+                  label="关闭侧栏"
+                  onClick={() => setActiveDrawer("none")}
+                >
+                  <X size={13.5} />
+                </IconButton>
+              </div>
+
+              <div className="design-drawer-body">
+                {activeDrawer === "annotations" && (
+                  <>
+                    {annotations.length === 0 ? (
+                      <p className="design-drawer-empty">
+                        切换到「标注」模式后，点击画布上任意元素即可添加修改任务并发送给
+                        Agent。
+                      </p>
+                    ) : (
+                      <ol className="design-annotation-list">
+                        {annotations.map((ann, idx) => (
+                          <li key={ann.id} className="design-annotation-item">
+                            <div className="design-annotation-item-head">
+                              <Badge tone="brand">#{idx + 1}</Badge>
+                              <span className="design-annotation-item-board">
+                                {ann.artboardTitle}
+                              </span>
+                              <IconButton
+                                size="xs"
+                                label={`删除标注 ${idx + 1}`}
+                                onClick={() =>
+                                  setAnnotations((prev) =>
+                                    prev.filter((item) => item.id !== ann.id),
+                                  )
+                                }
+                              >
+                                <Trash2 size={12.5} />
+                              </IconButton>
+                            </div>
+                            {ann.element?.selector && (
+                              <code className="design-annotation-selector">
+                                {ann.element.selector}
+                              </code>
+                            )}
+                            <p className="design-annotation-comment">
+                              {ann.comment}
+                            </p>
+                          </li>
+                        ))}
+                      </ol>
+                    )}
+                    {designDoc && (
+                      <label className="design-sync-checkbox">
+                        <input
+                          type="checkbox"
+                          checked={syncDesignDoc}
+                          onChange={(e) => setSyncDesignDoc(e.target.checked)}
+                        />
+                        <span>同时要求 Agent 同步更新 {designDoc.path}</span>
+                      </label>
+                    )}
+                  </>
+                )}
+
+                {activeDrawer === "tokens" && (
+                  <>
+                    {Object.keys(baseTokens).length === 0 ? (
+                      <p className="design-drawer-empty">
+                        当前原型未声明 CSS Custom Properties（如{" "}
+                        <code>--color-canvas</code>）。让 Agent 使用 CSS
+                        变量即可在此实时调色和调间距。
+                      </p>
+                    ) : (
+                      <div className="design-token-list">
+                        {Object.entries(baseTokens).map(([name, orig]) => {
+                          const currentVal = tokenOverrides[name] ?? orig;
+                          // Classify control widget from the stable base token value (`orig`) so typing
+                          // partial hex strings never unmounts ColorField or shifts Slider bounds mid-drag.
+                          const baseKind = classifyTokenValue(orig);
+                          const origHex =
+                            baseKind === "color"
+                              ? normalizeHexColor(orig)
+                              : null;
+                          const currentHex = origHex
+                            ? normalizeHexColor(currentVal)
+                            : null;
+                          const origLength =
+                            baseKind === "length" ? parseLengthPx(orig) : null;
+                          const currentLength =
+                            origLength && origLength.unit === "px"
+                              ? (parseLengthPx(currentVal) ?? origLength)
+                              : null;
+                          const sliderMin =
+                            origLength && origLength.num < 0
+                              ? Math.floor(origLength.num * 2)
+                              : 0;
+                          const sliderMax = origLength
+                            ? Math.max(
+                                48,
+                                Math.ceil(Math.abs(origLength.num) * 2),
+                              )
+                            : 48;
+                          const sliderStep =
+                            origLength && !Number.isInteger(origLength.num)
+                              ? 0.5
+                              : 1;
+                          return (
+                            <div key={name} className="design-token-row">
+                              <div className="design-token-row-head">
+                                <code>{name}</code>
+                                {tokenOverrides[name] !== undefined &&
+                                  tokenOverrides[name] !== orig && (
+                                    <button
+                                      type="button"
+                                      className="design-token-reset"
+                                      onClick={() =>
+                                        setTokenOverrides((prev) => {
+                                          const next = { ...prev };
+                                          delete next[name];
+                                          return next;
+                                        })
+                                      }
+                                    >
+                                      重置
+                                    </button>
+                                  )}
+                              </div>
+                              {origHex ? (
+                                <ColorField
+                                  label={name}
+                                  value={currentVal}
+                                  swatchColor={currentHex ?? origHex}
+                                  error={
+                                    currentVal.trim() && !currentHex
+                                      ? "请输入有效十六进制色值（如 #d97757）"
+                                      : undefined
+                                  }
+                                  onChange={(val) =>
+                                    setTokenOverrides((prev) => ({
+                                      ...prev,
+                                      [name]: val.slice(0, 64),
+                                    }))
+                                  }
+                                />
+                              ) : origLength &&
+                                origLength.unit === "px" &&
+                                currentLength ? (
+                                <Slider
+                                  label={name}
+                                  min={sliderMin}
+                                  max={sliderMax}
+                                  step={sliderStep}
+                                  value={clamp(
+                                    currentLength.num,
+                                    sliderMin,
+                                    sliderMax,
+                                  )}
+                                  formatValue={(n) => `${n}px`}
+                                  onChange={(n) =>
+                                    setTokenOverrides((prev) => ({
+                                      ...prev,
+                                      [name]: `${n}px`,
+                                    }))
+                                  }
+                                />
+                              ) : (
+                                <TextInput
+                                  size="sm"
+                                  aria-label={name}
+                                  value={currentVal}
+                                  onChange={(e) =>
+                                    setTokenOverrides((prev) => ({
+                                      ...prev,
+                                      [name]: e.target.value.slice(0, 120),
+                                    }))
+                                  }
+                                />
+                              )}
+                            </div>
+                          );
+                        })}
+                      </div>
+                    )}
+                  </>
+                )}
+
+                {activeDrawer === "designDoc" && (
+                  <>
+                    {designDoc ? (
+                      <div className="design-doc-summary">
+                        <div className="design-doc-title-row">
+                          <strong>{designDoc.title}</strong>
+                          <Badge tone="neutral">{designDoc.path}</Badge>
+                        </div>
+                        {designDoc.rules.length > 0 && (
+                          <div className="design-doc-section">
+                            <h4>核心约束</h4>
+                            <ul>
+                              {designDoc.rules.map((rule, idx) => (
+                                <li key={idx}>{rule}</li>
+                              ))}
+                            </ul>
+                          </div>
+                        )}
+                        {designDoc.headings.length > 0 && (
+                          <div className="design-doc-section">
+                            <h4>规范章节</h4>
+                            <div className="design-doc-tags">
+                              {designDoc.headings.map((h) => (
+                                <Badge key={h} tone="neutral">
+                                  {h}
+                                </Badge>
+                              ))}
+                            </div>
+                          </div>
+                        )}
+                        {onOpenFile && (
+                          <Button
+                            variant="subtle"
+                            size="sm"
+                            fullWidth
+                            leading={<BookOpen size={13.5} />}
+                            onClick={() => onOpenFile(designDoc.path)}
+                          >
+                            打开 {designDoc.path}
+                          </Button>
+                        )}
+                      </div>
+                    ) : (
+                      <div className="design-doc-empty">
+                        <p className="design-drawer-empty">
+                          当前项目根目录未检测到 <code>DESIGN.md</code>。
+                        </p>
+                        {onDispatchTask && (
+                          <Button
+                            variant="subtle"
+                            size="sm"
+                            fullWidth
+                            onClick={() =>
+                              onDispatchTask(
+                                "请结合当前项目与设计画布原型，在项目根目录起草一份 DESIGN.md 设计系统规范文档（包含核心色彩、圆角、字阶、组件边界与交互规范）。",
+                              )
+                            }
+                          >
+                            让 Agent 起草 DESIGN.md
+                          </Button>
+                        )}
+                      </div>
+                    )}
+                  </>
+                )}
+              </div>
+
+              {pendingTaskCount > 0 && (
+                <div className="design-drawer-foot">
+                  {onDispatchTask && (
+                    <Button
+                      variant="subtle"
+                      size="sm"
+                      fullWidth
+                      onClick={handleStageToConversation}
+                    >
+                      填入对话 ({pendingTaskCount})
+                    </Button>
+                  )}
+                  {onDirectSendTask && (
+                    <Button
+                      variant="primary"
+                      size="sm"
+                      fullWidth
+                      busy={sendingDirect}
+                      leading={<Send size={13} />}
+                      onClick={() => void handleDirectSend()}
+                    >
+                      直接发送给 Agent
+                    </Button>
+                  )}
+                </div>
+              )}
+            </aside>
+          )}
+
+          {/* Runtime / truncation warning banner */}
+          {(runtimeErrorValues.length > 0 || sourceTruncated) && (
+            <div className="design-canvas-notice">
+              <NoticeBanner tone="warning">
+                {runtimeErrorValues.length > 0
+                  ? `原型脚本异常：${runtimeErrorValues[0]}`
+                  : "设计文件超过 2 MiB 上限，已截断预览；建议拆分为多画板或精简资源。"}
+              </NoticeBanner>
+            </div>
+          )}
+
+          {dispatchFeedback && (
+            <div className="design-canvas-toast" role="status">
+              {dispatchFeedback}
+            </div>
+          )}
+
+          {/* Bottom floating Agentic Design toolbar */}
+          <div
+            className="design-canvas-dock"
+            role="toolbar"
+            aria-label="设计画布工具栏"
+          >
+            <div className="design-dock-pill">
+              <Segmented<CanvasMode>
+                label="画布操作模式"
+                size="sm"
+                value={canvasMode}
+                onChange={(next) => {
+                  setCanvasMode(next);
+                  if (next !== "annotate") {
+                    setPendingAnnotation(null);
+                    setHoverByBoard({});
+                  }
+                }}
+                options={[
+                  {
+                    value: "interact",
+                    label: (
+                      <span className="design-mode-item">
+                        <Eye size={12.5} /> 交互
+                      </span>
+                    ),
+                  },
+                  {
+                    value: "annotate",
+                    label: (
+                      <span className="design-mode-item">
+                        <MousePointerClick size={12.5} /> 标注
+                      </span>
+                    ),
+                  },
+                  ...(multiBoard
+                    ? [
+                        {
+                          value: "pan" as const,
+                          label: (
+                            <span className="design-mode-item">
+                              <Hand size={12.5} /> 平移
+                            </span>
+                          ),
+                        },
+                      ]
+                    : []),
+                ]}
+              />
+
+              <span className="design-dock-sep" aria-hidden="true" />
+
+              <IconButton
+                size="xs"
+                label="标注任务清单"
+                active={activeDrawer === "annotations"}
+                onClick={() =>
+                  setActiveDrawer((cur) =>
+                    cur === "annotations" ? "none" : "annotations",
+                  )
+                }
+              >
+                <MessageSquarePlus size={14} />
+              </IconButton>
+
+              <IconButton
+                size="xs"
+                label="Design Token 实时调参"
+                active={activeDrawer === "tokens"}
+                onClick={() =>
+                  setActiveDrawer((cur) =>
+                    cur === "tokens" ? "none" : "tokens",
+                  )
+                }
+              >
+                <SlidersHorizontal size={14} />
+              </IconButton>
+
+              <button
+                type="button"
+                className={`design-doc-chip${activeDrawer === "designDoc" ? " is-active" : ""}${designDoc ? " is-linked" : ""}`}
+                title={
+                  designDoc
+                    ? `已关联项目规范 ${designDoc.path}`
+                    : "查看或起草 DESIGN.md 设计规范"
+                }
+                onClick={() =>
+                  setActiveDrawer((cur) =>
+                    cur === "designDoc" ? "none" : "designDoc",
+                  )
+                }
+              >
+                <BookOpen size={12.5} />
+                <span>DESIGN.md</span>
+              </button>
+
+              {multiBoard && (
+                <>
+                  <span className="design-dock-sep" aria-hidden="true" />
+                  <IconButton
+                    size="xs"
+                    label="缩小画布"
+                    onClick={() =>
+                      setCamera((c) => ({
+                        ...c,
+                        scale: clamp(
+                          Number((c.scale / 1.2).toFixed(3)),
+                          MIN_SCALE,
+                          MAX_SCALE,
+                        ),
+                      }))
+                    }
+                  >
+                    <ZoomOut size={13.5} />
+                  </IconButton>
+                  <button
+                    type="button"
+                    className="design-zoom-readout"
+                    title="适应画布"
+                    onClick={fitCanvas}
+                  >
+                    {Math.round(camera.scale * 100)}%
+                  </button>
+                  <IconButton
+                    size="xs"
+                    label="放大画布"
+                    onClick={() =>
+                      setCamera((c) => ({
+                        ...c,
+                        scale: clamp(
+                          Number((c.scale * 1.2).toFixed(3)),
+                          MIN_SCALE,
+                          MAX_SCALE,
+                        ),
+                      }))
+                    }
+                  >
+                    <ZoomIn size={13.5} />
+                  </IconButton>
+                  <IconButton size="xs" label="重置视图" onClick={fitCanvas}>
+                    <RotateCcw size={13} />
+                  </IconButton>
+                </>
+              )}
+
+              {pendingTaskCount > 0 && onDispatchTask && (
+                <>
+                  <span className="design-dock-sep" aria-hidden="true" />
+                  <Button
+                    variant="primary"
+                    size="xs"
+                    leading={<Send size={12} />}
+                    onClick={handleStageToConversation}
+                  >
+                    发送到对话 ({pendingTaskCount})
+                  </Button>
+                </>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}

@@ -4846,7 +4846,7 @@ mod tests {
             permission_mode: None,
         };
         for enabled in [true, false] {
-            std::fs::write(dir.path().join("skills.json"), serde_json::json!({"platform":{"platform:continue-context":if enabled { "enabled" } else { "disabled" }}}).to_string()).unwrap();
+            std::fs::write(dir.path().join("skills.json"), serde_json::json!({"platform":{"platform:continue-context":if enabled { "enabled" } else { "disabled" },"platform:continue-design-canvas":if enabled { "enabled" } else { "disabled" }}}).to_string()).unwrap();
             let command = Claude::default()
                 .command("claude", "/tmp", None, &config)
                 .unwrap();
