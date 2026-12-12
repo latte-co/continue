@@ -856,6 +856,7 @@ export function Sidebar({
           {sectionToggle("projects", "项目")}
           <IconButton
             size="sm"
+            className="section-heading-action"
             label="添加项目"
             title="添加项目"
             onClick={(event) => {

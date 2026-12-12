@@ -23,6 +23,7 @@ import {
   SESSION_STATES_RESET_LIMIT,
 } from "./sessionStateSync";
 import { projectOrderKey } from "./projectOrder";
+import styleCss from "./style.css?inline";
 const mocks = vi.hoisted(() => ({ request: vi.fn() }));
 vi.mock("./api", () => ({ request: mocks.request, message: String }));
 const session = (status: Session["status"], unread = false): Session => ({
@@ -1970,4 +1971,26 @@ it("transitions side-chat running and background-task signals into unread solid 
       .getByRole("img", { name: "未读" })
       .classList.contains("ui-signal-unread"),
   ).toBe(true);
+});
+
+it("reveals the Add Project header action on section-heading hover or keyboard focus with unified row hover", () => {
+  render(<Sidebar state={state([session("completed")])} />);
+  const addProject = screen.getByRole("button", { name: "添加项目" });
+  expect(addProject.classList.contains("section-heading-action")).toBe(true);
+  expect(addProject.closest(".section-heading")).toBeTruthy();
+
+  const hiddenRule = styleCss.match(
+    /\.section-heading\s+\.section-heading-action\s*\{([^}]*)\}/,
+  );
+  expect(hiddenRule?.[1]).toContain("opacity: 0");
+  expect(hiddenRule?.[1]).toContain("pointer-events: none");
+
+  const revealRule = styleCss.match(
+    /\.section-heading:hover\s+\.section-heading-action,\s*\.section-heading:has\(:focus-visible\)\s+\.section-heading-action\s*\{([^}]*)\}/,
+  );
+  expect(revealRule?.[1]).toContain("opacity: 1");
+  expect(revealRule?.[1]).toContain("pointer-events: auto");
+
+  const rowHoverRule = styleCss.match(/\.section-heading:hover\s*\{([^}]*)\}/);
+  expect(rowHoverRule?.[1]).toContain("background: var(--color-hover)");
 });
