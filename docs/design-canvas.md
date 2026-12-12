@@ -137,22 +137,22 @@ Field rules:
 
 ### 4.1 CSP & WebView Isolation
 
-- Main WebView CSP (`apps/desktop/src-tauri/tauri.conf.json`) keeps `script-src 'self'` and `object-src 'none'` strictly intact, relaxing only `frame-src` to `'self' blob:` so isolated sandboxed `<iframe>` previews can mount Blob URL documents without enabling `eval`, inline scripts in the main window, or remote frames.
+- Main WebView CSP (`apps/desktop/src-tauri/tauri.conf.json`) keeps `script-src 'self'` and `object-src 'none'` strictly intact, relaxing only `frame-src` to `'self' continue-sandbox: http://continue-sandbox.localhost https://continue-sandbox.localhost blob:` so sandboxed `<iframe>` previews can mount isolated documents without enabling `eval`, inline scripts in the main window, or remote frames.
+- **Desktop custom URI scheme (`continue-sandbox://`)**: Per W3C CSP3, `blob:` and `srcdoc` iframes inherit their parent document's CSP, which would cause the main WebView's `script-src 'self'` to block inline prototype scripts and the `continue-canvas` bridge in production WKWebView/WebKitGTK/WebView2. To keep the main WebView's strict CSP intact while enabling interactive prototypes, the Tauri shell (`apps/desktop/src-tauri/src/prototype_sandbox.rs`) registers an ephemeral in-memory custom protocol `continue-sandbox` (`continue-sandbox://localhost/<uuid>` on macOS/Linux, `http://continue-sandbox.localhost/<uuid>` on Windows) backed by a bounded LRU/FIFO store (`64` entries, `3 MiB` per document, `32 MiB` total, cleared on main page reload) and serves each document over `GET` with its own standalone offline `Content-Security-Policy` HTTP header. Standalone browser dev/E2E environments without Tauri fall back cleanly to Blob URLs / `srcDoc`.
 - Every prototype `<iframe>` is mounted strictly with:
   ```html
   <iframe
     sandbox="allow-scripts"
     referrerpolicy="no-referrer"
-    loading="lazy"
   />
   ```
   - **No `allow-same-origin`**: Forces an opaque (`null`) origin. The sandboxed document cannot access `window.parent`, `window.top`, `localStorage`, cookies, or `window.__TAURI_INTERNALS__`.
   - **No `allow-top-navigation`**, **no `allow-popups`**, **no `allow-modals`**, **no `allow-downloads`**.
-- **Document-level strict CSP injection**: Before creating the Blob URL, `prototypeSandbox.ts` parses the HTML with the HTML5 `DOMParser` (preventing HTML-comment `<head>` spoofing, quoted `>` attribute bypasses, and `String.prototype.replace` `$`-metacharacter expansion), strips all author-supplied `<meta http-equiv="Content-Security-Policy">`, `<meta http-equiv="refresh">`, and `<base>` elements, sanitizes injected CSS custom property values, and prepends:
+- **Document-level strict CSP enforcement**: In addition to the HTTP `Content-Security-Policy` header served by `continue-sandbox://`, `prototypeSandbox.ts` parses the HTML with the HTML5 `DOMParser` (preventing HTML-comment `<head>` spoofing, quoted `>` attribute bypasses, and `String.prototype.replace` `$`-metacharacter expansion), strips all author-supplied `<meta http-equiv="Content-Security-Policy">`, `<meta http-equiv="refresh">`, and `<base>` elements, sanitizes injected CSS custom property values, and prepends:
   ```html
   <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data: blob:; font-src data:; media-src data: blob:; connect-src 'none'; frame-src 'none'; object-src 'none'; form-action 'none'; base-uri 'none'">
   ```
-  This guarantees zero external network exfiltration (`fetch`, `XMLHttpRequest`, `WebSocket`, external `<img>`/`<script>`/`<link>` are all blocked by the browser engine) while still permitting rich local CSS, inline SVG, Canvas 2D, system fonts (`PingFang SC`, `SF Pro`), and interactive ES6 JavaScript.
+  This guarantees zero external or local network exfiltration (`fetch`, `XMLHttpRequest`, `WebSocket`, `http://ipc.localhost/`, `continue-sandbox://` re-reads, and external `<img>`/`<script>`/`<link>` are all blocked by the browser engine) while still permitting rich local CSS, inline SVG, Canvas 2D, system fonts (`PingFang SC`, `SF Pro`), and interactive ES6 JavaScript. Verified end-to-end in real macOS `WKWebView` by `scripts/test-prototype-sandbox.py`.
 
 ### 4.2 Authenticated Bridge Protocol (`continue-canvas` v1)
 
@@ -174,7 +174,9 @@ All communication between the host React app and each sandboxed `<iframe>` uses 
 ### 4.3 Resource & Performance Bounds
 
 - **Source size limits**: Inline fence max `512 KiB`; file-backed prototype max `2 MiB`; `*.canvas.json` manifest max `256 KiB` with at most `16` artboards.
-- **Active sandbox cap (LRU)**: At most `6` inline conversation iframes stay mounted simultaneously; offscreen cards mount lazily via `IntersectionObserver` (disconnected once mounted) and gracefully release Blob URLs on unmount or LRU eviction (with one-click reactivation).
+- **Active sandbox cap (LRU)**: At most `6` inline conversation iframes stay mounted simultaneously; offscreen cards mount lazily via `IntersectionObserver` (disconnected once mounted) and gracefully release registered custom-protocol documents / Blob URLs on unmount or LRU eviction (with one-click reactivation).
+- **Context fencing (cross-project / cross-host isolation)**: Canvas tabs remember their originating `(hostId, project)` pair. If the user switches the conversation to a different project or host while an older canvas tab remains open, Continue fences task dispatch (`onDispatchTask`, `onDirectSendTask`, sandbox `decision` drafts), file opening (`onOpenFile`), and `TurnChanges` auto-reload until the active conversation matches the tab's `(hostId, project)`, surfacing a clear warning banner instead of routing tasks into the wrong Agent.
+- **Transactional task dispatch & non-destructive reload**: Direct-send snapshots the submitted annotation IDs and token diffs before awaiting send completion, removing only confirmed annotations so edits added mid-flight are preserved. Auto-reload prunes only token overrides that match previously submitted values and never wipes uncommitted token tweaks.
 - **Light-DOM `textContent` invariance**: Inline `<PrototypePreview>` keeps the raw code `<pre hidden>` in the light DOM, renders chrome labels via CSS `attr(data-label)` / `aria-label`, and excludes interactive chrome containers in `annotations.ts`, preserving exact character offsets for `AnnotationUI.tsx`.
 
 ---

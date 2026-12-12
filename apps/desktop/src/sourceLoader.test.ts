@@ -72,3 +72,30 @@ it("fences late responses and rejects oversized media without downloading remain
     loadSource("local", "p", "s", "file", () => true),
   ).rejects.toThrow("16 MiB");
 });
+it("stops chunked reads once maxBytes is reached and marks the result truncated", async () => {
+  const chunk = Array(65536).fill(97);
+  mocks.request.mockImplementation(
+    async (_host: string, req: { offset: number }) => ({
+      kind: "source_preview",
+      data: chunk,
+      mime_type: "text/plain",
+      size: 4 * 1024 * 1024,
+      next: req.offset + chunk.length,
+      has_more: req.offset + chunk.length < 4 * 1024 * 1024,
+    }),
+  );
+  const result = await loadSource(
+    "local",
+    "p",
+    undefined,
+    "design/large.html",
+    () => true,
+    true,
+    "preview_source",
+    100_000,
+  );
+  expect(mocks.request).toHaveBeenCalledTimes(2);
+  expect(result.bytes.length).toBe(100_000);
+  expect(result.size).toBe(4 * 1024 * 1024);
+  expect(result.truncated).toBe(true);
+});

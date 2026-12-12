@@ -5,17 +5,28 @@ import {
   fireEvent,
   render,
   screen,
+  waitFor,
 } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { annotationRange } from "./annotations";
 import { MessageActionsProvider, MessageContent } from "./MessageContent";
 import { CANVAS_CHANNEL, CANVAS_PROTOCOL_VERSION } from "./prototypeSandbox";
 
+const tauriMocks = vi.hoisted(() => ({
+  invoke: vi.fn(),
+}));
+
+vi.mock("@tauri-apps/api/core", () => ({
+  invoke: tauriMocks.invoke,
+}));
+
 beforeEach(() => {
+  tauriMocks.invoke.mockReset();
   vi.useFakeTimers();
 });
 
 afterEach(() => {
+  delete (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__;
   vi.useRealTimers();
   cleanup();
 });
@@ -212,5 +223,92 @@ describe("PrototypePreview in MessageContent", () => {
       screen.getByRole("menuitem", { name: "查看源码（文件树）" }),
     );
     expect(openFile).toHaveBeenCalledWith("design/flow.canvas.json");
+  });
+
+  it("keeps incomplete streaming prototypes unmounted even after long pauses until closing tags arrive", () => {
+    const partialMarkdown = [
+      "```prototype",
+      "<!doctype html><html><body><button>Hi</button><script>const n = ",
+      "```",
+    ].join("\n");
+    const { container, rerender } = render(
+      <MessageActionsProvider value={{}}>
+        <MessageContent text={partialMarkdown} />
+      </MessageActionsProvider>,
+    );
+
+    // Even after advancing well beyond the old 280ms timer, an unclosed <script> must stay in loading state.
+    act(() => {
+      vi.advanceTimersByTime(5000);
+    });
+    expect(container.querySelector("iframe.prototype-iframe")).toBeNull();
+    expect(container.querySelector(".diagram-board-loading")).not.toBeNull();
+
+    // Once the closing tags arrive, the iframe mounts cleanly.
+    const completedMarkdown = [
+      "```prototype",
+      "<!doctype html><html><body><button>Hi</button><script>const n = 1;</script></body></html>",
+      "```",
+    ].join("\n");
+    rerender(
+      <MessageActionsProvider value={{}}>
+        <MessageContent text={completedMarkdown} />
+      </MessageActionsProvider>,
+    );
+    expect(container.querySelector("iframe.prototype-iframe")).not.toBeNull();
+  });
+
+  it("mounts via Tauri continue-sandbox:// protocol when running inside desktop WebView and releases on unmount", async () => {
+    vi.useRealTimers();
+    (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__ = {};
+    tauriMocks.invoke.mockImplementation(
+      async (cmd: string, args?: { id?: string }) => {
+        if (cmd === "prototype_sandbox_register") {
+          return {
+            id: "11111111-2222-4333-8444-555555555555",
+            url: "continue-sandbox://localhost/11111111-2222-4333-8444-555555555555",
+          };
+        }
+        if (cmd === "prototype_sandbox_release") {
+          return args?.id ?? null;
+        }
+        return null;
+      },
+    );
+
+    const { container, unmount } = render(
+      <MessageActionsProvider value={{}}>
+        <MessageContent
+          text={
+            "```prototype\n<!doctype html><html><body><p>Desktop</p></body></html>\n```"
+          }
+        />
+      </MessageActionsProvider>,
+    );
+
+    await waitFor(() => {
+      const iframe = container.querySelector(
+        "iframe.prototype-iframe",
+      ) as HTMLIFrameElement | null;
+      expect(iframe).not.toBeNull();
+      expect(iframe!.getAttribute("src")).toBe(
+        "continue-sandbox://localhost/11111111-2222-4333-8444-555555555555",
+      );
+      expect(iframe!.getAttribute("srcdoc")).toBeNull();
+    });
+    expect(tauriMocks.invoke).toHaveBeenCalledWith(
+      "prototype_sandbox_register",
+      expect.objectContaining({
+        html: expect.stringContaining("<p>Desktop</p>"),
+      }),
+    );
+
+    unmount();
+    await waitFor(() => {
+      expect(tauriMocks.invoke).toHaveBeenCalledWith(
+        "prototype_sandbox_release",
+        { id: "11111111-2222-4333-8444-555555555555" },
+      );
+    });
   });
 });

@@ -1711,6 +1711,9 @@ const WorkspacePage = memo(function WorkspacePage({
           tab.project && tabHostId === hostId && project?.id === tab.project.id
             ? project
             : (tab.project ?? project);
+        const tabMatchesConversation =
+          tabHostId === hostId &&
+          (tabProject?.id ?? "") === (project?.id ?? "");
         return (
           <section
             key={tab.id}
@@ -1745,17 +1748,24 @@ const WorkspacePage = memo(function WorkspacePage({
                   project={tabProject}
                   tab={tab}
                   active={active && !conversationActive && current === tab.id}
-                  connected={connected}
-                  events={parentEvents}
-                  lastTurnVersion={lastTurnVersion}
+                  connected={connected && tabHostId === hostId}
+                  events={tabMatchesConversation ? parentEvents : undefined}
+                  lastTurnVersion={
+                    tabMatchesConversation ? lastTurnVersion : undefined
+                  }
+                  contextMismatch={!tabMatchesConversation}
                   viewMode={canvasViewModes[tab.id] ?? "canvas"}
                   reloadTrigger={canvasReloadSeqs[tab.id] ?? 0}
                   onTitleResolved={(resolved) =>
                     setDesignCanvasTitle(workspaceId, tab.id, resolved)
                   }
-                  onOpenFile={openFile}
-                  onDispatchTask={stageDesignTask}
-                  onDirectSendTask={sendDesignTask}
+                  onOpenFile={tabMatchesConversation ? openFile : undefined}
+                  onDispatchTask={
+                    tabMatchesConversation ? stageDesignTask : undefined
+                  }
+                  onDirectSendTask={
+                    tabMatchesConversation ? sendDesignTask : undefined
+                  }
                 />
               ) : null
             ) : tab.kind === "terminal" ? (
