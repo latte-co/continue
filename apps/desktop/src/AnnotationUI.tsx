@@ -1273,6 +1273,9 @@ export const AnnotatedMessage = memo(function AnnotatedMessage({
       rects: { left: number; top: number; width: number; height: number }[];
     }[]
   >([]);
+  const [railMinHeight, setRailMinHeight] = useState<number | undefined>(
+    undefined,
+  );
   const restoreBodyFocusIfNeeded = () => {
     queueMicrotask(() => {
       if (
@@ -1404,6 +1407,7 @@ export const AnnotatedMessage = memo(function AnnotatedMessage({
       !entries.some((entry) => entry.source.message === message)
     ) {
       setMarks([]);
+      setRailMinHeight(undefined);
       return;
     }
     const measure = () => {
@@ -1534,9 +1538,11 @@ export const AnnotatedMessage = memo(function AnnotatedMessage({
         }
         placedTops[index] = top;
       }
-      const containerHeight = container.clientHeight || origin.height;
-      if (order.length > 0 && containerHeight > 0) {
-        const maxTop = Math.max(0, Math.round(containerHeight - MARKER_HEIGHT));
+      const naturalHeight =
+        bodyRect.height || root.offsetHeight || origin.height;
+      let requiredMinHeight: number | undefined;
+      if (order.length > 0 && naturalHeight > 0) {
+        const maxTop = Math.max(0, Math.round(naturalHeight - MARKER_HEIGHT));
         const lastIndex = order[order.length - 1];
         if (placedTops[lastIndex] > maxTop) {
           const minTop = Math.min(0, desiredTops[order[0]]);
@@ -1556,6 +1562,25 @@ export const AnnotatedMessage = memo(function AnnotatedMessage({
                 placedTops[index] = nextTop - packStep;
               }
             }
+          } else {
+            // More markers than the prose height can fit: reclaim unused top
+            // margin first, then reserve vertical height on the owning message
+            // so trailing markers never spill onto the following message.
+            const firstIndex = order[0];
+            const overflow = placedTops[lastIndex] - maxTop;
+            const shiftUp = Math.min(
+              overflow,
+              Math.max(0, placedTops[firstIndex]),
+            );
+            if (shiftUp > 0) {
+              for (const index of order) {
+                placedTops[index] -= shiftUp;
+              }
+            }
+            const needed = Math.ceil(placedTops[lastIndex] + MARKER_HEIGHT);
+            if (needed > Math.floor(naturalHeight)) {
+              requiredMinHeight = needed;
+            }
           }
         }
       }
@@ -1569,6 +1594,7 @@ export const AnnotatedMessage = memo(function AnnotatedMessage({
           pending,
         }),
       );
+      setRailMinHeight(requiredMinHeight);
       setMarks(positionedMarks);
     };
     measure();
@@ -1733,6 +1759,9 @@ export const AnnotatedMessage = memo(function AnnotatedMessage({
   return (
     <article
       className="assistant-message annotated-message"
+      style={
+        enabled && railMinHeight ? { minHeight: railMinHeight } : undefined
+      }
       data-annotations={
         enabled &&
         (!!pendingEntry ||

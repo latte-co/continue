@@ -267,4 +267,146 @@ test.describe("Continue web-ui standalone browser E2E", () => {
     );
     await expect(page.getByRole("dialog", { name: "注释 4" })).toBeVisible();
   });
+
+  for (const width of [360, 960]) {
+    test(`keeps 7 dense single-line annotations inside message 1 without overlapping message 2 marker 8 at ${width}px`, async ({
+      page,
+    }) => {
+      await page.setViewportSize({ width, height: 800 });
+      const host = new MockWorkbenchHost();
+      host.seedSession({
+        id: `sess-dense-ann-${width}`,
+        project_id: "proj-continue",
+        title: `密集批注回归-${width}`,
+        status: "completed",
+      });
+      const words = ["甲一", "乙二", "丙三", "丁四", "戊五", "己六", "庚七"];
+      host.appendEvent(`sess-dense-ann-${width}`, {
+        kind: "user",
+        request_id: "req-dense-1",
+        text: "请输出单行七词",
+      });
+      host.appendEvent(`sess-dense-ann-${width}`, {
+        kind: "text",
+        text: words.join(" "),
+      });
+      host.appendEvent(`sess-dense-ann-${width}`, {
+        kind: "user",
+        request_id: "req-dense-2",
+        text: "第二轮提问",
+      });
+      host.appendEvent(`sess-dense-ann-${width}`, {
+        kind: "text",
+        text: "第二条助手回复中的第八个目标片段",
+      });
+      await host.install(page);
+
+      await page.goto("/");
+      const sidebarToggle = page.getByRole("button", { name: "展开侧栏" });
+      if (await sidebarToggle.isVisible()) {
+        await sidebarToggle.click();
+      }
+      await page.getByText(`密集批注回归-${width}`).first().click();
+      const collapseSidebar = page.getByRole("button", { name: "收起侧栏" });
+      if (await collapseSidebar.isVisible()) {
+        await collapseSidebar.click();
+      }
+      await expect(
+        page.getByText("第二条助手回复中的第八个目标片段"),
+      ).toBeVisible();
+
+      const addAnnotationInMessage = async (
+        messageIndex: number,
+        needle: string,
+        comment: string,
+      ) => {
+        await page.evaluate(
+          ({ idx, target }) => {
+            const bodies = document.querySelectorAll(
+              ".annotated-message .annotation-body",
+            );
+            const body = bodies[idx];
+            if (!body) throw new Error(`missing annotation-body ${idx}`);
+            const walker = document.createTreeWalker(
+              body,
+              NodeFilter.SHOW_TEXT,
+            );
+            for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+              const text = node.textContent ?? "";
+              const offset = text.indexOf(target);
+              if (offset !== -1) {
+                const range = document.createRange();
+                range.setStart(node, offset);
+                range.setEnd(node, offset + target.length);
+                const sel = window.getSelection();
+                sel?.removeAllRanges();
+                sel?.addRange(range);
+                body.dispatchEvent(
+                  new MouseEvent("mouseup", { bubbles: true }),
+                );
+                return;
+              }
+            }
+            throw new Error(`text not found: ${target}`);
+          },
+          { idx: messageIndex, target: needle },
+        );
+        await page.getByRole("menuitem", { name: "添加注释" }).click();
+        await page.getByLabel("添加可选评论").fill(comment);
+        await page.getByRole("button", { name: "提交注释" }).click();
+      };
+
+      for (let i = 0; i < words.length; i++) {
+        await addAnnotationInMessage(0, words[i]!, `单行批注 ${i + 1}`);
+      }
+      await addAnnotationInMessage(1, "第八个目标片段", "第二条消息批注 8");
+
+      const firstMessageBox = await page
+        .locator(".annotated-message")
+        .nth(0)
+        .boundingBox();
+      const secondMessageBox = await page
+        .locator(".annotated-message")
+        .nth(1)
+        .boundingBox();
+      const marker7 = page.getByRole("button", { name: "查看注释 7" });
+      const marker8 = page.getByRole("button", { name: "查看注释 8" });
+      await expect(marker7).toBeVisible();
+      await expect(marker8).toBeVisible();
+      const marker7Box = await marker7.boundingBox();
+      const marker8Box = await marker8.boundingBox();
+      expect(firstMessageBox).not.toBeNull();
+      expect(secondMessageBox).not.toBeNull();
+      expect(marker7Box).not.toBeNull();
+      expect(marker8Box).not.toBeNull();
+
+      // Marker 7 must remain inside message 1 and strictly above message 2 and marker 8.
+      expect(marker7Box!.y + marker7Box!.height).toBeLessThanOrEqual(
+        firstMessageBox!.y + firstMessageBox!.height + 2,
+      );
+      expect(marker7Box!.y + marker7Box!.height).toBeLessThan(
+        secondMessageBox!.y,
+      );
+      expect(marker7Box!.y + marker7Box!.height).toBeLessThan(marker8Box!.y);
+
+      // Clicking marker 7 at its geometric center opens dialog 7 (never dialog 8).
+      await marker7.scrollIntoViewIfNeeded();
+      const m7AfterScroll = (await marker7.boundingBox())!;
+      await page.mouse.click(
+        m7AfterScroll.x + m7AfterScroll.width / 2,
+        m7AfterScroll.y + m7AfterScroll.height / 2,
+      );
+      await expect(page.getByRole("dialog", { name: "注释 7" })).toBeVisible();
+      await page.keyboard.press("Escape");
+
+      // Clicking marker 8 at its geometric center opens dialog 8.
+      await marker8.scrollIntoViewIfNeeded();
+      const m8AfterScroll = (await marker8.boundingBox())!;
+      await page.mouse.click(
+        m8AfterScroll.x + m8AfterScroll.width / 2,
+        m8AfterScroll.y + m8AfterScroll.height / 2,
+      );
+      await expect(page.getByRole("dialog", { name: "注释 8" })).toBeVisible();
+    });
+  }
 });

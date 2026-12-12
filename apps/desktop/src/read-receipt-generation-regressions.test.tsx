@@ -1304,6 +1304,206 @@ it("preserves background unread reminder across a parent-only baseline reset unt
   expect(v.current.session?.unread).toBe(false);
 });
 
+it.each(["incremental-then-reset", "reset-then-reset"] as const)(
+  "preserves background unread reminder across %s on the same server until tasks pane is opened",
+  async (sequence) => {
+    const f = await reviewFixture({ status: "completed", unread: false });
+    const v = f.hook.result;
+    const base = mocks.request.getMockImplementation()!;
+    let durableUnread = true;
+    let ackCount = 0;
+    mocks.request.mockImplementation(async (h, r: Request) => {
+      if (r.method === "mark_session_unread" && !r.unread) {
+        ackCount++;
+        durableUnread = false;
+        return {
+          kind: "session",
+          session: {
+            ...session(),
+            id: "s",
+            status: "completed",
+            unread: false,
+          },
+        };
+      }
+      return base(h, r);
+    });
+
+    focused = false;
+    const emitSync = async (reset: boolean, stateSeq: number) => {
+      await act(async () => {
+        window.dispatchEvent(
+          new CustomEvent(HOST_STREAM_EVENT, {
+            detail: {
+              host_id: "local",
+              server_id: "fixture-srv",
+              event: {
+                kind: "session_states",
+                server_id: "fixture-srv",
+                state_seq: stateSeq,
+                runtime_seq: 3,
+                reset,
+                upserts: reset
+                  ? [
+                      {
+                        session: {
+                          ...session(),
+                          id: "s",
+                          status: "completed",
+                          unread: true,
+                        },
+                        updated_at: 12,
+                        last_event_seq: 1,
+                        unread_seq: 12,
+                        background_unread_seq: 0,
+                      },
+                    ]
+                  : [],
+                patches: reset
+                  ? []
+                  : [
+                      {
+                        id: "s",
+                        project_id: "p",
+                        status: "completed",
+                        unread: true,
+                        archived: false,
+                        updated_at: 12,
+                        last_event_seq: 1,
+                        unread_seq: 12,
+                        background_unread_seq: 0,
+                      },
+                    ],
+              },
+            },
+          }),
+        );
+        await flushReadRecovery();
+      });
+    };
+
+    // First unread notification (incremental or reset) followed by another full reset.
+    await emitSync(sequence === "reset-then-reset", 12);
+    await emitSync(true, 13);
+
+    // Returning via both visibilitychange and focus on the main conversation must
+    // still send 0 read receipts while the tasks pane remains closed.
+    focused = true;
+    await act(async () => {
+      document.dispatchEvent(new Event("visibilitychange"));
+      window.dispatchEvent(new Event("focus"));
+      await flushReadRecovery();
+    });
+    expect(ackCount).toBe(0);
+    expect(durableUnread).toBe(true);
+    expect(v.current.session?.unread).toBe(true);
+
+    // Opening the tasks (`subagents`) pane consumes the preserved reminder once.
+    await act(async () => {
+      updateWorkspace(v.current.workspaceId, {
+        visible: true,
+        current: "subagents",
+        tabs: [{ id: "subagents", kind: "subagents" }],
+      });
+      await flushReadRecovery();
+    });
+    expect(ackCount).toBe(1);
+    expect(durableUnread).toBe(false);
+    expect(v.current.session?.unread).toBe(false);
+  },
+);
+
+it("clears preserved background unread reminder when a same-server reset explicitly reports unread=false", async () => {
+  const f = await reviewFixture({ status: "completed", unread: false });
+  const v = f.hook.result;
+  focused = false;
+  // Background completion marks session unread via incremental patch.
+  await act(async () => {
+    window.dispatchEvent(
+      new CustomEvent(HOST_STREAM_EVENT, {
+        detail: {
+          host_id: "local",
+          server_id: "fixture-srv",
+          event: {
+            kind: "session_states",
+            server_id: "fixture-srv",
+            state_seq: 12,
+            runtime_seq: 3,
+            reset: false,
+            upserts: [],
+            patches: [
+              {
+                id: "s",
+                project_id: "p",
+                status: "completed",
+                unread: true,
+                archived: false,
+                updated_at: 12,
+                last_event_seq: 1,
+                unread_seq: 12,
+                background_unread_seq: 0,
+              },
+            ],
+          },
+        },
+      }),
+    );
+    await flushReadRecovery();
+  });
+  // Peer acknowledges read; same-server reset explicitly returns unread=false.
+  await act(async () => {
+    window.dispatchEvent(
+      new CustomEvent(HOST_STREAM_EVENT, {
+        detail: {
+          host_id: "local",
+          server_id: "fixture-srv",
+          event: {
+            kind: "session_states",
+            server_id: "fixture-srv",
+            state_seq: 13,
+            runtime_seq: 3,
+            reset: true,
+            upserts: [
+              {
+                session: {
+                  ...session(),
+                  id: "s",
+                  status: "completed",
+                  unread: false,
+                },
+                updated_at: 13,
+                last_event_seq: 1,
+                unread_seq: 12,
+                background_unread_seq: 0,
+              },
+            ],
+            patches: [],
+          },
+        },
+      }),
+    );
+    await flushReadRecovery();
+  });
+  expect(v.current.session?.unread).toBe(false);
+
+  // Subsequent normal main turn completion must clear cleanly on focus without
+  // any stale background reminder blocking it.
+  focused = true;
+  await f.push({ status: "completed", unread: true }, [
+    {
+      seq: 2,
+      at: 2,
+      session_id: "s",
+      event: { kind: "state", status: "completed", message: null },
+    },
+  ]);
+  await act(async () => {
+    await flushReadRecovery();
+  });
+  expect(v.current.session?.unread).toBe(false);
+  expect(f.serverUnread()).toBe(false);
+});
+
 it("applies confirmed read receipt when unrelated metadata advances state_seq in flight", async () => {
   const f = await reviewFixture({ status: "running", unread: false });
   const v = f.hook.result;

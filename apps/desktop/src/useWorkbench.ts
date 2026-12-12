@@ -831,7 +831,56 @@ export function useWorkbench() {
           /* Subsequent compensation cycles will reconcile if this refresh fails. */
         });
     };
+    const prevResetMeta = new Map<
+      string,
+      { unreadSeq?: number; backgroundUnreadSeq?: number }
+    >();
+    const savedResetDeferred = new Map<
+      string,
+      {
+        background: boolean;
+        backgroundProtected: boolean;
+        backgroundUnreadSeq?: number;
+        manual: boolean;
+        unreadSeq?: number;
+        lastEventSeq: number;
+      }
+    >();
+    const seenResetKeys = new Set<string>();
     if ((frame.reset && !isStaleReset) || !sameServer) {
+      if (sameServer && frame.reset && !isStaleReset) {
+        const hostPrefix = `[${JSON.stringify(targetHostId)},`;
+        for (const [key, meta] of knownSessionMeta.current.entries()) {
+          if (!key.startsWith(hostPrefix)) continue;
+          const wm = sessionSyncWatermarks.current.get(key);
+          prevResetMeta.set(key, {
+            unreadSeq: wm?.unreadSeq ?? meta.unreadSeq,
+            backgroundUnreadSeq:
+              wm?.backgroundUnreadSeq ?? meta.backgroundUnreadSeq,
+          });
+        }
+        for (const [key, entry] of deferredUnreadReasons.current.entries()) {
+          if (!key.startsWith(hostPrefix)) continue;
+          if (!entry.background && !entry.manual) continue;
+          const meta = knownSessionMeta.current.get(key);
+          const wm = sessionSyncWatermarks.current.get(key);
+          const wmUnread = wm?.session?.unread ?? wm?.patch?.unread;
+          savedResetDeferred.set(key, {
+            background: entry.background,
+            backgroundProtected: entry.backgroundProtected,
+            backgroundUnreadSeq: entry.backgroundUnreadSeq,
+            manual: entry.manual,
+            unreadSeq:
+              wmUnread === true
+                ? (wm?.unreadSeq ?? meta?.unreadSeq)
+                : undefined,
+            lastEventSeq: Math.max(
+              meta?.lastEventSeq ?? 0,
+              foregroundCursors.current.get(key) ?? 0,
+            ),
+          });
+        }
+      }
       if (prev && prev.serverId !== frame.server_id) {
         clearHostHistory(targetHostId);
       }
@@ -1124,13 +1173,43 @@ export function useWorkbench() {
         patch.unread_seq,
       );
     }
+    const restoreSameServerResetDeferred = (
+      key: string,
+      sessionUnread: boolean,
+      sessionActive: boolean,
+      itemLastEventSeq: number,
+      itemUnreadSeq?: number,
+    ) => {
+      if (!effectiveFrame.reset || !sameServer) return;
+      seenResetKeys.add(key);
+      const saved = savedResetDeferred.get(key);
+      if (!saved || !sessionUnread || sessionActive) return;
+      const sameUnreadGeneration =
+        saved.unreadSeq !== undefined && itemUnreadSeq !== undefined
+          ? itemUnreadSeq === saved.unreadSeq
+          : itemLastEventSeq <= saved.lastEventSeq;
+      if (!sameUnreadGeneration) return;
+      if (saved.background) {
+        const entry = ensureDeferredUnread(key);
+        entry.background = true;
+        if (saved.backgroundProtected) entry.backgroundProtected = true;
+        if (saved.backgroundUnreadSeq !== undefined) {
+          entry.backgroundUnreadSeq = saved.backgroundUnreadSeq;
+        }
+      }
+      if (saved.manual) {
+        ensureDeferredUnread(key).manual = true;
+      }
+    };
     let observedSelectedInFrame = false;
     for (const upsert of effectiveFrame.upserts) {
       const upsertKey = JSON.stringify([targetHostId, upsert.session.id]);
       const previousUnreadSeq =
-        knownSessionMeta.current.get(upsertKey)?.unreadSeq;
+        knownSessionMeta.current.get(upsertKey)?.unreadSeq ??
+        prevResetMeta.get(upsertKey)?.unreadSeq;
       const previousBackgroundUnreadSeq =
-        knownSessionMeta.current.get(upsertKey)?.backgroundUnreadSeq;
+        knownSessionMeta.current.get(upsertKey)?.backgroundUnreadSeq ??
+        prevResetMeta.get(upsertKey)?.backgroundUnreadSeq;
       const backgroundGenerationAdvanced =
         previousBackgroundUnreadSeq !== undefined &&
         upsert.background_unread_seq !== undefined &&
@@ -1138,6 +1217,14 @@ export function useWorkbench() {
       const isSelected =
         prevSelectedBeforeFrame !== undefined &&
         upsert.session.id === prevSelectedBeforeFrame.id;
+      restoreSameServerResetDeferred(
+        upsertKey,
+        upsert.session.unread,
+        upsert.session.status === "running" ||
+          upsert.session.status === "waiting",
+        upsert.last_event_seq,
+        upsert.unread_seq,
+      );
       if (!isSelected) {
         acknowledgeBackgroundUnread(
           upsertKey,
@@ -1192,9 +1279,11 @@ export function useWorkbench() {
     for (const patch of effectiveFrame.patches) {
       const patchKey = JSON.stringify([targetHostId, patch.id]);
       const previousUnreadSeq =
-        knownSessionMeta.current.get(patchKey)?.unreadSeq;
+        knownSessionMeta.current.get(patchKey)?.unreadSeq ??
+        prevResetMeta.get(patchKey)?.unreadSeq;
       const previousBackgroundUnreadSeq =
-        knownSessionMeta.current.get(patchKey)?.backgroundUnreadSeq;
+        knownSessionMeta.current.get(patchKey)?.backgroundUnreadSeq ??
+        prevResetMeta.get(patchKey)?.backgroundUnreadSeq;
       const backgroundGenerationAdvanced =
         previousBackgroundUnreadSeq !== undefined &&
         patch.background_unread_seq !== undefined &&
@@ -1202,6 +1291,13 @@ export function useWorkbench() {
       const isSelected =
         prevSelectedBeforeFrame !== undefined &&
         patch.id === prevSelectedBeforeFrame.id;
+      restoreSameServerResetDeferred(
+        patchKey,
+        patch.unread,
+        patch.status === "running" || patch.status === "waiting",
+        patch.last_event_seq,
+        patch.unread_seq,
+      );
       if (!isSelected) {
         acknowledgeBackgroundUnread(
           patchKey,
@@ -1251,6 +1347,26 @@ export function useWorkbench() {
           patch.agent_session_busy === true,
         unread: patch.unread,
       });
+    }
+    if (
+      effectiveFrame.reset &&
+      sameServer &&
+      effectiveFrame.upserts.length >= SESSION_STATES_RESET_LIMIT
+    ) {
+      for (const [key, saved] of savedResetDeferred.entries()) {
+        if (seenResetKeys.has(key)) continue;
+        if (saved.background) {
+          const entry = ensureDeferredUnread(key);
+          entry.background = true;
+          if (saved.backgroundProtected) entry.backgroundProtected = true;
+          if (saved.backgroundUnreadSeq !== undefined) {
+            entry.backgroundUnreadSeq = saved.backgroundUnreadSeq;
+          }
+        }
+        if (saved.manual) {
+          ensureDeferredUnread(key).manual = true;
+        }
+      }
     }
     if (prevSelectedBeforeFrame && !observedSelectedInFrame) {
       const settledForSelected = settledSideIdsByParent.get(

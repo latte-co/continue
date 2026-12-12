@@ -1411,3 +1411,114 @@ it("resolves tight-line and bottom-line marker collisions by exact missing spaci
   }
   expect(tops[tops.length - 1] + 20).toBeLessThanOrEqual(messageHeight);
 });
+
+it("reserves vertical height on annotated-message when dense single-line markers exceed prose height and resets when removed", () => {
+  const words = ["甲一", "乙二", "丙三", "丁四", "戊五", "己六", "庚七"];
+  const sample = words.join(" ");
+  const messageTop = 20;
+  const lineHeight = 23.1;
+  const origGetClientRects = Range.prototype.getClientRects;
+  vi.spyOn(Range.prototype, "getClientRects").mockImplementation(function (
+    this: Range,
+  ) {
+    const idx = words.indexOf(this.toString());
+    if (idx !== -1) {
+      return [
+        {
+          left: 16 + idx * 36,
+          top: messageTop + 2,
+          right: 16 + idx * 36 + 28,
+          bottom: messageTop + 21,
+          width: 28,
+          height: 19,
+          x: 16 + idx * 36,
+          y: messageTop + 2,
+          toJSON: () => ({}),
+        },
+      ] as unknown as DOMRectList;
+    }
+    return origGetClientRects.call(this);
+  });
+  const origBox = HTMLElement.prototype.getBoundingClientRect;
+  vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(
+    function (this: HTMLElement) {
+      if (this.classList.contains("conversation-scroll")) {
+        return {
+          left: 0,
+          top: 0,
+          right: 360,
+          bottom: 600,
+          width: 360,
+          height: 600,
+          x: 0,
+          y: 0,
+          toJSON: () => ({}),
+        } as DOMRect;
+      }
+      if (
+        this.classList.contains("annotated-message") ||
+        this.classList.contains("annotation-body")
+      ) {
+        return {
+          left: 16,
+          top: messageTop,
+          right: 344,
+          bottom: messageTop + lineHeight,
+          width: 328,
+          height: lineHeight,
+          x: 16,
+          y: messageTop,
+          toJSON: () => ({}),
+        } as DOMRect;
+      }
+      return origBox.call(this);
+    },
+  );
+  const allEntries = words.map((word, i) => {
+    const start = sample.indexOf(word);
+    return {
+      id: `dense-${i + 1}`,
+      quote: word,
+      comment: `密集批注 ${i + 1}`,
+      source: { message: 2, start, end: start + word.length },
+    };
+  });
+  const view = render(
+    <div className="conversation-scroll">
+      <AnnotatedMessage
+        text={sample}
+        message={2}
+        entries={allEntries}
+        enabled
+        onSave={() => null}
+        onRemove={vi.fn()}
+      />
+    </div>,
+  );
+  const article = view.container.querySelector(
+    ".annotated-message",
+  ) as HTMLElement;
+  const markers = Array.from(
+    view.container.querySelectorAll<HTMLElement>("button.annotation-marker"),
+  );
+  expect(markers).toHaveLength(7);
+  const tops = markers.map((m) => parseFloat(m.style.top));
+  expect(tops).toEqual([0, 22, 44, 66, 88, 110, 132]);
+  // Article reserves 152px so marker 7 (132..152) stays completely inside its owning message.
+  expect(parseFloat(article.style.minHeight)).toBe(152);
+
+  // Removing back to a single annotation releases the reserved minHeight.
+  view.rerender(
+    <div className="conversation-scroll">
+      <AnnotatedMessage
+        text={sample}
+        message={2}
+        entries={[allEntries[0]!]}
+        enabled
+        onSave={() => null}
+        onRemove={vi.fn()}
+      />
+    </div>,
+  );
+  expect(article.style.minHeight).toBe("");
+});
