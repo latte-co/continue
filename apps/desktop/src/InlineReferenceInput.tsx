@@ -282,7 +282,6 @@ function render(
   root: HTMLElement,
   text: string,
   references: ComposerReference[],
-  disabled: boolean,
   _currentHostId = "local",
 ) {
   root.replaceChildren();
@@ -329,13 +328,6 @@ function render(
         chip.append(name);
       }
     }
-    const remove = document.createElement("button");
-    remove.type = "button";
-    remove.disabled = disabled;
-    remove.dataset.removeReference = entry.path;
-    remove.setAttribute("aria-label", `移除引用 ${entry.path}`);
-    remove.textContent = "×";
-    chip.append(remove);
     root.append(chip);
     cursor = offset;
   }
@@ -422,24 +414,11 @@ export const InlineReferenceInput = forwardRef<
     const element = root.current;
     if (!element) return;
     const next = signature(props.value, props.references);
-    if (domSignature.current === next) {
-      element
-        .querySelectorAll<HTMLButtonElement>("button[data-remove-reference]")
-        .forEach((button) => {
-          button.disabled = props.disabled;
-        });
-      return;
-    }
+    if (domSignature.current === next) return;
     const focused = document.activeElement === element;
     const caret = focused ? rememberSelection() : lastSelection.current;
     setPreviews(
-      render(
-        element,
-        props.value,
-        props.references,
-        props.disabled,
-        props.currentHostId,
-      ),
+      render(element, props.value, props.references, props.currentHostId),
     );
     domSignature.current = next;
     if (focused && caret) setCaret(element, caret.start, caret.afterPath);
@@ -497,13 +476,7 @@ export const InlineReferenceInput = forwardRef<
           const element = event.currentTarget;
           const target = event.target as Element;
           if (!element.contains(target)) return;
-          const button = target.closest<HTMLButtonElement>("button");
-          if (button) {
-            const chip = chipAt(button);
-            if (!props.disabled && button.dataset.removeReference && chip)
-              removeChip(element, chip);
-            return;
-          }
+          if (target.closest("button")) return;
           const caret = rememberSelection();
           if (caret) props.onInputState(props.value, caret.start);
         }}

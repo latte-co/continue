@@ -415,7 +415,7 @@ const ReferenceChip = TiptapNode.create({
   },
 
   addNodeView() {
-    return ({ node, getPos, editor }) => {
+    return ({ node, editor }) => {
       let currentNode = node;
       const ctx = richContextMap.get(editor);
       const chip = document.createElement("span");
@@ -475,26 +475,6 @@ const ReferenceChip = TiptapNode.create({
           }
         }
 
-        const remove = document.createElement("button");
-        remove.type = "button";
-        remove.disabled = richContextMap.get(editor)?.disabled ?? false;
-        remove.dataset.removeReference = path;
-        remove.setAttribute("aria-label", `移除引用 ${path}`);
-        remove.textContent = "×";
-        remove.addEventListener("click", (event) => {
-          event.preventDefault();
-          event.stopPropagation();
-          if (richContextMap.get(editor)?.disabled) return;
-          const pos = typeof getPos === "function" ? getPos() : undefined;
-          if (typeof pos === "number") {
-            editor
-              .chain()
-              .focus()
-              .deleteRange({ from: pos, to: pos + currentNode.nodeSize })
-              .run();
-          }
-        });
-        chip.append(remove);
         ctx?.syncImagePreviews();
       };
 
@@ -1763,12 +1743,6 @@ export const ComposerRichInput = forwardRef<InlineReferenceInputHandle, Props>(
 
     useLayoutEffect(() => {
       collectImageTargets();
-      if (!shellRef.current) return;
-      shellRef.current
-        .querySelectorAll<HTMLButtonElement>("button[data-remove-reference]")
-        .forEach((button) => {
-          button.disabled = props.disabled;
-        });
     }, [props.disabled, incomingSig]);
 
     const ariaControls = props.autocomplete["aria-controls"];

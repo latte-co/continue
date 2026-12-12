@@ -842,7 +842,8 @@ var(--color-border)`) `.activity-well` containers:
     - **Inline `@` Reference Chips (`.composer-inline-reference`)**: Borderless
       editorial atomic tokens matching `.composer-command-pill` (`--radius-badge`,
       transparent resting background, `--color-hover` on hover, inset selection
-      ring, and fixed-width opacity-only hover/focus/selection-revealed `×` remove action). Task mentions
+      ring, and direct keyboard `Backspace`/`Delete` removal without an inline
+      `×` button). Task mentions
       (`.composer-inline-reference--session`) render as ice-blue `14px` `@title`
       without leading icons or host badges (showing host/project provenance in
       the `@` picker row and the `350ms` hover card); file and directory mentions

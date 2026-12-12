@@ -594,13 +594,38 @@ it("preserves plain draft text when submission returns false until an explicit r
     "保留原草稿，改选有效模型后再发送",
   );
 });
+function queryInlineRef(path?: string) {
+  const nodes = Array.from(
+    document.querySelectorAll<HTMLElement>("[data-reference-path]"),
+  );
+  return (
+    (path ? nodes.find((el) => el.dataset.referencePath === path) : nodes[0]) ??
+    null
+  );
+}
+function removeInlineRefWithKey(
+  editor: HTMLElement,
+  chip: HTMLElement,
+  key: "Backspace" | "Delete" = "Backspace",
+) {
+  editor.focus();
+  const range = document.createRange();
+  if (key === "Delete") range.setStartBefore(chip);
+  else range.setStartAfter(chip);
+  range.collapse(true);
+  selectComposerRange(range);
+  fireEvent.keyDown(editor, { key });
+}
 it("adds a file with spaces at the caret, preserves surrounding text and retries failed sends", async () => {
   render(<Harness />);
   type("检查 @src/中文 file.ts 后文", 18);
   fireEvent.click(await screen.findByRole("option", { name: /中文 file.ts/ }));
+  expect(queryInlineRef("src/中文 file.ts")).toBeTruthy();
   expect(
-    screen.getByRole("button", { name: "移除引用 src/中文 file.ts" }),
-  ).toBeTruthy();
+    queryInlineRef("src/中文 file.ts")?.querySelector(
+      "button[data-remove-reference]",
+    ),
+  ).toBeNull();
   expect(inputText()).toBe("检查  后文");
   expect(
     screen.getByRole("textbox").querySelector("[data-reference-path]"),
@@ -612,12 +637,10 @@ it("adds a file with spaces at the caret, preserves surrounding text and retries
       expect.objectContaining({ path: "src/中文 file.ts" }),
     ]),
   );
-  expect(screen.getByRole("button", { name: /移除引用/ })).toBeTruthy();
+  expect(queryInlineRef()).toBeTruthy();
   mocks.send.mockResolvedValue(true);
   fireEvent.click(screen.getByText("发送"));
-  await waitFor(() =>
-    expect(screen.queryByRole("button", { name: /移除引用/ })).toBeNull(),
-  );
+  await waitFor(() => expect(queryInlineRef()).toBeNull());
 });
 it("supports plus folder browsing, folder references and removing chips", async () => {
   render(<Harness />);
@@ -625,8 +648,13 @@ it("supports plus folder browsing, folder references and removing chips", async 
   fireEvent.click(screen.getByRole("menuitem", { name: /引用工作区文件/ }));
   fireEvent.click(await screen.findByRole("option", { name: /src/ }));
   fireEvent.click(await screen.findByRole("option", { name: /引用此文件夹/ }));
-  expect(screen.getByRole("button", { name: "移除引用 src" })).toBeTruthy();
-  fireEvent.click(screen.getByRole("button", { name: "移除引用 src" }));
+  const chip = queryInlineRef("src");
+  expect(chip).toBeTruthy();
+  removeInlineRefWithKey(
+    screen.getByRole("textbox", { name: "任务输入" }),
+    chip!,
+  );
+  expect(queryInlineRef("src")).toBeNull();
   expect(screen.queryByLabelText("已添加附件和引用")).toBeNull();
 });
 it("keeps path references in the text flow while editing, deleting and sending", async () => {
@@ -659,9 +687,7 @@ it("keeps path references in the text flow while editing, deleting and sending",
   window.getSelection()?.removeAllRanges();
   window.getSelection()?.addRange(range);
   fireEvent.keyDown(editor, { key: "Backspace" });
-  expect(
-    screen.queryByRole("button", { name: "移除引用 src/中文 file.ts" }),
-  ).toBeNull();
+  expect(queryInlineRef("src/中文 file.ts")).toBeNull();
   expect(inputText()).toBe("请在  后面继续");
 });
 function selectComposerRange(range: Range) {
@@ -673,7 +699,7 @@ async function addReadme(text = "前文 @READ", cursor = text.length) {
   fireEvent.click(await screen.findByRole("option", { name: /README/ }));
   return screen.getByRole("textbox", { name: "任务输入" });
 }
-it.each(["Backspace", "Delete", "button"])(
+it.each(["Backspace", "Delete"] as const)(
   "restores the textarea caret and multiline height after removing the last chip via %s",
   async (action) => {
     const height = vi
@@ -685,19 +711,8 @@ it.each(["Backspace", "Delete", "button"])(
         "前文 @READ 后文\n下一行",
         "前文 @READ".length,
       );
-      editor.focus();
-      const chip = editor.querySelector("[data-reference-path]")!;
-      const range = document.createRange();
-      if (action === "Delete") range.setStartBefore(chip);
-      else range.setStartAfter(chip);
-      range.collapse(true);
-      selectComposerRange(range);
-
-      if (action === "button")
-        fireEvent.click(
-          screen.getByRole("button", { name: "移除引用 README.md" }),
-        );
-      else fireEvent.keyDown(editor, { key: action });
+      const chip = editor.querySelector<HTMLElement>("[data-reference-path]")!;
+      removeInlineRefWithKey(editor, chip, action);
 
       const input = screen.getByRole<HTMLTextAreaElement>("textbox", {
         name: "任务输入",
@@ -819,14 +834,12 @@ it("keeps adjacent chips on the left of command completion and successive deleti
   expect(
     richEditor.querySelector('[data-command-name="compact"]')?.textContent,
   ).toBe("compact");
-
-  fireEvent.click(
-    screen.getByRole("button", { name: "移除引用 src/中文 file.ts" }),
-  );
-  expect(richEditor.querySelectorAll("[data-reference-path]")).toHaveLength(1);
-  fireEvent.click(screen.getByRole("button", { name: "移除引用 README.md" }));
-  expect(screen.queryByRole("button", { name: /移除引用/ })).toBeNull();
-  expect(inputText()).toBe("前文 /compact ");
+  expect(richEditor.querySelectorAll("[data-reference-path]")).toHaveLength(2);
+  expect(
+    Array.from(
+      richEditor.querySelectorAll<HTMLElement>("[data-reference-path]"),
+    ).map((node) => node.dataset.referencePath),
+  ).toEqual(["README.md", "src/中文 file.ts"]);
 });
 it("restores the caret after the last pasted directory at the original position", async () => {
   render(<Harness hostId="local" />);
@@ -840,12 +853,11 @@ it("restores the caret after the last pasted directory at the original position"
     }),
   );
   pasteData();
-  const two = await screen.findByRole("button", {
-    name: "移除引用 /local/two",
-  });
+  await waitFor(() => expect(queryInlineRef("/local/two")).toBeTruthy());
+  const two = queryInlineRef("/local/two")!;
   const point = window.getSelection()!.getRangeAt(0);
   const after = document.createRange();
-  after.setStartAfter(two.closest("[data-reference-path]")!);
+  after.setStartAfter(two);
   after.collapse(true);
   expect(point.compareBoundaryPoints(Range.START_TO_START, after)).toBe(0);
 });
@@ -905,7 +917,10 @@ it("keeps image reference preview and removal interactive inside the text", asyn
   expect(editor.getAttribute("aria-expanded")).toBe("false");
   expect(screen.queryByRole("listbox")).toBeNull();
   fireEvent.keyDown(screen.getByRole("dialog"), { key: "Escape" });
-  fireEvent.click(screen.getByRole("button", { name: "移除引用 diagram.png" }));
+  removeInlineRefWithKey(
+    editor,
+    editor.querySelector<HTMLElement>('[data-reference-path="diagram.png"]')!,
+  );
   expect(
     screen.queryByRole("button", { name: "预览图片 diagram.png" }),
   ).toBeNull();
@@ -948,9 +963,7 @@ it("pastes on the selected side of an inline reference", async () => {
   window.getSelection()?.addRange(range);
   pasteData("替换");
   await waitFor(() => expect(inputText()).toBe("替换"));
-  expect(
-    screen.queryByRole("button", { name: "移除引用 README.md" }),
-  ).toBeNull();
+  expect(queryInlineRef("README.md")).toBeNull();
 });
 it("keeps the caret after pasted text following a reference", async () => {
   vi.stubGlobal("requestAnimationFrame", (fn: FrameRequestCallback) =>
@@ -991,9 +1004,7 @@ it("discards late file responses and references when changing project or host", 
   const view = render(<Harness />);
   type("@READ");
   fireEvent.click(await screen.findByRole("option", { name: /README/ }));
-  expect(
-    screen.getByRole("button", { name: "移除引用 README.md" }),
-  ).toBeTruthy();
+  expect(queryInlineRef("README.md")).toBeTruthy();
   let finish: (value: unknown) => void = () => {};
   mocks.request.mockImplementationOnce(
     () =>
@@ -1010,9 +1021,7 @@ it("discards late file responses and references when changing project or host", 
       entries: [{ name: "secret", path: "secret", directory: false }],
     }),
   );
-  expect(
-    screen.queryByRole("button", { name: "移除引用 README.md" }),
-  ).toBeNull();
+  expect(queryInlineRef("README.md")).toBeNull();
   expect(screen.queryByRole("listbox")).toBeNull();
 });
 it("reports command discovery errors and retries against the agent", async () => {
@@ -1046,22 +1055,14 @@ it("keeps references through first-session creation while sending and clears on 
   fireEvent.click(screen.getByRole("menuitem", { name: /引用工作区文件/ }));
   fireEvent.click(await screen.findByRole("option", { name: /README/ }));
   view.rerender(<Composer {...props} sending sessionId="new-session" />);
-  expect(
-    screen.getByRole("button", { name: "移除引用 README.md" }),
-  ).toBeTruthy();
-  expect(
-    screen.getByRole<HTMLButtonElement>("button", {
-      name: "移除引用 README.md",
-    }).disabled,
-  ).toBe(true);
+  expect(queryInlineRef("README.md")).toBeTruthy();
+  expect(screen.getByRole("textbox").getAttribute("aria-disabled")).toBe(
+    "true",
+  );
   view.rerender(<Composer {...props} sessionId="new-session" />);
-  expect(
-    screen.getByRole("button", { name: "移除引用 README.md" }),
-  ).toBeTruthy();
+  expect(queryInlineRef("README.md")).toBeTruthy();
   view.rerender(<Composer {...props} sessionId="another-session" />);
-  expect(
-    screen.queryByRole("button", { name: "移除引用 README.md" }),
-  ).toBeNull();
+  expect(queryInlineRef("README.md")).toBeNull();
 });
 it("searches friendly titles but inserts the original agent command", async () => {
   render(<Harness />);
@@ -1092,9 +1093,9 @@ it("references a local file or folder chosen outside the project without sending
   fireEvent.click(screen.getByRole("menuitem", { name: /引用工作区文件/ }));
   fireEvent.click(screen.getByRole("button", { name: "引用本机路径…" }));
   fireEvent.click(screen.getByRole("button", { name: "选择文件并引用…" }));
-  await screen.findByRole("button", {
-    name: "移除引用 /outside/中文 file.txt",
-  });
+  await waitFor(() =>
+    expect(queryInlineRef("/outside/中文 file.txt")).toBeTruthy(),
+  );
   expect(mocks.choose).toHaveBeenCalledWith(false);
   expect(mocks.request).toHaveBeenCalledWith("local", {
     method: "resolve_reference",
@@ -1105,7 +1106,7 @@ it("references a local file or folder chosen outside the project without sending
   fireEvent.click(screen.getByRole("menuitem", { name: /引用工作区文件/ }));
   fireEvent.click(screen.getByRole("button", { name: "引用本机路径…" }));
   fireEvent.click(screen.getByRole("button", { name: "选择文件夹并引用…" }));
-  await screen.findByRole("button", { name: "移除引用 /outside/docs" });
+  await waitFor(() => expect(queryInlineRef("/outside/docs")).toBeTruthy());
   expect(mocks.choose).toHaveBeenCalledWith(true);
   expect(mocks.send).not.toHaveBeenCalled();
   fireEvent.click(screen.getByText("发送"));
@@ -1135,7 +1136,7 @@ it("resolves remote paths on the selected host and never opens a local chooser",
     expect.objectContaining({ method: "resolve_reference" }),
   );
   fireEvent.keyDown(field, { key: "Enter" });
-  await screen.findByRole("button", { name: "移除引用 /home/user/docs" });
+  await waitFor(() => expect(queryInlineRef("/home/user/docs")).toBeTruthy());
   expect(mocks.request).toHaveBeenCalledWith("ssh:devbox", {
     method: "resolve_reference",
     project_id: "p",
@@ -1547,9 +1548,7 @@ it("preserves attached references when a local panel command clears only its tex
   fireEvent.click(screen.getByText("发送"));
   expect(mocks.openSubagents).toHaveBeenCalledOnce();
   expect(mocks.send).not.toHaveBeenCalled();
-  expect(
-    screen.getByRole("button", { name: "移除引用 README.md" }),
-  ).toBeTruthy();
+  expect(queryInlineRef("README.md")).toBeTruthy();
 });
 
 it.each(["model", "effort"] as const)(
@@ -1641,9 +1640,7 @@ it("opens App settings when command discovery fails and preserves references", a
   );
   expect(mocks.send).not.toHaveBeenCalled();
   expect(mocks.request).not.toHaveBeenCalled();
-  expect(
-    screen.getByRole("button", { name: "移除引用 README.md" }),
-  ).toBeTruthy();
+  expect(queryInlineRef("README.md")).toBeTruthy();
 });
 
 it("opens an attached image without sending or removing the draft and restores its trigger on close", async () => {
@@ -2129,13 +2126,11 @@ it("uses Tab to drill into directory subpaths and complete files, while Enter di
     (screen.getByRole("textbox", { name: "任务输入" }) as HTMLTextAreaElement)
       .value,
   ).toBe("@src/");
-  expect(screen.queryByRole("button", { name: "移除引用 src" })).toBeNull();
+  expect(queryInlineRef("src")).toBeNull();
   await screen.findByRole("option", { name: /中文 file\.ts/ });
   // Tab on a file completes and attaches that file
   fireEvent.keyDown(screen.getByRole("textbox"), { key: "Tab" });
-  expect(
-    screen.getByRole("button", { name: "移除引用 src/中文 file.ts" }),
-  ).toBeTruthy();
+  expect(queryInlineRef("src/中文 file.ts")).toBeTruthy();
   unmount();
 
   // Enter on a directory directly selects and attaches the directory
@@ -2143,7 +2138,7 @@ it("uses Tab to drill into directory subpaths and complete files, while Enter di
   type("@s");
   await screen.findByRole("option", { name: /^src/ });
   fireEvent.keyDown(screen.getByRole("textbox"), { key: "Enter" });
-  expect(screen.getByRole("button", { name: "移除引用 src" })).toBeTruthy();
+  expect(queryInlineRef("src")).toBeTruthy();
 });
 
 it.each([

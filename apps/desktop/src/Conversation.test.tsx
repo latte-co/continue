@@ -535,12 +535,14 @@ it("keeps independent text and references across remounts, never replaces a none
   fireEvent.change(input(), { target: { value: "another" } });
   view.rerender(<Conversation {...p} key="a2" session={session("a")} />);
   expect(inputText()).toBe("keep this");
-  expect(screen.getByRole("button", { name: "移除引用 note.md" })).toBeTruthy();
+  expect(
+    document.querySelector('[data-reference-path="note.md"]'),
+  ).toBeTruthy();
   view.rerender(
     <Conversation {...p} key="remote" hostId="remote" session={session("a")} />,
   );
   expect(input().value).toBe("");
-  expect(screen.queryByRole("button", { name: "移除引用 note.md" })).toBeNull();
+  expect(document.querySelector('[data-reference-path="note.md"]')).toBeNull();
 });
 it.each([true, false])(
   "handles first-send session creation without losing or duplicating a draft (accepted=%s)",
@@ -1637,13 +1639,15 @@ it("restores submitted references and the skill preset after an unaccepted submi
   render(<Conversation {...p} session={session("pending-references")} />);
   fireEvent.click(screen.getByRole("button", { name: "发送任务" }));
   expect(input().value).toBe("");
-  expect(screen.queryByRole("button", { name: "移除引用 note.md" })).toBeNull();
+  expect(document.querySelector('[data-reference-path="note.md"]')).toBeNull();
   expect(screen.queryByRole("group", { name: "已选择技能" })).toBeNull();
   expect(p.drafts.get(key).references.entries).toHaveLength(1);
   expect(p.drafts.get(key).skillCreator).toBe(true);
   await act(async () => finish(false));
   expect(inputText()).toBe("创建技能");
-  expect(screen.getByRole("button", { name: "移除引用 note.md" })).toBeTruthy();
+  expect(
+    document.querySelector('[data-reference-path="note.md"]'),
+  ).toBeTruthy();
   expect(screen.getByRole("group", { name: "已选择技能" })).toBeTruthy();
 });
 it("retains real reported thinking while the submission response is pending", async () => {

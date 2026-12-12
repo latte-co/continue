@@ -410,7 +410,7 @@ test.describe("Continue web-ui standalone browser E2E", () => {
     });
   }
 
-  test("keeps a line-end inline @ reference geometrically stable on hover and lets the remove button be clicked cleanly", async ({
+  test("keeps a line-end inline @ reference compact and geometrically stable on hover, and deletes it atomically with Backspace", async ({
     page,
   }) => {
     await page.setViewportSize({ width: 960, height: 720 });
@@ -428,13 +428,25 @@ test.describe("Continue web-ui standalone browser E2E", () => {
 
     const chip = composer.locator(".composer-inline-reference").first();
     await expect(chip).toBeVisible();
+    await expect(chip.locator("button[data-remove-reference]")).toHaveCount(0);
 
-    // Move caret before the chip and insert filler text until the chip sits within
-    // 14px of wrapping off line 1 (where a 17px hover expansion would oscillate).
-    await page.keyboard.press("Home");
+    // Place caret directly before the chip (cross-platform: macOS Home scrolls instead of moving caret)
+    // and insert filler text until the chip sits within 14px of wrapping off line 1.
+    await page.evaluate(() => {
+      const chipEl = document.querySelector<HTMLElement>(
+        ".composer-inline-reference",
+      );
+      if (!chipEl) throw new Error("missing inline reference");
+      const range = document.createRange();
+      range.setStartBefore(chipEl);
+      range.collapse(true);
+      const sel = window.getSelection();
+      sel?.removeAllRanges();
+      sel?.addRange(range);
+    });
     const initialY = (await chip.boundingBox())!.y;
     const composerBox = (await composer.boundingBox())!;
-    for (let step = 0; step < 120; step++) {
+    for (let step = 0; step < 160; step++) {
       const box = (await chip.boundingBox())!;
       const remaining = composerBox.x + composerBox.width - (box.x + box.width);
       if (box.y > initialY + 4) {
@@ -447,6 +459,9 @@ test.describe("Continue web-ui standalone browser E2E", () => {
 
     const beforeHover = (await chip.boundingBox())!;
     expect(beforeHover.y).toBeLessThanOrEqual(initialY + 4);
+    expect(
+      composerBox.x + composerBox.width - (beforeHover.x + beforeHover.width),
+    ).toBeLessThanOrEqual(30);
 
     await page.mouse.move(
       beforeHover.x + beforeHover.width / 2,
@@ -484,8 +499,20 @@ test.describe("Continue web-ui standalone browser E2E", () => {
     expect(stability.jumps).toBe(0);
     expect(stability.maxWidthDelta).toBeLessThanOrEqual(0.5);
 
-    const removeBtn = chip.locator("button[data-remove-reference]");
-    await removeBtn.click();
+    // Place caret directly after the chip and delete it atomically with Backspace.
+    await page.evaluate(() => {
+      const chipEl = document.querySelector<HTMLElement>(
+        ".composer-inline-reference",
+      );
+      if (!chipEl) throw new Error("missing inline reference");
+      const range = document.createRange();
+      range.setStartAfter(chipEl);
+      range.collapse(true);
+      const sel = window.getSelection();
+      sel?.removeAllRanges();
+      sel?.addRange(range);
+    });
+    await page.keyboard.press("Backspace");
     await expect(composer.locator(".composer-inline-reference")).toHaveCount(0);
   });
 });

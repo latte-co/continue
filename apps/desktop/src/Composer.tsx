@@ -1663,10 +1663,6 @@ export function Composer(props: Props) {
       }}
       onClickCapture={(event) => {
         const target = event.target as Element | null;
-        if (target?.closest("button[data-remove-reference]")) {
-          setHoveredSessionChip(null);
-          return;
-        }
         const chip = target?.closest<HTMLElement>(
           "[data-session-reference-path]",
         );

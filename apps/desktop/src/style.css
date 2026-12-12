@@ -2846,45 +2846,6 @@ button.recent-notice {
   overflow: hidden;
   text-overflow: ellipsis;
 }
-.composer-inline-reference > button[data-remove-reference] {
-  border: 0;
-  border-radius: var(--radius-sm);
-  width: 16px;
-  padding: 0;
-  margin-left: 1px;
-  overflow: hidden;
-  opacity: 0;
-  background: transparent;
-  font-family: var(--font-ui);
-  font-size: 14px;
-  line-height: 1;
-  transition:
-    opacity var(--duration-fast) ease,
-    background-color var(--duration-fast) ease,
-    color var(--duration-fast) ease;
-}
-.composer-inline-reference:hover > button[data-remove-reference],
-.composer-inline-reference:focus-within > button[data-remove-reference],
-.composer-inline-reference.is-selected > button[data-remove-reference] {
-  opacity: 0.85;
-}
-@media (hover: none) {
-  .composer-inline-reference > button[data-remove-reference] {
-    opacity: 0.85;
-  }
-}
-.composer-inline-reference > button[data-remove-reference]:not(:disabled) {
-  color: var(--color-text-muted);
-  cursor: pointer;
-}
-.composer-inline-reference > button[data-remove-reference]:not(:disabled):hover,
-.composer-inline-reference
-  > button[data-remove-reference]:not(:disabled):focus-visible {
-  background: var(--color-focus-background);
-  color: var(--color-text);
-  opacity: 1;
-  outline: none;
-}
 .user-inline-reference {
   user-select: text;
 }

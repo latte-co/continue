@@ -339,15 +339,15 @@ it("lists cross-host conversations alongside files on @深度, stages snapshot o
   expect(sectionLabels).toEqual(["任务", "文件"]);
   expect(devboxOption.querySelector("svg")).toBeNull();
 
-  // Select the remote `devbox` task and verify inline chip omits host badge and icon
+  // Select the remote `devbox` task and verify inline chip omits host badge, icon, and remove button
   fireEvent.click(devboxOption);
 
   await waitFor(() => {
     const chip = document.querySelector(".composer-inline-reference--session");
     expect(chip).toBeTruthy();
     expect(chip?.querySelector("svg")).toBeNull();
-    expect(chip?.textContent).toContain("@");
-    expect(chip?.textContent).toContain("深度评审 dot-bench MR 1");
+    expect(chip?.querySelector("button")).toBeNull();
+    expect(chip?.textContent).toBe("@深度评审 dot-bench MR 1");
     expect(chip?.textContent).not.toContain("devbox");
   });
 
@@ -538,20 +538,11 @@ it("stages multiple cross-host session snapshots in bounded batches without bloc
   expect(stagedBatches).toEqual([2, 2, 1]);
 });
 
-it("reserves fixed inline remove-button width at rest so hovering a line-end reference never oscillates", () => {
-  const restRule = styleCss.match(
-    /\.composer-inline-reference\s*>\s*button\[data-remove-reference\]\s*\{([^}]*)\}/,
+it("keeps inline reference chips free of trailing remove buttons or width-changing hover rules", () => {
+  expect(styleCss).not.toContain("button[data-remove-reference]");
+  const hoverRule = styleCss.match(
+    /\.composer-inline-reference:hover\s*\{([^}]*)\}/,
   );
-  expect(restRule?.[1]).toContain("width: 16px;");
-  expect(restRule?.[1]).toContain("margin-left: 1px;");
-  expect(restRule?.[1]).toContain("opacity: 0;");
-  expect(restRule?.[1]).not.toMatch(/width:\s*0\b/);
-  expect(restRule?.[1]).not.toMatch(/transition:[^;]*\bwidth\b/);
-
-  const revealRule = styleCss.match(
-    /\.composer-inline-reference:hover\s*>\s*button\[data-remove-reference\],\s*\.composer-inline-reference:focus-within\s*>\s*button\[data-remove-reference\],\s*\.composer-inline-reference\.is-selected\s*>\s*button\[data-remove-reference\]\s*\{([^}]*)\}/,
-  );
-  expect(revealRule?.[1]).toContain("opacity: 0.85;");
-  expect(revealRule?.[1]).not.toMatch(/\bwidth\s*:/);
-  expect(revealRule?.[1]).not.toMatch(/\bmargin-left\s*:/);
+  expect(hoverRule?.[1]).toContain("background: var(--color-hover);");
+  expect(hoverRule?.[1]).not.toMatch(/\b(width|padding|margin)\s*:/);
 });
