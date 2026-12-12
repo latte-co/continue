@@ -238,7 +238,7 @@ function initialPromptPrefix(events: Event[]) {
       .split(/\r?\n/)
       .map((item) => item.replace(/^>+/, "").trim())
       .find((item) => item.length > 0) ??
-    "侧边聊天";
+    "任务分支";
   return [...line].slice(0, 48).join("");
 }
 
@@ -267,7 +267,7 @@ export async function closeSideChat(
   id: string,
 ) {
   const sideId = sideChatId(id);
-  if (!sideId || sideId === parentId) throw new Error("侧边聊天 ID 无效");
+  if (!sideId || sideId === parentId) throw new Error("任务分支 ID 无效");
   const key = sideDraftKey(hostId, parentId, sideId);
   const pending = sideOperations(drafts);
   const previous = pending.get(key);
@@ -283,7 +283,7 @@ export async function closeSideChat(
           only_if_idle: false,
         });
         if (result.kind !== "ok" && result.kind !== "side_chat_closed")
-          throw new Error("无法确认侧边聊天已关闭");
+          throw new Error("无法确认任务分支已关闭");
       } catch (cause) {
         if (!missingSession(cause)) throw cause;
       }
@@ -668,9 +668,9 @@ function SideChatPane({
           (page.session.parent_session_id !== undefined &&
             page.session.parent_session_id !== parent.id)
         )
-          throw new Error("侧边聊天记录不匹配");
+          throw new Error("任务分支记录不匹配");
         if (page.has_more && !page.events.length)
-          throw new Error("侧边聊天记录分页未前进");
+          throw new Error("任务分支记录分页未前进");
         let nextEvents = eventsRef.current;
         if (page.events.length) {
           const next = page.events.at(-1)!.seq;
@@ -678,7 +678,7 @@ function SideChatPane({
             next <= after.current ||
             page.events.some((e) => e.session_id !== sideId)
           )
-            throw new Error("侧边聊天记录游标无效");
+            throw new Error("任务分支记录游标无效");
           after.current = next;
           nextEvents = [...eventsRef.current, ...page.events];
           eventsRef.current = nextEvents;
@@ -912,7 +912,7 @@ function SideChatPane({
               opened.session.id === parent.id ||
               opened.session.project_id !== parent.project_id
             )
-              throw new Error("Server 未返回独立的侧边聊天");
+              throw new Error("Server 未返回独立的任务分支");
             targetSession = opened.session;
           }
           if (draftCustomTitle && !targetSession?.custom_title) {
@@ -922,7 +922,7 @@ function SideChatPane({
               title: draftCustomTitle,
             });
             if (renamed.kind !== "session" || renamed.session.id !== sideId)
-              throw new Error("无法保存侧边聊天名称");
+              throw new Error("无法保存任务分支名称");
             targetSession = renamed.session;
             setSession(renamed.session);
             setLiveSynced(true);
@@ -938,7 +938,7 @@ function SideChatPane({
               ? "session"
               : "ok";
         if (response.kind !== expected)
-          throw new Error("操作结果待确认，请核对侧边聊天的记录");
+          throw new Error("操作结果待确认，请核对任务分支的记录");
         if (response.kind === "session") {
           setSession(response.session);
           setLiveSynced(true);
@@ -1232,7 +1232,7 @@ function SideChatPane({
                   )
                     return (
                       <p className="notice">
-                        {v.message || "侧边聊天状态待确认"}
+                        {v.message || "任务分支状态待确认"}
                       </p>
                     );
                   if (v.kind === "approval" && effectiveSession)
@@ -1315,8 +1315,8 @@ function SideChatPane({
                 ? "请核对主机上的原生进程、后台任务和外部工具均已停止。"
                 : "原生会话关闭待确认。"
               : showingConfirmation
-                ? "请核对侧边聊天启动的后台进程和外部工具均已停止写入工作区。"
-                : "侧边聊天后台写入待确认。"}
+                ? "请核对任务分支启动的后台进程和外部工具均已停止写入工作区。"
+                : "任务分支后台写入待确认。"}
             {showingConfirmation && (
               <Button
                 variant="subtle"
@@ -1351,7 +1351,7 @@ function SideChatPane({
             {!connected
               ? "主机已断开，请在重连后核对记录"
               : !supported
-                ? "请更新执行主机的 Server 以使用侧边聊天"
+                ? "请更新执行主机的 Server 以使用任务分支"
                 : readError || error}
             {enabled && readError && (
               <Button
@@ -1366,7 +1366,7 @@ function SideChatPane({
         )}
         <Composer
           focusRequest={focus}
-          inputLabel="侧边聊天输入"
+          inputLabel="任务分支输入"
           hasContext={quotes.length > 0 || annotations.length > 0}
           annotations={annotations}
           sideChat
@@ -1432,7 +1432,7 @@ function SideChatPane({
           onOpenModelSettings={(target, isCurrent) =>
             picker.current?.openMenu(target, isCurrent) ?? null
           }
-          placeholder="在侧边聊天中提问…"
+          placeholder="在任务分支中提问…"
           toolbar={(send, hasContent, navigation) => (
             <>
               <PermissionPicker
@@ -1484,7 +1484,7 @@ function SideChatPane({
               />
               <ComposerAction
                 active={running}
-                label={running ? "停止侧边聊天" : "发送侧边聊天消息"}
+                label={running ? "停止任务分支" : "发送任务分支消息"}
                 sending={busy}
                 disabled={
                   disabled ||

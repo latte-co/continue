@@ -541,7 +541,7 @@ it("offers jumping to the side chat and flags confirmation when undo is blocked 
   fireEvent.click(screen.getByRole("button", { name: "撤销" }));
   await waitFor(() => expect(requested).toBe(true));
   fireEvent.click(await screen.findByRole("button", { name: /^状态提示（/ }));
-  fireEvent.click(screen.getByRole("button", { name: "核对侧边聊天" }));
+  fireEvent.click(screen.getByRole("button", { name: "核对任务分支" }));
   expect(readWorkspace("ws-undo").current).toBe("sideChat:side-42");
   clearSideWriteConfirmation("local", "side-42");
 });
@@ -563,7 +563,7 @@ it("delegates blocking side-chat navigation to the owning session handler instea
   );
   fireEvent.click(screen.getByRole("button", { name: "撤销" }));
   fireEvent.click(await screen.findByRole("button", { name: /^状态提示（/ }));
-  fireEvent.click(screen.getByRole("button", { name: "核对侧边聊天" }));
+  fireEvent.click(screen.getByRole("button", { name: "核对任务分支" }));
   await waitFor(() =>
     expect(openBlockingSideChat).toHaveBeenCalledWith("side-cross"),
   );

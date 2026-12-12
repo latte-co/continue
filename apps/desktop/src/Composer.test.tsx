@@ -491,7 +491,7 @@ it("discovers and submits skills in side chat while keeping control commands blo
   mocks.request.mockClear();
   type("/compact ");
   fireEvent.click(screen.getByText("发送"));
-  expect(screen.getByText(/侧边聊天不支持 Agent 原生命令/)).toBeTruthy();
+  expect(screen.getByText(/任务分支不支持 Agent 原生命令/)).toBeTruthy();
   expect(mocks.request).not.toHaveBeenCalled();
   expect(mocks.send).not.toHaveBeenCalled();
 

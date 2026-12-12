@@ -2791,7 +2791,7 @@ it.each([
     fireEvent.change(input(), {
       target: { value: `/${command} 这里为什么需要锁？` },
     });
-    fireEvent.click(screen.getByRole("button", { name: "打开侧边聊天" }));
+    fireEvent.click(screen.getByRole("button", { name: "打开任务分支" }));
     expect(openSideChat).toHaveBeenCalledWith("这里为什么需要锁？");
     expect(p.send).not.toHaveBeenCalled();
     expect(p.cancel).not.toHaveBeenCalled();
@@ -2830,7 +2830,7 @@ it("quotes selected reply text and falls back to the full reply for an unrelated
       events={events}
     />,
   );
-  const ask = await screen.findByRole("button", { name: "在侧边聊天中追问" });
+  const ask = await screen.findByRole("button", { name: "在任务分支中追问" });
   const selection = window.getSelection()!;
   const reply = screen.getByText("需要锁来防止并发写入。").firstChild!;
   selection.setBaseAndExtent(reply, 2, reply, 3);
@@ -2990,7 +2990,7 @@ it("displays, removes, guards slash commands, and submits side-chat quotes added
   fireEvent.click(screen.getByRole("button", { name: "发送任务" }));
   await waitFor(() =>
     expect(p.send).toHaveBeenCalledWith(
-      forwardedQuotePrompt("> 第一段侧聊结论\n\n请结合以上侧边聊天内容继续。", {
+      forwardedQuotePrompt("> 第一段侧聊结论\n\n请结合以上任务分支内容继续。", {
         count: 1,
         placement: "leading",
       }),
@@ -3160,7 +3160,7 @@ it("preserves exact user prose order when taking back a queued message with bloc
   render(
     <Conversation {...p} session={{ ...session("s"), status: "running" }} />,
   );
-  expect(screen.queryByText(/来自侧边对话/)).toBeNull();
+  expect(screen.queryByText(/来自任务分支/)).toBeNull();
   fireEvent.click(
     await screen.findByRole("button", {
       name: /排队消息更多操作：> Error: connection reset by peer\s+为什么这段日志会报错？/,
@@ -3212,7 +3212,7 @@ it("preserves Side Chat quote provenance when taking a genuinely forwarded queue
   render(
     <Conversation {...p} session={{ ...session("s"), status: "running" }} />,
   );
-  expect(await screen.findByText(/来自侧边对话/)).toBeTruthy();
+  expect(await screen.findByText(/来自任务分支/)).toBeTruthy();
 
   fireEvent.click(
     screen.getByRole("button", {

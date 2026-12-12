@@ -382,8 +382,8 @@ export default function App() {
                       <IconButton
                         size="sm"
                         className="panel-toggle"
-                        title="新对话 (⌘ N)"
-                        label="新对话"
+                        title="新任务 (⌘ N)"
+                        label="新任务"
                         onClick={() =>
                           void workbench
                             .createSession()

@@ -361,7 +361,7 @@ export function TaskOverview({
             </section>
             {sideChatHistory && (
               <section>
-                <h2>侧边聊天</h2>
+                <h2>任务分支</h2>
                 <SideChatHistory
                   {...sideChatHistory}
                   onOpen={(id, title) =>

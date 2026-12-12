@@ -13,13 +13,12 @@ import {
   ArrowLeft,
   Box,
   ChevronRight,
+  CornerDownRight,
   Cpu,
   FileText,
   FileVideo,
   Folder,
   GitFork,
-  MessageCircle,
-  MessageSquare,
   Plus,
   Search,
   SlidersHorizontal,
@@ -774,7 +773,7 @@ export function Composer(props: Props) {
   }
   function attach(entry: ComposerReference) {
     if (attached.length >= 20) {
-      setNotice("最多添加 20 个文件、目录或对话引用");
+      setNotice("最多添加 20 个文件、目录或任务引用");
       return;
     }
     replaceTrigger("", entry);
@@ -784,7 +783,7 @@ export function Composer(props: Props) {
   function attachSessionItem(item: SessionSummaryItem) {
     attach({
       path: sessionReferencePath(item.host_id, item.session_id),
-      name: item.title || "未命名对话",
+      name: item.title || "未命名任务",
       directory: false,
       sessionRef: {
         hostId: item.host_id,
@@ -875,9 +874,9 @@ export function Composer(props: Props) {
           );
           return {
             id: `session:${item.host_id}:${item.session_id}`,
-            label: item.title || "未命名对话",
+            label: item.title || "未命名任务",
             detail: hostLabel ?? "",
-            section: groupedReferenceMenu ? "对话" : undefined,
+            section: groupedReferenceMenu ? "任务" : undefined,
             icon: "session" as const,
             choose: () => attachSessionItem(item),
           };
@@ -1220,7 +1219,7 @@ export function Composer(props: Props) {
       ? commands.find((command) => command.name === nativeCommand)
       : undefined;
     if (sideChat && action) {
-      setNotice("侧边聊天不支持 Agent 原生命令，可调用技能或输入普通消息。");
+      setNotice("任务分支不支持 Agent 原生命令，可调用技能或输入普通消息。");
       return;
     }
     if (
@@ -1233,7 +1232,7 @@ export function Composer(props: Props) {
           (isAlwaysNativeCommand(nativeCommand) &&
             (agent === "claude" || nativeCommand !== "init")))
     ) {
-      setNotice("侧边聊天不支持 Agent 原生命令，可调用技能或输入普通消息。");
+      setNotice("任务分支不支持 Agent 原生命令，可调用技能或输入普通消息。");
       return;
     }
     if (
@@ -1349,7 +1348,7 @@ export function Composer(props: Props) {
         : undefined;
       const isSkill = matched?.kind === "skill";
       if (sideChat && nativeCommand && !isSkill) {
-        setNotice("侧边聊天不支持 Agent 原生命令，可调用技能或输入普通消息。");
+        setNotice("任务分支不支持 Agent 原生命令，可调用技能或输入普通消息。");
         return;
       }
       if (nativeCommand && !isSkill && (agent !== "opencode" || matched)) {
@@ -1390,7 +1389,7 @@ export function Composer(props: Props) {
               trimmedBase ||
                 (props.annotations?.length || attached.length
                   ? ""
-                  : "请结合以上侧边聊天内容继续。"),
+                  : "请结合以上任务分支内容继续。"),
             ]
               .filter(Boolean)
               .join("\n\n")
@@ -1459,7 +1458,7 @@ export function Composer(props: Props) {
     if (action === "side") {
       if (!props.onOpenSideChat) {
         setNotice(
-          "侧边聊天需要已开始的 Claude Code、Codex 或 Traex 主会话，且执行主机的 Server 须支持此功能。",
+          "任务分支需要已开始的 Claude Code、Codex 或 Traex 主任务，且执行主机的 Server 须支持此功能。",
         );
         return;
       }
@@ -1858,7 +1857,7 @@ export function Composer(props: Props) {
             {options.map((option, i) => {
               const Icon =
                 option.icon === "session"
-                  ? MessageCircle
+                  ? null
                   : option.icon === "folder"
                     ? Folder
                     : option.icon === "file"
@@ -1874,7 +1873,7 @@ export function Composer(props: Props) {
                               : option.uiAction === "subagents"
                                 ? GitFork
                                 : option.uiAction === "side"
-                                  ? MessageSquare
+                                  ? CornerDownRight
                                   : Terminal;
               const folderEntry =
                 option.icon === "folder" && option.id.startsWith("entry:")
@@ -1910,11 +1909,9 @@ export function Composer(props: Props) {
                     onClick={option.choose}
                     className={`composer-menu-option${option.icon === "session" ? " composer-menu-option--session" : ""}`}
                   >
-                    <Icon
-                      size={option.icon === "session" ? 15 : 14.5}
-                      strokeWidth={1.75}
-                      aria-hidden="true"
-                    />
+                    {Icon && (
+                      <Icon size={14.5} strokeWidth={1.75} aria-hidden="true" />
+                    )}
                     <span className="composer-menu-option-primary">
                       {option.icon === "command" ? option.id : option.label}
                     </span>

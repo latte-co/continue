@@ -5234,7 +5234,7 @@ export function useWorkbench() {
       supportsSideChatAgent(session?.agent ?? agent?.id ?? ""),
     );
     if (appAction === "side") {
-      setError("请从当前主会话打开侧边聊天。");
+      setError("请从当前主任务打开任务分支。");
       return false;
     }
     if (appAction === "model" || appAction === "effort") {

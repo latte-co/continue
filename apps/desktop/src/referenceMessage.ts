@@ -129,7 +129,7 @@ export function referencePrompt(text: string, references: ComposerReference[]) {
         return {
           path: encodeSessionReferenceUri(entry.sessionRef),
           type: "file",
-          name: entry.name || "对话引用",
+          name: entry.name || "任务引用",
           ...(inlineOffset !== undefined ? { offset: inlineOffset } : {}),
         };
       }

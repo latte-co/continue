@@ -2749,20 +2749,33 @@ button.recent-notice {
 }
 .composer-inline-reference {
   display: inline-flex;
-  align-items: center;
+  align-items: baseline;
   max-width: min(100%, 280px);
-  gap: var(--space-1);
-  margin: 0 2px;
-  padding: 1px var(--space-1) 1px var(--space-2);
-  border-radius: var(--radius-control);
-  background: color-mix(in srgb, var(--color-text) 5%, transparent);
-  box-shadow: inset 0 0 0 1px var(--color-border-subtle);
-  color: var(--color-text);
-  font-size: var(--text-xs);
-  line-height: 1.5;
+  gap: 4px;
+  margin: 0 1px;
+  padding: 1px 5px;
+  border-radius: var(--radius-badge);
+  background: transparent;
+  color: var(--color-code-number);
+  font-size: var(--text-md);
+  font-weight: 500;
+  line-height: 1.35;
   vertical-align: baseline;
   white-space: nowrap;
   user-select: none;
+  transition: background-color var(--duration-fast) ease;
+}
+@supports (color: color-mix(in oklab, black, white)) {
+  .composer-inline-reference {
+    color: color-mix(in oklab, var(--color-ansi-6) 76%, var(--color-text));
+  }
+}
+.composer-inline-reference:hover {
+  background: var(--color-hover);
+}
+.composer-inline-reference.is-selected {
+  background: var(--color-focus-background);
+  box-shadow: inset 0 0 0 1px var(--color-primary);
 }
 .composer-inline-reference small {
   color: var(--color-text-muted);
@@ -2771,6 +2784,16 @@ button.recent-notice {
 .composer-inline-reference svg,
 .composer-inline-reference button {
   flex: none;
+  align-self: center;
+}
+.composer-inline-reference > svg {
+  opacity: 0.9;
+}
+.composer-inline-reference-at {
+  flex: none;
+  opacity: 0.72;
+  margin-right: -2px;
+  font-weight: 500;
 }
 .composer-inline-reference-name {
   min-width: 0;
@@ -2781,8 +2804,18 @@ button.recent-notice {
 }
 .composer-inline-reference--session {
   max-width: min(100%, 340px);
+  color: var(--color-unread);
   font-family: var(--font-ui);
+  font-size: var(--text-body);
   cursor: pointer;
+}
+@supports (color: color-mix(in oklab, black, white)) {
+  .composer-inline-reference--session {
+    color: color-mix(in oklab, var(--color-unread) 78%, var(--color-text));
+  }
+}
+.composer-inline-reference--session.is-selected {
+  box-shadow: inset 0 0 0 1px var(--color-unread);
 }
 .composer-inline-reference--session:hover {
   background: var(--color-hover);
@@ -2790,15 +2823,7 @@ button.recent-notice {
 .composer-inline-reference--session .composer-inline-reference-name {
   font-family: var(--font-ui);
   letter-spacing: normal;
-  font-weight: var(--weight-ui);
-}
-.composer-inline-reference-host {
-  flex: none;
-  max-width: 96px;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  color: var(--color-text-muted);
-  font-family: var(--font-ui);
+  font-weight: 500;
 }
 .session-chip-hover-card {
   pointer-events: none;
@@ -2821,46 +2846,65 @@ button.recent-notice {
   overflow: hidden;
   text-overflow: ellipsis;
 }
-.composer-inline-reference button {
+.composer-inline-reference > button[data-remove-reference] {
   border: 0;
   border-radius: var(--radius-sm);
-  padding: 0 3px;
+  width: 0;
+  padding: 0;
+  margin-left: 0;
+  overflow: hidden;
+  opacity: 0;
   background: transparent;
-  font-size: 16px;
+  font-family: var(--font-ui);
+  font-size: 14px;
   line-height: 1;
+  transition:
+    width var(--duration-fast) ease,
+    opacity var(--duration-fast) ease,
+    margin-left var(--duration-fast) ease;
 }
-.composer-inline-reference button:not(:disabled) {
-  color: var(--color-text-secondary);
+.composer-inline-reference:hover > button[data-remove-reference],
+.composer-inline-reference:focus-within > button[data-remove-reference],
+.composer-inline-reference.is-selected > button[data-remove-reference] {
+  width: 16px;
+  margin-left: 1px;
+  opacity: 0.85;
+}
+@media (hover: none) {
+  .composer-inline-reference > button[data-remove-reference] {
+    width: 16px;
+    margin-left: 1px;
+    opacity: 0.85;
+  }
+}
+.composer-inline-reference > button[data-remove-reference]:not(:disabled) {
+  color: var(--color-text-muted);
   cursor: pointer;
 }
-.composer-inline-reference button:not(:disabled):hover,
-.composer-inline-reference button:not(:disabled):focus-visible {
+.composer-inline-reference > button[data-remove-reference]:not(:disabled):hover,
+.composer-inline-reference
+  > button[data-remove-reference]:not(:disabled):focus-visible {
   background: var(--color-focus-background);
   color: var(--color-text);
+  opacity: 1;
   outline: none;
 }
 .user-inline-reference {
-  padding: 1px var(--space-2);
-  vertical-align: -1px;
   user-select: text;
 }
 button.user-inline-reference {
-  gap: var(--space-1);
-  border-radius: var(--radius-control);
-  background: color-mix(in srgb, var(--color-text) 5%, transparent);
+  gap: 4px;
+  border-radius: var(--radius-badge);
+  background: transparent;
   font-family: var(--font-ui);
-  font-size: var(--text-xs);
-  line-height: 1.5;
+  font-size: var(--text-md);
+  font-weight: 500;
+  line-height: 1.35;
   cursor: pointer;
 }
 .composer-inline-reference--session.user-inline-reference {
-  gap: 5px;
-  margin: 0 5px 0 2px;
-  padding: 2px 8px;
-  border-radius: 6px;
-  background: color-mix(in srgb, var(--color-text) 7%, transparent);
-  font-size: var(--text-sm);
-  line-height: 1.45;
+  font-size: var(--text-body);
+  line-height: 1.35;
   vertical-align: baseline;
 }
 .user-message-markdown
@@ -2868,15 +2912,8 @@ button.user-inline-reference {
   > .composer-inline-reference--session.user-inline-reference:first-child {
   margin-left: 0;
 }
-.composer-inline-reference--session.user-inline-reference > svg {
-  color: var(--color-text-muted);
-}
-button.composer-inline-reference--session.user-inline-reference:hover > svg {
-  color: currentColor;
-}
 button.user-inline-reference:hover {
   background: var(--color-hover);
-  color: var(--accent);
 }
 button.user-inline-reference:focus-visible {
   outline: none;

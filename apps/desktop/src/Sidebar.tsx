@@ -605,13 +605,13 @@ export function Sidebar({
       activity.kind === "unknown"
         ? statusNames.unknown
         : activity.kind === "running" && activity.reason === "sideChat"
-          ? `${statusNames[s.status]} · 侧边聊天执行中`
+          ? `${statusNames[s.status]} · 任务分支执行中`
           : activity.kind === "background"
             ? `${statusNames[s.status]} · 后台任务执行中`
             : activity.kind === "waiting" && activity.reason !== "main"
               ? `${statusNames[s.status]} · ${
                   activity.reason === "sideChat"
-                    ? "侧边聊天等待确认"
+                    ? "任务分支等待确认"
                     : "后台任务已暂停"
                 }`
               : statusNames[s.status];
@@ -681,7 +681,7 @@ export function Sidebar({
               <StatusSignal
                 status="running"
                 title={
-                  activity.reason === "sideChat" ? "侧边聊天执行中" : undefined
+                  activity.reason === "sideChat" ? "任务分支执行中" : undefined
                 }
               />
             ) : activity.kind === "background" ? (
@@ -691,7 +691,7 @@ export function Sidebar({
                 status="waiting"
                 title={
                   activity.reason === "sideChat"
-                    ? "侧边聊天等待确认"
+                    ? "任务分支等待确认"
                     : activity.reason === "tasks"
                       ? "后台任务已暂停"
                       : undefined
@@ -776,7 +776,7 @@ export function Sidebar({
               mainActive
                 ? "请先停止任务，再归档"
                 : sideActive
-                  ? "侧边聊天仍在执行，请等待完成或停止后再归档"
+                  ? "任务分支仍在执行，请等待完成或停止后再归档"
                   : s.archived
                     ? "取消归档"
                     : "归档"

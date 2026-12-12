@@ -1,5 +1,5 @@
 import { useEffect, useId, useRef, useState } from "react";
-import { List, MessageCircle } from "lucide-react";
+import { CornerDownRight, List } from "lucide-react";
 import { message, request, ServerRequestError } from "./api";
 import { MessageTimestamp } from "./MessageTimestamp";
 import type { Session } from "./protocol";
@@ -18,7 +18,10 @@ export function settledSideChatTitle(
   hasCompletedTurn = false,
 ): string | undefined {
   const title = session.title?.trim();
-  if (!title || (title === "侧边聊天" && !session.custom_title))
+  if (
+    !title ||
+    ((title === "任务分支" || title === "侧边聊天") && !session.custom_title)
+  )
     return undefined;
   if (
     session.custom_title ||
@@ -134,13 +137,17 @@ function SideChatHistoryPages({
                 : session.status === "unknown"
                   ? { label: "待确认", tone: "neutral" as const }
                   : null;
+        const displayTitle =
+          !session.custom_title && session.title?.trim() === "侧边聊天"
+            ? "任务分支"
+            : session.title;
         return (
           <NavRow
             key={session.id}
             selected={session.id === currentId}
             aria-current={session.id === currentId ? "true" : undefined}
-            title={session.title}
-            icon={<MessageCircle size={14.5} aria-hidden="true" />}
+            title={displayTitle}
+            icon={<CornerDownRight size={14.5} aria-hidden="true" />}
             trailing={
               <span
                 style={{
@@ -167,7 +174,7 @@ function SideChatHistoryPages({
               }
             }}
           >
-            {session.title}
+            {displayTitle}
           </NavRow>
         );
       })}

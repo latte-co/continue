@@ -699,11 +699,11 @@ export function ForwardedQuoteSummary({
     trigger.current?.focus({ preventScroll: true });
   };
   if (!quotes.length) return null;
-  const originLabel = source === "side" ? "来自侧边对话" : "来自主对话";
+  const originLabel = source === "side" ? "来自任务分支" : "来自主任务";
   const chipLabel =
     quotes.length > 1 ? `${originLabel} · ${quotes.length} 条` : originLabel;
   const dialogLabel =
-    source === "side" ? "来自侧边对话的引用" : "来自主对话的引用";
+    source === "side" ? "来自任务分支的引用" : "来自主任务的引用";
   return (
     <div className="annotation-summary">
       <div className="annotation-chip">
@@ -2022,7 +2022,7 @@ export const AnnotatedMessage = memo(function AnnotatedMessage({
                     askInSideChat(quote);
                   }}
                 >
-                  在侧边聊天中提问
+                  在任务分支中提问
                 </button>
               )}
               {addToMainChat && (
@@ -2037,7 +2037,7 @@ export const AnnotatedMessage = memo(function AnnotatedMessage({
                     addToMainChat(quote);
                   }}
                 >
-                  添加到主对话
+                  添加到主任务
                 </button>
               )}
             </div>,

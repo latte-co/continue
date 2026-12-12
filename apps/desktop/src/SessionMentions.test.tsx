@@ -331,21 +331,23 @@ it("lists cross-host conversations alongside files on @深度, stages snapshot o
     ).toBeTruthy();
   });
 
-  // Verify GPT-style section grouping ("对话" above "文件") and circular bubble icon
+  // Verify section grouping ("任务" above "文件") with icon-free task rows
   const sectionLabels = Array.from(
     document.querySelectorAll(".composer-menu-section-label"),
   ).map((el) => el.textContent);
-  expect(sectionLabels).toEqual(["对话", "文件"]);
-  expect(devboxOption.querySelector(".lucide-message-circle")).toBeTruthy();
+  expect(sectionLabels).toEqual(["任务", "文件"]);
+  expect(devboxOption.querySelector("svg")).toBeNull();
 
-  // Select the remote `devbox` conversation
+  // Select the remote `devbox` task and verify inline chip omits host badge and icon
   fireEvent.click(devboxOption);
 
   await waitFor(() => {
     const chip = document.querySelector(".composer-inline-reference--session");
     expect(chip).toBeTruthy();
+    expect(chip?.querySelector("svg")).toBeNull();
+    expect(chip?.textContent).toContain("@");
     expect(chip?.textContent).toContain("深度评审 dot-bench MR 1");
-    expect(chip?.textContent).toContain("devbox");
+    expect(chip?.textContent).not.toContain("devbox");
   });
 
   // Click Send and verify snapshot staging from `devbox` -> `local` before `onSubmit`

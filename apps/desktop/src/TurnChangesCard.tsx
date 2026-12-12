@@ -104,7 +104,7 @@ export function TurnChangesCard({
       action:
         pendingSideId && (openBlockingSideChat || workspaceId)
           ? {
-              label: "核对侧边聊天",
+              label: "核对任务分支",
               run: () => void inspectBlockingSideChat(pendingSideId),
             }
           : { label: "查看变更", run: () => open() },

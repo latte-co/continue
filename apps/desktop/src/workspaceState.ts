@@ -586,7 +586,9 @@ export function clearSideChatFocusRequests(workspaceId: string) {
 function normalizeSideChatTitle(title?: string, allowDefaultLabel = false) {
   const trimmed = title?.trim();
   if (!trimmed) return undefined;
-  return allowDefaultLabel || trimmed !== "侧边聊天" ? trimmed : undefined;
+  return allowDefaultLabel || (trimmed !== "任务分支" && trimmed !== "侧边聊天")
+    ? trimmed
+    : undefined;
 }
 
 export function openSideChatTab(

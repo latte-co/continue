@@ -1260,13 +1260,13 @@ it("shows conversation-running dots for side chats and background prompt signals
   const row = screen.getByRole("button", { name: "Task" });
   const runningBadge = within(row).getByRole("img", { name: "执行中" });
   expect(runningBadge.classList.contains("ui-signal-dots")).toBe(true);
-  expect(runningBadge.getAttribute("title")).toBe("侧边聊天执行中");
+  expect(runningBadge.getAttribute("title")).toBe("任务分支执行中");
 
   fireEvent.mouseEnter(row);
   act(() => vi.advanceTimersByTime(350));
   expect(
     within(screen.getByRole("tooltip")).getByText(
-      "Local · 已完成 · 侧边聊天执行中",
+      "Local · 已完成 · 任务分支执行中",
     ),
   ).toBeTruthy();
 
@@ -1274,7 +1274,7 @@ it("shows conversation-running dots for side chats and background prompt signals
     name: "归档 Task",
   }) as HTMLButtonElement;
   expect(quickArchive.disabled).toBe(true);
-  expect(quickArchive.title).toBe("侧边聊天仍在执行，请等待完成或停止后再归档");
+  expect(quickArchive.title).toBe("任务分支仍在执行，请等待完成或停止后再归档");
 
   fireEvent.click(screen.getByRole("button", { name: "Task 的更多操作" }));
   expect(screen.queryByRole("menuitem", { name: "停止任务" })).toBeNull();
@@ -1282,7 +1282,7 @@ it("shows conversation-running dots for side chats and background prompt signals
     name: "归档",
   }) as HTMLButtonElement;
   expect(menuArchive.disabled).toBe(true);
-  expect(menuArchive.title).toBe("侧边聊天仍在执行，请等待完成或停止后再归档");
+  expect(menuArchive.title).toBe("任务分支仍在执行，请等待完成或停止后再归档");
   fireEvent.keyDown(document, { key: "Escape" });
 
   const projectButton = screen.getByRole("button", { name: "Project" });
@@ -1382,7 +1382,7 @@ it("shows conversation-running dots for side chats and background prompt signals
   expect(
     (screen.getByRole("button", { name: "归档 Task" }) as HTMLButtonElement)
       .title,
-  ).not.toContain("侧边聊天仍在执行");
+  ).not.toContain("任务分支仍在执行");
   fireEvent.click(projectButton);
   expect(
     within(projectButton).queryByRole("img", {

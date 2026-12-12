@@ -36,18 +36,13 @@ import {
   FolderOpen,
   Globe,
   Globe2,
-  MessageCircle,
   Save,
 } from "lucide-react";
 import { invoke } from "@tauri-apps/api/core";
 import { message } from "./api";
 import { hasRichComposerMarkdown } from "./composerMarkdown";
 import type { ComposerReference } from "./pasteAttachments";
-import {
-  SessionChipTooltip,
-  sessionHostBadgeLabel,
-  useSessionMentions,
-} from "./SessionMentions";
+import { SessionChipTooltip, useSessionMentions } from "./SessionMentions";
 import {
   classifyInlineCode,
   classifyLinkHref,
@@ -899,7 +894,6 @@ function UserCodeBlock({ children }: { children?: ReactNode }) {
 
 export function UserInlineReferenceChip({
   reference,
-  currentHostId = "local",
 }: {
   reference: ComposerReference;
   currentHostId?: string;
@@ -922,11 +916,6 @@ export function UserInlineReferenceChip({
     const resolved = sessionMentions
       ? sessionMentions.resolveSessionMeta(reference.sessionRef)
       : reference.sessionRef;
-    const badge = sessionHostBadgeLabel(
-      resolved.hostId,
-      resolved.hostName,
-      currentHostId,
-    );
     const canJump = Boolean(sessionMentions);
     const startHover = () => {
       if (hoverTimer.current !== null) clearTimeout(hoverTimer.current);
@@ -939,11 +928,10 @@ export function UserInlineReferenceChip({
     };
     const sessionContent = (
       <>
-        <MessageCircle size={13.5} strokeWidth={1.8} aria-hidden="true" />
+        <span className="composer-inline-reference-at" aria-hidden="true">
+          @
+        </span>
         <span className="composer-inline-reference-name">{reference.name}</span>
-        {badge && (
-          <small className="composer-inline-reference-host">{badge}</small>
-        )}
       </>
     );
     return (
@@ -1021,7 +1009,6 @@ export function UserInlineReferenceChip({
       : undefined;
   const content = (
     <>
-      <small>引用</small>
       {reference.directory ? (
         <Folder size={13.5} aria-hidden="true" />
       ) : (

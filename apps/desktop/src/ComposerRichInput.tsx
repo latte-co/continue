@@ -56,7 +56,6 @@ import type {
 } from "./InlineReferenceInput";
 import type { ComposerReference } from "./pasteAttachments";
 import { referenceKind } from "./referenceMessage";
-import { sessionHostBadgeLabel } from "./SessionMentions";
 
 // jsdom does not implement Range client-rect geometry expected by ProseMirror.
 if (typeof Range !== "undefined") {
@@ -187,7 +186,8 @@ function createCommandSvg(kind: CommandPillIconKind): SVGSVGElement {
       );
       break;
     case "side":
-      addPath("M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z");
+      addPath("M15 10l5 5-5 5");
+      addPath("M4 4v7a4 4 0 0 0 4 4h12");
       break;
     default:
       addRect("3", "3", "18", "18", "3");
@@ -195,24 +195,6 @@ function createCommandSvg(kind: CommandPillIconKind): SVGSVGElement {
       addPath("M13 15h4");
       break;
   }
-  return svg;
-}
-
-function createSessionReferenceSvg(): SVGSVGElement {
-  const ns = "http://www.w3.org/2000/svg";
-  const svg = document.createElementNS(ns, "svg");
-  svg.setAttribute("viewBox", "0 0 24 24");
-  svg.setAttribute("width", "13.5");
-  svg.setAttribute("height", "13.5");
-  svg.setAttribute("aria-hidden", "true");
-  const path = document.createElementNS(ns, "path");
-  path.setAttribute("fill", "none");
-  path.setAttribute("stroke", "currentColor");
-  path.setAttribute("stroke-width", "1.8");
-  path.setAttribute("stroke-linecap", "round");
-  path.setAttribute("stroke-linejoin", "round");
-  path.setAttribute("d", "M7.9 20A9 9 0 1 0 4 16.1L2 22Z");
-  svg.append(path);
   return svg;
 }
 
@@ -465,29 +447,19 @@ const ReferenceChip = TiptapNode.create({
             "composer-inline-reference composer-inline-reference--session";
           chip.dataset.sessionReferencePath = path;
           chip.removeAttribute("title");
-          chip.append(createSessionReferenceSvg());
+          const atEl = document.createElement("span");
+          atEl.className = "composer-inline-reference-at";
+          atEl.setAttribute("aria-hidden", "true");
+          atEl.textContent = "@";
+          chip.append(atEl);
           const nameEl = document.createElement("span");
           nameEl.className = "composer-inline-reference-name";
           nameEl.textContent = entry.name || name;
           chip.append(nameEl);
-          const badge = sessionHostBadgeLabel(
-            entry.sessionRef.hostId,
-            entry.sessionRef.hostName,
-            currentCtx?.currentHostId ?? "local",
-          );
-          if (badge) {
-            const hostEl = document.createElement("small");
-            hostEl.className = "composer-inline-reference-host";
-            hostEl.textContent = badge;
-            chip.append(hostEl);
-          }
         } else {
           chip.className = "composer-inline-reference";
           delete chip.dataset.sessionReferencePath;
           chip.title = path;
-          const kind = document.createElement("small");
-          kind.textContent = "引用";
-          chip.append(kind);
 
           if (!directory && referenceKind(entry) === "image") {
             const imgTarget = document.createElement("span");
@@ -535,6 +507,12 @@ const ReferenceChip = TiptapNode.create({
           currentNode = updatedNode;
           renderChipDom(currentNode);
           return true;
+        },
+        selectNode() {
+          chip.classList.add("is-selected");
+        },
+        deselectNode() {
+          chip.classList.remove("is-selected");
         },
         ignoreMutation() {
           return true;

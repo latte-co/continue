@@ -206,7 +206,7 @@ the subpixel:
       `border-color: transparent`, `color: var(--color-text)`, `box-shadow: none`,
       never brand-blue icon tint) whenever toggled on or holding an open popover/menu.
       Across workspace `Subbar`s (`min-height: 38px`, `padding: 0 8px 0 12px`,
-      `size="sm"` controls with `15px` icons: `子智能体` and `侧边聊天` list rails
+      `size="sm"` controls with `15px` icons: `子智能体` and `任务分支` list rails
       use `List`; `变更` and `文件` tree rails use `ListTree`; `浏览器` overflow
       uses `MoreHorizontal`), actions follow the canonical left-to-right order
       `[Refresh / Primary] → [View toggles (源码/预览, 自动换行, 并排差异)] → [More …] → [Right-rail toggle]`,
@@ -839,24 +839,33 @@ var(--color-border)`) `.activity-well` containers:
     - **GFM Tables & Code Blocks**: Live bordered Markdown tables (`th` in
       `--color-well`) and fenced `.composer-md-codeblock` blocks displaying their
       `data-language` label in the top-left header strip.
-    - **Inline `@` Reference Chips (`.composer-inline-reference`)**: Atomic
-      file/directory/image chips interleaved seamlessly with prose and Markdown
-      blocks.
+    - **Inline `@` Reference Chips (`.composer-inline-reference`)**: Borderless
+      editorial atomic tokens matching `.composer-command-pill` (`--radius-badge`,
+      transparent resting background, `--color-hover` on hover, inset selection
+      ring, and hover/focus/selection-revealed `×` remove action). Task mentions
+      (`.composer-inline-reference--session`) render as ice-blue `14px` `@title`
+      without leading icons or host badges (showing host/project provenance in
+      the `@` picker row and the `350ms` hover card); file and directory mentions
+      render as soft-teal `13px` monospace labels with `Folder`/`FileText` icons
+      and no `引用` prefix.
 - **Sent User Message Lightweight Markdown (`UserMessage` + `UserMessageMarkdown`)**:
-  - Plain-text prompts render directly inside `.user-message` without extra DOM wrappers; prompts containing `@` inline file/directory references, Markdown links, bare `http(s)` URLs, inline/fenced code, emphasis, lists, blockquotes, or GFM tables render via `.user-message-markdown` while preserving single-newline (`\n`) soft breaks and exact raw-text copy via `CopyButton`.
-  - Inline `@` file and directory references persist their character `offset` inside the reference manifest and render in-place inside `.user-message` via `.composer-inline-reference.user-inline-reference` (matching Composer's inline reference chip, with click-to-open and right-click file actions when available), while uploaded/pasted external attachments continue rendering in `.user-message-attachments`.
+  - Plain-text prompts render directly inside `.user-message` without extra DOM wrappers; prompts containing `@` inline file/directory/task references, Markdown links, bare `http(s)` URLs, inline/fenced code, emphasis, lists, blockquotes, or GFM tables render via `.user-message-markdown` while preserving single-newline (`\n`) soft breaks and exact raw-text copy via `CopyButton`.
+  - Inline `@` file, directory, and task references persist their character `offset` inside the reference manifest and render in-place inside `.user-message` via `.composer-inline-reference.user-inline-reference` (matching Composer's borderless editorial inline reference tokens, with click-to-open, `350ms` task provenance hover card, and right-click file actions when available), while uploaded/pasted external attachments continue rendering in `.user-message-attachments`.
   - Web links (`[label](https://...)` and bare `https://...` autolinks, including URLs adjacent to Chinese fullwidth punctuation) render as interactive `<WebLink className="user-message-link">` pills (`Globe` icon + single-line `text-overflow: ellipsis` `.user-message-link-label` matching `.composer-link-pill` + full URL tooltip and right-click `LinkMenu`).
-  - Cross-conversation forwarded quotes (Main Chat -> Side Chat and Side Chat -> Main Chat) collapse out of `.user-message` into an annotation-style `<ForwardedQuoteSummary>` chip (`来自主对话` / `来自侧边对话`, or `· N 条` for multiple snippets) inside `.user-message-chips` right above the user bubble, opening the anchored `AnnotationPopover` on click while preserving full raw-text copy via `CopyButton`.
+  - Cross-conversation forwarded quotes (Main Task -> Side Chat and Side Chat -> Main Task) collapse out of `.user-message` into an annotation-style `<ForwardedQuoteSummary>` chip (`来自主任务` / `来自任务分支`, or `· N 条` for multiple snippets) inside `.user-message-chips` right above the user bubble, opening the anchored `AnnotationPopover` on click while preserving full raw-text copy via `CopyButton`.
 - **Ultra-Compact `28px` `@` Reference & `/` Command Menus (`.composer-menu`)**:
   - **High-Density Chrome-Free List**: `10px` elevated popover (`padding: 4px`,
     `gap: 1px`, zero horizontal row dividers, zero redundant top title bar or
     bottom keybinding footer). Every `.composer-menu-option` is locked to a single
     `28px` row (`padding: 0 8px`, `border-radius: 6px`):
-    - `@` menu: `14px` file/folder icon + primary filename/dirname + muted
-      relative parent directory (`small`), with a subtle right chevron on folders
-      and an inline `28px` `.composer-menu-search` input at the top.
-    - `/` menu: `14px` command/skill icon + bare command/skill `name` (without
-      leading `/`) + muted single-line description (`small`).
+    - `@` menu: icon-free task rows (`任务` group: task title + muted host/project
+      meta) above file rows (`文件` group: `14px` file/folder icon + primary
+      filename/dirname + muted relative parent directory `small`), with a subtle
+      right chevron on folders and an inline `28px` `.composer-menu-search` input
+      at the top.
+    - `/` menu: `14px` command/skill icon (`CornerDownRight` for `/side` /
+      `/btw`) + bare command/skill `name` (without leading `/`) + muted
+      single-line description (`small`).
   - **Keyboard Navigation Contract**:
     - `ArrowUp` / `ArrowDown`: Roving highlight across `.composer-menu-option`s.
     - `Tab`: On a directory (`@dir`), drills into `@dir/` to browse its children

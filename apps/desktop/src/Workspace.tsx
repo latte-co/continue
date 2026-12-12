@@ -31,6 +31,7 @@ import {
   Bot,
   ChevronDown,
   ChevronRight,
+  CornerDownRight,
   CornerUpLeft,
   Folder,
   FolderOpen,
@@ -45,7 +46,6 @@ import {
   X,
   PanelRight,
   Maximize2,
-  MessageCircle,
 } from "lucide-react";
 import type { Event, Project, TerminalInfo } from "./protocol";
 import { request, message } from "./api";
@@ -149,7 +149,6 @@ function ConversationTab({
         onClick={select}
         onKeyDown={onKeyDown}
       >
-        <MessageCircle size={16} />
         <span>{title}</span>
       </button>
     </div>
@@ -171,7 +170,7 @@ type TerminalTab = Extract<Tab, { kind: "terminal" }>;
 
 const labels = {
   taskInfo: "任务摘要",
-  sideChat: "侧边聊天",
+  sideChat: "任务分支",
   artifact: "文件产物",
   browser: "浏览器",
   htmlPreview: "HTML 预览",
@@ -229,7 +228,7 @@ function pruneRetainedWorkspacePages(
 
 const icons = {
   taskInfo: Info,
-  sideChat: MessageCircle,
+  sideChat: CornerDownRight,
   artifact: FileText,
   browser: Globe2,
   htmlPreview: Globe2,
@@ -255,7 +254,7 @@ export function Workspace({
   openFile,
   openHtmlPreview: onOpenHtmlPreview,
   lastTurnVersion,
-  conversationTitle = "对话",
+  conversationTitle = "任务",
   sidebarOpen = true,
   toggleSidebar,
   hostId,
@@ -780,7 +779,7 @@ const WorkspacePage = memo(function WorkspacePage({
         previousCwds.current.delete(tab.id);
       }
       if (tab.kind === "sideChat") {
-        if (!closeSideChat) throw new Error("无法关闭侧边聊天");
+        if (!closeSideChat) throw new Error("无法关闭任务分支");
         await closeSideChat(tab.id);
       }
       setTabs((tabs) => tabs.filter((t) => t.id !== tab.id));
@@ -1543,7 +1542,7 @@ const WorkspacePage = memo(function WorkspacePage({
           onClose={() => setRenamingSideTab(null)}
           onSave={async (nextTitle) => {
             const targetSideId = sideChatId(renamingSideTab.id);
-            if (!targetSideId) throw new Error("侧边聊天 ID 无效");
+            if (!targetSideId) throw new Error("任务分支 ID 无效");
             const latest = readWorkspace(workspaceId).tabs.find(
               (tab): tab is SideTab =>
                 tab.kind === "sideChat" && tab.id === renamingSideTab.id,
@@ -1561,7 +1560,7 @@ const WorkspacePage = memo(function WorkspacePage({
               response.kind !== "session" ||
               response.session.id !== targetSideId
             )
-              throw new Error("无法修改侧边聊天标题");
+              throw new Error("无法修改任务分支标题");
             setSideChatTitle(
               workspaceId,
               targetSideId,

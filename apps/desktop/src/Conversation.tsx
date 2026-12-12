@@ -1727,7 +1727,8 @@ export function Conversation({
               extracted.quotes.length > 0 &&
               !restored.annotations.length &&
               !extracted.references.length &&
-              extracted.text === "请结合以上侧边聊天内容继续。"
+              (extracted.text === "请结合以上任务分支内容继续。" ||
+                extracted.text === "请结合以上侧边聊天内容继续。")
                 ? ""
                 : extracted.text;
             const scope = composerReferenceScope(
@@ -1969,7 +1970,7 @@ export function Conversation({
                 active={!!active && !hasContent && !localNavigation}
                 label={
                   localNavigation === "side"
-                    ? "打开侧边聊天"
+                    ? "打开任务分支"
                     : localNavigation === "subagents"
                       ? "打开子智能体"
                       : localNavigation === "model"

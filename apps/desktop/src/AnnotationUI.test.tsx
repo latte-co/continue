@@ -224,7 +224,7 @@ it("dismisses stale selection on scroll and hide, and reuses the side-chat callb
   fireEvent.pointerDown(document.body);
   expect(screen.queryByRole("menu")).toBeNull();
   select(screen.getByText("原文"));
-  fireEvent.click(screen.getByRole("menuitem", { name: "在侧边聊天中提问" }));
+  fireEvent.click(screen.getByRole("menuitem", { name: "在任务分支中提问" }));
   expect(side).toHaveBeenCalledWith("原文");
   select(screen.getByText("原文"));
   fireEvent.click(screen.getByRole("menuitem", { name: "添加注释" }));
@@ -303,7 +303,7 @@ it("supports keyboard selection and rejects a stale selection after it moves to 
   act(() => add.focus());
   fireEvent.keyDown(add, { key: "ArrowRight" });
   expect(document.activeElement).toBe(
-    screen.getByRole("menuitem", { name: "在侧边聊天中提问" }),
+    screen.getByRole("menuitem", { name: "在任务分支中提问" }),
   );
   range.selectNodeContents(screen.getByText("外部文字"));
   window.getSelection()!.removeAllRanges();
@@ -544,7 +544,7 @@ it("does not steal focus from the activated side-chat composer", async () => {
     </>,
   );
   select(screen.getByText("原文"));
-  fireEvent.click(screen.getByRole("menuitem", { name: "在侧边聊天中提问" }));
+  fireEvent.click(screen.getByRole("menuitem", { name: "在任务分支中提问" }));
   await act(async () => {});
   expect(side).toHaveBeenCalledWith("原文");
   expect(document.activeElement).toBe(
@@ -797,7 +797,7 @@ it("offers Add to main conversation alongside Add annotation when addToMainChat 
   );
   select(screen.getByText("终值与 Stage1 排行的差异"));
   const annotate = screen.getByRole("menuitem", { name: "添加注释" });
-  const toMain = screen.getByRole("menuitem", { name: "添加到主对话" });
+  const toMain = screen.getByRole("menuitem", { name: "添加到主任务" });
   act(() => annotate.focus());
   fireEvent.keyDown(annotate, { key: "ArrowRight" });
   expect(document.activeElement).toBe(toMain);
@@ -917,7 +917,7 @@ it("shows and updates the selection action menu on fast mouse release outside th
 
   expect(screen.getByRole("menuitem", { name: "添加注释" })).toBeTruthy();
   expect(
-    screen.getByRole("menuitem", { name: "在侧边聊天中提问" }),
+    screen.getByRole("menuitem", { name: "在任务分支中提问" }),
   ).toBeTruthy();
 
   // 2. Queued post-mouseup `selectionchange` refines the range from [0, 4] -> [0, 6]
@@ -931,7 +931,7 @@ it("shows and updates the selection action menu on fast mouse release outside th
     document.dispatchEvent(new Event("selectionchange"));
   });
 
-  fireEvent.click(screen.getByRole("menuitem", { name: "在侧边聊天中提问" }));
+  fireEvent.click(screen.getByRole("menuitem", { name: "在任务分支中提问" }));
   expect(sideChat).toHaveBeenCalledWith("快速划词测试");
 
   // 3. Ultra-fast press-release where selection is still collapsed during synchronous mouseup
@@ -950,7 +950,7 @@ it("shows and updates the selection action menu on fast mouse release outside th
   });
 
   expect(screen.getByRole("menuitem", { name: "添加注释" })).toBeTruthy();
-  fireEvent.click(screen.getByRole("menuitem", { name: "在侧边聊天中提问" }));
+  fireEvent.click(screen.getByRole("menuitem", { name: "在任务分支中提问" }));
   expect(sideChat).toHaveBeenLastCalledWith("划词测试段落");
 });
 

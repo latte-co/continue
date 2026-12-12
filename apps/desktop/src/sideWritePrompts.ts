@@ -22,9 +22,10 @@ function subscribe(listener: () => void) {
 export function parsePendingSideWriteSessionId(
   errorMessage: string,
 ): string | null {
-  const match = /具备写权限的侧边聊天（([^）]+)）的写入结束时间待确认/.exec(
-    errorMessage,
-  );
+  const match =
+    /具备写权限的(?:任务分支|侧边聊天)（([^）]+)）的写入结束时间待确认/.exec(
+      errorMessage,
+    );
   return match?.[1] ?? null;
 }
 

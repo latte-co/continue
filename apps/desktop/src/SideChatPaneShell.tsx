@@ -1,5 +1,5 @@
 import { useId, useRef, useState, type ReactNode } from "react";
-import { List, MessageCircle, MoreHorizontal, Pencil } from "lucide-react";
+import { CornerDownRight, List, MoreHorizontal, Pencil } from "lucide-react";
 import { SideChatHistory } from "./SideChatHistory";
 import {
   Badge,
@@ -55,7 +55,7 @@ export function SideChatPaneShell({
     >
       <Subbar className="side-chat-subbar">
         <div className="side-chat-subbar-current">
-          <MessageCircle
+          <CornerDownRight
             size={14}
             className="side-chat-subbar-icon"
             aria-hidden="true"
@@ -71,8 +71,8 @@ export function SideChatPaneShell({
               ref={menuTrigger}
               size="sm"
               active={menuOpen}
-              label="侧边聊天操作"
-              title="侧边聊天操作"
+              label="任务分支操作"
+              title="任务分支操作"
               aria-haspopup="menu"
               aria-expanded={menuOpen}
               disabled={busy}
@@ -102,7 +102,7 @@ export function SideChatPaneShell({
           align="end"
           minWidth={184}
           role="menu"
-          label="侧边聊天操作"
+          label="任务分支操作"
           className="session-context-menu"
           onContextMenu={(event) => event.preventDefault()}
           onClose={(restoreFocus = true) => {
