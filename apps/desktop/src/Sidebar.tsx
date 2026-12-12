@@ -84,6 +84,12 @@ export function Sidebar({
   statusCenter?: React.ReactNode;
 }) {
   const visible = state.sidebarOpen;
+  const navRef = useRef<HTMLDivElement>(null);
+  const [navScrolled, setNavScrolled] = useState(false);
+  const syncNavScroll = () => {
+    const scrolled = (navRef.current?.scrollTop ?? 0) > 0;
+    setNavScrolled((prev) => (prev === scrolled ? prev : scrolled));
+  };
   const loadingScope = JSON.stringify([
     state.hostId,
     state.sessionId,
@@ -103,6 +109,8 @@ export function Sidebar({
     if (!visible) {
       setSessionContext(null);
       setContext(null);
+    } else {
+      syncNavScroll();
     }
   }, [visible]);
   const [expandedProjects, setExpandedProjects] =
@@ -834,7 +842,12 @@ export function Sidebar({
         <Boxes size={16} />
         技能
       </button>
-      <div className="sidebar-navigation">
+      <div
+        className="sidebar-navigation"
+        ref={navRef}
+        data-scrolled={navScrolled ? "true" : undefined}
+        onScroll={syncNavScroll}
+      >
         {state.pinned.length > 0 && (
           <section className="pinned-section" aria-label="置顶会话">
             <div className="section-heading">

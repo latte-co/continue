@@ -2970,7 +2970,7 @@ it("aligns composer input typography with session message body typography", () =
       ".composer-rich-input h4,\n.composer-rich-input h5,\n.composer-rich-input h6",
     ),
   ).toContain("font-size: var(--text-body)");
-  expect(ruleBody(".section-heading")).toContain("font-size: var(--text-sm)");
+  expect(ruleBody(".section-heading")).toContain("font-size: var(--text-md)");
   expect(ruleBody(".session-row")).toContain("font-size: 13.5px");
   expect(ruleBody(".new-task")).toContain("font-size: 13.5px");
   expect(ruleBody(".sidebar-footer > button")).toContain("font-size: 13.5px");

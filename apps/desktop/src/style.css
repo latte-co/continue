@@ -372,7 +372,7 @@ button svg {
   border-radius: var(--radius-control);
   color: var(--color-text-muted);
   font-family: var(--font-ui);
-  font-size: var(--text-sm);
+  font-size: var(--text-md);
   font-weight: inherit;
   letter-spacing: 0;
   transition:
@@ -441,11 +441,23 @@ button svg {
 .sidebar-navigation {
   flex: 1;
   min-height: 0;
+  margin-top: var(--space-2);
   padding-right: var(--space-2);
+  border-top: 1px solid transparent;
+  transition: border-color var(--duration-fast) ease;
   /* WebKit reserves a wider native gutter before overflow with `stable`.
      Always reserve the actual custom scrollbar so rows keep the same width. */
   overflow-y: scroll;
   overflow-x: hidden;
+}
+.sidebar-navigation[data-scrolled="true"] {
+  border-top-color: var(--line);
+}
+.sidebar-navigation > .section-heading:first-child,
+.sidebar-navigation
+  > .pinned-section:first-child
+  > .section-heading:first-child {
+  margin-top: 6px;
 }
 #sidebar-recent[hidden] {
   display: none;

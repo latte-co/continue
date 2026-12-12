@@ -1994,3 +1994,33 @@ it("reveals the Add Project header action on section-heading hover or keyboard f
   const rowHoverRule = styleCss.match(/\.section-heading:hover\s*\{([^}]*)\}/);
   expect(rowHoverRule?.[1]).toContain("background: var(--color-hover)");
 });
+
+it("keeps a fixed gap below Skills and reveals a hairline divider on .sidebar-navigation only while scrolled", () => {
+  const view = render(<Sidebar state={state([session("completed")])} />);
+  const nav = view.container.querySelector(
+    ".sidebar-navigation",
+  ) as HTMLElement;
+  expect(nav).toBeTruthy();
+  expect(nav.getAttribute("data-scrolled")).toBeNull();
+
+  Object.defineProperty(nav, "scrollTop", {
+    configurable: true,
+    value: 16,
+    writable: true,
+  });
+  fireEvent.scroll(nav);
+  expect(nav.getAttribute("data-scrolled")).toBe("true");
+
+  nav.scrollTop = 0;
+  fireEvent.scroll(nav);
+  expect(nav.getAttribute("data-scrolled")).toBeNull();
+
+  const navRule = styleCss.match(/\.sidebar-navigation\s*\{([^}]*)\}/);
+  expect(navRule?.[1]).toContain("margin-top: var(--space-2)");
+  expect(navRule?.[1]).toContain("border-top: 1px solid transparent");
+
+  const scrolledRule = styleCss.match(
+    /\.sidebar-navigation\[data-scrolled="true"\]\s*\{([^}]*)\}/,
+  );
+  expect(scrolledRule?.[1]).toContain("border-top-color: var(--line)");
+});
