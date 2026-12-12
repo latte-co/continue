@@ -15,7 +15,7 @@ export default defineConfig({
     ],
     css: {
       include: [
-        /annotations\.css$/,
+        /annotations\.css/,
         /composerCommands\.css$/,
         /tokens\.css/,
         /style\.css\?inline$/,

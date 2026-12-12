@@ -853,7 +853,7 @@ function rangeClipSegments(
 type MarkRect = { left: number; top: number; width: number; height: number };
 
 const MARKER_HEIGHT = 20;
-const MARKER_WIDTH = 34;
+const MARKER_WIDTH = 22;
 const MARKER_GUTTER_GAP = 8;
 const MARKER_MIN_GAP = 2;
 
@@ -1846,11 +1846,6 @@ export const AnnotatedMessage = memo(function AnnotatedMessage({
                     aria-hidden="true"
                     style={{ left: markerLeft, top: markerTop }}
                   >
-                    <MessageSquareText
-                      size={11}
-                      strokeWidth={2}
-                      aria-hidden="true"
-                    />
                     <span>{number}</span>
                   </span>
                 ) : (
@@ -1873,11 +1868,6 @@ export const AnnotatedMessage = memo(function AnnotatedMessage({
                       });
                     }}
                   >
-                    <MessageSquareText
-                      size={11}
-                      strokeWidth={2}
-                      aria-hidden="true"
-                    />
                     <span>{number}</span>
                   </button>
                 )}

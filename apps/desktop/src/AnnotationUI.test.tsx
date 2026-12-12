@@ -12,6 +12,7 @@ import type { Annotation } from "./annotations";
 import { useState } from "react";
 import { MessageActionsProvider } from "./MessageContent";
 import { copyText } from "./clipboard";
+import annotationsCss from "./annotations.css?inline";
 vi.mock("./clipboard", () => ({
   copyText: vi.fn().mockResolvedValue(undefined),
 }));
@@ -954,7 +955,7 @@ it("shows and updates the selection action menu on fast mouse release outside th
   expect(sideChat).toHaveBeenLastCalledWith("划词测试段落");
 });
 
-it("renders trailing icon pill markers aligned with the selected line and hides resting text highlight overlays until active or hovered", () => {
+it("renders theme-colored number-only speech-bubble markers and keeps annotation chrome neutral", () => {
   const sample = "原有 5 个未提交测试改动保持不变";
   const quote = "未提交测试改动";
   const start = sample.indexOf(quote);
@@ -985,7 +986,7 @@ it("renders trailing icon pill markers aligned with the selected line and hides 
   expect(group).toBeTruthy();
   expect(highlight).toBeTruthy();
   expect(marker).toBeTruthy();
-  expect(marker.querySelector("svg")).toBeTruthy();
+  expect(marker.querySelector("svg")).toBeNull();
   expect(marker.textContent).toBe("1");
 
   // Resting text uses a soft bottom underline until pending/active/hovered.
@@ -993,12 +994,27 @@ it("renders trailing icon pill markers aligned with the selected line and hides 
   expect(highlightStyle.boxShadow).toContain("inset 0 -1.5px 0");
 
   const style = window.getComputedStyle(marker);
-  expect(style.height).toBe("20px");
+  expect(style.height).toBe("17px");
   expect(style.borderRadius).toBe("var(--radius-badge)");
-  expect(style.backgroundColor).not.toBe("#2f6fed");
-  expect(style.backgroundColor).not.toBe("rgb(47, 111, 237)");
+  expect(annotationsCss).toContain(
+    "--annotation-bubble-bg: var(--color-primary);",
+  );
+  expect(annotationsCss).toContain(".annotation-marker::after");
 
-  // Trailing pill sits to the right of the selected line and vertically centered on that line.
+  // Keep summary chip, quote rail, editor focus, and index badge neutral (no primary accent bleed).
+  for (const selector of [
+    /\.annotation-chip\s*\{([^}]*)\}/,
+    /\.annotation-editor-quote\s*\{([^}]*)\}/,
+    /\.annotation-editor:focus-within\s*\{([^}]*)\}/,
+    /\.annotation-index\s*\{([^}]*)\}/,
+    /\.annotation-copy blockquote\s*\{([^}]*)\}/,
+  ]) {
+    const match = annotationsCss.match(selector);
+    expect(match?.[1]).toBeTruthy();
+    expect(match?.[1]).not.toContain("--color-primary");
+  }
+
+  // Trailing bubble sits to the right of the selected line and vertically centered on that line.
   expect(parseFloat(marker.style.left)).toBe(
     Math.round(
       parseFloat(highlight.style.left) + parseFloat(highlight.style.width) + 8,
