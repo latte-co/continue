@@ -1535,6 +1535,8 @@ mod tests {
         let instructions = platform_instructions(&manager.directory);
         assert!(!instructions.contains("# Continue Session Context"));
         assert!(instructions.contains("# Continue Design Canvas"));
+        assert!(instructions.contains("*.canvas.json"));
+        assert!(instructions.contains("\"artboards\""));
 
         // Legacy-archived custom and system skills must remain visible and restorable.
         let custom = catalog

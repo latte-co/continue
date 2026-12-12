@@ -233,10 +233,10 @@ Registered in `crates/continue-server/src/skills.rs` alongside `platform:continu
 
 - Source: `skills/continue-design-canvas/SKILL.md`
 - Instructs Agents:
-  1. When to emit compact inline ```` ```html preview ```` / ```` ```prototype ```` cards vs file-backed `.html` / `*.canvas.json` workbenches.
-  2. To read and respect the repository's `DESIGN.md` (and design token files) before creating prototypes, and to keep prototypes aligned with `DESIGN.md` when applying canvas annotations.
-  3. To write self-contained offline HTML/CSS/SVG/ES6 (no external CDN dependencies), expose semantic CSS custom properties (`:root { --... }`) for live token tuning, add stable `data-design-id` attributes to key UI regions, and avoid `height: 100vh` traps in inline cards.
-  4. How to interpret incoming design-canvas review task payloads (`## Design Canvas Review Task` / localized heading) from the Agentic Design Canvas and update source files cleanly so the canvas hot-reloads.
+  1. To default to the `*.canvas.json` v1 manifest protocol (`design/<topic>.canvas.json` + relative `./<topic>/*.html` artboards) for file-backed UI prototypes, reserving inline ```` ```prototype ```` / ```` ```html preview ```` fences for compact in-chat comparisons and bare standalone `.html` files for explicit non-prototype HTML artifacts.
+  2. Complete `*.canvas.json` v1 schema (`version`, `title`, `designDoc`, `tokens`, `artboards[].{id,title,src|html,x,y,width,height,theme}`) and bounds (`256 KiB`, `1–16` artboards).
+  3. To read and respect the repository's `DESIGN.md` (and design token files) before creating prototypes, write self-contained offline HTML/CSS/SVG/ES6 (no external CDN dependencies), expose semantic `:root { --... }` custom properties for live Token Studio overrides, add stable `data-design-id` attributes, and cite the `*.canvas.json` path in backticks so Continue renders the inline thumbnail preview strip.
+  4. How to interpret incoming design-canvas review task payloads from the Agentic Design Canvas and update `*.canvas.json` tokens and artboard files cleanly so the canvas hot-reloads.
 
 ---
 
