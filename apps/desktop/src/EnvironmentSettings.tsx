@@ -20,6 +20,7 @@ import {
   type Host,
 } from "./api";
 import { formatEnvironment, parseEnvironment } from "./agentEnvironment";
+import { isWindowsDesktop } from "./platform";
 import { protocols } from "./ProviderSettings";
 import type {
   AgentEnvironment,
@@ -59,6 +60,7 @@ type SshDraft = {
   ssh: string;
   port: string;
   serverPath: string;
+  platform: NonNullable<Host["platform"]>;
   auth: Auth;
   identityFile: string;
   password: string;
@@ -76,6 +78,7 @@ function sshDraftFor(
     ssh: host?.ssh ?? "",
     port: host?.port?.toString() ?? "",
     serverPath: host?.server_path ?? "",
+    platform: host?.platform ?? "unix",
     auth: host?.auth ?? "none",
     identityFile: host?.identity_file ?? "",
     password: "",
@@ -189,6 +192,9 @@ export function EnvironmentSettings({
   const selectedHost = selectedEnvId
     ? allHosts.find((h) => h.id === selectedEnvId)
     : undefined;
+  const windowsEnvironment =
+    selectedHost?.platform === "windows" ||
+    (selectedHost?.id === "local" && isWindowsDesktop());
 
   // When opened via "Add Remote" from ProjectDialog, jump straight to the Add SSH form.
   const openedFromProjectRef = useRef(false);
@@ -326,6 +332,7 @@ export function EnvironmentSettings({
       ssh: sshDraft.ssh.trim(),
       port,
       server_path: sshDraft.serverPath.trim(),
+      platform: sshDraft.platform,
       auth: sshDraft.auth,
       identity_file:
         sshDraft.auth === "identity_file" ? sshDraft.identityFile.trim() : null,
@@ -437,7 +444,8 @@ export function EnvironmentSettings({
       const saved = await saveAgentEnvironment(
         selectedHost.id,
         agent.id,
-        parseEnvironment(environmentText),
+        parseEnvironment(environmentText, windowsEnvironment),
+        windowsEnvironment ? "windows" : selectedHost.platform,
       );
       if (current === generation.current) {
         const formatted = formatEnvironment(saved);
@@ -585,6 +593,23 @@ export function EnvironmentSettings({
                   />
                 </Field>
 
+                <Field label="远程操作系统">
+                  <Select
+                    label="远程操作系统"
+                    size="lg"
+                    value={sshDraft.platform}
+                    disabled={busy}
+                    options={[
+                      { value: "unix", label: "Linux / macOS" },
+                      { value: "windows", label: "Windows" },
+                    ]}
+                    onChange={(value) =>
+                      updateSshDraft({
+                        platform: value as SshDraft["platform"],
+                      })
+                    }
+                  />
+                </Field>
                 <Field label="身份验证方式">
                   <Select
                     label="身份验证方式"
@@ -652,12 +677,20 @@ export function EnvironmentSettings({
               <Field
                 label="远程 Server 路径（可选）"
                 htmlFor="ssh-server-path"
-                hint="留空时自动查找远端 ~/.local/bin/latte-continue-server 及 PATH。其他安装位置可填写绝对路径。"
+                hint={
+                  sshDraft.platform === "windows"
+                    ? "留空自动查找已注册的 Server，或填写 Windows 绝对路径。"
+                    : "留空时自动查找远端 ~/.local/bin/latte-continue-server 及 PATH。其他安装位置可填写绝对路径。"
+                }
               >
                 <TextInput
                   id="ssh-server-path"
                   monospace
-                  placeholder="自动查找远程 Server"
+                  placeholder={
+                    sshDraft.platform === "windows"
+                      ? "C:\\Tools\\latte-continue-server.exe"
+                      : "自动查找远程 Server"
+                  }
                   value={sshDraft.serverPath}
                   onChange={(event) =>
                     updateSshDraft({ serverPath: event.target.value })
@@ -702,7 +735,7 @@ export function EnvironmentSettings({
     const environmentDirty = environmentText !== savedEnvText;
     let environmentError = "";
     try {
-      parseEnvironment(environmentText);
+      parseEnvironment(environmentText, windowsEnvironment);
     } catch (cause) {
       environmentError = message(cause);
     }
@@ -1062,6 +1095,11 @@ export function EnvironmentSettings({
             检查可执行文件，然后点击右上角「添加」接入环境。无需手动常驻启动服务。
           </li>
         </ol>
+        <p>
+          Windows 远端需启用 OpenSSH 并安装同版本的 Server。以 SSH
+          用户在远端运行 <code>latte-continue-server.exe daemon install</code>{" "}
+          注册登录任务，然后选择 Windows，留空路径即可自动查找并启动 Server。
+        </p>
         <p>
           连接失败时先检查 SSH 登录、主机指纹、Server 路径及版本；Code Agent
           不可用时检查远端 CLI 登录和非交互 Shell 的

@@ -23,7 +23,9 @@ fn sample_draft(id: Option<&str>, secret: Option<&str>) -> ProviderDraft {
 #[test]
 fn offline_provider_lifecycle_isolates_hosts_preserves_fingerprints_and_migrates_v1() {
     let legacy_dir = tempfile::tempdir().unwrap();
-    let legacy_file = legacy_dir.path().join("legacy-providers.json");
+    let legacy_private =
+        latte_work_platform::fs::PrivateDir::prepare(&legacy_dir.path().join("legacy")).unwrap();
+    let legacy_file = legacy_private.path().join("legacy-providers.json");
     std::fs::write(
         &legacy_file,
         serde_json::json!({
@@ -192,8 +194,14 @@ fn concurrent_store_transactions_serialize_via_os_file_lock_without_lost_updates
 fn legacy_continue_env_on_one_host_never_blocks_provider_management_on_other_hosts() {
     let dir = tempfile::tempdir().unwrap();
     // Simulate a providers.json persisted before `CONTINUE_*` became reserved.
+    #[cfg(windows)]
+    let store_dir =
+        latte_work_platform::fs::PrivateDir::prepare(&dir.path().join("private-providers"))
+            .unwrap();
+    #[cfg(not(windows))]
+    let store_dir = latte_work_platform::fs::PrivateDir::prepare(dir.path()).unwrap();
     std::fs::write(
-        dir.path().join("providers.json"),
+        store_dir.path().join("providers.json"),
         serde_json::json!({
             "schema": 2,
             "bindings": {},

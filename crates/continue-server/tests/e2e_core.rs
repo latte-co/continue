@@ -1,4 +1,5 @@
 //! Core server E2E tests: session routing, history, approvals, and state.
+#![cfg(unix)]
 mod common;
 use common::*;
 

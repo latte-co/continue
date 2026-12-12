@@ -3,6 +3,7 @@
 pub mod fixture_bridge;
 pub use continue_client::Client;
 pub use continue_protocol::{EventKind, Request, Response, Status, VERSION};
+pub use latte_work_platform::ipc::{self, Endpoint};
 pub use nix::{
     sys::signal::{Signal, kill},
     unistd::Pid,
@@ -17,15 +18,24 @@ pub struct Host {
     pub process: Child,
 }
 
+pub fn private_state_directory(prefix: &str) -> tempfile::TempDir {
+    use std::os::unix::fs::PermissionsExt;
+    let directory = tempfile::Builder::new()
+        .prefix(prefix)
+        .permissions(std::fs::Permissions::from_mode(0o700))
+        .tempdir_in("/tmp")
+        .unwrap();
+    Endpoint::open(directory.path())
+        .expect("fixture state directory must be private before startup");
+    directory
+}
+
 impl Host {
     pub async fn start() -> Self {
         Self::start_with_environment(&[]).await
     }
     pub async fn start_with_environment(env: &[(&str, &std::ffi::OsStr)]) -> Self {
-        let directory = tempfile::Builder::new()
-            .prefix("ct-")
-            .tempdir_in("/tmp")
-            .unwrap();
+        let directory = private_state_directory("ct-");
         fixture_bridge::prepare(
             directory.path(),
             env,
@@ -94,11 +104,7 @@ impl Host {
             .unwrap()
     }
     pub async fn wait_ready(&self) {
-        let deadline = Instant::now() + Duration::from_secs(10);
-        while !self.directory.path().join("control.sock").exists() {
-            assert!(Instant::now() < deadline, "server readiness timeout");
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
+        wait_ready(self.directory.path(), Duration::from_secs(10)).await;
     }
     pub async fn client(&self) -> Client {
         let bridge = fixture_bridge::prepare(
@@ -122,6 +128,45 @@ impl Drop for Host {
         let _ = self.process.kill();
         let _ = self.process.wait();
     }
+}
+
+/// Readiness requires a protocol response, not merely an OS listener created before probes finish.
+pub async fn wait_ready(path: &Path, timeout: Duration) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    tokio::time::timeout(timeout, async {
+        loop {
+            let attempt = async {
+                let endpoint = Endpoint::open(path)?;
+                let mut stream = endpoint.connect(Duration::from_secs(1)).await?;
+                stream
+                    .write_all(
+                        format!("{{\"method\":\"hello\",\"version\":{VERSION}}}\n").as_bytes(),
+                    )
+                    .await?;
+                let mut bytes = Vec::new();
+                loop {
+                    let byte = stream.read_u8().await?;
+                    if byte == b'\n' {
+                        break;
+                    }
+                    assert!(bytes.len() < 64 * 1024, "readiness response too large");
+                    bytes.push(byte);
+                }
+                let reply = String::from_utf8(bytes)
+                    .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
+                let response: Response = serde_json::from_str(&reply)
+                    .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
+                assert!(matches!(response, Response::Hello { .. }), "{response:?}");
+                Ok::<(), std::io::Error>(())
+            };
+            if attempt.await.is_ok() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("server readiness timeout");
 }
 
 pub async fn ask(c: &mut Client, r: Request) -> Response {

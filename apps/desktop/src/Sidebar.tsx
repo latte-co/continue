@@ -1,3 +1,4 @@
+import { shortcutLabel } from "./shortcutLabel";
 import { useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { readStorageItem } from "./storageMigration";
@@ -816,11 +817,11 @@ export function Sidebar({
       </div>
       <button
         className="new-task"
-        title="新任务（⌘ N）"
+        title={shortcutLabel("新任务（⌘ N）")}
         onClick={() => void createSession().catch((e) => setError(message(e)))}
       >
         <SquarePen size={16} />
-        新任务<span>⌘ N</span>
+        新任务<span>{shortcutLabel("⌘ N")}</span>
       </button>
       <button
         id="sidebar-skills"

@@ -1,4 +1,5 @@
 //! Message queue and delivery semantics E2E tests.
+#![cfg(unix)]
 mod common;
 use common::*;
 

@@ -293,6 +293,8 @@ export class MockWorkbenchHost {
         multiplexed_rpc: false,
         long_poll: false,
         event_stream: false,
+        terminal: true,
+        undo: true,
       };
     }
     if (cmd === "provider_request" || cmd === "agent_providers") {

@@ -1,5 +1,6 @@
 //! Standalone `continue-desktop` E2E: compiled askpass helper, multi-lane IPC bridges,
 //! owner-fenced cleanup reconnect, and WebView secret-redaction boundary.
+#![cfg(unix)]
 use continue_client::Client;
 use continue_desktop::{
     Askpass, Connections, lifecycle,
@@ -49,7 +50,7 @@ fn write_script(dir: &Path, name: &str, body: &str) -> PathBuf {
 async fn askpass_submode_in_final_desktop_binary_reads_private_socket_and_cleans_up() {
     let binary = env!("CARGO_BIN_EXE_continue");
     let askpass = Askpass::start("ssh-ephemeral-secret-99".into()).unwrap();
-    let socket = askpass.socket.clone();
+    let socket = askpass.target().to_path_buf();
     assert!(socket.exists());
 
     let output = tokio::process::Command::new(binary)

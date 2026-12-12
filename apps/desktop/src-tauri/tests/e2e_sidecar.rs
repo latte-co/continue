@@ -3,6 +3,7 @@
 //! `lifecycle::close_resource`, and idle drain (`shutdown_if_idle`).
 //!
 //! Run after `make prepare` (included automatically in `make test-native`).
+#![cfg(unix)]
 use continue_client::Client;
 use continue_desktop::{
     Connections, lifecycle,

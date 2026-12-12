@@ -1,3 +1,4 @@
+import { shortcutLabel } from "./shortcutLabel";
 import { LinkHandling } from "./LinkHandling";
 import { SessionMentionsProvider } from "./SessionMentions";
 import { TaskInfo } from "./TaskInfo";
@@ -16,6 +17,7 @@ import { supportsSideChatAgent } from "./composerActions";
 import { Workspace } from "./Workspace";
 import { Sidebar } from "./Sidebar";
 import { findVisibleSidebarButton, SidebarToggle } from "./SidebarToggle";
+import { WindowControls } from "./WindowControls";
 import { SessionMenuButton } from "./SessionMenuButton";
 import { SkillsPage } from "./SkillsPage";
 import { SettingsPage } from "./SettingsPage";
@@ -360,7 +362,7 @@ export default function App() {
                       <IconButton
                         size="sm"
                         className="panel-toggle"
-                        title="新对话 (⌘ N)"
+                        title={shortcutLabel("新对话 (⌘ N)")}
                         label="新对话"
                         onClick={() =>
                           void workbench
@@ -402,9 +404,13 @@ export default function App() {
                       </IconButton>
                     </>
                   )}
+                  {!panel && !skillsOpen && workbench.modal !== "settings" && (
+                    <WindowControls />
+                  )}
                 </div>
               </Topbar>
               <Conversation
+                supportsUndo={workbench.hostSupportsUndo(hostId)}
                 composerPrediction={workbench.composerPrediction}
                 captureQueuedPredictionRetirement={
                   workbench.captureQueuedPredictionRetirement
@@ -547,6 +553,8 @@ export default function App() {
               onPointerDown={(e) => resize(e, "right")}
             />
             <Workspace
+              hostPathSyntax={workbench.hostPathSyntax}
+              supportsTerminal={workbench.hostSupportsTerminal}
               sessionId={session?.id}
               parentEvents={events}
               openFile={openProjectFile}

@@ -5,6 +5,7 @@ import { createServer } from "node:net";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { randomUUID } from "node:crypto";
 import plugin from "../crates/continue-server/src/agents/opencode/index.mjs";
 const step = {
   type: "session.step.started",
@@ -14,8 +15,14 @@ const end = {
   type: "session.execution.interrupted",
   data: { sessionID: "root" },
 };
+function eventEndpoint(directory) {
+  return process.platform === "win32"
+    ? `\\\\.\\pipe\\latte-opencode-plugin-${randomUUID()}`
+    : join(directory, "events");
+}
 async function probe(version, sequence, lookup, expected, interrupt = false) {
   const directory = await mkdtemp(join(tmpdir(), "ct-plugin-"));
+  const endpoint = eventEndpoint(directory);
   const messages = [];
   let socket,
     cleanup,
@@ -50,14 +57,15 @@ async function probe(version, sequence, lookup, expected, interrupt = false) {
       }
     });
   });
-  await new Promise((resolve) =>
-    server.listen(join(directory, "events"), resolve),
-  );
+  await new Promise((resolve, reject) => {
+    server.once("error", reject);
+    server.listen(endpoint, resolve);
+  });
   const domain = { list: async () => lookup(++calls) };
   try {
     cleanup = await plugin.setup({
       app: { version },
-      options: { socket: join(directory, "events") },
+      options: { socket: endpoint },
       location: { directory },
       ...(version === "2.0.0"
         ? { catalog: { model: domain } }
@@ -281,6 +289,7 @@ for (const version of ["2.0.0", "2.3.0"]) {
 
 await test("2.0.0: legacy command routing allows skills with references via ACP and rejects native commands with references", async () => {
   const directory = await mkdtemp(join(tmpdir(), "ct-plugin-cmd-"));
+  const endpoint = eventEndpoint(directory);
   const replies = [];
   const executed = [];
   let socket, cleanup;
@@ -334,13 +343,11 @@ await test("2.0.0: legacy command routing allows skills with references via ACP 
       }
     });
   });
-  await new Promise((resolve) =>
-    server.listen(join(directory, "events"), resolve),
-  );
+  await new Promise((resolve) => server.listen(endpoint, resolve));
   try {
     cleanup = await plugin.setup({
       app: { version: "2.0.0" },
-      options: { socket: join(directory, "events") },
+      options: { socket: endpoint },
       location: { directory },
       catalog: { model: { list: async () => catalog(10000) } },
       command: { list: async () => ({ data: [{ name: "init" }] }) },

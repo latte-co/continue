@@ -1,4 +1,5 @@
 //! Claude adapter E2E tests.
+#![cfg(unix)]
 mod common;
 use common::*;
 

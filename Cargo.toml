@@ -1,7 +1,7 @@
 [workspace]
 resolver = "2"
-members = ["crates/continue-log", "crates/continue-protocol", "crates/continue-client", "crates/continue-config", "crates/continue-server", "apps/desktop/src-tauri"]
-default-members = ["crates/continue-log", "crates/continue-protocol", "crates/continue-client", "crates/continue-config", "crates/continue-server"]
+members = ["crates/continue-log", "crates/latte-work-platform", "crates/latte-work-windows-security", "crates/latte-work-windows-webview", "crates/continue-protocol", "crates/continue-client", "crates/continue-config", "crates/continue-server", "apps/desktop/src-tauri"]
+default-members = ["crates/continue-log", "crates/latte-work-platform", "crates/latte-work-windows-security", "crates/latte-work-windows-webview", "crates/continue-protocol", "crates/continue-client", "crates/continue-config", "crates/continue-server"]
 
 [workspace.package]
 version = "0.1.0"
@@ -10,6 +10,9 @@ rust-version = "1.97"
 
 [workspace.dependencies]
 continue-log = { path = "crates/continue-log" }
+latte-work-platform = { path = "crates/latte-work-platform" }
+latte-work-windows-security = { path = "crates/latte-work-windows-security" }
+latte-work-windows-webview = { path = "crates/latte-work-windows-webview" }
 continue-config = { path = "crates/continue-config" }
 continue-protocol = { path = "crates/continue-protocol" }
 continue-client = { path = "crates/continue-client" }

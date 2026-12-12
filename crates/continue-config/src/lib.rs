@@ -7,13 +7,11 @@ use continue_protocol::{
     AgentEnvironment, AgentProviderBinding, Provider, ProviderDraft, ProviderSelection,
     ProviderSnapshot, Response, TurnProvider,
 };
-pub use environment::validate_agent_environment;
+pub use environment::{validate_agent_environment, validate_agent_environment_for};
+use latte_work_platform::{fs::PrivateDir, lock::FileLock};
 use serde::{Deserialize, Serialize};
-#[cfg(unix)]
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::{
     collections::{BTreeMap, BTreeSet},
-    fs::{File, OpenOptions},
     io::{Read, Write},
     path::{Path, PathBuf},
     sync::Arc,
@@ -87,10 +85,10 @@ impl Default for Config {
 /// Intentionally not Debug/Serialize: credentials must never reach the WebView or logs.
 pub struct ProviderStore {
     path: PathBuf,
-    grants_path: PathBuf,
+    directory: PrivateDir,
     config: Config,
     session_grants: Arc<SessionGrantsMap>,
-    _lock: File,
+    _lock: FileLock,
 }
 
 /// Lock-free in-memory snapshot of validated Provider configuration.
@@ -103,11 +101,18 @@ pub struct ProviderView {
 }
 fn regular(path: &Path) -> Result<bool> {
     match path.symlink_metadata() {
-        Ok(meta) if meta.is_file() => Ok(true),
+        Ok(meta) if meta.is_file() && !latte_work_platform::fs::is_link(&meta) => Ok(true),
         Ok(_) => bail!("Provider 配置路径必须是普通文件"),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
         Err(e) => Err(e.into()),
     }
+}
+fn open_provider_file(path: &Path) -> Result<std::fs::File> {
+    #[cfg(windows)]
+    return latte_work_platform::fs::open_private_file(path)
+        .context("Provider 配置权限不安全或文件无法打开");
+    #[cfg(not(windows))]
+    Ok(std::fs::File::open(path)?)
 }
 fn read_config(path: &Path, allow_legacy_inline_grants: bool) -> Result<Config> {
     regular(path)?;
@@ -117,7 +122,7 @@ fn read_config(path: &Path, allow_legacy_inline_grants: bool) -> Result<Config> 
         MAX_CONFIG
     };
     let mut bytes = vec![];
-    File::open(path)?
+    open_provider_file(path)?
         .take(read_limit + 1)
         .read_to_end(&mut bytes)?;
     if bytes.len() as u64 > read_limit {
@@ -150,14 +155,14 @@ fn read_config(path: &Path, allow_legacy_inline_grants: bool) -> Result<Config> 
     validate_config(&config)?;
     Ok(config)
 }
-fn read_session_grants(path: &Path) -> Result<SessionGrantsMap> {
-    if !regular(path)? {
+fn read_session_grants(directory: &PrivateDir) -> Result<SessionGrantsMap> {
+    let path = directory.path().join(SESSION_GRANTS_FILE);
+    if !regular(&path)? {
         return Ok(BTreeMap::new());
     }
-    #[cfg(unix)]
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
-    let mut bytes = vec![];
-    File::open(path)?
+    directory.protect_file(SESSION_GRANTS_FILE)?;
+    let mut bytes = Vec::new();
+    open_provider_file(&path)?
         .take(MAX_SESSION_GRANTS_BYTES + 1)
         .read_to_end(&mut bytes)?;
     if bytes.len() as u64 > MAX_SESSION_GRANTS_BYTES {
@@ -196,7 +201,9 @@ fn read_session_grants(path: &Path) -> Result<SessionGrantsMap> {
     }
     Ok(out)
 }
-fn write_session_grants(path: &Path, grants: &SessionGrantsMap) -> Result<()> {
+fn write_session_grants(directory: &PrivateDir, grants: &SessionGrantsMap) -> Result<()> {
+    directory.verify()?;
+    let path = directory.path().join(SESSION_GRANTS_FILE);
     if grants.len() > 256 {
         bail!("会话授权主机数量超出限制");
     }
@@ -223,20 +230,21 @@ fn write_session_grants(path: &Path, grants: &SessionGrantsMap) -> Result<()> {
         }
         hosts.insert(host.clone(), encoded);
     }
-    if hosts.is_empty() && !path.exists() {
+    if hosts.is_empty() && !regular(&path)? {
         return Ok(());
     }
     let bytes = serde_json::to_vec(&SessionGrantsDisk { schema: 1, hosts })?;
     if bytes.len() as u64 > MAX_SESSION_GRANTS_BYTES {
         bail!("会话 Provider 授权记录超出大小限制");
     }
-    let mut file = tempfile::NamedTempFile::new_in(path.parent().context("会话授权配置路径无效")?)?;
-    #[cfg(unix)]
-    file.as_file()
-        .set_permissions(std::fs::Permissions::from_mode(0o600))?;
+    let mut file = directory.tempfile(".session-grants-", ".tmp")?;
     file.write_all(&bytes)?;
     file.as_file().sync_all()?;
-    file.persist(path)
+    directory.verify()?;
+    if regular(&path)? {
+        directory.protect_file(SESSION_GRANTS_FILE)?;
+    }
+    file.persist(&path)
         .map_err(|_| anyhow::anyhow!("无法保存会话 Provider 授权配置"))?;
     Ok(())
 }
@@ -587,35 +595,47 @@ impl ProviderView {
 }
 
 impl ProviderStore {
-    /// Migrate once by reading the legacy file directly, without starting its daemon.
-    /// The legacy file is never modified. Invalid configuration fails closed.
+    /// Open App-owned storage without starting a daemon. Windows uses a dedicated
+    /// private child so unrelated App files keep their existing permissions.
+    /// Import the old App file, then the supplied legacy file, only when the new
+    /// configuration is absent. Migration sources are never modified; unsafe
+    /// Windows permissions and invalid configuration fail closed before import.
     pub fn open(directory: &Path, legacy: Option<&Path>) -> Result<Self> {
-        std::fs::create_dir_all(directory)?;
-        if !directory.symlink_metadata()?.is_dir() {
-            bail!("Provider 配置目录无效");
-        }
-        #[cfg(unix)]
-        std::fs::set_permissions(directory, std::fs::Permissions::from_mode(0o700))?;
-        let lock_path = directory.join("providers.lock");
+        #[cfg(windows)]
+        let old_app_path = directory.join("providers.json");
+        #[cfg(windows)]
+        let directory = {
+            let root = latte_work_platform::fs::prepare_state_dir(directory)?;
+            PrivateDir::prepare(&root.join("private-providers"))?
+        };
+        #[cfg(not(windows))]
+        let directory = PrivateDir::prepare(directory)?;
+        let lock_path = directory.path().join("providers.lock");
         regular(&lock_path)?;
-        let mut options = OpenOptions::new();
-        options.read(true).write(true).create(true).truncate(false);
-        #[cfg(unix)]
-        options.mode(0o600);
-        let lock = options.open(lock_path)?;
         let deadline = Instant::now() + Duration::from_secs(2);
-        loop {
-            match lock.try_lock() {
-                Ok(()) => break,
+        let lock = loop {
+            match FileLock::try_acquire(&lock_path) {
+                Ok(guard) => break guard,
                 Err(std::fs::TryLockError::WouldBlock) if Instant::now() < deadline => {
                     std::thread::sleep(Duration::from_millis(10))
                 }
-                Err(_) => bail!("Provider 配置正被其他窗口使用，请重试"),
+                Err(std::fs::TryLockError::WouldBlock) => {
+                    bail!("Provider 配置正被其他窗口使用，请重试")
+                }
+                Err(std::fs::TryLockError::Error(error)) => {
+                    return Err(error).context("无法获取 Provider 配置锁");
+                }
             }
-        }
-        let path = directory.join("providers.json");
-        let grants_path = directory.join(SESSION_GRANTS_FILE);
+        };
+        directory.verify()?;
+        let path = directory.path().join("providers.json");
         let exists = regular(&path)?;
+        #[cfg(windows)]
+        let legacy = if !exists && regular(&old_app_path)? {
+            Some(old_app_path.as_path())
+        } else {
+            legacy
+        };
         let mut config = if exists {
             read_config(&path, true)?
         } else if let Some(legacy) = legacy.filter(|p| p != &path) {
@@ -627,7 +647,7 @@ impl ProviderStore {
         } else {
             Config::default()
         };
-        let mut grants = read_session_grants(&grants_path)?;
+        let mut grants = read_session_grants(&directory)?;
         let migrated_inline_grants = !config.legacy_host_session_providers.is_empty();
         if migrated_inline_grants {
             for (host, entries) in std::mem::take(&mut config.legacy_host_session_providers) {
@@ -639,11 +659,11 @@ impl ProviderStore {
             if serde_json::to_vec_pretty(&config)?.len() as u64 > MAX_CONFIG {
                 bail!("Provider 配置超出大小限制");
             }
-            write_session_grants(&grants_path, &grants)?;
+            write_session_grants(&directory, &grants)?;
         }
         let mut store = Self {
             path,
-            grants_path,
+            directory,
             config,
             session_grants: Arc::new(grants),
             _lock: lock,
@@ -651,8 +671,7 @@ impl ProviderStore {
         if !exists || migrated_inline_grants {
             store.persist(store.config.clone())?;
         } else {
-            #[cfg(unix)]
-            std::fs::set_permissions(&store.path, std::fs::Permissions::from_mode(0o600))?;
+            store.directory.protect_file("providers.json")?;
         }
         Ok(store)
     }
@@ -682,6 +701,16 @@ impl ProviderStore {
     }
     pub fn environments_for_host(&self, host: &str) -> Result<BTreeMap<String, AgentEnvironment>> {
         self.config.environments_for_host(host)
+    }
+    pub fn save_environment_for(
+        &mut self,
+        host: &str,
+        agent: &str,
+        environment: AgentEnvironment,
+        syntax: continue_protocol::PathSyntax,
+    ) -> Result<AgentEnvironment> {
+        validate_agent_environment_for(&environment, syntax)?;
+        self.save_environment(host, agent, environment)
     }
     pub fn save_environment(
         &mut self,
@@ -791,7 +820,7 @@ impl ProviderStore {
             .entry(host.into())
             .or_default()
             .insert(session_id.into(), selection);
-        write_session_grants(&self.grants_path, &next_grants)?;
+        write_session_grants(&self.directory, &next_grants)?;
         self.session_grants = Arc::new(next_grants);
         Ok(())
     }
@@ -859,7 +888,7 @@ impl ProviderStore {
             if self.session_grants.contains_key(host) {
                 let mut next_grants = (*self.session_grants).clone();
                 next_grants.remove(host);
-                write_session_grants(&self.grants_path, &next_grants)?;
+                write_session_grants(&self.directory, &next_grants)?;
                 self.session_grants = Arc::new(next_grants);
             }
         }
@@ -899,13 +928,17 @@ impl ProviderStore {
         if bytes.len() as u64 > MAX_CONFIG {
             bail!("Provider 配置超出大小限制");
         }
-        let mut file =
-            tempfile::NamedTempFile::new_in(self.path.parent().context("Provider 配置路径无效")?)?;
-        #[cfg(unix)]
-        file.as_file()
-            .set_permissions(std::fs::Permissions::from_mode(0o600))?;
+        self.directory.verify()?;
+        if regular(&self.path)? {
+            self.directory.protect_file("providers.json")?;
+        }
+        let mut file = self.directory.tempfile("providers-", ".json")?;
         file.write_all(&bytes)?;
         file.as_file().sync_all()?;
+        self.directory.verify()?;
+        if regular(&self.path)? {
+            self.directory.protect_file("providers.json")?;
+        }
         file.persist(&self.path)
             .map_err(|_| anyhow::anyhow!("无法保存 Provider 配置"))?;
         self.config = config;

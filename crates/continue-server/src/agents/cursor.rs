@@ -21,7 +21,41 @@ pub(crate) fn validate_prompt(prompt: &str) -> Result<()> {
     if prompt.len() >= PROMPT_ARG_LIMIT || prompt.contains('\0') {
         bail!("Cursor prompt 必须小于 128 KiB 且不能包含 NUL；消息未发送");
     }
+    #[cfg(windows)]
+    {
+        // 16K escaped UTF-16 units leaves the other half of CreateProcessW's
+        // command line for the executable, bootstrap paths, flags and IDs.
+        // Quoting can double both backslashes and embedded quotation marks.
+        let units: usize = prompt
+            .encode_utf16()
+            .map(|unit| {
+                if unit == u16::from(b'"') || unit == u16::from(b'\\') {
+                    2
+                } else {
+                    1
+                }
+            })
+            .sum();
+        if units + 2 > 16 * 1024 {
+            bail!("Cursor prompt 超出 Windows 命令行长度限制；消息未发送");
+        }
+    }
     Ok(())
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn windows_prompt_admission_counts_utf16_and_escaping() {
+    for (text, max) in [
+        ("x", 16382),
+        ("界", 16382),
+        ("🪶", 8191),
+        ("\"", 8191),
+        ("\\", 8191),
+    ] {
+        assert!(validate_prompt(&text.repeat(max)).is_ok());
+        assert!(validate_prompt(&text.repeat(max + 1)).is_err());
+    }
 }
 
 #[derive(Default)]
@@ -42,10 +76,11 @@ fn valid_id(id: &str) -> Result<()> {
     Ok(())
 }
 fn native_command(launch: &Launch, resume: Option<&str>, prompt: Option<&str>) -> AgentCommand {
-    let mut command = crate::agent_environment::command(&launch.binary);
-    command
-        .current_dir(&launch.cwd)
-        .envs(&launch.config.environment.0);
+    let mut command = crate::agent_environment::configured_command(
+        &launch.binary,
+        Some(std::path::Path::new(&launch.cwd)),
+        &launch.config.environment,
+    );
     if let Some(prompt) = prompt {
         command.args(["--print", "--output-format", "stream-json"]);
         if let Some(model) = &launch.config.model {
@@ -139,11 +174,11 @@ impl AgentAdapter for Cursor {
                 validate_prompt(prompt)?;
                 let launch = self.launch.as_ref().context("Cursor launch 尚未准备")?;
                 self.decoder.start()?;
-                Ok(vec![Action::SpawnTurn(native_command(
+                Ok(vec![Action::SpawnTurn(Box::new(native_command(
                     launch,
                     self.decoder.session(),
                     Some(prompt),
-                ))])
+                )))])
             }
             Input::Message(line) => self.decoder.message(line),
             Input::Interrupt => bail!("Cursor 无原生 interrupt RPC；由 Host 停止本轮进程"),

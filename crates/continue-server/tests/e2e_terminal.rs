@@ -1,4 +1,5 @@
 //! Terminal PTY and virtual TUI screen E2E tests (powered by `latte-term-test`).
+#![cfg(unix)]
 mod common;
 use common::*;
 

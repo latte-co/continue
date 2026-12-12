@@ -1,6 +1,11 @@
 SHELL := /bin/bash
 .SHELLFLAGS := -euo pipefail -c
 .DEFAULT_GOAL := help
+ifeq ($(OS),Windows_NT)
+DESKTOP := pwsh -NoProfile -File scripts/desktop.ps1
+else
+DESKTOP := ./scripts/desktop.sh
+endif
 # Per-checkout targets avoid Cargo lock contention; sccache shares compiled dependencies.
 export CARGO_TARGET_DIR ?= $(CURDIR)/target
 SCCACHE := $(shell command -v sccache 2>/dev/null)
@@ -25,7 +30,7 @@ fmt-check: ## Check Rust and frontend formatting
 	cargo fmt --all -- --check
 	npm run format:check
 lint: prepare-stub ## Check all Rust crates, denying warnings
-	cargo clippy --workspace --all-targets --locked -- -D warnings
+	cargo clippy --workspace --all-targets --features continue-server/test-fixture --locked -- -D warnings
 test-unit: ## Rust crate-local unit tests and frontend reducers
 	cargo test --workspace --exclude continue-desktop --lib --bins --locked
 	node --test scripts/test-opencode-plugin.mjs
@@ -42,6 +47,8 @@ test-e2e-server: ## Modular final-binary server E2E suites with deterministic CL
 	python3 scripts/run-e2e-shard.py --shard 1 --shards 1
 test-e2e-terminal: ## Standalone server PTY & VT100/TUI E2E (latte-term-test)
 	cargo test -p continue-server --test e2e_terminal --locked -- --test-threads=1
+test-e2e-native: ## Native server fixture, upgrade, stdio bridge, and native-agent E2E
+	cargo test -p continue-server --features test-fixture --test native --test native_upgrade --test stdio_bridge --test runtime_native_agents --locked -- --test-threads=1
 test-e2e-app: prepare-stub ## Standalone desktop shell IPC lanes, askpass, and cleanup E2E
 	cargo test -p continue-desktop --test e2e_desktop --locked
 test-e2e-web: ## Standalone domain-split browser UI E2E (Playwright + typed Mock Tauri IPC)
@@ -49,7 +56,7 @@ test-e2e-web: ## Standalone domain-split browser UI E2E (Playwright + typed Mock
 test-e2e-fullstack: ## Full-stack browser E2E (real React UI + xterm.js <-> real latte-continue-server)
 	cargo build -p continue-server --locked
 	npm run test:e2e:fullstack
-test-e2e: test-e2e-log test-e2e-protocol test-e2e-config test-e2e-client test-e2e-server test-e2e-terminal test-e2e-web test-e2e-fullstack ## Run all modular E2E suites
+test-e2e: test-e2e-log test-e2e-protocol test-e2e-config test-e2e-client test-e2e-server test-e2e-terminal test-e2e-native test-e2e-web test-e2e-fullstack ## Run all modular E2E suites
 ifeq ($(shell uname -s),Darwin)
 test-e2e: test-e2e-app
 endif
@@ -72,11 +79,11 @@ web-build: ## Typecheck and bundle React
 ci: fmt-check types-check lint-ci lint test web-build ## Full local gate
 	RUSTDOCFLAGS='-D warnings' cargo doc --workspace --no-deps --locked
 build: ## Build server and native app
-	./scripts/desktop.sh build
+	$(DESKTOP) build
 dev: ## Launch real desktop with development UI
-	./scripts/desktop.sh dev
-package: ## Build release app/server and verified drag-install DMG on macOS
-	./scripts/desktop.sh package
+	$(DESKTOP) dev
+package: ## Build unsigned native app/server (macOS DMG or Windows x64 NSIS)
+	$(DESKTOP) package
 server: ## Start host service in foreground
 	cargo run -p continue-server --locked -- serve
 clean: ## Remove only this checkout's Cargo build artifacts
@@ -87,7 +94,7 @@ cache-info: ## Show build cache configuration
 	@if command -v sccache >/dev/null; then sccache --show-stats; fi
 
 prepare: ## Prepare real native server sidecar for desktop bundling
-	./scripts/desktop.sh prepare
+	$(DESKTOP) prepare
 
 prepare-stub: ## Ensure placeholder sidecar exists for decoupled desktop lint/tests
 	./scripts/desktop.sh prepare-stub

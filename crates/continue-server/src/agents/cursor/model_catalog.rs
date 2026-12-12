@@ -310,7 +310,6 @@ async fn acp_models_with_timeout(
         .insert("CURSOR_CONFIG_DIR".to_owned(), probe_config_value);
     let (mut group, redactor) =
         spawn_output(binary, &["acp"], path, &probe_environment, None, true).await?;
-    let pid = group.pid;
     let mut input = group
         .child
         .stdin
@@ -393,7 +392,6 @@ async fn acp_models_with_timeout(
     .await;
 
     let reap_result = crate::agents::process_io::reap_probe(
-        pid,
         &mut group,
         stderr_task,
         crate::agents::process_io::REAP_TIMEOUT,

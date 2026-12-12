@@ -6,6 +6,7 @@ fn main() {
         serde_json::Value::decl(),
         TimeoutProfile::decl(),
         Project::decl(),
+        PathSyntax::decl(),
         TerminalInfo::decl(),
         Status::decl(),
         Effort::decl(),

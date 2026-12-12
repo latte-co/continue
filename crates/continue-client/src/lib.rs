@@ -1,6 +1,7 @@
 //! GUI-independent host connection. An SSH bridge is only a transport, never an agent.
 pub mod peer_router;
 
+mod ssh;
 use anyhow::{Context, Result, bail};
 use continue_protocol::lifecycle::{RESOURCE_BATCH_LIMIT, Resource};
 use continue_protocol::{
@@ -8,6 +9,7 @@ use continue_protocol::{
     rpc_tier_for_method,
 };
 use futures_util::{StreamExt, future::BoxFuture};
+pub use ssh::SshPlatform;
 use std::{
     collections::HashMap,
     path::Path,
@@ -621,7 +623,15 @@ impl Client {
         port: Option<u16>,
         auth: SshAuthentication<'_>,
     ) -> Result<Self> {
-        Self::ssh_with_profile(host, binary, port, auth, TimeoutProfile::Standard).await
+        Self::ssh_with_platform_and_profile(
+            host,
+            binary,
+            port,
+            auth,
+            SshPlatform::Unix,
+            TimeoutProfile::Standard,
+        )
+        .await
     }
     pub async fn ssh_with_profile(
         host: &str,
@@ -630,7 +640,35 @@ impl Client {
         auth: SshAuthentication<'_>,
         profile: TimeoutProfile,
     ) -> Result<Self> {
-        let command = ssh_command(host, binary, port, auth)?;
+        Self::ssh_with_platform_and_profile(host, binary, port, auth, SshPlatform::Unix, profile)
+            .await
+    }
+    pub async fn ssh_with_platform(
+        host: &str,
+        binary: &str,
+        port: Option<u16>,
+        auth: SshAuthentication<'_>,
+        platform: SshPlatform,
+    ) -> Result<Self> {
+        Self::ssh_with_platform_and_profile(
+            host,
+            binary,
+            port,
+            auth,
+            platform,
+            TimeoutProfile::Standard,
+        )
+        .await
+    }
+    pub async fn ssh_with_platform_and_profile(
+        host: &str,
+        binary: &str,
+        port: Option<u16>,
+        auth: SshAuthentication<'_>,
+        platform: SshPlatform,
+        profile: TimeoutProfile,
+    ) -> Result<Self> {
+        let command = ssh_command_for_platform(host, binary, port, auth, platform)?;
         Self::spawn(command, Some(profile)).await.map_err(|err| {
             tracing::error!(
                 target: "continue_client::ssh",
@@ -639,7 +677,7 @@ impl Client {
                 timeout_profile = profile.as_str(),
                 "SSH transport initialization failed: {err:#}"
             );
-            err.context("SSH 连接失败；请确认主机指纹已在终端验证，并检查认证方式和远程 Server")
+            err.context("SSH 连接失败；请检查主机指纹、认证方式、远端系统、Server 路径及运行用户")
         })
     }
     pub fn timeout_policy(&self) -> TimeoutPolicy {
@@ -651,6 +689,12 @@ impl Client {
         self.timeout_policy = policy;
     }
     async fn spawn(mut command: Command, host_profile: Option<TimeoutProfile>) -> Result<Self> {
+        #[cfg(windows)]
+        {
+            // The bridge is a console program. A GUI parent must not flash a
+            // console window for every local or SSH connection.
+            command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+        }
         let timeout_policy = TimeoutPolicy::from_env_with_profile(host_profile);
         let mut child = command
             .stdin(Stdio::piped())
@@ -2061,16 +2105,26 @@ fn ssh_mux_socket_path(
     (candidate.as_os_str().len() < 96).then_some(candidate)
 }
 
+#[cfg(test)]
 fn ssh_command(
     host: &str,
     binary: &str,
     port: Option<u16>,
     auth: SshAuthentication<'_>,
 ) -> Result<Command> {
+    ssh_command_for_platform(host, binary, port, auth, SshPlatform::Unix)
+}
+/// Build an OpenSSH transport command using the explicitly selected remote OS.
+/// The command's stdin/stdout must be piped without text conversion by the caller.
+pub fn ssh_command_for_platform(
+    host: &str,
+    binary: &str,
+    port: Option<u16>,
+    auth: SshAuthentication<'_>,
+    platform: SshPlatform,
+) -> Result<Command> {
     validate_host(host)?;
-    if (!binary.is_empty() && !binary.starts_with('/')) || binary.contains(['\n', '\r', '\0']) {
-        bail!("远程 Server 必须是绝对路径");
-    }
+    let remote_command = ssh::remote_command(binary, platform)?;
     let mut command = Command::new("ssh");
     command.args(["-T", "-C"]);
     if let Some(port) = port {
@@ -2102,7 +2156,7 @@ fn ssh_command(
             command.arg("-i").arg(path);
         }
         SshAuthentication::Password { askpass, socket } => {
-            if !askpass.is_absolute() || !socket.is_absolute() {
+            if !askpass.is_absolute() || !valid_askpass_target(socket) {
                 bail!("SSH 密码交互程序不可用");
             }
             command.args([
@@ -2140,20 +2194,6 @@ fn ssh_command(
         "--",
         host,
     ]);
-    let remote_command = if binary.is_empty() {
-        // Noninteractive SSH often omits ~/.local/bin from PATH.
-        let discover = r#"if [ -x "$HOME/.local/bin/latte-continue-server" ]; then
-  exec "$HOME/.local/bin/latte-continue-server" connect
-fi
-candidate=$(command -v latte-continue-server 2>/dev/null || true)
-if [ -n "$candidate" ] && [ -x "$candidate" ]; then
-  exec "$candidate" connect
-fi
-printf '%s\n' '{"kind":"error","code":"server_not_found","message":"远程未找到 latte-continue-server；请先安装或填写绝对路径"}'"#;
-        format!("exec /bin/sh -c {}", shell_quote(discover))
-    } else {
-        format!("exec {} connect", shell_quote(binary))
-    };
     command.arg(remote_command);
     Ok(command)
 }
@@ -2162,6 +2202,27 @@ pub fn validate_identity_file(path: &Path) -> Result<()> {
         bail!("身份文件必须是本机现有文件的绝对路径");
     }
     Ok(())
+}
+/// The askpass target is either a Unix socket path or a local Windows pipe name.
+fn valid_askpass_target(path: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        let Some(value) = path.to_str() else {
+            return false;
+        };
+        let Some(name) = value.strip_prefix(r"\\.\pipe\latte-work-") else {
+            return false;
+        };
+        !name.is_empty()
+            && name.len() <= 160
+            && name
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+    }
+    #[cfg(not(windows))]
+    {
+        path.is_absolute()
+    }
 }
 pub fn validate_host(host: &str) -> Result<()> {
     if host.is_empty()
@@ -2179,12 +2240,19 @@ fn shell_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', "'\\''"))
 }
 #[cfg(test)]
+#[path = "diagnostics_tests.rs"]
+mod diagnostics_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
-    #[cfg(unix)]
     #[tokio::test]
     async fn legacy_server_never_receives_a_permission_override() {
-        let mut command = Command::new("python3");
+        let mut command = Command::new(if cfg!(windows) {
+            "python.exe"
+        } else {
+            "python3"
+        });
         command.args([
             "-u",
             "-c",
@@ -2220,10 +2288,9 @@ for line in sys.stdin:
         ));
     }
 
-    #[cfg(unix)]
     #[tokio::test]
     async fn legacy_permission_server_never_receives_inherit_permission() {
-        let mut command = Command::new("python3");
+        let mut command = Command::new(if cfg!(windows) { "python" } else { "python3" });
         command.args([
             "-u",
             "-c",
@@ -2273,7 +2340,11 @@ for line in sys.stdin:
     #[cfg(unix)]
     #[tokio::test]
     async fn cancelled_request_cannot_reuse_a_stale_response() {
-        let mut command = Command::new("python3");
+        let mut command = Command::new(if cfg!(windows) {
+            "python.exe"
+        } else {
+            "python3"
+        });
         command.args([
             "-u",
             "-c",
@@ -2342,13 +2413,17 @@ for line in sys.stdin:
                 .any(|pair| pair == ["-i", key.to_str().unwrap()])
         );
         assert!(identity.contains(&"IdentitiesOnly=yes".to_owned()));
+        #[cfg(windows)]
+        let askpass_target = std::path::PathBuf::from(r"\\.\pipe\latte-work-askpass-test");
+        #[cfg(not(windows))]
+        let askpass_target = key.clone();
         let command = ssh_command(
             "devbox",
             "/server",
             None,
             SshAuthentication::Password {
                 askpass: &key,
-                socket: &key,
+                socket: &askpass_target,
             },
         )
         .unwrap();
@@ -2439,7 +2514,7 @@ for line in sys.stdin:
     #[cfg(unix)]
     #[tokio::test]
     async fn duplex_peer_bridge_handles_reverse_queries_while_idle_and_in_flight() {
-        let mut command = Command::new("python3");
+        let mut command = Command::new(if cfg!(windows) { "python" } else { "python3" });
         command.args([
             "-u",
             "-c",
@@ -2502,7 +2577,7 @@ while line := sys.stdin.readline():
     #[cfg(unix)]
     #[tokio::test]
     async fn deliver_message_never_starts_after_pre_send_budget_expires() {
-        let mut command = Command::new("python3");
+        let mut command = Command::new(if cfg!(windows) { "python" } else { "python3" });
         command.args([
             "-u",
             "-c",
@@ -2751,7 +2826,7 @@ for line in sys.stdin:
     #[cfg(unix)]
     #[tokio::test]
     async fn duplex_peer_bridge_rejects_stale_mutation_frames_after_bridge_stall() {
-        let mut command = Command::new("python3");
+        let mut command = Command::new(if cfg!(windows) { "python" } else { "python3" });
         command.args([
             "-u",
             "-c",

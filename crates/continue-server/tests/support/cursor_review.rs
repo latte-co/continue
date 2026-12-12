@@ -10,10 +10,7 @@ fn install_cursor(path: &Path) {
 }
 
 async fn discovery_host(binary: &Path, incompatible: bool, explicit: bool) -> Host {
-    let directory = tempfile::Builder::new()
-        .prefix("ct-")
-        .tempdir_in("/tmp")
-        .unwrap();
+    let directory = private_state_directory("ct-");
     let home = directory.path().join("home");
     std::fs::create_dir(&home).unwrap();
     let python_bin = crate::isolated_python_bin(directory.path());
@@ -575,10 +572,7 @@ async fn cursor_review_permission_denied_path_entry_does_not_hide_later_cli() {
     );
     let second = usable.path().join("cursor-agent");
     install_cursor(&second);
-    let directory = tempfile::Builder::new()
-        .prefix("ct-")
-        .tempdir_in("/tmp")
-        .unwrap();
+    let directory = private_state_directory("ct-");
     let home = directory.path().join("home");
     std::fs::create_dir(&home).unwrap();
     let python_bin = crate::isolated_python_bin(directory.path());
@@ -596,8 +590,11 @@ async fn cursor_review_permission_denied_path_entry_does_not_hide_later_cli() {
         &environment,
         Path::new(env!("CARGO_BIN_EXE_latte-continue-server")),
     );
-    let process =
-        Host::spawn_with_removed_environment(directory.path(), &environment, &["CONTINUE_CURSOR"]);
+    let process = Host::spawn_with_removed_environment(
+        directory.path(),
+        &environment,
+        &["CONTINUE_CURSOR", "LATTE_WORK_CURSOR"],
+    );
     let host = Host { directory, process };
     host.wait_ready().await;
     let mut client = host.client().await;

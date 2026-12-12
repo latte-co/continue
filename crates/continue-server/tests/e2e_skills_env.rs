@@ -1,4 +1,5 @@
 //! Skills, agent environment, titles, and composer predictions E2E tests.
+#![cfg(unix)]
 mod common;
 use common::*;
 #[path = "support/environment.rs"]

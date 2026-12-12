@@ -1,7 +1,7 @@
 //! Prompt-free Cursor metadata; no status/login requests or model turns.
 #[path = "model_catalog.rs"]
 mod model_catalog;
-#[cfg(test)]
+#[cfg(all(test, unix))]
 #[path = "metadata_permission_tests.rs"]
 mod permission_tests;
 use anyhow::{Context, Result, bail};
@@ -12,9 +12,9 @@ use continue_protocol::{
 use std::{path::PathBuf, process::Stdio, time::Duration};
 use tokio::io::AsyncReadExt;
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 use continue_protocol::{Effort, Response};
-#[cfg(test)]
+#[cfg(all(test, unix))]
 use std::collections::BTreeMap;
 
 const OUTPUT_LIMIT: u64 = 128 * 1024;
@@ -39,6 +39,16 @@ impl std::fmt::Display for SpawnFailure {
 impl std::error::Error for SpawnFailure {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         Some(&self.0)
+    }
+}
+
+#[cfg(windows)]
+#[derive(Debug)]
+struct MissingPowerShell;
+#[cfg(windows)]
+impl std::fmt::Display for MissingPowerShell {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("未找到 pwsh.exe；Cursor Agent 的 PowerShell 启动器需要 PowerShell 7")
     }
 }
 
@@ -82,7 +92,11 @@ async fn spawn_output(
         if deadline.is_some_and(|deadline| tokio::time::Instant::now() >= deadline) {
             bail!("Cursor 元数据读取超时");
         }
-        let mut command = crate::agent_environment::command(binary);
+        let mut command = crate::agent_environment::configured_command(
+            binary,
+            path.as_deref().map(std::path::Path::new),
+            &environment,
+        );
         command
             .args(args)
             .envs(&environment.0)
@@ -92,12 +106,7 @@ async fn spawn_output(
                 Stdio::null()
             })
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .kill_on_drop(true)
-            .process_group(0);
-        if let Some(path) = path {
-            command.current_dir(path);
-        }
+            .stderr(Stdio::piped());
         let redactor = crate::redaction::for_command(
             &command,
             std::env::vars_os(),
@@ -106,10 +115,21 @@ async fn spawn_output(
         if deadline.is_some_and(|deadline| tokio::time::Instant::now() >= deadline) {
             bail!("Cursor 元数据读取超时");
         }
-        let child = command.spawn().map_err(SpawnFailure)?;
-        let pid = i32::try_from(child.id().context("Cursor 元数据 PID 缺失")?)
-            .context("Cursor PID 无效")?;
-        Ok((crate::runtime::Group { child, pid }, redactor))
+        let group = crate::runtime::Group::spawn(&mut command).map_err(|source| {
+            #[cfg(windows)]
+            if source.kind() == std::io::ErrorKind::Unsupported
+                && let Some(cwd) = path.as_deref()
+                && crate::agent_environment::missing_cursor_pwsh(
+                    command.as_std().get_program().as_ref(),
+                    cwd.as_ref(),
+                    &environment,
+                )
+            {
+                return anyhow::Error::new(SpawnFailure(source)).context(MissingPowerShell);
+            }
+            anyhow::Error::new(SpawnFailure(source))
+        })?;
+        Ok((group, redactor))
     })
     .await
     .context("Cursor 元数据进程准备任务失败")?
@@ -126,7 +146,6 @@ async fn output_until(
     // Models/permissions retain their original five-second post-spawn read
     // window; discovery shares one deadline across every candidate and step.
     let deadline = deadline.unwrap_or_else(|| tokio::time::Instant::now() + PROBE_TIMEOUT);
-    let pid = group.pid;
     let result = tokio::time::timeout_at(deadline, async {
         let mut stdout = group
             .child
@@ -158,23 +177,15 @@ async fn output_until(
     })
     .await;
     // Do not return through '?' until the owned process group is terminated and reaped.
-    let signal = nix::sys::signal::killpg(
-        nix::unistd::Pid::from_raw(pid),
-        nix::sys::signal::Signal::SIGKILL,
-    );
-    if let Err(error) = signal
-        && error != nix::errno::Errno::ESRCH
+    if !crate::runtime::close_group(
+        &mut group,
+        tokio::time::Instant::now() + Duration::from_secs(4),
+        std::future::ready(true),
+    )
+    .await
     {
-        return Err(
-            anyhow::anyhow!("Cursor 元数据进程组清理未确认：{error}").context(CleanupUnconfirmed)
-        );
+        return Err(anyhow::anyhow!("Cursor 元数据进程清理未确认").context(CleanupUnconfirmed));
     }
-    tokio::time::timeout(Duration::from_secs(2), group.child.wait())
-        .await
-        .context("Cursor 元数据进程回收超时")
-        .context(CleanupUnconfirmed)?
-        .context("Cursor 元数据进程回收失败")
-        .context(CleanupUnconfirmed)?;
     Ok((result.context("Cursor 元数据读取超时")??, deadline))
 }
 fn binary_candidates(
@@ -189,6 +200,13 @@ fn binary_candidates(
     let home = home.map(PathBuf::from);
     let mut candidates = Vec::new();
     for name in ["cursor-agent", "agent"] {
+        #[cfg(windows)]
+        if let Some(local) = crate::agent_environment::variable("LOCALAPPDATA") {
+            let installed = PathBuf::from(local).join("cursor-agent").join(name);
+            if let Some(installed) = installed.to_str() {
+                candidates.push(installed.to_owned());
+            }
+        }
         if let Some(home) = &home {
             let installed = home.join(".local/bin").join(name);
             // Construct all priorities without touching the filesystem. Only
@@ -203,8 +221,12 @@ fn binary_candidates(
 }
 pub(crate) async fn discover() -> (String, AgentInfo) {
     discover_candidates(binary_candidates(
-        std::env::var_os("CONTINUE_CURSOR"),
-        crate::agent_environment::variable("HOME"),
+        std::env::var_os("CONTINUE_CURSOR").or_else(|| std::env::var_os("LATTE_WORK_CURSOR")),
+        crate::agent_environment::variable("HOME").or_else(|| {
+            latte_work_platform::dirs::home_dir()
+                .ok()
+                .map(|p| p.into_os_string())
+        }),
     ))
     .await
 }
@@ -287,6 +309,8 @@ where
             Ok(version) => return Ok(Some((binary.to_owned(), version))),
             Err(error) if error.is::<RetryPathCandidate>() => continue,
             Err(error) if error.is::<CleanupUnconfirmed>() => return Err(error),
+            #[cfg(windows)]
+            Err(error) if error.is::<MissingPowerShell>() => return Err(error),
             // Initial exec success fixes lookup even if version/help is wrong
             // or help later fails to spawn. Only pre-spawn EACCES can retry PATH.
             Err(_) => break,
@@ -346,7 +370,11 @@ async fn probe_binary(binary: &str, cwd: &str, deadline: tokio::time::Instant) -
     .await
     .map_err(|error| {
         if error.downcast_ref::<SpawnFailure>().is_some_and(|failure| {
-            failure.0.raw_os_error() == Some(nix::errno::Errno::EACCES as i32)
+            #[cfg(unix)]
+            let denied = nix::errno::Errno::EACCES as i32;
+            #[cfg(windows)]
+            let denied = 5; // ERROR_ACCESS_DENIED
+            failure.0.raw_os_error() == Some(denied)
         }) {
             error.context(RetryPathCandidate)
         } else {
@@ -746,9 +774,9 @@ pub(crate) fn skill_info(
     crate::agents::claude_skills::find_in_roots(&skill_roots(project, environment), name)
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 #[path = "metadata_lookup_tests.rs"]
 mod lookup_tests;
-#[cfg(test)]
+#[cfg(all(test, unix))]
 #[path = "metadata_tests.rs"]
 mod tests;

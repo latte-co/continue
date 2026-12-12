@@ -1,4 +1,5 @@
 //! Workspace files, git review, task changes, and side-chat E2E tests.
+#![cfg(unix)]
 mod common;
 use common::*;
 #[path = "support/side_chat.rs"]

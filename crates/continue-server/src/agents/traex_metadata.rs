@@ -8,16 +8,13 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio_util::codec::{FramedRead, LinesCodec};
 
 pub(in crate::agents) async fn output(binary: &str, args: &[&str]) -> Result<String> {
-    let child = crate::agent_environment::command(binary)
+    let mut command = crate::agent_environment::command(binary);
+    command
         .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true)
-        .process_group(0)
-        .spawn()?;
-    let pid = child.id().context("App-server PID missing")? as i32;
-    let mut group = crate::runtime::Group { child, pid };
+        .stderr(Stdio::piped());
+    let mut group = crate::runtime::Group::spawn(&mut command)?;
     let outcome = tokio::time::timeout(Duration::from_secs(5), async {
         let mut out = Vec::new();
         let mut err = Vec::new();
@@ -37,16 +34,17 @@ pub(in crate::agents) async fn output(binary: &str, args: &[&str]) -> Result<Str
         if out.len() + err.len() > 131072 {
             bail!("App-server 元数据超出限制");
         }
-        crate::agents::process_io::wait_for_exit_without_reaping(pid).await?;
+        #[cfg(unix)]
+        crate::agents::process_io::wait_for_exit_without_reaping(group.pid).await?;
+        // Waiting for the root leaves its descendants owned by the Windows Job.
+        #[cfg(windows)]
+        group.child.wait().await?;
         Ok(String::from_utf8(out)?)
     })
     .await;
-    let status = crate::agents::process_io::reap_child(
-        pid,
-        &mut group,
-        crate::agents::process_io::REAP_TIMEOUT,
-    )
-    .await?;
+    let status =
+        crate::agents::process_io::reap_child(&mut group, crate::agents::process_io::REAP_TIMEOUT)
+            .await?;
     let output = outcome.context("App-server 元数据读取超时")??;
     if !status.success() {
         bail!("App-server 元数据读取失败，请检查 CLI 安装和登录状态");
@@ -55,15 +53,38 @@ pub(in crate::agents) async fn output(binary: &str, args: &[&str]) -> Result<Str
 }
 
 pub(crate) async fn discover() -> (String, AgentInfo) {
-    let binary = std::env::var("CONTINUE_TRAEX").unwrap_or_else(|_| {
-        let path =
-            PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".local/bin/traex");
-        if path.is_file() {
-            path.to_string_lossy().into_owned()
-        } else {
-            "traex".into()
-        }
-    });
+    let binary = std::env::var("CONTINUE_TRAEX")
+        .or_else(|_| std::env::var("LATTE_WORK_TRAEX"))
+        .unwrap_or_else(|_| {
+            #[cfg(windows)]
+            if let Some(local) = crate::agent_environment::variable("LOCALAPPDATA") {
+                for location in [
+                    "Programs/TraeX/bin/traex.exe",
+                    "Programs/TraeCLI/bin/traex.exe",
+                ] {
+                    let path = PathBuf::from(&local).join(location);
+                    if path.is_file() {
+                        return path.to_string_lossy().into_owned();
+                    }
+                }
+            }
+            let path = PathBuf::from(
+                crate::agent_environment::variable("HOME")
+                    .or_else(|| {
+                        latte_work_platform::dirs::home_dir()
+                            .ok()
+                            .map(|p| p.into_os_string())
+                    })
+                    .unwrap_or_default(),
+            )
+            .join(".local/bin")
+            .join(if cfg!(windows) { "traex.exe" } else { "traex" });
+            if path.is_file() {
+                path.to_string_lossy().into_owned()
+            } else {
+                "traex".into()
+            }
+        });
     let probe = output(&binary, &["--version"]).await;
     let available = probe.is_ok();
     let detail = probe
@@ -154,7 +175,11 @@ pub(in crate::agents) async fn models_for_agent(
     codex: bool,
     environment: &continue_protocol::AgentEnvironment,
 ) -> Result<Response> {
-    let mut command = crate::agent_environment::command(binary);
+    let mut command = crate::agent_environment::configured_command(
+        binary,
+        path.map(std::path::Path::new),
+        environment,
+    );
     command.envs(&environment.0);
     command.args(["app-server", "--stdio"]);
     if let Some(path) = path {
@@ -162,15 +187,11 @@ pub(in crate::agents) async fn models_for_agent(
     }
     let redactor =
         crate::redaction::for_command(&command, std::env::vars_os(), std::iter::empty::<String>());
-    let child = command
+    command
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true)
-        .process_group(0)
-        .spawn()?;
-    let pid = child.id().context("App-server PID missing")? as i32;
-    let mut group = crate::runtime::Group { child, pid };
+        .stderr(Stdio::piped());
+    let mut group = crate::runtime::Group::spawn(&mut command)?;
     let mut input = group
         .child
         .stdin
@@ -263,7 +284,6 @@ pub(in crate::agents) async fn models_for_agent(
     })
     .await;
     let stderr_bytes = crate::agents::process_io::reap_probe(
-        pid,
         &mut group,
         stderr_task,
         crate::agents::process_io::REAP_TIMEOUT,

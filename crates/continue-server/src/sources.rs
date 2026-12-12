@@ -1,4 +1,5 @@
 //! Source inventories come only from explicit reference manifests and observed tools.
+use crate::managed_recovery::ManagedRecoveryExclusions;
 use anyhow::{Context, Result, bail};
 use continue_protocol::{EventKind, FileEntry, SourceKind, TaskSource};
 use std::path::Path;
@@ -36,7 +37,12 @@ pub fn references(text: &str) -> Vec<TaskSource> {
                 name: r["name"]
                     .as_str()
                     .filter(|s| !s.is_empty() && s.len() <= 256)
-                    .unwrap_or_else(|| path.rsplit('/').next().unwrap_or(path))
+                    .unwrap_or_else(|| {
+                        std::path::Path::new(path)
+                            .file_name()
+                            .and_then(|name| name.to_str())
+                            .unwrap_or(path)
+                    })
                     .into(),
                 kind,
                 path: Some(path.into()),
@@ -90,7 +96,19 @@ pub fn event_sources(event: &EventKind) -> Vec<TaskSource> {
     }
 }
 pub async fn preview(target: &Path, offset: u64) -> Result<continue_protocol::Response> {
+    let root = target.parent().unwrap_or(target);
+    preview_excluding(root, target, offset, &ManagedRecoveryExclusions::empty()).await
+}
+/// The caller supplies the authorized preview root and its verified exclusions.
+pub async fn preview_excluding(
+    root: &Path,
+    target: &Path,
+    offset: u64,
+    exclusions: &ManagedRecoveryExclusions,
+) -> Result<continue_protocol::Response> {
     tokio::time::timeout(crate::timeouts::current().server_heavy, async {
+        let relative = latte_work_platform::paths::relative_text(target.strip_prefix(root)?)?;
+        exclusions.require_visible(root, &relative)?;
         let metadata = tokio::fs::metadata(target).await?;
         if metadata.is_dir() {
             if offset != 0 {
@@ -104,7 +122,11 @@ pub async fn preview(target: &Path, offset: u64) -> Result<continue_protocol::Re
                     truncated = true;
                     break;
                 }
-                let name = entry.file_name().to_string_lossy().to_string();
+                let name = entry
+                    .file_name()
+                    .to_str()
+                    .context("文件名不是 UTF-8")?
+                    .to_owned();
                 if matches!(
                     name.as_str(),
                     ".git" | "node_modules" | "target" | ".DS_Store"
@@ -113,7 +135,13 @@ pub async fn preview(target: &Path, offset: u64) -> Result<continue_protocol::Re
                 }
                 let path = entry.path();
                 // Never follow a directory symlink into a different preview scope.
-                if path.symlink_metadata()?.file_type().is_symlink() {
+                if latte_work_platform::fs::is_link(&path.symlink_metadata()?) {
+                    continue;
+                }
+                if exclusions.contains(
+                    root,
+                    &latte_work_platform::paths::relative_text(path.strip_prefix(root)?)?,
+                )? {
                     continue;
                 }
                 let metadata = entry.metadata().await?;

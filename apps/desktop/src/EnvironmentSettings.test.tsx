@@ -181,6 +181,7 @@ it("manages local and SSH environments, inline Default Provider selection, and p
         HTTPS_PROXY: "http://127.0.0.1:7890",
         NO_PROXY: "localhost",
       },
+      undefined,
     ),
   );
   expect(await screen.findByText("ENV · 2")).toBeTruthy();
@@ -224,6 +225,12 @@ it("adds a new SSH environment and confirms SSH removal inline on Level 1", asyn
   fireEvent.change(screen.getByLabelText("主机名"), {
     target: { value: "ubuntu@gpu.internal" },
   });
+  fireEvent.click(screen.getByRole("combobox", { name: "远程操作系统" }));
+  fireEvent.click(screen.getByRole("option", { name: "Windows" }));
+  const binary = String.raw`C:\Tools\latte-continue-server.exe`;
+  fireEvent.change(screen.getByLabelText(/远程 Server 路径/), {
+    target: { value: binary },
+  });
   fireEvent.click(screen.getByRole("button", { name: "保存并连接" }));
 
   await waitFor(() =>
@@ -231,7 +238,47 @@ it("adds a new SSH environment and confirms SSH removal inline on Level 1", asyn
       expect.objectContaining({
         name: "GPU Cluster",
         ssh: "ubuntu@gpu.internal",
+        platform: "windows",
+        server_path: binary,
       }),
+      undefined,
+    ),
+  );
+});
+
+it("validates Windows environment keys and preserves the SSH platform on edit", async () => {
+  const state = makeState();
+  state.hosts[1] = { ...state.hosts[1], platform: "windows" };
+  render(<EnvironmentSettings state={state} active onBusy={vi.fn()} />);
+  fireEvent.click(screen.getByRole("button", { name: "配置 Devbox" }));
+  fireEvent.click(
+    await screen.findByRole("button", { name: "配置 Claude Code 环境变量" }),
+  );
+  const field = screen.getByLabelText("Claude Code 环境变量");
+  fireEvent.change(field, { target: { value: "PATH=one\nPath=two" } });
+  expect(
+    (screen.getByRole("button", { name: "保存" }) as HTMLButtonElement)
+      .disabled,
+  ).toBe(true);
+  const valid = { HTTPS_PROXY: "http://proxy.test" };
+  mocks.saveAgentEnvironment.mockResolvedValue(valid);
+  fireEvent.change(field, {
+    target: { value: "HTTPS_PROXY=http://proxy.test" },
+  });
+  fireEvent.click(screen.getByRole("button", { name: "保存" }));
+  await waitFor(() =>
+    expect(mocks.saveAgentEnvironment).toHaveBeenCalledWith(
+      "devbox",
+      "claude",
+      valid,
+      "windows",
+    ),
+  );
+  fireEvent.click(await screen.findByRole("button", { name: "编辑连接" }));
+  fireEvent.click(screen.getByRole("button", { name: "保存并连接" }));
+  await waitFor(() =>
+    expect(state.saveSshHost).toHaveBeenCalledWith(
+      expect.objectContaining({ platform: "windows" }),
       undefined,
     ),
   );

@@ -10,7 +10,7 @@ use std::{
 };
 use tauri::State;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct SingleFileStamp {
     exists: bool,
     len: u64,
@@ -19,6 +19,10 @@ struct SingleFileStamp {
     dev: u64,
     #[cfg(unix)]
     ino: u64,
+    #[cfg(windows)]
+    volume: u64,
+    #[cfg(windows)]
+    file_id: [u8; 16],
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -54,18 +58,26 @@ fn provider_cache() -> &'static Mutex<ProviderCacheState> {
 /// Fingerprints `providers.json` and `host-session-providers.json` exclusively so sibling
 /// activity in `config/` (such as `pending-resources/`, `browser-downloads.json`, or
 /// `hosts.json`) never triggers spurious reloads, while atomic temp-file replacements are
-/// detected immediately even within the same timestamp tick via inode change.
+/// detected immediately even within the same timestamp tick via inode/file-id change.
 fn compute_single_file_stamp(path: &Path) -> SingleFileStamp {
     let Ok(meta) = path.symlink_metadata() else {
-        return SingleFileStamp {
-            exists: false,
-            len: 0,
-            modified_nanos: 0,
-            #[cfg(unix)]
-            dev: 0,
-            #[cfg(unix)]
-            ino: 0,
+        return SingleFileStamp::default();
+    };
+    if !meta.is_file() || latte_work_platform::fs::is_link(&meta) {
+        return SingleFileStamp::default();
+    }
+    #[cfg(windows)]
+    let (meta, volume, file_id) = {
+        let Ok(file) = std::fs::File::open(path) else {
+            return SingleFileStamp::default();
         };
+        let Ok(file_meta) = file.metadata() else {
+            return SingleFileStamp::default();
+        };
+        let Ok(identity) = latte_work_platform::fs::file_identity(&file) else {
+            return SingleFileStamp::default();
+        };
+        (file_meta, identity.volume, identity.file_id)
     };
     let modified_nanos = meta
         .modified()
@@ -80,10 +92,16 @@ fn compute_single_file_stamp(path: &Path) -> SingleFileStamp {
         dev: meta.dev(),
         #[cfg(unix)]
         ino: meta.ino(),
+        #[cfg(windows)]
+        volume,
+        #[cfg(windows)]
+        file_id,
     }
 }
 
 fn compute_providers_stamp(directory: &Path) -> ProvidersFileStamp {
+    #[cfg(windows)]
+    let directory = directory.join("private-providers");
     ProvidersFileStamp {
         providers: compute_single_file_stamp(&directory.join("providers.json")),
         session_grants: compute_single_file_stamp(&directory.join("host-session-providers.json")),
@@ -252,9 +270,20 @@ pub async fn save_agent_environment(
     host_id: String,
     agent: String,
     environment: continue_protocol::AgentEnvironment,
+    platform: Option<continue_client::SshPlatform>,
 ) -> Result<continue_protocol::AgentEnvironment, String> {
+    let windows = if host_id == "local" {
+        cfg!(windows)
+    } else {
+        platform == Some(continue_client::SshPlatform::Windows)
+    };
+    let syntax = if windows {
+        continue_protocol::PathSyntax::Windows
+    } else {
+        continue_protocol::PathSyntax::Posix
+    };
     with_store(app, move |store| {
-        store.save_environment(&host_id, &agent, environment)
+        store.save_environment_for(&host_id, &agent, environment, syntax)
     })
     .await
 }
@@ -793,6 +822,7 @@ mod tests {
             }
         );
         assert_eq!(expected_name.as_deref(), Some("Relay A"));
+        let before_grant = compute_providers_stamp(&dir);
         let parent_session = mock_session("sess-parent", Some(expected_a.clone()));
         verify_and_record_created_session_in_dir(
             dir.clone(),
@@ -802,6 +832,10 @@ mod tests {
         )
         .await
         .unwrap();
+        // Another window must detect a grants-only update without rewriting providers.json.
+        let after_grant = compute_providers_stamp(&dir);
+        assert_eq!(before_grant.providers, after_grant.providers);
+        assert_ne!(before_grant.session_grants, after_grant.session_grants);
 
         // 4. Side chat must match parent's ID, requested side ID, and recorded grant; forging `Secret B` or wrong IDs is rejected.
         let mut forged_side = mock_session(

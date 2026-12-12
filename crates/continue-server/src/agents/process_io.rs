@@ -5,12 +5,14 @@ use std::{process::ExitStatus, time::Duration};
 use tokio::io::{AsyncRead, AsyncReadExt};
 
 pub(crate) const REAP_TIMEOUT: Duration = Duration::from_secs(2);
+#[cfg(unix)]
 const WAIT_POLL_INTERVAL: Duration = Duration::from_millis(10);
 
 /// Wait for a metadata child to exit without reaping it.
 ///
 /// Keeping the child unreaped preserves the safety of its process-group ID for
 /// the subsequent group cleanup. The caller wraps this in the probe timeout.
+#[cfg(unix)]
 pub(crate) async fn wait_for_exit_without_reaping(pid: i32) -> Result<()> {
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     {
@@ -59,9 +61,22 @@ where
     retained
 }
 
-/// Kill and reap a metadata child without waiting for its descendants' pipes.
+/// Close the entire Job, even if the root has already exited.
+#[cfg(windows)]
 pub(crate) async fn reap_child(
-    pid: i32,
+    group: &mut crate::runtime::Group,
+    timeout: Duration,
+) -> Result<ExitStatus> {
+    tokio::time::timeout(timeout, group.child.close(Duration::ZERO))
+        .await
+        .context("元数据进程回收超时")??;
+    // ManagedChild::close already waited for the root. Tokio caches its status.
+    Ok(group.child.wait().await?)
+}
+
+/// Kill and reap a metadata child without waiting for its descendants' pipes.
+#[cfg(unix)]
+pub(crate) async fn reap_child(
     group: &mut crate::runtime::Group,
     timeout: Duration,
 ) -> Result<ExitStatus> {
@@ -77,7 +92,7 @@ pub(crate) async fn reap_child(
         // reused until try_wait returns Some. Repeated signals also catch a
         // descendant forked just before the previous SIGKILL was delivered.
         let _ = nix::sys::signal::killpg(
-            nix::unistd::Pid::from_raw(pid),
+            nix::unistd::Pid::from_raw(group.pid),
             nix::sys::signal::Signal::SIGKILL,
         );
         match group.child.try_wait() {
@@ -102,12 +117,11 @@ pub(crate) async fn reap_child(
 
 /// Kill and reap a metadata child, then bound the wait for its stderr pipe.
 pub(crate) async fn reap_probe(
-    pid: i32,
     group: &mut crate::runtime::Group,
     mut stderr_task: tokio::task::JoinHandle<Vec<u8>>,
     timeout: Duration,
 ) -> Result<Vec<u8>> {
-    if let Err(error) = reap_child(pid, group, timeout).await {
+    if let Err(error) = reap_child(group, timeout).await {
         stderr_task.abort();
         let _ = stderr_task.await;
         return Err(error);

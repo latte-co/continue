@@ -1958,20 +1958,28 @@ impl AgentAdapter for OpenCode {
         resume: Option<&str>,
         config: &LaunchConfig,
     ) -> Result<AgentCommand> {
-        self.cwd = cwd.into();
+        self.cwd = crate::agent_environment::cli_path(cwd.as_ref())
+            .to_string_lossy()
+            .into_owned();
         self.resume = resume.map(str::to_owned);
         self.saved = self.resume.is_some();
         self.effort = config.effort;
         self.managed_provider = config.provider.is_some();
         let mut command = metadata::command(binary, Some(cwd), &config.environment);
+        #[cfg(unix)]
         let directory = tempfile::Builder::new()
             .prefix("ct-oc-")
             .tempdir_in("/tmp")?;
+        #[cfg(windows)]
+        let directory = tempfile::Builder::new().prefix("lw-oc-").tempdir()?;
         std::fs::write(
             directory.path().join("index.mjs"),
             include_str!("opencode/index.mjs"),
         )?;
+        #[cfg(unix)]
         let listener = tokio::net::UnixListener::bind(directory.path().join("events"))?;
+        #[cfg(windows)]
+        let listener = latte_work_platform::pipe::PrivatePipe::bind("opencode-events")?;
         let sideband = super::Sideband {
             listener,
             _directory: directory,

@@ -1,4 +1,5 @@
 //! Server lifecycle, graceful drain, upgrades, and bridge teardown E2E tests.
+#![cfg(unix)]
 mod common;
 use common::*;
 

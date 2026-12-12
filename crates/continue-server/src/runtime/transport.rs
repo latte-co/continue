@@ -42,7 +42,9 @@ pub(super) struct Transport {
     drain: tokio::task::JoinHandle<Result<Stderr>>,
     redactor: crate::redaction::Redactor,
     /// Once reaped, only observation is allowed; retries never signal the old PGID.
+    #[cfg(unix)]
     retirement_signalled: bool,
+    /// Last strict close observed an unforced successful native root exit.
     _settings: Option<tempfile::NamedTempFile>,
 }
 #[derive(Default)]
@@ -87,7 +89,7 @@ impl Transport {
             session_id,
         );
         let redactor = stderr_redactor(&prepared.command, std::env::vars_os(), config);
-        let child = prepared
+        prepared
             .command
             .stdin(if bidirectional {
                 Stdio::piped()
@@ -95,24 +97,26 @@ impl Transport {
                 Stdio::null()
             })
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .kill_on_drop(true)
-            .process_group(0)
-            .spawn()
-            .map_err(|source| {
-                let evidence = match source.raw_os_error() {
-                    Some(code) if code == Errno::ENOENT as i32 => {
-                        crate::store::ConfirmedNotStarted::Enoent
-                    }
-                    Some(code) if code == Errno::E2BIG as i32 => {
-                        crate::store::ConfirmedNotStarted::E2big
-                    }
-                    _ => return anyhow::Error::from(source),
-                };
-                anyhow::Error::new(SpawnNotStarted { evidence, source })
-            })?;
-        let pid = child.id().context("Agent PID missing")? as i32;
-        let mut group = Group { child, pid };
+            .stderr(Stdio::piped());
+        let mut group = Group::spawn(&mut prepared.command).map_err(|source| {
+            #[cfg(windows)]
+            let evidence = match source.raw_os_error() {
+                Some(2 | 3) => crate::store::ConfirmedNotStarted::Enoent,
+                Some(206) => crate::store::ConfirmedNotStarted::E2big,
+                _ => return anyhow::Error::from(source),
+            };
+            #[cfg(unix)]
+            let evidence = match source.raw_os_error() {
+                Some(code) if code == Errno::ENOENT as i32 => {
+                    crate::store::ConfirmedNotStarted::Enoent
+                }
+                Some(code) if code == Errno::E2BIG as i32 => {
+                    crate::store::ConfirmedNotStarted::E2big
+                }
+                _ => return anyhow::Error::from(source),
+            };
+            anyhow::Error::new(SpawnNotStarted { evidence, source })
+        })?;
         let input = if bidirectional {
             Some(group.child.stdin.take().context("Agent stdin missing")?)
         } else {
@@ -148,6 +152,7 @@ impl Transport {
             }),
             drain,
             redactor,
+            #[cfg(unix)]
             retirement_signalled: false,
             _settings: prepared._settings,
         })
@@ -160,10 +165,15 @@ impl Transport {
         // Retire inherited writers immediately at the reap boundary, before any
         // stderr/auxiliary await. Subsequent close retries are observation-only;
         // Darwin's EPERM on reparented zombie groups still requires ESRCH later.
-        self.retirement_signalled = matches!(
-            killpg(Pid::from_raw(self.group.pid), Signal::SIGKILL),
-            Ok(()) | Err(Errno::ESRCH) | Err(Errno::EPERM)
-        );
+        #[cfg(unix)]
+        {
+            self.retirement_signalled = matches!(
+                killpg(Pid::from_raw(self.group.pid), Signal::SIGKILL),
+                Ok(()) | Err(Errno::ESRCH) | Err(Errno::EPERM)
+            );
+        }
+        #[cfg(windows)]
+        self.group.child.close(Duration::ZERO).await?;
         let stderr = tokio::time::timeout(REAP_LIMIT, &mut self.drain)
             .await
             .context("Agent stderr尚未排空，进程收尾未确认")???
@@ -202,6 +212,7 @@ impl Transport {
             std::future::ready(true),
         )
         .await
+        .confirmed()
     }
     pub async fn terminate_with_auxiliary(
         &mut self,
@@ -210,12 +221,13 @@ impl Transport {
         exit_confirmed: impl FnOnce(std::process::ExitStatus) -> bool,
         deadline: tokio::time::Instant,
         auxiliary: impl std::future::Future<Output = bool>,
-    ) -> bool {
+    ) -> super::CloseOutcome {
+        #[cfg(unix)]
         let live = self.group.child.id().is_some();
         // close_group signals only while the direct child is still owned, and
         // waits for auxiliary cleanup before reaping it. Already reaped PerTurn
         // children must never be signalled after that wait.
-        let confirmed = close_group(
+        let outcome = close_native_group(
             &mut self.group,
             deadline,
             expect_clean_exit,
@@ -223,17 +235,22 @@ impl Transport {
             auxiliary,
         )
         .await;
-        if live {
-            self.retirement_signalled = true;
-        }
-        let group_confirmed = if confirm_group {
-            self.retirement_signalled && self.observe_group_retirement(deadline).await
-        } else {
-            true
+        #[cfg(unix)]
+        let group_confirmed = {
+            self.retirement_signalled |= live;
+            !confirm_group
+                || (self.retirement_signalled && self.observe_group_retirement(deadline).await)
         };
+        // ManagedChild close confirms kernel Job emptiness even after root reap.
+        #[cfg(windows)]
+        let group_confirmed = !confirm_group || outcome.cleaned;
         self.drain.abort();
-        confirmed && group_confirmed
+        super::CloseOutcome {
+            cleaned: outcome.cleaned && group_confirmed,
+            native_exit: outcome.native_exit,
+        }
     }
+    #[cfg(unix)]
     async fn observe_group_retirement(&self, deadline: tokio::time::Instant) -> bool {
         super::observe_group_retirement(Pid::from_raw(self.group.pid), deadline).await
     }
@@ -242,7 +259,69 @@ impl Transport {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(windows)]
+    fn spawn_test_transport(
+        command: tokio::process::Command,
+        dir: &std::path::Path,
+    ) -> Result<Transport> {
+        let config =
+            crate::providers::ProviderStore::open(dir)?.turn_config("cursor", None, None)?;
+        Transport::spawn(
+            "test-session",
+            agents::AgentCommand {
+                command: command.into(),
+                _settings: None,
+                sideband: None,
+            },
+            Some(1024),
+            &config,
+            agents::TransportLifetime::PerTurn,
+        )
+    }
+
+    #[cfg(windows)]
     #[tokio::test]
+    async fn win32_spawn_errors_produce_not_started_evidence() {
+        use crate::store::ConfirmedNotStarted::{E2big, Enoent};
+        let dir = tempfile::tempdir().unwrap();
+        for (binary, code, expected) in [
+            (dir.path().join("missing.exe"), 2, Enoent),
+            (dir.path().join("missing/missing.exe"), 3, Enoent),
+            (std::env::current_exe().unwrap(), 206, E2big),
+        ] {
+            let mut command = tokio::process::Command::new(binary);
+            if code == 206 {
+                command.arg("x".repeat(32768));
+            }
+            let error = spawn_test_transport(command, dir.path())
+                .err()
+                .expect("spawn must fail");
+            let evidence = error.downcast_ref::<SpawnNotStarted>().unwrap();
+            assert_eq!(evidence.source.raw_os_error(), Some(code));
+            assert_eq!(evidence.evidence, expected);
+        }
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn reaped_root_does_not_prevent_job_cleanup_confirmation() {
+        let dir = tempfile::tempdir().unwrap();
+        let python = which::which("python.exe").unwrap();
+        for observe_exit in [false, true] {
+            let mut command = tokio::process::Command::new(&python);
+            command.args(["-c", "import subprocess, sys; subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)']); sys.exit(7)"]);
+            let mut transport = spawn_test_transport(command, dir.path()).unwrap();
+            assert!(!transport.group.child.wait().await.unwrap().success());
+            assert!(transport.group.child.id().is_none());
+            if observe_exit {
+                assert!(transport.exited_successfully().await.is_err());
+            }
+            assert!(transport.terminate(true).await);
+        }
+    }
+
+    #[tokio::test]
+    #[cfg(unix)]
     async fn only_exact_spawn_enoent_and_e2big_produce_not_started_evidence() {
         let dir = tempfile::tempdir().unwrap();
         let config = crate::providers::ProviderStore::open(dir.path())
@@ -269,7 +348,7 @@ mod tests {
             let error = match Transport::spawn(
                 "test-session",
                 agents::AgentCommand {
-                    command,
+                    command: command.into(),
                     _settings: None,
                     sideband: None,
                 },
@@ -287,6 +366,7 @@ mod tests {
         }
     }
     #[tokio::test]
+    #[cfg(unix)]
     async fn per_turn_stop_allows_sigterm_cleanup_before_forced_group_retirement() {
         let dir = tempfile::tempdir().unwrap();
         let config = crate::providers::ProviderStore::open(dir.path())
@@ -301,7 +381,7 @@ mod tests {
         let mut transport = Transport::spawn(
             "test-session",
             agents::AgentCommand {
-                command,
+                command: command.into(),
                 _settings: None,
                 sideband: None,
             },
@@ -325,6 +405,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg(unix)]
     async fn persistent_transport_retains_bidirectional_stdin() {
         let dir = tempfile::tempdir().unwrap();
         let config = crate::providers::ProviderStore::open(dir.path())
@@ -338,7 +419,7 @@ mod tests {
         let mut transport = Transport::spawn(
             "test-session",
             agents::AgentCommand {
-                command,
+                command: command.into(),
                 _settings: None,
                 sideband: None,
             },
@@ -394,6 +475,7 @@ mod tests {
         );
     }
     #[tokio::test]
+    #[cfg(unix)]
     async fn stderr_redacts_credentials_from_the_actual_command_environment() {
         let dir = tempfile::tempdir().unwrap();
         let config = crate::providers::ProviderStore::open(dir.path())
@@ -409,7 +491,7 @@ mod tests {
         let mut transport = Transport::spawn(
             "test-session",
             agents::AgentCommand {
-                command,
+                command: command.into(),
                 _settings: None,
                 sideband: None,
             },

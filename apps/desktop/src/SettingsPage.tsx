@@ -19,6 +19,7 @@ import { isHiddenOrInert, useModalBehavior } from "./Modal";
 import { ProviderSettings } from "./ProviderSettings";
 import { ShortcutsSettings } from "./ShortcutsSettings";
 import { SkillsSettings } from "./SkillsSettings";
+import { WindowControls } from "./WindowControls";
 import type { Workbench } from "./useWorkbench";
 import { NavRow, SearchInput } from "./ui";
 
@@ -281,7 +282,6 @@ export function SettingsPage({
         if (event.target === event.currentTarget && !busy) close();
       }}
     >
-      <div className="settings-window-drag" data-tauri-drag-region />
       <section
         ref={dialog}
         className="settings-modal"
@@ -304,6 +304,9 @@ export function SettingsPage({
           }
         }}
       >
+        <div className="settings-window-drag" data-tauri-drag-region>
+          {active && <WindowControls />}
+        </div>
         <aside className="settings-navigation">
           <div className="settings-nav-header">
             <h1>设置</h1>
