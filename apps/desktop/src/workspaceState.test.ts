@@ -577,6 +577,51 @@ it("resets stale files and live diff locations and drops exited terminals when a
   });
 });
 
+it("deduplicates file-backed design canvas tabs, persists them, and drops ephemeral inline canvas tabs on reload", async () => {
+  const {
+    openDesignCanvas,
+    readWorkspace: read,
+    setDesignCanvasTitle,
+  } = await import("./workspaceState");
+  const key = crypto.randomUUID();
+  openDesignCanvas(key, {
+    title: "Hero Mock",
+    source: { type: "file", path: "design/hero.html" },
+    hostId: "local",
+  });
+  // Opening the same file path again reuses the existing tab instead of duplicating.
+  openDesignCanvas(key, {
+    title: "Hero Mock Duplicate",
+    source: { type: "file", path: "design/hero.html" },
+    hostId: "local",
+  });
+  openDesignCanvas(key, {
+    title: "Inline Scratchpad",
+    source: { type: "inline", format: "html", code: "<div>inline</div>" },
+  });
+
+  const beforeReload = read(key);
+  expect(beforeReload.tabs).toHaveLength(2);
+  expect(beforeReload.tabs[0]).toMatchObject({
+    kind: "canvas",
+    title: "Hero Mock",
+    source: { type: "file", path: "design/hero.html" },
+  });
+
+  setDesignCanvasTitle(key, beforeReload.tabs[0].id, "Hero Revised");
+  expect(read(key).tabs[0]).toMatchObject({ title: "Hero Revised" });
+
+  vi.resetModules();
+  const reloaded = await import("./workspaceState");
+  const afterReload = reloaded.readWorkspace(key);
+  expect(afterReload.tabs).toHaveLength(1);
+  expect(afterReload.tabs[0]).toMatchObject({
+    kind: "canvas",
+    title: "Hero Revised",
+    source: { type: "file", path: "design/hero.html" },
+  });
+});
+
 it("clamps split workspace width within StageIsland inset and resize handles so right edge is never clipped at 960px", () => {
   const windowWidth = 960;
   const sidebarWidth = 260;
@@ -714,4 +759,60 @@ it("does not cache or persist untouched draft workspaces and prunes stale draft 
     localStorage.getItem("continue.conversation-workspace.v1:draft:active"),
   ).toBeNull();
   expect(state.readWorkspace("draft:active").visible).toBe(false);
+});
+
+it("deduplicates normalized canvas paths, omits inline canvas tabs from storage cleanly, and drops stale file-backed canvas tabs on project path change", async () => {
+  vi.resetModules();
+  const {
+    openDesignCanvas,
+    readWorkspace: read,
+    syncProjectInWorkspaces,
+  } = await import("./workspaceState");
+  const key = crypto.randomUUID();
+  const owner = {
+    hostId: "local",
+    project: { id: "p1", name: "App", path: "/repo/app" },
+  };
+
+  // Normalized paths deduplicate into a single tab.
+  openDesignCanvas(key, {
+    title: "Pricing",
+    source: { type: "file", path: "./design/pricing.canvas.json" },
+    ...owner,
+  });
+  openDesignCanvas(key, {
+    title: "Pricing Again",
+    source: { type: "file", path: "design//pricing.canvas.json" },
+    ...owner,
+  });
+  expect(read(key).tabs).toHaveLength(1);
+  expect(read(key).tabs[0]).toMatchObject({
+    kind: "canvas",
+    source: { type: "file", path: "design/pricing.canvas.json" },
+  });
+
+  // Dropping file-backed canvas tabs when project root changes.
+  syncProjectInWorkspaces(
+    "local",
+    { id: "p1", name: "App", path: "/repo/app-moved" },
+    { pathChanged: true, ownedWorkspaceKeys: [key] },
+  );
+  expect(read(key).tabs).toHaveLength(0);
+
+  // Inline-only canvas tab does not leave an orphan visible/current pointer in persisted storage.
+  const inlineKey = crypto.randomUUID();
+  openDesignCanvas(inlineKey, {
+    title: "Inline Card",
+    explicitTitle: true,
+    focusArtboardId: "b",
+    source: { type: "inline", format: "html", code: "<div>hi</div>" },
+    ...owner,
+  });
+  expect(read(inlineKey).tabs).toHaveLength(1);
+  const stored = JSON.parse(
+    localStorage.getItem("continue.conversation-workspace.v1:" + inlineKey)!,
+  );
+  expect(stored.tabs).toEqual([]);
+  expect(stored.current).toBe("");
+  expect(stored.visible).toBe(false);
 });

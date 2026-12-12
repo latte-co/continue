@@ -1614,6 +1614,7 @@ async fn traex_platform_instructions_preserve_native_text_on_start_resume_and_di
     for platform_id in [
         "platform:continue-context",
         "platform:latte-continue-sessions",
+        "platform:continue-design-canvas",
     ] {
         assert!(matches!(
             ask(

@@ -17,12 +17,19 @@ const BUILTIN_ID: &str = "platform:continue-context";
 const LEGACY_BUILTIN_ID: &str = "platform:latte-work-context";
 const BUILTIN_SESSIONS: &str = include_str!("../../../skills/latte-continue-sessions/SKILL.md");
 pub const BUILTIN_SESSIONS_ID: &str = "platform:latte-continue-sessions";
+const BUILTIN_DESIGN_CANVAS: &str = include_str!("../../../skills/continue-design-canvas/SKILL.md");
+pub const BUILTIN_DESIGN_CANVAS_ID: &str = "platform:continue-design-canvas";
 const BUILTINS: &[(&str, &str, &str)] = &[
     (BUILTIN_ID, "continue-context", BUILTIN),
     (
         BUILTIN_SESSIONS_ID,
         "latte-continue-sessions",
         BUILTIN_SESSIONS,
+    ),
+    (
+        BUILTIN_DESIGN_CANVAS_ID,
+        "continue-design-canvas",
+        BUILTIN_DESIGN_CANVAS,
     ),
 ];
 #[derive(Default, Serialize, Deserialize)]
@@ -1010,14 +1017,14 @@ mod tests {
         let project_skill = project.join(".claude/skills/project-only");
         skill(&project_skill);
         let entries = manager.list(None).unwrap();
-        assert_eq!(entries.skills.len(), 4);
+        assert_eq!(entries.skills.len(), BUILTINS.len() + 2);
         assert_eq!(
             entries
                 .skills
                 .iter()
                 .filter(|s| s.scope == SkillScope::Platform)
                 .count(),
-            2
+            BUILTINS.len()
         );
         assert_eq!(
             entries
@@ -1053,6 +1060,7 @@ mod tests {
             for (id, slug) in [
                 (BUILTIN_ID, "continue-context"),
                 (BUILTIN_SESSIONS_ID, "latte-continue-sessions"),
+                (BUILTIN_DESIGN_CANVAS_ID, "continue-design-canvas"),
             ] {
                 manager.set_state(None, id, state).unwrap();
                 assert_eq!(manager.detail(None, id).unwrap().0.state, state);
@@ -1520,7 +1528,13 @@ mod tests {
             &manager.directory,
             BUILTIN_SESSIONS_ID
         ));
-        assert!(platform_instructions(&manager.directory).is_empty());
+        assert!(is_platform_skill_enabled(
+            &manager.directory,
+            BUILTIN_DESIGN_CANVAS_ID
+        ));
+        let instructions = platform_instructions(&manager.directory);
+        assert!(!instructions.contains("# Continue Session Context"));
+        assert!(instructions.contains("# Continue Design Canvas"));
 
         // Legacy-archived custom and system skills must remain visible and restorable.
         let custom = catalog

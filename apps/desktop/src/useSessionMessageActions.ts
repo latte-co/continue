@@ -114,6 +114,9 @@ export function useSessionMessageActions({
   events,
   parentEvents,
   openFile,
+  openCanvasFile,
+  openInlineCanvas,
+  stageDesignTask,
   reportError,
 }: {
   hostId: string;
@@ -122,6 +125,9 @@ export function useSessionMessageActions({
   events: readonly Event[];
   parentEvents?: readonly Event[];
   openFile?: (path: string) => void;
+  openCanvasFile?: (path: string) => void;
+  openInlineCanvas?: MessageActions["openInlineCanvas"];
+  stageDesignTask?: (text: string) => void;
   reportError?: (text: string) => void;
 }): MessageActions {
   const indexReaderRef = useRef(createSessionPathIndexReader());
@@ -204,6 +210,9 @@ export function useSessionMessageActions({
   return useMemo(
     () => ({
       openFile,
+      openCanvasFile,
+      openInlineCanvas,
+      stageDesignTask,
       localHost: hostId === "local",
       projectRoot,
       readProjectFile,
@@ -214,6 +223,9 @@ export function useSessionMessageActions({
     }),
     [
       openFile,
+      openCanvasFile,
+      openInlineCanvas,
+      stageDesignTask,
       hostId,
       projectRoot,
       readProjectFile,

@@ -7,12 +7,20 @@ import {
   isRichPreviewFile,
 } from "./FileTextView";
 import { useEffect, useState } from "react";
-import { Code2, Eye, Folders, RefreshCw, WrapText } from "lucide-react";
+import {
+  Code2,
+  Eye,
+  Folders,
+  LayoutGrid,
+  RefreshCw,
+  WrapText,
+} from "lucide-react";
 import type { FileEntry, Project } from "./protocol";
 import { request, message } from "./api";
 import { ChangesView } from "./ChangesView";
 import { WorkspaceFileTree } from "./WorkspaceFileTree";
 import { useFileTreeWidth } from "./useFileTreeWidth";
+import { isCanvasOpenableFile } from "./prototypeSandbox";
 import {
   Badge,
   EmptyState,
@@ -45,6 +53,7 @@ export function WorkspaceFiles({
   sessionId,
   markdownPreviewRequest,
   clearMarkdownPreviewRequest,
+  openInDesignCanvas,
 }: {
   hostId: string;
   project: Project;
@@ -57,6 +66,7 @@ export function WorkspaceFiles({
   sessionId?: string;
   markdownPreviewRequest?: number;
   clearMarkdownPreviewRequest?: () => void;
+  openInDesignCanvas?: (path: string) => void;
 }) {
   const [closing, setClosing] = useState(false);
   const active = visible && !closing;
@@ -229,6 +239,20 @@ export function WorkspaceFiles({
           >
             <RefreshCw size={15} />
           </IconButton>
+          {!reference &&
+            openInDesignCanvas &&
+            file &&
+            isCanvasOpenableFile(file) && (
+              <IconButton
+                size="sm"
+                label="在设计画布中打开"
+                title="在设计画布中打开交互预览"
+                disabled={!active}
+                onClick={() => openInDesignCanvas(file)}
+              >
+                <LayoutGrid size={15} />
+              </IconButton>
+            )}
           {isMarkdownFile(file) && (
             <IconButton
               size="sm"

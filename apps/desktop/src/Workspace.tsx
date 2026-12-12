@@ -1,5 +1,7 @@
 import { SourcePreview } from "./SourcePreview";
 import { BrowserPane } from "./BrowserPane";
+import { DesignCanvasPane, type CanvasTab } from "./DesignCanvasPane";
+import { formatDesignTitleFromPath } from "./prototypeSandbox";
 import { SiteIcon } from "./SiteIcon";
 import { TaskChangesView } from "./TaskChangesView";
 import { ChangesView } from "./ChangesView";
@@ -7,9 +9,11 @@ import {
   openSubagent,
   openArtifact,
   openBrowser,
+  openDesignCanvas,
   openSideChatTab,
   readWorkspace,
   requestSideChatFocus,
+  setDesignCanvasTitle,
   setSideChatTitle,
   sideChatId,
   useWorkspaceState,
@@ -28,7 +32,9 @@ import {
   Bot,
   ChevronDown,
   ChevronRight,
+  Code2,
   CornerUpLeft,
+  Eye,
   Folder,
   FolderOpen,
   History,
@@ -39,6 +45,7 @@ import {
   GitCompareArrows,
   TerminalSquare,
   Plus,
+  RotateCw,
   X,
   PanelRight,
   Maximize2,
@@ -173,6 +180,7 @@ const labels = {
   sideChat: "侧边聊天",
   artifact: "文件产物",
   browser: "浏览器",
+  canvas: "设计画布",
   terminal: "终端",
   files: "文件",
   diff: "变更",
@@ -230,6 +238,7 @@ const icons = {
   sideChat: MessageCircle,
   artifact: FileText,
   browser: Globe2,
+  canvas: Code2,
   subagents: Bot,
   terminal: TerminalSquare,
   files: Files,
@@ -250,6 +259,8 @@ export function Workspace({
   sessionId,
   parentEvents,
   openFile,
+  stageDesignTask,
+  sendDesignTask,
   lastTurnVersion,
   conversationTitle = "对话",
   sidebarOpen = true,
@@ -273,6 +284,8 @@ export function Workspace({
   sessionId?: string;
   parentEvents?: readonly Event[];
   openFile?: (path: string) => void;
+  stageDesignTask?: (taskMarkdown: string) => void;
+  sendDesignTask?: (taskMarkdown: string) => Promise<boolean>;
   lastTurnVersion?: string;
   conversationTitle?: string;
   sidebarOpen?: boolean;
@@ -349,6 +362,8 @@ export function Workspace({
             sessionId={selected ? sessionId : page.sessionId}
             parentEvents={selected ? parentEvents : undefined}
             openFile={selected ? openFile : undefined}
+            stageDesignTask={selected ? stageDesignTask : undefined}
+            sendDesignTask={selected ? sendDesignTask : undefined}
             lastTurnVersion={selected ? lastTurnVersion : undefined}
             conversationTitle={selected ? conversationTitle : ""}
             sidebarOpen={sidebarOpen}
@@ -383,6 +398,8 @@ const WorkspacePage = memo(function WorkspacePage({
   sessionId,
   parentEvents,
   openFile,
+  stageDesignTask,
+  sendDesignTask,
   lastTurnVersion,
   conversationTitle,
   sidebarOpen,
@@ -412,6 +429,8 @@ const WorkspacePage = memo(function WorkspacePage({
   sessionId?: string;
   parentEvents?: readonly Event[];
   openFile?: (path: string) => void;
+  stageDesignTask?: (taskMarkdown: string) => void;
+  sendDesignTask?: (taskMarkdown: string) => Promise<boolean>;
   lastTurnVersion?: string;
   conversationTitle: string;
   sidebarOpen: boolean;
@@ -478,6 +497,12 @@ const WorkspacePage = memo(function WorkspacePage({
   const [dirHistoryVersion, bumpDirHistory] = useState(0);
   const [resolvedWorkdirs, setResolvedWorkdirs] = useState<
     Record<string, { projectCwd: string; agentCwd?: string }>
+  >({});
+  const [canvasViewModes, setCanvasViewModes] = useState<
+    Record<string, "canvas" | "source">
+  >({});
+  const [canvasReloadSeqs, setCanvasReloadSeqs] = useState<
+    Record<string, number>
   >({});
   const [renamingSideTab, setRenamingSideTab] = useState<SideTab | null>(null);
   const sideMenuTrigger = useRef<HTMLButtonElement>(null);
@@ -799,6 +824,11 @@ const WorkspacePage = memo(function WorkspacePage({
           tab.kind === "terminal" && tab.id === current,
       )
     : undefined;
+  const activeCanvasTab = !conversationActive
+    ? tabs.find(
+        (tab): tab is CanvasTab => tab.kind === "canvas" && tab.id === current,
+      )
+    : undefined;
   const activeTerminalHostId = activeTerminalTab
     ? (activeTerminalTab.hostId ?? hostId)
     : hostId;
@@ -1115,7 +1145,9 @@ const WorkspacePage = memo(function WorkspacePage({
                 ? `${tab.terminal.title} (${badge}) · ${tab.hostName ?? hostName}`
                 : `${tab.terminal.title} · ${tab.hostName ?? hostName}`;
             })()
-          : tab.kind === "turnChanges" || tab.kind === "browser"
+          : tab.kind === "turnChanges" ||
+              tab.kind === "browser" ||
+              tab.kind === "canvas"
             ? tab.title
             : labels[tab.kind];
   return (
@@ -1273,6 +1305,55 @@ const WorkspacePage = memo(function WorkspacePage({
               aria-hidden="true"
             />
           </button>
+        )}
+        {activeCanvasTab && (
+          <>
+            <IconButton
+              size="sm"
+              active={
+                (canvasViewModes[activeCanvasTab.id] ?? "canvas") === "source"
+              }
+              label={
+                (canvasViewModes[activeCanvasTab.id] ?? "canvas") === "source"
+                  ? "返回画布预览"
+                  : "查看源码"
+              }
+              title={
+                (canvasViewModes[activeCanvasTab.id] ?? "canvas") === "source"
+                  ? "返回画布预览"
+                  : "查看源码"
+              }
+              onClick={() =>
+                setCanvasViewModes((prev) => ({
+                  ...prev,
+                  [activeCanvasTab.id]:
+                    (prev[activeCanvasTab.id] ?? "canvas") === "source"
+                      ? "canvas"
+                      : "source",
+                }))
+              }
+            >
+              {(canvasViewModes[activeCanvasTab.id] ?? "canvas") ===
+              "source" ? (
+                <Eye size={15} />
+              ) : (
+                <Code2 size={15} />
+              )}
+            </IconButton>
+            <IconButton
+              size="sm"
+              label="刷新画布"
+              title="刷新画布"
+              onClick={() =>
+                setCanvasReloadSeqs((prev) => ({
+                  ...prev,
+                  [activeCanvasTab.id]: (prev[activeCanvasTab.id] ?? 0) + 1,
+                }))
+              }
+            >
+              <RotateCw size={14.5} />
+            </IconButton>
+          </>
         )}
         {expanded && !activeSideTab && conversationActions}
         {expanded && overview}
@@ -1630,6 +1711,9 @@ const WorkspacePage = memo(function WorkspacePage({
           tab.project && tabHostId === hostId && project?.id === tab.project.id
             ? project
             : (tab.project ?? project);
+        const tabMatchesConversation =
+          tabHostId === hostId &&
+          (tabProject?.id ?? "") === (project?.id ?? "");
         return (
           <section
             key={tab.id}
@@ -1657,6 +1741,33 @@ const WorkspacePage = memo(function WorkspacePage({
                   active && !conversationActive && current === tab.id && !menu
                 }
               />
+            ) : tab.kind === "canvas" ? (
+              retainRichPanes ? (
+                <DesignCanvasPane
+                  hostId={tabHostId}
+                  project={tabProject}
+                  tab={tab}
+                  active={active && !conversationActive && current === tab.id}
+                  connected={connected && tabHostId === hostId}
+                  events={tabMatchesConversation ? parentEvents : undefined}
+                  lastTurnVersion={
+                    tabMatchesConversation ? lastTurnVersion : undefined
+                  }
+                  contextMismatch={!tabMatchesConversation}
+                  viewMode={canvasViewModes[tab.id] ?? "canvas"}
+                  reloadTrigger={canvasReloadSeqs[tab.id] ?? 0}
+                  onTitleResolved={(resolved) =>
+                    setDesignCanvasTitle(workspaceId, tab.id, resolved)
+                  }
+                  onOpenFile={tabMatchesConversation ? openFile : undefined}
+                  onDispatchTask={
+                    tabMatchesConversation ? stageDesignTask : undefined
+                  }
+                  onDirectSendTask={
+                    tabMatchesConversation ? sendDesignTask : undefined
+                  }
+                />
+              ) : null
             ) : tab.kind === "terminal" ? (
               <TerminalPane
                 hostId={tabHostId}
@@ -1782,6 +1893,15 @@ const WorkspacePage = memo(function WorkspacePage({
                 sessionId={tab.sessionId ?? sessionId}
                 path={tab.path ?? ""}
                 file={tab.file ?? ""}
+                openInDesignCanvas={(filePath) =>
+                  openDesignCanvas(workspaceId, {
+                    title: formatDesignTitleFromPath(filePath),
+                    source: { type: "file", path: filePath },
+                    hostId: tabHostId,
+                    hostName: tab.hostName ?? hostName,
+                    project: tabProject,
+                  })
+                }
                 markdownPreviewRequest={tab.markdownPreviewRequest}
                 clearMarkdownPreviewRequest={() =>
                   setTabs((tabs) =>

@@ -1423,6 +1423,170 @@ it("resolves Agent working directory against the owning Side Chat session rather
   expect(menu.textContent).not.toContain("continue/main-wt");
 });
 
+it("fences Design Canvas dispatch, file open, decision events, and TurnChanges reload when active project or host changes", async () => {
+  const projectA = { id: "proj-a", name: "Project A", path: "/a" };
+  const projectB = { id: "proj-b", name: "Project B", path: "/b" };
+  const stageDesignTask = vi.fn();
+  const sendDesignTask = vi.fn().mockResolvedValue(true);
+  const openFile = vi.fn();
+
+  mocks.request.mockImplementation(
+    async (_host: string, req: Request): Promise<Response> => {
+      if (req.method === "read_file" && req.path === "design/a.html") {
+        return {
+          kind: "content",
+          text: "<!doctype html><html><head><style>:root{--accent:#d97757;}</style></head><body><p>A</p></body></html>",
+          truncated: false,
+        };
+      }
+      if (req.method === "read_file" && req.path === "DESIGN.md") {
+        return {
+          kind: "content",
+          text: "# Project A Design\n- Use `--accent`: `#d97757`",
+          truncated: false,
+        };
+      }
+      throw new Error("not found");
+    },
+  );
+
+  updateWorkspace(props.workspaceId, {
+    tabs: [
+      {
+        id: "canvas:proj-a",
+        kind: "canvas",
+        title: "Canvas A",
+        hostId: "local",
+        project: projectA,
+        source: { type: "file", path: "design/a.html" },
+      },
+    ],
+    current: "canvas:proj-a",
+    visible: true,
+  });
+
+  // 1. Matching (local, projectA): canvas can stage/send/openFile and view source without crashing.
+  const view = render(
+    <Workspace
+      {...props}
+      hostId="local"
+      project={projectA}
+      stageDesignTask={stageDesignTask}
+      sendDesignTask={sendDesignTask}
+      openFile={openFile}
+    />,
+  );
+  await waitFor(() => {
+    expect(
+      view.container.querySelector("iframe.design-artboard-iframe"),
+    ).not.toBeNull();
+  });
+  expect(screen.queryByText(/属于其他主机或项目/)).toBeNull();
+
+  // Clicking "查看源码" and toggling back to preview via Workspace topbar must work cleanly.
+  fireEvent.click(screen.getByRole("button", { name: "查看源码" }));
+  expect(view.container.querySelector(".design-canvas-source")).not.toBeNull();
+  fireEvent.click(screen.getByRole("button", { name: "返回画布预览" }));
+  await waitFor(() => {
+    expect(
+      view.container.querySelector("iframe.design-artboard-iframe"),
+    ).not.toBeNull();
+  });
+
+  // Open Token Studio and tweak a token so dispatch controls appear while matched.
+  fireEvent.click(
+    screen.getByRole("button", { name: "Design Token 实时调参" }),
+  );
+  const hexInput = view.container.querySelector(
+    '.design-token-row input[type="text"]',
+  ) as HTMLInputElement;
+  fireEvent.change(hexInput, { target: { value: "#0ea5e9" } });
+  expect(screen.getByRole("button", { name: /直接发送给 Agent/ })).toBeTruthy();
+
+  // 2. Switch active conversation to Project B on the SAME host -> mismatch must fence actions!
+  view.rerender(
+    <Workspace
+      {...props}
+      hostId="local"
+      project={projectB}
+      stageDesignTask={stageDesignTask}
+      sendDesignTask={sendDesignTask}
+      openFile={openFile}
+    />,
+  );
+  expect(screen.getByText(/属于其他主机或项目/)).toBeTruthy();
+  expect(screen.queryByRole("button", { name: /直接发送给 Agent/ })).toBeNull();
+  expect(screen.queryByRole("button", { name: /填入对话/ })).toBeNull();
+  expect(screen.queryByRole("button", { name: /发送到对话/ })).toBeNull();
+  fireEvent.click(screen.getByRole("button", { name: "DESIGN.md" }));
+  expect(screen.queryByRole("button", { name: /打开 DESIGN.md/ })).toBeNull();
+
+  // 3. Switch active conversation to a DIFFERENT host ("remote") with identical project ID -> still fenced!
+  view.rerender(
+    <Workspace
+      {...props}
+      hostId="remote"
+      project={projectA}
+      stageDesignTask={stageDesignTask}
+      sendDesignTask={sendDesignTask}
+      openFile={openFile}
+    />,
+  );
+  expect(screen.getByText(/属于其他主机或项目/)).toBeTruthy();
+  expect(screen.queryByRole("button", { name: /直接发送给 Agent/ })).toBeNull();
+  expect(stageDesignTask).not.toHaveBeenCalled();
+  expect(sendDesignTask).not.toHaveBeenCalled();
+  expect(openFile).not.toHaveBeenCalled();
+
+  // 4. TurnChanges from the mismatched conversation must NOT trigger a reload of Project A's canvas!
+  const readsBeforeMismatchedTurn = mocks.request.mock.calls.filter(
+    ([, r]) => r.method === "read_file" && r.path === "design/a.html",
+  ).length;
+  view.rerender(
+    <Workspace
+      {...props}
+      hostId="local"
+      project={projectB}
+      parentEvents={[
+        {
+          seq: 99,
+          at: 99,
+          session_id: "sess-b",
+          event: {
+            kind: "turn_changes",
+            changes: {
+              request_id: "req-b",
+              interrupted: false,
+              background_pending: false,
+              summary: {
+                unavailable: null,
+                baseline_at: 1,
+                added: 5,
+                removed: 0,
+                binary_files: 0,
+                truncated: false,
+                entries: [
+                  { path: "design/a.html", status: "M", added: 5, removed: 0 },
+                ],
+              },
+              undo: "ready",
+            },
+          },
+        },
+      ]}
+      lastTurnVersion="turn-b-1"
+      stageDesignTask={stageDesignTask}
+      sendDesignTask={sendDesignTask}
+      openFile={openFile}
+    />,
+  );
+  await act(async () => {});
+  const readsAfterMismatchedTurn = mocks.request.mock.calls.filter(
+    ([, r]) => r.method === "read_file" && r.path === "design/a.html",
+  ).length;
+  expect(readsAfterMismatchedTurn).toBe(readsBeforeMismatchedTurn);
+});
+
 it("surfaces an explicit notice when a legacy Host ignores create_terminal.cwd and opens the default root", async () => {
   const { recordTerminalDirectory } =
     await import("./terminalDirectoryHistory");
