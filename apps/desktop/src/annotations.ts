@@ -1,5 +1,9 @@
 import type { ComposerReference } from "./pasteAttachments";
 import { referenceMessage } from "./referenceMessage";
+import {
+  parseCanvasTaskMessage,
+  type CanvasTaskPayload,
+} from "./designSystemDoc";
 
 export type ForwardedQuoteSource = "main" | "side";
 
@@ -169,12 +173,21 @@ export function forwardedQuoteMessage(text: string): {
   }
 }
 
-export function userMessageContent(text: string) {
+export function userMessageContent(text: string): ReturnType<
+  typeof referenceMessage
+> & {
+  annotations: Annotation[];
+  canvasTask?: CanvasTaskPayload;
+  forwardedQuoteManifest?: ForwardedQuoteManifest;
+} {
   const content = referenceMessage(text);
   const annotated = annotationMessage(content.text);
-  const quoteParsed = forwardedQuoteMessage(annotated.text);
+  const canvasParsed = parseCanvasTaskMessage(annotated.text);
+  const quoteParsed = forwardedQuoteMessage(canvasParsed.text);
   const strippedManifests =
-    annotated.annotations.length > 0 || quoteParsed.manifest !== undefined;
+    annotated.annotations.length > 0 ||
+    canvasParsed.task !== undefined ||
+    quoteParsed.manifest !== undefined;
   const references = strippedManifests
     ? content.references.map((entry) =>
         entry.inlineOffset !== undefined
@@ -192,6 +205,7 @@ export function userMessageContent(text: string) {
     ...content,
     text: quoteParsed.text,
     annotations: annotated.annotations,
+    ...(canvasParsed.task ? { canvasTask: canvasParsed.task } : {}),
     references,
     ...(quoteParsed.manifest
       ? { forwardedQuoteManifest: quoteParsed.manifest }
@@ -392,7 +406,7 @@ export function selectedAnnotation(
   if (
     Array.from(
       root.querySelectorAll(
-        ".code-block-heading, .copy-action, .diagram-board-stage, .diagram-fallback-banner, .prototype-stage, .prototype-canvas-strip, .prototype-runtime-banner, img, [role=dialog], [aria-hidden=true]",
+        ".code-block-heading, .copy-action, .diagram-board-stage, .diagram-fallback-banner, .prototype-stage, .prototype-canvas-strip, .prototype-runtime-banner, .canvas-file-previews, img, [role=dialog], [aria-hidden=true]",
       ),
     ).some((node) => range.intersectsNode(node))
   )

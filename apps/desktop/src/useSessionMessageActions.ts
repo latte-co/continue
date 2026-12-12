@@ -1,5 +1,6 @@
 import { useMemo, useRef } from "react";
 import { ServerRequestError, request } from "./api";
+import type { CanvasTaskPayload } from "./designSystemDoc";
 import { createExternalImageLoader } from "./externalImageLoader";
 import type { HtmlPreviewRequest, MessageActions } from "./messageActions";
 import type { Event } from "./protocol";
@@ -129,7 +130,7 @@ export function useSessionMessageActions({
   openHtmlPreview?: (target: HtmlPreviewRequest) => void;
   openCanvasFile?: (path: string) => void;
   openInlineCanvas?: MessageActions["openInlineCanvas"];
-  stageDesignTask?: (text: string) => void;
+  stageDesignTask?: (task: string | CanvasTaskPayload) => void;
   reportError?: (text: string) => void;
 }): MessageActions {
   const indexReaderRef = useRef(createSessionPathIndexReader());
@@ -198,8 +199,21 @@ export function useSessionMessageActions({
   const readProjectFile = useMemo(
     () =>
       projectId
-        ? (path: string, valid: () => boolean = () => true) =>
-            loadSource(hostId, projectId, undefined, path, valid, true)
+        ? (
+            path: string,
+            valid: () => boolean = () => true,
+            maxBytes?: number,
+          ) =>
+            loadSource(
+              hostId,
+              projectId,
+              undefined,
+              path,
+              valid,
+              true,
+              "preview_source",
+              maxBytes,
+            )
         : undefined,
     [hostId, projectId],
   );

@@ -78,6 +78,10 @@ import {
   type Annotation,
 } from "./annotations";
 import {
+  buildCanvasTaskMessage,
+  type CanvasTaskPayload,
+} from "./designSystemDoc";
+import {
   InlineReferenceInput,
   type InlineReferenceInputHandle,
   type InlineSelection,
@@ -148,6 +152,7 @@ interface Props {
   hasContext?: boolean;
   quotes?: string[];
   annotations?: Annotation[];
+  canvasTask?: CanvasTaskPayload;
   referenceState?: { scope: string; entries: ComposerReference[] };
   readDraft?: () => Draft;
   onReferencesChange?: (value: {
@@ -1292,6 +1297,10 @@ export function Composer(props: Props) {
       setNotice("请先移除注释，再使用 Agent 原生命令。");
       return;
     }
+    if (knownNonSkill && props.canvasTask) {
+      setNotice("请先移除画布标注，再使用 Agent 原生命令。");
+      return;
+    }
     if (knownNonSkill && attached.length) {
       setNotice("Agent 命令使用原生参数，请先移除项目引用，避免改变命令含义。");
       return;
@@ -1300,7 +1309,8 @@ export function Composer(props: Props) {
       !value.trim() &&
       !attached.length &&
       !props.hasContext &&
-      !props.quotes?.length
+      !props.quotes?.length &&
+      !props.canvasTask
     )
       return;
     const owner = scope;
@@ -1317,6 +1327,7 @@ export function Composer(props: Props) {
           agent !== "opencode" ||
           props.quotes?.length ||
           props.annotations?.length ||
+          props.canvasTask ||
           attached.length)
       ) {
         try {
@@ -1351,6 +1362,10 @@ export function Composer(props: Props) {
           }
           if (props.annotations?.length) {
             setNotice("请先移除注释，再使用 Agent 原生命令。");
+            return;
+          }
+          if (props.canvasTask) {
+            setNotice("请先移除画布标注任务，再使用 Agent 原生命令。");
             return;
           }
           if (agent !== "opencode") {
@@ -1392,6 +1407,10 @@ export function Composer(props: Props) {
         }
         if (props.annotations?.length) {
           setNotice("请先移除注释，再使用 Agent 原生命令。");
+          return;
+        }
+        if (props.canvasTask) {
+          setNotice("请先移除画布标注任务，再使用 Agent 原生命令。");
           return;
         }
         if (attached.length) {
@@ -1460,18 +1479,25 @@ export function Composer(props: Props) {
             placement: isSkill ? "trailing" : "leading",
           })
         : quotedText;
+      const withCanvasTask = props.canvasTask
+        ? buildCanvasTaskMessage(withQuoteManifest, props.canvasTask)
+        : withQuoteManifest;
       const prompt = referencePrompt(
-        annotationPrompt(withQuoteManifest, props.annotations ?? []),
+        annotationPrompt(withCanvasTask, props.annotations ?? []),
         positionedReferences,
       );
       if (
-        (props.annotations?.length || (!sideChat && props.quotes?.length)) &&
+        (props.annotations?.length ||
+          props.canvasTask ||
+          (!sideChat && props.quotes?.length)) &&
         new TextEncoder().encode(prompt).length > 128 * 1024
       )
         throw new Error(
           props.quotes?.length
             ? "消息、引用文本与注释总内容过长，请缩短后再发送。"
-            : "消息与注释总内容过长，请缩短后再发送。",
+            : props.canvasTask
+              ? "消息与画布标注总内容过长，请缩短后再发送。"
+              : "消息与注释总内容过长，请缩短后再发送。",
         );
       if (sessionMentions && attached.some((entry) => !!entry.sessionRef)) {
         await sessionMentions.stageSessionSnapshots(hostId, attached);
@@ -2476,7 +2502,8 @@ export function Composer(props: Props) {
             (!!value.trim() ||
               !!attached.length ||
               !!props.hasContext ||
-              !!props.quotes?.length),
+              !!props.quotes?.length ||
+              !!props.canvasTask),
           localNavigation,
         )}
       </div>

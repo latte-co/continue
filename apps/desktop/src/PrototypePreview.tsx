@@ -41,7 +41,7 @@ const DEFAULT_INLINE_HEIGHT = 340;
 // never keep dozens of live iframes alive simultaneously.
 const activeInlineSandboxes = new Map<string, () => void>();
 
-function registerInlineSandbox(id: string, evict: () => void) {
+export function registerInlineSandbox(id: string, evict: () => void) {
   activeInlineSandboxes.delete(id);
   activeInlineSandboxes.set(id, evict);
   while (activeInlineSandboxes.size > MAX_ACTIVE_INLINE_SANDBOXES) {
@@ -54,7 +54,7 @@ function registerInlineSandbox(id: string, evict: () => void) {
   }
 }
 
-function unregisterInlineSandbox(id: string) {
+export function unregisterInlineSandbox(id: string) {
   activeInlineSandboxes.delete(id);
 }
 

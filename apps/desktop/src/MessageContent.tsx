@@ -53,8 +53,13 @@ import {
 import { InlineRefMenu, type InlineRefMenuItem } from "./InlineRefMenu";
 import { InlineRefTooltip } from "./InlineRefTooltip";
 import { DiagramWhiteboard, detectDiagramKind } from "./DiagramWhiteboard";
+import { CanvasFilePreviewStrip } from "./CanvasFilePreviewStrip";
 import { PrototypePreview } from "./PrototypePreview";
-import { detectPrototypeFence, isCanvasOpenableFile } from "./prototypeSandbox";
+import {
+  detectPrototypeFence,
+  isCanvasOpenableFile,
+  isPrototypeHtmlFile,
+} from "./prototypeSandbox";
 import { MarkdownImage, markdownImageTarget } from "./MessageImage";
 import {
   MessageActionsContext,
@@ -792,8 +797,15 @@ function InlineCodeRef({ children }: { children?: ReactNode }) {
     ((reference.kind === "projectPath" &&
       isCanvasOpenableFile(reference.path)) ||
       (externalRelative !== null && isCanvasOpenableFile(externalRelative)));
-  const title =
-    isHtml && (actions.openHtmlPreview || actions.openCanvasFile || actions.localHost)
+  const isHtmlProjectFile =
+    !directory &&
+    isPrototypeHtmlFile(reference.path) &&
+    (reference.kind === "projectPath" || externalRelative !== null);
+  const htmlChooserOnClick = isHtmlProjectFile && canOpenCanvas;
+  const title = htmlChooserOnClick
+    ? "点击选择打开方式（画布、预览、浏览器或源码）"
+    : isHtml &&
+        (actions.openHtmlPreview || actions.openCanvasFile || actions.localHost)
       ? "打开 HTML，右键选择打开方式"
       : canOpenCanvas
         ? "在设计画布中打开，右键查看更多操作"
@@ -815,8 +827,10 @@ function InlineCodeRef({ children }: { children?: ReactNode }) {
   const tipPrimary = reference.line
     ? `${tipPath} (${reference.line.includes("-") ? "lines" : "line"} ${reference.line})`
     : tipPath;
-  const tipHint =
-    isHtml && (actions.openHtmlPreview || actions.openCanvasFile || actions.localHost)
+  const tipHint = htmlChooserOnClick
+    ? "点击选择打开方式：画布 / 预览 / 浏览器 / 源码"
+    : isHtml &&
+        (actions.openHtmlPreview || actions.openCanvasFile || actions.localHost)
       ? "左键预览 HTML · 右键选择打开方式"
       : canOpenCanvas
         ? "左键在设计画布打开 · 右键更多操作"
@@ -831,9 +845,17 @@ function InlineCodeRef({ children }: { children?: ReactNode }) {
       <button
         className="inline-ref-button"
         aria-label={title}
+        aria-haspopup={htmlChooserOnClick ? "menu" : undefined}
+        aria-expanded={htmlChooserOnClick ? Boolean(point) : undefined}
         aria-describedby={hover && !point ? tipId : undefined}
         onClick={(event) => {
           cancelHover();
+          if (htmlChooserOnClick && !event.metaKey && !event.ctrlKey) {
+            triggerResolve();
+            const rect = event.currentTarget.getBoundingClientRect();
+            setPoint({ x: rect.left, y: rect.bottom + 4 });
+            return;
+          }
           open(event.metaKey || event.ctrlKey);
         }}
         onAuxClick={(event) => {
@@ -947,22 +969,40 @@ function MarkdownLink({
     return inert;
   if (reference.kind === "externalPath" && !provided) return inert;
   const report = actions.reportError ?? (() => undefined);
-  const isHtml = !reference.path.endsWith("/") && isHtmlFile(reference.path);
+  const directory = reference.path.endsWith("/");
+  const isHtml = !directory && isHtmlFile(reference.path);
+  const externalRelative =
+    reference.kind === "externalPath" && !directory
+      ? projectRelative(actions.projectRoot, reference.path)
+      : null;
+  const htmlChooserOnClick =
+    !directory &&
+    isPrototypeHtmlFile(reference.path) &&
+    actions.openCanvasFile !== undefined &&
+    (reference.kind === "projectPath" || externalRelative !== null);
   return (
     <>
       <button
         type="button"
         className="markdown-file-link"
         title={reference.path}
+        aria-haspopup={htmlChooserOnClick ? "menu" : undefined}
+        aria-expanded={htmlChooserOnClick ? Boolean(point) : undefined}
         onMouseEnter={triggerResolve}
         onFocus={triggerResolve}
-        onClick={(event) =>
+        onClick={(event) => {
+          if (htmlChooserOnClick && !event.metaKey && !event.ctrlKey) {
+            triggerResolve();
+            const rect = event.currentTarget.getBoundingClientRect();
+            setPoint({ x: rect.left, y: rect.bottom + 4 });
+            return;
+          }
           runWithResolved((resolved) =>
             openInlineReference(resolved, actions, report, {
               forceNewTab: event.metaKey || event.ctrlKey,
             }),
-          )
-        }
+          );
+        }}
         onAuxClick={(event) => {
           if (isHtml && event.button === 1) {
             event.preventDefault();
@@ -1839,6 +1879,7 @@ export const MessageContent = memo(function MessageContent({
       >
         {text}
       </ReactMarkdown>
+      <CanvasFilePreviewStrip text={text} />
     </ImageGalleryBoundary>
   );
 });

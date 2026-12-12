@@ -1,8 +1,13 @@
 import { SourcePreview } from "./SourcePreview";
 import { BrowserPane } from "./BrowserPane";
 import { HtmlPreviewPane } from "./HtmlPreviewPane";
+import { invoke } from "@tauri-apps/api/core";
 import { DesignCanvasPane, type CanvasTab } from "./DesignCanvasPane";
-import { formatDesignTitleFromPath } from "./prototypeSandbox";
+import type { CanvasTaskPayload } from "./designSystemDoc";
+import {
+  formatDesignTitleFromPath,
+  isPrototypeHtmlFile,
+} from "./prototypeSandbox";
 import { SiteIcon } from "./SiteIcon";
 import { TaskChangesView } from "./TaskChangesView";
 import { ChangesView } from "./ChangesView";
@@ -288,8 +293,8 @@ export function Workspace({
   parentEvents?: readonly Event[];
   openFile?: (path: string) => void;
   openHtmlPreview?: (target: HtmlPreviewRequest) => void;
-  stageDesignTask?: (taskMarkdown: string) => void;
-  sendDesignTask?: (taskMarkdown: string) => Promise<boolean>;
+  stageDesignTask?: (task: string | CanvasTaskPayload) => void;
+  sendDesignTask?: (task: string | CanvasTaskPayload) => Promise<boolean>;
   lastTurnVersion?: string;
   conversationTitle?: string;
   sidebarOpen?: boolean;
@@ -436,8 +441,8 @@ const WorkspacePage = memo(function WorkspacePage({
   parentEvents?: readonly Event[];
   openFile?: (path: string) => void;
   openHtmlPreview?: (target: HtmlPreviewRequest) => void;
-  stageDesignTask?: (taskMarkdown: string) => void;
-  sendDesignTask?: (taskMarkdown: string) => Promise<boolean>;
+  stageDesignTask?: (task: string | CanvasTaskPayload) => void;
+  sendDesignTask?: (task: string | CanvasTaskPayload) => Promise<boolean>;
   lastTurnVersion?: string;
   conversationTitle: string;
   sidebarOpen: boolean;
@@ -832,6 +837,15 @@ const WorkspacePage = memo(function WorkspacePage({
         (tab): tab is CanvasTab => tab.kind === "canvas" && tab.id === current,
       )
     : undefined;
+  const activeCanvasBrowserPath = (() => {
+    if (!activeCanvasTab || activeCanvasTab.source.type !== "file") return null;
+    if (!isPrototypeHtmlFile(activeCanvasTab.source.path)) return null;
+    const canvasHostId = activeCanvasTab.hostId ?? hostId;
+    if (canvasHostId !== "local") return null;
+    const canvasProject = activeCanvasTab.project ?? project;
+    if (!canvasProject?.path) return null;
+    return `${canvasProject.path.replace(/\/$/, "")}/${activeCanvasTab.source.path.replace(/^\.\//, "").replace(/^\//, "")}`;
+  })();
   const activeTerminalHostId = activeTerminalTab
     ? (activeTerminalTab.hostId ?? hostId)
     : hostId;
@@ -1285,6 +1299,20 @@ const WorkspacePage = memo(function WorkspacePage({
         )}
         {activeCanvasTab && (
           <>
+            {activeCanvasBrowserPath && (
+              <IconButton
+                size="sm"
+                label="在浏览器中打开"
+                title="在系统默认浏览器中打开此 HTML 文件"
+                onClick={() => {
+                  void invoke("open_path", {
+                    path: activeCanvasBrowserPath,
+                  }).catch((cause) => setError(message(cause)));
+                }}
+              >
+                <Globe2 size={15} />
+              </IconButton>
+            )}
             <IconButton
               size="sm"
               active={

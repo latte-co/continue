@@ -201,26 +201,151 @@ describe("PrototypePreview in MessageContent", () => {
     );
   });
 
-  it("opens .html and *.canvas.json inline file chips in Design Canvas on left-click", () => {
+  it("offers multi-option chooser on .html chips (canvas/browser/source) and opens *.canvas.json directly in Design Canvas", () => {
     const openCanvasFile = vi.fn();
     const openFile = vi.fn();
+    tauriMocks.invoke.mockResolvedValue(null);
     render(
-      <MessageActionsProvider value={{ openCanvasFile, openFile }}>
+      <MessageActionsProvider
+        value={{
+          openCanvasFile,
+          openFile,
+          localHost: true,
+          projectRoot: "/repo",
+        }}
+      >
         <MessageContent text="已生成 `design/dashboard.html` 与 `design/flow.canvas.json`。" />
       </MessageActionsProvider>,
     );
 
-    const chips = screen.getAllByRole("button", {
+    // Clicking `.html` opens the chooser menu with Canvas, System Browser, and Source options.
+    const htmlChip = screen.getByRole("button", {
+      name: "点击选择打开方式（画布、预览、浏览器或源码）",
+    });
+    fireEvent.click(htmlChip);
+    expect(screen.getByRole("menuitem", { name: "使用画布打开" })).toBeTruthy();
+    expect(
+      screen.getByRole("menuitem", { name: "在系统浏览器中打开" }),
+    ).toBeTruthy();
+    expect(screen.getByRole("menuitem", { name: "查看源码" })).toBeTruthy();
+
+    fireEvent.click(screen.getByRole("menuitem", { name: "使用画布打开" }));
+    expect(openCanvasFile).toHaveBeenCalledWith("design/dashboard.html");
+
+    // Re-open menu and choose "在系统浏览器中打开".
+    fireEvent.click(htmlChip);
+    fireEvent.click(
+      screen.getByRole("menuitem", { name: "在系统浏览器中打开" }),
+    );
+    expect(tauriMocks.invoke).toHaveBeenCalledWith("open_path", {
+      path: "/repo/design/dashboard.html",
+    });
+
+    // Re-open menu and choose "查看源码".
+    fireEvent.click(htmlChip);
+    fireEvent.click(screen.getByRole("menuitem", { name: "查看源码" }));
+    expect(openFile).toHaveBeenCalledWith("design/dashboard.html");
+
+    // `*.canvas.json` still opens directly in Design Canvas on left-click, with source on context menu.
+    const canvasChip = screen.getByRole("button", {
       name: "在设计画布中打开，右键查看更多操作",
     });
-    expect(chips).toHaveLength(2);
-    fireEvent.click(chips[0]);
-    expect(openCanvasFile).toHaveBeenCalledWith("design/dashboard.html");
-    expect(openFile).not.toHaveBeenCalled();
+    fireEvent.click(canvasChip);
+    expect(openCanvasFile).toHaveBeenCalledWith("design/flow.canvas.json");
 
-    fireEvent.contextMenu(chips[1]);
+    fireEvent.contextMenu(canvasChip);
+    fireEvent.click(screen.getByRole("menuitem", { name: "查看源码" }));
+    expect(openFile).toHaveBeenCalledWith("design/flow.canvas.json");
+  });
+
+  it("renders scaled thumbnail preview cards for referenced .html and *.canvas.json files without shifting textContent", async () => {
+    vi.useRealTimers();
+    const openCanvasFile = vi.fn();
+    const openFile = vi.fn();
+    tauriMocks.invoke.mockResolvedValue(null);
+    const htmlSource =
+      "<!doctype html><html><head><title>Hero Card</title></head><body><h1>Hello</h1></body></html>";
+    const manifestSource = JSON.stringify({
+      version: 1,
+      title: "Flow Deck",
+      artboards: [
+        { id: "a", title: "Step A", html: "<div>A</div>" },
+        { id: "b", title: "Step B", html: "<div>B</div>" },
+      ],
+    });
+    const readProjectFile = vi.fn(async (path: string) => {
+      const encoder = new TextEncoder();
+      if (path === "design/hero.html") {
+        const bytes = encoder.encode(htmlSource);
+        return {
+          bytes,
+          mime: "text/html",
+          size: bytes.length,
+          truncated: false,
+        };
+      }
+      if (path === "design/flow.canvas.json") {
+        const bytes = encoder.encode(manifestSource);
+        return {
+          bytes,
+          mime: "application/json",
+          size: bytes.length,
+          truncated: false,
+        };
+      }
+      throw new Error("not found");
+    });
+
+    const markdown =
+      "已生成 `design/hero.html`、`design/flow.canvas.json` 与不存在的 `design/missing.html`。";
+
+    const baseline = render(
+      <MessageActionsProvider value={{ openCanvasFile, openFile }}>
+        <MessageContent text={markdown} />
+      </MessageActionsProvider>,
+    );
+    const baselineText = baseline.container.textContent;
+    baseline.unmount();
+
+    const view = render(
+      <MessageActionsProvider
+        value={{
+          openCanvasFile,
+          openFile,
+          readProjectFile,
+          localHost: true,
+          projectRoot: "/repo",
+        }}
+      >
+        <MessageContent text={markdown} />
+      </MessageActionsProvider>,
+    );
+
+    await waitFor(() => {
+      expect(view.container.querySelectorAll(".canvas-file-card")).toHaveLength(
+        2,
+      );
+      expect(
+        view.container.querySelectorAll("iframe.canvas-file-card-iframe"),
+      ).toHaveLength(2);
+    });
+    // Zero extra light-DOM text nodes: AnnotationUI textContent offsets stay identical.
+    expect(view.container.textContent).toBe(baselineText);
+
     fireEvent.click(
-      screen.getByRole("menuitem", { name: "查看源码（文件树）" }),
+      screen.getByRole("button", { name: "使用画布打开 design/hero.html" }),
+    );
+    expect(openCanvasFile).toHaveBeenCalledWith("design/hero.html");
+
+    fireEvent.click(
+      screen.getByRole("button", { name: "在浏览器中打开 design/hero.html" }),
+    );
+    expect(tauriMocks.invoke).toHaveBeenCalledWith("open_path", {
+      path: "/repo/design/hero.html",
+    });
+
+    fireEvent.click(
+      screen.getByRole("button", { name: "打开源码 design/flow.canvas.json" }),
     );
     expect(openFile).toHaveBeenCalledWith("design/flow.canvas.json");
   });

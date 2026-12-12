@@ -223,12 +223,30 @@ describe("DesignCanvasPane", () => {
     // Dispatch combined annotations + token diffs to main conversation composer.
     fireEvent.click(screen.getByRole("button", { name: /发送到对话/ }));
     expect(onDispatchTask).toHaveBeenCalledTimes(1);
-    const dispatched = onDispatchTask.mock.calls[0][0] as string;
-    expect(dispatched).toContain("`design/pricing.canvas.json`");
-    expect(dispatched).toContain("设计规范依据：`DESIGN.md`");
-    expect(dispatched).toContain("`--color-accent`: `#d97757` -> `#38bdf8`");
-    expect(dispatched).toContain('`[data-design-id="cta"]`');
-    expect(dispatched).toContain("Make CTA button slightly taller");
+    const dispatched = onDispatchTask.mock.calls[0][0] as {
+      canvasTitle: string;
+      sourcePath?: string;
+      designDocPath?: string;
+      annotations: Array<{
+        artboardTitle: string;
+        element?: { selector: string } | null;
+        comment: string;
+      }>;
+      tokenOverrides: Array<{ name: string; original: string; value: string }>;
+      syncDesignDoc?: boolean;
+    };
+    expect(dispatched.sourcePath).toBe("design/pricing.canvas.json");
+    expect(dispatched.designDocPath).toBe("DESIGN.md");
+    expect(dispatched.tokenOverrides).toEqual([
+      { name: "--color-accent", original: "#d97757", value: "#38bdf8" },
+    ]);
+    expect(dispatched.annotations).toHaveLength(1);
+    expect(dispatched.annotations[0].element?.selector).toBe(
+      '[data-design-id="cta"]',
+    );
+    expect(dispatched.annotations[0].comment).toBe(
+      "Make CTA button slightly taller",
+    );
   });
 
   it("auto hot-reloads tracked canvas files when TurnChanges reports an Agent edit", async () => {

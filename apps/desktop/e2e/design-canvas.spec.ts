@@ -184,16 +184,21 @@ test.describe("Agentic Design Canvas E2E", () => {
       }),
     ).toBeVisible();
 
-    // Stage the structured design task back into the main conversation composer.
+    // Stage the structured design task back into the main conversation composer as a collapsible chip.
     await page.getByRole("button", { name: /发送到对话/ }).click();
 
-    const composer = page.getByLabel("任务输入");
-    await expect(composer).toContainText("design/pricing.canvas.json");
-    await expect(composer).toContainText("DESIGN.md");
-    await expect(composer).toContainText('[data-design-id="upgrade-cta"]');
-    await expect(composer).toContainText(
+    const taskChip = page.getByRole("button", { name: "1 条画布标注" });
+    await expect(taskChip).toBeVisible();
+    await taskChip.click();
+    const taskDialog = page.getByRole("dialog", { name: "画布标注任务" });
+    await expect(taskDialog).toContainText("design/pricing.canvas.json");
+    await expect(taskDialog).toContainText("DESIGN.md");
+    await expect(taskDialog).toContainText('[data-design-id="upgrade-cta"]');
+    await expect(taskDialog).toContainText(
       "将升级按钮圆角调整为 12px 并增加次级副标题",
     );
+    await page.keyboard.press("Escape");
+    await expect(taskDialog).toHaveCount(0);
 
     // Toggle "查看源码" <-> "返回画布预览" without crashing React hooks and preserving pin #1.
     await page.getByRole("button", { name: "查看源码" }).click();
@@ -203,6 +208,74 @@ test.describe("Agentic Design Canvas E2E", () => {
       page.getByRole("button", {
         name: "标注 #1: 将升级按钮圆角调整为 12px 并增加次级副标题",
       }),
+    ).toBeVisible();
+  });
+
+  test("renders scaled thumbnail preview cards for referenced .html files and offers Canvas/Browser/Source chooser on chip click", async ({
+    page,
+  }) => {
+    const host = new MockWorkbenchHost();
+    host.fileContents.set(
+      "design/hero-card.html",
+      [
+        "<!doctype html><html><head><title>Hero Card</title>",
+        "<style>body{margin:0;padding:24px;background:#161618;color:#fff;font-family:sans-serif;}h1{margin:0;font-size:28px;}</style>",
+        "</head><body><h1>Hero Preview</h1></body></html>",
+      ].join(""),
+    );
+    host.seedSession({
+      id: "sess-html-thumb",
+      project_id: "proj-continue",
+      title: "HTML 缩略图与多方式打开",
+      status: "completed",
+    });
+    host.appendEvent("sess-html-thumb", {
+      kind: "user",
+      request_id: "req-thumb-1",
+      text: "生成一个 HTML 卡片文件",
+    });
+    host.appendEvent("sess-html-thumb", {
+      kind: "text",
+      text: "已写入文件 `design/hero-card.html`，可在对话内查看缩略图或选择打开方式。",
+    });
+    await host.install(page);
+
+    await page.goto("/");
+    await page.getByText("HTML 缩略图与多方式打开").first().click();
+
+    // Scaled thumbnail preview card appears directly beneath the assistant reply.
+    const previewCard = page.locator(
+      '.canvas-file-card[data-path="design/hero-card.html"]',
+    );
+    await expect(previewCard).toBeVisible();
+    await expect(
+      previewCard.locator("iframe.canvas-file-card-iframe"),
+    ).toBeVisible();
+
+    // Left-clicking the inline `.html` chip opens the multi-option chooser menu.
+    await page
+      .getByRole("button", {
+        name: "点击选择打开方式（画布、预览、浏览器或源码）",
+      })
+      .click();
+    await expect(
+      page.getByRole("menuitem", { name: "使用画布打开" }),
+    ).toBeVisible();
+    await expect(
+      page.getByRole("menuitem", { name: "在内置新标签页中打开" }),
+    ).toBeVisible();
+    await expect(
+      page.getByRole("menuitem", { name: "在系统浏览器中打开" }),
+    ).toBeVisible();
+    await expect(
+      page.getByRole("menuitem", { name: "查看源码" }),
+    ).toBeVisible();
+
+    // Choosing "使用画布打开" mounts the right-hand Design Canvas tab.
+    await page.getByRole("menuitem", { name: "使用画布打开" }).click();
+    await expect(page.locator("iframe.design-artboard-iframe")).toHaveCount(1);
+    await expect(
+      page.getByRole("button", { name: "在浏览器中打开" }).first(),
     ).toBeVisible();
   });
 

@@ -6,7 +6,12 @@ import {
   userMessageContent,
   type Annotation,
 } from "./annotations";
-import { AnnotatedMessage, AnnotationSummary } from "./AnnotationUI";
+import {
+  AnnotatedMessage,
+  AnnotationSummary,
+  CanvasTaskSummary,
+} from "./AnnotationUI";
+import { mergeCanvasTasks, type CanvasTaskPayload } from "./designSystemDoc";
 import { MessageQueue } from "./MessageQueue";
 import { TurnChangesCard } from "./TurnChangesCard";
 import { UserMessage } from "./UserMessage";
@@ -114,7 +119,7 @@ interface Props {
     code: string;
     focusArtboardId?: string;
   }) => void;
-  stageDesignTask?: (text: string) => void;
+  stageDesignTask?: (task: string | CanvasTaskPayload) => void;
   registerDirectSubmit?: (
     fn: ((text: string) => Promise<boolean>) | null,
   ) => void;
@@ -296,9 +301,47 @@ export function Conversation({
   editingScope.current = draftKey;
   const text = draft.text;
   const quotes = draft.quotes ?? [];
+  const canvasTask = draft.canvasTask;
   const annotations = useMemo(
     () => draft.annotations ?? [],
     [draft.annotations],
+  );
+  const removeCanvasTaskAnnotation = useCallback(
+    (id: string) => {
+      const currentTask = drafts.get(draftKey).canvasTask;
+      if (!currentTask) return;
+      const nextAnnotations = currentTask.annotations.filter(
+        (entry) => entry.id !== id,
+      );
+      if (
+        nextAnnotations.length === 0 &&
+        currentTask.tokenOverrides.length === 0
+      ) {
+        drafts.update(draftKey, { canvasTask: undefined });
+      } else {
+        drafts.update(draftKey, {
+          canvasTask: { ...currentTask, annotations: nextAnnotations },
+        });
+      }
+    },
+    [draftKey, drafts],
+  );
+  const removeCanvasTaskToken = useCallback(
+    (name: string) => {
+      const currentTask = drafts.get(draftKey).canvasTask;
+      if (!currentTask) return;
+      const nextTokens = currentTask.tokenOverrides.filter(
+        (entry) => entry.name !== name,
+      );
+      if (currentTask.annotations.length === 0 && nextTokens.length === 0) {
+        drafts.update(draftKey, { canvasTask: undefined });
+      } else {
+        drafts.update(draftKey, {
+          canvasTask: { ...currentTask, tokenOverrides: nextTokens },
+        });
+      }
+    },
+    [draftKey, drafts],
   );
   const saveAnnotation = useCallback(
     (entry: Annotation) => {
@@ -1791,6 +1834,9 @@ export function Conversation({
               ...(current.quotes ?? []),
               ...extracted.quotes,
             ];
+            const combinedCanvasTask = restored.canvasTask
+              ? mergeCanvasTasks(current.canvasTask, restored.canvasTask)
+              : current.canvasTask;
             const canRestore =
               combined.length <= 20 &&
               combinedQuotes.length <= 20 &&
@@ -1806,6 +1852,7 @@ export function Conversation({
               annotations: canRestore
                 ? combinedAnnotations
                 : current.annotations,
+              canvasTask: canRestore ? combinedCanvasTask : current.canvasTask,
               quotes: canRestore
                 ? combinedQuotes.length > 0
                   ? combinedQuotes
@@ -1830,10 +1877,29 @@ export function Conversation({
           predictionBlocked={predictionBlocked}
           quotes={quotes}
           annotations={annotations}
-          hasContext={annotations.length > 0 || quotes.length > 0}
+          canvasTask={canvasTask}
+          hasContext={
+            annotations.length > 0 || quotes.length > 0 || Boolean(canvasTask)
+          }
           context={
-            annotations.length > 0 || quotes.length > 0 ? (
+            annotations.length > 0 || quotes.length > 0 || canvasTask ? (
               <>
+                {canvasTask && (
+                  <CanvasTaskSummary
+                    key={`${draftKey}:canvas`}
+                    task={canvasTask}
+                    onRemoveAnnotation={removeCanvasTaskAnnotation}
+                    onRemoveToken={removeCanvasTaskToken}
+                    onClear={() =>
+                      drafts.update(draftKey, { canvasTask: undefined })
+                    }
+                    onFocusComposer={() =>
+                      setComposerFocus((value) => value + 1)
+                    }
+                    disabled={sending || queueEditing || !!session?.archived}
+                    active={!settingsOpen}
+                  />
+                )}
                 {annotations.length > 0 && (
                   <AnnotationSummary
                     key={draftKey}

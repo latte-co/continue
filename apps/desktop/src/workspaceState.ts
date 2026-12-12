@@ -356,25 +356,25 @@ export function readWorkspace(key: string): WorkspaceState {
                                 tab.source.format === "canvas") &&
                               typeof tab.source.code === "string" &&
                               tab.source.code.length <= 512 * 1024))
-                      : tab.kind === "turnChanges"
-                        ? typeof tab.requestId === "string" &&
-                          !!tab.requestId &&
-                          tab.requestId.length <= 256 &&
-                          typeof tab.sessionId === "string" &&
-                          !!tab.sessionId &&
-                          typeof tab.title === "string" &&
-                          (tab.file === undefined ||
-                            typeof tab.file === "string")
-                        : tab.kind === "subagent"
-                          ? typeof tab.taskId === "string" &&
-                            !!tab.taskId &&
-                            typeof tab.title === "string"
-                          : tab.kind === "terminal" &&
-                            tab.terminal?.id === tab.id &&
-                            typeof tab.terminal.project_id === "string" &&
-                            typeof tab.terminal.title === "string" &&
-                            (tab.sessionId === undefined ||
-                              typeof tab.sessionId === "string");
+                        : tab.kind === "turnChanges"
+                          ? typeof tab.requestId === "string" &&
+                            !!tab.requestId &&
+                            tab.requestId.length <= 256 &&
+                            typeof tab.sessionId === "string" &&
+                            !!tab.sessionId &&
+                            typeof tab.title === "string" &&
+                            (tab.file === undefined ||
+                              typeof tab.file === "string")
+                          : tab.kind === "subagent"
+                            ? typeof tab.taskId === "string" &&
+                              !!tab.taskId &&
+                              typeof tab.title === "string"
+                            : tab.kind === "terminal" &&
+                              tab.terminal?.id === tab.id &&
+                              typeof tab.terminal.project_id === "string" &&
+                              typeof tab.terminal.title === "string" &&
+                              (tab.sessionId === undefined ||
+                                typeof tab.sessionId === "string");
         if (valid) ids.add(tab.id);
         return valid;
       });

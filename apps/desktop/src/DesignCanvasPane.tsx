@@ -24,8 +24,8 @@ import { CodeView } from "./CodeView";
 import {
   DESIGN_DOC_CANDIDATES,
   discoverProjectDesignDoc,
-  formatCanvasTaskPrompt,
   type CanvasSpatialAnnotation,
+  type CanvasTaskPayload,
   type CanvasTokenOverride,
   type DesignSystemDocSummary,
 } from "./designSystemDoc";
@@ -699,8 +699,10 @@ export function DesignCanvasPane({
   contextMismatch?: boolean;
   onTitleResolved?: (title: string) => void;
   onOpenFile?: (path: string) => void;
-  onDispatchTask?: (taskMarkdown: string) => void;
-  onDirectSendTask?: (taskMarkdown: string) => Promise<boolean> | void;
+  onDispatchTask?: (task: string | CanvasTaskPayload) => void;
+  onDirectSendTask?: (
+    task: string | CanvasTaskPayload,
+  ) => Promise<boolean> | void;
   viewMode: "canvas" | "source";
   reloadTrigger: number;
 }) {
@@ -1387,22 +1389,22 @@ export function DesignCanvasPane({
     setPendingComment("");
   };
 
-  const buildTaskPayload = () =>
-    formatCanvasTaskPrompt({
-      canvasTitle: tab.title,
-      sourcePath: tab.source.type === "file" ? tab.source.path : undefined,
-      designDocPath: designDoc?.path,
-      annotations,
-      tokenOverrides: tokenDiffs,
-      syncDesignDoc,
-    });
+  const buildTaskPayload = (): CanvasTaskPayload => ({
+    canvasTitle: tab.title,
+    sourcePath: tab.source.type === "file" ? tab.source.path : undefined,
+    designDocPath: designDoc?.path,
+    annotations: annotations.map((entry) => ({ ...entry })),
+    tokenOverrides: tokenDiffs.map((entry) => ({ ...entry })),
+    syncDesignDoc,
+  });
 
   const pendingTaskCount = annotations.length + tokenDiffs.length;
 
   const handleStageToConversation = () => {
     if (contextMismatch || !onDispatchTask || pendingTaskCount === 0) return;
     onDispatchTask(buildTaskPayload());
-    showFeedback("已将画布标注任务填入对话输入框", 2600);
+    setActiveDrawer("none");
+    showFeedback("已将画布标注任务添加到对话输入框", 2600);
   };
 
   const handleDirectSend = async () => {

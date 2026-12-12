@@ -28,6 +28,11 @@ import { wakeSessionPoll } from "./sessionEquality";
 import { useSubagents } from "./useSubagents";
 import { IconButton, SplitHandle, StageIsland, Topbar } from "./ui";
 import { latestTurnChanges } from "./transcript";
+import {
+  buildCanvasTaskMessage,
+  mergeCanvasTasks,
+  type CanvasTaskPayload,
+} from "./designSystemDoc";
 import { formatDesignTitleFromPath } from "./prototypeSandbox";
 import {
   openDesignCanvas,
@@ -337,14 +342,23 @@ export default function App() {
   }, []);
   const canStageDesignTask = !session?.archived;
   const stageDesignTaskCb = useCallback(
-    (taskText: string) => {
-      const trimmed = taskText.trim();
-      if (!trimmed) return;
+    (task: string | CanvasTaskPayload) => {
       const key = session ? JSON.stringify([hostId, session.id]) : "new-task";
       const current = drafts.get(key);
-      drafts.update(key, {
-        text: [current.text.trim(), trimmed].filter(Boolean).join("\n\n"),
-      });
+      if (typeof task === "string") {
+        const trimmed = task.trim();
+        if (!trimmed) return;
+        drafts.update(key, {
+          text: [current.text.trim(), trimmed].filter(Boolean).join("\n\n"),
+        });
+      } else {
+        if (task.annotations.length === 0 && task.tokenOverrides.length === 0) {
+          return;
+        }
+        drafts.update(key, {
+          canvasTask: mergeCanvasTasks(current.canvasTask, task),
+        });
+      }
       if (
         workbench.workspace.expanded &&
         !workbench.workspace.conversationActive
@@ -376,13 +390,19 @@ export default function App() {
   );
   const canSendDesignTask =
     connected && (agent?.available ?? false) && (!session || !session.archived);
-  const sendDesignTaskCb = useCallback(async (taskText: string) => {
-    const trimmed = taskText.trim();
-    if (!trimmed) return false;
-    const submitFn = directSubmitRef.current;
-    if (!submitFn) return false;
-    return submitFn(trimmed);
-  }, []);
+  const sendDesignTaskCb = useCallback(
+    async (task: string | CanvasTaskPayload) => {
+      const wireText =
+        typeof task === "string"
+          ? task.trim()
+          : buildCanvasTaskMessage("", task);
+      if (!wireText) return false;
+      const submitFn = directSubmitRef.current;
+      if (!submitFn) return false;
+      return submitFn(wireText);
+    },
+    [],
+  );
   const sendDesignTask = canSendDesignTask ? sendDesignTaskCb : undefined;
   const addToMainChat =
     session && !session.archived

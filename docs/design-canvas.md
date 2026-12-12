@@ -72,11 +72,20 @@ All design artifacts live as ordinary, Git-friendly text files inside the projec
 ### 3.2 File-Backed Single-File Prototypes (`*.html`, `*.htm`)
 
 - Inline file references in assistant messages (`` `path/to/proto.html` `` or Markdown links) render with the `</>` (`Code2`) icon when `openCanvasFile` is wired.
-- **Left-click** opens or focuses the corresponding `kind: "canvas"` tab directly in the right-hand workspace (zero-chrome rendering, tab title extracted from `<title>` or formatted filename).
-- **Right-click** context menu offers: **Open in Design Canvas**, **View Source (Files)**, **Open in VS Code** (local host), **Save As...**, **Copy Path**, **Copy File Content**.
+- **Inline thumbnail preview strip (`CanvasFilePreviewStrip`)**: When an assistant reply mentions local `.html` or `*.canvas.json` project paths, Continue lazily reads up to 4 unique referenced files (bounded by `MAX_INLINE_PROTOTYPE_BYTES` / `MAX_CANVAS_MANIFEST_BYTES`, skipping missing/binary/oversized files silently) and renders compact scaled-down sandboxed thumbnail cards directly beneath the message. All visible card labels render via CSS `attr(data-label)` so `AnnotationUI` light-DOM `textContent` offsets stay unchanged.
+- **Multi-option opener for `.html` files**:
+  - **Left-click** on an `.html` inline chip or Markdown link opens a compact anchored chooser menu right below the chip with **Open in Canvas (使用画布打开)**, **Open in Browser (在浏览器中打开)** (local host via Tauri `open_path`), and **Open Source (打开源码)**, plus VS Code / Save As / Copy actions.
+  - **Thumbnail cards** expose matching quick buttons (`画布`, `浏览器` on local host, `源码`), and both `WorkspaceFiles` and the active `DesignCanvasPane` topbar also expose **Open in Browser** for local file-backed `.html` documents.
+  - **`*.canvas.json` manifests** keep direct one-click opening into the right-hand Design Canvas (with **Open Source** on right-click and on the thumbnail card).
 - Inside a single `.html` file, an author or Agent may declare multiple artboards using `<section data-artboard="Option A" data-width="480" data-height="420">` (or `data-artboard-title`). When 2+ `data-artboard` markers are present, the canvas automatically switches into multi-artboard mode while preserving shared `<style>` and `<script>` blocks.
+- Note on HTML compatibility: any self-contained HTML file (inline CSS/JS, data/blob images) renders in Design Canvas; HTML files relying on external relative scripts/stylesheets, `fetch()` API calls, CDN fonts/scripts, or navigation cannot load external resources under the offline `connect-src 'none'` / `script-src 'unsafe-inline'` sandbox CSP, which is why **Open in Browser** is offered alongside **Open in Canvas**.
 
-### 3.3 Multi-Artboard Canvas Manifest (`*.canvas.json`)
+### 3.3 Collapsible Canvas Task Chips (`CanvasTaskSummary`)
+
+- Spatial annotations and token diffs staged from `DesignCanvasPane` into the main conversation Composer (or sent directly) are stored as a structured `CanvasTaskPayload` in `DraftStore` and serialized on the wire via `buildCanvasTaskMessage()` (human-readable Markdown specification for the Agent + bounded `<!-- continue-canvas-task:v1 {...} -->` trailer).
+- Both the Composer and persisted `UserMessage` bubbles collapse the verbose Markdown block into a compact chip (`N 条画布标注 · M 项调参`) with an expandable `AnnotationPopover` matching Continue's text annotation (`AnnotationSummary`) and forwarded quote (`ForwardedQuoteSummary`) UX. Legacy plain-text canvas task prompts without the trailer are also parsed and collapsed automatically, while **Copy Message** preserves the full original prompt verbatim.
+
+### 3.4 Multi-Artboard Canvas Manifest (`*.canvas.json`)
 
 ```json
 {
@@ -120,7 +129,7 @@ Field rules:
 - `tokens` (optional): Shared CSS custom properties injected directly onto `document.documentElement.style` in every artboard and editable live in the Token Studio.
 - `artboards` (1 to 16 entries): Each artboard supplies either `src` (project-relative `.html` resolved relative to the manifest directory; `..` escaping project root and URI schemes are rejected) or inline `html`, plus optional `x`, `y`, `width` (clamped `240..2400`), `height` (clamped `160..2400`), and `theme` (`"dark" | "light" | "inherit"`).
 
-### 3.4 `DESIGN.md` Integration
+### 3.5 `DESIGN.md` Integration
 
 `DESIGN.md` is treated as the authoritative design-system contract for a repository:
 

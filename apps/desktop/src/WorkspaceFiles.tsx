@@ -317,7 +317,7 @@ export function WorkspaceFiles({
             isCanvasOpenableFile(file) && (
               <IconButton
                 size="sm"
-                label="在设计画布中打开"
+                label="使用画布打开"
                 title="在设计画布中打开交互预览"
                 disabled={!active}
                 onClick={() => openInDesignCanvas(file)}

@@ -1,4 +1,5 @@
 import { createContext } from "react";
+import type { CanvasTaskPayload } from "./designSystemDoc";
 import type { PathReference } from "./sessionPathResolver";
 import type { SourceData } from "./sourceLoader";
 
@@ -26,15 +27,16 @@ export interface MessageActions {
     focusArtboardId?: string;
   }) => void;
   /** Stage a design decision or task draft into the main conversation composer (never auto-sends). */
-  stageDesignTask?: (text: string) => void;
+  stageDesignTask?: (task: string | CanvasTaskPayload) => void;
   /** Absolute paths belong to this host and can leave the app locally. */
   localHost?: boolean;
   /** Absolute project root, used to resolve local editor and file-manager calls. */
   projectRoot?: string;
-  /** Bounded project-file read shared by save-as and content copy. */
+  /** Bounded project-file read shared by save-as, content copy, and inline canvas thumbnails. */
   readProjectFile?: (
     path: string,
     valid?: () => boolean,
+    maxBytes?: number,
   ) => Promise<SourceData>;
   /** Display-only read of an absolute path rendered as a message image. */
   loadExternalImage?: (
