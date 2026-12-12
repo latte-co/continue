@@ -162,8 +162,8 @@ export function unifiedComposerCommands(
       ? [
           {
             name: "side",
-            display_name: "侧边聊天",
-            description: "在右侧引用主聊上下文继续提问",
+            display_name: "任务分支",
+            description: "在右侧基于主任务上下文开启任务分支",
             argument_hint: "[问题]",
             kind: "command" as const,
             ui_action: "side" as const,
@@ -282,15 +282,15 @@ export function recognizedComposerCommands(
     map.set("side", {
       name: "side",
       icon: "side",
-      title: "侧边聊天",
-      description: "在右侧引用主聊上下文继续提问",
+      title: "任务分支",
+      description: "在右侧基于主任务上下文开启任务分支",
       argumentHint: "[问题]",
     });
     map.set("btw", {
       name: "btw",
       icon: "side",
-      title: "侧边聊天",
-      description: "在右侧引用主聊上下文继续提问",
+      title: "任务分支",
+      description: "在右侧基于主任务上下文开启任务分支",
       argumentHint: "[问题]",
     });
   }

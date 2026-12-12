@@ -84,6 +84,12 @@ export function Sidebar({
   statusCenter?: React.ReactNode;
 }) {
   const visible = state.sidebarOpen;
+  const navRef = useRef<HTMLDivElement>(null);
+  const [navScrolled, setNavScrolled] = useState(false);
+  const syncNavScroll = () => {
+    const scrolled = (navRef.current?.scrollTop ?? 0) > 0;
+    setNavScrolled((prev) => (prev === scrolled ? prev : scrolled));
+  };
   const loadingScope = JSON.stringify([
     state.hostId,
     state.sessionId,
@@ -103,6 +109,8 @@ export function Sidebar({
     if (!visible) {
       setSessionContext(null);
       setContext(null);
+    } else {
+      syncNavScroll();
     }
   }, [visible]);
   const [expandedProjects, setExpandedProjects] =
@@ -605,13 +613,13 @@ export function Sidebar({
       activity.kind === "unknown"
         ? statusNames.unknown
         : activity.kind === "running" && activity.reason === "sideChat"
-          ? `${statusNames[s.status]} · 侧边聊天执行中`
+          ? `${statusNames[s.status]} · 任务分支执行中`
           : activity.kind === "background"
             ? `${statusNames[s.status]} · 后台任务执行中`
             : activity.kind === "waiting" && activity.reason !== "main"
               ? `${statusNames[s.status]} · ${
                   activity.reason === "sideChat"
-                    ? "侧边聊天等待确认"
+                    ? "任务分支等待确认"
                     : "后台任务已暂停"
                 }`
               : statusNames[s.status];
@@ -681,7 +689,7 @@ export function Sidebar({
               <StatusSignal
                 status="running"
                 title={
-                  activity.reason === "sideChat" ? "侧边聊天执行中" : undefined
+                  activity.reason === "sideChat" ? "任务分支执行中" : undefined
                 }
               />
             ) : activity.kind === "background" ? (
@@ -691,7 +699,7 @@ export function Sidebar({
                 status="waiting"
                 title={
                   activity.reason === "sideChat"
-                    ? "侧边聊天等待确认"
+                    ? "任务分支等待确认"
                     : activity.reason === "tasks"
                       ? "后台任务已暂停"
                       : undefined
@@ -776,7 +784,7 @@ export function Sidebar({
               mainActive
                 ? "请先停止任务，再归档"
                 : sideActive
-                  ? "侧边聊天仍在执行，请等待完成或停止后再归档"
+                  ? "任务分支仍在执行，请等待完成或停止后再归档"
                   : s.archived
                     ? "取消归档"
                     : "归档"
@@ -834,7 +842,12 @@ export function Sidebar({
         <Boxes size={16} />
         技能
       </button>
-      <div className="sidebar-navigation">
+      <div
+        className="sidebar-navigation"
+        ref={navRef}
+        data-scrolled={navScrolled ? "true" : undefined}
+        onScroll={syncNavScroll}
+      >
         {state.pinned.length > 0 && (
           <section className="pinned-section" aria-label="置顶会话">
             <div className="section-heading">
@@ -856,6 +869,7 @@ export function Sidebar({
           {sectionToggle("projects", "项目")}
           <IconButton
             size="sm"
+            className="section-heading-action"
             label="添加项目"
             title="添加项目"
             onClick={(event) => {

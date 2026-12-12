@@ -73,7 +73,7 @@ it.each([0, 1])(
       />,
     );
     const send = screen.getByRole<HTMLButtonElement>("button", {
-      name: "发送侧边聊天消息",
+      name: "发送任务分支消息",
     });
     await waitFor(() => expect(send.disabled).toBe(false));
     fireEvent.click(send);
@@ -137,7 +137,7 @@ it("sends side-chat annotations through its own durable request and retains main
     />,
   );
   const button = screen.getByRole<HTMLButtonElement>("button", {
-    name: "发送侧边聊天消息",
+    name: "发送任务分支消息",
   });
   await waitFor(() => expect(button.disabled).toBe(false));
   fireEvent.click(button);
@@ -324,7 +324,7 @@ it("opens without sending, reconciles an ambiguous admission and keeps main inpu
   };
   const view = render(<ChatTab {...props} />);
   const send = screen.getByRole("button", {
-    name: "发送侧边聊天消息",
+    name: "发送任务分支消息",
   }) as HTMLButtonElement;
   await waitFor(() => expect(send.disabled).toBe(false));
   expect(received).toBe("");
@@ -333,12 +333,12 @@ it("opens without sending, reconciles an ambiguous admission and keeps main inpu
     "agent_permissions",
   ]);
   expect(document.activeElement).toBe(
-    screen.getByRole("textbox", { name: "侧边聊天输入" }),
+    screen.getByRole("textbox", { name: "任务分支输入" }),
   );
   fireEvent.click(screen.getByRole("button", { name: "移除文本片段 2" }));
   fireEvent.click(screen.getByRole("button", { name: "选择侧边聊天模型" }));
   fireEvent.click(
-    await screen.findByRole("combobox", { name: "侧边聊天权限" }),
+    await screen.findByRole("combobox", { name: "任务分支权限" }),
   );
   fireEvent.click(await screen.findByRole("option", { name: /完全访问权限/ }));
   await waitFor(() => expect(send.disabled).toBe(false));
@@ -403,7 +403,7 @@ it.each(["admission_unknown", "request_failed"])(
     );
     const send = () =>
       screen.getByRole<HTMLButtonElement>("button", {
-        name: "发送侧边聊天消息",
+        name: "发送任务分支消息",
       });
     await waitFor(() => expect(send().disabled).toBe(false));
     fireEvent.click(send());
@@ -447,7 +447,7 @@ it("stops only the side turn and never reads a hidden tab", async () => {
   const view = render(<SideChat {...props} />);
   expect(request).not.toHaveBeenCalled();
   view.rerender(<SideChat {...props} active />);
-  fireEvent.click(await screen.findByRole("button", { name: "停止侧边聊天" }));
+  fireEvent.click(await screen.findByRole("button", { name: "停止任务分支" }));
   await waitFor(() =>
     expect(request).toHaveBeenCalledWith("ssh", {
       method: "cancel",
@@ -510,7 +510,7 @@ it("inherits parent permission mode on new draft side chats while keeping legacy
   );
   await waitFor(() =>
     expect(
-      screen.getByRole("combobox", { name: "侧边聊天权限" }).textContent,
+      screen.getByRole("combobox", { name: "任务分支权限" }).textContent,
     ).toContain("完全访问权限"),
   );
   draftView.unmount();
@@ -533,11 +533,11 @@ it("inherits parent permission mode on new draft side chats while keeping legacy
     />,
   );
   const inheritSend = screen.getByRole<HTMLButtonElement>("button", {
-    name: "发送侧边聊天消息",
+    name: "发送任务分支消息",
   });
   await waitFor(() => expect(inheritSend.disabled).toBe(false));
   expect(
-    screen.getByRole("combobox", { name: "侧边聊天权限" }).textContent,
+    screen.getByRole("combobox", { name: "任务分支权限" }).textContent,
   ).toContain("跟随 Agent");
   fireEvent.click(inheritSend);
   await waitFor(() =>
@@ -567,10 +567,10 @@ it("inherits parent permission mode on new draft side chats while keeping legacy
   // read-only on restore even when the parent session has write permissions.
   const view = render(<SideChat {...props} />);
   const send = () =>
-    screen.getByRole<HTMLButtonElement>("button", { name: "发送侧边聊天消息" });
+    screen.getByRole<HTMLButtonElement>("button", { name: "发送任务分支消息" });
   await waitFor(() => expect(send().disabled).toBe(false));
   expect(
-    screen.getByRole("combobox", { name: "侧边聊天权限" }).textContent,
+    screen.getByRole("combobox", { name: "任务分支权限" }).textContent,
   ).toContain("只读");
   fireEvent.click(screen.getByRole("button", { name: "选择侧边聊天模型" }));
   fireEvent.click(screen.getByRole("button", { name: "选择侧边聊天思考强度" }));
@@ -578,11 +578,11 @@ it("inherits parent permission mode on new draft side chats while keeping legacy
   view.rerender(<SideChat {...props} />);
   await waitFor(() => expect(send().disabled).toBe(false));
   expect(
-    screen.getByRole<HTMLTextAreaElement>("textbox", { name: "侧边聊天输入" })
+    screen.getByRole<HTMLTextAreaElement>("textbox", { name: "任务分支输入" })
       .value,
   ).toBe("keep this draft");
   expect(
-    screen.getByRole("combobox", { name: "侧边聊天权限" }).textContent,
+    screen.getByRole("combobox", { name: "任务分支权限" }).textContent,
   ).toContain("只读");
   fireEvent.click(send());
   await waitFor(() =>
@@ -685,7 +685,7 @@ it("closes an unsent draft locally and waits for the first send before closing t
   drafts.update(sideDraftKey("local", parent.id, child.id), { text: "first" });
   render(<ChatTab {...props} />);
   const send = screen.getByRole("button", {
-    name: "发送侧边聊天消息",
+    name: "发送任务分支消息",
   }) as HTMLButtonElement;
   await waitFor(() => expect(send.disabled).toBe(false));
   fireEvent.click(send);
@@ -839,11 +839,11 @@ it("falls back to legacy read-only permission on older SSH Servers that do not a
     />,
   );
   const send = screen.getByRole<HTMLButtonElement>("button", {
-    name: "发送侧边聊天消息",
+    name: "发送任务分支消息",
   });
   await waitFor(() => expect(send.disabled).toBe(false));
   expect(
-    screen.getByRole("combobox", { name: "侧边聊天权限" }).textContent,
+    screen.getByRole("combobox", { name: "任务分支权限" }).textContent,
   ).toContain("只读");
   fireEvent.click(send);
   await waitFor(() =>
@@ -904,7 +904,7 @@ it("keeps ordinary completed writable side chats banner-free until undo conflict
       expect.objectContaining({ method: "poll" }),
     ),
   );
-  expect(screen.queryByText(/侧边聊天后台写入待确认/)).toBeNull();
+  expect(screen.queryByText(/任务分支后台写入待确认/)).toBeNull();
 
   // When main-turn undo hits an unconfirmed side-write interval, the confirmation bar appears on demand.
   requestSideWriteConfirmation("local", child.id);
@@ -920,7 +920,7 @@ it("keeps ordinary completed writable side chats banner-free until undo conflict
     }),
   );
   await waitFor(() =>
-    expect(screen.queryByText(/侧边聊天后台写入待确认/)).toBeNull(),
+    expect(screen.queryByText(/任务分支后台写入待确认/)).toBeNull(),
   );
 });
 
@@ -1594,7 +1594,7 @@ it("shows both Add annotation and Add to main conversation when selecting side-c
 
     selectNode();
     expect(screen.getByRole("menuitem", { name: "添加注释" })).toBeTruthy();
-    fireEvent.click(screen.getByRole("menuitem", { name: "添加到主对话" }));
+    fireEvent.click(screen.getByRole("menuitem", { name: "添加到主任务" }));
     expect(addToMainChat).toHaveBeenCalledWith(reply);
 
     selectNode();
@@ -1803,7 +1803,7 @@ it("keeps leading slash skill before quoted context and trailing file references
     />,
   );
   const input = screen.getByRole<HTMLTextAreaElement>("textbox", {
-    name: "侧边聊天输入",
+    name: "任务分支输入",
   });
   fireEvent.change(input, {
     target: {
@@ -1814,7 +1814,7 @@ it("keeps leading slash skill before quoted context and trailing file references
   });
   fireEvent.click(await screen.findByRole("option", { name: /README\.md/ }));
   const send = screen.getByRole<HTMLButtonElement>("button", {
-    name: "发送侧边聊天消息",
+    name: "发送任务分支消息",
   });
   await waitFor(() => expect(send.disabled).toBe(false));
   fireEvent.click(send);
@@ -2205,11 +2205,11 @@ it("persists draft custom title before first send and keeps external renames syn
   );
 
   const input = screen.getByRole<HTMLTextAreaElement>("textbox", {
-    name: "侧边聊天输入",
+    name: "任务分支输入",
   });
   fireEvent.change(input, { target: { value: "第一轮问题" } });
   const send = screen.getByRole<HTMLButtonElement>("button", {
-    name: "发送侧边聊天消息",
+    name: "发送任务分支消息",
   });
   await waitFor(() => expect(send.disabled).toBe(false));
   fireEvent.click(send);
@@ -2342,12 +2342,12 @@ it("retries draft custom rename when initial open_side_chat or rename_session fa
   );
 
   const input = screen.getByRole<HTMLTextAreaElement>("textbox", {
-    name: "侧边聊天输入",
+    name: "任务分支输入",
   });
   fireEvent.change(input, { target: { value: "重试首轮消息" } });
   const send = () =>
     screen.getByRole<HTMLButtonElement>("button", {
-      name: "发送侧边聊天消息",
+      name: "发送任务分支消息",
     });
 
   // Attempt 1: `open_side_chat` fails; `poll` reconciles missingSession back to draft while keeping custom title.
@@ -2590,7 +2590,7 @@ it("does not steal focus from the main conversation when switching back to a ses
     </div>,
   );
   const mainInput = screen.getByRole("textbox", { name: "主对话输入" });
-  const sideInput = screen.getByRole("textbox", { name: "侧边聊天输入" });
+  const sideInput = screen.getByRole("textbox", { name: "任务分支输入" });
   expect(document.activeElement).toBe(sideInput);
 
   // User switches away (`active: false`), focuses Main Chat, and switches back (`active: true`):

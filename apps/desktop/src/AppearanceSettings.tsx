@@ -5,6 +5,7 @@ import { Check, Copy, RotateCcw, Upload } from "lucide-react";
 import { useAppearance } from "./AppearanceProvider";
 import {
   defaultTheme,
+  findPresetName,
   isColor,
   MAX_THEME_BYTES,
   minimumThemeContrast,
@@ -106,14 +107,25 @@ export function AppearanceSettings({
   const fileInput = useRef<HTMLInputElement>(null);
   const theme = settings[kind];
   const preset =
-    Object.entries(presets[kind]).find(
-      ([, p]) =>
-        p.accent === theme.accent &&
-        p.background === theme.background &&
-        p.foreground === theme.foreground,
-    )?.[0] ?? "custom";
+    theme.preset &&
+    Object.prototype.hasOwnProperty.call(presets[kind], theme.preset)
+      ? theme.preset
+      : (findPresetName(kind, theme) ?? "custom");
   const patch = (value: Partial<ThemeConfig>) =>
     update({ ...settings, [kind]: { ...theme, ...value } });
+  const patchColor = (
+    key: "accent" | "background" | "foreground",
+    value: string,
+  ) => {
+    const next = { ...theme, [key]: value };
+    const matched = findPresetName(kind, next);
+    if (matched) {
+      update({ ...settings, [kind]: { ...next, preset: matched } });
+      return;
+    }
+    const { preset: _dropped, ...custom } = next;
+    update({ ...settings, [kind]: custom });
+  };
 
   function importJson(text: string) {
     try {
@@ -266,7 +278,7 @@ export function AppearanceSettings({
               { value: "custom", label: "自定义" },
             ]}
             onChange={(v) => {
-              if (presets[kind][v]) patch(presets[kind][v]);
+              if (presets[kind][v]) patch({ preset: v, ...presets[kind][v] });
             }}
           />
         </SettingRow>
@@ -282,7 +294,7 @@ export function AppearanceSettings({
             <ColorControl
               label={label}
               value={theme[key]}
-              onChange={(v) => patch({ [key]: v })}
+              onChange={(v) => patchColor(key, v)}
             />
           </SettingRow>
         ))}

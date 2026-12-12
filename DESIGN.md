@@ -31,6 +31,10 @@ import {
   Topbar,
   Subbar,
   SplitHandle,
+  WorkspaceSideRail,
+  PaneEmpty,
+  useWorkspaceRail,
+  WORKSPACE_SPLIT_MIN_WIDTH,
   // 2. Page, Section & Toolbar Layout
   PageContainer,
   PageHeader,
@@ -51,6 +55,7 @@ import {
   Checkbox,
   Slider,
   ColorField,
+  ChoiceIndicator,
   ChoiceGroup,
   // 5. Surfaces, Grouped Lists & Disclosures
   Card,
@@ -87,10 +92,11 @@ import {
 | Module | Primitives | Responsibility & When to Use |
 | --- | --- | --- |
 | `ui/Stage.tsx` | `StageIsland`, `Topbar`, `Subbar`, `SplitHandle` | Right-hand `12px` single stage island (`6px` inset, `overflow: clip; isolation: isolate`), `38px` island topbars (`44px - 6px` aligned with window drag bar), `38px` secondary toolbars, and `1px` orthogonal pane splits. |
+| `ui/WorkspaceRail.tsx` | `WorkspaceSideRail`, `PaneEmpty`, `useWorkspaceRail`, `WORKSPACE_SPLIT_MIN_WIDTH` | Responsive workspace right-hand rail (`236px` docked at `>= 560px`, `min(268px, 84%)` slide-over drawer over scrim at `< 560px` with `Escape` and item-selection dismissal) plus centered `PaneEmpty` zero-data/status wrapper shared across Changes, Subagents, Side Chat, Files, and HTML Preview panes. |
 | `ui/Layout.tsx` | `PageContainer`, `PageHeader`, `Section`, `SectionHeader`, `FilterBar` | Centered page rhythm (`680px` standard / `960px` wide), page title + description + primary CTA, grouped section headers (`icon + title + host + count`), and height-locked horizontal search/filter bars (provides `ControlSizeContext` `"md"`). |
 | `ui/Button.tsx` | `Button`, `IconButton` | All action triggers (`primary`, `elevated`, `subtle`, `ghost`, `danger` across `lg:36`, `md:32`, `sm:28`, `xs:24`), with `busy` spinner, `leading`/`trailing` icons, `active` elevation, and `fullWidth` support. |
 | `ui/Select.tsx` | `Select` | Application-owned dark/light-aware combobox (`size="lg" \| "md" \| "sm"`, `variant="well" \| "ghost"`, `leading` icon, `searchable`, `menuTitle`, `align="start" \| "end"`, full keyboard + IME safety). Re-exported by `src/Select.tsx`. |
-| `ui/Form.tsx` | `Field`, `TextInput`, `InputGroup`, `TextArea`, `SearchInput`, `Switch`, `Checkbox`, `Slider`, `ColorField`, `ChoiceGroup` | Size-locked inputs (`lg:36`, `md:32`, `sm:28`), input + trailing button groups, monospace ENV/code textareas, clearable search inputs, accessible `role="switch"` toggles, optical `Checkbox`, tabular range sliders, `#RRGGBB` color fields, and `role="radiogroup"` choice pills/cards. |
+| `ui/Form.tsx` | `Field`, `TextInput`, `InputGroup`, `TextArea`, `SearchInput`, `Switch`, `Checkbox`, `Slider`, `ColorField`, `ChoiceIndicator`, `ChoiceGroup` | Size-locked inputs (`lg:36`, `md:32`, `sm:28`), input + trailing button groups, monospace ENV/code textareas, clearable search inputs, accessible `role="switch"` toggles, symmetric `16px` checkmark `Checkbox` / `ChoiceIndicator` (circle or rounded square), tabular range sliders, `#RRGGBB` color fields, and `role="radiogroup"` choice pills (`layout="inline"`) or unified hairline-divided matte option lists (`layout="stack"`). |
 | `ui/Surface.tsx` | `Card`, `CardHeader`, `CardFooter`, `CardList`, `Disclosure`, `Well`, `FloatingPill` | `10px` optical cards, dirty-state save footers, `1px` hairline-divided grouped record lists (`CardList`), `<details>` accordions (`Disclosure`), recessed `8px` slots (`Well`), and `28px` elevated floating pills (`FloatingPill`). |
 | `ui/ListRow.tsx` | `ItemRow`, `SettingRow`, `NavRow` | Compact `48–54px` structured record rows (`ItemRow` for Agents, Archived Chats, SSH hosts, Providers), two-column preference rows (`SettingRow`, provides `ControlSizeContext` `"md"`), and matte borderless 2-axis sidebar/nav rows (`NavRow`). |
 | `ui/Segmented.tsx` | `Segmented` | Mode switchers (`Unified / Split`, `源码 / 预览`) with `10px` recessed track and `8px` elevated active thumb (`default:28px` or `md:32px`). |
@@ -199,10 +205,18 @@ the subpixel:
       flat borderless neutral fill (`background: var(--color-selected)`,
       `border-color: transparent`, `color: var(--color-text)`, `box-shadow: none`,
       never brand-blue icon tint) whenever toggled on or holding an open popover/menu.
-      Across workspace `Subbar`s (`子智能体` `List`, `文件` `Folders`, `变更` `PanelRight`,
-      `浏览器` `MoreHorizontal`), transient actions (`刷新`) precede stateful view toggles
-      (`源码/预览`, `自动换行`, `并排差异`) and the right-rail/menu toggle anchors in the
-      far-right `8px` slot directly aligned beneath the workspace header's `PanelRight`.
+      Across workspace `Subbar`s (`min-height: 38px`, `padding: 0 8px 0 12px`,
+      `size="sm"` controls with `15px` icons: `子智能体` and `任务分支` list rails
+      use `List`; `变更` and `文件` tree rails use `ListTree`; `浏览器` overflow
+      uses `MoreHorizontal`), actions follow the canonical left-to-right order
+      `[Refresh / Primary] → [View toggles (源码/预览, 自动换行, 并排差异)] → [More …] → [Right-rail toggle]`,
+      anchoring the right-rail/menu toggle in the far-right `8px` slot directly
+      aligned beneath the workspace header's global `PanelRight`. Below
+      `WORKSPACE_SPLIT_MIN_WIDTH` (`560px`), every `WorkspaceSideRail` transitions
+      from a `236px` docked rail (`--workspace-bg`, `1px` `--color-border-subtle`
+      left border) to a `min(268px, 84%)` elevated slide-over drawer over a
+      `.ui-workspace-drawer-scrim` backdrop that auto-closes on `Escape`, scrim
+      click, or item selection.
     - `danger` & `intent="danger"`: Calibrated crimson keycap (`--color-danger-surface`,
       `--color-danger-border`, `--color-danger-text`) for destructive confirmations
       (`确认移除`, `确认删除`, `卸载`). Row-level delete icons use `variant="ghost"
@@ -230,11 +244,12 @@ the subpixel:
 ### Typography & Strict Two-Family Specification
 
 - **5-Step Type Scale**: `11px` (`--text-xs` micro metadata/badges) · `12px`
-  (`--text-sm` labels/toolbars/code/descriptions) · `13px` (`--text-md` default UI,
-  lists, tool rows, composer editor) · `14px` (`--text-lg` UI primary actions &
-  user bubbles) / `14.5px` (`--text-body` Markdown prose & tables, `line-height: 1.7`) ·
+  (`--text-sm` sidebar section labels/toolbars/code/descriptions) · `13px` (`--text-md`
+  default UI, lists, tool rows) / `13.5px` (unified sidebar navigation actions, project
+  rows, session rows, and footer) · `14px` (`--text-lg` / `--text-body` unified across
+  Markdown prose, SideChat, user bubbles, and composer editor, `line-height: 1.65`) ·
   `18px` (`--text-heading` page titles; `15px` `--text-subheading` for modal/pane
-  headers; `20px` `--text-page-title` for welcome hero; `18.5px / 16.5px / 15.5px / 14.5px`
+  headers; `20px` `--text-page-title` for welcome hero; `17px / 15.5px / 14.5px / 14px`
   for Markdown `h1`–`h4+` headings).
 - **Strict Two-Family Font Norm (`fonts.css` + `tokens.css` + `appearance.ts`)**:
   To prevent visual fragmentation across dense Chinese + English engineering screens,
@@ -245,18 +260,19 @@ the subpixel:
   1. **Unified Primary Sans-Serif (`--font-ui`, inherited by `--font-content` via default `contentFont: "inherit"`)**:
      - Stack: `-apple-system, BlinkMacSystemFont, "SF Pro Text", "Inter Variable", "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei UI", sans-serif` (`--weight-ui: 500`, `--weight-content: 400`, `--weight-content-emphasis: 600`).
      - Covers **95% of the interface**: sidebar navigation, topbars, welcome screen,
-       assistant/SideChat Markdown headings & prose (`14.5px`, `line-height: 1.7`,
+       assistant/SideChat Markdown headings & prose (`14px`, `line-height: 1.65`,
        with `strong` rendered at `600` in high-contrast `--color-text-strong`),
        GFM data tables, composer controls, `ModelPicker` (`claude-opus[1m]`,
        fixed-width `auto / high`), `AgentPicker` / `.agent-badge` (`Claude Code`), host labels
        (`Devbox`), status `<Badge>`s, turn elapsed summaries (`用时 53秒`), phase step
        counts (`· 71 步`), timestamps (`今天 16:43`), and usage readouts.
-     - **"Dim the Ink, Keep the Weight" (`减色不减骨`)**: Navigation rows (`14px` top
-       actions, `13.5px` section headers and project rows, `13px` session rows) hold
-       full-bodied `500` strokes paired with `1.75–1.85px` icons, expressing hierarchy
-       via ink luminosity (`88%` primary ink vs `--color-text-secondary`) rather than
-       frail `400` hairlines, with polarity-aware smoothing (`antialiased` in dark mode;
-       `auto` in light mode).
+     - **"Dim the Ink, Keep the Weight" (`减色不减骨`)**: Sidebar section labels
+       (`12px`, `--color-text-muted`) recede quietly above unified `13.5px`
+       interactive navigation rows (top actions, project rows, session rows, footer),
+       holding full-bodied `500` strokes paired with `1.75–1.85px` icons, expressing
+       hierarchy via ink luminosity (`88%` primary ink vs `--color-text-secondary`)
+       rather than frail `400` hairlines, with polarity-aware smoothing (`antialiased`
+       in dark mode; `auto` in light mode).
      - **Tabular Numerals Without Font Switching**: Align counts, timestamps, durations,
        slider values, and table metrics via `font-variant-numeric: tabular-nums` on
        `--font-ui` — **never** switch UI labels or Chinese text to `--font-code` merely
@@ -283,20 +299,24 @@ the subpixel:
      spans (`--color-ansi-0`..`--color-ansi-15`) while stripping non-SGR CSI/OSC/control
      bytes (`0x1B`) so CLI tools never leak missing-glyph tofu boxes.
 - **Markdown GFM Table & Inline Code Readability (`.markdown-table-wrap` + `MessageContent.tsx`)**:
-  - **Semantic Inline Code vs. Interactive File Pills**: Static Markdown inline
-    `<code>` spans use restrained neutral graphite capsules (`--color-code-inline-bg`,
-    `--color-code-inline-fg`, `--color-code-inline-border` — `#202228` / `#E6EAF2`
-    in default dark and `#F2F4F7` / `#1F242D` in default light) so code-dense
-    technical replies stay calm without blue saturation, whereas interactive
-    workspace file pills (`.inline-ref-button`, `.inline-ref-link`) pair
-    `--color-brand-text` with a subtle `--color-brand-soft` tint for immediate
-    clickability recognition.
-  - **Framed `10px` Horizontal-Hairline Scroll Container**: Wrap Markdown `<table>`
+  - **Semantic Inline Code vs. Borderless Interactive References**: Static Markdown
+    inline `<code>` spans across all built-in presets use restrained neutral
+    foreground ink (`--color-code-inline-fg`, calibrated to each theme's neutral
+    ink instead of vivid accent saturation) over `--color-code-inline-bg`, while
+    clickable workspace file references and links (`.inline-ref-button`,
+    `.inline-code-ref .inline-ref-link`, `.markdown a`, `.markdown-file-link`)
+    render borderless with no resting pill box, preserve `1em` font-size parity
+    (avoiding nested `em` shrinkage inside `<code>` or prose), and use a softened
+    muted-accent link tint
+    (`color-mix(in srgb, var(--color-brand-text) 58%, var(--color-text-secondary))`),
+    revealing `--color-hover` and an underline on hover/focus.
+  - **Framed `10px` Grid-Hairline Scroll Container**: Wrap Markdown `<table>`
     inside `.markdown-table-wrap` (`border-radius: var(--radius-card); border: 1px solid
     var(--color-border); overflow-x: auto`) while preserving native `display: table;
     width: 100%` layout, top-aligned cells (`vertical-align: top`), clean horizontal
-    row hairlines without noisy vertical column grid lines, distinct `12px` `thead`
-    fill, and subtle even-row / hover tracking.
+    row and vertical column hairlines (`th + th, td + td`), distinct `12px` `thead`
+    fill, restrained neutral cell inline code, and a uniform `--table-bg` body row
+    surface (no alternating zebra striping) with subtle hover tracking.
   - **Adaptive CJK Column Floors**: Compute content-aware `minWidth` floors per
     `<th>`/`<td>` (`6.5rem–14.5rem` for CJK/prose columns while leaving tiny `#` /
     status columns unconstrained) so CJK category columns never collapse into
@@ -364,6 +384,31 @@ To keep every page visually calm, dense, and cohesive:
    Tuck secondary setup guides (`准备远程设备`), diagnostics (`服务与实例诊断`), and
    manual overrides (`手动输入路径`, `操作参数`) inside `<Disclosure>` rather than
    permanently expanding multi-paragraph instructions inline.
+5. **Compact Dock Cards & Unified Hairline Choice Lists (`ApprovalCard`, `QuestionCard`, `ChoiceGroup`, `ChoiceIndicator`)**:
+   - Pending approvals and interactive questions pinned above the composer share a
+     compact `10px 12px` card rhythm, a `14px` header icon (`gap: 6px`), a `1px`
+     `--color-border-subtle` hairline footer (`margin-top: 10px; padding-top: 8px`),
+     and `size="sm"` (`28px`) decision buttons (`拒绝 / 允许一次`, `跳过 / 提交回答`).
+   - Stacked option lists (`ChoiceGroup layout="stack"`, `QuestionCard` options)
+     group all choices inside **one** `--color-well` + `--shadow-well` container
+     (`border-radius: var(--radius-control); overflow: hidden`) separated by `1px`
+     `--color-border-subtle` hairlines (`7px 10px` row padding, flat
+     `--color-row-selected` checked fill) rather than separate per-option bordered
+     boxes. Custom `其他` entries stay single-line when unselected and reveal an
+     inline nested, auto-focused `<TextArea>` inside the checked row.
+   - Single-select and multi-select indicators share `ChoiceIndicator` (`16px × 16px`
+     flex-centered container: `transparent` + `inset 0 0 0 1px var(--color-border-strong)`
+     at rest, brightening to `--color-text-muted` on row hover, and solid
+     `--color-action` with a centered `11px` `<Check strokeWidth={2.75} />` when
+     selected — circular `--radius-pill` for radio/single-select, rounded square
+     `--radius-badge` for checkbox/multi-select, never subpixel CSS inset dots).
+6. **Resting-Clean Inline Annotations**:
+   Annotated assistant prose uses a restrained primary-tinted underline highlight
+   at rest and aligns every marker onto a single right-hand vertical rail (in the
+   outer right gutter when space permits, otherwise flush-right) using a compact
+   `--radius-badge` hairline pill. Opening a marker reveals a header-banded
+   detail card with recessed quote surface; creating an annotation opens an
+   editor popover with an inline quote preview above the focus-ringed input well.
 
 ---
 
@@ -401,13 +446,15 @@ To keep every page visually calm, dense, and cohesive:
         `Ayu` (`#FCFCFC` / `#5C6166` / `#FF9940`), `Solarized` (`#FDF6E3` /
         `#586E75` / `#268BD2`), `Everforest` (`#FDF6E3` / `#5C6A72` / `#8DA101`),
         and `Gruvbox` (`#FBF1C7` / `#3C3836` / `#B57614`).
-    - **Legacy Default & Preset Migration**: `readAppearance()` (`migrated-v3`)
-      performs source-versioned migration (`v0` -> `v1` -> `v2` -> `v3`), upgrading
-      untouched legacy `Continue`/`Latte` defaults and earlier drifted third-party
-      preset triples in `localStorage` to their aligned official palettes while
-      preserving user-customized palettes, imported historical JSON files, explicit
-      `400` UI font weights saved on `main`, contrast, translucency, and font
-      preferences.
+    - **Preset Tracking & Legacy Migration**: `ThemeConfig` stores an optional
+      `preset?: string` identifier whenever a user selects an official preset
+      (cleared automatically when customizing accent/background/foreground).
+      `readAppearance()` resolves tracked presets directly from the latest
+      `PRESET_PALETTES` on load — eliminating future `migrated-vN` storage keys
+      when official presets evolve — while keeping source-versioned legacy
+      migration (`v0` -> `v1` -> `v2` -> `v3`) and preserving user-customized
+      palettes, imported historical JSON files, explicit `400` UI font weights
+      saved on `main`, contrast, translucency, and font preferences.
   - **5-Step High-Clarity Luminosity Ladder**: Preserves crisp figure-ground
     readability across all seven surface planes (`canvas`, `sidebar`, `surface`,
     `card`, `elevated`, `input`, `composer`) without dimming navigation or tool
@@ -792,24 +839,34 @@ var(--color-border)`) `.activity-well` containers:
     - **GFM Tables & Code Blocks**: Live bordered Markdown tables (`th` in
       `--color-well`) and fenced `.composer-md-codeblock` blocks displaying their
       `data-language` label in the top-left header strip.
-    - **Inline `@` Reference Chips (`.composer-inline-reference`)**: Atomic
-      file/directory/image chips interleaved seamlessly with prose and Markdown
-      blocks.
+    - **Inline `@` Reference Chips (`.composer-inline-reference`)**: Borderless
+      editorial atomic tokens matching `.composer-command-pill` (`--radius-badge`,
+      transparent resting background, `--color-hover` on hover, inset selection
+      ring, and direct keyboard `Backspace`/`Delete` removal without an inline
+      `×` button). Task mentions
+      (`.composer-inline-reference--session`) render as ice-blue `14px` `@title`
+      without leading icons or host badges (showing host/project provenance in
+      the `@` picker row and the `350ms` hover card); file and directory mentions
+      render as soft-teal `13px` monospace labels with `Folder`/`FileText` icons
+      and no `引用` prefix.
 - **Sent User Message Lightweight Markdown (`UserMessage` + `UserMessageMarkdown`)**:
-  - Plain-text prompts render directly inside `.user-message` without extra DOM wrappers; prompts containing `@` inline file/directory references, Markdown links, bare `http(s)` URLs, inline/fenced code, emphasis, lists, blockquotes, or GFM tables render via `.user-message-markdown` while preserving single-newline (`\n`) soft breaks and exact raw-text copy via `CopyButton`.
-  - Inline `@` file and directory references persist their character `offset` inside the reference manifest and render in-place inside `.user-message` via `.composer-inline-reference.user-inline-reference` (matching Composer's inline reference chip, with click-to-open and right-click file actions when available), while uploaded/pasted external attachments continue rendering in `.user-message-attachments`.
+  - Plain-text prompts render directly inside `.user-message` without extra DOM wrappers; prompts containing `@` inline file/directory/task references, Markdown links, bare `http(s)` URLs, inline/fenced code, emphasis, lists, blockquotes, or GFM tables render via `.user-message-markdown` while preserving single-newline (`\n`) soft breaks and exact raw-text copy via `CopyButton`.
+  - Inline `@` file, directory, and task references persist their character `offset` inside the reference manifest and render in-place inside `.user-message` via `.composer-inline-reference.user-inline-reference` (matching Composer's borderless editorial inline reference tokens, with click-to-open, `350ms` task provenance hover card, and right-click file actions when available), while uploaded/pasted external attachments continue rendering in `.user-message-attachments`.
   - Web links (`[label](https://...)` and bare `https://...` autolinks, including URLs adjacent to Chinese fullwidth punctuation) render as interactive `<WebLink className="user-message-link">` pills (`Globe` icon + single-line `text-overflow: ellipsis` `.user-message-link-label` matching `.composer-link-pill` + full URL tooltip and right-click `LinkMenu`).
-  - Cross-conversation forwarded quotes (Main Chat -> Side Chat and Side Chat -> Main Chat) collapse out of `.user-message` into an annotation-style `<ForwardedQuoteSummary>` chip (`来自主对话` / `来自侧边对话`, or `· N 条` for multiple snippets) inside `.user-message-chips` right above the user bubble, opening the anchored `AnnotationPopover` on click while preserving full raw-text copy via `CopyButton`.
+  - Cross-conversation forwarded quotes (Main Task -> Side Chat and Side Chat -> Main Task) collapse out of `.user-message` into an annotation-style `<ForwardedQuoteSummary>` chip (`来自主任务` / `来自任务分支`, or `· N 条` for multiple snippets) inside `.user-message-chips` right above the user bubble, opening the anchored `AnnotationPopover` on click while preserving full raw-text copy via `CopyButton`.
 - **Ultra-Compact `28px` `@` Reference & `/` Command Menus (`.composer-menu`)**:
   - **High-Density Chrome-Free List**: `10px` elevated popover (`padding: 4px`,
     `gap: 1px`, zero horizontal row dividers, zero redundant top title bar or
     bottom keybinding footer). Every `.composer-menu-option` is locked to a single
     `28px` row (`padding: 0 8px`, `border-radius: 6px`):
-    - `@` menu: `14px` file/folder icon + primary filename/dirname + muted
-      relative parent directory (`small`), with a subtle right chevron on folders
-      and an inline `28px` `.composer-menu-search` input at the top.
-    - `/` menu: `14px` command/skill icon + bare command/skill `name` (without
-      leading `/`) + muted single-line description (`small`).
+    - `@` menu: icon-free task rows (`任务` group: task title + muted host/project
+      meta) above file rows (`文件` group: `14px` file/folder icon + primary
+      filename/dirname + muted relative parent directory `small`), with a subtle
+      right chevron on folders and an inline `28px` `.composer-menu-search` input
+      at the top.
+    - `/` menu: `14px` command/skill icon (`CornerDownRight` for `/side` /
+      `/btw`) + bare command/skill `name` (without leading `/`) + muted
+      single-line description (`small`).
   - **Keyboard Navigation Contract**:
     - `ArrowUp` / `ArrowDown`: Roving highlight across `.composer-menu-option`s.
     - `Tab`: On a directory (`@dir`), drills into `@dir/` to browse its children
@@ -824,16 +881,18 @@ var(--color-border)`) `.activity-well` containers:
     fixed-width `94px` `Reasoning effort` trigger (`SlidersHorizontal` +
     `auto | low | medium | high | xhigh | max` + `ChevronDown`, preventing
     horizontal layout jitter across effort switches) -> `ComposerAction`.
-  - **Model Trigger & Fixed `268 × 244px` Anchored Popover (`ModelSelector`)**:
+  - **Model Trigger & Content-Sized `268px` Anchored Popover (`ModelSelector`)**:
     - Closed trigger displays only the clean model display name or bracketed
       `1M` context suffix (`claude-opus`, `claude-opus[1m]`), without Provider
       prefixes.
-    - Opening anchors a fixed `268 × 244px` popover `6px` directly above the
-      Model trigger with hidden list scrollbars (`scrollbar-width: none`):
+    - Opening anchors a `268px`-wide popover `6px` directly above the Model
+      trigger whose height adapts to the actual list length up to `8` visible
+      rows (scrollable with hidden list scrollbars `scrollbar-width: none` when
+      more than 8 models are present, and clamped to viewport bounds):
       in New Chat (`!session`), the top header (`🔌 <Provider> ⌄`) toggles an
-      in-place searchable list of compatible Providers without resizing the
-      outer box; once Turn 1 locks the session's `ProviderSelection`, the top
-      header settles into a static non-interactive `.select-menu-title`.
+      in-place searchable list of compatible Providers; once Turn 1 locks the
+      session's `ProviderSelection`, the top header settles into a static
+      non-interactive `.select-menu-title`.
     - Model rows preserve dual `label` + muted raw-ID alias display when
       different, reveal a side `.model-details-tooltip` (`支持的上下文：200K  1M` /
       `200K` / `未提供`), and pair with a bottom `上下文` `<Segmented>` (`200K` /

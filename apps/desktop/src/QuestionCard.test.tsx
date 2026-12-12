@@ -119,3 +119,29 @@ it("shows saved answers, skipped and expired states without live controls or HTM
   view.rerender(<QuestionCard request={request} resolved onAnswer={vi.fn()} />);
   expect(screen.getByText("问题已过期")).toBeTruthy();
 });
+
+it("renders compact progress, header badges, inline multi-select hints, and nests custom input inside the Other option row", () => {
+  const { container } = render(
+    <QuestionCard request={request} onAnswer={vi.fn()} />,
+  );
+  expect(container.querySelector(".question-progress")?.textContent).toBe(
+    "0/2",
+  );
+  expect(
+    Array.from(container.querySelectorAll(".question-header-tag")).map(
+      (node) => node.textContent,
+    ),
+  ).toEqual(["方式", "章节"]);
+  expect(container.querySelector(".question-selection-hint")?.textContent).toBe(
+    "多选",
+  );
+
+  fireEvent.click(screen.getByRole("radio", { name: /简短/ }));
+  expect(container.querySelector(".question-progress")?.textContent).toBe(
+    "1/2",
+  );
+
+  fireEvent.click(screen.getByRole("checkbox", { name: /其他/ }));
+  const input = screen.getByRole("textbox", { name: "章节的自填回答" });
+  expect(input.closest(".question-choice-other.is-checked")).toBeTruthy();
+});

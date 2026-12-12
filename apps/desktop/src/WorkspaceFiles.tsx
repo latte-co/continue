@@ -3,16 +3,28 @@ import { SourcePreview } from "./SourcePreview";
 import {
   FilePreviewError,
   FileTextView,
+  isHtmlFile,
   isMarkdownFile,
   isRichPreviewFile,
 } from "./FileTextView";
-import { useEffect, useState } from "react";
-import { Code2, Eye, Folders, RefreshCw, WrapText } from "lucide-react";
+import { useEffect, useId, useRef, useState } from "react";
+import { invoke } from "@tauri-apps/api/core";
+import {
+  Code2,
+  ExternalLink,
+  Eye,
+  Folders,
+  Globe2,
+  ListTree,
+  RefreshCw,
+  WrapText,
+} from "lucide-react";
 import type { FileEntry, Project } from "./protocol";
 import { request, message } from "./api";
 import { ChangesView } from "./ChangesView";
 import { WorkspaceFileTree } from "./WorkspaceFileTree";
 import { useFileTreeWidth } from "./useFileTreeWidth";
+import { useStatusIssues } from "./statusNotices";
 import {
   Badge,
   EmptyState,
@@ -20,6 +32,8 @@ import {
   SplitHandle,
   StateBlock,
   Subbar,
+  useWorkspaceRail,
+  WorkspaceSideRail,
 } from "./ui";
 import { readStorageItem } from "./storageMigration";
 
@@ -45,6 +59,7 @@ export function WorkspaceFiles({
   sessionId,
   markdownPreviewRequest,
   clearMarkdownPreviewRequest,
+  openHtmlPreview,
 }: {
   hostId: string;
   project: Project;
@@ -57,6 +72,10 @@ export function WorkspaceFiles({
   sessionId?: string;
   markdownPreviewRequest?: number;
   clearMarkdownPreviewRequest?: () => void;
+  openHtmlPreview?: (target: {
+    path: string;
+    source: "project" | "local";
+  }) => void;
 }) {
   const [closing, setClosing] = useState(false);
   const active = visible && !closing;
@@ -67,12 +86,20 @@ export function WorkspaceFiles({
     },
     () => setClosing(false),
   );
+  const rootRef = useRef<HTMLDivElement>(null);
+  const treeId = useId();
   const [content, setContent] = useState("");
   const [error, setError] = useState("");
+  const [actionError, setActionError] = useState("");
   const [truncated, setTruncated] = useState(false);
   const [revision, refresh] = useState(0);
   const [loading, setLoading] = useState(false);
-  const [treeOpen, setTreeOpen] = useState(true);
+  const treeRail = useWorkspaceRail(rootRef, {
+    defaultWideOpen: true,
+    defaultNarrowOpen: !file,
+    active: active && tab === "files",
+  });
+  const treeOpen = treeRail.open;
   const [wrap, setWrap] = useState(savedWrap);
   const fileScope = JSON.stringify([
     hostId,
@@ -81,6 +108,53 @@ export function WorkspaceFiles({
     reference?.path,
     file,
   ]);
+  const [htmlState, setHtmlState] = useState(() => ({
+    scope: fileScope,
+    enabled: false,
+  }));
+  const htmlPreview =
+    isHtmlFile(file) && htmlState.scope === fileScope && htmlState.enabled;
+  useEffect(() => {
+    setHtmlState((current) =>
+      current.scope === fileScope
+        ? current
+        : { scope: fileScope, enabled: false },
+    );
+  }, [fileScope]);
+  useStatusIssues([
+    {
+      id: `workspace-files-open:${hostId}:${project.id}`,
+      title: "打开 HTML 失败",
+      error: active ? actionError : "",
+      action: { label: "知道了", run: () => setActionError("") },
+    },
+  ]);
+  const resolveHtmlTarget = (
+    targetPath: string,
+  ): { path: string; source: "project" | "local" } | null => {
+    if (!targetPath || !isHtmlFile(targetPath)) return null;
+    if (!reference && !targetPath.startsWith("/")) {
+      return { path: targetPath, source: "project" };
+    }
+    const root = project.path.replace(/\/+$/, "");
+    if (root && targetPath.startsWith(`${root}/`)) {
+      return { path: targetPath.slice(root.length + 1), source: "project" };
+    }
+    if (hostId === "local" && targetPath.startsWith("/")) {
+      return { path: targetPath, source: "local" };
+    }
+    return null;
+  };
+  const openInSystemBrowser = (targetPath: string) => {
+    if (hostId !== "local") return;
+    const absolute = targetPath.startsWith("/")
+      ? targetPath
+      : `${project.path.replace(/\/+$/, "")}/${targetPath.replace(/^\/+/, "")}`;
+    setActionError("");
+    void invoke("open_path", { path: absolute }).catch((cause) =>
+      setActionError(message(cause)),
+    );
+  };
   const [markdownState, setMarkdownState] = useState(() => ({
     scope: fileScope,
     request: markdownPreviewRequest,
@@ -178,7 +252,11 @@ export function WorkspaceFiles({
     return <ChangesView hostId={hostId} project={project} active={active} />;
 
   return (
-    <div className="workspace-files">
+    <div
+      className="workspace-files"
+      ref={rootRef}
+      data-layout={treeRail.isNarrow ? "narrow" : "wide"}
+    >
       <Subbar className="workspace-file-header">
         <div
           className="workspace-file-path"
@@ -200,7 +278,7 @@ export function WorkspaceFiles({
                 }
                 onClick={() => {
                   navigate({ file: "", path: reference?.path ?? "" });
-                  setTreeOpen(true);
+                  treeRail.setOpen(true);
                 }}
               >
                 {reference?.name ?? project.name}
@@ -249,12 +327,51 @@ export function WorkspaceFiles({
               {markdown ? <Code2 size={15} /> : <Eye size={15} />}
             </IconButton>
           )}
+          {isHtmlFile(file) && (
+            <>
+              <IconButton
+                size="sm"
+                label={htmlPreview ? "查看源码" : "预览 HTML"}
+                active={htmlPreview}
+                aria-pressed={htmlPreview}
+                disabled={!active}
+                onClick={() =>
+                  setHtmlState({ scope: fileScope, enabled: !htmlPreview })
+                }
+              >
+                {htmlPreview ? <Code2 size={15} /> : <Eye size={15} />}
+              </IconButton>
+              {openHtmlPreview && resolveHtmlTarget(file) && (
+                <IconButton
+                  size="sm"
+                  label="在内置新标签页中打开"
+                  disabled={!active}
+                  onClick={() => {
+                    const target = resolveHtmlTarget(file);
+                    if (target) openHtmlPreview(target);
+                  }}
+                >
+                  <Globe2 size={15} />
+                </IconButton>
+              )}
+              {hostId === "local" && (
+                <IconButton
+                  size="sm"
+                  label="在系统浏览器中打开"
+                  disabled={!active}
+                  onClick={() => openInSystemBrowser(file)}
+                >
+                  <ExternalLink size={15} />
+                </IconButton>
+              )}
+            </>
+          )}
           <IconButton
             size="sm"
             label="自动换行"
             active={wrap}
             aria-pressed={wrap}
-            disabled={markdown || isRichPreviewFile(file)}
+            disabled={markdown || htmlPreview || isRichPreviewFile(file)}
             onClick={() => setWrap((value) => !value)}
           >
             <WrapText size={15} />
@@ -262,11 +379,14 @@ export function WorkspaceFiles({
           <IconButton
             size="sm"
             label={treeOpen ? "隐藏文件树" : "显示文件树"}
+            title={treeOpen ? "隐藏文件树" : "显示文件树"}
             active={treeOpen}
             aria-pressed={treeOpen}
-            onClick={() => setTreeOpen((value) => !value)}
+            aria-expanded={treeOpen}
+            aria-controls={treeId}
+            onClick={treeRail.toggle}
           >
-            <Folders size={15} />
+            <ListTree size={15} aria-hidden="true" />
           </IconButton>
         </div>
       </Subbar>
@@ -297,6 +417,7 @@ export function WorkspaceFiles({
               embedded
               wrap={wrap}
               markdown={markdown}
+              html={htmlPreview}
             />
           ) : loading ? (
             <StateBlock kind="loading">正在读取…</StateBlock>
@@ -311,6 +432,7 @@ export function WorkspaceFiles({
               content={content}
               wrap={wrap}
               markdown={markdown}
+              html={htmlPreview}
             />
           )}
         </div>
@@ -321,14 +443,18 @@ export function WorkspaceFiles({
           aria-valuemax={Math.round(treeWidth.maximum)}
           aria-valuenow={treeWidth.width}
           tabIndex={0}
-          hidden={!treeOpen}
+          hidden={!treeOpen || treeRail.isNarrow}
           onPointerDown={treeWidth.onPointerDown}
           onKeyDown={treeWidth.onKeyDown}
         />
-        <nav
+        <WorkspaceSideRail
+          as="nav"
+          id={treeId}
+          label="项目文件树"
           className="workspace-file-tree"
-          aria-label="项目文件树"
-          hidden={!treeOpen}
+          open={treeOpen}
+          narrow={treeRail.isNarrow}
+          onClose={() => treeRail.setOpen(false)}
           style={{ flexBasis: treeWidth.width }}
         >
           <WorkspaceFileTree
@@ -341,14 +467,34 @@ export function WorkspaceFiles({
             directoryPath={path}
             active={active && treeOpen}
             revision={revision}
-            openFile={(nextFile) =>
+            openFile={(nextFile) => {
+              treeRail.closeNarrow();
+              if (nextFile === file && isHtmlFile(nextFile)) {
+                setHtmlState({ scope: fileScope, enabled: false });
+              }
               navigate({
                 file: nextFile,
                 path: nextFile.split("/").slice(0, -1).join("/"),
-              })
+              });
+            }}
+            canOpenHtmlPreview={
+              openHtmlPreview
+                ? (nextFile) => Boolean(resolveHtmlTarget(nextFile))
+                : undefined
+            }
+            openHtmlPreview={
+              openHtmlPreview
+                ? (nextFile) => {
+                    const target = resolveHtmlTarget(nextFile);
+                    if (target) openHtmlPreview(target);
+                  }
+                : undefined
+            }
+            openExternalHtml={
+              hostId === "local" ? openInSystemBrowser : undefined
             }
           />
-        </nav>
+        </WorkspaceSideRail>
       </div>
     </div>
   );

@@ -329,13 +329,13 @@ button svg {
   gap: 10px;
   width: 100%;
   color: color-mix(in srgb, var(--color-text) 88%, var(--color-sidebar));
-  font-size: var(--text-lg);
+  font-size: 13.5px;
   font-weight: inherit;
   letter-spacing: -0.01em;
 }
 .new-task > svg {
-  width: 16.5px;
-  height: 16.5px;
+  width: 16px;
+  height: 16px;
   stroke-width: 1.8;
   color: currentColor;
   transition: color var(--duration-fast) ease;
@@ -366,14 +366,22 @@ button svg {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  height: 30px;
+  height: 28px;
   flex-shrink: 0;
   margin: 14px 0 3px;
-  color: var(--color-text-secondary);
+  border-radius: var(--radius-control);
+  color: var(--color-text-muted);
   font-family: var(--font-ui);
-  font-size: var(--text-lg);
+  font-size: var(--text-md);
   font-weight: inherit;
-  letter-spacing: -0.005em;
+  letter-spacing: 0;
+  transition:
+    background var(--duration-fast) ease,
+    color var(--duration-fast) ease;
+}
+.section-heading:hover {
+  background: var(--color-hover);
+  color: var(--color-text);
 }
 .section-toggle {
   min-height: 28px;
@@ -384,16 +392,39 @@ button svg {
   font-size: inherit;
   font-weight: inherit;
   letter-spacing: inherit;
-  border-radius: var(--radius-sm);
+  border-radius: inherit;
 }
-.section-toggle:hover {
+.section-heading .section-toggle:not(:disabled):hover {
+  background: transparent;
   color: var(--color-text);
 }
 .section-toggle svg {
-  width: 14px;
-  height: 14px;
+  width: 13px;
+  height: 13px;
   stroke-width: 1.85;
   flex-shrink: 0;
+}
+.section-heading .section-heading-action {
+  opacity: 0;
+  pointer-events: none;
+  transition:
+    opacity var(--duration-fast) ease,
+    background var(--duration-fast) ease,
+    border-color var(--duration-fast) ease,
+    color var(--duration-fast) ease,
+    box-shadow var(--duration-fast) ease,
+    transform 80ms ease;
+}
+.section-heading:hover .section-heading-action,
+.section-heading:has(:focus-visible) .section-heading-action {
+  opacity: 1;
+  pointer-events: auto;
+}
+@media (hover: none) {
+  .section-heading .section-heading-action {
+    opacity: 1;
+    pointer-events: auto;
+  }
 }
 .section-heading :is(.icon-button, .ui-icon-btn) svg {
   width: 15px;
@@ -410,11 +441,23 @@ button svg {
 .sidebar-navigation {
   flex: 1;
   min-height: 0;
+  margin-top: var(--space-2);
   padding-right: var(--space-2);
+  border-top: 1px solid transparent;
+  transition: border-color var(--duration-fast) ease;
   /* WebKit reserves a wider native gutter before overflow with `stable`.
      Always reserve the actual custom scrollbar so rows keep the same width. */
   overflow-y: scroll;
   overflow-x: hidden;
+}
+.sidebar-navigation[data-scrolled="true"] {
+  border-top-color: var(--line);
+}
+.sidebar-navigation > .section-heading:first-child,
+.sidebar-navigation
+  > .pinned-section:first-child
+  > .section-heading:first-child {
+  margin-top: 6px;
 }
 #sidebar-recent[hidden] {
   display: none;
@@ -609,7 +652,7 @@ button.recent-notice {
   border-radius: var(--radius-control);
   gap: 7px;
   color: var(--color-text-secondary);
-  font-size: var(--text-md);
+  font-size: 13.5px;
   font-weight: inherit;
 }
 /* 2-Axis alignment: child session titles start at 31px flush under project-name (7 + 16 + 8). */
@@ -792,7 +835,7 @@ button.recent-notice {
   width: 100%;
   padding: 8px 9px;
   color: var(--color-text-secondary);
-  font-size: var(--text-md);
+  font-size: 13.5px;
   border-radius: var(--radius-control);
 }
 .sidebar-footer > button > :last-child:not(:first-child) {
@@ -809,12 +852,30 @@ button.recent-notice {
 .resize-handle.sidebar-resize {
   background: transparent;
   width: 4px;
-  margin-block: var(--radius-island);
-}
-:root[data-translucent-sidebar="true"]
-  .resize-handle.sidebar-resize:not(:hover):not([data-resizing="true"]) {
-  background: var(--color-sidebar);
   margin-block: 0;
+}
+.resize-handle.sidebar-resize::before {
+  content: "";
+  position: absolute;
+  right: 0;
+  inset-block: var(--radius-island);
+  width: 1px;
+  background: transparent;
+  pointer-events: none;
+  transition: background var(--duration-fast) ease;
+}
+.resize-handle.sidebar-resize:hover,
+.resize-handle.sidebar-resize:focus-visible,
+.resize-handle.sidebar-resize[data-resizing="true"] {
+  background: transparent;
+}
+.resize-handle.sidebar-resize:hover::before,
+.resize-handle.sidebar-resize:focus-visible::before,
+.resize-handle.sidebar-resize[data-resizing="true"]::before {
+  background: var(--color-border-strong);
+}
+:root[data-translucent-sidebar="true"] .resize-handle.sidebar-resize {
+  background: var(--color-sidebar);
 }
 .resize-handle:after {
   content: "";
@@ -2461,8 +2522,8 @@ button.recent-notice {
   flex-shrink: 0;
 }
 .composer textarea {
-  font-family: var(--font-ui);
-  font-weight: var(--weight-ui);
+  font-family: var(--font-content);
+  font-weight: var(--weight-content);
   caret-color: var(--color-primary);
   resize: none;
   border: 0;
@@ -2474,7 +2535,7 @@ button.recent-notice {
   padding: 0;
   min-height: 1.5em;
   max-height: 200px;
-  font-size: var(--text-md);
+  font-size: var(--text-body);
   line-height: 1.5;
 }
 .composer-inline-input {
@@ -2484,9 +2545,9 @@ button.recent-notice {
   overflow-y: auto;
   outline: none;
   caret-color: var(--color-primary);
-  font-family: var(--font-ui);
-  font-size: var(--text-md);
-  font-weight: var(--weight-ui);
+  font-family: var(--font-content);
+  font-size: var(--text-body);
+  font-weight: var(--weight-content);
   line-height: 1.5;
   white-space: pre-wrap;
   overflow-wrap: anywhere;
@@ -2516,10 +2577,10 @@ button.recent-notice {
   color: var(--color-text);
 }
 .composer-rich-input h1 {
-  font-size: var(--text-heading);
+  font-size: 17px;
 }
 .composer-rich-input h2 {
-  font-size: 16px;
+  font-size: 15.5px;
 }
 .composer-rich-input h3 {
   font-size: 14.5px;
@@ -2527,7 +2588,7 @@ button.recent-notice {
 .composer-rich-input h4,
 .composer-rich-input h5,
 .composer-rich-input h6 {
-  font-size: var(--text-md);
+  font-size: var(--text-body);
 }
 .composer-rich-input ul,
 .composer-rich-input ol {
@@ -2588,14 +2649,14 @@ button.recent-notice {
   border-top: 1px solid var(--color-border-subtle);
 }
 .composer-rich-input :not(pre) > code {
-  padding: 1.5px 5.5px;
-  border-radius: var(--radius-badge);
-  background: var(--color-code-inline-bg, var(--color-hover));
+  padding: 1.5px 5px;
+  border-radius: 4px;
+  background: color-mix(in srgb, var(--color-text) 7.5%, transparent);
   color: var(--color-code-inline-fg, inherit);
-  box-shadow: inset 0 0 0 1px var(--color-code-inline-border, transparent);
+  box-shadow: none;
   font-family: var(--font-code);
   font-weight: var(--weight-code);
-  font-size: var(--text-sm);
+  font-size: 0.88em;
 }
 .composer-rich-input .composer-md-codeblock {
   position: relative;
@@ -2638,7 +2699,7 @@ button.recent-notice {
   border-spacing: 0;
   border: 1px solid var(--color-border-subtle);
   border-radius: var(--radius-control);
-  font-size: var(--text-sm);
+  font-size: var(--text-md);
   line-height: 1.45;
   font-variant-numeric: tabular-nums;
 }
@@ -2700,20 +2761,33 @@ button.recent-notice {
 }
 .composer-inline-reference {
   display: inline-flex;
-  align-items: center;
+  align-items: baseline;
   max-width: min(100%, 280px);
-  gap: var(--space-1);
-  margin: 0 2px;
-  padding: 1px var(--space-1) 1px var(--space-2);
-  border-radius: var(--radius-control);
-  background: color-mix(in srgb, var(--color-text) 5%, transparent);
-  box-shadow: inset 0 0 0 1px var(--color-border-subtle);
-  color: var(--color-text);
-  font-size: var(--text-xs);
-  line-height: 1.5;
+  gap: 4px;
+  margin: 0 1px;
+  padding: 1px 5px;
+  border-radius: var(--radius-badge);
+  background: transparent;
+  color: var(--color-code-number);
+  font-size: var(--text-md);
+  font-weight: 500;
+  line-height: 1.35;
   vertical-align: baseline;
   white-space: nowrap;
   user-select: none;
+  transition: background-color var(--duration-fast) ease;
+}
+@supports (color: color-mix(in oklab, black, white)) {
+  .composer-inline-reference {
+    color: color-mix(in oklab, var(--color-ansi-6) 76%, var(--color-text));
+  }
+}
+.composer-inline-reference:hover {
+  background: var(--color-hover);
+}
+.composer-inline-reference.is-selected {
+  background: var(--color-focus-background);
+  box-shadow: inset 0 0 0 1px var(--color-primary);
 }
 .composer-inline-reference small {
   color: var(--color-text-muted);
@@ -2722,6 +2796,16 @@ button.recent-notice {
 .composer-inline-reference svg,
 .composer-inline-reference button {
   flex: none;
+  align-self: center;
+}
+.composer-inline-reference > svg {
+  opacity: 0.9;
+}
+.composer-inline-reference-at {
+  flex: none;
+  opacity: 0.72;
+  margin-right: -2px;
+  font-weight: 500;
 }
 .composer-inline-reference-name {
   min-width: 0;
@@ -2732,8 +2816,18 @@ button.recent-notice {
 }
 .composer-inline-reference--session {
   max-width: min(100%, 340px);
+  color: var(--color-unread);
   font-family: var(--font-ui);
+  font-size: var(--text-body);
   cursor: pointer;
+}
+@supports (color: color-mix(in oklab, black, white)) {
+  .composer-inline-reference--session {
+    color: color-mix(in oklab, var(--color-unread) 78%, var(--color-text));
+  }
+}
+.composer-inline-reference--session.is-selected {
+  box-shadow: inset 0 0 0 1px var(--color-unread);
 }
 .composer-inline-reference--session:hover {
   background: var(--color-hover);
@@ -2741,15 +2835,7 @@ button.recent-notice {
 .composer-inline-reference--session .composer-inline-reference-name {
   font-family: var(--font-ui);
   letter-spacing: normal;
-  font-weight: var(--weight-ui);
-}
-.composer-inline-reference-host {
-  flex: none;
-  max-width: 96px;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  color: var(--color-text-muted);
-  font-family: var(--font-ui);
+  font-weight: 500;
 }
 .session-chip-hover-card {
   pointer-events: none;
@@ -2772,46 +2858,22 @@ button.recent-notice {
   overflow: hidden;
   text-overflow: ellipsis;
 }
-.composer-inline-reference button {
-  border: 0;
-  border-radius: var(--radius-sm);
-  padding: 0 3px;
-  background: transparent;
-  font-size: 16px;
-  line-height: 1;
-}
-.composer-inline-reference button:not(:disabled) {
-  color: var(--color-text-secondary);
-  cursor: pointer;
-}
-.composer-inline-reference button:not(:disabled):hover,
-.composer-inline-reference button:not(:disabled):focus-visible {
-  background: var(--color-focus-background);
-  color: var(--color-text);
-  outline: none;
-}
 .user-inline-reference {
-  padding: 1px var(--space-2);
-  vertical-align: -1px;
   user-select: text;
 }
 button.user-inline-reference {
-  gap: var(--space-1);
-  border-radius: var(--radius-control);
-  background: color-mix(in srgb, var(--color-text) 5%, transparent);
+  gap: 4px;
+  border-radius: var(--radius-badge);
+  background: transparent;
   font-family: var(--font-ui);
-  font-size: var(--text-xs);
-  line-height: 1.5;
+  font-size: var(--text-md);
+  font-weight: 500;
+  line-height: 1.35;
   cursor: pointer;
 }
 .composer-inline-reference--session.user-inline-reference {
-  gap: 5px;
-  margin: 0 5px 0 2px;
-  padding: 2px 8px;
-  border-radius: 6px;
-  background: color-mix(in srgb, var(--color-text) 7%, transparent);
-  font-size: var(--text-sm);
-  line-height: 1.45;
+  font-size: var(--text-body);
+  line-height: 1.35;
   vertical-align: baseline;
 }
 .user-message-markdown
@@ -2819,15 +2881,8 @@ button.user-inline-reference {
   > .composer-inline-reference--session.user-inline-reference:first-child {
   margin-left: 0;
 }
-.composer-inline-reference--session.user-inline-reference > svg {
-  color: var(--color-text-muted);
-}
-button.composer-inline-reference--session.user-inline-reference:hover > svg {
-  color: currentColor;
-}
 button.user-inline-reference:hover {
   background: var(--color-hover);
-  color: var(--accent);
 }
 button.user-inline-reference:focus-visible {
   outline: none;
@@ -2846,10 +2901,10 @@ button.user-inline-reference:focus-visible {
   user-select: none;
   white-space: pre-wrap;
   overflow-wrap: anywhere;
-  font-family: var(--font-ui);
-  font-weight: var(--weight-ui);
-  font-size: var(--text-md);
-  line-height: var(--leading-ui);
+  font-family: var(--font-content);
+  font-weight: var(--weight-content);
+  font-size: var(--text-body);
+  line-height: 1.5;
 }
 .composer-prediction-hint {
   flex: none;
@@ -3078,7 +3133,7 @@ button.user-inline-reference:focus-visible {
     box-shadow var(--duration-fast) ease,
     transform 90ms ease;
 }
-.send:focus-visible:not(.stop) {
+.send:focus-visible {
   box-shadow:
     0 0 0 2px var(--color-composer),
     0 0 0 3px var(--color-focus-ring);
@@ -3098,7 +3153,6 @@ button.user-inline-reference:focus-visible {
 .send.stop {
   background: var(--color-stop);
   color: var(--color-on-stop);
-  box-shadow: var(--shadow-well);
 }
 .send.stop:not(:disabled):hover {
   background: var(--color-stop-hover);
@@ -3142,13 +3196,13 @@ button.user-inline-reference:focus-visible {
   width: fit-content;
   white-space: pre-wrap;
   color: var(--color-text);
-  font-size: var(--text-lg);
+  font-size: var(--text-body);
   line-height: 1.65;
 }
 .user-message.user-message-markdown {
   font-family: var(--font-ui);
   font-weight: var(--weight-ui);
-  font-size: var(--text-lg);
+  font-size: var(--text-body);
   line-height: 1.65;
   white-space: normal;
   min-width: 0;
@@ -3229,8 +3283,9 @@ button.user-inline-reference:focus-visible {
   overflow-wrap: anywhere;
 }
 .user-message-markdown .markdown-table-wrap {
+  --table-bg: var(--color-card);
   margin: var(--space-2) 0;
-  background: var(--color-card);
+  background: var(--table-bg);
 }
 .user-message-markdown > :first-child {
   margin-top: 0;
@@ -3379,11 +3434,44 @@ button.user-inline-reference:focus-visible {
   display: flex;
   justify-content: space-between;
   align-items: center;
-  padding: 6px 12px;
+  gap: var(--space-2);
+  padding: 5px 8px 5px 12px;
   border-bottom: 1px solid var(--color-border-subtle);
   color: var(--color-text-muted);
   font-family: var(--font-ui);
   font-size: var(--text-xs);
+}
+.code-block-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  flex-shrink: 0;
+}
+.code-block-actions .copy-action,
+.diagram-heading-actions .copy-action {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+.code-block-action,
+.code-block-heading .copy-action button {
+  width: 26px;
+  height: 26px;
+  min-width: 26px;
+  min-height: 26px;
+  padding: 0;
+  justify-content: center;
+  border-radius: 6px;
+  color: var(--color-text-muted);
+}
+.code-block-action:hover:not(:disabled),
+.code-block-heading .copy-action button:hover:not(:disabled) {
+  background: var(--color-hover);
+  color: var(--color-text);
+}
+.code-block-action[data-active="true"] {
+  background: var(--color-selected);
+  color: var(--color-text);
 }
 .code-block pre {
   margin: 0;
@@ -3753,13 +3841,13 @@ button.user-inline-reference:focus-visible {
   line-height: 1.45;
 }
 .markdown h1 {
-  font-size: 18.5px;
+  font-size: 17px;
 }
 .markdown h2 {
-  font-size: 16.5px;
+  font-size: 15.5px;
 }
 .markdown h3 {
-  font-size: 15.5px;
+  font-size: 14.5px;
 }
 .markdown h4,
 .markdown h5,
@@ -3814,12 +3902,16 @@ button.user-inline-reference:focus-visible {
 .markdown code {
   font-family: var(--font-code);
   font-weight: var(--weight-code);
-  font-size: 0.9em;
-  background: var(--color-code-inline-bg, var(--color-hover));
+  font-size: 0.88em;
+  background: color-mix(in srgb, var(--color-text) 7.5%, transparent);
   color: var(--color-code-inline-fg, inherit);
-  box-shadow: inset 0 0 0 1px var(--color-code-inline-border, transparent);
-  padding: 1.5px 5.5px;
-  border-radius: var(--radius-badge);
+  box-shadow: none;
+  padding: 1.5px 5px;
+  border-radius: 4px;
+}
+:root[data-theme="light"] .markdown :not(pre) > code:not(.inline-code-ref),
+:root[data-theme="light"] .composer-rich-input :not(pre) > code {
+  background: color-mix(in srgb, var(--color-text) 6%, transparent);
 }
 .markdown pre code {
   font-size: 13px;
@@ -3830,10 +3922,26 @@ button.user-inline-reference:focus-visible {
   box-shadow: none;
   padding: 0;
 }
-.markdown a {
-  color: var(--accent);
+.code-block--wrap pre code,
+.markdown .code-block--wrap pre code {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
 }
-/* Local-path markdown links: same accent as web links, but as a button. */
+.markdown a {
+  color: color-mix(
+    in srgb,
+    var(--color-brand-text, var(--accent)) 58%,
+    var(--color-text-secondary)
+  );
+  text-decoration: none;
+}
+.markdown a:hover,
+.markdown a:focus-visible {
+  color: var(--color-brand-text, var(--accent));
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+/* Local-path markdown links: same softened ink as web links, rendered as a borderless button. */
 .markdown .markdown-file-link {
   background: none;
   border: none;
@@ -3841,12 +3949,19 @@ button.user-inline-reference:focus-visible {
   margin: 0;
   font: inherit;
   text-align: inherit;
-  color: var(--accent);
+  color: color-mix(
+    in srgb,
+    var(--color-brand-text, var(--accent)) 58%,
+    var(--color-text-secondary)
+  );
+  text-decoration: none;
   cursor: pointer;
 }
 .markdown .markdown-file-link:hover,
 .markdown .markdown-file-link:focus-visible {
+  color: var(--color-brand-text, var(--accent));
   text-decoration: underline;
+  text-underline-offset: 2px;
 }
 /* Inert targets (anchors, unknown schemes) must not look clickable. */
 .markdown .markdown-link-inert {
@@ -3855,6 +3970,7 @@ button.user-inline-reference:focus-visible {
 .markdown .inline-code-ref {
   display: inline-flex;
   align-items: baseline;
+  font-size: inherit;
   background: none;
   color: inherit;
   box-shadow: none;
@@ -3866,63 +3982,64 @@ button.user-inline-reference:focus-visible {
   gap: 4px;
   font: inherit;
   border: none;
-  padding: 1.5px 5.5px;
+  padding: 1px 4px;
   margin: 0;
   border-radius: var(--radius-badge);
   font-family: var(--font-code);
   font-weight: var(--weight-code);
-  font-size: 0.9em;
-  background: color-mix(
+  font-size: 0.93em;
+  background: transparent;
+  box-shadow: none;
+  color: color-mix(
     in srgb,
-    var(--color-brand-soft) 50%,
-    var(--color-code-inline-bg, var(--color-hover))
+    var(--color-brand-text, var(--accent)) 58%,
+    var(--color-text-secondary)
   );
-  box-shadow: inset 0 0 0 1px
-    color-mix(
-      in srgb,
-      var(--color-primary) 26%,
-      var(--color-code-inline-border, transparent)
-    );
-  color: var(--color-brand-text, var(--accent));
+  text-decoration: none;
   cursor: pointer;
   text-align: left;
   overflow-wrap: anywhere;
 }
 .inline-ref-button > svg {
   flex: none;
-  color: var(--color-primary);
+  color: currentColor;
+  opacity: 0.78;
 }
 .inline-ref-button:is(:hover, :focus-visible) {
-  background: var(--color-brand-soft);
+  background: var(--color-hover);
   color: var(--color-brand-text, var(--accent));
   text-decoration: underline;
+  text-underline-offset: 2px;
 }
 .inline-code-ref .inline-ref-link {
   display: inline-flex;
   align-items: center;
   gap: 4px;
-  background: color-mix(
+  background: transparent;
+  box-shadow: none;
+  color: color-mix(
     in srgb,
-    var(--color-brand-soft) 50%,
-    var(--color-code-inline-bg, var(--color-hover))
+    var(--color-brand-text, var(--accent)) 58%,
+    var(--color-text-secondary)
   );
-  box-shadow: inset 0 0 0 1px
-    color-mix(
-      in srgb,
-      var(--color-primary) 26%,
-      var(--color-code-inline-border, transparent)
-    );
-  color: var(--color-brand-text, var(--accent));
-  padding: 1.5px 5.5px;
+  text-decoration: none;
+  padding: 1px 4px;
   border-radius: var(--radius-badge);
   font-family: var(--font-code);
   font-weight: var(--weight-code);
-  font-size: 0.9em;
+  font-size: 0.93em;
   overflow-wrap: anywhere;
 }
 .inline-code-ref .inline-ref-link > svg {
   flex: none;
-  color: var(--color-primary);
+  color: currentColor;
+  opacity: 0.78;
+}
+.inline-code-ref .inline-ref-link:is(:hover, :focus-visible) {
+  background: var(--color-hover);
+  color: var(--color-brand-text, var(--accent));
+  text-decoration: underline;
+  text-underline-offset: 2px;
 }
 .inline-ref-tooltip {
   position: fixed;
@@ -3954,12 +4071,13 @@ button.user-inline-reference:focus-visible {
   height: auto;
 }
 .markdown-table-wrap {
+  --table-bg: color-mix(in srgb, var(--color-card) 52%, var(--color-canvas));
   position: relative;
   margin: 14px 0 18px;
   max-width: 100%;
   border-radius: var(--radius-card);
   border: 1px solid var(--color-border);
-  background: color-mix(in srgb, var(--color-card) 52%, var(--color-canvas));
+  background: var(--table-bg);
   overflow: hidden;
 }
 .markdown-table-scroller {
@@ -3978,11 +4096,11 @@ button.user-inline-reference:focus-visible {
 }
 .markdown-table-wrap[data-scroll-left]::before {
   left: 0;
-  background: linear-gradient(to right, var(--color-canvas), transparent);
+  background: linear-gradient(to right, var(--table-bg), transparent);
 }
 .markdown-table-wrap[data-scroll-right]::after {
   right: 0;
-  background: linear-gradient(to left, var(--color-canvas), transparent);
+  background: linear-gradient(to left, var(--table-bg), transparent);
 }
 .markdown table {
   width: 100%;
@@ -4023,11 +4141,12 @@ button.user-inline-reference:focus-visible {
   background: color-mix(in srgb, var(--color-well) 85%, var(--color-surface));
   border-bottom: 1px solid var(--color-border);
 }
+.markdown th + th,
+.markdown td + td {
+  border-left: 1px solid var(--color-border-subtle);
+}
 .markdown tbody tr + tr td {
   border-top: 1px solid var(--color-border-subtle);
-}
-.markdown tbody tr:nth-child(even) td {
-  background: color-mix(in srgb, var(--color-well) 28%, transparent);
 }
 .markdown tbody tr:hover td {
   background: color-mix(in srgb, var(--color-hover) 55%, transparent);
@@ -4035,16 +4154,24 @@ button.user-inline-reference:focus-visible {
 .markdown-cell-block + .markdown-cell-block {
   margin-top: 6px;
 }
-.markdown td > code,
+.markdown td > code:not(.inline-code-ref),
 .markdown td .markdown-cell-block > code:not(.inline-code-ref) {
   font-size: 12px;
-  padding: 1px 5.5px;
-  border-radius: var(--radius-badge);
-  background: var(--color-code-inline-bg, var(--color-input));
+  padding: 1px 5px;
+  border-radius: 4px;
+  background: color-mix(in srgb, var(--color-text) 7.5%, transparent);
   color: var(--color-code-inline-fg, inherit);
   box-shadow: none;
-  border: 1px solid var(--color-code-inline-border, var(--color-border-subtle));
+  border: none;
   overflow-wrap: break-word;
+}
+:root[data-theme="light"] .markdown td > code:not(.inline-code-ref),
+:root[data-theme="light"]
+  .markdown
+  td
+  .markdown-cell-block
+  > code:not(.inline-code-ref) {
+  background: color-mix(in srgb, var(--color-text) 6%, transparent);
 }
 .markdown td .inline-code-ref {
   vertical-align: baseline;
@@ -4054,12 +4181,16 @@ button.user-inline-reference:focus-visible {
 .markdown td .inline-code-ref .inline-ref-link {
   font-size: 12px;
   line-height: 1.45;
-  padding: 1px 5.5px;
+  padding: 1px 4px;
   border-radius: var(--radius-badge);
-  background: var(--color-code-inline-bg, var(--color-input));
+  background: transparent;
   box-shadow: none;
-  border: 1px solid var(--color-code-inline-border, var(--color-border-subtle));
+  border: none;
   overflow-wrap: break-word;
+}
+.markdown td .inline-ref-button:is(:hover, :focus-visible),
+.markdown td .inline-code-ref .inline-ref-link:is(:hover, :focus-visible) {
+  background: var(--color-hover);
 }
 .markdown blockquote {
   border-left: 2px solid
@@ -4540,7 +4671,7 @@ button.user-inline-reference:focus-visible {
     inset 0 0 0 1px
       color-mix(in srgb, var(--color-primary) 34%, var(--color-border)),
     inset 0 1px 0 rgba(255, 255, 255, 0.035);
-  padding: 14px 16px;
+  padding: 10px 12px;
   margin: 14px 0;
 }
 [data-theme="light"] .approval-card {
@@ -4576,7 +4707,7 @@ button.user-inline-reference:focus-visible {
   flex: 0 0 auto;
   display: flex;
   align-items: center;
-  gap: 8px;
+  gap: 6px;
   color: var(--color-text-secondary);
   font-size: var(--text-xs);
 }
@@ -4605,9 +4736,11 @@ button.user-inline-reference:focus-visible {
   margin: 4px 0 0;
   font: 12px/1.6 var(--font-code);
 }
-.approval-card:has(.approval-parameters[open]),
-.approval-card.question-card {
+.approval-card:has(.approval-parameters[open]) {
   max-height: min(54dvh, 440px);
+}
+.approval-card.question-card {
+  max-height: min(60dvh, 480px);
 }
 .approval-dock[data-multi="true"]
   .approval-card:not(:has(.approval-parameters[open])) {
@@ -4636,8 +4769,10 @@ button.user-inline-reference:focus-visible {
   display: flex;
   align-items: center;
   flex-wrap: wrap;
-  gap: 12px;
-  margin-top: 12px;
+  gap: 8px 12px;
+  margin-top: 10px;
+  padding-top: 8px;
+  border-top: 1px solid var(--color-border-subtle);
 }
 .approval-actions {
   flex: 0 0 auto;
@@ -4978,10 +5113,21 @@ button.user-inline-reference:focus-visible {
   position: sticky;
   left: 0;
   z-index: 1;
-  background: var(--color-sidebar);
+  background: var(--workspace-bg);
 }
-.workspace-tab.conversation-tab.active {
-  background: var(--color-selected);
+.workspace-tab.conversation-tab:hover {
+  background:
+    linear-gradient(var(--color-hover), var(--color-hover)), var(--workspace-bg);
+}
+.workspace-tab.conversation-tab.active,
+.workspace-tab.conversation-tab.active:hover {
+  background:
+    linear-gradient(var(--color-row-selected), var(--color-row-selected)),
+    var(--workspace-bg);
+}
+[data-theme="light"] .workspace-tab.conversation-tab.active,
+[data-theme="light"] .workspace-tab.conversation-tab.active:hover {
+  background: var(--color-canvas);
 }
 .workspace-tab.conversation-tab > [role="tab"] {
   padding-right: 10px;
@@ -5037,7 +5183,6 @@ button.user-inline-reference:focus-visible {
   flex-shrink: 0;
   height: var(--subbar-height);
   gap: var(--space-2);
-  padding: 0 var(--space-2) 0 var(--space-3);
   border-bottom: 1px solid var(--color-border-subtle);
   color: var(--color-text-secondary);
   font-size: var(--text-sm);
@@ -5085,6 +5230,7 @@ button.user-inline-reference:focus-visible {
   gap: var(--space-1);
 }
 .workspace-files-body {
+  position: relative;
   display: flex;
   flex-direction: row;
   flex: 1;
@@ -5107,6 +5253,22 @@ button.user-inline-reference:focus-visible {
   overflow-wrap: anywhere;
   overscroll-behavior: contain;
 }
+.workspace-html-preview {
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  background: #ffffff;
+}
+.workspace-html-frame {
+  flex: 1;
+  width: 100%;
+  height: 100%;
+  min-height: 0;
+  border: 0;
+  background: #ffffff;
+}
 .workspace-reference-content {
   display: flex;
   flex-direction: column;
@@ -5121,7 +5283,8 @@ button.user-inline-reference:focus-visible {
   margin: var(--space-2) var(--space-3);
 }
 .workspace-file-tree {
-  flex: 0 0 240px;
+  width: auto;
+  flex: 0 0 236px;
   min-width: 0;
   padding: var(--space-2);
   overflow: auto;
@@ -5170,7 +5333,7 @@ button.user-inline-reference:focus-visible {
   font-size: var(--text-sm);
 }
 .file-tree-entry[aria-current="page"] {
-  background: var(--color-selected);
+  background: var(--color-row-selected);
   color: var(--color-text);
 }
 .file-tree-entry svg {
@@ -5542,8 +5705,9 @@ button.user-inline-reference:focus-visible {
   max-height: 4.8em;
   overflow-y: auto;
   overflow-wrap: anywhere;
-  margin: 8px 0 12px;
-  font-size: var(--text-body);
+  margin: 6px 0 10px;
+  font-size: var(--text-sm);
+  line-height: 1.45;
   color: var(--color-text);
   font-weight: 500;
 }
@@ -7334,9 +7498,6 @@ button.danger-soft:not(:disabled):hover {
 .subagents-empty-stage .ui-empty-state {
   max-width: 360px;
 }
-.subagents-subbar {
-  padding: 0 var(--space-2) 0 var(--space-3);
-}
 .subagents-subbar-current {
   display: flex;
   align-items: center;
@@ -7408,38 +7569,8 @@ button.danger-soft:not(:disabled):hover {
   overflow: hidden;
 }
 .subagents-rail {
-  width: 228px;
-  flex: 0 0 228px;
-  min-height: 0;
-  overflow-y: auto;
-  border-left: 1px solid var(--color-border-subtle);
-  background: var(
-    --workspace-bg,
-    color-mix(in srgb, var(--color-canvas) 78%, var(--color-shell))
-  );
-}
-.subagents-rail[hidden] {
-  display: none;
-}
-.subagents-workspace[data-layout="narrow"] .subagents-rail {
-  position: absolute;
-  top: 0;
-  right: 0;
-  bottom: 0;
-  width: min(256px, 84%);
-  z-index: 12;
-  border-left: 1px solid var(--color-border);
-  background: var(--color-elevated);
-  box-shadow: var(--shadow-popover);
-}
-.subagents-drawer-scrim {
-  position: absolute;
-  inset: 0;
-  z-index: 11;
-  background: rgba(0, 0, 0, 0.16);
-}
-[data-theme="light"] .subagents-drawer-scrim {
-  background: rgba(24, 24, 22, 0.08);
+  width: 236px;
+  flex: 0 0 236px;
 }
 .subagents-panel {
   width: 100%;
@@ -8140,6 +8271,12 @@ button.task-info-row:not(:disabled):hover,
   border-bottom: 1px solid var(--color-border-subtle);
   background: transparent;
 }
+.turn-changes-card.collapsed > header {
+  border-bottom: 0;
+}
+.turn-changes-collapse {
+  color: var(--color-text-muted);
+}
 .turn-changes-icon {
   display: grid;
   place-items: center;
@@ -8276,53 +8413,57 @@ button.task-info-row:not(:disabled):hover,
   min-height: 0;
   container-type: inline-size;
 }
-.git-review-toolbar {
+.ui-subbar.git-review-toolbar {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
   height: auto;
   min-height: var(--subbar-height);
-  gap: var(--space-2);
-  padding: 3px var(--space-2) 3px var(--space-3);
+  gap: 6px var(--space-2);
+  padding: 4px var(--space-2) 4px var(--space-3);
   border-bottom: 1px solid var(--color-border-subtle);
   flex-shrink: 0;
 }
 .git-review-toolbar .select-trigger {
-  min-height: 32px;
-  height: 32px;
+  min-height: var(--control-height-sm);
+  height: var(--control-height-sm);
   width: auto;
   margin-top: 0;
   border-radius: var(--radius-control);
-  padding: 0 var(--space-3);
+  padding: 0 var(--space-2);
+  font-size: var(--text-sm);
 }
 .git-review-comparison {
-  border: 1px solid var(--color-border);
-  border-radius: var(--radius-panel);
+  min-height: var(--control-height-sm);
+  border: 0;
+  box-shadow: var(--shadow-well);
+  border-radius: var(--radius-control);
   background: var(--color-hover);
-  padding-left: var(--space-3);
+  padding-left: var(--space-2);
   display: flex;
   align-items: center;
-  gap: var(--space-2);
+  gap: 6px;
   min-width: 0;
   max-width: 100%;
 }
 .git-review-comparison > span {
-  max-width: 140px;
+  max-width: 120px;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
   font-size: var(--text-sm);
 }
 .git-review-comparison .select-trigger {
-  max-width: 220px;
+  max-width: 190px;
   border: 0;
   box-shadow: none;
   background: transparent;
 }
 .git-review-repo-select .select-trigger {
-  max-width: 220px;
-  border: 1px solid var(--color-border);
-  border-radius: var(--radius-pill);
+  max-width: 190px;
+  border: 0;
+  box-shadow: var(--shadow-well);
+  border-radius: var(--radius-control);
   background: var(--color-hover);
   font-size: var(--text-sm);
 }
@@ -8346,6 +8487,7 @@ button.task-info-row:not(:disabled):hover,
   margin-left: auto;
 }
 .git-review-body {
+  position: relative;
   display: flex;
   flex: 1;
   min-height: 0;
@@ -8371,19 +8513,60 @@ button.task-info-row:not(:disabled):hover,
 .git-review-file-heading strong {
   flex: 1;
   min-width: 0;
+  display: flex;
+  align-items: baseline;
   font-family: var(--font-code);
   letter-spacing: var(--tracking-mono);
   overflow: hidden;
-  text-overflow: ellipsis;
   white-space: nowrap;
   font-weight: 500;
+}
+.review-directory-prefix {
+  display: inline-flex;
+  min-width: 0;
+  flex: 0 1 auto;
+  color: var(--color-text-muted);
+  font-weight: 400;
+}
+.review-directory-text {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.review-directory-sep {
+  flex: 0 0 auto;
+}
+.review-file-name {
+  flex: 0 0 auto;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--color-text);
+}
+.git-review > .ui-notice-banner.panel-notice {
+  border-radius: 0;
+  box-shadow: none;
+  padding: 6px var(--space-3);
+  font-size: var(--text-xs);
+  line-height: 1.45;
+  border-bottom: 1px solid var(--color-border-subtle);
+}
+.git-review > .ui-notice-banner--warning.panel-notice {
+  background: color-mix(in srgb, var(--color-warning) 6%, var(--color-canvas));
+  border-bottom-color: color-mix(
+    in srgb,
+    var(--color-warning) 18%,
+    var(--color-border-subtle)
+  );
+  color: var(--color-text-secondary);
 }
 .git-review-files {
   display: flex;
   flex-direction: column;
-  flex: 0 0 240px;
+  flex: 0 0 236px;
   min-width: 0;
-  border-left: 1px solid var(--color-border);
   padding: var(--space-2);
 }
 .git-review-filter {
@@ -8439,7 +8622,7 @@ button.task-info-row:not(:disabled):hover,
   text-align: left;
 }
 .git-review-file-list > button.selected {
-  background: var(--color-selected);
+  background: var(--color-row-selected);
 }
 .git-review-file-list .change-totals {
   font-size: var(--text-xs);
@@ -8581,16 +8764,6 @@ button.task-info-row:not(:disabled):hover,
   padding: 0 var(--space-3);
   white-space: pre;
 }
-@container (max-width: 560px) {
-  .git-review-body {
-    flex-direction: column-reverse;
-  }
-  .git-review-files {
-    flex: 0 0 160px;
-    border-left: 0;
-    border-bottom: 1px solid var(--color-border);
-  }
-}
 
 /* One review surface for Git ranges and frozen task/turn snapshots. */
 .review-scope-control {
@@ -8654,7 +8827,7 @@ button.task-info-row:not(:disabled):hover,
   color: var(--color-text-secondary);
 }
 .review-file-tree button.selected {
-  background: var(--color-selected);
+  background: var(--color-row-selected);
   color: var(--color-text);
 }
 .review-file-tree .review-tree-folder {
@@ -8734,17 +8907,9 @@ button.task-info-row:not(:disabled):hover,
 .review-unified-row.meta code {
   padding-left: var(--space-3);
 }
-/* Keep directory navigation on the right, including narrow workspace tabs. */
+/* Tighten diff file headings on narrow workspace tabs; the file rail switches
+   to a slide-over drawer via [data-layout="narrow"] above. */
 @container (max-width: 560px) {
-  .git-review-body {
-    flex-direction: row;
-  }
-  .git-review-files {
-    flex: 0 0 clamp(120px, 34cqw, 190px);
-    border-left: 1px solid var(--color-border);
-    border-bottom: 0;
-    padding: var(--space-1);
-  }
   .review-file-status {
     display: none;
   }
@@ -8852,27 +9017,38 @@ button.task-info-row:not(:disabled):hover,
 .review-scope-summary {
   display: flex;
   align-items: center;
-  gap: var(--space-1);
+  min-height: var(--control-height-sm);
+  gap: 0;
   background: var(--color-hover);
-  border: 1px solid var(--color-border);
+  border: 0;
+  box-shadow: var(--shadow-well);
   border-radius: var(--radius-control);
-  padding-right: var(--space-2);
-  font-size: var(--text-lg);
+  font-size: var(--text-sm);
   line-height: var(--leading-ui);
 }
 .review-scope-summary .change-scope-trigger {
+  min-height: var(--control-height-sm);
+  height: var(--control-height-sm);
+  padding: 0 var(--space-2);
   border: 0;
-  border-radius: inherit;
+  box-shadow: none;
+  border-radius: var(--radius-control) 0 0 var(--radius-control);
   background: transparent;
   font-size: inherit;
-  font-weight: 400;
+  font-weight: 500;
+}
+.review-scope-summary .change-scope-trigger:only-child {
+  border-radius: var(--radius-control);
 }
 .review-scope-summary .change-scope-trigger:hover {
   background: var(--color-selected);
 }
 .review-scope-summary .change-totals {
   margin-left: 0;
+  padding: 0 10px 0 var(--space-2);
+  border-left: 1px solid var(--color-border-subtle);
   gap: var(--space-1);
+  font-size: var(--text-xs);
 }
 .review-scope-summary .change-totals b,
 .review-scope-summary .change-totals em {
@@ -8889,12 +9065,21 @@ button.task-info-row:not(:disabled):hover,
   font-family: var(--font-ui);
   line-height: var(--leading-ui);
 }
+.question-header {
+  gap: 6px;
+}
+.question-progress {
+  margin-left: auto;
+  font-size: var(--text-xs);
+  font-variant-numeric: tabular-nums;
+  color: var(--color-text-muted);
+}
 .question-fields {
   flex: 0 1 auto;
   min-height: 0;
   overflow-y: auto;
   overscroll-behavior: contain;
-  margin: var(--space-3) 0;
+  margin-top: 8px;
 }
 .question-fields > fieldset:first-child {
   margin-top: 0;
@@ -8902,83 +9087,138 @@ button.task-info-row:not(:disabled):hover,
 .question-fields > fieldset:last-child {
   margin-bottom: 0;
 }
-.question-card .approval-category {
-  flex: 0 0 auto;
-}
 .question-card fieldset {
   border: 0;
   padding: 0;
-  margin: var(--space-4) 0;
+  margin: 12px 0;
   min-width: 0;
 }
-.question-card legend {
+.question-legend {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 6px;
+  width: 100%;
   padding: 0;
   color: var(--color-text);
-  font-size: var(--text-md);
+  font-size: var(--text-sm);
   font-weight: 500;
+  line-height: 1.45;
   overflow-wrap: anywhere;
 }
-.question-card .approval-category {
-  display: flex;
-  align-items: center;
-  gap: var(--space-2);
-  color: var(--color-text-secondary);
-  font-size: var(--text-sm);
+.question-header-tag {
+  flex-shrink: 0;
+  vertical-align: middle;
+}
+.question-legend-text {
+  min-width: 0;
+}
+.question-selection-hint {
+  flex-shrink: 0;
+  font-size: var(--text-xs);
+  font-weight: 400;
+  color: var(--color-text-muted);
 }
 .question-choices {
-  display: grid;
-  gap: var(--space-2);
-  margin-top: var(--space-3);
+  display: flex;
+  flex-direction: column;
+  margin-top: 8px;
+  border-radius: var(--radius-control);
+  background: var(--color-well);
+  box-shadow: var(--shadow-well);
+  overflow: hidden;
+}
+.question-choices > * + * {
+  border-top: 1px solid var(--color-border-subtle);
 }
 .question-choice {
+  position: relative;
   display: flex;
   align-items: flex-start;
-  gap: var(--space-2);
-  border: 1px solid var(--color-border);
-  border-radius: var(--radius-control);
-  padding: var(--space-3);
+  gap: 9px;
+  padding: 7px 10px;
   cursor: pointer;
+  transition: background var(--duration-fast) ease;
+}
+.question-choice--compact {
+  align-items: center;
 }
 .question-choice:hover {
   background: var(--color-hover);
 }
-.question-choice:has(input:checked) {
-  background: var(--color-selected);
+.question-choice:has(input:checked),
+.question-choice-other.is-checked {
+  background: var(--color-row-selected);
 }
-.question-choice input {
-  accent-color: var(--color-action);
-  margin-top: 3px;
-  flex-shrink: 0;
+.question-choice-other.is-checked .question-choice,
+.question-choice-other.is-checked .question-choice:hover {
+  background: transparent;
 }
-.question-choice span {
+.question-choice-input {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  margin: 0;
+  opacity: 0;
+  cursor: pointer;
+}
+.question-card fieldset:disabled .question-choice-input {
+  cursor: default;
+}
+.question-choice-control {
+  margin-top: 1px;
+}
+.question-choice:hover .question-choice-control:not([data-checked="true"]) {
+  box-shadow: inset 0 0 0 1px var(--color-text-muted);
+}
+.question-choice--compact .question-choice-control {
+  margin-top: 0;
+}
+.question-choice-copy {
+  flex: 1;
   min-width: 0;
   overflow-wrap: anywhere;
+}
+.question-choice-copy--inline {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 2px 8px;
 }
 .question-choice strong {
   display: block;
   font-size: var(--text-sm);
   font-weight: 500;
+  line-height: 1.38;
+  color: var(--color-text);
 }
 .question-choice small {
   display: block;
-  color: var(--color-text-secondary);
+  color: var(--color-text-muted);
   font-size: var(--text-xs);
-  margin-top: var(--space-1);
+  line-height: 1.45;
+  margin-top: 1px;
 }
-.question-card textarea {
+.question-choice-copy--inline small {
+  margin-top: 0;
+}
+.question-custom-input {
+  padding: 0 10px 8px 35px;
+}
+.question-card textarea.ui-textarea {
   width: 100%;
-  min-height: 72px;
-  margin-top: var(--space-2);
+  min-height: 50px;
+  padding: 6px 9px;
+  background: var(--color-input);
+  font-size: var(--text-sm);
+  line-height: 1.45;
   resize: vertical;
 }
-.question-card fieldset:disabled .question-choice {
+.question-card fieldset:disabled .question-choice,
+.question-card fieldset:disabled .question-choice input {
   cursor: default;
   color: var(--color-disabled-text);
-}
-.question-selection-hint {
-  font-size: var(--text-xs);
-  color: var(--color-text-muted);
-  margin: var(--space-1) 0 0;
 }
 .question-record {
   margin: 6px 0 12px 22px;
@@ -9351,6 +9591,97 @@ button.task-info-row:not(:disabled):hover,
   pointer-events: none;
 }
 
+.side-chat-workspace {
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  overflow: hidden;
+}
+.side-chat-subbar-current {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  flex: 1;
+  min-width: 0;
+}
+.side-chat-subbar-icon {
+  flex-shrink: 0;
+  color: var(--color-text-muted);
+}
+.side-chat-subbar-title {
+  min-width: 0;
+  font-size: var(--text-sm);
+  font-weight: 500;
+  color: var(--color-text);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.side-chat-subbar-badge {
+  flex-shrink: 0;
+}
+.side-chat-subbar-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-1);
+  flex-shrink: 0;
+}
+.side-chat-body {
+  position: relative;
+  display: flex;
+  flex: 1;
+  min-height: 0;
+  overflow: hidden;
+}
+.side-chat-main {
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  overflow: hidden;
+}
+.side-chat-history-rail {
+  display: flex;
+  flex-direction: column;
+}
+.side-chat-history-rail .side-chat-history-list {
+  flex: 1;
+  max-height: none;
+  padding: 0 var(--space-2) var(--space-2);
+}
+.side-chat-history-rail .ui-nav-row {
+  display: grid;
+  grid-template-columns: 16px minmax(0, 1fr);
+  column-gap: 8px;
+  row-gap: 3px;
+  align-items: center;
+  min-height: 0;
+  height: auto;
+  padding: 7px 8px;
+}
+.side-chat-history-rail .ui-nav-row > span[aria-hidden="true"] {
+  grid-column: 1;
+  grid-row: 1;
+  display: inline-flex;
+  align-items: center;
+  color: var(--color-text-muted);
+}
+.side-chat-history-rail .ui-nav-row > .ui-nav-row-label {
+  grid-column: 2;
+  grid-row: 1;
+  font-size: var(--text-sm);
+}
+.side-chat-history-rail .ui-nav-row > span:last-child {
+  grid-column: 2;
+  grid-row: 2;
+  justify-self: start;
+  font-size: var(--text-xs);
+  color: var(--color-text-muted);
+  font-variant-numeric: tabular-nums;
+}
 .side-chat {
   container-type: inline-size;
   container-name: conversation;

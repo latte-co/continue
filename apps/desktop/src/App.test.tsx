@@ -162,7 +162,7 @@ it("offers Claude side chat through the workspace without adding a title bar but
   mocks.state = { ...mocks.state, supportsClaudeSideChat: true };
   view.rerender(<App />);
   expect(mocks.workspaceSideChat).toHaveBeenLastCalledWith(true);
-  expect(screen.queryByRole("button", { name: "打开侧边聊天" })).toBeNull();
+  expect(screen.queryByRole("button", { name: "打开任务分支" })).toBeNull();
 });
 it("keeps one status entry accessible with the sidebar collapsed and when the workspace is merged", () => {
   const view = render(<App />);
@@ -201,7 +201,7 @@ it("keeps one status entry accessible with the sidebar collapsed and when the wo
   ).toEqual([
     screen.getByRole("button", { name: "状态提示（1）" }),
     screen.getByRole("button", { name: "展开侧栏" }),
-    screen.getByRole("button", { name: "新对话" }),
+    screen.getByRole("button", { name: "新任务" }),
   ]);
   mocks.state = {
     ...mocks.state,

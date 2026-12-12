@@ -131,16 +131,16 @@ export function SideChatRecoveryDialog({
           page.session.id !== sideId ||
           page.session.project_id !== initialSession.project_id
         )
-          throw new Error("侧边聊天记录不匹配");
+          throw new Error("任务分支记录不匹配");
         if (page.has_more && !page.events.length)
-          throw new Error("侧边聊天记录分页未前进");
+          throw new Error("任务分支记录分页未前进");
         if (page.events.length) {
           const next = page.events.at(-1)!.seq;
           if (
             next <= after.current ||
             page.events.some((entry) => entry.session_id !== sideId)
           )
-            throw new Error("侧边聊天记录游标无效");
+            throw new Error("任务分支记录游标无效");
           after.current = next;
           setEvents((previous) => [...previous, ...page.events]);
         }
@@ -176,13 +176,13 @@ export function SideChatRecoveryDialog({
       const response = await request(hostId, action);
       if (action.method === "close_agent_session") {
         if (response.kind !== "ok" && response.kind !== "side_chat_closed")
-          throw new Error("无法确认侧边聊天已关闭");
+          throw new Error("无法确认任务分支已关闭");
       } else if (
         action.method === "confirm_agent_closed" ||
         action.method === "confirm_side_writes_ended"
       ) {
         if (response.kind !== "session")
-          throw new Error("操作结果待确认，请核对侧边聊天的记录");
+          throw new Error("操作结果待确认，请核对任务分支的记录");
         setSession(response.session);
         if (
           !response.session.agent_close_pending &&
@@ -191,7 +191,7 @@ export function SideChatRecoveryDialog({
           clearSideWriteConfirmation(hostId, sideId);
         }
       } else if (response.kind !== "ok") {
-        throw new Error("操作结果待确认，请核对侧边聊天的记录");
+        throw new Error("操作结果待确认，请核对任务分支的记录");
       }
       setReady(false);
       refresh((value) => value + 1);
@@ -236,10 +236,10 @@ export function SideChatRecoveryDialog({
       open
       width={680}
       className="side-chat-recovery-modal"
-      ariaLabel={`核对侧边聊天：${title}`}
-      title="核对侧边聊天"
+      ariaLabel={`核对任务分支：${title}`}
+      title="核对任务分支"
       description={`${hostName}${projectName ? ` · ${projectName}` : ""} · ${title}（${sideId}）`}
-      closeLabel="关闭侧边聊天核对窗口"
+      closeLabel="关闭任务分支核对窗口"
       busy={busy}
       onClose={closeStandaloneSideChat}
       footer={
@@ -255,8 +255,8 @@ export function SideChatRecoveryDialog({
     >
       <p className="ui-field-hint" style={{ margin: 0 }}>
         当前主机的旧版 Server
-        未返回该侧边聊天所属的主会话（可能已归档、已关闭且超出最近 500
-        条记录）。你可直接在此核对侧边聊天记录并确认写入结束，或更新主机 Server
+        未返回该任务分支所属的主会话（可能已归档、已关闭且超出最近 500
+        条记录）。你可直接在此核对任务分支记录并确认写入结束，或更新主机 Server
         以恢复跳转至原主会话。
       </p>
       <div
@@ -275,7 +275,7 @@ export function SideChatRecoveryDialog({
           )}
           {ready && !events.length && !readError && (
             <p className="ui-field-hint" style={{ margin: 0 }}>
-              暂无侧边聊天记录。
+              暂无任务分支记录。
             </p>
           )}
           <ImageGallery scope={`${hostId}:${sideId}`} active={connected}>
@@ -349,7 +349,7 @@ export function SideChatRecoveryDialog({
                 )
                   return (
                     <p className="notice">
-                      {value.message || "侧边聊天状态待确认"}
+                      {value.message || "任务分支状态待确认"}
                     </p>
                   );
                 if (value.kind === "approval")
@@ -424,7 +424,7 @@ export function SideChatRecoveryDialog({
               </Button>
             }
           >
-            侧边聊天仍在运行，请等待完成或停止运行后再确认写入结束。
+            任务分支仍在运行，请等待完成或停止运行后再确认写入结束。
           </NoticeBanner>
         )}
         {needsRuntimeClose && (
@@ -493,8 +493,8 @@ export function SideChatRecoveryDialog({
                 ? "请核对主机上的原生进程、后台任务和外部工具均已停止。"
                 : "原生会话关闭待确认。"
               : showingConfirmation
-                ? "请核对侧边聊天启动的后台进程和外部工具均已停止写入工作区。"
-                : "侧边聊天后台写入待确认。"}
+                ? "请核对任务分支启动的后台进程和外部工具均已停止写入工作区。"
+                : "任务分支后台写入待确认。"}
           </NoticeBanner>
         )}
         {reconciled && (
@@ -504,7 +504,7 @@ export function SideChatRecoveryDialog({
         )}
         {noPendingProjected && (
           <NoticeBanner tone="neutral">
-            当前侧边聊天未返回待确认的写入状态；若原操作仍受阻，请更新主机
+            当前任务分支未返回待确认的写入状态；若原操作仍受阻，请更新主机
             Server 后重试。
           </NoticeBanner>
         )}

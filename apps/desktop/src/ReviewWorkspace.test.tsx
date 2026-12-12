@@ -8,6 +8,7 @@ import {
   within,
 } from "@testing-library/react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import styleCss from "./style.css?inline";
 import { renderWithStatus as render } from "./test/renderWithStatus";
 import { ReviewWorkspace } from "./ReviewWorkspace";
 import type { GitReviewFile } from "./protocol";
@@ -195,4 +196,97 @@ it("restores cached offscreen code without issuing another read", async () => {
   );
   expect(screen.getByText("+VISIBLE")).toBeTruthy();
   expect(load).toHaveBeenCalledTimes(1);
+});
+
+it("keeps filenames unclipped in long diff paths and avoids nested scope borders or corner-clashing review notices", async () => {
+  const longPath =
+    ".worktrees/continue/fix-theme-table-composer-draft/apps/desktop/src/App.tsx";
+  const load = vi.fn(async (path: string) => patch(path));
+  const { container } = render(
+    <ReviewWorkspace {...defaults} files={[file(longPath)]} loadDiff={load} />,
+  );
+  await screen.findByRole("region", { name: "统一文件差异" });
+
+  const heading = container.querySelector(".git-review-file-heading strong");
+  expect(heading?.textContent).toBe(longPath);
+  expect(heading?.querySelector(".review-directory-text")?.textContent).toBe(
+    ".worktrees/continue/fix-theme-table-composer-draft/apps/desktop/src",
+  );
+  expect(heading?.querySelector(".review-directory-sep")?.textContent).toBe(
+    "/",
+  );
+  expect(heading?.querySelector(".review-file-name")?.textContent).toBe(
+    "App.tsx",
+  );
+
+  expect(styleCss).toMatch(
+    /\.review-scope-summary \.change-scope-trigger\s*\{[^}]*box-shadow:\s*none;/s,
+  );
+  expect(styleCss).toMatch(
+    /\.git-review > \.ui-notice-banner\.panel-notice\s*\{[^}]*border-radius:\s*0;[^}]*box-shadow:\s*none;/s,
+  );
+  expect(styleCss).toMatch(/\.review-file-name\s*\{[^}]*flex:\s*0 0 auto;/s);
+  expect(styleCss).toMatch(
+    /\.ui-subbar\.git-review-toolbar\s*\{[^}]*height:\s*auto;/s,
+  );
+});
+
+it("orders review actions consistently and switches the file list to a narrow slide-over drawer", async () => {
+  const callbacks: ResizeObserverCallback[] = [];
+  vi.stubGlobal(
+    "ResizeObserver",
+    class {
+      constructor(cb: ResizeObserverCallback) {
+        callbacks.push(cb);
+      }
+      observe() {}
+      disconnect() {}
+    },
+  );
+  const load = vi.fn(async (path: string) => patch(path));
+  const { container } = render(
+    <ReviewWorkspace
+      {...defaults}
+      additionalActions={<button type="button">更多差异选项</button>}
+      loadDiff={load}
+    />,
+  );
+  await screen.findByRole("region", { name: "统一文件差异" });
+
+  const actionButtons = Array.from(
+    container.querySelectorAll(".git-review-actions button"),
+  ).map((b) => b.getAttribute("aria-label") || b.textContent);
+  expect(actionButtons).toEqual([
+    "刷新变更",
+    "自动换行",
+    "并排差异",
+    "更多差异选项",
+    "文件列表",
+  ]);
+
+  const root = container.querySelector(".git-review") as HTMLElement;
+  expect(root.getAttribute("data-layout")).toBe("wide");
+  expect(screen.getByRole("complementary", { name: "变更文件" })).toBeTruthy();
+
+  await act(async () => {
+    for (const cb of callbacks) {
+      cb(
+        [{ contentRect: { width: 420 } } as ResizeObserverEntry],
+        {} as ResizeObserver,
+      );
+    }
+  });
+  expect(root.getAttribute("data-layout")).toBe("narrow");
+  expect(screen.queryByRole("complementary", { name: "变更文件" })).toBeNull();
+
+  const toggle = screen.getByRole("button", { name: "文件列表" });
+  expect(toggle.getAttribute("aria-expanded")).toBe("false");
+  fireEvent.click(toggle);
+  expect(toggle.getAttribute("aria-expanded")).toBe("true");
+  expect(container.querySelector(".workspace-drawer-scrim")).toBeTruthy();
+
+  const nav = screen.getByRole("navigation", { name: "变更目录" });
+  fireEvent.click(within(nav).getByRole("button", { name: /lib.rs/ }));
+  expect(screen.queryByRole("complementary", { name: "变更文件" })).toBeNull();
+  expect(container.querySelector(".workspace-drawer-scrim")).toBeNull();
 });

@@ -761,7 +761,7 @@ export function MessageQueue({
                 )}
                 <span className="message-queue-text" title={content.text}>
                   {content.text}
-                  {content.quotes.length > 0 && <small> · 来自侧边对话</small>}
+                  {content.quotes.length > 0 && <small> · 来自任务分支</small>}
                   {content.references.length > 0 && (
                     <small> · {content.references.length} 个引用</small>
                   )}

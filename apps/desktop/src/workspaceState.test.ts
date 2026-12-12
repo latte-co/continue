@@ -715,3 +715,63 @@ it("does not cache or persist untouched draft workspaces and prunes stale draft 
   ).toBeNull();
   expect(state.readWorkspace("draft:active").visible).toBe(false);
 });
+
+it("opens, reuses, persists, and cleans up htmlPreview tabs", async () => {
+  vi.resetModules();
+  const state = await import("./workspaceState");
+  const key = crypto.randomUUID();
+  const project = { id: "p1", name: "Repo", path: "/repo" };
+
+  state.openHtmlPreview(
+    key,
+    { path: "docs/demo.html", source: "project", hostId: "local", project },
+    false,
+  );
+  const first = state.readWorkspace(key).tabs[0];
+  expect(first).toMatchObject({
+    kind: "htmlPreview",
+    path: "docs/demo.html",
+    title: "demo.html",
+    source: "project",
+  });
+
+  // Reuse existing tab when newTab is false.
+  state.openHtmlPreview(
+    key,
+    { path: "docs/demo.html", source: "project", hostId: "local", project },
+    false,
+  );
+  expect(state.readWorkspace(key).tabs).toHaveLength(1);
+
+  // Create a distinct tab when newTab is true.
+  state.openHtmlPreview(
+    key,
+    { path: "docs/demo.html", source: "project", hostId: "local", project },
+    true,
+  );
+  expect(state.readWorkspace(key).tabs).toHaveLength(2);
+
+  // Local external HTML tab persists across reload and survives project path changes.
+  state.openHtmlPreview(
+    key,
+    { path: "/tmp/local.html", source: "local", hostId: "local" },
+    true,
+  );
+  expect(state.readWorkspace(key).tabs).toHaveLength(3);
+
+  vi.resetModules();
+  const reloaded = await import("./workspaceState");
+  expect(reloaded.readWorkspace(key).tabs).toHaveLength(3);
+
+  reloaded.syncProjectInWorkspaces(
+    "local",
+    { id: "p1", name: "Repo", path: "/moved" },
+    { pathChanged: true, ownedWorkspaceKeys: [key] },
+  );
+  expect(reloaded.readWorkspace(key).tabs).toHaveLength(1);
+  expect(reloaded.readWorkspace(key).tabs[0]).toMatchObject({
+    kind: "htmlPreview",
+    path: "/tmp/local.html",
+    source: "local",
+  });
+});

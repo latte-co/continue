@@ -535,12 +535,14 @@ it("keeps independent text and references across remounts, never replaces a none
   fireEvent.change(input(), { target: { value: "another" } });
   view.rerender(<Conversation {...p} key="a2" session={session("a")} />);
   expect(inputText()).toBe("keep this");
-  expect(screen.getByRole("button", { name: "移除引用 note.md" })).toBeTruthy();
+  expect(
+    document.querySelector('[data-reference-path="note.md"]'),
+  ).toBeTruthy();
   view.rerender(
     <Conversation {...p} key="remote" hostId="remote" session={session("a")} />,
   );
   expect(input().value).toBe("");
-  expect(screen.queryByRole("button", { name: "移除引用 note.md" })).toBeNull();
+  expect(document.querySelector('[data-reference-path="note.md"]')).toBeNull();
 });
 it.each([true, false])(
   "handles first-send session creation without losing or duplicating a draft (accepted=%s)",
@@ -1637,13 +1639,15 @@ it("restores submitted references and the skill preset after an unaccepted submi
   render(<Conversation {...p} session={session("pending-references")} />);
   fireEvent.click(screen.getByRole("button", { name: "发送任务" }));
   expect(input().value).toBe("");
-  expect(screen.queryByRole("button", { name: "移除引用 note.md" })).toBeNull();
+  expect(document.querySelector('[data-reference-path="note.md"]')).toBeNull();
   expect(screen.queryByRole("group", { name: "已选择技能" })).toBeNull();
   expect(p.drafts.get(key).references.entries).toHaveLength(1);
   expect(p.drafts.get(key).skillCreator).toBe(true);
   await act(async () => finish(false));
   expect(inputText()).toBe("创建技能");
-  expect(screen.getByRole("button", { name: "移除引用 note.md" })).toBeTruthy();
+  expect(
+    document.querySelector('[data-reference-path="note.md"]'),
+  ).toBeTruthy();
   expect(screen.getByRole("group", { name: "已选择技能" })).toBeTruthy();
 });
 it("retains real reported thinking while the submission response is pending", async () => {
@@ -2465,6 +2469,77 @@ it("keeps the composer empty when a new-task submission migrates into its create
   expect(p.drafts.get(JSON.stringify(["local", "created"])).text).toBe("");
 });
 
+it("clears rich-mode text, inline references, and attachments when a new-task session resolves with a custom provider selection", async () => {
+  const p = props();
+  let finish!: (value: boolean) => void;
+  p.send.mockImplementationOnce(
+    () =>
+      new Promise<boolean>((resolve) => {
+        finish = resolve;
+      }),
+  );
+  const scope = "local:p:claude";
+  p.drafts.update("new-task", {
+    text: "你看 这个主题\n1. 你需要按照这个json来配置\n2. 左侧的侧边菜单和右侧的对话岛看着层次感太强了\n3. 整体的文字颜色有点太过于强调色了？",
+    references: {
+      scope,
+      entries: [
+        {
+          name: "continue",
+          path: "continue",
+          directory: true,
+          inlineOffset: 3,
+        },
+        {
+          name: "atom-material.json",
+          path: "/tmp/atom-material.json",
+          directory: false,
+          attachmentKind: "file",
+        },
+      ],
+    },
+  });
+  const view = render(<Conversation {...p} session={undefined} />);
+  fireEvent.click(screen.getByRole("button", { name: "发送任务" }));
+  // The created session materializes with a custom provider_selection (changing
+  // Composer's catalogScope) while send_queued is still awaiting confirmation.
+  const createdSession = {
+    ...session("created-provider"),
+    status: "running" as const,
+    provider_selection: {
+      mode: "provider" as const,
+      provider_id: "relay",
+    },
+    provider_name: "Relay",
+  };
+  view.rerender(
+    <Conversation
+      {...p}
+      session={createdSession}
+      events={[
+        {
+          seq: 1,
+          at: 0,
+          session_id: "created-provider",
+          event: {
+            kind: "user",
+            request_id: "r1",
+            text: "你看 这个主题",
+          },
+        },
+      ]}
+    />,
+  );
+  await act(async () => finish(true));
+  await act(async () => {});
+  const createdKey = JSON.stringify(["local", "created-provider"]);
+  expect(p.drafts.get("new-task").text).toBe("");
+  expect(p.drafts.get("new-task").references.entries).toEqual([]);
+  expect(p.drafts.get(createdKey).text).toBe("");
+  expect(p.drafts.get(createdKey).references.entries).toEqual([]);
+  expect(input().value).toBe("");
+});
+
 it("a stale IME-style input event cannot refill the composer after submission", async () => {
   const p = props();
   const key = JSON.stringify(["local", "ime"]);
@@ -2720,7 +2795,7 @@ it.each([
     fireEvent.change(input(), {
       target: { value: `/${command} 这里为什么需要锁？` },
     });
-    fireEvent.click(screen.getByRole("button", { name: "打开侧边聊天" }));
+    fireEvent.click(screen.getByRole("button", { name: "打开任务分支" }));
     expect(openSideChat).toHaveBeenCalledWith("这里为什么需要锁？");
     expect(p.send).not.toHaveBeenCalled();
     expect(p.cancel).not.toHaveBeenCalled();
@@ -2759,7 +2834,7 @@ it("quotes selected reply text and falls back to the full reply for an unrelated
       events={events}
     />,
   );
-  const ask = await screen.findByRole("button", { name: "在侧边聊天中追问" });
+  const ask = await screen.findByRole("button", { name: "在任务分支中追问" });
   const selection = window.getSelection()!;
   const reply = screen.getByText("需要锁来防止并发写入。").firstChild!;
   selection.setBaseAndExtent(reply, 2, reply, 3);
@@ -2919,7 +2994,7 @@ it("displays, removes, guards slash commands, and submits side-chat quotes added
   fireEvent.click(screen.getByRole("button", { name: "发送任务" }));
   await waitFor(() =>
     expect(p.send).toHaveBeenCalledWith(
-      forwardedQuotePrompt("> 第一段侧聊结论\n\n请结合以上侧边聊天内容继续。", {
+      forwardedQuotePrompt("> 第一段侧聊结论\n\n请结合以上任务分支内容继续。", {
         count: 1,
         placement: "leading",
       }),
@@ -3089,7 +3164,7 @@ it("preserves exact user prose order when taking back a queued message with bloc
   render(
     <Conversation {...p} session={{ ...session("s"), status: "running" }} />,
   );
-  expect(screen.queryByText(/来自侧边对话/)).toBeNull();
+  expect(screen.queryByText(/来自任务分支/)).toBeNull();
   fireEvent.click(
     await screen.findByRole("button", {
       name: /排队消息更多操作：> Error: connection reset by peer\s+为什么这段日志会报错？/,
@@ -3141,7 +3216,7 @@ it("preserves Side Chat quote provenance when taking a genuinely forwarded queue
   render(
     <Conversation {...p} session={{ ...session("s"), status: "running" }} />,
   );
-  expect(await screen.findByText(/来自侧边对话/)).toBeTruthy();
+  expect(await screen.findByText(/来自任务分支/)).toBeTruthy();
 
   fireEvent.click(
     screen.getByRole("button", {

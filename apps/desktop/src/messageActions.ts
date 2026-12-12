@@ -2,10 +2,19 @@ import { createContext } from "react";
 import type { PathReference } from "./sessionPathResolver";
 import type { SourceData } from "./sourceLoader";
 
+/** Request to open an HTML file in a built-in workspace preview tab. */
+export interface HtmlPreviewRequest {
+  path: string;
+  source: "project" | "local";
+  newTab?: boolean;
+}
+
 /** Workspace hooks that make inline references in messages actionable. */
 export interface MessageActions {
   /** Open a project-relative path in the workspace file browser. */
   openFile?: (path: string) => void;
+  /** Open an HTML file in a built-in workspace preview tab. */
+  openHtmlPreview?: (target: HtmlPreviewRequest) => void;
   /** Absolute paths belong to this host and can leave the app locally. */
   localHost?: boolean;
   /** Absolute project root, used to resolve local editor and file-manager calls. */

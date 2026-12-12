@@ -16,6 +16,7 @@ import {
   Square,
 } from "lucide-react";
 import { MessageActionsProvider, MessageContent } from "./MessageContent";
+import type { HtmlPreviewRequest } from "./messageActions";
 import { WorkingStatus } from "./WorkingStatus";
 import type { Event, Subagent, SubagentStatus } from "./protocol";
 import { useSessionMessageActions } from "./useSessionMessageActions";
@@ -34,9 +35,12 @@ import {
   NoticeBanner,
   StatusSignal,
   Subbar,
+  useWorkspaceRail,
+  WORKSPACE_SPLIT_MIN_WIDTH,
+  WorkspaceSideRail,
 } from "./ui";
 
-export const SUBAGENTS_SPLIT_MIN_WIDTH = 560;
+export const SUBAGENTS_SPLIT_MIN_WIDTH = WORKSPACE_SPLIT_MIN_WIDTH;
 
 function SubagentGroup({
   label,
@@ -282,13 +286,6 @@ export function SubagentsTaskList({
   );
 }
 
-function measureContainerWidth(element: HTMLElement | null): number {
-  if (!element) return 0;
-  return (
-    element.clientWidth || Math.round(element.getBoundingClientRect().width)
-  );
-}
-
 export function SubagentsPanel({
   state,
   onOpen,
@@ -299,6 +296,7 @@ export function SubagentsPanel({
   projectPath,
   parentEvents,
   openFile,
+  openHtmlPreview,
   active = false,
   connected = true,
 }: {
@@ -311,14 +309,18 @@ export function SubagentsPanel({
   projectPath?: string;
   parentEvents?: readonly Event[];
   openFile?: (path: string) => void;
+  openHtmlPreview?: (target: HtmlPreviewRequest) => void;
   active?: boolean;
   connected?: boolean;
 }) {
   const railId = useId();
   const workspaceRef = useRef<HTMLDivElement>(null);
-  const [isNarrow, setIsNarrow] = useState(false);
-  const [wideRailOpen, setWideRailOpen] = useState(true);
-  const [narrowDrawerOpen, setNarrowDrawerOpen] = useState(false);
+  const rail = useWorkspaceRail(workspaceRef, {
+    defaultWideOpen: true,
+    watchKey: state.tasks.length > 0,
+  });
+  const isNarrow = rail.isNarrow;
+  const listVisible = rail.open;
 
   const panelScope = JSON.stringify([hostId, sessionId]);
   const [selectionState, setSelectionState] = useState<{
@@ -361,48 +363,6 @@ export function SubagentsPanel({
       pinnedTaskId: nextPinnedId,
     });
   }
-
-  useLayoutEffect(() => {
-    const el = workspaceRef.current;
-    if (!el) return;
-    const initialWidth = measureContainerWidth(el);
-    if (initialWidth > 0) {
-      setIsNarrow(initialWidth < SUBAGENTS_SPLIT_MIN_WIDTH);
-    }
-    if (typeof ResizeObserver === "undefined") return;
-    const observer = new ResizeObserver((entries) => {
-      const entryWidth = entries[0]?.contentRect?.width;
-      const width =
-        entryWidth && entryWidth > 0
-          ? Math.round(entryWidth)
-          : measureContainerWidth(el);
-      if (width > 0) {
-        const nextNarrow = width < SUBAGENTS_SPLIT_MIN_WIDTH;
-        setIsNarrow((prev) => {
-          if (prev !== nextNarrow && nextNarrow) {
-            setNarrowDrawerOpen(false);
-          }
-          return nextNarrow;
-        });
-      }
-    });
-    observer.observe(el);
-    return () => observer.disconnect();
-  }, [state.tasks.length > 0]);
-
-  const listVisible = isNarrow ? narrowDrawerOpen : wideRailOpen;
-
-  useEffect(() => {
-    if (!isNarrow || !narrowDrawerOpen) return;
-    const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === "Escape") {
-        event.stopPropagation();
-        setNarrowDrawerOpen(false);
-      }
-    };
-    window.addEventListener("keydown", onKeyDown, true);
-    return () => window.removeEventListener("keydown", onKeyDown, true);
-  }, [isNarrow, narrowDrawerOpen]);
 
   const transcript = useSubagentTranscript(
     hostId,
@@ -537,6 +497,7 @@ export function SubagentsPanel({
     events: transcript.events,
     parentEvents,
     openFile,
+    openHtmlPreview,
     reportError: setInlineRefError,
   });
 
@@ -599,10 +560,7 @@ export function SubagentsPanel({
   );
   const roleLabel = selected.agent_type?.trim();
   const hasDuration = selected.started_at !== null;
-  const toggleList = () => {
-    if (isNarrow) setNarrowDrawerOpen((open) => !open);
-    else setWideRailOpen((open) => !open);
-  };
+  const toggleList = rail.toggle;
 
   return (
     <div
@@ -796,18 +754,14 @@ export function SubagentsPanel({
             )}
           </div>
         </div>
-        {isNarrow && listVisible && (
-          <div
-            className="subagents-drawer-scrim"
-            aria-hidden="true"
-            onClick={() => setNarrowDrawerOpen(false)}
-          />
-        )}
-        <aside
+        <WorkspaceSideRail
           id={railId}
+          label="子智能体列表"
           className="subagents-rail"
-          aria-label="子智能体列表"
-          hidden={!listVisible}
+          scrimClassName="subagents-drawer-scrim"
+          open={listVisible}
+          narrow={isNarrow}
+          onClose={() => rail.setOpen(false)}
         >
           <SubagentsTaskList
             state={state}
@@ -821,11 +775,11 @@ export function SubagentsPanel({
                 propTaskId: taskId,
                 pinnedTaskId: task.id,
               });
-              if (isNarrow) setNarrowDrawerOpen(false);
+              rail.closeNarrow();
               onOpen?.(task);
             }}
           />
-        </aside>
+        </WorkspaceSideRail>
       </div>
     </div>
   );

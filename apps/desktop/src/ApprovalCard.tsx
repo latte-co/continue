@@ -70,22 +70,24 @@ export function ApprovalCard({
         aria-label="问题交互暂不可用"
       >
         <header>
-          <MessageCircleQuestion size={16} />
-          需要你的回答
+          <MessageCircleQuestion size={14} aria-hidden="true" />
+          <span>需要你的回答</span>
         </header>
-        <p>
+        <p className="approval-summary">
           当前主机服务尚不支持问题交互，请更新服务后使用。你也可以跳过这次问题，让模型继续。
         </p>
-        <div className="approval-actions">
-          <Button
-            variant="subtle"
-            size="md"
-            disabled={disabled || busy}
-            onClick={() => onDecision(false)}
-          >
-            {busy ? "正在提交…" : "跳过问题"}
-          </Button>
-        </div>
+        <footer>
+          <div className="approval-actions">
+            <Button
+              variant="subtle"
+              size="sm"
+              disabled={disabled || busy}
+              onClick={() => onDecision(false)}
+            >
+              {busy ? "正在提交…" : "跳过问题"}
+            </Button>
+          </div>
+        </footer>
       </section>
     );
   }
@@ -203,7 +205,7 @@ export function ApprovalCard({
   return (
     <section className="approval-card" aria-label={`${label}，需要确认`}>
       <header>
-        <Icon size={16} aria-hidden="true" />
+        <Icon size={14} aria-hidden="true" />
         <span>{category}</span>
       </header>
       <p className="approval-summary">{question}</p>
@@ -218,7 +220,7 @@ export function ApprovalCard({
         <div className="approval-actions">
           <Button
             variant="subtle"
-            size="md"
+            size="sm"
             disabled={disabled || busy}
             onClick={() => onDecision(false)}
           >
@@ -226,7 +228,7 @@ export function ApprovalCard({
           </Button>
           <Button
             variant="primary"
-            size="md"
+            size="sm"
             busy={busy}
             disabled={disabled || busy}
             onClick={() => onDecision(true)}

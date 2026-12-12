@@ -1,4 +1,4 @@
-import { MessagesSquare } from "lucide-react";
+import { CornerDownRight } from "lucide-react";
 import { CopyButton } from "./MessageContent";
 import { MessageTimestamp } from "./MessageTimestamp";
 
@@ -17,8 +17,8 @@ export function ReplyActions({
       {askInSideChat && (
         <button
           className="icon-button"
-          aria-label="在侧边聊天中追问"
-          title="在侧边聊天中引用这条回复或选中文字"
+          aria-label="在任务分支中追问"
+          title="在任务分支中引用这条回复或选中文字"
           onMouseDown={(e) => e.preventDefault()}
           onClick={(e) => {
             const turn = e.currentTarget.closest(".conversation-turn");
@@ -38,7 +38,7 @@ export function ReplyActions({
             askInSideChat(selected || text);
           }}
         >
-          <MessagesSquare size={14} />
+          <CornerDownRight size={14} />
         </button>
       )}
       <MessageTimestamp at={at} label="回复时间" />

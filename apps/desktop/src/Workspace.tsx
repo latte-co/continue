@@ -1,12 +1,15 @@
 import { SourcePreview } from "./SourcePreview";
 import { BrowserPane } from "./BrowserPane";
+import { HtmlPreviewPane } from "./HtmlPreviewPane";
 import { SiteIcon } from "./SiteIcon";
 import { TaskChangesView } from "./TaskChangesView";
 import { ChangesView } from "./ChangesView";
+import type { HtmlPreviewRequest } from "./messageActions";
 import {
   openSubagent,
   openArtifact,
   openBrowser,
+  openHtmlPreview,
   openSideChatTab,
   readWorkspace,
   requestSideChatFocus,
@@ -28,6 +31,7 @@ import {
   Bot,
   ChevronDown,
   ChevronRight,
+  CornerDownRight,
   CornerUpLeft,
   Folder,
   FolderOpen,
@@ -42,9 +46,6 @@ import {
   X,
   PanelRight,
   Maximize2,
-  MessageCircle,
-  MoreHorizontal,
-  Pencil,
 } from "lucide-react";
 import type { Event, Project, TerminalInfo } from "./protocol";
 import { request, message } from "./api";
@@ -69,7 +70,7 @@ import {
 } from "./gitRepositories";
 import { SidebarToggle } from "./SidebarToggle";
 import { useStatusIssues } from "./statusNotices";
-import { SideChatHistoryButton } from "./SideChatHistory";
+import { SideChatPaneShell } from "./SideChatPaneShell";
 import { SideChatRenameDialog } from "./SideChatRenameDialog";
 import { publishSideChatSession } from "./sideChatSessionSync";
 import { CardList, IconButton, MenuRow, NavRow, Popover } from "./ui";
@@ -148,7 +149,6 @@ function ConversationTab({
         onClick={select}
         onKeyDown={onKeyDown}
       >
-        <MessageCircle size={16} />
         <span>{title}</span>
       </button>
     </div>
@@ -170,9 +170,10 @@ type TerminalTab = Extract<Tab, { kind: "terminal" }>;
 
 const labels = {
   taskInfo: "任务摘要",
-  sideChat: "侧边聊天",
+  sideChat: "任务分支",
   artifact: "文件产物",
   browser: "浏览器",
+  htmlPreview: "HTML 预览",
   terminal: "终端",
   files: "文件",
   diff: "变更",
@@ -227,9 +228,10 @@ function pruneRetainedWorkspacePages(
 
 const icons = {
   taskInfo: Info,
-  sideChat: MessageCircle,
+  sideChat: CornerDownRight,
   artifact: FileText,
   browser: Globe2,
+  htmlPreview: Globe2,
   subagents: Bot,
   terminal: TerminalSquare,
   files: Files,
@@ -250,8 +252,9 @@ export function Workspace({
   sessionId,
   parentEvents,
   openFile,
+  openHtmlPreview: onOpenHtmlPreview,
   lastTurnVersion,
-  conversationTitle = "对话",
+  conversationTitle = "任务",
   sidebarOpen = true,
   toggleSidebar,
   hostId,
@@ -273,6 +276,7 @@ export function Workspace({
   sessionId?: string;
   parentEvents?: readonly Event[];
   openFile?: (path: string) => void;
+  openHtmlPreview?: (target: HtmlPreviewRequest) => void;
   lastTurnVersion?: string;
   conversationTitle?: string;
   sidebarOpen?: boolean;
@@ -349,6 +353,7 @@ export function Workspace({
             sessionId={selected ? sessionId : page.sessionId}
             parentEvents={selected ? parentEvents : undefined}
             openFile={selected ? openFile : undefined}
+            openHtmlPreview={selected ? onOpenHtmlPreview : undefined}
             lastTurnVersion={selected ? lastTurnVersion : undefined}
             conversationTitle={selected ? conversationTitle : ""}
             sidebarOpen={sidebarOpen}
@@ -383,6 +388,7 @@ const WorkspacePage = memo(function WorkspacePage({
   sessionId,
   parentEvents,
   openFile,
+  openHtmlPreview: onOpenHtmlPreview,
   lastTurnVersion,
   conversationTitle,
   sidebarOpen,
@@ -412,6 +418,7 @@ const WorkspacePage = memo(function WorkspacePage({
   sessionId?: string;
   parentEvents?: readonly Event[];
   openFile?: (path: string) => void;
+  openHtmlPreview?: (target: HtmlPreviewRequest) => void;
   lastTurnVersion?: string;
   conversationTitle: string;
   sidebarOpen: boolean;
@@ -473,14 +480,12 @@ const WorkspacePage = memo(function WorkspacePage({
     },
   ]);
   const [menu, setMenu] = useState(false);
-  const [sideMenuOpen, setSideMenuOpen] = useState(false);
   const [dirMenuOpen, setDirMenuOpen] = useState(false);
   const [dirHistoryVersion, bumpDirHistory] = useState(0);
   const [resolvedWorkdirs, setResolvedWorkdirs] = useState<
     Record<string, { projectCwd: string; agentCwd?: string }>
   >({});
   const [renamingSideTab, setRenamingSideTab] = useState<SideTab | null>(null);
-  const sideMenuTrigger = useRef<HTMLButtonElement>(null);
   const dirMenuTrigger = useRef<HTMLButtonElement>(null);
   const terminalHandles = useRef(new Map<string, TerminalPaneHandle>());
   const previousCwds = useRef(new Map<string, string>());
@@ -593,12 +598,10 @@ const WorkspacePage = memo(function WorkspacePage({
   useEffect(() => {
     if (!active) {
       setMenu(false);
-      setSideMenuOpen(false);
       setDirMenuOpen(false);
     }
   }, [active]);
   useEffect(() => {
-    setSideMenuOpen(false);
     setDirMenuOpen(false);
   }, [hostId, sessionId, current, conversationActive]);
 
@@ -776,7 +779,7 @@ const WorkspacePage = memo(function WorkspacePage({
         previousCwds.current.delete(tab.id);
       }
       if (tab.kind === "sideChat") {
-        if (!closeSideChat) throw new Error("无法关闭侧边聊天");
+        if (!closeSideChat) throw new Error("无法关闭任务分支");
         await closeSideChat(tab.id);
       }
       setTabs((tabs) => tabs.filter((t) => t.id !== tab.id));
@@ -1115,7 +1118,9 @@ const WorkspacePage = memo(function WorkspacePage({
                 ? `${tab.terminal.title} (${badge}) · ${tab.hostName ?? hostName}`
                 : `${tab.terminal.title} · ${tab.hostName ?? hostName}`;
             })()
-          : tab.kind === "turnChanges" || tab.kind === "browser"
+          : tab.kind === "turnChanges" ||
+              tab.kind === "browser" ||
+              tab.kind === "htmlPreview"
             ? tab.title
             : labels[tab.kind];
   return (
@@ -1216,33 +1221,6 @@ const WorkspacePage = memo(function WorkspacePage({
           </IconButton>
         )}
         <div className="workspace-header-space" data-tauri-drag-region />
-        {canOpenSideChat && sessionId && activeSideTab && (
-          <>
-            <IconButton
-              ref={sideMenuTrigger}
-              size="sm"
-              active={sideMenuOpen}
-              className="panel-toggle"
-              label="侧边聊天操作"
-              title="侧边聊天操作"
-              aria-haspopup="menu"
-              aria-expanded={sideMenuOpen}
-              disabled={busy}
-              onClick={() => setSideMenuOpen((value) => !value)}
-            >
-              <MoreHorizontal size={15.5} aria-hidden="true" />
-            </IconButton>
-            <SideChatHistoryButton
-              key={JSON.stringify(["side-chat-history", hostId, sessionId])}
-              hostId={hostId}
-              parentId={sessionId}
-              currentId={sideChatId(current)}
-              onOpen={(id, tabTitle, customTitle) =>
-                openSideChatTab(workspaceId, id, false, tabTitle, customTitle)
-              }
-            />
-          </>
-        )}
         {activeTerminalTab && activeTerminalProject && (
           <button
             ref={dirMenuTrigger}
@@ -1557,35 +1535,6 @@ const WorkspacePage = memo(function WorkspacePage({
           )}
         </Popover>
       )}
-      {sideMenuOpen && activeSideTab && (
-        <Popover
-          open
-          anchorRef={sideMenuTrigger}
-          align="end"
-          minWidth={184}
-          role="menu"
-          label="侧边聊天操作"
-          className="session-context-menu"
-          onContextMenu={(event) => event.preventDefault()}
-          onClose={(restoreFocus = true) => {
-            setSideMenuOpen(false);
-            if (restoreFocus) sideMenuTrigger.current?.focus();
-          }}
-        >
-          <MenuRow
-            role="menuitem"
-            disabled={busy || (!activeSideTab.draft && !connected)}
-            leading={<Pencil size={15} />}
-            onClick={() => {
-              const target = activeSideTab;
-              setSideMenuOpen(false);
-              setRenamingSideTab(target);
-            }}
-          >
-            重命名
-          </MenuRow>
-        </Popover>
-      )}
       {renamingSideTab && (
         <SideChatRenameDialog
           open
@@ -1593,7 +1542,7 @@ const WorkspacePage = memo(function WorkspacePage({
           onClose={() => setRenamingSideTab(null)}
           onSave={async (nextTitle) => {
             const targetSideId = sideChatId(renamingSideTab.id);
-            if (!targetSideId) throw new Error("侧边聊天 ID 无效");
+            if (!targetSideId) throw new Error("任务分支 ID 无效");
             const latest = readWorkspace(workspaceId).tabs.find(
               (tab): tab is SideTab =>
                 tab.kind === "sideChat" && tab.id === renamingSideTab.id,
@@ -1611,7 +1560,7 @@ const WorkspacePage = memo(function WorkspacePage({
               response.kind !== "session" ||
               response.session.id !== targetSideId
             )
-              throw new Error("无法修改侧边聊天标题");
+              throw new Error("无法修改任务分支标题");
             setSideChatTitle(
               workspaceId,
               targetSideId,
@@ -1643,10 +1592,26 @@ const WorkspacePage = memo(function WorkspacePage({
             !tabProject ? (
               <div className="workspace-empty">选择项目后打开此标签。</div>
             ) : tab.kind === "sideChat" ? (
-              renderSideChat?.(
-                tab,
-                active && !conversationActive && current === tab.id && !busy,
-              )
+              <SideChatPaneShell
+                hostId={hostId}
+                parentId={sessionId}
+                currentId={sideChatId(tab.id)}
+                title={title(tab)}
+                draft={tab.draft}
+                active={active && !conversationActive && current === tab.id}
+                canManage={Boolean(canOpenSideChat && sessionId)}
+                busy={busy}
+                connected={connected}
+                onRename={() => setRenamingSideTab(tab)}
+                onOpenHistory={(id, tabTitle, customTitle) =>
+                  openSideChatTab(workspaceId, id, false, tabTitle, customTitle)
+                }
+              >
+                {renderSideChat?.(
+                  tab,
+                  active && !conversationActive && current === tab.id && !busy,
+                )}
+              </SideChatPaneShell>
             ) : tab.kind === "taskInfo" ? (
               taskInfo
             ) : tab.kind === "browser" ? (
@@ -1655,6 +1620,18 @@ const WorkspacePage = memo(function WorkspacePage({
                 tab={tab}
                 active={
                   active && !conversationActive && current === tab.id && !menu
+                }
+              />
+            ) : tab.kind === "htmlPreview" ? (
+              <HtmlPreviewPane
+                hostId={tabHostId}
+                project={tabProject}
+                tab={tab}
+                active={
+                  active &&
+                  !conversationActive &&
+                  current === tab.id &&
+                  (tab.source === "local" || connected)
                 }
               />
             ) : tab.kind === "terminal" ? (
@@ -1756,6 +1733,7 @@ const WorkspacePage = memo(function WorkspacePage({
                 projectPath={project?.path}
                 parentEvents={parentEvents}
                 openFile={openFile}
+                openHtmlPreview={onOpenHtmlPreview}
                 connected={connected}
                 active={
                   active &&
@@ -1807,6 +1785,23 @@ const WorkspacePage = memo(function WorkspacePage({
                     }),
                   )
                 }
+                openHtmlPreview={(target) => {
+                  try {
+                    openHtmlPreview(
+                      workspaceId,
+                      {
+                        ...target,
+                        hostId: tabHostId,
+                        hostName: tab.hostName ?? hostName,
+                        project:
+                          target.source === "project" ? tabProject : undefined,
+                      },
+                      true,
+                    );
+                  } catch (e) {
+                    setError(message(e));
+                  }
+                }}
                 active={
                   active &&
                   !conversationActive &&

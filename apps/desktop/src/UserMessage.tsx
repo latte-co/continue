@@ -134,7 +134,6 @@ export const UserMessage = memo(function UserMessage({
                       className="composer-inline-reference user-inline-reference"
                       title={reference.path}
                     >
-                      <small>引用</small>
                       <span className="composer-inline-image">
                         <AttachmentImage
                           reference={reference}

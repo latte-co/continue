@@ -12,6 +12,7 @@ import type { Annotation } from "./annotations";
 import { useState } from "react";
 import { MessageActionsProvider } from "./MessageContent";
 import { copyText } from "./clipboard";
+import annotationsCss from "./annotations.css?inline";
 vi.mock("./clipboard", () => ({
   copyText: vi.fn().mockResolvedValue(undefined),
 }));
@@ -224,7 +225,7 @@ it("dismisses stale selection on scroll and hide, and reuses the side-chat callb
   fireEvent.pointerDown(document.body);
   expect(screen.queryByRole("menu")).toBeNull();
   select(screen.getByText("原文"));
-  fireEvent.click(screen.getByRole("menuitem", { name: "在侧边聊天中提问" }));
+  fireEvent.click(screen.getByRole("menuitem", { name: "在任务分支中提问" }));
   expect(side).toHaveBeenCalledWith("原文");
   select(screen.getByText("原文"));
   fireEvent.click(screen.getByRole("menuitem", { name: "添加注释" }));
@@ -262,8 +263,8 @@ it("keeps same-line annotation markers individually accessible and rejects a cha
       onRemove={vi.fn()}
     />,
   );
-  const first = screen.getByRole("button", { name: "编辑注释 1" });
-  const second = screen.getByRole("button", { name: "编辑注释 2" });
+  const first = screen.getByRole("button", { name: "查看注释 1" });
+  const second = screen.getByRole("button", { name: "查看注释 2" });
   expect(first.style.top).not.toBe(second.style.top);
   view.rerender(
     <AnnotatedMessage
@@ -275,7 +276,7 @@ it("keeps same-line annotation markers individually accessible and rejects a cha
       onRemove={vi.fn()}
     />,
   );
-  expect(screen.queryByRole("button", { name: "编辑注释 1" })).toBeNull();
+  expect(screen.queryByRole("button", { name: "查看注释 1" })).toBeNull();
 });
 
 it("supports keyboard selection and rejects a stale selection after it moves to another message", () => {
@@ -303,7 +304,7 @@ it("supports keyboard selection and rejects a stale selection after it moves to 
   act(() => add.focus());
   fireEvent.keyDown(add, { key: "ArrowRight" });
   expect(document.activeElement).toBe(
-    screen.getByRole("menuitem", { name: "在侧边聊天中提问" }),
+    screen.getByRole("menuitem", { name: "在任务分支中提问" }),
   );
   range.selectNodeContents(screen.getByText("外部文字"));
   window.getSelection()!.removeAllRanges();
@@ -431,8 +432,8 @@ it("suppresses only a selecting gesture's release, not a second click or keyboar
   expect(openFile).toHaveBeenCalledTimes(3);
 });
 
-it.each(["outside", "提交注释", "Escape"])(
-  "restores a surviving annotation marker after %s",
+it.each(["outside", "Escape"])(
+  "restores a surviving annotation marker after closing detail popover via %s",
   async (action) => {
     vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockReturnValue(
       rect as DOMRect,
@@ -447,17 +448,83 @@ it.each(["outside", "提交注释", "Escape"])(
         onRemove={vi.fn()}
       />,
     );
-    const marker = screen.getByRole("button", { name: "编辑注释 1" });
+    const marker = screen.getByRole("button", { name: "查看注释 1" });
     fireEvent.click(marker);
+    expect(screen.getByRole("dialog", { name: "注释 1" })).toBeTruthy();
     if (action === "Escape")
-      fireEvent.keyDown(screen.getByRole("textbox"), { key: "Escape" });
-    else if (action === "outside")
-      fireEvent.pointerDown(document.querySelector(".annotation-backdrop")!);
-    else fireEvent.click(screen.getByRole("button", { name: action }));
+      fireEvent.keyDown(screen.getByRole("dialog", { name: "注释 1" }), {
+        key: "Escape",
+      });
+    else fireEvent.pointerDown(document.querySelector(".annotation-backdrop")!);
     await act(async () => {});
     expect(document.activeElement).toBe(marker);
   },
 );
+
+it("shows both selected quote and user comment in the marker detail popover and supports inline editing", async () => {
+  vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockReturnValue(
+    rect as DOMRect,
+  );
+  function Harness() {
+    const [entries, setEntries] = useState<Annotation[]>([
+      { ...base, comment: "" },
+    ]);
+    return (
+      <AnnotatedMessage
+        text="原文"
+        message={2}
+        entries={entries}
+        enabled
+        onSave={(entry) => {
+          setEntries((prev) =>
+            prev.map((item) => (item.id === entry.id ? entry : item)),
+          );
+          return null;
+        }}
+        onRemove={(id) =>
+          setEntries((prev) => prev.filter((item) => item.id !== id))
+        }
+      />
+    );
+  }
+  const view = render(<Harness />);
+  const marker = screen.getByRole("button", { name: "查看注释 1" });
+  const group = view.container.querySelector(".annotation-mark-group")!;
+  expect(group.getAttribute("data-active")).toBeNull();
+
+  fireEvent.click(marker);
+  expect(group.getAttribute("data-active")).toBe("true");
+  const dialog = screen.getByRole("dialog", { name: "注释 1" });
+  expect(dialog.querySelector("blockquote")?.textContent).toBe("原文");
+  expect(dialog.textContent).toContain("所选文本：");
+  expect(dialog.textContent).toContain("用户评论：");
+
+  // Empty comment offers an inline click-to-add trigger; Escape cancels back to detail view.
+  fireEvent.click(screen.getByRole("button", { name: "暂无评论，点击添加…" }));
+  const input = screen.getByRole("textbox", { name: "编辑注释 1 评论" });
+  fireEvent.keyDown(input, { key: "Escape" });
+  expect(screen.getByRole("dialog", { name: "注释 1" })).toBeTruthy();
+  expect(screen.queryByRole("textbox", { name: "编辑注释 1 评论" })).toBeNull();
+
+  // Clicking the pencil button edits and saves the comment while keeping the detail popover open.
+  fireEvent.click(screen.getByRole("button", { name: "编辑注释" }));
+  fireEvent.change(screen.getByRole("textbox", { name: "编辑注释 1 评论" }), {
+    target: { value: "改成更简洁的表达" },
+  });
+  fireEvent.click(screen.getByRole("button", { name: "提交注释" }));
+  expect(screen.getByRole("dialog", { name: "注释 1" })).toBeTruthy();
+  expect(screen.getByText("改成更简洁的表达")).toBeTruthy();
+  expect(dialog.querySelector("blockquote")?.textContent).toBe("原文");
+
+  // Pressing Escape closes the detail popover and restores focus to the marker.
+  fireEvent.keyDown(screen.getByRole("dialog", { name: "注释 1" }), {
+    key: "Escape",
+  });
+  await act(async () => {});
+  expect(screen.queryByRole("dialog", { name: "注释 1" })).toBeNull();
+  expect(group.getAttribute("data-active")).toBeNull();
+  expect(document.activeElement).toBe(marker);
+});
 
 it("does not steal focus from the activated side-chat composer", async () => {
   const side = vi.fn(() =>
@@ -478,7 +545,7 @@ it("does not steal focus from the activated side-chat composer", async () => {
     </>,
   );
   select(screen.getByText("原文"));
-  fireEvent.click(screen.getByRole("menuitem", { name: "在侧边聊天中提问" }));
+  fireEvent.click(screen.getByRole("menuitem", { name: "在任务分支中提问" }));
   await act(async () => {});
   expect(side).toHaveBeenCalledWith("原文");
   expect(document.activeElement).toBe(
@@ -731,7 +798,7 @@ it("offers Add to main conversation alongside Add annotation when addToMainChat 
   );
   select(screen.getByText("终值与 Stage1 排行的差异"));
   const annotate = screen.getByRole("menuitem", { name: "添加注释" });
-  const toMain = screen.getByRole("menuitem", { name: "添加到主对话" });
+  const toMain = screen.getByRole("menuitem", { name: "添加到主任务" });
   act(() => annotate.focus());
   fireEvent.keyDown(annotate, { key: "ArrowRight" });
   expect(document.activeElement).toBe(toMain);
@@ -807,7 +874,7 @@ it("restores focus with preventScroll and never mutates annotated-message paddin
   }
 
   // Open from marker and delete it so trigger disconnects and cleanup runs
-  const marker = screen.getByRole("button", { name: "编辑注释 1" });
+  const marker = screen.getByRole("button", { name: "查看注释 1" });
   fireEvent.click(marker);
   focusCalls.length = 0;
   fireEvent.click(screen.getByRole("button", { name: "删除注释" }));
@@ -851,7 +918,7 @@ it("shows and updates the selection action menu on fast mouse release outside th
 
   expect(screen.getByRole("menuitem", { name: "添加注释" })).toBeTruthy();
   expect(
-    screen.getByRole("menuitem", { name: "在侧边聊天中提问" }),
+    screen.getByRole("menuitem", { name: "在任务分支中提问" }),
   ).toBeTruthy();
 
   // 2. Queued post-mouseup `selectionchange` refines the range from [0, 4] -> [0, 6]
@@ -865,7 +932,7 @@ it("shows and updates the selection action menu on fast mouse release outside th
     document.dispatchEvent(new Event("selectionchange"));
   });
 
-  fireEvent.click(screen.getByRole("menuitem", { name: "在侧边聊天中提问" }));
+  fireEvent.click(screen.getByRole("menuitem", { name: "在任务分支中提问" }));
   expect(sideChat).toHaveBeenCalledWith("快速划词测试");
 
   // 3. Ultra-fast press-release where selection is still collapsed during synchronous mouseup
@@ -884,11 +951,11 @@ it("shows and updates the selection action menu on fast mouse release outside th
   });
 
   expect(screen.getByRole("menuitem", { name: "添加注释" })).toBeTruthy();
-  fireEvent.click(screen.getByRole("menuitem", { name: "在侧边聊天中提问" }));
+  fireEvent.click(screen.getByRole("menuitem", { name: "在任务分支中提问" }));
   expect(sideChat).toHaveBeenLastCalledWith("划词测试段落");
 });
 
-it("anchors compact 5px-radius token-styled superscript keycap markers at the highlight corner without raw royal-blue fills", () => {
+it("renders theme-colored number-only speech-bubble markers and keeps annotation chrome neutral", () => {
   const sample = "原有 5 个未提交测试改动保持不变";
   const quote = "未提交测试改动";
   const start = sample.indexOf(quote);
@@ -919,16 +986,157 @@ it("anchors compact 5px-radius token-styled superscript keycap markers at the hi
   expect(group).toBeTruthy();
   expect(highlight).toBeTruthy();
   expect(marker).toBeTruthy();
+  expect(marker.querySelector("svg")).toBeNull();
+  expect(marker.textContent).toBe("1");
+
+  // Resting text uses a soft bottom underline until pending/active/hovered.
+  const highlightStyle = window.getComputedStyle(highlight);
+  expect(highlightStyle.boxShadow).toContain("inset 0 -1.5px 0");
 
   const style = window.getComputedStyle(marker);
-  expect(style.height).toBe("16px");
+  expect(style.height).toBe("17px");
   expect(style.borderRadius).toBe("var(--radius-badge)");
-  expect(style.backgroundColor).not.toBe("#2f6fed");
-  expect(style.backgroundColor).not.toBe("rgb(47, 111, 237)");
+  expect(annotationsCss).toContain(
+    "--annotation-bubble-bg: var(--color-primary);",
+  );
+  expect(annotationsCss).toContain(".annotation-marker::after");
 
-  // Corner superscript sits 9px above the highlight's top edge rather than 18px into the previous line.
+  // Keep summary chip, quote rail, editor focus, and index badge neutral (no primary accent bleed).
+  for (const selector of [
+    /\.annotation-chip\s*\{([^}]*)\}/,
+    /\.annotation-editor-quote\s*\{([^}]*)\}/,
+    /\.annotation-editor:focus-within\s*\{([^}]*)\}/,
+    /\.annotation-index\s*\{([^}]*)\}/,
+    /\.annotation-copy blockquote\s*\{([^}]*)\}/,
+  ]) {
+    const match = annotationsCss.match(selector);
+    expect(match?.[1]).toBeTruthy();
+    expect(match?.[1]).not.toContain("--color-primary");
+  }
+
+  // Trailing bubble sits to the right of the selected line and vertically centered on that line.
+  expect(parseFloat(marker.style.left)).toBe(
+    Math.round(
+      parseFloat(highlight.style.left) + parseFloat(highlight.style.width) + 8,
+    ),
+  );
   expect(parseFloat(marker.style.top)).toBe(
-    parseFloat(highlight.style.top) - 9,
+    Math.round(
+      parseFloat(highlight.style.top) +
+        (parseFloat(highlight.style.height) - 20) / 2,
+    ),
+  );
+});
+
+it("aligns all annotation markers onto a single right-hand vertical rail regardless of line length", () => {
+  const firstLine = "第一行很长很长的一段说明文字，用于测试右侧统一对齐轨道。";
+  const secondLine = "短尾。";
+  const sample = `${firstLine}\n\n${secondLine}`;
+  const quoteA = "第一行很长";
+  const quoteB = "短尾";
+  const origGetClientRects = Range.prototype.getClientRects;
+  const rectA = {
+    left: 100,
+    top: 40,
+    right: 220,
+    bottom: 60,
+    width: 120,
+    height: 20,
+    x: 100,
+    y: 40,
+    toJSON: () => ({}),
+  };
+  const rectB = {
+    left: 100,
+    top: 84,
+    right: 136,
+    bottom: 104,
+    width: 36,
+    height: 20,
+    x: 100,
+    y: 84,
+    toJSON: () => ({}),
+  };
+  vi.spyOn(Range.prototype, "getClientRects").mockImplementation(function (
+    this: Range,
+  ) {
+    const text = this.toString();
+    if (text === quoteA) return [rectA] as unknown as DOMRectList;
+    if (text === quoteB) return [rectB] as unknown as DOMRectList;
+    return origGetClientRects.call(this);
+  });
+  const origBox = HTMLElement.prototype.getBoundingClientRect;
+  vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(
+    function (this: HTMLElement) {
+      if (this.classList.contains("conversation-scroll")) {
+        return {
+          left: 0,
+          top: 0,
+          right: 900,
+          bottom: 600,
+          width: 900,
+          height: 600,
+          x: 0,
+          y: 0,
+          toJSON: () => ({}),
+        } as DOMRect;
+      }
+      if (
+        this.classList.contains("annotated-message") ||
+        this.classList.contains("annotation-body")
+      ) {
+        return {
+          left: 100,
+          top: 20,
+          right: 760,
+          bottom: 200,
+          width: 660,
+          height: 180,
+          x: 100,
+          y: 20,
+          toJSON: () => ({}),
+        } as DOMRect;
+      }
+      return origBox.call(this);
+    },
+  );
+  // Markdown puts a single "\n" text node between sibling <p> elements in root.textContent.
+  const renderedText = `${firstLine}\n${secondLine}`;
+  const startB = renderedText.indexOf(quoteB);
+  const view = render(
+    <div className="conversation-scroll">
+      <AnnotatedMessage
+        text={sample}
+        message={2}
+        entries={[
+          {
+            id: "rail-1",
+            quote: quoteA,
+            comment: "长行注释",
+            source: { message: 2, start: 0, end: quoteA.length },
+          },
+          {
+            id: "rail-2",
+            quote: quoteB,
+            comment: "短行注释",
+            source: { message: 2, start: startB, end: startB + quoteB.length },
+          },
+        ]}
+        enabled
+        onSave={() => null}
+        onRemove={vi.fn()}
+      />
+    </div>,
+  );
+  const markers = Array.from(
+    view.container.querySelectorAll<HTMLElement>("button.annotation-marker"),
+  );
+  expect(markers).toHaveLength(2);
+  // Both markers align on the exact same right-hand rail outside the 660px prose column (660 + 8 = 668).
+  expect(parseFloat(markers[0].style.left)).toBe(668);
+  expect(parseFloat(markers[1].style.left)).toBe(668);
+  expect(parseFloat(markers[1].style.top)).toBeGreaterThan(
+    parseFloat(markers[0].style.top),
   );
 });
 
@@ -1011,4 +1219,322 @@ it("anchors downward multi-line and top-clipped selections below the visible sel
   // Placed 8px below lastLine.bottom (342 + 8 = 350), never pinned to top: 8px over the 44px tabbar!
   expect(topPx).toBe(350);
   expect(topPx).toBeGreaterThanOrEqual(52);
+});
+
+it("keeps consecutive-line markers inside the owning message without cascading vertical drift", () => {
+  const lines = [
+    "第一行正文内容测试",
+    "第二行正文内容测试",
+    "第三行正文内容测试",
+    "第四行正文内容测试",
+  ];
+  const sample = lines.join("\n\n");
+  const renderedText = lines.join("\n");
+  const lineHeight = 23.1;
+  const messageTop = 20;
+  const messageHeight = lineHeight * lines.length;
+  const origGetClientRects = Range.prototype.getClientRects;
+  vi.spyOn(Range.prototype, "getClientRects").mockImplementation(function (
+    this: Range,
+  ) {
+    const idx = lines.indexOf(this.toString());
+    if (idx !== -1) {
+      const top = messageTop + idx * lineHeight + 2;
+      return [
+        {
+          left: 16,
+          top,
+          right: 200,
+          bottom: top + 19,
+          width: 184,
+          height: 19,
+          x: 16,
+          y: top,
+          toJSON: () => ({}),
+        },
+      ] as unknown as DOMRectList;
+    }
+    return origGetClientRects.call(this);
+  });
+  const origBox = HTMLElement.prototype.getBoundingClientRect;
+  vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(
+    function (this: HTMLElement) {
+      if (this.classList.contains("conversation-scroll")) {
+        return {
+          left: 0,
+          top: 0,
+          right: 360,
+          bottom: 600,
+          width: 360,
+          height: 600,
+          x: 0,
+          y: 0,
+          toJSON: () => ({}),
+        } as DOMRect;
+      }
+      if (
+        this.classList.contains("annotated-message") ||
+        this.classList.contains("annotation-body")
+      ) {
+        return {
+          left: 16,
+          top: messageTop,
+          right: 344,
+          bottom: messageTop + messageHeight,
+          width: 328,
+          height: messageHeight,
+          x: 16,
+          y: messageTop,
+          toJSON: () => ({}),
+        } as DOMRect;
+      }
+      return origBox.call(this);
+    },
+  );
+  const entries = lines.map((line, i) => {
+    const start = renderedText.indexOf(line);
+    return {
+      id: `line-${i + 1}`,
+      quote: line,
+      comment: `第 ${i + 1} 行批注`,
+      source: { message: 2, start, end: start + line.length },
+    };
+  });
+  const view = render(
+    <div className="conversation-scroll">
+      <AnnotatedMessage
+        text={sample}
+        message={2}
+        entries={entries}
+        enabled
+        onSave={() => null}
+        onRemove={vi.fn()}
+      />
+    </div>,
+  );
+  const markers = Array.from(
+    view.container.querySelectorAll<HTMLElement>("button.annotation-marker"),
+  );
+  expect(markers).toHaveLength(4);
+  const tops = markers.map((m) => parseFloat(m.style.top));
+  // Each marker stays centered on its own 23.1px line with 0px drift and within the message height.
+  expect(tops).toEqual([2, 25, 48, 71]);
+  for (const top of tops) {
+    expect(top + 20).toBeLessThanOrEqual(messageHeight);
+  }
+  fireEvent.click(markers[3]);
+  expect(screen.getByRole("dialog", { name: "注释 4" })).toBeTruthy();
+});
+
+it("resolves tight-line and bottom-line marker collisions by exact missing spacing and keeps them inside the message", () => {
+  const lines = [
+    "第一行紧密测试",
+    "第二行紧密测试",
+    "第三行紧密测试",
+    "第四行紧密测试",
+  ];
+  const sample = lines.join("\n\n");
+  const renderedText = lines.join("\n");
+  const messageTop = 20;
+  const messageHeight = 80;
+  const origGetClientRects = Range.prototype.getClientRects;
+  vi.spyOn(Range.prototype, "getClientRects").mockImplementation(function (
+    this: Range,
+  ) {
+    const idx = lines.indexOf(this.toString());
+    if (idx !== -1) {
+      // Simulate 19px dense lines plus two annotations sharing the bottom line.
+      const top = messageTop + idx * 19;
+      return [
+        {
+          left: 16,
+          top,
+          right: 200,
+          bottom: top + 19,
+          width: 184,
+          height: 19,
+          x: 16,
+          y: top,
+          toJSON: () => ({}),
+        },
+      ] as unknown as DOMRectList;
+    }
+    return origGetClientRects.call(this);
+  });
+  const origBox = HTMLElement.prototype.getBoundingClientRect;
+  vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(
+    function (this: HTMLElement) {
+      if (this.classList.contains("conversation-scroll")) {
+        return {
+          left: 0,
+          top: 0,
+          right: 360,
+          bottom: 600,
+          width: 360,
+          height: 600,
+          x: 0,
+          y: 0,
+          toJSON: () => ({}),
+        } as DOMRect;
+      }
+      if (
+        this.classList.contains("annotated-message") ||
+        this.classList.contains("annotation-body")
+      ) {
+        return {
+          left: 16,
+          top: messageTop,
+          right: 344,
+          bottom: messageTop + messageHeight,
+          width: 328,
+          height: messageHeight,
+          x: 16,
+          y: messageTop,
+          toJSON: () => ({}),
+        } as DOMRect;
+      }
+      return origBox.call(this);
+    },
+  );
+  const entries = lines.map((line, i) => {
+    const start = renderedText.indexOf(line);
+    return {
+      id: `tight-${i + 1}`,
+      quote: line,
+      comment: `紧密 ${i + 1}`,
+      source: { message: 2, start, end: start + line.length },
+    };
+  });
+  const view = render(
+    <div className="conversation-scroll">
+      <AnnotatedMessage
+        text={sample}
+        message={2}
+        entries={entries}
+        enabled
+        onSave={() => null}
+        onRemove={vi.fn()}
+      />
+    </div>,
+  );
+  const markers = Array.from(
+    view.container.querySelectorAll<HTMLElement>("button.annotation-marker"),
+  );
+  expect(markers).toHaveLength(4);
+  const tops = markers.map((m) => parseFloat(m.style.top));
+  for (let i = 1; i < tops.length; i++) {
+    expect(tops[i] - tops[i - 1]).toBeGreaterThanOrEqual(20);
+  }
+  expect(tops[tops.length - 1] + 20).toBeLessThanOrEqual(messageHeight);
+});
+
+it("reserves vertical height on annotated-message when dense single-line markers exceed prose height and resets when removed", () => {
+  const words = ["甲一", "乙二", "丙三", "丁四", "戊五", "己六", "庚七"];
+  const sample = words.join(" ");
+  const messageTop = 20;
+  const lineHeight = 23.1;
+  const origGetClientRects = Range.prototype.getClientRects;
+  vi.spyOn(Range.prototype, "getClientRects").mockImplementation(function (
+    this: Range,
+  ) {
+    const idx = words.indexOf(this.toString());
+    if (idx !== -1) {
+      return [
+        {
+          left: 16 + idx * 36,
+          top: messageTop + 2,
+          right: 16 + idx * 36 + 28,
+          bottom: messageTop + 21,
+          width: 28,
+          height: 19,
+          x: 16 + idx * 36,
+          y: messageTop + 2,
+          toJSON: () => ({}),
+        },
+      ] as unknown as DOMRectList;
+    }
+    return origGetClientRects.call(this);
+  });
+  const origBox = HTMLElement.prototype.getBoundingClientRect;
+  vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(
+    function (this: HTMLElement) {
+      if (this.classList.contains("conversation-scroll")) {
+        return {
+          left: 0,
+          top: 0,
+          right: 360,
+          bottom: 600,
+          width: 360,
+          height: 600,
+          x: 0,
+          y: 0,
+          toJSON: () => ({}),
+        } as DOMRect;
+      }
+      if (
+        this.classList.contains("annotated-message") ||
+        this.classList.contains("annotation-body")
+      ) {
+        return {
+          left: 16,
+          top: messageTop,
+          right: 344,
+          bottom: messageTop + lineHeight,
+          width: 328,
+          height: lineHeight,
+          x: 16,
+          y: messageTop,
+          toJSON: () => ({}),
+        } as DOMRect;
+      }
+      return origBox.call(this);
+    },
+  );
+  const allEntries = words.map((word, i) => {
+    const start = sample.indexOf(word);
+    return {
+      id: `dense-${i + 1}`,
+      quote: word,
+      comment: `密集批注 ${i + 1}`,
+      source: { message: 2, start, end: start + word.length },
+    };
+  });
+  const view = render(
+    <div className="conversation-scroll">
+      <AnnotatedMessage
+        text={sample}
+        message={2}
+        entries={allEntries}
+        enabled
+        onSave={() => null}
+        onRemove={vi.fn()}
+      />
+    </div>,
+  );
+  const article = view.container.querySelector(
+    ".annotated-message",
+  ) as HTMLElement;
+  const markers = Array.from(
+    view.container.querySelectorAll<HTMLElement>("button.annotation-marker"),
+  );
+  expect(markers).toHaveLength(7);
+  const tops = markers.map((m) => parseFloat(m.style.top));
+  expect(tops).toEqual([0, 22, 44, 66, 88, 110, 132]);
+  // Article reserves 152px so marker 7 (132..152) stays completely inside its owning message.
+  expect(parseFloat(article.style.minHeight)).toBe(152);
+
+  // Removing back to a single annotation releases the reserved minHeight.
+  view.rerender(
+    <div className="conversation-scroll">
+      <AnnotatedMessage
+        text={sample}
+        message={2}
+        entries={[allEntries[0]!]}
+        enabled
+        onSave={() => null}
+        onRemove={vi.fn()}
+      />
+    </div>,
+  );
+  expect(article.style.minHeight).toBe("");
 });

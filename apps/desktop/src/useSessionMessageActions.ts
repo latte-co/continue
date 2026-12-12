@@ -1,7 +1,7 @@
 import { useMemo, useRef } from "react";
 import { ServerRequestError, request } from "./api";
 import { createExternalImageLoader } from "./externalImageLoader";
-import type { MessageActions } from "./messageActions";
+import type { HtmlPreviewRequest, MessageActions } from "./messageActions";
 import type { Event } from "./protocol";
 import {
   createSessionPathIndexReader,
@@ -114,6 +114,7 @@ export function useSessionMessageActions({
   events,
   parentEvents,
   openFile,
+  openHtmlPreview,
   reportError,
 }: {
   hostId: string;
@@ -122,6 +123,7 @@ export function useSessionMessageActions({
   events: readonly Event[];
   parentEvents?: readonly Event[];
   openFile?: (path: string) => void;
+  openHtmlPreview?: (target: HtmlPreviewRequest) => void;
   reportError?: (text: string) => void;
 }): MessageActions {
   const indexReaderRef = useRef(createSessionPathIndexReader());
@@ -204,6 +206,7 @@ export function useSessionMessageActions({
   return useMemo(
     () => ({
       openFile,
+      openHtmlPreview,
       localHost: hostId === "local",
       projectRoot,
       readProjectFile,
@@ -214,6 +217,7 @@ export function useSessionMessageActions({
     }),
     [
       openFile,
+      openHtmlPreview,
       hostId,
       projectRoot,
       readProjectFile,
