@@ -26,7 +26,7 @@
       }
     ],
     "security": {
-      "csp": "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' asset: data: blob: https://*:*/favicon.ico http://*:*/favicon.ico; media-src blob:; connect-src ipc: http://ipc.localhost; object-src 'none'; frame-src 'self' blob:"
+      "csp": "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' asset: data: blob: https://*:*/favicon.ico http://*:*/favicon.ico; media-src blob:; connect-src ipc: http://ipc.localhost; object-src 'none'; frame-src 'self' continue-sandbox: http://continue-sandbox.localhost https://continue-sandbox.localhost blob:"
     }
   },
   "bundle": {

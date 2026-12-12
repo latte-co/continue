@@ -637,4 +637,535 @@ describe("DesignCanvasPane", () => {
     });
     expect(screen.queryByRole("button", { name: "重置" })).toBeNull();
   });
+
+  it("toggles repeatedly between canvas and source view without React hook count crashes while preserving annotations", async () => {
+    const tab: CanvasTab = {
+      id: "canvas:view-toggle",
+      kind: "canvas",
+      title: "Pricing",
+      source: { type: "file", path: "design/desktop.html" },
+    };
+    const props = {
+      hostId: "local",
+      project: sampleProject,
+      tab,
+      active: true,
+      connected: true,
+      reloadTrigger: 0,
+    };
+
+    const { container, rerender } = render(
+      <DesignCanvasPane {...props} viewMode="canvas" />,
+    );
+    await waitFor(() => {
+      expect(
+        container.querySelector("iframe.design-artboard-iframe"),
+      ).not.toBeNull();
+    });
+
+    // Add an annotation before switching to source view.
+    fireEvent.click(screen.getByRole("radio", { name: /标注/ }));
+    const shield = container.querySelector(
+      ".design-artboard-shield",
+    ) as HTMLDivElement;
+    const iframe = container.querySelector(
+      "iframe.design-artboard-iframe",
+    ) as HTMLIFrameElement;
+    const nonce =
+      (iframe.getAttribute("srcdoc") ?? "").match(/var NONCE="([^"]+)"/)?.[1] ??
+      "";
+    fireEvent.click(shield, { clientX: 40, clientY: 40 });
+    act(() => {
+      window.dispatchEvent(
+        new MessageEvent("message", {
+          source: iframe.contentWindow,
+          data: {
+            channel: CANVAS_CHANNEL,
+            version: CANVAS_PROTOCOL_VERSION,
+            nonce,
+            type: "inspect-result",
+            requestId: 1,
+            element: null,
+          },
+        }),
+      );
+    });
+    fireEvent.change(await screen.findByLabelText("设计修改任务描述"), {
+      target: { value: "Keep across source toggle" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "添加标注" }));
+    expect(
+      screen.getByRole("button", {
+        name: "标注 #1: Keep across source toggle",
+      }),
+    ).toBeTruthy();
+
+    // Repeatedly toggle canvas <-> source (previously crashed with "Rendered fewer hooks than expected.").
+    for (let i = 0; i < 3; i++) {
+      rerender(<DesignCanvasPane {...props} viewMode="source" />);
+      expect(container.querySelector(".design-canvas-source")).not.toBeNull();
+      rerender(<DesignCanvasPane {...props} viewMode="canvas" />);
+      expect(
+        screen.getByRole("button", {
+          name: "标注 #1: Keep across source toggle",
+        }),
+      ).toBeTruthy();
+    }
+  });
+
+  it("preserves annotations added mid-flight during direct send and keeps uncommitted token edits across reloads", async () => {
+    let resolveSend!: (ok: boolean) => void;
+    const onDirectSendTask = vi.fn(
+      () =>
+        new Promise<boolean>((resolve) => {
+          resolveSend = resolve;
+        }),
+    );
+    const tab: CanvasTab = {
+      id: "canvas:transactional",
+      kind: "canvas",
+      title: "Transactional",
+      source: { type: "file", path: "design/desktop.html" },
+    };
+
+    const { container, rerender } = render(
+      <DesignCanvasPane
+        hostId="local"
+        project={sampleProject}
+        tab={tab}
+        active
+        connected
+        events={[]}
+        lastTurnVersion="t-1"
+        viewMode="canvas"
+        reloadTrigger={0}
+        onDirectSendTask={onDirectSendTask}
+      />,
+    );
+    await waitFor(() => {
+      expect(
+        container.querySelector("iframe.design-artboard-iframe"),
+      ).not.toBeNull();
+    });
+
+    const addPin = async (comment: string) => {
+      const shield = container.querySelector(
+        ".design-artboard-shield",
+      ) as HTMLDivElement;
+      const iframe = container.querySelector(
+        "iframe.design-artboard-iframe",
+      ) as HTMLIFrameElement;
+      const nonce =
+        (iframe.getAttribute("srcdoc") ?? "").match(
+          /var NONCE="([^"]+)"/,
+        )?.[1] ?? "";
+      fireEvent.click(shield, { clientX: 40, clientY: 40 });
+      act(() => {
+        window.dispatchEvent(
+          new MessageEvent("message", {
+            source: iframe.contentWindow,
+            data: {
+              channel: CANVAS_CHANNEL,
+              version: CANVAS_PROTOCOL_VERSION,
+              nonce,
+              type: "inspect-result",
+              requestId: 1,
+              element: null,
+            },
+          }),
+        );
+      });
+      const input = await screen.findByLabelText("设计修改任务描述");
+      fireEvent.change(input, { target: { value: comment } });
+      fireEvent.click(screen.getByRole("button", { name: "添加标注" }));
+    };
+
+    // Add pin #1 and edit a token, then trigger direct send without resolving yet.
+    fireEvent.click(screen.getByRole("radio", { name: /标注/ }));
+    await addPin("Submitted first pin");
+    fireEvent.click(
+      screen.getByRole("button", { name: "Design Token 实时调参" }),
+    );
+    const hexInputs = container.querySelectorAll(
+      '.design-token-row input[type="text"]',
+    ) as NodeListOf<HTMLInputElement>;
+    // Edit `--accent` before send (submitted) and leave it for post-reload prune.
+    fireEvent.change(hexInputs[1], { target: { value: "#11aa22" } });
+    fireEvent.click(screen.getByRole("button", { name: "直接发送给 Agent" }));
+    expect(onDirectSendTask).toHaveBeenCalledTimes(1);
+
+    // While direct send is in-flight, user adds pin #2 and edits another uncommitted token `--color-accent`.
+    await addPin("Added mid-flight pin");
+    fireEvent.change(hexInputs[0], { target: { value: "#ff00aa" } });
+
+    await act(async () => {
+      resolveSend(true);
+    });
+
+    // Pin #1 is cleared; mid-flight pin #2 MUST survive!
+    await waitFor(() => {
+      expect(
+        screen.queryByRole("button", { name: /Submitted first pin/ }),
+      ).toBeNull();
+    });
+    expect(
+      screen.getByRole("button", { name: /Added mid-flight pin/ }),
+    ).toBeTruthy();
+
+    // Now simulate an unrelated DESIGN.md auto-reload: submitted `--accent` prunes,
+    // while uncommitted `--color-accent` MUST survive.
+    const reloadTurn: Event = {
+      seq: 30,
+      at: 5,
+      session_id: "s-1",
+      event: {
+        kind: "turn_changes",
+        changes: {
+          request_id: "req-reload",
+          interrupted: false,
+          background_pending: false,
+          summary: {
+            unavailable: null,
+            baseline_at: 1,
+            added: 2,
+            removed: 0,
+            binary_files: 0,
+            truncated: false,
+            entries: [{ path: "DESIGN.md", status: "M", added: 2, removed: 0 }],
+          },
+          undo: "ready",
+        },
+      },
+    };
+    rerender(
+      <DesignCanvasPane
+        hostId="local"
+        project={sampleProject}
+        tab={tab}
+        active
+        connected
+        events={[reloadTurn]}
+        lastTurnVersion="t-2"
+        viewMode="canvas"
+        reloadTrigger={0}
+        onDirectSendTask={onDirectSendTask}
+      />,
+    );
+
+    fireEvent.click(
+      screen.getByRole("button", { name: "Design Token 实时调参" }),
+    );
+    await waitFor(() => {
+      const inputsAfterReload = container.querySelectorAll(
+        '.design-token-row input[type="text"]',
+      ) as NodeListOf<HTMLInputElement>;
+      // Uncommitted `--color-accent` preserved:
+      expect(inputsAfterReload[0].value).toBe("#ff00aa");
+      // Submitted `--accent` pruned back to disk baseline:
+      expect(inputsAfterReload[1].value).toBe("#d97757");
+    });
+  });
+
+  it("reloads on first-time creation after initial load failure and on paginated TurnChanges beyond page 1", async () => {
+    let created = false;
+    mocks.request.mockImplementation(
+      async (_hostId: string, body: { method: string; path?: string }) => {
+        if (body.path === "design/new-board.html") {
+          if (!created) throw new Error("ENOENT: missing");
+          return { kind: "content", text: desktopHtml, truncated: false };
+        }
+        throw new Error("missing");
+      },
+    );
+
+    const tab: CanvasTab = {
+      id: "canvas:create-and-paginated",
+      kind: "canvas",
+      title: "New Board",
+      source: { type: "file", path: "design/new-board.html" },
+    };
+
+    const { container, rerender } = render(
+      <DesignCanvasPane
+        hostId="local"
+        project={sampleProject}
+        tab={tab}
+        active
+        connected
+        events={[]}
+        lastTurnVersion="t-0"
+        viewMode="canvas"
+        reloadTrigger={0}
+      />,
+    );
+
+    // Initial load fails with ENOENT.
+    await waitFor(() => {
+      expect(screen.getByText(/ENOENT/)).toBeTruthy();
+    });
+
+    // Agent creates `design/new-board.html` and reports it in TurnChanges -> must auto-reload!
+    created = true;
+    const creationTurn: Event = {
+      seq: 1,
+      at: 1,
+      session_id: "s-1",
+      event: {
+        kind: "turn_changes",
+        changes: {
+          request_id: "req-create",
+          interrupted: false,
+          background_pending: false,
+          summary: {
+            unavailable: null,
+            baseline_at: 1,
+            added: 10,
+            removed: 0,
+            binary_files: 0,
+            truncated: false,
+            entries: [
+              {
+                path: "design/new-board.html",
+                status: "A",
+                added: 10,
+                removed: 0,
+              },
+            ],
+          },
+          undo: "ready",
+        },
+      },
+    };
+    rerender(
+      <DesignCanvasPane
+        hostId="local"
+        project={sampleProject}
+        tab={tab}
+        active
+        connected
+        events={[creationTurn]}
+        lastTurnVersion="t-1"
+        viewMode="canvas"
+        reloadTrigger={0}
+      />,
+    );
+    await waitFor(() => {
+      expect(
+        container.querySelector("iframe.design-artboard-iframe"),
+      ).not.toBeNull();
+    });
+
+    const readsBeforePaginated = mocks.request.mock.calls.filter(
+      (call) => call[1].path === "design/new-board.html",
+    ).length;
+
+    // Now report a paginated TurnChanges summary (page 1 has unrelated files, next_offset=64, total_files=80).
+    const paginatedTurn: Event = {
+      seq: 2,
+      at: 2,
+      session_id: "s-1",
+      event: {
+        kind: "turn_changes",
+        changes: {
+          request_id: "req-paginated",
+          interrupted: false,
+          background_pending: false,
+          summary: {
+            unavailable: null,
+            baseline_at: 1,
+            added: 80,
+            removed: 0,
+            binary_files: 0,
+            truncated: false,
+            total_files: 80,
+            next_offset: 64,
+            entries: [
+              { path: "src/unrelated.ts", status: "M", added: 1, removed: 0 },
+            ],
+          },
+          undo: "ready",
+        },
+      },
+    };
+    rerender(
+      <DesignCanvasPane
+        hostId="local"
+        project={sampleProject}
+        tab={tab}
+        active
+        connected
+        events={[paginatedTurn]}
+        lastTurnVersion="t-2"
+        viewMode="canvas"
+        reloadTrigger={0}
+      />,
+    );
+    await waitFor(() => {
+      const readsAfterPaginated = mocks.request.mock.calls.filter(
+        (call) => call[1].path === "design/new-board.html",
+      ).length;
+      expect(readsAfterPaginated).toBeGreaterThan(readsBeforePaginated);
+    });
+  });
+
+  it("bounds chunked prototype reads via loadSource maxBytes and enforces the 256 KiB cap on *.canvas.json manifests", async () => {
+    mocks.request.mockImplementation(
+      async (_hostId: string, body: { method: string; path?: string }) => {
+        if (body.path === "design/big.html") {
+          return {
+            kind: "content",
+            text: "x".repeat(512 * 1024),
+            truncated: true,
+          };
+        }
+        if (body.path === "design/huge.canvas.json") {
+          return {
+            kind: "content",
+            text: " ".repeat(300 * 1024),
+            truncated: false,
+          };
+        }
+        throw new Error("missing");
+      },
+    );
+    mocks.loadSource.mockResolvedValue({
+      bytes: new TextEncoder().encode("<html><body>Bounded</body></html>"),
+      mime: "text/html",
+      size: 4 * 1024 * 1024,
+      truncated: true,
+    });
+
+    const bigHtmlTab: CanvasTab = {
+      id: "canvas:big-html",
+      kind: "canvas",
+      title: "Big HTML",
+      source: { type: "file", path: "design/big.html" },
+    };
+    const { unmount } = render(
+      <DesignCanvasPane
+        hostId="local"
+        project={sampleProject}
+        tab={bigHtmlTab}
+        active
+        connected
+        viewMode="canvas"
+        reloadTrigger={0}
+      />,
+    );
+    await waitFor(() => {
+      expect(mocks.loadSource).toHaveBeenCalledWith(
+        "local",
+        "proj-1",
+        undefined,
+        "design/big.html",
+        expect.any(Function),
+        true,
+        "preview_source",
+        2 * 1024 * 1024,
+      );
+    });
+    expect(screen.getByText(/超过 2 MiB 上限/)).toBeTruthy();
+    unmount();
+
+    // Oversized *.canvas.json (> 256 KiB) must be rejected without calling loadSource for 2 MiB.
+    mocks.loadSource.mockClear();
+    const hugeManifestTab: CanvasTab = {
+      id: "canvas:huge-manifest",
+      kind: "canvas",
+      title: "Huge Manifest",
+      source: { type: "file", path: "design/huge.canvas.json" },
+    };
+    render(
+      <DesignCanvasPane
+        hostId="local"
+        project={sampleProject}
+        tab={hugeManifestTab}
+        active
+        connected
+        viewMode="canvas"
+        reloadTrigger={0}
+      />,
+    );
+    await waitFor(() => {
+      expect(screen.getByText(/256 KiB 上限/)).toBeTruthy();
+    });
+    expect(mocks.loadSource).not.toHaveBeenCalled();
+  });
+
+  it("blocks task dispatch, file open, and sandbox decision events when contextMismatch is true", async () => {
+    const onDispatchTask = vi.fn();
+    const onDirectSendTask = vi.fn();
+    const onOpenFile = vi.fn();
+    const tab: CanvasTab = {
+      id: "canvas:mismatch",
+      kind: "canvas",
+      title: "Project A",
+      source: { type: "file", path: "design/desktop.html" },
+    };
+
+    const { container } = render(
+      <DesignCanvasPane
+        hostId="local"
+        project={sampleProject}
+        tab={tab}
+        active
+        connected
+        contextMismatch
+        viewMode="canvas"
+        reloadTrigger={0}
+        onDispatchTask={onDispatchTask}
+        onDirectSendTask={onDirectSendTask}
+        onOpenFile={onOpenFile}
+      />,
+    );
+
+    await waitFor(() => {
+      expect(
+        container.querySelector("iframe.design-artboard-iframe"),
+      ).not.toBeNull();
+    });
+    expect(screen.getByText(/属于其他主机或项目/)).toBeTruthy();
+
+    // Sandbox decision postMessage must be dropped when mismatched.
+    const iframe = container.querySelector(
+      "iframe.design-artboard-iframe",
+    ) as HTMLIFrameElement;
+    const nonce =
+      (iframe.getAttribute("srcdoc") ?? "").match(/var NONCE="([^"]+)"/)?.[1] ??
+      "";
+    act(() => {
+      window.dispatchEvent(
+        new MessageEvent("message", {
+          source: iframe.contentWindow,
+          data: {
+            channel: CANVAS_CHANNEL,
+            version: CANVAS_PROTOCOL_VERSION,
+            nonce,
+            type: "decision",
+            text: "Should not route to Project B",
+          },
+        }),
+      );
+    });
+    expect(onDispatchTask).not.toHaveBeenCalled();
+
+    // Opening DESIGN.md must not be offered when mismatched.
+    fireEvent.click(screen.getByRole("button", { name: "DESIGN.md" }));
+    expect(screen.queryByRole("button", { name: /打开 DESIGN.md/ })).toBeNull();
+
+    // Editing a token must not expose stage or direct-send buttons when mismatched.
+    fireEvent.click(
+      screen.getByRole("button", { name: "Design Token 实时调参" }),
+    );
+    const hexInput = container.querySelector(
+      '.design-token-row input[type="text"]',
+    ) as HTMLInputElement;
+    fireEvent.change(hexInput, { target: { value: "#3366ff" } });
+    expect(screen.queryByRole("button", { name: /发送到对话/ })).toBeNull();
+    expect(screen.queryByRole("button", { name: /填入对话/ })).toBeNull();
+    expect(
+      screen.queryByRole("button", { name: /直接发送给 Agent/ }),
+    ).toBeNull();
+    expect(onDirectSendTask).not.toHaveBeenCalled();
+  });
 });

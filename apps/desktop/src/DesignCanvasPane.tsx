@@ -39,7 +39,9 @@ import {
   extractHtmlTitle,
   formatDesignTitleFromPath,
   isDesignCanvasFile,
+  MAX_CANVAS_MANIFEST_BYTES,
   MAX_FILE_PROTOTYPE_BYTES,
+  mountSandboxDocument,
   normalizeHexColor,
   parseDesignCanvasManifest,
   parseSandboxMessage,
@@ -105,19 +107,24 @@ function normalizeProjectPath(path: string): string {
     .replace(/^\/+/, "");
 }
 
-/** Collect project-relative paths edited during recent tool calls or latest TurnChanges. */
-function collectTouchedPaths(
-  events: readonly Event[] | undefined,
-): Set<string> {
+/** Collect project-relative paths edited during latest TurnChanges, and report whether the summary page is incomplete. */
+function collectTouchedPaths(events: readonly Event[] | undefined): {
+  paths: Set<string>;
+  incomplete: boolean;
+} {
   const paths = new Set<string>();
-  if (!events?.length) return paths;
+  if (!events?.length) return { paths, incomplete: false };
   const latest = latestTurnChanges(events as Event[]);
-  if (latest) {
-    for (const entry of latest.summary.entries) {
-      if (entry.path) paths.add(normalizeProjectPath(entry.path));
-    }
+  if (!latest) return { paths, incomplete: false };
+  for (const entry of latest.summary.entries) {
+    if (entry.path) paths.add(normalizeProjectPath(entry.path));
   }
-  return paths;
+  const incomplete =
+    latest.summary.truncated ||
+    latest.summary.next_offset != null ||
+    (typeof latest.summary.total_files === "number" &&
+      latest.summary.total_files > latest.summary.entries.length);
+  return { paths, incomplete };
 }
 
 async function readBoundedProjectText(
@@ -125,9 +132,10 @@ async function readBoundedProjectText(
   projectId: string,
   path: string,
   valid: () => boolean,
+  maxBytes = MAX_FILE_PROTOTYPE_BYTES,
 ): Promise<{ text: string; truncated: boolean }> {
-  // Prefer `read_file` for standard text files; fall back to chunked `preview_source`
-  // when a large HTML prototype exceeds read_file's 512 KiB text cap (up to 2 MiB).
+  // Prefer `read_file` for standard text files; fall back to bounded chunked
+  // `preview_source` when a file exceeds read_file's 512 KiB text cap.
   const res = await request(hostId, {
     method: "read_file",
     project_id: projectId,
@@ -137,8 +145,18 @@ async function readBoundedProjectText(
   if (res.kind !== "content") {
     throw new Error("无法读取设计文件，请检查主机 Server 版本");
   }
-  if (!res.truncated) {
-    return { text: res.text, truncated: false };
+  const encoded = new TextEncoder().encode(res.text);
+  if (encoded.byteLength > maxBytes) {
+    return {
+      text: new TextDecoder().decode(encoded.subarray(0, maxBytes)),
+      truncated: true,
+    };
+  }
+  if (!res.truncated || encoded.byteLength >= maxBytes) {
+    return {
+      text: res.text,
+      truncated: Boolean(res.truncated),
+    };
   }
   const source = await loadSource(
     hostId,
@@ -147,18 +165,18 @@ async function readBoundedProjectText(
     path,
     valid,
     true,
+    "preview_source",
+    maxBytes,
   );
-  if (source.size > MAX_FILE_PROTOTYPE_BYTES) {
+  if (source.bytes.byteLength > maxBytes) {
     return {
-      text: new TextDecoder().decode(
-        source.bytes.subarray(0, MAX_FILE_PROTOTYPE_BYTES),
-      ),
+      text: new TextDecoder().decode(source.bytes.subarray(0, maxBytes)),
       truncated: true,
     };
   }
   return {
     text: new TextDecoder().decode(source.bytes),
-    truncated: source.truncated,
+    truncated: source.truncated || source.size > maxBytes,
   };
 }
 
@@ -291,18 +309,38 @@ function ArtboardFrame({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [board.resolvedHtml, board.theme, nonce, reloadSeq]);
 
-  const [blobUrl, setBlobUrl] = useState("");
+  const [frameUrl, setFrameUrl] = useState<string | null>(null);
   useEffect(() => {
     if (!wrappedDoc) {
-      setBlobUrl("");
+      setFrameUrl(null);
       return;
     }
-    const url = createSandboxBlobUrl(wrappedDoc);
-    setBlobUrl(url);
-    return () => {
-      if (url && typeof URL.revokeObjectURL === "function") {
-        URL.revokeObjectURL(url);
+    const hasTauri =
+      typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
+    if (!hasTauri) {
+      const url = createSandboxBlobUrl(wrappedDoc);
+      setFrameUrl(url);
+      return () => {
+        if (url && typeof URL.revokeObjectURL === "function") {
+          URL.revokeObjectURL(url);
+        }
+      };
+    }
+    setFrameUrl(null);
+    let disposed = false;
+    let releaseHandle: (() => void) | null = null;
+    void mountSandboxDocument(wrappedDoc).then((handle) => {
+      if (disposed) {
+        handle.release();
+        return;
       }
+      releaseHandle = handle.release;
+      setFrameUrl(handle.url);
+    });
+    return () => {
+      disposed = true;
+      releaseHandle?.();
+      releaseHandle = null;
     };
   }, [wrappedDoc]);
 
@@ -502,16 +540,22 @@ function ArtboardFrame({
     </div>
   ) : (
     <div className="design-artboard-surface">
-      <iframe
-        ref={iframeRef}
-        key={`${board.id}:${reloadSeq}`}
-        className="design-artboard-iframe"
-        title={board.title}
-        sandbox="allow-scripts"
-        referrerPolicy="no-referrer"
-        src={blobUrl || undefined}
-        srcDoc={blobUrl ? undefined : wrappedDoc}
-      />
+      {frameUrl !== null ? (
+        <iframe
+          ref={iframeRef}
+          key={`${board.id}:${reloadSeq}`}
+          className="design-artboard-iframe"
+          title={board.title}
+          sandbox="allow-scripts"
+          referrerPolicy="no-referrer"
+          src={frameUrl || undefined}
+          srcDoc={frameUrl ? undefined : wrappedDoc}
+        />
+      ) : (
+        <div className="design-artboard-loading">
+          <LoaderCircle size={15} className="spin" />
+        </div>
+      )}
       {mode !== "interact" && (
         <div
           ref={shieldRef}
@@ -637,6 +681,7 @@ export function DesignCanvasPane({
   connected,
   events,
   lastTurnVersion,
+  contextMismatch = false,
   onTitleResolved,
   onOpenFile,
   onDispatchTask,
@@ -651,6 +696,7 @@ export function DesignCanvasPane({
   connected: boolean;
   events?: readonly Event[];
   lastTurnVersion?: string;
+  contextMismatch?: boolean;
   onTitleResolved?: (title: string) => void;
   onOpenFile?: (path: string) => void;
   onDispatchTask?: (taskMarkdown: string) => void;
@@ -745,6 +791,7 @@ export function DesignCanvasPane({
   }, []);
 
   const trackedPathsRef = useRef<Set<string>>(new Set());
+  const submittedTokensRef = useRef<Record<string, string>>({});
   const prevTurnVersionRef = useRef<string | undefined>(lastTurnVersion);
   const prevReloadRef = useRef(0);
   const loadedScopeRef = useRef("");
@@ -761,6 +808,7 @@ export function DesignCanvasPane({
     setPendingAnnotation(null);
     setPendingComment("");
     setTokenOverrides({});
+    submittedTokensRef.current = {};
     setRuntimeTokens({});
     setHoverByBoard({});
     setDesignDocPathHint(undefined);
@@ -775,7 +823,7 @@ export function DesignCanvasPane({
     tab.source.type === "file"
       ? `file:${tab.source.path}`
       : `inline:${tab.source.format}:${tab.source.code.length}:${tab.source.code.slice(0, 64)}`;
-  const desiredLoadScope = `${hostId}\0${project?.id ?? ""}\0${connected ? 1 : 0}\0${sourceKey}\0${effectiveReload}`;
+  const desiredLoadScope = `${hostId}\0${project?.id ?? ""}\0${sourceKey}\0${effectiveReload}`;
 
   useEffect(() => {
     if (!active) {
@@ -791,13 +839,39 @@ export function DesignCanvasPane({
     const valid = () => !disposed;
 
     async function load() {
+      let skippedDisconnected = false;
+      if (tab.source.type === "file" && (!project || !connected)) {
+        const filePath = normalizeProjectPath(tab.source.path);
+        trackedPathsRef.current = new Set([filePath]);
+        setLoading(false);
+        if (artboards.length === 0) {
+          setLoadError("请先连接项目所在主机以加载设计画布。");
+        }
+        skippedDisconnected = true;
+        return;
+      }
       setLoadError("");
       setRuntimeErrors({});
       setRuntimeTokens({});
       setSourceTruncated(false);
       if (isReload) {
-        // Clear pending token overrides once the underlying file reloads from disk/Agent edits.
-        setTokenOverrides({});
+        // Prune only token overrides that were already submitted and unchanged; preserve uncommitted edits.
+        const submitted = submittedTokensRef.current;
+        if (Object.keys(submitted).length > 0) {
+          submittedTokensRef.current = {};
+          setTokenOverrides((prev) => {
+            let changed = false;
+            const next: Record<string, string> = {};
+            for (const [k, v] of Object.entries(prev)) {
+              if (submitted[k] === v) {
+                changed = true;
+              } else {
+                next[k] = v;
+              }
+            }
+            return changed ? next : prev;
+          });
+        }
       }
       const nextTracked = new Set<string>();
 
@@ -843,6 +917,7 @@ export function DesignCanvasPane({
                     project.id,
                     target,
                     valid,
+                    MAX_FILE_PROTOTYPE_BYTES,
                   );
                   if (file.truncated) anyTruncated = true;
                   resolved.push({ ...board, resolvedHtml: file.text });
@@ -903,25 +978,41 @@ export function DesignCanvasPane({
         }
 
         // File-backed prototype or *.canvas.json
-        if (!project || !connected) {
-          setLoading(false);
-          setLoadError("请先连接项目所在主机以加载设计画布。");
-          return;
-        }
-        setLoading(true);
         const filePath = normalizeProjectPath(tab.source.path);
         nextTracked.add(filePath);
+        // Track the target file before reading so first-time creation triggers hot-reload even if initial open fails.
+        trackedPathsRef.current = nextTracked;
+        if (!project || !connected) {
+          setLoading(false);
+          if (artboards.length === 0) {
+            setLoadError("请先连接项目所在主机以加载设计画布。");
+          }
+          return;
+        }
+        // Keep previously rendered artboards stable if the host/project temporarily detached and re-matched
+        // without an explicit reload, unless nothing has been loaded yet.
+        setLoading(true);
+        const isManifest = isDesignCanvasFile(filePath);
         const primary = await readBoundedProjectText(
           hostId,
           project.id,
           filePath,
           valid,
+          isManifest ? MAX_CANVAS_MANIFEST_BYTES : MAX_FILE_PROTOTYPE_BYTES,
         );
         if (!valid()) return;
         let anyTruncated = primary.truncated;
         setRawSource(primary.text);
 
-        if (isDesignCanvasFile(filePath)) {
+        if (isManifest) {
+          if (primary.truncated) {
+            setLoadError(
+              `画布清单超过 ${Math.round(MAX_CANVAS_MANIFEST_BYTES / 1024)} KiB 上限`,
+            );
+            setArtboards([]);
+            setLoading(false);
+            return;
+          }
           const parsed = parseDesignCanvasManifest(
             primary.text,
             formatDesignTitleFromPath(filePath),
@@ -965,6 +1056,7 @@ export function DesignCanvasPane({
                 project.id,
                 target,
                 valid,
+                MAX_FILE_PROTOTYPE_BYTES,
               );
               if (!valid()) return;
               if (boardFile.truncated) anyTruncated = true;
@@ -1018,7 +1110,9 @@ export function DesignCanvasPane({
       } finally {
         if (valid()) {
           finished = true;
-          loadedScopeRef.current = desiredLoadScope;
+          if (!skippedDisconnected) {
+            loadedScopeRef.current = desiredLoadScope;
+          }
           setLoading(false);
         }
       }
@@ -1032,7 +1126,7 @@ export function DesignCanvasPane({
       }
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [active, desiredLoadScope]);
+  }, [active, connected, desiredLoadScope]);
 
   // Discover project DESIGN.md automatically for contract awareness.
   const manifestPathForDoc =
@@ -1067,15 +1161,19 @@ export function DesignCanvasPane({
   ]);
 
   // Auto hot-reload whenever a completed Agent turn modifies any tracked file or DESIGN.md
-  // (including first-time creation of a candidate DESIGN.md file).
+  // (including first-time creation of a candidate DESIGN.md file or paginated/truncated summaries).
   useEffect(() => {
-    if (!lastTurnVersion || lastTurnVersion === prevTurnVersionRef.current) {
+    if (
+      contextMismatch ||
+      !lastTurnVersion ||
+      lastTurnVersion === prevTurnVersionRef.current
+    ) {
       prevTurnVersionRef.current = lastTurnVersion;
       return;
     }
     prevTurnVersionRef.current = lastTurnVersion;
-    const touched = collectTouchedPaths(events);
-    if (touched.size === 0) return;
+    const { paths: touched, incomplete } = collectTouchedPaths(events);
+    if (touched.size === 0 && !incomplete) return;
     const candidateDocPaths = new Set<string>(
       DESIGN_DOC_CANDIDATES.map((p) => normalizeProjectPath(p)),
     );
@@ -1093,17 +1191,21 @@ export function DesignCanvasPane({
       candidateDocPaths.add(normalizeProjectPath(designDocPathHint));
     }
     const shouldReload =
+      (incomplete &&
+        (trackedPathsRef.current.size > 0 || tab.source.type === "file")) ||
       Array.from(trackedPathsRef.current).some((p) => touched.has(p)) ||
       Array.from(candidateDocPaths).some((p) => touched.has(p));
     if (shouldReload) {
       setInternalReload((n) => n + 1);
     }
   }, [
+    contextMismatch,
     lastTurnVersion,
     events,
     designDoc?.path,
     designDocPathHint,
     manifestPathForDoc,
+    tab.source.type,
   ]);
 
   const multiBoard = artboards.length > 1;
@@ -1298,18 +1400,43 @@ export function DesignCanvasPane({
   const pendingTaskCount = annotations.length + tokenDiffs.length;
 
   const handleStageToConversation = () => {
-    if (!onDispatchTask || pendingTaskCount === 0) return;
+    if (contextMismatch || !onDispatchTask || pendingTaskCount === 0) return;
     onDispatchTask(buildTaskPayload());
     showFeedback("已将画布标注任务填入对话输入框", 2600);
   };
 
   const handleDirectSend = async () => {
-    if (!onDirectSendTask || pendingTaskCount === 0 || sendingDirect) return;
+    if (
+      contextMismatch ||
+      !onDirectSendTask ||
+      pendingTaskCount === 0 ||
+      sendingDirect
+    ) {
+      return;
+    }
+    // Snapshot submitted IDs and token diffs before awaiting so any annotations or token
+    // edits made while send is in flight are preserved when the promise resolves.
+    const submittedIds = new Set(annotations.map((item) => item.id));
+    const submittedTokens: Record<string, string> = {};
+    for (const diff of tokenDiffs) {
+      submittedTokens[diff.name] = diff.value;
+    }
+    const payload = buildTaskPayload();
     setSendingDirect(true);
     try {
-      const ok = await onDirectSendTask(buildTaskPayload());
+      const ok = await onDirectSendTask(payload);
       if (ok !== false) {
-        setAnnotations([]);
+        if (submittedIds.size > 0) {
+          setAnnotations((prev) =>
+            prev.filter((item) => !submittedIds.has(item.id)),
+          );
+        }
+        if (Object.keys(submittedTokens).length > 0) {
+          submittedTokensRef.current = {
+            ...submittedTokensRef.current,
+            ...submittedTokens,
+          };
+        }
         setActiveDrawer("none");
         // Keep live `tokenOverrides` rendered until Agent edits trigger hot-reload so preview does not flash backward.
         showFeedback("已发送标注任务给 Agent，修改完成后将自动刷新画布", 3200);
@@ -1411,14 +1538,6 @@ export function DesignCanvasPane({
     [],
   );
 
-  if (viewMode === "source") {
-    return (
-      <div className="design-canvas-source">
-        <CodeView content={rawSource} wrap />
-      </div>
-    );
-  }
-
   const numberedAnnotations = useMemo<NumberedAnnotation[]>(
     () =>
       annotations.map((annotation, idx) => ({
@@ -1427,6 +1546,22 @@ export function DesignCanvasPane({
       })),
     [annotations],
   );
+
+  const handleSandboxDecision = useCallback(
+    (text: string) => {
+      if (contextMismatch || !onDispatchTask) return;
+      onDispatchTask(text);
+    },
+    [contextMismatch, onDispatchTask],
+  );
+
+  if (viewMode === "source") {
+    return (
+      <div className="design-canvas-source">
+        <CodeView content={rawSource} wrap />
+      </div>
+    );
+  }
 
   const runtimeErrorValues = Object.values(runtimeErrors).filter(Boolean);
 
@@ -1496,7 +1631,7 @@ export function DesignCanvasPane({
                   cameraScale={camera.scale}
                   onReady={handleBoardReady}
                   onRuntimeError={handleBoardError}
-                  onDecision={(text) => onDispatchTask?.(text)}
+                  onDecision={handleSandboxDecision}
                   onHoverInspect={handleHoverInspect}
                   onPickAnnotation={handlePickAnnotation}
                   onSelectAnnotation={() => setActiveDrawer("annotations")}
@@ -1520,7 +1655,7 @@ export function DesignCanvasPane({
                 cameraScale={1}
                 onReady={handleBoardReady}
                 onRuntimeError={handleBoardError}
-                onDecision={(text) => onDispatchTask?.(text)}
+                onDecision={handleSandboxDecision}
                 onHoverInspect={handleHoverInspect}
                 onPickAnnotation={handlePickAnnotation}
                 onSelectAnnotation={() => setActiveDrawer("annotations")}
@@ -1840,7 +1975,7 @@ export function DesignCanvasPane({
                             </div>
                           </div>
                         )}
-                        {onOpenFile && (
+                        {onOpenFile && !contextMismatch && (
                           <Button
                             variant="subtle"
                             size="sm"
@@ -1857,7 +1992,7 @@ export function DesignCanvasPane({
                         <p className="design-drawer-empty">
                           当前项目根目录未检测到 <code>DESIGN.md</code>。
                         </p>
-                        {onDispatchTask && (
+                        {onDispatchTask && !contextMismatch && (
                           <Button
                             variant="subtle"
                             size="sm"
@@ -1877,7 +2012,7 @@ export function DesignCanvasPane({
                 )}
               </div>
 
-              {pendingTaskCount > 0 && (
+              {pendingTaskCount > 0 && !contextMismatch && (
                 <div className="design-drawer-foot">
                   {onDispatchTask && (
                     <Button
@@ -1903,16 +2038,27 @@ export function DesignCanvasPane({
                   )}
                 </div>
               )}
+              {pendingTaskCount > 0 && contextMismatch && (
+                <div className="design-drawer-foot">
+                  <p className="design-drawer-empty">
+                    当前对话已切换至其他主机或项目，已禁用向当前对话发送此画布任务。
+                  </p>
+                </div>
+              )}
             </aside>
           )}
 
-          {/* Runtime / truncation warning banner */}
-          {(runtimeErrorValues.length > 0 || sourceTruncated) && (
+          {/* Context mismatch / runtime / truncation warning banner */}
+          {(contextMismatch ||
+            runtimeErrorValues.length > 0 ||
+            sourceTruncated) && (
             <div className="design-canvas-notice">
               <NoticeBanner tone="warning">
-                {runtimeErrorValues.length > 0
-                  ? `原型脚本异常：${runtimeErrorValues[0]}`
-                  : "设计文件超过 2 MiB 上限，已截断预览；建议拆分为多画板或精简资源。"}
+                {contextMismatch
+                  ? "此画布属于其他主机或项目，已禁止向当前对话发送任务或打开文件。"
+                  : runtimeErrorValues.length > 0
+                    ? `原型脚本异常：${runtimeErrorValues[0]}`
+                    : "设计文件超过 2 MiB 上限，已截断预览；建议拆分为多画板或精简资源。"}
               </NoticeBanner>
             </div>
           )}
@@ -2068,7 +2214,7 @@ export function DesignCanvasPane({
                 </>
               )}
 
-              {pendingTaskCount > 0 && onDispatchTask && (
+              {pendingTaskCount > 0 && onDispatchTask && !contextMismatch && (
                 <>
                   <span className="design-dock-sep" aria-hidden="true" />
                   <Button

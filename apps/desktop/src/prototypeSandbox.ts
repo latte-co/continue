@@ -2,6 +2,7 @@
  * Sandboxed HTML prototype runtime, theme/token bridge, artboard manifest parser,
  * and cross-sandbox DOM inspection protocol for Continue's Agentic Design Canvas.
  */
+import { invoke } from "@tauri-apps/api/core";
 
 export const CANVAS_CHANNEL = "continue-canvas";
 export const CANVAS_PROTOCOL_VERSION = 1;
@@ -1101,4 +1102,74 @@ export function splitHtmlArtboards(
     cursorX += width + 44;
   }
   return specs;
+}
+
+export interface SandboxDocumentHandle {
+  url: string;
+  release: () => void;
+}
+
+/**
+ * Mount a prepared sandbox HTML document into an isolated frame URL.
+ *
+ * Inside the Tauri desktop shell, registers the document with the native `continue-sandbox`
+ * custom URI scheme so the iframe receives its own standalone offline CSP response header
+ * instead of inheriting the main WebView's strict `script-src 'self'` CSP (W3C CSP3 inheritance
+ * blocks inline/bridge scripts in `blob:` and `srcdoc` frames under production desktop CSP).
+ * Outside Tauri (browser dev / Playwright / jsdom), falls back to an ephemeral Blob URL or
+ * empty string (caller renders `srcDoc`).
+ */
+export async function mountSandboxDocument(
+  documentHtml: string,
+): Promise<SandboxDocumentHandle> {
+  if (!documentHtml) {
+    return { url: "", release: () => undefined };
+  }
+  const hasTauri =
+    typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
+  if (hasTauri) {
+    try {
+      const registered = await invoke<{ id: string; url: string }>(
+        "prototype_sandbox_register",
+        { html: documentHtml },
+      );
+      if (registered?.url && registered?.id) {
+        let released = false;
+        return {
+          url: registered.url,
+          release: () => {
+            if (released) return;
+            released = true;
+            void invoke("prototype_sandbox_release", {
+              id: registered.id,
+            }).catch(() => undefined);
+          },
+        };
+      }
+    } catch {
+      // Browser-only mocks (e.g. Playwright MockWorkbenchHost) may not handle
+      // prototype_sandbox_register; fall back cleanly to Blob URL / srcDoc.
+    }
+  }
+  if (
+    typeof URL !== "undefined" &&
+    typeof URL.createObjectURL === "function" &&
+    typeof Blob !== "undefined"
+  ) {
+    const blobUrl = URL.createObjectURL(
+      new Blob([documentHtml], { type: "text/html;charset=utf-8" }),
+    );
+    let released = false;
+    return {
+      url: blobUrl,
+      release: () => {
+        if (released) return;
+        released = true;
+        if (typeof URL.revokeObjectURL === "function") {
+          URL.revokeObjectURL(blobUrl);
+        }
+      },
+    };
+  }
+  return { url: "", release: () => undefined };
 }

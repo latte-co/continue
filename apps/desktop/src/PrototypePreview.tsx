@@ -24,6 +24,7 @@ import {
   extractHtmlTitle,
   isPrototypeSourceLikelyComplete,
   MAX_INLINE_PROTOTYPE_BYTES,
+  mountSandboxDocument,
   parseDesignCanvasManifest,
   parseSandboxMessage,
   readHostThemeSnapshot,
@@ -35,7 +36,6 @@ const MAX_ACTIVE_INLINE_SANDBOXES = 6;
 const MIN_INLINE_HEIGHT = 120;
 const MAX_INLINE_HEIGHT = 720;
 const DEFAULT_INLINE_HEIGHT = 340;
-const STREAM_STABILIZE_MS = 280;
 
 // Bounded LRU registry of mounted inline preview instances so long transcripts
 // never keep dozens of live iframes alive simultaneously.
@@ -163,7 +163,8 @@ export function PrototypePreview({
   const byteSize = useMemo(() => new TextEncoder().encode(raw).length, [raw]);
   const oversized = byteSize > MAX_INLINE_PROTOTYPE_BYTES;
 
-  // Streaming guard: wait briefly when source looks incomplete so partial HTML does not flicker.
+  // Streaming guard: keep waiting while script/style/document tags remain unclosed so
+  // partial streaming chunks never mount broken iframes or reload repeatedly.
   const likelyComplete = useMemo(
     () =>
       kind === "canvas"
@@ -171,24 +172,7 @@ export function PrototypePreview({
         : isPrototypeSourceLikelyComplete(effectiveHtml),
     [kind, canvasParsed, effectiveHtml],
   );
-  const [settledHtml, setSettledHtml] = useState(() =>
-    likelyComplete ? effectiveHtml : "",
-  );
-
-  useEffect(() => {
-    if (!effectiveHtml) {
-      setSettledHtml("");
-      return;
-    }
-    if (likelyComplete) {
-      setSettledHtml(effectiveHtml);
-      return;
-    }
-    const timer = setTimeout(() => {
-      setSettledHtml(effectiveHtml);
-    }, STREAM_STABILIZE_MS);
-    return () => clearTimeout(timer);
-  }, [effectiveHtml, likelyComplete]);
+  const settledHtml = likelyComplete ? effectiveHtml : "";
 
   // Lazy visibility tracking via IntersectionObserver (disconnects once mounted in view).
   useEffect(() => {
@@ -287,19 +271,39 @@ export function PrototypePreview({
     activeCanvasBoard?.theme,
   ]);
 
-  const [blobUrl, setBlobUrl] = useState("");
+  const [frameUrl, setFrameUrl] = useState<string | null>(null);
   useEffect(() => {
     if (!wrappedDoc) {
-      setBlobUrl("");
+      setFrameUrl(null);
       return;
     }
     setRuntimeError("");
-    const url = createSandboxBlobUrl(wrappedDoc);
-    setBlobUrl(url);
-    return () => {
-      if (url && typeof URL.revokeObjectURL === "function") {
-        URL.revokeObjectURL(url);
+    const hasTauri =
+      typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
+    if (!hasTauri) {
+      const url = createSandboxBlobUrl(wrappedDoc);
+      setFrameUrl(url);
+      return () => {
+        if (url && typeof URL.revokeObjectURL === "function") {
+          URL.revokeObjectURL(url);
+        }
+      };
+    }
+    setFrameUrl(null);
+    let disposed = false;
+    let releaseHandle: (() => void) | null = null;
+    void mountSandboxDocument(wrappedDoc).then((handle) => {
+      if (disposed) {
+        handle.release();
+        return;
       }
+      releaseHandle = handle.release;
+      setFrameUrl(handle.url);
+    });
+    return () => {
+      disposed = true;
+      releaseHandle?.();
+      releaseHandle = null;
     };
   }, [wrappedDoc]);
 
@@ -500,7 +504,7 @@ export function PrototypePreview({
                 onClick={() => openCanvas(activeCanvasBoard.id)}
               />
             </div>
-          ) : !settledHtml ? (
+          ) : !settledHtml || frameUrl === null ? (
             <div className="diagram-board-loading" role="status">
               <LoaderCircle size={15} className="spin" aria-hidden="true" />
               <span data-loading-label="正在生成交互原型…" />
@@ -513,8 +517,8 @@ export function PrototypePreview({
               title={resolvedTitle}
               sandbox="allow-scripts"
               referrerPolicy="no-referrer"
-              src={blobUrl || undefined}
-              srcDoc={blobUrl ? undefined : wrappedDoc}
+              src={frameUrl || undefined}
+              srcDoc={frameUrl ? undefined : wrappedDoc}
             />
           )}
         </div>

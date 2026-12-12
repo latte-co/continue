@@ -194,6 +194,16 @@ test.describe("Agentic Design Canvas E2E", () => {
     await expect(composer).toContainText(
       "将升级按钮圆角调整为 12px 并增加次级副标题",
     );
+
+    // Toggle "查看源码" <-> "返回画布预览" without crashing React hooks and preserving pin #1.
+    await page.getByRole("button", { name: "查看源码" }).click();
+    await expect(page.locator(".design-canvas-source")).toBeVisible();
+    await page.getByRole("button", { name: "返回画布预览" }).click();
+    await expect(
+      page.getByRole("button", {
+        name: "标注 #1: 将升级按钮圆角调整为 12px 并增加次级副标题",
+      }),
+    ).toBeVisible();
   });
 
   test("applies manifest tokens over author :root rules, keeps ColorField focused during edits, and resizes artboards cleanly across iframes", async ({
