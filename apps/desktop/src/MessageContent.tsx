@@ -37,6 +37,7 @@ import {
   Globe,
   Globe2,
   Save,
+  WrapText,
 } from "lucide-react";
 import { invoke } from "@tauri-apps/api/core";
 import { message } from "./api";
@@ -77,6 +78,7 @@ export function CopyButton({
   return (
     <span className="copy-action">
       <button
+        type="button"
         aria-label={state === "已复制" ? state : label}
         title={state || label}
         onClick={() => {
@@ -94,6 +96,7 @@ export function CopyButton({
   );
 }
 function CodeBlock({ children }: { children?: ReactNode }) {
+  const [wrap, setWrap] = useState(false);
   const code = Children.toArray(children).find(isValidElement);
   const props = code?.props as
     { className?: string; children?: ReactNode } | undefined;
@@ -106,15 +109,28 @@ function CodeBlock({ children }: { children?: ReactNode }) {
         kind={diagramKind}
         raw={raw}
         codeClassName={props?.className}
-        copyAction={<CopyButton label="复制代码" text={raw} />}
+        copyAction={<CopyButton label="复制代码" text={raw} iconOnly />}
       />
     );
   }
   return (
-    <div className="code-block">
+    <div className={`code-block${wrap ? " code-block--wrap" : ""}`}>
       <div className="code-block-heading">
         <span>{language || "代码"}</span>
-        <CopyButton label="复制代码" text={raw} />
+        <div className="code-block-actions">
+          <button
+            type="button"
+            className="code-block-action"
+            aria-label="代码自动换行"
+            title={wrap ? "关闭自动换行" : "自动换行"}
+            aria-pressed={wrap}
+            data-active={wrap ? "true" : undefined}
+            onClick={() => setWrap((current) => !current)}
+          >
+            <WrapText size={14} aria-hidden="true" />
+          </button>
+          <CopyButton label="复制代码" text={raw} iconOnly />
+        </div>
       </div>
       <pre>
         <code className={props?.className}>{raw}</code>

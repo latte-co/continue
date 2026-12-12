@@ -274,6 +274,45 @@ describe("MessageContent inline references", () => {
       screen.getByRole("button", { name: "在工作区中打开，右键查看更多操作" }),
     ).toBeTruthy();
   });
+
+  it("renders icon-only wrap and copy buttons in code block headers and toggles soft wrapping", () => {
+    render(
+      <MessageContent
+        text={
+          "```bash\ncd /Users/example/projects/very-long-workspace-path/with-multiple-segments\n```"
+        }
+      />,
+    );
+    const codeBlock = document.querySelector(".code-block") as HTMLElement;
+    const heading = document.querySelector(
+      ".code-block-heading",
+    ) as HTMLElement;
+    const buttons = heading.querySelectorAll("button");
+    expect(buttons).toHaveLength(2);
+
+    const wrapBtn = screen.getByRole("button", { name: "代码自动换行" });
+    const copyBtn = screen.getByRole("button", { name: "复制代码" });
+
+    // Both controls are icon-only (no visible button text such as "复制代码").
+    expect(wrapBtn.textContent?.trim()).toBe("");
+    expect(copyBtn.textContent?.trim()).toBe("");
+    expect(heading.textContent).not.toContain("复制代码");
+
+    expect(codeBlock.classList.contains("code-block--wrap")).toBe(false);
+    expect(wrapBtn.getAttribute("aria-pressed")).toBe("false");
+    expect(wrapBtn.getAttribute("title")).toBe("自动换行");
+
+    fireEvent.click(wrapBtn);
+    expect(codeBlock.classList.contains("code-block--wrap")).toBe(true);
+    expect(wrapBtn.getAttribute("aria-pressed")).toBe("true");
+    expect(wrapBtn.getAttribute("data-active")).toBe("true");
+    expect(wrapBtn.getAttribute("title")).toBe("关闭自动换行");
+
+    fireEvent.click(wrapBtn);
+    expect(codeBlock.classList.contains("code-block--wrap")).toBe(false);
+    expect(wrapBtn.getAttribute("aria-pressed")).toBe("false");
+    expect(wrapBtn.getAttribute("data-active")).toBeNull();
+  });
 });
 
 describe("MessageContent hover tooltips", () => {
