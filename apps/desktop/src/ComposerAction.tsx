@@ -25,9 +25,9 @@ export function ComposerAction({
       onClick={onClick}
     >
       {sending ? (
-        <LoaderCircle size={15} className="spin" />
+        <LoaderCircle size={16} className="spin" />
       ) : active ? (
-        <Square size={11} rx={1.5} fill="currentColor" />
+        <Square size={12} fill="currentColor" />
       ) : (
         <ArrowUp size={16} strokeWidth={2} />
       )}

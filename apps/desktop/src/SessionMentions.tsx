@@ -473,7 +473,7 @@ export function SessionChipTooltip({
   }, [anchor, id]);
 
   const projectDisplay =
-    sessionRef.projectName || sessionRef.projectPath || "对话项目";
+    sessionRef.projectName || sessionRef.projectPath || "任务项目";
   const hostDisplay =
     sessionRef.hostId === "local"
       ? "本机"
@@ -497,7 +497,7 @@ export function SessionChipTooltip({
           {hostDisplay} · {sessionStatusLabel(sessionRef.status)}
         </span>
         {canOpen && (
-          <span className="sidebar-hover-status">点击打开原对话</span>
+          <span className="sidebar-hover-status">点击打开原任务</span>
         )}
       </div>
     </div>,

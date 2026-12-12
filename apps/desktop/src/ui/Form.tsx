@@ -222,7 +222,7 @@ export function Checkbox({
         onChange={(event) => onChange(event.target.checked)}
       />
       <span className="ui-checkbox-box" aria-hidden="true">
-        {checked && <Check size={11.5} strokeWidth={2.6} />}
+        {checked && <Check size={11} strokeWidth={2.75} />}
       </span>
       {label && <span className="ui-checkbox-label">{label}</span>}
     </label>
@@ -353,8 +353,39 @@ export interface ChoiceOption<T extends string = string> {
 }
 
 /**
- * Accessible `role="radiogroup"` choice pills (`layout="inline"`) or stacked cards (`layout="stack"`),
- * replacing ad-hoc `.ssh-auth-options` and `.question-choices`.
+ * Symmetric `16px × 16px` flex-centered checkmark indicator shared by
+ * `ChoiceGroup` (circle) and multi-select / single-select option rows (square
+ * or circle), avoiding subpixel-asymmetric CSS inset dots.
+ */
+export function ChoiceIndicator({
+  checked,
+  shape = "circle",
+  className,
+}: {
+  checked: boolean;
+  shape?: "circle" | "square";
+  className?: string;
+}) {
+  return (
+    <span
+      className={cx(
+        "ui-choice-indicator",
+        shape === "square"
+          ? "ui-choice-indicator--square"
+          : "ui-choice-indicator--circle",
+        className,
+      )}
+      data-checked={checked ? "true" : undefined}
+      aria-hidden="true"
+    >
+      {checked && <Check size={11} strokeWidth={2.75} />}
+    </span>
+  );
+}
+
+/**
+ * Accessible `role="radiogroup"` choice pills (`layout="inline"`) or a single
+ * matte hairline-divided option list (`layout="stack"`).
  */
 export function ChoiceGroup<T extends string = string>({
   label,
@@ -428,7 +459,7 @@ export function ChoiceGroup<T extends string = string>({
               if (!checked && !isDisabled) onChange(option.value);
             }}
           >
-            <span className="ui-choice-indicator" aria-hidden="true" />
+            <ChoiceIndicator checked={checked} shape="circle" />
             <span className="ui-choice-copy">
               <span className="ui-choice-label">
                 {option.icon}

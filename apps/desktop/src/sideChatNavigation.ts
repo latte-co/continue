@@ -87,7 +87,7 @@ export async function resolveSideChatNavigation(
     session_id: sideId,
   });
   if (sideResponse.kind !== "session" || sideResponse.session.id !== sideId)
-    throw new Error("无法读取侧边聊天记录");
+    throw new Error("无法读取任务分支记录");
   const side = sideResponse.session;
   if (side.parent_session_id) {
     const parentResponse = await request(hostId, {
@@ -100,7 +100,7 @@ export async function resolveSideChatNavigation(
       parentResponse.session.id === sideId ||
       parentResponse.session.project_id !== side.project_id
     )
-      throw new Error("侧边聊天记录不匹配");
+      throw new Error("任务分支记录不匹配");
     return { kind: "parent", parent: parentResponse.session, side };
   }
   const checked = new Set<string>([sideId]);
@@ -109,10 +109,10 @@ export async function resolveSideChatNavigation(
     project_id: side.project_id,
   });
   if (sessionsResponse.kind !== "sessions")
-    throw new Error("无法读取侧边聊天所属项目的会话列表");
+    throw new Error("无法读取任务分支所属项目的会话列表");
   // `sessions` excludes side_chats in SQLite; matching `sideId` proves it is a main session.
   if (sessionsResponse.sessions.some((item) => item.id === sideId))
-    throw new Error("侧边聊天记录不匹配");
+    throw new Error("任务分支记录不匹配");
   for (const candidate of sessionsResponse.sessions) {
     if (candidate.parent_session_id || checked.has(candidate.id)) continue;
     checked.add(candidate.id);
@@ -133,7 +133,7 @@ export async function resolveSideChatNavigation(
     if (page.kind !== "recent_sessions") break;
     // `recent_sessions` also excludes side_chats in SQLite.
     if (page.sessions.some(({ session }) => session.id === sideId))
-      throw new Error("侧边聊天记录不匹配");
+      throw new Error("任务分支记录不匹配");
     for (const entry of page.sessions) {
       const candidate = entry.session;
       if (
@@ -184,7 +184,7 @@ export async function resolveSideChatNavigation(
     after = page.next;
   }
   if (await hasChildSideChats(hostId, sideId))
-    throw new Error("侧边聊天记录不匹配");
+    throw new Error("任务分支记录不匹配");
   return { kind: "standalone", side };
 }
 
@@ -195,5 +195,5 @@ export async function resolveSideChatParentSession(
 ): Promise<Session> {
   const target = await resolveSideChatNavigation(hostId, sideId);
   if (target.kind === "parent") return target.parent;
-  throw new Error("未找到侧边聊天所属的主会话");
+  throw new Error("未找到任务分支所属的主会话");
 }

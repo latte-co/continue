@@ -15,22 +15,25 @@
 .annotation-highlight {
   position: absolute;
   z-index: 1;
-  background: color-mix(in srgb, var(--color-primary) 14%, transparent);
+  background: color-mix(in srgb, var(--color-primary) 7%, transparent);
   box-shadow: inset 0 -1.5px 0
-    color-mix(in srgb, var(--color-primary) 46%, transparent);
+    color-mix(in srgb, var(--color-primary) 38%, transparent);
   border-radius: 3px;
   transition:
     background var(--duration-fast) ease,
     box-shadow var(--duration-fast) ease;
 }
+.annotation-mark-group[data-pending="true"] .annotation-highlight,
+.annotation-mark-group[data-active="true"] .annotation-highlight,
 button.annotation-marker:hover ~ .annotation-highlight,
 button.annotation-marker:focus-visible ~ .annotation-highlight {
-  background: color-mix(in srgb, var(--color-primary) 24%, transparent);
+  background: color-mix(in srgb, var(--color-primary) 16%, transparent);
   box-shadow: inset 0 -1.5px 0
-    color-mix(in srgb, var(--color-primary) 78%, transparent);
+    color-mix(in srgb, var(--color-primary) 68%, transparent);
 }
 .annotation-marker,
 button.annotation-marker {
+  --annotation-bubble-bg: var(--color-primary);
   position: absolute;
   z-index: 2;
   display: inline-flex;
@@ -40,82 +43,98 @@ button.annotation-marker {
   gap: 0;
   pointer-events: auto;
   box-sizing: border-box;
-  min-width: 16px;
-  min-height: 16px;
-  height: 16px;
+  min-width: 22px;
+  min-height: 17px;
+  height: 17px;
   padding: 0 4px;
-  border: 1px solid var(--color-border-strong);
+  border: 0;
   border-radius: var(--radius-badge);
-  background-color: var(--color-elevated);
+  background-color: var(--annotation-bubble-bg);
   background-image: none;
-  color: var(--color-text-secondary);
-  box-shadow:
-    0 0 0 1.5px var(--color-canvas),
-    0 2px 5px -1px rgba(0, 0, 0, 0.24);
-  font-family: var(--font-code);
-  font-size: 10px;
-  font-weight: 500;
+  color: var(--color-on-primary);
+  box-shadow: none;
+  filter: drop-shadow(0 1px 2px rgba(0, 0, 0, 0.16));
+  font-family: var(--font-ui);
+  font-size: 11px;
+  font-weight: 600;
   font-variant-numeric: tabular-nums;
   line-height: 1;
+  cursor: pointer;
   transition:
     background-color var(--duration-fast) ease,
-    border-color var(--duration-fast) ease,
     color var(--duration-fast) ease,
-    box-shadow var(--duration-fast) ease,
-    transform 90ms ease;
+    filter var(--duration-fast) ease,
+    transform 100ms ease;
 }
 button.annotation-marker::before {
   content: "";
   position: absolute;
-  inset: -4px;
+  inset: -4px -4px -7px -4px;
+}
+.annotation-marker::after {
+  content: "";
+  position: absolute;
+  left: 50%;
+  top: calc(100% - 0.5px);
+  transform: translateX(-50%);
+  width: 0;
+  height: 0;
+  border-left: 3.5px solid transparent;
+  border-right: 3.5px solid transparent;
+  border-top: 3.5px solid var(--annotation-bubble-bg);
+  pointer-events: none;
+  transition: border-top-color var(--duration-fast) ease;
 }
 .annotation-marker-pending {
   pointer-events: none;
-  background-color: var(--color-elevated);
-  border-color: var(--color-border-strong);
-  color: var(--color-text-secondary);
+  cursor: default;
+  opacity: 0.78;
 }
-button.annotation-marker:hover:not(:disabled) {
-  background-color: color-mix(
-    in srgb,
-    var(--color-primary) 14%,
-    var(--color-elevated)
-  );
+button.annotation-marker:hover:not(:disabled),
+.annotation-mark-group[data-active="true"] button.annotation-marker {
+  --annotation-bubble-bg: var(--color-primary-hover);
+  background-color: var(--annotation-bubble-bg);
   background-image: none;
-  border-color: color-mix(
-    in srgb,
-    var(--color-primary) 52%,
-    var(--color-border-strong)
-  );
-  color: var(--color-text);
+  color: var(--color-on-primary);
+  filter: drop-shadow(0 2px 5px rgba(0, 0, 0, 0.24));
 }
 button.annotation-marker:active:not(:disabled) {
-  transform: translateY(0.5px);
+  transform: translateY(0.5px) scale(0.96);
 }
 :root button.annotation-marker:focus-visible:not(:disabled) {
-  background-color: color-mix(
-    in srgb,
-    var(--color-primary) 24%,
-    var(--color-elevated)
-  );
+  --annotation-bubble-bg: var(--color-primary);
+  background-color: var(--annotation-bubble-bg);
   background-image: none;
-  border-color: var(--color-primary);
+  color: var(--color-on-primary);
   box-shadow:
     0 0 0 1.5px var(--color-canvas),
-    0 0 0 3px var(--color-brand-soft),
-    0 2px 5px -1px rgba(0, 0, 0, 0.28);
+    0 0 0 3px var(--color-focus-ring);
+}
+@keyframes annotation-popover-in {
+  from {
+    opacity: 0;
+    transform: translateY(3px) scale(0.99);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
 }
 .annotation-selection-menu {
   position: fixed;
   z-index: 110;
   display: flex;
   flex-wrap: wrap;
-  padding: 4px;
+  padding: 3px;
   gap: 2px;
-  background: var(--color-elevated);
-  border: 0;
-  border-radius: var(--radius-card);
-  box-shadow: var(--shadow-popover);
+  background: color-mix(in srgb, var(--color-elevated) 96%, transparent);
+  border: 1px solid color-mix(in srgb, var(--color-border) 82%, transparent);
+  border-radius: var(--radius-control);
+  box-shadow:
+    var(--shadow-popover),
+    inset 0 1px 0 rgba(255, 255, 255, 0.04);
+  backdrop-filter: blur(12px);
+  animation: annotation-popover-in 120ms ease-out;
 }
 .annotation-selection-menu button {
   display: inline-flex;
@@ -130,10 +149,20 @@ button.annotation-marker:active:not(:disabled) {
   color: var(--color-text-secondary);
   white-space: nowrap;
   background: transparent;
+  transition:
+    background var(--duration-fast) ease,
+    color var(--duration-fast) ease;
+}
+.annotation-selection-menu button svg {
+  color: var(--color-text-muted);
+  transition: color var(--duration-fast) ease;
 }
 .annotation-selection-menu button:hover:not(:disabled) {
   background: var(--color-hover);
   color: var(--color-text);
+}
+.annotation-selection-menu button:hover:not(:disabled) svg {
+  color: currentColor;
 }
 .annotation-backdrop {
   position: fixed;
@@ -147,21 +176,54 @@ button.annotation-marker:active:not(:disabled) {
   overscroll-behavior: contain;
   background: var(--color-elevated);
   color: var(--color-text);
-  border: 0;
+  border: 1px solid color-mix(in srgb, var(--color-border) 78%, transparent);
   border-radius: var(--radius-card);
-  box-shadow: var(--shadow-popover);
+  box-shadow:
+    var(--shadow-popover),
+    inset 0 1px 0 rgba(255, 255, 255, 0.04);
   font-size: var(--text-md);
+  animation: annotation-popover-in 130ms ease-out;
 }
 .annotation-editor-popover {
   overflow: visible;
 }
 .annotation-editor-shell {
-  padding: 5px 5px 5px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px;
+}
+.annotation-editor-quote {
+  display: flex;
+  align-items: stretch;
+  gap: 8px;
+  padding: 6px 10px;
+  border-left: 2px solid var(--color-border-strong);
+  border-radius: 0 var(--radius-badge) var(--radius-badge) 0;
+  background: var(--color-well);
+  color: var(--color-text-secondary);
+  font-size: var(--text-sm);
+  line-height: 1.45;
+}
+.annotation-editor-quote > span {
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  word-break: break-word;
 }
 .annotation-editor {
   display: flex;
   align-items: flex-end;
   gap: 6px;
+  padding: 5px 5px 5px 10px;
+  border-radius: var(--radius-control);
+  background: var(--color-control-bg, var(--color-input));
+  box-shadow: var(--shadow-well);
+  transition: box-shadow var(--duration-fast) ease;
+}
+.annotation-editor:focus-within {
+  box-shadow: var(--focus-ring-inset);
 }
 .annotation-editor textarea {
   flex: 1;
@@ -199,7 +261,7 @@ button.annotation-marker:active:not(:disabled) {
   color: var(--color-text-muted);
 }
 .annotation-editor-delete:hover:not(:disabled) {
-  background: var(--color-hover);
+  background: color-mix(in srgb, var(--color-danger) 12%, transparent);
   color: var(--color-danger);
 }
 .annotation-submit {
@@ -212,7 +274,7 @@ button.annotation-marker:active:not(:disabled) {
   border-radius: 6px;
   background: var(--color-action);
   color: var(--color-on-action);
-  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.2);
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.18);
   transition:
     background var(--duration-fast) ease,
     color var(--duration-fast) ease,
@@ -220,7 +282,7 @@ button.annotation-marker:active:not(:disabled) {
     transform 90ms ease;
 }
 .annotation-submit:active:not(:disabled) {
-  transform: scale(0.96);
+  transform: scale(0.95);
 }
 .annotation-submit:not(:disabled):hover {
   background: var(--color-action-hover);
@@ -234,7 +296,7 @@ button.annotation-marker:active:not(:disabled) {
 .annotation-error {
   color: var(--color-danger);
   font-size: var(--text-xs);
-  margin: 6px 6px 2px 0;
+  margin: 0 2px;
 }
 .annotation-summary {
   margin: 0 0 8px;
@@ -263,10 +325,16 @@ button.annotation-marker:active:not(:disabled) {
   border-radius: var(--radius-control);
   background: var(--color-hover);
   box-shadow: var(--shadow-well);
+  transition:
+    background var(--duration-fast) ease,
+    box-shadow var(--duration-fast) ease;
 }
 .user-message-group > .annotation-summary .annotation-chip,
 .user-message-chips .annotation-chip {
   background: var(--color-surface);
+}
+.annotation-chip:hover {
+  box-shadow: inset 0 0 0 1px var(--color-border-strong);
 }
 .annotation-chip:has(button:disabled) {
   opacity: 0.55;
@@ -281,8 +349,12 @@ button.annotation-marker:active:not(:disabled) {
   background: transparent;
   color: var(--color-text-secondary);
   font-size: var(--text-sm);
+  font-weight: 500;
   line-height: 1;
   border-radius: 6px;
+  transition:
+    background var(--duration-fast) ease,
+    color var(--duration-fast) ease;
 }
 .annotation-chip-trigger:hover:not(:disabled) {
   background: var(--color-hover);
@@ -290,6 +362,7 @@ button.annotation-marker:active:not(:disabled) {
 }
 .annotation-chip-trigger svg {
   color: var(--color-text-muted);
+  transition: color var(--duration-fast) ease;
 }
 .annotation-chip-trigger:hover:not(:disabled) svg {
   color: currentColor;
@@ -306,6 +379,9 @@ button.annotation-marker:active:not(:disabled) {
   border-radius: 6px;
   background: transparent;
   color: var(--color-text-muted);
+  transition:
+    background var(--duration-fast) ease,
+    color var(--duration-fast) ease;
 }
 .annotation-chip .annotation-clear::before {
   content: "";
@@ -325,9 +401,9 @@ button.annotation-marker:active:not(:disabled) {
 }
 .annotation-list {
   list-style: none;
-  padding: 4px 14px;
+  padding: 6px 0;
   margin: 0;
-  max-height: 360px;
+  max-height: 380px;
   overflow: auto;
   overscroll-behavior: contain;
 }
@@ -335,30 +411,44 @@ button.annotation-marker:active:not(:disabled) {
   display: flex;
   align-items: flex-start;
   gap: 10px;
-  padding: 10px 0;
+  padding: 11px 14px;
+  transition: background var(--duration-fast) ease;
+}
+.annotation-list li:hover {
+  background: color-mix(in srgb, var(--color-hover) 65%, transparent);
 }
 .annotation-list li + li {
   border-top: 1px solid var(--color-border-subtle);
 }
 .annotation-eyebrow {
   display: flex;
-  align-items: baseline;
-  gap: 5px;
-  margin-bottom: 4px;
+  align-items: center;
+  gap: 6px;
+  margin-bottom: 6px;
   color: var(--color-text-muted);
   font-size: var(--text-xs);
+  font-weight: 500;
   line-height: 1.4;
 }
 .annotation-index {
-  font-family: var(--font-code);
-  font-size: var(--text-xs);
-  font-weight: 500;
-  line-height: inherit;
-  font-variant-numeric: tabular-nums;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 18px;
+  height: 18px;
+  padding: 0 5px;
+  border-radius: var(--radius-badge);
+  background: var(--color-hover);
   color: var(--color-text-secondary);
+  font-family: var(--font-code);
+  font-size: 10.5px;
+  font-weight: 600;
+  line-height: 1;
+  font-variant-numeric: tabular-nums;
 }
 .annotation-eyebrow-dot {
   color: var(--color-text-faint, var(--color-text-muted));
+  opacity: 0.65;
   user-select: none;
 }
 .annotation-copy {
@@ -369,28 +459,31 @@ button.annotation-marker:active:not(:disabled) {
 .annotation-copy > span {
   display: block;
   color: var(--color-text-muted);
-  margin-bottom: 3px;
+  margin-bottom: 4px;
   font-size: var(--text-xs);
+  font-weight: 500;
   line-height: 1.4;
 }
 .annotation-copy blockquote {
   margin: 0;
-  padding: 0 0 0 8px;
-  border-left: 2px solid var(--color-border);
+  padding: 7px 10px;
+  border-left: 2px solid var(--color-border-strong);
+  border-radius: 0 var(--radius-badge) var(--radius-badge) 0;
+  background: var(--color-well);
   color: var(--color-text-secondary);
-  font-size: var(--text-md);
+  font-size: var(--text-sm);
   line-height: 1.55;
   white-space: pre-wrap;
   overflow-wrap: anywhere;
 }
 .annotation-copy blockquote + span {
-  margin-top: 8px;
+  margin-top: 10px;
 }
 .annotation-copy p {
   margin: 0;
   color: var(--color-text);
   font-size: var(--text-md);
-  line-height: 1.55;
+  line-height: 1.6;
   white-space: pre-wrap;
   overflow-wrap: anywhere;
 }
@@ -406,6 +499,10 @@ button.annotation-marker:active:not(:disabled) {
   border-radius: var(--radius-control);
   background: var(--color-control-bg, var(--color-input));
   box-shadow: var(--shadow-well);
+  transition: box-shadow var(--duration-fast) ease;
+}
+.annotation-inline-editor:focus-within {
+  box-shadow: var(--focus-ring-inset);
 }
 .annotation-inline-editor textarea {
   flex: 1;
@@ -457,7 +554,6 @@ button.annotation-marker:active:not(:disabled) {
   align-items: center;
   gap: 2px;
   flex-shrink: 0;
-  margin-top: -2px;
 }
 .annotation-entry-actions .icon-button {
   width: 26px;
@@ -467,8 +563,71 @@ button.annotation-marker:active:not(:disabled) {
   justify-content: center;
   border-radius: 6px;
   color: var(--color-text-muted);
+  transition:
+    background var(--duration-fast) ease,
+    color var(--duration-fast) ease;
 }
 .annotation-entry-actions .icon-button:hover:not(:disabled) {
   background: var(--color-hover);
   color: var(--color-text);
+}
+.annotation-entry-actions
+  .icon-button.annotation-detail-delete:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--color-danger) 12%, transparent);
+  color: var(--color-danger);
+}
+.annotation-detail-popover {
+  background: var(--color-elevated);
+}
+.annotation-detail {
+  padding: 0;
+}
+.annotation-detail-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 9px 10px 9px 14px;
+  border-bottom: 1px solid var(--color-border-subtle);
+  background: color-mix(in srgb, var(--color-surface) 52%, transparent);
+}
+.annotation-detail-header .annotation-eyebrow {
+  margin-bottom: 0;
+}
+.annotation-detail-body {
+  padding: 12px 14px 14px;
+}
+.annotation-detail .annotation-copy blockquote {
+  max-height: 160px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+.annotation-detail-empty {
+  display: block;
+  width: 100%;
+  margin-top: 2px;
+  padding: 7px 10px;
+  border: 1px dashed var(--color-border);
+  border-radius: var(--radius-control);
+  background: transparent;
+  color: var(--color-text-muted);
+  font-family: var(--font-ui);
+  font-size: var(--text-sm);
+  line-height: 1.5;
+  text-align: left;
+  transition:
+    background var(--duration-fast) ease,
+    border-color var(--duration-fast) ease,
+    color var(--duration-fast) ease;
+}
+.annotation-detail-empty:hover:not(:disabled) {
+  background: var(--color-hover);
+  border-color: var(--color-border-strong);
+  color: var(--color-text-secondary);
+}
+@media (prefers-reduced-motion: reduce) {
+  .annotation-selection-menu,
+  .annotation-popover {
+    animation: none;
+  }
 }

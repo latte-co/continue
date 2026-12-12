@@ -14,7 +14,7 @@ import {
 } from "./sideWritePrompts";
 import { useStatusIssues } from "./statusNotices";
 import { hasTurnChangeFiles } from "./transcript";
-import { Button, DiffStat } from "./ui";
+import { Button, DiffStat, IconButton } from "./ui";
 import { openSideChatTab } from "./workspaceState";
 
 export function TurnChangesCard({
@@ -39,6 +39,7 @@ export function TurnChangesCard({
   const [navigatingSide, setNavigatingSide] = useState(false);
   const [error, setError] = useState("");
   const [expandedFor, setExpandedFor] = useState<string | null>(null);
+  const [collapsedFor, setCollapsedFor] = useState<string | null>(null);
   const filesId = useId();
   const scope = JSON.stringify([
     hostId,
@@ -47,6 +48,7 @@ export function TurnChangesCard({
     saved.summary.baseline_at,
   ]);
   const expanded = expandedFor === scope;
+  const collapsed = collapsedFor === scope;
   const scopeRef = useRef(scope);
   scopeRef.current = scope;
   const [page, setPage] = useState<{
@@ -102,7 +104,7 @@ export function TurnChangesCard({
       action:
         pendingSideId && (openBlockingSideChat || workspaceId)
           ? {
-              label: "核对侧边聊天",
+              label: "核对任务分支",
               run: () => void inspectBlockingSideChat(pendingSideId),
             }
           : { label: "查看变更", run: () => open() },
@@ -212,7 +214,10 @@ export function TurnChangesCard({
   }
   if (!hasTurnChangeFiles(changes)) return null;
   return (
-    <section className="turn-changes-card" aria-label="本轮文件变更">
+    <section
+      className={`turn-changes-card${collapsed ? " collapsed" : ""}`}
+      aria-label="本轮文件变更"
+    >
       <header>
         <span className="turn-changes-icon">
           <SquarePlus size={16} aria-hidden="true" />
@@ -227,133 +232,159 @@ export function TurnChangesCard({
             <DiffStat added={summary.added} removed={summary.removed} />
           )}
         </div>
-        {!summary.unavailable && (
-          <div className="turn-changes-actions">
-            <Button
-              variant="ghost"
-              size="xs"
-              className="turn-changes-undo"
-              aria-label={undoLabel}
-              disabled={!undoable || busy}
-              title={
-                undoable
-                  ? "撤销此轮文件修改；文件已发生后续变化时不会覆盖"
-                  : changes.undo === "reverted"
-                    ? "本轮文件修改已撤销"
-                    : changes.undo === "unknown"
-                      ? "撤销未能确认，请核对工作区"
-                      : "仅可在本轮结束后撤销最近一轮的完整快照"
-              }
-              onClick={() => void undo()}
-            >
-              <span className="turn-changes-action-label">{undoLabel}</span>
-              <Undo2 size={13.5} aria-hidden="true" />
-            </Button>
-            <Button
-              variant="subtle"
-              size="xs"
-              aria-label="查看变更"
-              title="查看变更"
-              onClick={() => open()}
-            >
-              <span className="turn-changes-action-label">查看变更</span>
-              <FileDiff
-                size={13.5}
-                className="turn-changes-view-icon"
-                aria-hidden="true"
-              />
-            </Button>
-          </div>
-        )}
-      </header>
-      <div
-        id={filesId}
-        className={expanded ? "turn-changes-expanded" : undefined}
-      >
-        {(expanded
-          ? currentPage.entries.slice(0, 64)
-          : summary.entries.slice(0, 3)
-        ).map((entry) => {
-          const split = entry.path.lastIndexOf("/") + 1;
-          return (
-            <button
-              type="button"
-              className="turn-changes-file"
-              key={entry.path}
-              onClick={() => open(entry.path)}
-              title={entry.path}
-            >
-              <span className="turn-changes-path">
-                {split > 0 && (
-                  <span className="turn-changes-directory">
-                    {entry.path.slice(0, split)}
-                  </span>
-                )}
-                <span className="turn-changes-name">
-                  {entry.path.slice(split)}
-                </span>
-              </span>
-              <span className="change-totals">
-                {entry.added === null ? (
-                  "二进制"
-                ) : (
-                  <DiffStat
-                    added={entry.added ?? 0}
-                    removed={entry.removed ?? 0}
-                  />
-                )}
-              </span>
-            </button>
-          );
-        })}
-      </div>
-      {expanded && (currentPage.next_offset != null || pageOffset > 0) && (
-        <div className="turn-changes-pagination" aria-label="文件列表分页">
-          <Button
-            variant="ghost"
-            size="xs"
-            disabled={pageBusy === scope || !history.length}
-            onClick={(event) => {
-              pageTrigger.current = event.currentTarget;
-              void loadPage(history.at(-1)!, history.slice(0, -1));
-            }}
-          >
-            上一页
-          </Button>
-          <span>
-            {pageOffset + 1}–{pageOffset + currentPage.entries.length} / {total}
-          </span>
-          <Button
-            variant="ghost"
-            size="xs"
-            disabled={pageBusy === scope || currentPage.next_offset == null}
-            onClick={(event) => {
-              pageTrigger.current = event.currentTarget;
-              void loadPage(currentPage.next_offset!, [...history, pageOffset]);
-            }}
-          >
-            下一页
-          </Button>
-        </div>
-      )}
-      {(total > 3 || firstPage.next_offset != null) && (
-        <button
-          className="turn-changes-more"
-          aria-expanded={expanded}
-          aria-controls={filesId}
-          onClick={() => setExpandedFor(expanded ? null : scope)}
-        >
-          {expanded
-            ? "收起文件列表"
-            : firstPage.next_offset != null
-              ? `展开文件列表（共 ${total} 个）`
-              : `再显示 ${total - 3} 个文件`}
-          {expanded ? (
-            <ChevronUp size={14} aria-hidden="true" />
-          ) : (
-            <ChevronDown size={14} aria-hidden="true" />
+        <div className="turn-changes-actions">
+          {!summary.unavailable && (
+            <>
+              <Button
+                variant="ghost"
+                size="xs"
+                className="turn-changes-undo"
+                aria-label={undoLabel}
+                disabled={!undoable || busy}
+                title={
+                  undoable
+                    ? "撤销此轮文件修改；文件已发生后续变化时不会覆盖"
+                    : changes.undo === "reverted"
+                      ? "本轮文件修改已撤销"
+                      : changes.undo === "unknown"
+                        ? "撤销未能确认，请核对工作区"
+                        : "仅可在本轮结束后撤销最近一轮的完整快照"
+                }
+                onClick={() => void undo()}
+              >
+                <span className="turn-changes-action-label">{undoLabel}</span>
+                <Undo2 size={13.5} aria-hidden="true" />
+              </Button>
+              <Button
+                variant="subtle"
+                size="xs"
+                aria-label="查看变更"
+                title="查看变更"
+                onClick={() => open()}
+              >
+                <span className="turn-changes-action-label">查看变更</span>
+                <FileDiff
+                  size={13.5}
+                  className="turn-changes-view-icon"
+                  aria-hidden="true"
+                />
+              </Button>
+            </>
           )}
-        </button>
+          <IconButton
+            size="xs"
+            variant="ghost"
+            className="turn-changes-collapse"
+            label={collapsed ? "展开文件" : "全部折叠"}
+            title={collapsed ? "展开文件" : "全部折叠"}
+            aria-expanded={!collapsed}
+            aria-controls={filesId}
+            onClick={() => setCollapsedFor(collapsed ? null : scope)}
+          >
+            {collapsed ? (
+              <ChevronDown size={14} aria-hidden="true" />
+            ) : (
+              <ChevronUp size={14} aria-hidden="true" />
+            )}
+          </IconButton>
+        </div>
+      </header>
+      {!collapsed && (
+        <>
+          <div
+            id={filesId}
+            className={expanded ? "turn-changes-expanded" : undefined}
+          >
+            {(expanded
+              ? currentPage.entries.slice(0, 64)
+              : summary.entries.slice(0, 3)
+            ).map((entry) => {
+              const split = entry.path.lastIndexOf("/") + 1;
+              return (
+                <button
+                  type="button"
+                  className="turn-changes-file"
+                  key={entry.path}
+                  onClick={() => open(entry.path)}
+                  title={entry.path}
+                >
+                  <span className="turn-changes-path">
+                    {split > 0 && (
+                      <span className="turn-changes-directory">
+                        {entry.path.slice(0, split)}
+                      </span>
+                    )}
+                    <span className="turn-changes-name">
+                      {entry.path.slice(split)}
+                    </span>
+                  </span>
+                  <span className="change-totals">
+                    {entry.added === null ? (
+                      "二进制"
+                    ) : (
+                      <DiffStat
+                        added={entry.added ?? 0}
+                        removed={entry.removed ?? 0}
+                      />
+                    )}
+                  </span>
+                </button>
+              );
+            })}
+          </div>
+          {expanded && (currentPage.next_offset != null || pageOffset > 0) && (
+            <div className="turn-changes-pagination" aria-label="文件列表分页">
+              <Button
+                variant="ghost"
+                size="xs"
+                disabled={pageBusy === scope || !history.length}
+                onClick={(event) => {
+                  pageTrigger.current = event.currentTarget;
+                  void loadPage(history.at(-1)!, history.slice(0, -1));
+                }}
+              >
+                上一页
+              </Button>
+              <span>
+                {pageOffset + 1}–{pageOffset + currentPage.entries.length} /{" "}
+                {total}
+              </span>
+              <Button
+                variant="ghost"
+                size="xs"
+                disabled={pageBusy === scope || currentPage.next_offset == null}
+                onClick={(event) => {
+                  pageTrigger.current = event.currentTarget;
+                  void loadPage(currentPage.next_offset!, [
+                    ...history,
+                    pageOffset,
+                  ]);
+                }}
+              >
+                下一页
+              </Button>
+            </div>
+          )}
+          {(total > 3 || firstPage.next_offset != null) && (
+            <button
+              className="turn-changes-more"
+              aria-expanded={expanded}
+              aria-controls={filesId}
+              onClick={() => setExpandedFor(expanded ? null : scope)}
+            >
+              {expanded
+                ? "收起文件列表"
+                : firstPage.next_offset != null
+                  ? `展开文件列表（共 ${total} 个）`
+                  : `再显示 ${total - 3} 个文件`}
+              {expanded ? (
+                <ChevronUp size={14} aria-hidden="true" />
+              ) : (
+                <ChevronDown size={14} aria-hidden="true" />
+              )}
+            </button>
+          )}
+        </>
       )}
     </section>
   );

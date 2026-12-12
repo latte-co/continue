@@ -10,6 +10,7 @@ import { renderWithStatus as render } from "./test/renderWithStatus";
 import { afterEach, expect, it, vi } from "vitest";
 import { useState } from "react";
 import { WorkspaceFiles } from "./WorkspaceFiles";
+import { sandboxHtmlDocument } from "./FileTextView";
 const mocks = vi.hoisted(() => ({ request: vi.fn(), invoke: vi.fn() }));
 vi.mock("./api", () => ({ request: mocks.request, message: String }));
 vi.mock("@tauri-apps/api/core", () => ({ invoke: mocks.invoke }));
@@ -195,6 +196,9 @@ it("switches files from the tree and keeps the preview when the tree is hidden",
   expect(headerActions[0]?.getAttribute("aria-label")).toBe("刷新");
   expect(headerActions.at(-1)?.getAttribute("aria-label")).toBe("隐藏文件树");
   expect(headerActions.at(-1)?.dataset.active).toBe("true");
+  expect(
+    headerActions.at(-1)?.querySelector("svg.lucide-list-tree"),
+  ).toBeTruthy();
   const tree = screen.getByRole("navigation", { name: "项目文件树" });
   const selected = await within(tree).findByRole("button", {
     name: "README.md",
@@ -940,4 +944,186 @@ it("renders project PDF files in the right-hand file browser via SourcePreview w
   ).toBeTruthy();
   expect(screen.getByRole("button", { name: "系统预览" })).toBeTruthy();
   expect(screen.queryByText("此格式可使用系统预览打开。")).toBeNull();
+});
+
+it("toggles HTML preview in WorkspaceFiles and exposes HTML open choices on right-click in the file tree", async () => {
+  const html = "<!doctype html><html><body><h2>Preview</h2></body></html>";
+  const openHtmlPreview = vi.fn();
+  mocks.invoke.mockResolvedValue(undefined);
+  mocks.request.mockImplementation(async (_host, r) => {
+    if (r.method === "files") {
+      return {
+        kind: "files",
+        entries: [
+          { name: "demo.html", path: "demo.html", directory: false },
+          { name: "notes.txt", path: "notes.txt", directory: false },
+        ],
+      };
+    }
+    if (r.method === "read_file") {
+      return { kind: "content", text: html, truncated: false };
+    }
+    return { kind: "files", entries: [] };
+  });
+
+  render(
+    <WorkspaceFiles
+      hostId="local"
+      project={{ id: "p", name: "Project", path: "/project" }}
+      active
+      tab="files"
+      path=""
+      file="demo.html"
+      navigate={() => {}}
+      openHtmlPreview={openHtmlPreview}
+    />,
+  );
+
+  // Opens as source in files tab, then toggles rendered HTML preview.
+  expect(
+    (await screen.findByRole("region", { name: "文件内容" })).textContent,
+  ).toContain("<h2>Preview</h2>");
+  fireEvent.click(screen.getByRole("button", { name: "预览 HTML" }));
+  const frame = screen.getByTitle("HTML 预览");
+  expect(frame.getAttribute("sandbox")).toBe("");
+  expect(frame.getAttribute("srcdoc")).toBe(sandboxHtmlDocument(html));
+
+  // Header buttons open in new built-in tab or system browser.
+  fireEvent.click(screen.getByRole("button", { name: "在内置新标签页中打开" }));
+  expect(openHtmlPreview).toHaveBeenCalledWith({
+    path: "demo.html",
+    source: "project",
+  });
+  fireEvent.click(screen.getByRole("button", { name: "在系统浏览器中打开" }));
+  await waitFor(() =>
+    expect(mocks.invoke).toHaveBeenCalledWith("open_path", {
+      path: "/project/demo.html",
+    }),
+  );
+
+  // Right-clicking demo.html in the file tree pops up the hyperlink-style open menu.
+  const treeEntry = await screen.findByRole("button", { name: "demo.html" });
+  fireEvent.contextMenu(treeEntry);
+  expect(
+    screen.getAllByRole("menuitem").map((item) => item.textContent?.trim()),
+  ).toEqual(["在内置新标签页中打开", "在系统浏览器中打开", "查看源码"]);
+  fireEvent.click(
+    screen.getByRole("menuitem", { name: "在内置新标签页中打开" }),
+  );
+  expect(openHtmlPreview).toHaveBeenCalledTimes(2);
+
+  // Choosing "查看源码" on the currently previewed HTML file switches it back to source view.
+  fireEvent.contextMenu(treeEntry);
+  fireEvent.click(screen.getByRole("menuitem", { name: "查看源码" }));
+  expect(screen.queryByTitle("HTML 预览")).toBeNull();
+  expect(
+    screen.getByRole("region", { name: "文件内容" }).textContent,
+  ).toContain("<h2>Preview</h2>");
+});
+
+it("omits non-executable HTML open actions for SSH external references outside the project", async () => {
+  const openHtmlPreview = vi.fn();
+  mocks.request.mockImplementation(async (_host, r) => {
+    if (r.method === "preview_source" && r.path === "/tmp/external") {
+      return {
+        kind: "source_directory",
+        entries: [
+          {
+            name: "report.html",
+            path: "/tmp/external/report.html",
+            directory: false,
+          },
+        ],
+      };
+    }
+    return {
+      kind: "source_text",
+      text: "<p>External</p>",
+      truncated: false,
+      total_bytes: 15,
+    };
+  });
+
+  render(
+    <WorkspaceFiles
+      hostId="ssh-host"
+      project={{ id: "p", name: "Project", path: "/srv/project" }}
+      reference={{
+        name: "external",
+        path: "/tmp/external",
+        directory: true,
+      }}
+      active
+      tab="files"
+      path="/tmp/external"
+      file="/tmp/external/report.html"
+      navigate={() => {}}
+      openHtmlPreview={openHtmlPreview}
+    />,
+  );
+
+  expect(
+    screen.queryByRole("button", { name: "在内置新标签页中打开" }),
+  ).toBeNull();
+  expect(
+    screen.queryByRole("button", { name: "在系统浏览器中打开" }),
+  ).toBeNull();
+
+  const treeEntry = await screen.findByRole("button", { name: "report.html" });
+  fireEvent.contextMenu(treeEntry);
+  expect(screen.queryByRole("menu")).toBeNull();
+});
+
+it("collapses the file tree into a narrow slide-over drawer when a file is open and auto-closes on selection", async () => {
+  const callbacks: ResizeObserverCallback[] = [];
+  vi.stubGlobal(
+    "ResizeObserver",
+    class {
+      constructor(cb: ResizeObserverCallback) {
+        callbacks.push(cb);
+      }
+      observe() {}
+      disconnect() {}
+    },
+  );
+  mocks.request.mockImplementation(async (_host, r) =>
+    r.method === "read_file"
+      ? { kind: "content", text: `content:${r.path}`, truncated: false }
+      : {
+          kind: "files",
+          entries: [
+            { name: "a.ts", path: "a.ts", directory: false },
+            { name: "b.ts", path: "b.ts", directory: false },
+          ],
+        },
+  );
+  const { container } = render(<Harness tab="files" file="a.ts" />);
+  await screen.findByText("content:a.ts");
+
+  const root = container.querySelector(".workspace-files") as HTMLElement;
+  expect(root.getAttribute("data-layout")).toBe("wide");
+  const tree = container.querySelector(".workspace-file-tree") as HTMLElement;
+  expect(tree.hidden).toBe(false);
+
+  for (const cb of callbacks) {
+    cb(
+      [{ contentRect: { width: 420 } } as ResizeObserverEntry],
+      {} as ResizeObserver,
+    );
+  }
+  await waitFor(() => expect(root.getAttribute("data-layout")).toBe("narrow"));
+  expect(tree.hidden).toBe(true);
+  expect(
+    (container.querySelector(".workspace-file-resize") as HTMLElement).hidden,
+  ).toBe(true);
+
+  fireEvent.click(screen.getByRole("button", { name: "显示文件树" }));
+  expect(tree.hidden).toBe(false);
+  expect(container.querySelector(".workspace-drawer-scrim")).toBeTruthy();
+
+  fireEvent.click(await screen.findByRole("button", { name: "b.ts" }));
+  await screen.findByText("content:b.ts");
+  expect(tree.hidden).toBe(true);
+  expect(container.querySelector(".workspace-drawer-scrim")).toBeNull();
+  vi.unstubAllGlobals();
 });

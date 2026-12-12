@@ -15,6 +15,7 @@ import type { Request } from "./protocol";
 import { UserMessage } from "./UserMessage";
 import type { ComposerReference } from "./pasteAttachments";
 import { referenceMessage, referencePrompt } from "./referenceMessage";
+import styleCss from "./style.css?inline";
 import type { Workbench } from "./useWorkbench";
 
 const mocks = vi.hoisted(() => ({
@@ -331,21 +332,23 @@ it("lists cross-host conversations alongside files on @深度, stages snapshot o
     ).toBeTruthy();
   });
 
-  // Verify GPT-style section grouping ("对话" above "文件") and circular bubble icon
+  // Verify section grouping ("任务" above "文件") with icon-free task rows
   const sectionLabels = Array.from(
     document.querySelectorAll(".composer-menu-section-label"),
   ).map((el) => el.textContent);
-  expect(sectionLabels).toEqual(["对话", "文件"]);
-  expect(devboxOption.querySelector(".lucide-message-circle")).toBeTruthy();
+  expect(sectionLabels).toEqual(["任务", "文件"]);
+  expect(devboxOption.querySelector("svg")).toBeNull();
 
-  // Select the remote `devbox` conversation
+  // Select the remote `devbox` task and verify inline chip omits host badge, icon, and remove button
   fireEvent.click(devboxOption);
 
   await waitFor(() => {
     const chip = document.querySelector(".composer-inline-reference--session");
     expect(chip).toBeTruthy();
-    expect(chip?.textContent).toContain("深度评审 dot-bench MR 1");
-    expect(chip?.textContent).toContain("devbox");
+    expect(chip?.querySelector("svg")).toBeNull();
+    expect(chip?.querySelector("button")).toBeNull();
+    expect(chip?.textContent).toBe("@深度评审 dot-bench MR 1");
+    expect(chip?.textContent).not.toContain("devbox");
   });
 
   // Click Send and verify snapshot staging from `devbox` -> `local` before `onSubmit`
@@ -533,4 +536,13 @@ it("stages multiple cross-host session snapshots in bounded batches without bloc
     await capturedStage!("local", refs);
   });
   expect(stagedBatches).toEqual([2, 2, 1]);
+});
+
+it("keeps inline reference chips free of trailing remove buttons or width-changing hover rules", () => {
+  expect(styleCss).not.toContain("button[data-remove-reference]");
+  const hoverRule = styleCss.match(
+    /\.composer-inline-reference:hover\s*\{([^}]*)\}/,
+  );
+  expect(hoverRule?.[1]).toContain("background: var(--color-hover);");
+  expect(hoverRule?.[1]).not.toMatch(/\b(width|padding|margin)\s*:/);
 });

@@ -1,4 +1,5 @@
 // @vitest-environment jsdom
+/// <reference types="vite/client" />
 import {
   act,
   cleanup,
@@ -7,6 +8,7 @@ import {
   screen,
 } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import styleCss from "./style.css?inline";
 import { annotationRange } from "./annotations";
 import {
   MessageActionsProvider,
@@ -271,6 +273,45 @@ describe("MessageContent inline references", () => {
     expect(
       screen.getByRole("button", { name: "在工作区中打开，右键查看更多操作" }),
     ).toBeTruthy();
+  });
+
+  it("renders icon-only wrap and copy buttons in code block headers and toggles soft wrapping", () => {
+    render(
+      <MessageContent
+        text={
+          "```bash\ncd /Users/example/projects/very-long-workspace-path/with-multiple-segments\n```"
+        }
+      />,
+    );
+    const codeBlock = document.querySelector(".code-block") as HTMLElement;
+    const heading = document.querySelector(
+      ".code-block-heading",
+    ) as HTMLElement;
+    const buttons = heading.querySelectorAll("button");
+    expect(buttons).toHaveLength(2);
+
+    const wrapBtn = screen.getByRole("button", { name: "代码自动换行" });
+    const copyBtn = screen.getByRole("button", { name: "复制代码" });
+
+    // Both controls are icon-only (no visible button text such as "复制代码").
+    expect(wrapBtn.textContent?.trim()).toBe("");
+    expect(copyBtn.textContent?.trim()).toBe("");
+    expect(heading.textContent).not.toContain("复制代码");
+
+    expect(codeBlock.classList.contains("code-block--wrap")).toBe(false);
+    expect(wrapBtn.getAttribute("aria-pressed")).toBe("false");
+    expect(wrapBtn.getAttribute("title")).toBe("自动换行");
+
+    fireEvent.click(wrapBtn);
+    expect(codeBlock.classList.contains("code-block--wrap")).toBe(true);
+    expect(wrapBtn.getAttribute("aria-pressed")).toBe("true");
+    expect(wrapBtn.getAttribute("data-active")).toBe("true");
+    expect(wrapBtn.getAttribute("title")).toBe("关闭自动换行");
+
+    fireEvent.click(wrapBtn);
+    expect(codeBlock.classList.contains("code-block--wrap")).toBe(false);
+    expect(wrapBtn.getAttribute("aria-pressed")).toBe("false");
+    expect(wrapBtn.getAttribute("data-active")).toBeNull();
   });
 });
 
@@ -593,7 +634,9 @@ describe("MessageContent GFM tables and inline <br> formatting", () => {
       <MessageActionsProvider
         value={{ openFile, localHost: true, projectRoot: "/repo" }}
       >
-        <MessageContent text={markdown} />
+        <div className="markdown">
+          <MessageContent text={markdown} />
+        </div>
       </MessageActionsProvider>,
     );
 
@@ -621,12 +664,90 @@ describe("MessageContent GFM tables and inline <br> formatting", () => {
     // Inline code `<br>` stays literal `<code><br></code>` inside the 4th block!
     expect(blocks[3].querySelector("code")?.textContent).toBe("<br>");
 
-    // Interactive project file chips inside table cells remain clickable.
-    const agentsChip = screen.getAllByRole("button", {
-      name: "在工作区中打开，右键查看更多操作",
-    })[0];
-    fireEvent.click(agentsChip);
-    expect(openFile).toHaveBeenCalledWith("AGENTS.md");
+    const style = document.createElement("style");
+    style.textContent = styleCss;
+    document.head.appendChild(style);
+    try {
+      // Interactive project file chips inside table cells remain clickable and borderless.
+      const agentsChip = screen.getAllByRole("button", {
+        name: "在工作区中打开，右键查看更多操作",
+      })[0];
+      expect(getComputedStyle(agentsChip).boxShadow).toBe("none");
+      expect(getComputedStyle(agentsChip).borderTopStyle).toBe("none");
+      // Restored GFM table column hairlines separate adjacent columns cleanly
+      // (jsdom's cssstyle drops var() inside border-left shorthand, so verify the stylesheet rule directly).
+      expect(styleCss).toMatch(
+        /\.markdown th \+ th,\s*\.markdown td \+ td\s*\{\s*border-left:\s*1px solid var\(--color-border-subtle\);/,
+      );
+      // Table data rows keep a uniform surface fill (no zebra striping) and scroll edge fades match --table-bg.
+      expect(styleCss).not.toMatch(/\.markdown tbody tr:nth-child\(even\)/);
+      expect(styleCss).toMatch(
+        /\.markdown-table-wrap\[data-scroll-right\]::after\s*\{[^}]*var\(--table-bg\)/,
+      );
+      fireEvent.click(agentsChip);
+      expect(openFile).toHaveBeenCalledWith("AGENTS.md");
+    } finally {
+      style.remove();
+    }
+  });
+
+  it("renders clickable file references and links without borders or heavy pill boxes", () => {
+    const openFile = vi.fn();
+    const styleEl = document.createElement("style");
+    styleEl.textContent = styleCss;
+    document.head.appendChild(styleEl);
+    try {
+      render(
+        <MessageActionsProvider
+          value={{ openFile, localHost: true, projectRoot: "/repo" }}
+        >
+          <div className="markdown">
+            <MessageContent
+              text={
+                "查看 `apps/desktop/src/style.css` 和 `https://example.com/docs` 以及 [文档](https://example.com/guide)。"
+              }
+            />
+          </div>
+        </MessageActionsProvider>,
+      );
+      const fileRef = screen.getByRole("button", {
+        name: "在工作区中打开，右键查看更多操作",
+      });
+      const inlineLink = screen.getByRole("link", {
+        name: "https://example.com/docs",
+      });
+      const proseLink = screen.getByRole("link", { name: "文档" });
+      for (const el of [fileRef, inlineLink]) {
+        const computed = getComputedStyle(el);
+        expect(computed.boxShadow).toBe("none");
+        expect(computed.borderTopStyle).toBe("none");
+        expect(computed.textDecoration).toBe("none");
+      }
+      expect(getComputedStyle(proseLink).textDecoration).toBe("none");
+      // Prevent nested em shrinkage (.markdown code 0.88em * .inline-ref-* 0.9em = 0.792em)
+      // so inline file/URL references stay optically matched with body prose.
+      const inlineCodeRefRule = styleCss.match(
+        /\.markdown \.inline-code-ref\s*\{([^}]*)\}/,
+      );
+      expect(inlineCodeRefRule?.[1]).toContain("font-size: inherit");
+      expect(getComputedStyle(fileRef).fontSize).toBe("0.93em");
+      expect(getComputedStyle(inlineLink).fontSize).toBe("0.93em");
+      // Inline code uses a borderless soft surface pill in prose, composer, and table cells.
+      const markdownCodeRule = styleCss.match(
+        /(?:^|\}\s*)\.markdown code\s*\{([^}]*)\}/,
+      );
+      expect(markdownCodeRule?.[1]).toContain("box-shadow: none");
+      const composerCodeRule = styleCss.match(
+        /(?:^|\}\s*)\.composer-rich-input :not\(pre\) > code\s*\{([^}]*)\}/,
+      );
+      expect(composerCodeRule?.[1]).toContain("box-shadow: none");
+      const tableCodeRule = styleCss.match(
+        /\.markdown td > code:not\(\.inline-code-ref\),\s*\.markdown td \.markdown-cell-block > code:not\(\.inline-code-ref\)\s*\{([^}]*)\}/,
+      );
+      expect(tableCodeRule?.[1]).toContain("border: none");
+    } finally {
+      styleEl.remove();
+    }
   });
 
   it("never executes or renders arbitrary raw HTML tags outside <br>", () => {
@@ -975,5 +1096,177 @@ describe("MessageContent CJK emphasis flanking and single-tilde range safety", (
     expect(container.querySelector("strong")?.textContent).toBe("复现范围：");
     expect(container.querySelector("del")).toBeNull();
     expect(container.textContent).toContain("FC-045~FC-055");
+  });
+});
+
+describe("MessageContent HTML file open menu and preview dispatch", () => {
+  const menuLabels = () =>
+    screen
+      .getAllByRole("menuitem")
+      .map((item) => item.textContent?.trim() ?? "");
+
+  it("shows hyperlink-style open choices when right-clicking a local project HTML reference", () => {
+    const openFile = vi.fn();
+    const openHtmlPreview = vi.fn();
+    const readProjectFile = vi.fn();
+    mocks.invoke.mockResolvedValue(undefined);
+
+    render(
+      <MessageActionsProvider
+        value={{
+          openFile,
+          openHtmlPreview,
+          localHost: true,
+          projectRoot: "/repo",
+          readProjectFile,
+        }}
+      >
+        <MessageContent text={"查看原型 `.tmp/ui-preview/demo.html`。"} />
+      </MessageActionsProvider>,
+    );
+
+    const chip = screen.getByRole("button", {
+      name: "打开 HTML，右键选择打开方式",
+    });
+
+    // Left click defaults to built-in HTML preview (reusing tab).
+    fireEvent.click(chip);
+    expect(openHtmlPreview).toHaveBeenCalledWith({
+      path: ".tmp/ui-preview/demo.html",
+      source: "project",
+      newTab: false,
+    });
+
+    // Cmd/Ctrl+click forces a new built-in tab.
+    fireEvent.click(chip, { metaKey: true });
+    expect(openHtmlPreview).toHaveBeenLastCalledWith({
+      path: ".tmp/ui-preview/demo.html",
+      source: "project",
+      newTab: true,
+    });
+
+    // Right click shows hyperlink-style open choices before file actions.
+    fireEvent.contextMenu(chip);
+    expect(menuLabels()).toEqual([
+      "在内置新标签页中打开",
+      "在系统浏览器中打开",
+      "查看源码",
+      "在 VS Code 中打开",
+      "另存为...",
+      "复制路径",
+      "复制文件内容",
+    ]);
+
+    fireEvent.click(
+      screen.getByRole("menuitem", { name: "在内置新标签页中打开" }),
+    );
+    expect(openHtmlPreview).toHaveBeenLastCalledWith({
+      path: ".tmp/ui-preview/demo.html",
+      source: "project",
+      newTab: true,
+    });
+
+    fireEvent.contextMenu(chip);
+    fireEvent.click(
+      screen.getByRole("menuitem", { name: "在系统浏览器中打开" }),
+    );
+    expect(mocks.invoke).toHaveBeenCalledWith("open_path", {
+      path: "/repo/.tmp/ui-preview/demo.html",
+    });
+
+    fireEvent.contextMenu(chip);
+    fireEvent.click(screen.getByRole("menuitem", { name: "查看源码" }));
+    expect(openFile).toHaveBeenCalledWith(".tmp/ui-preview/demo.html");
+  });
+
+  it("supports hyperlink-style open choices for local external HTML files and markdown links", () => {
+    const openFile = vi.fn();
+    const openHtmlPreview = vi.fn();
+    mocks.invoke.mockResolvedValue(undefined);
+
+    render(
+      <MessageActionsProvider
+        value={{
+          openFile,
+          openHtmlPreview,
+          localHost: true,
+          projectRoot: "/repo",
+        }}
+      >
+        <MessageContent
+          text={"外部文件 `/tmp/report.htm` 和链接 [预览](docs/index.html)。"}
+        />
+      </MessageActionsProvider>,
+    );
+
+    const externalChip = screen.getByRole("button", {
+      name: "打开 HTML，右键选择打开方式",
+    });
+    fireEvent.contextMenu(externalChip);
+    expect(menuLabels()).toEqual([
+      "在内置新标签页中打开",
+      "在系统浏览器中打开",
+      "在 VS Code 中打开",
+      "另存为...",
+      "复制路径",
+      "复制文件内容",
+      "在访达中显示",
+    ]);
+    fireEvent.click(
+      screen.getByRole("menuitem", { name: "在内置新标签页中打开" }),
+    );
+    expect(openHtmlPreview).toHaveBeenCalledWith({
+      path: "/tmp/report.htm",
+      source: "local",
+      newTab: true,
+    });
+
+    const mdLink = screen.getByRole("button", { name: "预览" });
+    fireEvent.contextMenu(mdLink);
+    expect(menuLabels().slice(0, 3)).toEqual([
+      "在内置新标签页中打开",
+      "在系统浏览器中打开",
+      "查看源码",
+    ]);
+    fireEvent.click(
+      screen.getByRole("menuitem", { name: "在系统浏览器中打开" }),
+    );
+    expect(mocks.invoke).toHaveBeenCalledWith("open_path", {
+      path: "/repo/docs/index.html",
+    });
+  });
+
+  it("hides system browser option for remote SSH HTML files while keeping built-in preview", () => {
+    const openFile = vi.fn();
+    const openHtmlPreview = vi.fn();
+
+    render(
+      <MessageActionsProvider
+        value={{
+          openFile,
+          openHtmlPreview,
+          localHost: false,
+          projectRoot: "/srv/repo",
+        }}
+      >
+        <MessageContent text={"远程页面 `dist/index.html`。"} />
+      </MessageActionsProvider>,
+    );
+
+    const chip = screen.getByRole("button");
+    fireEvent.contextMenu(chip);
+    expect(menuLabels()).toEqual([
+      "在内置新标签页中打开",
+      "查看源码",
+      "复制路径",
+    ]);
+    fireEvent.click(
+      screen.getByRole("menuitem", { name: "在内置新标签页中打开" }),
+    );
+    expect(openHtmlPreview).toHaveBeenCalledWith({
+      path: "dist/index.html",
+      source: "project",
+      newTab: true,
+    });
   });
 });

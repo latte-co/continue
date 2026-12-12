@@ -1,9 +1,12 @@
 import { useEffect, useRef, useState } from "react";
-import { FileText, Folder } from "lucide-react";
+import { invoke } from "@tauri-apps/api/core";
+import { ExternalLink, FileText, Folder, Globe2 } from "lucide-react";
 import { request, message } from "./api";
+import { isHtmlFile } from "./fileTypes";
+import { InlineRefMenu, type InlineRefMenuItem } from "./InlineRefMenu";
 import type { Project } from "./protocol";
 import type { InfoFile } from "./taskInfoModel";
-import { openArtifact } from "./workspaceState";
+import { openArtifact, openHtmlPreview } from "./workspaceState";
 import { useStatusIssues } from "./statusNotices";
 
 export function TaskFileRow({
@@ -25,6 +28,7 @@ export function TaskFileRow({
 }) {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
+  const [point, setPoint] = useState<{ x: number; y: number } | null>(null);
   const scope = JSON.stringify([
     workspaceId,
     hostId,
@@ -88,20 +92,102 @@ export function TaskFileRow({
     },
   ]);
   const Icon = file.directory ? Folder : FileText;
+  const isHtml = !file.directory && isHtmlFile(file.path);
+  const htmlMenuItems: InlineRefMenuItem[] = [];
+  if (isHtml && project && connected) {
+    const projectRoot = project.path.replace(/\/+$/, "");
+    const relativePath = file.path.startsWith("/")
+      ? projectRoot && file.path.startsWith(`${projectRoot}/`)
+        ? file.path.slice(projectRoot.length + 1)
+        : null
+      : file.path;
+    const htmlSource: { path: string; source: "project" | "local" } | null =
+      relativePath
+        ? { path: relativePath, source: "project" }
+        : hostId === "local" && file.path.startsWith("/")
+          ? { path: file.path, source: "local" }
+          : null;
+    if (htmlSource) {
+      htmlMenuItems.push({
+        key: "open-html-internal",
+        icon: <Globe2 size={16} />,
+        label: "在内置新标签页中打开",
+        run: () => {
+          try {
+            openHtmlPreview(
+              workspaceId,
+              {
+                ...htmlSource,
+                hostId,
+                project: htmlSource.source === "project" ? project : undefined,
+              },
+              true,
+            );
+          } catch (cause) {
+            setError(message(cause));
+          }
+        },
+      });
+    }
+    if (hostId === "local") {
+      const absolute = file.path.startsWith("/")
+        ? file.path
+        : `${projectRoot}/${file.path.replace(/^\/+/, "")}`;
+      htmlMenuItems.push({
+        key: "open-html-system",
+        icon: <ExternalLink size={16} />,
+        label: "在系统浏览器中打开",
+        run: () => {
+          void invoke("open_path", { path: absolute }).catch((cause) =>
+            setError(message(cause)),
+          );
+        },
+      });
+    }
+    if (htmlMenuItems.length > 0) {
+      htmlMenuItems.push(
+        { key: "sep-html", separator: true },
+        {
+          key: "open",
+          icon: <FileText size={16} />,
+          label: "查看源码",
+          run: () => void open(),
+        },
+      );
+    }
+  }
   return (
-    <button
-      className="task-info-file"
-      title={`${file.directory ? "打开文件夹" : "打开文件"}\n${file.path}`}
-      disabled={!connected || !project || busy}
-      onClick={() => void open()}
-    >
-      <Icon size={16} />
-      <span>
-        <span className="task-info-resource-title" title={file.name}>
-          {file.name}
+    <>
+      <button
+        className="task-info-file"
+        title={`${file.directory ? "打开文件夹" : "打开文件"}\n${file.path}`}
+        disabled={!connected || !project || busy}
+        onClick={() => void open()}
+        onContextMenu={
+          htmlMenuItems.length > 0
+            ? (event) => {
+                event.preventDefault();
+                setPoint({ x: event.clientX, y: event.clientY });
+              }
+            : undefined
+        }
+      >
+        <Icon size={16} />
+        <span>
+          <span className="task-info-resource-title" title={file.name}>
+            {file.name}
+          </span>
+          <small>{file.path}</small>
         </span>
-        <small>{file.path}</small>
-      </span>
-    </button>
+      </button>
+      {point && htmlMenuItems.length > 0 && (
+        <InlineRefMenu
+          point={point}
+          label={`文件操作：${file.name}`}
+          items={htmlMenuItems}
+          close={() => setPoint(null)}
+        />
+      )}
+    </>
   );
 }

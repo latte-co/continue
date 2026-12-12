@@ -23,6 +23,7 @@ import {
   SESSION_STATES_RESET_LIMIT,
 } from "./sessionStateSync";
 import { projectOrderKey } from "./projectOrder";
+import styleCss from "./style.css?inline";
 const mocks = vi.hoisted(() => ({ request: vi.fn() }));
 vi.mock("./api", () => ({ request: mocks.request, message: String }));
 const session = (status: Session["status"], unread = false): Session => ({
@@ -1259,13 +1260,13 @@ it("shows conversation-running dots for side chats and background prompt signals
   const row = screen.getByRole("button", { name: "Task" });
   const runningBadge = within(row).getByRole("img", { name: "执行中" });
   expect(runningBadge.classList.contains("ui-signal-dots")).toBe(true);
-  expect(runningBadge.getAttribute("title")).toBe("侧边聊天执行中");
+  expect(runningBadge.getAttribute("title")).toBe("任务分支执行中");
 
   fireEvent.mouseEnter(row);
   act(() => vi.advanceTimersByTime(350));
   expect(
     within(screen.getByRole("tooltip")).getByText(
-      "Local · 已完成 · 侧边聊天执行中",
+      "Local · 已完成 · 任务分支执行中",
     ),
   ).toBeTruthy();
 
@@ -1273,7 +1274,7 @@ it("shows conversation-running dots for side chats and background prompt signals
     name: "归档 Task",
   }) as HTMLButtonElement;
   expect(quickArchive.disabled).toBe(true);
-  expect(quickArchive.title).toBe("侧边聊天仍在执行，请等待完成或停止后再归档");
+  expect(quickArchive.title).toBe("任务分支仍在执行，请等待完成或停止后再归档");
 
   fireEvent.click(screen.getByRole("button", { name: "Task 的更多操作" }));
   expect(screen.queryByRole("menuitem", { name: "停止任务" })).toBeNull();
@@ -1281,7 +1282,7 @@ it("shows conversation-running dots for side chats and background prompt signals
     name: "归档",
   }) as HTMLButtonElement;
   expect(menuArchive.disabled).toBe(true);
-  expect(menuArchive.title).toBe("侧边聊天仍在执行，请等待完成或停止后再归档");
+  expect(menuArchive.title).toBe("任务分支仍在执行，请等待完成或停止后再归档");
   fireEvent.keyDown(document, { key: "Escape" });
 
   const projectButton = screen.getByRole("button", { name: "Project" });
@@ -1381,7 +1382,7 @@ it("shows conversation-running dots for side chats and background prompt signals
   expect(
     (screen.getByRole("button", { name: "归档 Task" }) as HTMLButtonElement)
       .title,
-  ).not.toContain("侧边聊天仍在执行");
+  ).not.toContain("任务分支仍在执行");
   fireEvent.click(projectButton);
   expect(
     within(projectButton).queryByRole("img", {
@@ -1970,4 +1971,56 @@ it("transitions side-chat running and background-task signals into unread solid 
       .getByRole("img", { name: "未读" })
       .classList.contains("ui-signal-unread"),
   ).toBe(true);
+});
+
+it("reveals the Add Project header action on section-heading hover or keyboard focus with unified row hover", () => {
+  render(<Sidebar state={state([session("completed")])} />);
+  const addProject = screen.getByRole("button", { name: "添加项目" });
+  expect(addProject.classList.contains("section-heading-action")).toBe(true);
+  expect(addProject.closest(".section-heading")).toBeTruthy();
+
+  const hiddenRule = styleCss.match(
+    /\.section-heading\s+\.section-heading-action\s*\{([^}]*)\}/,
+  );
+  expect(hiddenRule?.[1]).toContain("opacity: 0");
+  expect(hiddenRule?.[1]).toContain("pointer-events: none");
+
+  const revealRule = styleCss.match(
+    /\.section-heading:hover\s+\.section-heading-action,\s*\.section-heading:has\(:focus-visible\)\s+\.section-heading-action\s*\{([^}]*)\}/,
+  );
+  expect(revealRule?.[1]).toContain("opacity: 1");
+  expect(revealRule?.[1]).toContain("pointer-events: auto");
+
+  const rowHoverRule = styleCss.match(/\.section-heading:hover\s*\{([^}]*)\}/);
+  expect(rowHoverRule?.[1]).toContain("background: var(--color-hover)");
+});
+
+it("keeps a fixed gap below Skills and reveals a hairline divider on .sidebar-navigation only while scrolled", () => {
+  const view = render(<Sidebar state={state([session("completed")])} />);
+  const nav = view.container.querySelector(
+    ".sidebar-navigation",
+  ) as HTMLElement;
+  expect(nav).toBeTruthy();
+  expect(nav.getAttribute("data-scrolled")).toBeNull();
+
+  Object.defineProperty(nav, "scrollTop", {
+    configurable: true,
+    value: 16,
+    writable: true,
+  });
+  fireEvent.scroll(nav);
+  expect(nav.getAttribute("data-scrolled")).toBe("true");
+
+  nav.scrollTop = 0;
+  fireEvent.scroll(nav);
+  expect(nav.getAttribute("data-scrolled")).toBeNull();
+
+  const navRule = styleCss.match(/\.sidebar-navigation\s*\{([^}]*)\}/);
+  expect(navRule?.[1]).toContain("margin-top: var(--space-2)");
+  expect(navRule?.[1]).toContain("border-top: 1px solid transparent");
+
+  const scrolledRule = styleCss.match(
+    /\.sidebar-navigation\[data-scrolled="true"\]\s*\{([^}]*)\}/,
+  );
+  expect(scrolledRule?.[1]).toContain("border-top-color: var(--line)");
 });

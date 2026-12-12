@@ -388,7 +388,7 @@ it("navigates from Project B to Project A's owning parent session to confirm a b
   );
   fireEvent.click(statusTrigger);
   fireEvent.click(
-    await screen.findByRole("button", { name: "核对侧边聊天" }, UI_TIMEOUT),
+    await screen.findByRole("button", { name: "核对任务分支" }, UI_TIMEOUT),
   );
 
   // Must navigate to Project A's parent session and open side-a there, leaving Project B untouched.
@@ -398,11 +398,11 @@ it("navigates from Project B to Project A's owning parent session to confirm a b
   }, UI_TIMEOUT);
   expect(readWorkspace("main-b").tabs).toEqual([]);
 
-  // SideChat loads side-a under parent-a without "侧边聊天记录不匹配" and shows the write-confirmation notice.
+  // SideChat loads side-a under parent-a without "任务分支记录不匹配" and shows the write-confirmation notice.
   expect(await screen.findByText("侧聊输出完成", {}, UI_TIMEOUT)).toBeTruthy();
-  expect(screen.queryByText("侧边聊天记录不匹配")).toBeNull();
+  expect(screen.queryByText("任务分支记录不匹配")).toBeNull();
   expect(
-    await screen.findByText("侧边聊天后台写入待确认。", {}, UI_TIMEOUT),
+    await screen.findByText("任务分支后台写入待确认。", {}, UI_TIMEOUT),
   ).toBeTruthy();
 
   const inspectButton = await screen.findByRole(
@@ -418,7 +418,7 @@ it("navigates from Project B to Project A's owning parent session to confirm a b
 
   expect(
     await screen.findByText(
-      "请核对侧边聊天启动的后台进程和外部工具均已停止写入工作区。",
+      "请核对任务分支启动的后台进程和外部工具均已停止写入工作区。",
       {},
       UI_TIMEOUT,
     ),
@@ -712,7 +712,7 @@ it("rejects main sessions during legacy side-chat resolution instead of misrouti
 
   await expect(
     resolveSideChatNavigation("remote", "main-not-side"),
-  ).rejects.toThrow("侧边聊天记录不匹配");
+  ).rejects.toThrow("任务分支记录不匹配");
 
   // Even if an archived, closed main session is beyond the 500-session cap,
   // owning child side chats proves it is a parent session rather than a side chat.
@@ -750,7 +750,7 @@ it("rejects main sessions during legacy side-chat resolution instead of misrouti
 
   await expect(
     resolveSideChatNavigation("remote", "archived-parent-501"),
-  ).rejects.toThrow("侧边聊天记录不匹配");
+  ).rejects.toThrow("任务分支记录不匹配");
 });
 
 it("reconciles a blocking legacy side chat via standalone recovery dialog when its archived closed parent is beyond the 500-session cap", async () => {
@@ -1001,16 +1001,16 @@ it("reconciles a blocking legacy side chat via standalone recovery dialog when i
   );
   fireEvent.click(statusTrigger);
   fireEvent.click(
-    await screen.findByRole("button", { name: "核对侧边聊天" }, UI_TIMEOUT),
+    await screen.findByRole("button", { name: "核对任务分支" }, UI_TIMEOUT),
   );
 
   const dialog = await screen.findByRole(
     "dialog",
-    { name: /核对侧边聊天/ },
+    { name: /核对任务分支/ },
     UI_TIMEOUT,
   );
   expect(dialog.textContent).toContain(
-    "旧版 Server 未返回该侧边聊天所属的主会话",
+    "旧版 Server 未返回该任务分支所属的主会话",
   );
   await waitFor(() => {
     expect(dialog.textContent).toContain("归档主会话侧聊输出完成");
@@ -1060,7 +1060,7 @@ it("reconciles a blocking legacy side chat via standalone recovery dialog when i
   fireEvent.click(screen.getByRole("button", { name: "完成" }));
   await waitFor(
     () =>
-      expect(screen.queryByRole("dialog", { name: /核对侧边聊天/ })).toBeNull(),
+      expect(screen.queryByRole("dialog", { name: /核对任务分支/ })).toBeNull(),
     UI_TIMEOUT,
   );
 
@@ -1188,7 +1188,7 @@ it("renders post-approval tool execution failure details and full-output loader 
 
   const dialog = await screen.findByRole(
     "dialog",
-    { name: /核对侧边聊天/ },
+    { name: /核对任务分支/ },
     UI_TIMEOUT,
   );
   await waitFor(() => {
@@ -1309,7 +1309,7 @@ it("stacks image preview above SideChatRecoveryDialog in opening order and resto
 
     const recoveryDialog = await screen.findByRole(
       "dialog",
-      { name: /核对侧边聊天/ },
+      { name: /核对任务分支/ },
       UI_TIMEOUT,
     );
     const imageTrigger = await within(recoveryDialog).findByRole(

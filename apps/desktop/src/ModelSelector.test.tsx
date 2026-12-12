@@ -187,12 +187,35 @@ it("renders bracketed [1m] closed trigger without provider prefix, shows '200K  
   ).toBe(true);
 });
 
-it("switches Providers in-place inside a fixed-size popover in New Chat without resizing the outer box", () => {
+it("adapts popover height to actual model count up to 8 rows and switches Providers in-place at fixed width", () => {
   const onProviderChange = vi.fn();
-  render(
+  const makeModels = (count: number, with1M = false): ModelOption[] =>
+    Array.from({ length: count }, (_, idx) => ({
+      value: `relay/model-${idx + 1}`,
+      label: `model-${idx + 1}`,
+      ...(with1M && idx === 0
+        ? {
+            contextWindow: 200_000,
+            variants: [
+              {
+                value: `relay/model-${idx + 1}`,
+                label: "默认",
+                contextWindow: 200_000,
+              },
+              {
+                value: `relay/model-${idx + 1}[1m]`,
+                label: "1M",
+                contextWindow: 1_000_000,
+              },
+            ],
+          }
+        : {}),
+    }));
+
+  const view = render(
     <ModelSelector
-      value="relay/opus"
-      options={[{ value: "relay/opus", label: "relay/opus" }]}
+      value="relay/model-1"
+      options={makeModels(3)}
       onChange={vi.fn()}
       effort={null}
       levels={["low", "high"]}
@@ -212,19 +235,47 @@ it("switches Providers in-place inside a fixed-size popover in New Chat without 
 
   fireEvent.click(screen.getByRole("button", { name: "Model" }));
   const menu = screen.getByRole("menu", { name: "Model" });
-  const beforeWidth = menu.style.width;
-  const beforeHeight = menu.style.height;
-  expect(beforeWidth).toBe("268px");
-  expect(beforeHeight).toBe("244px");
+  expect(menu.style.width).toBe("268px");
+  // 3 models without 1M footer: 78px chrome + 3 * 32px = 174px.
+  expect(menu.style.height).toBe("174px");
 
-  // Click interactive Provider header -> refreshes middle list in-place with zero box resize
+  // 12 models with 1M footer caps cleanly at 8 visible rows: 116px chrome + 8 * 32px = 372px.
+  view.rerender(
+    <ModelSelector
+      value="relay/model-1"
+      options={makeModels(12, true)}
+      onChange={vi.fn()}
+      effort={null}
+      levels={["low", "high"]}
+      onEffortChange={vi.fn()}
+      providerLabel="Relay Gateway"
+      providerValue="relay"
+      providerOptions={[
+        { value: "cli", label: "沿用 Agent CLI 配置" },
+        { value: "relay", label: "Relay Gateway" },
+        { value: "anthropic", label: "Anthropic Official" },
+      ]}
+      allowProviderSwitch
+      onProviderChange={onProviderChange}
+      disabled={false}
+    />,
+  );
+  expect(menu.style.width).toBe("268px");
+  expect(menu.style.height).toBe("372px");
+
+  // Filtering in the search box keeps the popover height steady so the input does not jump.
+  const modelSearch = within(menu).getByLabelText("搜索模型");
+  fireEvent.change(modelSearch, { target: { value: "model-12" } });
+  expect(menu.style.height).toBe("372px");
+
+  // Click interactive Provider header -> switches in-place to 3 providers (174px) at fixed 268px width.
   const provTrigger = within(menu).getByRole("button", {
     name: "切换模型提供商",
   });
   expect(provTrigger.textContent).toBe("Relay Gateway");
   fireEvent.click(provTrigger);
-  expect(menu.style.width).toBe(beforeWidth);
-  expect(menu.style.height).toBe(beforeHeight);
+  expect(menu.style.width).toBe("268px");
+  expect(menu.style.height).toBe("174px");
 
   // Filter providers in-place and pick Anthropic Official
   const search = within(menu).getByLabelText("搜索提供商");
@@ -233,9 +284,7 @@ it("switches Providers in-place inside a fixed-size popover in New Chat without 
     within(menu).getByRole("menuitemradio", { name: "Anthropic Official" }),
   );
   expect(onProviderChange).toHaveBeenCalledWith("anthropic");
-  // Collapses back to model list in-place at the exact same dimensions
-  expect(menu.style.width).toBe(beforeWidth);
-  expect(menu.style.height).toBe(beforeHeight);
+  expect(menu.style.width).toBe("268px");
   expect(within(menu).getByLabelText("搜索模型")).toBeTruthy();
 });
 

@@ -1,5 +1,11 @@
 export { StageIsland, Topbar, Subbar, SplitHandle } from "./Stage";
 export {
+  WORKSPACE_SPLIT_MIN_WIDTH,
+  useWorkspaceRail,
+  WorkspaceSideRail,
+  PaneEmpty,
+} from "./WorkspaceRail";
+export {
   PageContainer,
   PageHeader,
   Section,
@@ -37,6 +43,7 @@ export {
   Checkbox,
   Slider,
   ColorField,
+  ChoiceIndicator,
   ChoiceGroup,
   type ChoiceOption,
   type FormControlSize,

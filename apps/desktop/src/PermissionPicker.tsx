@@ -91,7 +91,7 @@ export function PermissionPicker({
                   value: "inherit",
                   label: "跟随 Agent",
                   description:
-                    "沿用 Agent 自己的权限配置。侧边聊天与主聊使用同一个工作目录。",
+                    "沿用 Agent 自己的权限配置。任务分支与主任务使用同一个工作目录。",
                 },
               ]
             : []),
@@ -108,7 +108,7 @@ export function PermissionPicker({
       label: mode.label,
       description:
         sideChat && mode.elevated
-          ? `${mode.description} 侧边聊天与主聊使用同一个工作目录。`
+          ? `${mode.description} 任务分支与主任务使用同一个工作目录。`
           : mode.description,
       tone: mode.elevated ? ("warning" as const) : undefined,
     })),
@@ -129,7 +129,7 @@ export function PermissionPicker({
     >
       <Icon size={15} aria-hidden="true" />
       <Select
-        label={sideChat ? "侧边聊天权限" : "Agent 权限"}
+        label={sideChat ? "任务分支权限" : "Agent 权限"}
         value={value ?? ""}
         options={options}
         onChange={(id) => onChange(id || null)}

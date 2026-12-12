@@ -1,7 +1,14 @@
 // @vitest-environment jsdom
-import { cleanup, fireEvent, render, screen } from "@testing-library/react";
+import {
+  act,
+  cleanup,
+  fireEvent,
+  render,
+  screen,
+} from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { useRef, useState } from "react";
+import uiCss from "./ui.css?inline";
 import {
   Badge,
   Button,
@@ -11,6 +18,7 @@ import {
   CardList,
   Checkbox,
   ChoiceGroup,
+  ChoiceIndicator,
   ColorField,
   DataTable,
   Dialog,
@@ -31,6 +39,7 @@ import {
   NoticeBanner,
   PageContainer,
   PageHeader,
+  PaneEmpty,
   Popover,
   SearchInput,
   Section,
@@ -49,7 +58,10 @@ import {
   TextArea,
   TextInput,
   Topbar,
+  useWorkspaceRail,
   Well,
+  WORKSPACE_SPLIT_MIN_WIDTH,
+  WorkspaceSideRail,
 } from "./index";
 
 afterEach(() => {
@@ -469,5 +481,226 @@ describe("Latte UI Kit (src/ui)", () => {
         .querySelector("svg.ui-terminal-prompt")
         ?.getAttribute("data-animated"),
     ).toBeNull();
+  });
+
+  it("renders symmetric checkmark ChoiceIndicators in stacked ChoiceGroup and standalone usage", () => {
+    function StackHarness() {
+      const [mode, setMode] = useState<"brief" | "detail">("brief");
+      return (
+        <div>
+          <ChoiceGroup
+            label="输出密度"
+            layout="stack"
+            value={mode}
+            onChange={setMode}
+            options={[
+              { value: "brief", label: "紧凑", description: "单行摘要" },
+              { value: "detail", label: "完整", description: "展开细节" },
+            ]}
+          />
+          <ChoiceIndicator checked shape="square" />
+          <ChoiceIndicator checked={false} shape="square" />
+        </div>
+      );
+    }
+    const { container } = render(<StackHarness />);
+    expect(container.querySelector(".ui-choice-group--stack")).toBeTruthy();
+
+    const briefRadio = screen.getByRole("radio", { name: /紧凑/ });
+    const detailRadio = screen.getByRole("radio", { name: /完整/ });
+    expect(
+      briefRadio.querySelector(".ui-choice-indicator[data-checked='true'] svg"),
+    ).toBeTruthy();
+    expect(detailRadio.querySelector(".ui-choice-indicator svg")).toBeNull();
+
+    fireEvent.click(detailRadio);
+    expect(
+      detailRadio.querySelector(
+        ".ui-choice-indicator[data-checked='true'] svg",
+      ),
+    ).toBeTruthy();
+    expect(briefRadio.querySelector(".ui-choice-indicator svg")).toBeNull();
+
+    const squares = container.querySelectorAll(".ui-choice-indicator--square");
+    expect(squares).toHaveLength(2);
+    expect(squares[0].querySelector("svg")).toBeTruthy();
+    expect(squares[1].querySelector("svg")).toBeNull();
+  });
+
+  it("switches WorkspaceSideRail between docked rail and narrow scrim drawer with Escape dismissal", async () => {
+    const callbacks: ResizeObserverCallback[] = [];
+    vi.stubGlobal(
+      "ResizeObserver",
+      class {
+        constructor(cb: ResizeObserverCallback) {
+          callbacks.push(cb);
+        }
+        observe() {}
+        disconnect() {}
+      },
+    );
+    try {
+      function RailHarness() {
+        const ref = useRef<HTMLDivElement>(null);
+        const rail = useWorkspaceRail(ref, { defaultWideOpen: true });
+        return (
+          <div ref={ref} data-layout={rail.isNarrow ? "narrow" : "wide"}>
+            <button type="button" onClick={rail.toggle}>
+              切换侧栏
+            </button>
+            <PaneEmpty role="status">
+              <EmptyState title="暂无内容" />
+            </PaneEmpty>
+            <WorkspaceSideRail
+              label="辅助列表"
+              title="历史记录"
+              open={rail.open}
+              narrow={rail.isNarrow}
+              onClose={() => rail.setOpen(false)}
+            >
+              <div>列表内容</div>
+            </WorkspaceSideRail>
+          </div>
+        );
+      }
+
+      const { container } = render(<RailHarness />);
+      expect(WORKSPACE_SPLIT_MIN_WIDTH).toBe(560);
+      expect(container.querySelector(".ui-pane-empty")).toBeTruthy();
+      expect(
+        screen.getByRole("complementary", { name: "辅助列表" }).hidden,
+      ).toBe(false);
+      expect(container.querySelector(".ui-workspace-drawer-scrim")).toBeNull();
+
+      await act(async () => {
+        for (const cb of callbacks) {
+          cb(
+            [{ contentRect: { width: 420 } } as ResizeObserverEntry],
+            {} as ResizeObserver,
+          );
+        }
+      });
+      expect(container.querySelector("[data-layout='narrow']")).toBeTruthy();
+      expect(
+        screen.queryByRole("complementary", { name: "辅助列表" }),
+      ).toBeNull();
+      expect(
+        (container.querySelector(".ui-workspace-rail") as HTMLElement).hidden,
+      ).toBe(true);
+
+      fireEvent.click(screen.getByRole("button", { name: "切换侧栏" }));
+      const scrim = container.querySelector(".ui-workspace-drawer-scrim");
+      expect(scrim).toBeTruthy();
+      expect(
+        screen.getByRole("complementary", { name: "辅助列表" }).hidden,
+      ).toBe(false);
+
+      fireEvent.keyDown(window, { key: "Escape" });
+      expect(container.querySelector(".ui-workspace-drawer-scrim")).toBeNull();
+
+      fireEvent.click(screen.getByRole("button", { name: "切换侧栏" }));
+      fireEvent.click(container.querySelector(".ui-workspace-drawer-scrim")!);
+      expect(container.querySelector(".ui-workspace-drawer-scrim")).toBeNull();
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("does not swallow Escape for a foreground Dialog when a narrow WorkspaceSideRail is hidden or inert", async () => {
+    const callbacks: ResizeObserverCallback[] = [];
+    vi.stubGlobal(
+      "ResizeObserver",
+      class {
+        constructor(cb: ResizeObserverCallback) {
+          callbacks.push(cb);
+        }
+        observe() {}
+        disconnect() {}
+      },
+    );
+    try {
+      function DialogRailHarness() {
+        const ref = useRef<HTMLDivElement>(null);
+        const [tabHidden, setTabHidden] = useState(false);
+        const [dialogOpen, setDialogOpen] = useState(false);
+        const rail = useWorkspaceRail(ref, {
+          defaultWideOpen: true,
+          defaultNarrowOpen: true,
+          active: !tabHidden,
+        });
+        return (
+          <>
+            <button type="button" onClick={() => setTabHidden((v) => !v)}>
+              切换隐藏
+            </button>
+            <button type="button" onClick={() => setDialogOpen(true)}>
+              打开对话框
+            </button>
+            <div
+              ref={ref}
+              hidden={tabHidden}
+              data-layout={rail.isNarrow ? "narrow" : "wide"}
+            >
+              <WorkspaceSideRail
+                label="文件目录"
+                open={rail.open}
+                narrow={rail.isNarrow}
+                onClose={() => rail.setOpen(false)}
+              >
+                <div>文件项</div>
+              </WorkspaceSideRail>
+            </div>
+            <Dialog
+              open={dialogOpen}
+              title="确认操作"
+              onClose={() => setDialogOpen(false)}
+            >
+              <div>内容</div>
+            </Dialog>
+          </>
+        );
+      }
+
+      const { container } = render(<DialogRailHarness />);
+      await act(async () => {
+        for (const cb of callbacks) {
+          cb(
+            [{ contentRect: { width: 420 } } as ResizeObserverEntry],
+            {} as ResizeObserver,
+          );
+        }
+      });
+      expect(
+        container.querySelector(".ui-workspace-drawer-scrim"),
+      ).toBeTruthy();
+
+      // 1. Open foreground Dialog while narrow rail is open behind it: first Escape closes the Dialog, not the rail.
+      fireEvent.click(screen.getByRole("button", { name: "打开对话框" }));
+      const dialog = screen.getByRole("dialog", { name: "确认操作" });
+      fireEvent.keyDown(dialog, { key: "Escape" });
+      expect(screen.queryByRole("dialog", { name: "确认操作" })).toBeNull();
+      expect(
+        container.querySelector(".ui-workspace-drawer-scrim"),
+      ).toBeTruthy();
+
+      // 2. Hide the workspace tab while its narrow drawer is open, then open Dialog: first Escape closes Dialog.
+      fireEvent.click(screen.getByRole("button", { name: "切换隐藏" }));
+      fireEvent.click(screen.getByRole("button", { name: "打开对话框" }));
+      const secondDialog = screen.getByRole("dialog", { name: "确认操作" });
+      fireEvent.keyDown(secondDialog, { key: "Escape" });
+      expect(screen.queryByRole("dialog", { name: "确认操作" })).toBeNull();
+      expect(
+        container.querySelector(".ui-workspace-drawer-scrim"),
+      ).toBeTruthy();
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("aligns Subbar trailing padding with the workspace header 8px right inset", () => {
+    const subbarBlock = uiCss.match(/\.ui-subbar\s*\{([^}]*)\}/)?.[1] ?? "";
+    expect(subbarBlock).toMatch(
+      /padding:\s*0 var\(--space-2\) 0 var\(--space-3\);/,
+    );
   });
 });

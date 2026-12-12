@@ -169,4 +169,350 @@ test.describe("Continue web-ui standalone browser E2E", () => {
     }
     expect(secondSend.text).toBe("重连后手动发送的新任务");
   });
+
+  test("keeps consecutive-line annotation markers inside the owning message and clickable in a 360px viewport", async ({
+    page,
+  }) => {
+    await page.setViewportSize({ width: 360, height: 720 });
+    const host = new MockWorkbenchHost();
+    host.seedSession({
+      id: "sess-annotations",
+      project_id: "proj-continue",
+      title: "批注定位回归",
+      status: "completed",
+    });
+    host.appendEvent("sess-annotations", {
+      kind: "user",
+      request_id: "req-ann-1",
+      text: "请输出四行正文",
+    });
+    const lines = [
+      "第一行批注测试",
+      "第二行批注测试",
+      "第三行批注测试",
+      "第四行批注测试",
+    ];
+    host.appendEvent("sess-annotations", {
+      kind: "text",
+      text: lines.join("  \n"),
+    });
+    host.appendEvent("sess-annotations", {
+      kind: "user",
+      request_id: "req-ann-2",
+      text: "紧跟在助手回复后的下一条用户消息",
+    });
+    await host.install(page);
+
+    await page.goto("/");
+    const sidebarToggle = page.getByRole("button", { name: "展开侧栏" });
+    if (await sidebarToggle.isVisible()) {
+      await sidebarToggle.click();
+    }
+    await page.getByText("批注定位回归").first().click();
+    const collapseSidebar = page.getByRole("button", { name: "收起侧栏" });
+    if (await collapseSidebar.isVisible()) {
+      await collapseSidebar.click();
+    }
+    await expect(page.getByText(lines[3])).toBeVisible();
+    await expect(
+      page.getByText("紧跟在助手回复后的下一条用户消息"),
+    ).toBeVisible();
+
+    for (let i = 0; i < lines.length; i++) {
+      const target = lines[i]!;
+      await page.evaluate((needle) => {
+        const body = document.querySelector(
+          ".annotated-message .annotation-body",
+        );
+        if (!body) throw new Error("missing annotation-body");
+        const walker = document.createTreeWalker(body, NodeFilter.SHOW_TEXT);
+        for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+          const text = node.textContent ?? "";
+          const offset = text.indexOf(needle);
+          if (offset !== -1) {
+            const range = document.createRange();
+            range.setStart(node, offset);
+            range.setEnd(node, offset + needle.length);
+            const sel = window.getSelection();
+            sel?.removeAllRanges();
+            sel?.addRange(range);
+            body.dispatchEvent(new MouseEvent("mouseup", { bubbles: true }));
+            return;
+          }
+        }
+        throw new Error(`text not found: ${needle}`);
+      }, target);
+      await page.getByRole("menuitem", { name: "添加注释" }).click();
+      const input = page.getByLabel("添加可选评论");
+      await input.fill(`第 ${i + 1} 行评论`);
+      await page.getByRole("button", { name: "提交注释" }).click();
+    }
+
+    const message = page.locator(".annotated-message").first();
+    const messageBox = await message.boundingBox();
+    expect(messageBox).not.toBeNull();
+    const marker4 = page.getByRole("button", { name: "查看注释 4" });
+    await expect(marker4).toBeVisible();
+    const marker4Box = await marker4.boundingBox();
+    expect(marker4Box).not.toBeNull();
+    // Marker 4 must stay within its owning assistant message bounds, never spilling onto the next user message.
+    expect(marker4Box!.y + marker4Box!.height).toBeLessThanOrEqual(
+      messageBox!.y + messageBox!.height + 2,
+    );
+
+    // Click marker 4 at its geometric center (raw pointer coordinates, not forced) and verify dialog 4 opens.
+    await page.mouse.click(
+      marker4Box!.x + marker4Box!.width / 2,
+      marker4Box!.y + marker4Box!.height / 2,
+    );
+    await expect(page.getByRole("dialog", { name: "注释 4" })).toBeVisible();
+  });
+
+  for (const width of [360, 960]) {
+    test(`keeps 7 dense single-line annotations inside message 1 without overlapping message 2 marker 8 at ${width}px`, async ({
+      page,
+    }) => {
+      await page.setViewportSize({ width, height: 800 });
+      const host = new MockWorkbenchHost();
+      host.seedSession({
+        id: `sess-dense-ann-${width}`,
+        project_id: "proj-continue",
+        title: `密集批注回归-${width}`,
+        status: "completed",
+      });
+      const words = ["甲一", "乙二", "丙三", "丁四", "戊五", "己六", "庚七"];
+      host.appendEvent(`sess-dense-ann-${width}`, {
+        kind: "user",
+        request_id: "req-dense-1",
+        text: "请输出单行七词",
+      });
+      host.appendEvent(`sess-dense-ann-${width}`, {
+        kind: "text",
+        text: words.join(" "),
+      });
+      host.appendEvent(`sess-dense-ann-${width}`, {
+        kind: "user",
+        request_id: "req-dense-2",
+        text: "第二轮提问",
+      });
+      host.appendEvent(`sess-dense-ann-${width}`, {
+        kind: "text",
+        text: "第二条助手回复中的第八个目标片段",
+      });
+      await host.install(page);
+
+      await page.goto("/");
+      const sidebarToggle = page.getByRole("button", { name: "展开侧栏" });
+      if (await sidebarToggle.isVisible()) {
+        await sidebarToggle.click();
+      }
+      await page.getByText(`密集批注回归-${width}`).first().click();
+      const collapseSidebar = page.getByRole("button", { name: "收起侧栏" });
+      if (await collapseSidebar.isVisible()) {
+        await collapseSidebar.click();
+      }
+      await expect(
+        page.getByText("第二条助手回复中的第八个目标片段"),
+      ).toBeVisible();
+
+      const addAnnotationInMessage = async (
+        messageIndex: number,
+        needle: string,
+        comment: string,
+      ) => {
+        await page.evaluate(
+          ({ idx, target }) => {
+            const bodies = document.querySelectorAll(
+              ".annotated-message .annotation-body",
+            );
+            const body = bodies[idx];
+            if (!body) throw new Error(`missing annotation-body ${idx}`);
+            const walker = document.createTreeWalker(
+              body,
+              NodeFilter.SHOW_TEXT,
+            );
+            for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+              const text = node.textContent ?? "";
+              const offset = text.indexOf(target);
+              if (offset !== -1) {
+                const range = document.createRange();
+                range.setStart(node, offset);
+                range.setEnd(node, offset + target.length);
+                const sel = window.getSelection();
+                sel?.removeAllRanges();
+                sel?.addRange(range);
+                body.dispatchEvent(
+                  new MouseEvent("mouseup", { bubbles: true }),
+                );
+                return;
+              }
+            }
+            throw new Error(`text not found: ${target}`);
+          },
+          { idx: messageIndex, target: needle },
+        );
+        await page.getByRole("menuitem", { name: "添加注释" }).click();
+        await page.getByLabel("添加可选评论").fill(comment);
+        await page.getByRole("button", { name: "提交注释" }).click();
+      };
+
+      for (let i = 0; i < words.length; i++) {
+        await addAnnotationInMessage(0, words[i]!, `单行批注 ${i + 1}`);
+      }
+      await addAnnotationInMessage(1, "第八个目标片段", "第二条消息批注 8");
+
+      const firstMessageBox = await page
+        .locator(".annotated-message")
+        .nth(0)
+        .boundingBox();
+      const secondMessageBox = await page
+        .locator(".annotated-message")
+        .nth(1)
+        .boundingBox();
+      const marker7 = page.getByRole("button", { name: "查看注释 7" });
+      const marker8 = page.getByRole("button", { name: "查看注释 8" });
+      await expect(marker7).toBeVisible();
+      await expect(marker8).toBeVisible();
+      const marker7Box = await marker7.boundingBox();
+      const marker8Box = await marker8.boundingBox();
+      expect(firstMessageBox).not.toBeNull();
+      expect(secondMessageBox).not.toBeNull();
+      expect(marker7Box).not.toBeNull();
+      expect(marker8Box).not.toBeNull();
+
+      // Marker 7 must remain inside message 1 and strictly above message 2 and marker 8.
+      expect(marker7Box!.y + marker7Box!.height).toBeLessThanOrEqual(
+        firstMessageBox!.y + firstMessageBox!.height + 2,
+      );
+      expect(marker7Box!.y + marker7Box!.height).toBeLessThan(
+        secondMessageBox!.y,
+      );
+      expect(marker7Box!.y + marker7Box!.height).toBeLessThan(marker8Box!.y);
+
+      // Clicking marker 7 at its geometric center opens dialog 7 (never dialog 8).
+      await marker7.scrollIntoViewIfNeeded();
+      const m7AfterScroll = (await marker7.boundingBox())!;
+      await page.mouse.click(
+        m7AfterScroll.x + m7AfterScroll.width / 2,
+        m7AfterScroll.y + m7AfterScroll.height / 2,
+      );
+      await expect(page.getByRole("dialog", { name: "注释 7" })).toBeVisible();
+      await page.keyboard.press("Escape");
+
+      // Clicking marker 8 at its geometric center opens dialog 8.
+      await marker8.scrollIntoViewIfNeeded();
+      const m8AfterScroll = (await marker8.boundingBox())!;
+      await page.mouse.click(
+        m8AfterScroll.x + m8AfterScroll.width / 2,
+        m8AfterScroll.y + m8AfterScroll.height / 2,
+      );
+      await expect(page.getByRole("dialog", { name: "注释 8" })).toBeVisible();
+    });
+  }
+
+  test("keeps a line-end inline @ reference compact and geometrically stable on hover, and deletes it atomically with Backspace", async ({
+    page,
+  }) => {
+    await page.setViewportSize({ width: 960, height: 720 });
+    const host = new MockWorkbenchHost();
+    await host.install(page);
+
+    await page.goto("/");
+    const composer = page.getByLabel("任务输入");
+    await composer.click();
+    await page.keyboard.type("@");
+
+    const picker = page.getByRole("listbox", { name: "项目引用" });
+    await expect(picker).toBeVisible();
+    await picker.getByText("README.md").click();
+
+    const chip = composer.locator(".composer-inline-reference").first();
+    await expect(chip).toBeVisible();
+    await expect(chip.locator("button[data-remove-reference]")).toHaveCount(0);
+
+    // Place caret directly before the chip (cross-platform: macOS Home scrolls instead of moving caret)
+    // and insert filler text until the chip sits within 14px of wrapping off line 1.
+    await page.evaluate(() => {
+      const chipEl = document.querySelector<HTMLElement>(
+        ".composer-inline-reference",
+      );
+      if (!chipEl) throw new Error("missing inline reference");
+      const range = document.createRange();
+      range.setStartBefore(chipEl);
+      range.collapse(true);
+      const sel = window.getSelection();
+      sel?.removeAllRanges();
+      sel?.addRange(range);
+    });
+    const initialY = (await chip.boundingBox())!.y;
+    const composerBox = (await composer.boundingBox())!;
+    for (let step = 0; step < 160; step++) {
+      const box = (await chip.boundingBox())!;
+      const remaining = composerBox.x + composerBox.width - (box.x + box.width);
+      if (box.y > initialY + 4) {
+        await page.keyboard.press("Backspace");
+        break;
+      }
+      if (remaining <= 14) break;
+      await page.keyboard.type("a");
+    }
+
+    const beforeHover = (await chip.boundingBox())!;
+    expect(beforeHover.y).toBeLessThanOrEqual(initialY + 4);
+    expect(
+      composerBox.x + composerBox.width - (beforeHover.x + beforeHover.width),
+    ).toBeLessThanOrEqual(30);
+
+    await page.mouse.move(
+      beforeHover.x + beforeHover.width / 2,
+      beforeHover.y + beforeHover.height / 2,
+    );
+
+    const stability = await page.evaluate(async () => {
+      const el = document.querySelector<HTMLElement>(
+        ".composer-inline-reference",
+      );
+      if (!el) throw new Error("missing inline reference");
+      const first = el.getBoundingClientRect();
+      let jumps = 0;
+      let maxWidthDelta = 0;
+      let prevX = first.x;
+      let prevY = first.y;
+      for (let i = 0; i < 30; i++) {
+        await new Promise<void>((resolve) =>
+          requestAnimationFrame(() => resolve()),
+        );
+        const rect = el.getBoundingClientRect();
+        if (Math.abs(rect.x - prevX) > 0.5 || Math.abs(rect.y - prevY) > 0.5) {
+          jumps += 1;
+          prevX = rect.x;
+          prevY = rect.y;
+        }
+        maxWidthDelta = Math.max(
+          maxWidthDelta,
+          Math.abs(rect.width - first.width),
+        );
+      }
+      return { jumps, maxWidthDelta };
+    });
+
+    expect(stability.jumps).toBe(0);
+    expect(stability.maxWidthDelta).toBeLessThanOrEqual(0.5);
+
+    // Place caret directly after the chip and delete it atomically with Backspace.
+    await page.evaluate(() => {
+      const chipEl = document.querySelector<HTMLElement>(
+        ".composer-inline-reference",
+      );
+      if (!chipEl) throw new Error("missing inline reference");
+      const range = document.createRange();
+      range.setStartAfter(chipEl);
+      range.collapse(true);
+      const sel = window.getSelection();
+      sel?.removeAllRanges();
+      sel?.addRange(range);
+    });
+    await page.keyboard.press("Backspace");
+    await expect(composer.locator(".composer-inline-reference")).toHaveCount(0);
+  });
 });

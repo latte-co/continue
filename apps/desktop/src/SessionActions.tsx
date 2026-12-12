@@ -326,7 +326,7 @@ export function SessionActions({
                 active
                   ? "请先停止任务，再归档"
                   : sideActive
-                    ? "侧边聊天仍在执行，请等待完成或停止后再归档"
+                    ? "任务分支仍在执行，请等待完成或停止后再归档"
                     : undefined
               }
               onClick={() =>

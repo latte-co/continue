@@ -198,11 +198,11 @@ it("renders @ file and directory references inline inside the user message bubbl
   const bubble = view.container.querySelector(".user-message")!;
   const chips = bubble.querySelectorAll<HTMLElement>(".user-inline-reference");
   expect(chips).toHaveLength(2);
-  expect(chips[0].textContent).toBe("引用game-policy-bench");
-  expect(chips[1].textContent).toBe("引用app.ts");
+  expect(chips[0].textContent).toBe("game-policy-bench");
+  expect(chips[1].textContent).toBe("app.ts");
   expect(bubble.querySelectorAll("br")).toHaveLength(1);
   expect(bubble.textContent).toBe(
-    "引用game-policy-bench\n现在需要对 gemini genai stream 协议的实现与 引用app.ts 做一轮真实的测试。",
+    "game-policy-bench\n现在需要对 gemini genai stream 协议的实现与 app.ts 做一轮真实的测试。",
   );
 
   fireEvent.click(chips[1]);
@@ -272,15 +272,15 @@ it("collapses forwarded quotes from side chat and main chat into an annotation-s
   );
   expect(mainView.container.querySelector("blockquote")).toBeNull();
 
-  const sideChip = screen.getByRole("button", { name: "来自侧边对话" });
+  const sideChip = screen.getByRole("button", { name: "来自任务分支" });
   fireEvent.click(sideChip);
   const sideDialog = await screen.findByRole("dialog", {
-    name: "来自侧边对话的引用",
+    name: "来自任务分支的引用",
   });
   expect(sideDialog.textContent).toContain("上轮的同一行冒号反例已修复");
   fireEvent.keyDown(sideDialog, { key: "Escape" });
   expect(
-    screen.queryByRole("dialog", { name: "来自侧边对话的引用" }),
+    screen.queryByRole("dialog", { name: "来自任务分支的引用" }),
   ).toBeNull();
   cleanup();
 
@@ -294,10 +294,10 @@ it("collapses forwarded quotes from side chat and main chat into an annotation-s
   expect(sideView.container.querySelector(".user-message")?.textContent).toBe(
     "为什么这里会触发超时？",
   );
-  const mainChip = screen.getByRole("button", { name: "来自主对话 · 2 条" });
+  const mainChip = screen.getByRole("button", { name: "来自主任务 · 2 条" });
   fireEvent.click(mainChip);
   const mainDialog = await screen.findByRole("dialog", {
-    name: "来自主对话的引用",
+    name: "来自主任务的引用",
   });
   expect(
     Array.from(
@@ -316,7 +316,7 @@ it("collapses forwarded quotes from side chat and main chat into an annotation-s
       quoteSource="side"
     />,
   );
-  expect(screen.queryByRole("button", { name: /来自侧边对话/ })).toBeNull();
+  expect(screen.queryByRole("button", { name: /来自任务分支/ })).toBeNull();
   expect(
     handwritten.container.querySelector("blockquote")?.textContent,
   ).toContain("Error: ECONNRESET");

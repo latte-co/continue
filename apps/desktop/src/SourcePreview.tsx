@@ -140,6 +140,7 @@ export function SourcePreview({
   embedded = false,
   wrap = false,
   markdown = false,
+  html = false,
 }: {
   hostId: string;
   projectId: string;
@@ -151,6 +152,7 @@ export function SourcePreview({
   embedded?: boolean;
   wrap?: boolean;
   markdown?: boolean;
+  html?: boolean;
 }) {
   const [revision, refresh] = useState(0);
   const preview = usePreview(
@@ -298,6 +300,7 @@ export function SourcePreview({
                 content={new TextDecoder().decode(data.bytes)}
                 wrap={wrap}
                 markdown={markdown}
+                html={html}
               />
             ) : (
               <p>此格式可使用系统预览打开。</p>

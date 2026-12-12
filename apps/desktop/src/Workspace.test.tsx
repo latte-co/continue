@@ -12,6 +12,7 @@ import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { MAX_RETAINED_IDLE_WORKSPACE_PAGES, Workspace } from "./Workspace";
 import { useState } from "react";
 import { StatusCenter } from "./StatusCenter";
+import styleCss from "./style.css?inline";
 import {
   updateWorkspace,
   readWorkspace,
@@ -500,7 +501,7 @@ it("collapses the workspace after last close and persists the empty state", asyn
   expect(screen.queryAllByRole("tab")).toHaveLength(0);
   expect(screen.queryByRole("button", { name: "添加工作区标签" })).toBeNull();
   expect(screen.getByLabelText("工作区入口")).toBeTruthy();
-  expect(screen.queryByRole("button", { name: "侧边聊天" })).toBeNull();
+  expect(screen.queryByRole("button", { name: "任务分支" })).toBeNull();
   fireEvent.click(screen.getByRole("button", { name: "文件" }));
   expect(screen.getByRole("tab", { name: "文件" })).toBeTruthy();
   await act(async () => {
@@ -640,6 +641,7 @@ it("keeps conversation first in merged tabs, supports keyboard selection, and pr
     "文件",
     "sh · 本机",
   ]);
+  expect(tabs[0].querySelector("svg")).toBeNull();
   expect(tabs[0].getAttribute("aria-selected")).toBe("true");
   expect(screen.queryByRole("button", { name: "关闭测试对话" })).toBeNull();
   expect(screen.queryByRole("tabpanel")).toBeNull();
@@ -717,13 +719,13 @@ it("keeps a side chat tab when closing fails and collapses after closing", async
   }
   render(<LinkedWorkspace />);
   const closeButton = () =>
-    screen.getByRole("button", { name: "关闭侧边聊天" });
+    screen.getByRole("button", { name: "关闭任务分支" });
   await act(async () => fireEvent.click(closeButton()));
-  expect(screen.getByRole("tab", { name: "侧边聊天" })).toBeTruthy();
+  expect(screen.getByRole("tab", { name: "任务分支" })).toBeTruthy();
   expect(readWorkspace(props.workspaceId).visible).toBe(true);
   await act(async () => fireEvent.click(closeButton()));
   expect(close).toHaveBeenLastCalledWith(`sideChat:${sideId}`);
-  expect(screen.queryByRole("tab", { name: "侧边聊天" })).toBeNull();
+  expect(screen.queryByRole("tab", { name: "任务分支" })).toBeNull();
   expect(document.getElementById("project-workspace")?.hidden).toBe(true);
 });
 
@@ -757,13 +759,27 @@ it("focuses task information after pinning and closes its tab without host mutat
 it("opens a side chat draft from the empty workspace without creating a session", () => {
   render(<Workspace {...props} sessionId="parent" canOpenSideChat />);
   const launcher = within(screen.getByLabelText("工作区入口"));
-  expect(launcher.getAllByRole("button")[0].textContent).toBe("侧边聊天");
-  fireEvent.click(launcher.getByRole("button", { name: "侧边聊天" }));
-  expect(screen.getByRole("tab", { name: "侧边聊天" })).toBeTruthy();
+  expect(launcher.getAllByRole("button")[0].textContent).toBe("任务分支");
+  fireEvent.click(launcher.getByRole("button", { name: "任务分支" }));
+  const tab = screen.getByRole("tab", { name: "任务分支" });
+  expect(tab).toBeTruthy();
+  expect(tab.querySelector("svg.lucide-corner-down-right")).toBeTruthy();
   expect(readWorkspace(props.workspaceId).tabs).toMatchObject([
     { kind: "sideChat", draft: true },
   ]);
   expect(mocks.request).not.toHaveBeenCalled();
+});
+
+it("renders the left sidebar resize handle as a 1px hairline indicator rather than a 4px solid bar", () => {
+  expect(styleCss).toMatch(
+    /\.resize-handle\.sidebar-resize::before\s*\{[^}]*inset-block:\s*var\(--radius-island\);[^}]*width:\s*1px;/s,
+  );
+  expect(styleCss).toMatch(
+    /\.resize-handle\.sidebar-resize:hover,\s*\.resize-handle\.sidebar-resize:focus-visible,\s*\.resize-handle\.sidebar-resize\[data-resizing="true"\]\s*\{\s*background:\s*transparent;\s*\}/,
+  );
+  expect(styleCss).toMatch(
+    /\.resize-handle\.sidebar-resize:hover::before,\s*\.resize-handle\.sidebar-resize:focus-visible::before,\s*\.resize-handle\.sidebar-resize\[data-resizing="true"\]::before\s*\{\s*background:\s*var\(--color-border-strong\);\s*\}/,
+  );
 });
 
 it("creates side chats from the plus menu and reopens them from the history button", async () => {
@@ -798,7 +814,7 @@ it("creates side chats from the plus menu and reopens them from the history butt
   fireEvent.click(add);
   expect(mocks.request).not.toHaveBeenCalled();
   expect(screen.queryByText("历史")).toBeNull();
-  fireEvent.click(screen.getByRole("menuitem", { name: "侧边聊天" }));
+  fireEvent.click(screen.getByRole("menuitem", { name: "任务分支" }));
   const history = screen.getByRole("button", { name: "历史" });
   fireEvent.click(history);
   const entry = await screen.findByRole("button", { name: /先前的侧边聊天/ });
@@ -847,7 +863,7 @@ it("keeps a single history button when the expanded side chat shares its session
   }
   act(() => updateWorkspace(sessionId, { conversationActive: true }));
   expect(screen.queryByRole("button", { name: "历史" })).toBeNull();
-  fireEvent.click(screen.getByRole("tab", { name: "侧边聊天" }));
+  fireEvent.click(screen.getByRole("tab", { name: "任务分支" }));
   expect(screen.getAllByRole("button", { name: "历史" })).toHaveLength(1);
 });
 
@@ -878,12 +894,12 @@ it("displays settled side-chat tab titles while numbering untitled sibling tabs"
     return { kind: "ok" };
   });
   render(<Workspace {...props} sessionId="parent" canOpenSideChat />);
-  expect(screen.getByRole("tab", { name: "侧边聊天 1" })).toBeTruthy();
-  expect(screen.getByRole("tab", { name: "侧边聊天 2" })).toBeTruthy();
+  expect(screen.getByRole("tab", { name: "任务分支 1" })).toBeTruthy();
+  expect(screen.getByRole("tab", { name: "任务分支 2" })).toBeTruthy();
 
   act(() => setSideChatTitle(props.workspaceId, first, "侧聊缓存优化"));
   expect(screen.getByRole("tab", { name: "侧聊缓存优化" })).toBeTruthy();
-  expect(screen.getByRole("tab", { name: "侧边聊天 2" })).toBeTruthy();
+  expect(screen.getByRole("tab", { name: "任务分支 2" })).toBeTruthy();
 
   fireEvent.click(screen.getByRole("button", { name: "历史" }));
   fireEvent.click(
@@ -1035,7 +1051,7 @@ it("renames open side-chat tabs via the header more-actions menu while keeping h
   render(<Workspace {...props} sessionId="parent" canOpenSideChat />);
 
   // 1. Rename active persisted side-chat tab via the header `...` menu.
-  fireEvent.click(screen.getByRole("button", { name: "侧边聊天操作" }));
+  fireEvent.click(screen.getByRole("button", { name: "任务分支操作" }));
   fireEvent.click(await screen.findByRole("menuitem", { name: "重命名" }));
   const input = await screen.findByLabelText("会话名称");
   fireEvent.change(input, { target: { value: "手动重命名的活跃侧聊" } });
@@ -1053,8 +1069,8 @@ it("renames open side-chat tabs via the header more-actions menu while keeping h
 
   // 2. Switch to draft side-chat tab and rename via `...` menu without creating a server session prematurely.
   mocks.request.mockClear();
-  fireEvent.click(screen.getByRole("tab", { name: "侧边聊天 1" }));
-  fireEvent.click(screen.getByRole("button", { name: "侧边聊天操作" }));
+  fireEvent.click(screen.getByRole("tab", { name: "任务分支 1" }));
+  fireEvent.click(screen.getByRole("button", { name: "任务分支操作" }));
   fireEvent.click(await screen.findByRole("menuitem", { name: "重命名" }));
   const draftInput = await screen.findByLabelText("会话名称");
   fireEvent.change(draftInput, { target: { value: "草稿侧聊自定义标题" } });
@@ -1082,7 +1098,7 @@ it("renames open side-chat tabs via the header more-actions menu while keeping h
   fireEvent.click(historyRow);
   expect(screen.getByRole("tab", { name: "旧的历史侧聊标题" })).toBeTruthy();
 
-  fireEvent.click(screen.getByRole("button", { name: "侧边聊天操作" }));
+  fireEvent.click(screen.getByRole("button", { name: "任务分支操作" }));
   fireEvent.click(await screen.findByRole("menuitem", { name: "重命名" }));
   const historyInput = await screen.findByLabelText("会话名称");
   fireEvent.change(historyInput, {
@@ -1182,10 +1198,36 @@ it("preserves open tabs across inactive and unanswered conversations until expli
   expect(mocks.disposed).not.toHaveBeenCalled();
   expect(screen.getAllByRole("tab")).toHaveLength(3);
   expect(
-    screen.getByRole("tab", { name: "侧边聊天" }).getAttribute("aria-selected"),
+    screen.getByRole("tab", { name: "任务分支" }).getAttribute("aria-selected"),
   ).toBe("true");
   expect(screen.getByText("Unanswered side chat")).toBeTruthy();
   expect(screen.getByText("Shell kept-shell")).toBeTruthy();
+});
+
+it("aligns the sticky conversation tab surface with sibling workspace tabs in dark and light themes", () => {
+  const inactiveRule = styleCss.match(
+    /\.workspace-tab\.conversation-tab\s*\{([^}]*)\}/,
+  );
+  expect(inactiveRule?.[1]).toContain("background: var(--workspace-bg);");
+  expect(inactiveRule?.[1]).not.toContain("--color-sidebar");
+
+  const hoverRule = styleCss.match(
+    /\.workspace-tab\.conversation-tab:hover\s*\{([^}]*)\}/,
+  );
+  expect(hoverRule?.[1]).toContain("var(--color-hover)");
+  expect(hoverRule?.[1]).toContain("var(--workspace-bg)");
+
+  const activeRule = styleCss.match(
+    /\.workspace-tab\.conversation-tab\.active,\s*\.workspace-tab\.conversation-tab\.active:hover\s*\{([^}]*)\}/,
+  );
+  expect(activeRule?.[1]).toContain("var(--color-row-selected)");
+  expect(activeRule?.[1]).toContain("var(--workspace-bg)");
+  expect(activeRule?.[1]).not.toContain("--color-selected");
+
+  const lightActiveRule = styleCss.match(
+    /\[data-theme="light"\]\s*\.workspace-tab\.conversation-tab\.active,\s*\[data-theme="light"\]\s*\.workspace-tab\.conversation-tab\.active:hover\s*\{([^}]*)\}/,
+  );
+  expect(lightActiveRule?.[1]).toContain("background: var(--color-canvas);");
 });
 
 it("switches idle terminal directory via topbar menu, persists recent directories, and spawns a new tab automatically when foreground_busy is true", async () => {
@@ -1389,7 +1431,7 @@ it("resolves Agent working directory against the owning Side Chat session rather
 
   // Open a Side Chat tab first, then add a Terminal tab while Side Chat is active.
   await act(async () => {
-    fireEvent.click(screen.getByRole("button", { name: "侧边聊天" }));
+    fireEvent.click(screen.getByRole("button", { name: "任务分支" }));
   });
   await act(async () => {
     fireEvent.click(screen.getByRole("button", { name: "添加工作区标签" }));
@@ -1551,4 +1593,74 @@ it("evicts abandoned empty draft workspaces and caps idle mounted pages while re
   await act(async () => {});
   expect(screen.getAllByRole("tab")).toHaveLength(2);
   expect(screen.getByText("Restored draft side chat")).toBeTruthy();
+});
+
+it("keeps side-chat actions and history rail inside the pane subbar instead of the global tab header", async () => {
+  const past = crypto.randomUUID();
+  mocks.request.mockImplementation(async (_host: string, req: Request) => {
+    if (req.method === "side_chat_history") {
+      return {
+        kind: "side_chat_history",
+        next: null,
+        sessions: [
+          {
+            id: past,
+            title: "历史侧聊记录",
+            created_at: 1,
+            status: "completed",
+            title_requested: true,
+            custom_title: false,
+          },
+        ],
+      };
+    }
+    return { kind: "ok" };
+  });
+  const { container } = render(
+    <Workspace
+      {...props}
+      sessionId="parent"
+      canOpenSideChat
+      renderSideChat={(tab, active) =>
+        active ? <div>Side body {tab.id}</div> : null
+      }
+    />,
+  );
+  fireEvent.click(screen.getByRole("button", { name: "任务分支" }));
+
+  const globalHeader = container.querySelector(
+    ".workspace-page > header",
+  ) as HTMLElement;
+  expect(globalHeader).toBeTruthy();
+  expect(
+    within(globalHeader).queryByRole("button", { name: "任务分支操作" }),
+  ).toBeNull();
+  expect(
+    within(globalHeader).queryByRole("button", { name: "历史" }),
+  ).toBeNull();
+
+  const paneSubbar = container.querySelector(
+    ".side-chat-subbar",
+  ) as HTMLElement;
+  expect(paneSubbar).toBeTruthy();
+  const paneActionLabels = Array.from(
+    paneSubbar.querySelectorAll(".side-chat-subbar-actions button"),
+  ).map((b) => b.getAttribute("aria-label"));
+  expect(paneActionLabels).toEqual(["任务分支操作", "历史"]);
+
+  const historyToggle = within(paneSubbar).getByRole("button", {
+    name: "历史",
+  });
+  expect(historyToggle.querySelector("svg.lucide-list")).toBeTruthy();
+  expect(historyToggle.getAttribute("aria-pressed")).toBe("false");
+  expect(historyToggle.getAttribute("aria-expanded")).toBe("false");
+  fireEvent.click(historyToggle);
+  expect(historyToggle.getAttribute("aria-pressed")).toBe("true");
+  expect(historyToggle.getAttribute("aria-expanded")).toBe("true");
+  expect(historyToggle.dataset.active).toBe("true");
+  const rail = screen.getByRole("complementary", { name: "历史记录" });
+  expect(historyToggle.getAttribute("aria-controls")).toBe(rail.id);
+  expect(
+    await within(rail).findByRole("button", { name: /历史侧聊记录/ }),
+  ).toBeTruthy();
 });

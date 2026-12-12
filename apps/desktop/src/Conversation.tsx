@@ -31,6 +31,7 @@ import {
   useState,
 } from "react";
 import { MessageActionsProvider } from "./MessageContent";
+import type { HtmlPreviewRequest } from "./messageActions";
 import { useSessionMessageActions } from "./useSessionMessageActions";
 import { DraftStore, useDraft, type Draft } from "./drafts";
 import { useStatusIssues } from "./statusNotices";
@@ -102,6 +103,7 @@ interface Props {
   openSubagents?: () => void;
   openTurnChanges?: (changes: TurnChanges, path?: string) => void;
   openFile?: (path: string) => void;
+  openHtmlPreview?: (target: HtmlPreviewRequest) => void;
   openModelSettings?: () => void;
   drafts: DraftStore;
   agent?: AgentInfo;
@@ -189,6 +191,7 @@ export function Conversation({
   focusRequest,
   openTurnChanges,
   openFile,
+  openHtmlPreview,
   openModelSettings,
   drafts,
   agent,
@@ -294,6 +297,11 @@ export function Conversation({
     preserveDraft?: boolean;
     accepted?: boolean;
   } | null>(null);
+  const pendingNewTaskMigration =
+    submission.current?.key === "new-task" &&
+    !submission.current.preserveDraft &&
+    previousDraftKey.current === "new-task" &&
+    draftKey !== "new-task";
   useLayoutEffect(() => {
     if (
       submission.current?.key === "new-task" &&
@@ -316,13 +324,21 @@ export function Conversation({
     sending &&
     !!currentSubmission &&
     currentSubmission.scope === submissionScope &&
-    (currentSubmission.key === draftKey || migrated.current === draftKey);
+    (currentSubmission.key === draftKey ||
+      migrated.current === draftKey ||
+      pendingNewTaskMigration);
   const concealSubmitted =
     sendingInCurrentScope &&
     !currentSubmission?.preserveDraft &&
     connected &&
     !!currentSubmission &&
-    drafts.isCurrent(draftKey, currentSubmission.draft);
+    (pendingNewTaskMigration
+      ? !draft.text &&
+        !draft.references.entries.length &&
+        !draft.quotes?.length &&
+        !draft.annotations?.length &&
+        !draft.skillCreator
+      : drafts.isCurrent(draftKey, currentSubmission.draft));
   const agentId = session?.agent ?? agent?.id ?? "claude";
   const agentName =
     agent?.id === agentId
@@ -469,6 +485,7 @@ export function Conversation({
     projectRoot: project?.path,
     events,
     openFile,
+    openHtmlPreview,
     reportError: setInlineRefError,
   });
   const stopGeneration = useRef(0);
@@ -1710,7 +1727,8 @@ export function Conversation({
               extracted.quotes.length > 0 &&
               !restored.annotations.length &&
               !extracted.references.length &&
-              extracted.text === "请结合以上侧边聊天内容继续。"
+              (extracted.text === "请结合以上任务分支内容继续。" ||
+                extracted.text === "请结合以上侧边聊天内容继续。")
                 ? ""
                 : extracted.text;
             const scope = composerReferenceScope(
@@ -1952,7 +1970,7 @@ export function Conversation({
                 active={!!active && !hasContent && !localNavigation}
                 label={
                   localNavigation === "side"
-                    ? "打开侧边聊天"
+                    ? "打开任务分支"
                     : localNavigation === "subagents"
                       ? "打开子智能体"
                       : localNavigation === "model"

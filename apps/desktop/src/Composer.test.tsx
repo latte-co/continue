@@ -13,6 +13,7 @@ import { Composer } from "./Composer";
 import { Select } from "./Select";
 import { composerTrigger } from "./composerActions";
 import { referenceMessage } from "./referenceMessage";
+import styleCss from "./style.css?inline";
 const pasteMocks = vi.hoisted(() => ({
   paths: vi.fn(),
   importFile: vi.fn(),
@@ -490,7 +491,7 @@ it("discovers and submits skills in side chat while keeping control commands blo
   mocks.request.mockClear();
   type("/compact ");
   fireEvent.click(screen.getByText("发送"));
-  expect(screen.getByText(/侧边聊天不支持 Agent 原生命令/)).toBeTruthy();
+  expect(screen.getByText(/任务分支不支持 Agent 原生命令/)).toBeTruthy();
   expect(mocks.request).not.toHaveBeenCalled();
   expect(mocks.send).not.toHaveBeenCalled();
 
@@ -593,13 +594,38 @@ it("preserves plain draft text when submission returns false until an explicit r
     "保留原草稿，改选有效模型后再发送",
   );
 });
+function queryInlineRef(path?: string) {
+  const nodes = Array.from(
+    document.querySelectorAll<HTMLElement>("[data-reference-path]"),
+  );
+  return (
+    (path ? nodes.find((el) => el.dataset.referencePath === path) : nodes[0]) ??
+    null
+  );
+}
+function removeInlineRefWithKey(
+  editor: HTMLElement,
+  chip: HTMLElement,
+  key: "Backspace" | "Delete" = "Backspace",
+) {
+  editor.focus();
+  const range = document.createRange();
+  if (key === "Delete") range.setStartBefore(chip);
+  else range.setStartAfter(chip);
+  range.collapse(true);
+  selectComposerRange(range);
+  fireEvent.keyDown(editor, { key });
+}
 it("adds a file with spaces at the caret, preserves surrounding text and retries failed sends", async () => {
   render(<Harness />);
   type("检查 @src/中文 file.ts 后文", 18);
   fireEvent.click(await screen.findByRole("option", { name: /中文 file.ts/ }));
+  expect(queryInlineRef("src/中文 file.ts")).toBeTruthy();
   expect(
-    screen.getByRole("button", { name: "移除引用 src/中文 file.ts" }),
-  ).toBeTruthy();
+    queryInlineRef("src/中文 file.ts")?.querySelector(
+      "button[data-remove-reference]",
+    ),
+  ).toBeNull();
   expect(inputText()).toBe("检查  后文");
   expect(
     screen.getByRole("textbox").querySelector("[data-reference-path]"),
@@ -611,12 +637,10 @@ it("adds a file with spaces at the caret, preserves surrounding text and retries
       expect.objectContaining({ path: "src/中文 file.ts" }),
     ]),
   );
-  expect(screen.getByRole("button", { name: /移除引用/ })).toBeTruthy();
+  expect(queryInlineRef()).toBeTruthy();
   mocks.send.mockResolvedValue(true);
   fireEvent.click(screen.getByText("发送"));
-  await waitFor(() =>
-    expect(screen.queryByRole("button", { name: /移除引用/ })).toBeNull(),
-  );
+  await waitFor(() => expect(queryInlineRef()).toBeNull());
 });
 it("supports plus folder browsing, folder references and removing chips", async () => {
   render(<Harness />);
@@ -624,8 +648,13 @@ it("supports plus folder browsing, folder references and removing chips", async 
   fireEvent.click(screen.getByRole("menuitem", { name: /引用工作区文件/ }));
   fireEvent.click(await screen.findByRole("option", { name: /src/ }));
   fireEvent.click(await screen.findByRole("option", { name: /引用此文件夹/ }));
-  expect(screen.getByRole("button", { name: "移除引用 src" })).toBeTruthy();
-  fireEvent.click(screen.getByRole("button", { name: "移除引用 src" }));
+  const chip = queryInlineRef("src");
+  expect(chip).toBeTruthy();
+  removeInlineRefWithKey(
+    screen.getByRole("textbox", { name: "任务输入" }),
+    chip!,
+  );
+  expect(queryInlineRef("src")).toBeNull();
   expect(screen.queryByLabelText("已添加附件和引用")).toBeNull();
 });
 it("keeps path references in the text flow while editing, deleting and sending", async () => {
@@ -658,9 +687,7 @@ it("keeps path references in the text flow while editing, deleting and sending",
   window.getSelection()?.removeAllRanges();
   window.getSelection()?.addRange(range);
   fireEvent.keyDown(editor, { key: "Backspace" });
-  expect(
-    screen.queryByRole("button", { name: "移除引用 src/中文 file.ts" }),
-  ).toBeNull();
+  expect(queryInlineRef("src/中文 file.ts")).toBeNull();
   expect(inputText()).toBe("请在  后面继续");
 });
 function selectComposerRange(range: Range) {
@@ -672,7 +699,7 @@ async function addReadme(text = "前文 @READ", cursor = text.length) {
   fireEvent.click(await screen.findByRole("option", { name: /README/ }));
   return screen.getByRole("textbox", { name: "任务输入" });
 }
-it.each(["Backspace", "Delete", "button"])(
+it.each(["Backspace", "Delete"] as const)(
   "restores the textarea caret and multiline height after removing the last chip via %s",
   async (action) => {
     const height = vi
@@ -684,19 +711,8 @@ it.each(["Backspace", "Delete", "button"])(
         "前文 @READ 后文\n下一行",
         "前文 @READ".length,
       );
-      editor.focus();
-      const chip = editor.querySelector("[data-reference-path]")!;
-      const range = document.createRange();
-      if (action === "Delete") range.setStartBefore(chip);
-      else range.setStartAfter(chip);
-      range.collapse(true);
-      selectComposerRange(range);
-
-      if (action === "button")
-        fireEvent.click(
-          screen.getByRole("button", { name: "移除引用 README.md" }),
-        );
-      else fireEvent.keyDown(editor, { key: action });
+      const chip = editor.querySelector<HTMLElement>("[data-reference-path]")!;
+      removeInlineRefWithKey(editor, chip, action);
 
       const input = screen.getByRole<HTMLTextAreaElement>("textbox", {
         name: "任务输入",
@@ -818,14 +834,12 @@ it("keeps adjacent chips on the left of command completion and successive deleti
   expect(
     richEditor.querySelector('[data-command-name="compact"]')?.textContent,
   ).toBe("compact");
-
-  fireEvent.click(
-    screen.getByRole("button", { name: "移除引用 src/中文 file.ts" }),
-  );
-  expect(richEditor.querySelectorAll("[data-reference-path]")).toHaveLength(1);
-  fireEvent.click(screen.getByRole("button", { name: "移除引用 README.md" }));
-  expect(screen.queryByRole("button", { name: /移除引用/ })).toBeNull();
-  expect(inputText()).toBe("前文 /compact ");
+  expect(richEditor.querySelectorAll("[data-reference-path]")).toHaveLength(2);
+  expect(
+    Array.from(
+      richEditor.querySelectorAll<HTMLElement>("[data-reference-path]"),
+    ).map((node) => node.dataset.referencePath),
+  ).toEqual(["README.md", "src/中文 file.ts"]);
 });
 it("restores the caret after the last pasted directory at the original position", async () => {
   render(<Harness hostId="local" />);
@@ -839,12 +853,11 @@ it("restores the caret after the last pasted directory at the original position"
     }),
   );
   pasteData();
-  const two = await screen.findByRole("button", {
-    name: "移除引用 /local/two",
-  });
+  await waitFor(() => expect(queryInlineRef("/local/two")).toBeTruthy());
+  const two = queryInlineRef("/local/two")!;
   const point = window.getSelection()!.getRangeAt(0);
   const after = document.createRange();
-  after.setStartAfter(two.closest("[data-reference-path]")!);
+  after.setStartAfter(two);
   after.collapse(true);
   expect(point.compareBoundaryPoints(Range.START_TO_START, after)).toBe(0);
 });
@@ -904,7 +917,10 @@ it("keeps image reference preview and removal interactive inside the text", asyn
   expect(editor.getAttribute("aria-expanded")).toBe("false");
   expect(screen.queryByRole("listbox")).toBeNull();
   fireEvent.keyDown(screen.getByRole("dialog"), { key: "Escape" });
-  fireEvent.click(screen.getByRole("button", { name: "移除引用 diagram.png" }));
+  removeInlineRefWithKey(
+    editor,
+    editor.querySelector<HTMLElement>('[data-reference-path="diagram.png"]')!,
+  );
   expect(
     screen.queryByRole("button", { name: "预览图片 diagram.png" }),
   ).toBeNull();
@@ -947,9 +963,7 @@ it("pastes on the selected side of an inline reference", async () => {
   window.getSelection()?.addRange(range);
   pasteData("替换");
   await waitFor(() => expect(inputText()).toBe("替换"));
-  expect(
-    screen.queryByRole("button", { name: "移除引用 README.md" }),
-  ).toBeNull();
+  expect(queryInlineRef("README.md")).toBeNull();
 });
 it("keeps the caret after pasted text following a reference", async () => {
   vi.stubGlobal("requestAnimationFrame", (fn: FrameRequestCallback) =>
@@ -990,9 +1004,7 @@ it("discards late file responses and references when changing project or host", 
   const view = render(<Harness />);
   type("@READ");
   fireEvent.click(await screen.findByRole("option", { name: /README/ }));
-  expect(
-    screen.getByRole("button", { name: "移除引用 README.md" }),
-  ).toBeTruthy();
+  expect(queryInlineRef("README.md")).toBeTruthy();
   let finish: (value: unknown) => void = () => {};
   mocks.request.mockImplementationOnce(
     () =>
@@ -1009,9 +1021,7 @@ it("discards late file responses and references when changing project or host", 
       entries: [{ name: "secret", path: "secret", directory: false }],
     }),
   );
-  expect(
-    screen.queryByRole("button", { name: "移除引用 README.md" }),
-  ).toBeNull();
+  expect(queryInlineRef("README.md")).toBeNull();
   expect(screen.queryByRole("listbox")).toBeNull();
 });
 it("reports command discovery errors and retries against the agent", async () => {
@@ -1045,22 +1055,14 @@ it("keeps references through first-session creation while sending and clears on 
   fireEvent.click(screen.getByRole("menuitem", { name: /引用工作区文件/ }));
   fireEvent.click(await screen.findByRole("option", { name: /README/ }));
   view.rerender(<Composer {...props} sending sessionId="new-session" />);
-  expect(
-    screen.getByRole("button", { name: "移除引用 README.md" }),
-  ).toBeTruthy();
-  expect(
-    screen.getByRole<HTMLButtonElement>("button", {
-      name: "移除引用 README.md",
-    }).disabled,
-  ).toBe(true);
+  expect(queryInlineRef("README.md")).toBeTruthy();
+  expect(screen.getByRole("textbox").getAttribute("aria-disabled")).toBe(
+    "true",
+  );
   view.rerender(<Composer {...props} sessionId="new-session" />);
-  expect(
-    screen.getByRole("button", { name: "移除引用 README.md" }),
-  ).toBeTruthy();
+  expect(queryInlineRef("README.md")).toBeTruthy();
   view.rerender(<Composer {...props} sessionId="another-session" />);
-  expect(
-    screen.queryByRole("button", { name: "移除引用 README.md" }),
-  ).toBeNull();
+  expect(queryInlineRef("README.md")).toBeNull();
 });
 it("searches friendly titles but inserts the original agent command", async () => {
   render(<Harness />);
@@ -1091,9 +1093,9 @@ it("references a local file or folder chosen outside the project without sending
   fireEvent.click(screen.getByRole("menuitem", { name: /引用工作区文件/ }));
   fireEvent.click(screen.getByRole("button", { name: "引用本机路径…" }));
   fireEvent.click(screen.getByRole("button", { name: "选择文件并引用…" }));
-  await screen.findByRole("button", {
-    name: "移除引用 /outside/中文 file.txt",
-  });
+  await waitFor(() =>
+    expect(queryInlineRef("/outside/中文 file.txt")).toBeTruthy(),
+  );
   expect(mocks.choose).toHaveBeenCalledWith(false);
   expect(mocks.request).toHaveBeenCalledWith("local", {
     method: "resolve_reference",
@@ -1104,7 +1106,7 @@ it("references a local file or folder chosen outside the project without sending
   fireEvent.click(screen.getByRole("menuitem", { name: /引用工作区文件/ }));
   fireEvent.click(screen.getByRole("button", { name: "引用本机路径…" }));
   fireEvent.click(screen.getByRole("button", { name: "选择文件夹并引用…" }));
-  await screen.findByRole("button", { name: "移除引用 /outside/docs" });
+  await waitFor(() => expect(queryInlineRef("/outside/docs")).toBeTruthy());
   expect(mocks.choose).toHaveBeenCalledWith(true);
   expect(mocks.send).not.toHaveBeenCalled();
   fireEvent.click(screen.getByText("发送"));
@@ -1134,7 +1136,7 @@ it("resolves remote paths on the selected host and never opens a local chooser",
     expect.objectContaining({ method: "resolve_reference" }),
   );
   fireEvent.keyDown(field, { key: "Enter" });
-  await screen.findByRole("button", { name: "移除引用 /home/user/docs" });
+  await waitFor(() => expect(queryInlineRef("/home/user/docs")).toBeTruthy());
   expect(mocks.request).toHaveBeenCalledWith("ssh:devbox", {
     method: "resolve_reference",
     project_id: "p",
@@ -1546,9 +1548,7 @@ it("preserves attached references when a local panel command clears only its tex
   fireEvent.click(screen.getByText("发送"));
   expect(mocks.openSubagents).toHaveBeenCalledOnce();
   expect(mocks.send).not.toHaveBeenCalled();
-  expect(
-    screen.getByRole("button", { name: "移除引用 README.md" }),
-  ).toBeTruthy();
+  expect(queryInlineRef("README.md")).toBeTruthy();
 });
 
 it.each(["model", "effort"] as const)(
@@ -1640,9 +1640,7 @@ it("opens App settings when command discovery fails and preserves references", a
   );
   expect(mocks.send).not.toHaveBeenCalled();
   expect(mocks.request).not.toHaveBeenCalled();
-  expect(
-    screen.getByRole("button", { name: "移除引用 README.md" }),
-  ).toBeTruthy();
+  expect(queryInlineRef("README.md")).toBeTruthy();
 });
 
 it("opens an attached image without sending or removing the draft and restores its trigger on close", async () => {
@@ -2128,13 +2126,11 @@ it("uses Tab to drill into directory subpaths and complete files, while Enter di
     (screen.getByRole("textbox", { name: "任务输入" }) as HTMLTextAreaElement)
       .value,
   ).toBe("@src/");
-  expect(screen.queryByRole("button", { name: "移除引用 src" })).toBeNull();
+  expect(queryInlineRef("src")).toBeNull();
   await screen.findByRole("option", { name: /中文 file\.ts/ });
   // Tab on a file completes and attaches that file
   fireEvent.keyDown(screen.getByRole("textbox"), { key: "Tab" });
-  expect(
-    screen.getByRole("button", { name: "移除引用 src/中文 file.ts" }),
-  ).toBeTruthy();
+  expect(queryInlineRef("src/中文 file.ts")).toBeTruthy();
   unmount();
 
   // Enter on a directory directly selects and attaches the directory
@@ -2142,7 +2138,7 @@ it("uses Tab to drill into directory subpaths and complete files, while Enter di
   type("@s");
   await screen.findByRole("option", { name: /^src/ });
   fireEvent.keyDown(screen.getByRole("textbox"), { key: "Enter" });
-  expect(screen.getByRole("button", { name: "移除引用 src" })).toBeTruthy();
+  expect(queryInlineRef("src")).toBeTruthy();
 });
 
 it.each([
@@ -2736,4 +2732,246 @@ it("aligns inline skill pills on the text baseline without outer outline clippin
   } finally {
     vi.useRealTimers();
   }
+});
+
+it("deletes an empty table in the composer on Backspace or Delete from any cell", async () => {
+  const { TextSelection } = await import("@tiptap/pm/state");
+  render(<Harness hostId="local" />);
+  type("|  |  |  |  |\n| --- | --- | --- | --- |\n|  |  |  |  |");
+
+  const rich = await waitFor(() => {
+    const el = screen.getByRole("textbox", { name: "任务输入" });
+    expect(el.querySelector("table")).not.toBeNull();
+    return el;
+  });
+  const pmEditor = (
+    rich as unknown as {
+      editor: import("@tiptap/core").Editor;
+    }
+  ).editor;
+
+  // Place caret inside the last cell of the last row (matching an emptied 2x4 table).
+  act(() => {
+    const doc = pmEditor.state.doc;
+    pmEditor.view.dispatch(
+      pmEditor.state.tr.setSelection(
+        TextSelection.near(doc.resolve(doc.content.size), -1),
+      ),
+    );
+  });
+
+  fireEvent.keyDown(rich, { key: "Backspace" });
+
+  await waitFor(() => {
+    const box = screen.getByRole("textbox", { name: "任务输入" });
+    expect(box.tagName).toBe("TEXTAREA");
+    expect((box as HTMLTextAreaElement).value).toBe("");
+  });
+});
+
+it("deletes a populated table cleanly via Backspace across cells and empty rows", async () => {
+  const { TextSelection } = await import("@tiptap/pm/state");
+  render(<Harness hostId="local" />);
+  type("| A | B |\n| --- | --- |\n| 1 | 2 |");
+
+  const rich = await waitFor(() => {
+    const el = screen.getByRole("textbox", { name: "任务输入" });
+    expect(el.querySelector("table")).not.toBeNull();
+    return el;
+  });
+  const pmEditor = (
+    rich as unknown as {
+      editor: import("@tiptap/core").Editor;
+    }
+  ).editor;
+
+  // Start at the end of the last cell ("2").
+  act(() => {
+    const doc = pmEditor.state.doc;
+    pmEditor.view.dispatch(
+      pmEditor.state.tr.setSelection(
+        TextSelection.near(doc.resolve(doc.content.size), -1),
+      ),
+    );
+  });
+
+  // Simulate Backspace: inside text, browser deletes the preceding character;
+  // at cell start (parentOffset === 0), ComposerKeyboard handles cell-jump,
+  // empty-row deletion, and empty-table deletion.
+  const pressBackspace = () => {
+    const box = screen.getByRole("textbox", { name: "任务输入" });
+    if (box.tagName === "TEXTAREA") return;
+    const { selection } = pmEditor.state;
+    if (selection.empty && selection.$from.parentOffset > 0) {
+      act(() => {
+        pmEditor.view.dispatch(
+          pmEditor.state.tr.delete(selection.from - 1, selection.from),
+        );
+      });
+    } else {
+      fireEvent.keyDown(box, { key: "Backspace" });
+    }
+  };
+
+  // 1. Delete "2" (cell (1,1) empty) -> 2. Backspace jumps to end of "1"
+  pressBackspace();
+  pressBackspace();
+  expect(pmEditor.state.selection.$from.parent.textContent).toBe("1");
+
+  // 3. Delete "1" (row 1 empty) -> 4. Backspace deletes empty row 1 & moves to end of "B"
+  pressBackspace();
+  pressBackspace();
+  expect(rich.querySelectorAll("tr")).toHaveLength(1);
+  expect(pmEditor.state.selection.$from.parent.textContent).toBe("B");
+
+  // 5. Delete "B" -> 6. Backspace jumps to end of "A"
+  pressBackspace();
+  pressBackspace();
+  expect(pmEditor.state.selection.$from.parent.textContent).toBe("A");
+
+  // 7. Delete "A" (entire table empty) -> 8. Backspace deletes the empty table
+  pressBackspace();
+  pressBackspace();
+
+  await waitFor(() => {
+    const box = screen.getByRole("textbox", { name: "任务输入" });
+    expect(box.tagName).toBe("TEXTAREA");
+    expect((box as HTMLTextAreaElement).value).toBe("");
+  });
+});
+
+it("deletes a table when selected via Select All or full-table CellSelection", async () => {
+  const { AllSelection } = await import("@tiptap/pm/state");
+  const { CellSelection } = await import("@tiptap/pm/tables");
+
+  // 1. AllSelection + Backspace
+  const first = render(<Harness hostId="local" />);
+  type("| 列A | 列B |\n| --- | --- |\n| 1 | 2 |");
+  const rich1 = await waitFor(() => {
+    const el = screen.getByRole("textbox", { name: "任务输入" });
+    expect(el.querySelector("table")).not.toBeNull();
+    return el;
+  });
+  const editor1 = (
+    rich1 as unknown as { editor: import("@tiptap/core").Editor }
+  ).editor;
+  act(() => {
+    editor1.view.dispatch(
+      editor1.state.tr.setSelection(new AllSelection(editor1.state.doc)),
+    );
+  });
+  fireEvent.keyDown(rich1, { key: "Backspace" });
+  await waitFor(() => {
+    const box = screen.getByRole("textbox", { name: "任务输入" });
+    expect(box.tagName).toBe("TEXTAREA");
+    expect((box as HTMLTextAreaElement).value).toBe("");
+  });
+  first.unmount();
+
+  // 2. Full-table CellSelection + Delete
+  render(<Harness hostId="local" />);
+  type("前面文本\n| 列A | 列B |\n| --- | --- |\n| 1 | 2 |");
+  const rich2 = await waitFor(() => {
+    const el = screen.getByRole("textbox", { name: "任务输入" });
+    expect(el.querySelector("table")).not.toBeNull();
+    return el;
+  });
+  const editor2 = (
+    rich2 as unknown as { editor: import("@tiptap/core").Editor }
+  ).editor;
+  act(() => {
+    const doc = editor2.state.doc;
+    const tablePos = doc.child(0).nodeSize;
+    const tableNode = doc.child(1);
+    const firstCellPos = tablePos + 2;
+    const lastRow = tableNode.lastChild!;
+    const lastRowPos = tablePos + tableNode.nodeSize - 1 - lastRow.nodeSize;
+    const lastCellPos =
+      lastRowPos + lastRow.nodeSize - 1 - lastRow.lastChild!.nodeSize;
+    editor2.view.dispatch(
+      editor2.state.tr.setSelection(
+        CellSelection.create(doc, firstCellPos, lastCellPos),
+      ),
+    );
+  });
+  fireEvent.keyDown(rich2, { key: "Delete" });
+  await waitFor(() => {
+    const box = screen.getByRole("textbox", { name: "任务输入" });
+    expect(box.tagName).toBe("TEXTAREA");
+    expect((box as HTMLTextAreaElement).value).toBe("前面文本");
+  });
+});
+
+it("selects and deletes a preceding table when pressing Backspace at the start of the following paragraph", async () => {
+  const { TextSelection } = await import("@tiptap/pm/state");
+  render(<Harness hostId="local" />);
+  type("| 列A | 列B |\n| --- | --- |\n| 1 | 2 |\n后面文本");
+
+  const rich = await waitFor(() => {
+    const el = screen.getByRole("textbox", { name: "任务输入" });
+    expect(el.querySelector("table")).not.toBeNull();
+    return el;
+  });
+  const pmEditor = (
+    rich as unknown as {
+      editor: import("@tiptap/core").Editor;
+    }
+  ).editor;
+
+  // Put caret at start of "后面文本" (right after the table).
+  act(() => {
+    const doc = pmEditor.state.doc;
+    const tableSize = doc.child(0).nodeSize;
+    pmEditor.view.dispatch(
+      pmEditor.state.tr.setSelection(TextSelection.create(doc, tableSize + 1)),
+    );
+  });
+
+  // First Backspace selects the entire non-empty table; second Backspace deletes it.
+  fireEvent.keyDown(rich, { key: "Backspace" });
+  expect(rich.querySelector("table")).not.toBeNull();
+
+  fireEvent.keyDown(rich, { key: "Backspace" });
+  await waitFor(() => {
+    const box = screen.getByRole("textbox", { name: "任务输入" });
+    expect(box.tagName).toBe("TEXTAREA");
+    expect((box as HTMLTextAreaElement).value).toBe("后面文本");
+  });
+});
+
+it("aligns composer input typography with session message body typography", () => {
+  const normalizedStyleCss = styleCss.replace(/\r\n/g, "\n");
+  const ruleBody = (selector: string) => {
+    const escaped = selector
+      .replace(/[.*+?^${}()|[\]\\]/g, "\\$&")
+      .replace(/\s+/g, "\\s+");
+    const match = normalizedStyleCss.match(
+      new RegExp(`(?:^|\\}\\s*)${escaped}\\s*\\{([^}]*)\\}`),
+    );
+    expect(match, `missing CSS rule for ${selector}`).not.toBeNull();
+    return match![1];
+  };
+
+  for (const selector of [
+    ".messages",
+    ".composer textarea",
+    ".composer-inline-input",
+    ".composer-prediction",
+  ]) {
+    const body = ruleBody(selector);
+    expect(body).toContain("font-size: var(--text-body)");
+    expect(body).toContain("font-family: var(--font-content)");
+    expect(body).toContain("font-weight: var(--weight-content)");
+  }
+
+  expect(ruleBody(".composer-rich-input h3")).toContain("font-size: 14.5px");
+  expect(
+    ruleBody(
+      ".composer-rich-input h4,\n.composer-rich-input h5,\n.composer-rich-input h6",
+    ),
+  ).toContain("font-size: var(--text-body)");
+  expect(ruleBody(".section-heading")).toContain("font-size: var(--text-md)");
+  expect(ruleBody(".session-row")).toContain("font-size: 13.5px");
+  expect(ruleBody(".new-task")).toContain("font-size: 13.5px");
+  expect(ruleBody(".sidebar-footer > button")).toContain("font-size: 13.5px");
 });

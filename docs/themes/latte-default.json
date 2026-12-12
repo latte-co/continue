@@ -2,6 +2,7 @@
   "version": 1,
   "mode": "system",
   "light": {
+    "preset": "Continue",
     "accent": "#2563EB",
     "background": "#FFFFFF",
     "foreground": "#15171A",
@@ -15,6 +16,7 @@
     "codeWeight": "400"
   },
   "dark": {
+    "preset": "Continue",
     "accent": "#6EA1F7",
     "background": "#121316",
     "foreground": "#F3F4F6",

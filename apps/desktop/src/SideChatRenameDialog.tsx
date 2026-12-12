@@ -50,8 +50,8 @@ export function SideChatRenameDialog({
     <Dialog
       open={open}
       size="sm"
-      ariaLabel="重命名侧边聊天"
-      title="重命名侧边聊天"
+      ariaLabel="重命名任务分支"
+      title="重命名任务分支"
       busy={busy}
       onClose={() => {
         if (!busy) onClose();

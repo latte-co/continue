@@ -9,6 +9,7 @@ export type ThemeKind = "light" | "dark";
 export type FontChoice = "system" | "sans" | "serif" | "mono";
 export type FontWeight = "400" | "500" | "600";
 export interface ThemeConfig {
+  preset?: string;
   accent: string;
   background: string;
   foreground: string;
@@ -108,8 +109,8 @@ const PRESET_PALETTES: Record<ThemeKind, Record<string, PresetPalette>> = {
       accent: "#6EA1F7",
       background: "#121316",
       foreground: "#F3F4F6",
-      shell: "#0C0D0F",
-      sidebar: "#0D0E10",
+      shell: "#0E0F12",
+      sidebar: "#0F1013",
       surface: "#181A1E",
       card: "#18191D",
       controlBg: "#0F1013",
@@ -156,45 +157,45 @@ const PRESET_PALETTES: Record<ThemeKind, Record<string, PresetPalette>> = {
     },
     Material: {
       accent: "#82AAFF",
-      background: "#263238",
-      foreground: "#EEFFFF",
-      shell: "#1B2428",
-      sidebar: "#1E272C",
-      surface: "#2A373E",
-      card: "#29363D",
-      controlBg: "#1E272C",
-      elevated: "#2D3B42",
-      input: "#1E272C",
-      composer: "#2A373E",
-      borderSubtle: "#303E46",
-      border: "#3A4B54",
-      borderStrong: "#465A65",
-      focusRing: "#607885",
+      background: "#212D33",
+      foreground: "#FFFFFF",
+      shell: "#1C262C",
+      sidebar: "#1E292F",
+      surface: "#2A3337",
+      card: "#293237",
+      controlBg: "#1E292F",
+      elevated: "#2F383C",
+      input: "#1F292F",
+      composer: "#2C3539",
+      borderSubtle: "#323A3F",
+      border: "#3B4448",
+      borderStrong: "#444D52",
+      focusRing: "#5B6569",
       textStrong: "#FFFFFF",
-      textSecondary: "#B2CCD6",
-      textMuted: "#93AEB8",
-      textFaint: "#6A838D",
+      textSecondary: "#C5D5DC",
+      textMuted: "#95ACB6",
+      textFaint: "#6A818B",
       codeKeyword: "#C792EA",
       codeString: "#C3E88D",
       codeNumber: "#F78C6C",
-      codeType: "#FFCB6B",
-      codeInlineBg: "#1E272C",
-      codeInlineFg: "#82AAFF",
-      codeInlineBorder: "#314048",
+      codeType: "#89DDFF",
+      codeInlineBg: "#2A3338",
+      codeInlineFg: "#E6F0F5",
+      codeInlineBorder: "#374146",
       success: "#C3E88D",
-      warning: "#FFCB6B",
+      warning: "#F78C6C",
       danger: "#F07178",
       unread: "#82AAFF",
       ansi: [
-        "#8F9BA0",
+        "#8D9FA7",
         "#F07178",
         "#C3E88D",
         "#FFCB6B",
         "#82AAFF",
         "#C792EA",
         "#89DDFF",
-        "#EEFFFF",
-        "#A5B3B9",
+        "#E6F0F5",
+        "#A3B5BD",
         "#FF8B92",
         "#D5F2A8",
         "#FFE082",
@@ -208,18 +209,18 @@ const PRESET_PALETTES: Record<ThemeKind, Record<string, PresetPalette>> = {
       accent: "#2F81F7",
       background: "#0D1117",
       foreground: "#E6EDF3",
-      shell: "#010409",
-      sidebar: "#010409",
-      surface: "#161B22",
-      card: "#161B22",
+      shell: "#090C11",
+      sidebar: "#0A0E14",
+      surface: "#14181D",
+      card: "#13171C",
       controlBg: "#0D1117",
-      elevated: "#1C2128",
-      input: "#0D1117",
-      composer: "#161B22",
-      borderSubtle: "#21262D",
-      border: "#30363D",
-      borderStrong: "#3D444D",
-      focusRing: "#566171",
+      elevated: "#191E24",
+      input: "#0C1015",
+      composer: "#15191F",
+      borderSubtle: "#1F242B",
+      border: "#2A3038",
+      borderStrong: "#373E47",
+      focusRing: "#4F5863",
       textStrong: "#FFFFFF",
       textSecondary: "#C9D1D9",
       textMuted: "#8B949E",
@@ -228,9 +229,9 @@ const PRESET_PALETTES: Record<ThemeKind, Record<string, PresetPalette>> = {
       codeString: "#A5D6FF",
       codeNumber: "#79C0FF",
       codeType: "#FFA657",
-      codeInlineBg: "#1C232D",
-      codeInlineFg: "#A5D6FF",
-      codeInlineBorder: "#2B3340",
+      codeInlineBg: "#1A1F26",
+      codeInlineFg: "#DCE4EC",
+      codeInlineBorder: "#29303A",
       success: "#3FB950",
       warning: "#D29922",
       danger: "#F85149",
@@ -258,18 +259,18 @@ const PRESET_PALETTES: Record<ThemeKind, Record<string, PresetPalette>> = {
       accent: "#528BFF",
       background: "#282C34",
       foreground: "#ABB2BF",
-      shell: "#1E2227",
-      sidebar: "#21252B",
-      surface: "#2C313A",
-      card: "#2C313A",
-      controlBg: "#21252B",
-      elevated: "#313640",
-      input: "#1E2227",
-      composer: "#2C313A",
-      borderSubtle: "#323742",
-      border: "#3C424F",
-      borderStrong: "#495060",
-      focusRing: "#636C80",
+      shell: "#22262D",
+      sidebar: "#24282F",
+      surface: "#2F3238",
+      card: "#2E3137",
+      controlBg: "#24282F",
+      elevated: "#34373E",
+      input: "#24282F",
+      composer: "#31343A",
+      borderSubtle: "#373A40",
+      border: "#404349",
+      borderStrong: "#494C53",
+      focusRing: "#61656C",
       textStrong: "#D7DAE0",
       textSecondary: "#9DA5B4",
       textMuted: "#8E96A6",
@@ -278,9 +279,9 @@ const PRESET_PALETTES: Record<ThemeKind, Record<string, PresetPalette>> = {
       codeString: "#98C379",
       codeNumber: "#D19A66",
       codeType: "#E5C07B",
-      codeInlineBg: "#21252B",
-      codeInlineFg: "#61AFEF",
-      codeInlineBorder: "#353B45",
+      codeInlineBg: "#2E3137",
+      codeInlineFg: "#CBD2DC",
+      codeInlineBorder: "#3D4047",
       success: "#98C379",
       warning: "#E5C07B",
       danger: "#E06C75",
@@ -308,18 +309,18 @@ const PRESET_PALETTES: Record<ThemeKind, Record<string, PresetPalette>> = {
       accent: "#7AA2F7",
       background: "#1A1B26",
       foreground: "#C0CAF5",
-      shell: "#15161E",
-      sidebar: "#16161E",
-      surface: "#222436",
-      card: "#1F2335",
-      controlBg: "#16161E",
-      elevated: "#24283B",
-      input: "#16161E",
-      composer: "#202334",
-      borderSubtle: "#252737",
-      border: "#31354B",
-      borderStrong: "#3E4460",
-      focusRing: "#596187",
+      shell: "#151620",
+      sidebar: "#171822",
+      surface: "#21212A",
+      card: "#202129",
+      controlBg: "#171822",
+      elevated: "#262730",
+      input: "#171822",
+      composer: "#22232B",
+      borderSubtle: "#282932",
+      border: "#30313A",
+      borderStrong: "#393A43",
+      focusRing: "#50515B",
       textStrong: "#E4E9FF",
       textSecondary: "#A9B1D6",
       textMuted: "#8C95BE",
@@ -328,9 +329,9 @@ const PRESET_PALETTES: Record<ThemeKind, Record<string, PresetPalette>> = {
       codeString: "#9ECE6A",
       codeNumber: "#FF9E64",
       codeType: "#2AC3DE",
-      codeInlineBg: "#24283B",
-      codeInlineFg: "#7DCFFF",
-      codeInlineBorder: "#323852",
+      codeInlineBg: "#22232C",
+      codeInlineFg: "#D2DAF8",
+      codeInlineBorder: "#31323D",
       success: "#9ECE6A",
       warning: "#E0AF68",
       danger: "#F7768E",
@@ -360,16 +361,16 @@ const PRESET_PALETTES: Record<ThemeKind, Record<string, PresetPalette>> = {
       foreground: "#CDD6F4",
       shell: "#11111B",
       sidebar: "#181825",
-      surface: "#27283D",
-      card: "#242538",
+      surface: "#252531",
+      card: "#242430",
       controlBg: "#181825",
-      elevated: "#2E3047",
+      elevated: "#2A2A37",
       input: "#181825",
-      composer: "#25263A",
-      borderSubtle: "#2B2C40",
-      border: "#383A52",
-      borderStrong: "#474A66",
-      focusRing: "#64688C",
+      composer: "#262632",
+      borderSubtle: "#2C2C38",
+      border: "#343541",
+      borderStrong: "#3D3E4B",
+      focusRing: "#545563",
       textStrong: "#EAEEFF",
       textSecondary: "#BAC2DE",
       textMuted: "#A6ADC8",
@@ -378,9 +379,9 @@ const PRESET_PALETTES: Record<ThemeKind, Record<string, PresetPalette>> = {
       codeString: "#A6E3A1",
       codeNumber: "#FAB387",
       codeType: "#F9E2AF",
-      codeInlineBg: "#2A2B3F",
-      codeInlineFg: "#F5C2E7",
-      codeInlineBorder: "#3A3C54",
+      codeInlineBg: "#262633",
+      codeInlineFg: "#DCE3FA",
+      codeInlineBorder: "#353644",
       success: "#A6E3A1",
       warning: "#F9E2AF",
       danger: "#F38BA8",
@@ -408,18 +409,18 @@ const PRESET_PALETTES: Record<ThemeKind, Record<string, PresetPalette>> = {
       accent: "#88C0D0",
       background: "#2E3440",
       foreground: "#ECEFF4",
-      shell: "#242933",
-      sidebar: "#272C36",
-      surface: "#373E4C",
-      card: "#353C4A",
-      controlBg: "#272C36",
-      elevated: "#3B4252",
-      input: "#252A34",
-      composer: "#353C4A",
-      borderSubtle: "#383F4E",
-      border: "#434C5E",
-      borderStrong: "#505B70",
-      focusRing: "#6B7891",
+      shell: "#282D38",
+      sidebar: "#2B303C",
+      surface: "#363B44",
+      card: "#353A43",
+      controlBg: "#2B303C",
+      elevated: "#3B4049",
+      input: "#2B303C",
+      composer: "#383C45",
+      borderSubtle: "#3E434C",
+      border: "#474C55",
+      borderStrong: "#50555F",
+      focusRing: "#696E78",
       textStrong: "#FFFFFF",
       textSecondary: "#D8DEE9",
       textMuted: "#A9B4C7",
@@ -428,9 +429,9 @@ const PRESET_PALETTES: Record<ThemeKind, Record<string, PresetPalette>> = {
       codeString: "#A3BE8C",
       codeNumber: "#B48EAD",
       codeType: "#8FBCBB",
-      codeInlineBg: "#3B4252",
-      codeInlineFg: "#88C0D0",
-      codeInlineBorder: "#485266",
+      codeInlineBg: "#373C45",
+      codeInlineFg: "#E5E9F0",
+      codeInlineBorder: "#454B55",
       success: "#A3BE8C",
       warning: "#EBCB8B",
       danger: "#BF616A",
@@ -458,18 +459,18 @@ const PRESET_PALETTES: Record<ThemeKind, Record<string, PresetPalette>> = {
       accent: "#EBBCBA",
       background: "#191724",
       foreground: "#E0DEF4",
-      shell: "#13111C",
-      sidebar: "#1F1D2E",
-      surface: "#211F31",
-      card: "#1F1D2E",
-      controlBg: "#15131F",
-      elevated: "#26233A",
-      input: "#14121D",
-      composer: "#201E2F",
-      borderSubtle: "#252235",
-      border: "#322E47",
-      borderStrong: "#413C5B",
-      focusRing: "#5E5880",
+      shell: "#14121E",
+      sidebar: "#161420",
+      surface: "#1F1E27",
+      card: "#1E1D27",
+      controlBg: "#161420",
+      elevated: "#24232C",
+      input: "#15131E",
+      composer: "#201F29",
+      borderSubtle: "#26252F",
+      border: "#2E2D37",
+      borderStrong: "#373641",
+      focusRing: "#4E4D58",
       textStrong: "#F5F4FF",
       textSecondary: "#C4C1DE",
       textMuted: "#908CAA",
@@ -478,9 +479,9 @@ const PRESET_PALETTES: Record<ThemeKind, Record<string, PresetPalette>> = {
       codeString: "#F6C177",
       codeNumber: "#EBBCBA",
       codeType: "#9CCFD8",
-      codeInlineBg: "#26233A",
-      codeInlineFg: "#9CCFD8",
-      codeInlineBorder: "#363252",
+      codeInlineBg: "#21202A",
+      codeInlineFg: "#E4E2F5",
+      codeInlineBorder: "#302F3B",
       success: "#9CCFD8",
       warning: "#F6C177",
       danger: "#EB6F92",
@@ -508,18 +509,18 @@ const PRESET_PALETTES: Record<ThemeKind, Record<string, PresetPalette>> = {
       accent: "#E6B450",
       background: "#0F1419",
       foreground: "#BFBDB6",
-      shell: "#0A0D12",
-      sidebar: "#0B0E14",
-      surface: "#151A21",
-      card: "#141920",
-      controlBg: "#0B0E14",
-      elevated: "#1A2029",
-      input: "#0B0E14",
-      composer: "#151B23",
-      borderSubtle: "#1B2129",
-      border: "#262E39",
-      borderStrong: "#343E4C",
-      focusRing: "#505D6F",
+      shell: "#0B0F14",
+      sidebar: "#0C1116",
+      surface: "#161A1D",
+      card: "#15191C",
+      controlBg: "#0C1116",
+      elevated: "#1B1F23",
+      input: "#0C1116",
+      composer: "#171B1F",
+      borderSubtle: "#1D2125",
+      border: "#25292D",
+      borderStrong: "#2E3236",
+      focusRing: "#44494E",
       textStrong: "#E6E4DC",
       textSecondary: "#A9A8A1",
       textMuted: "#8A9099",
@@ -528,9 +529,9 @@ const PRESET_PALETTES: Record<ThemeKind, Record<string, PresetPalette>> = {
       codeString: "#AAD94C",
       codeNumber: "#D2A6FF",
       codeType: "#59C2FF",
-      codeInlineBg: "#171D26",
-      codeInlineFg: "#FFB454",
-      codeInlineBorder: "#262F3D",
+      codeInlineBg: "#171B1F",
+      codeInlineFg: "#D6D4CC",
+      codeInlineBorder: "#252A2F",
       success: "#7FD962",
       warning: "#E6B450",
       danger: "#F07178",
@@ -558,18 +559,18 @@ const PRESET_PALETTES: Record<ThemeKind, Record<string, PresetPalette>> = {
       accent: "#268BD2",
       background: "#002B36",
       foreground: "#93A1A1",
-      shell: "#00232C",
-      sidebar: "#04313D",
-      surface: "#073642",
-      card: "#063440",
-      controlBg: "#00242E",
-      elevated: "#093946",
-      input: "#00232C",
-      composer: "#073642",
-      borderSubtle: "#093743",
-      border: "#144451",
-      borderStrong: "#215361",
-      focusRing: "#3E7382",
+      shell: "#00242E",
+      sidebar: "#002732",
+      surface: "#163038",
+      card: "#152F37",
+      controlBg: "#002732",
+      elevated: "#1C363E",
+      input: "#00242E",
+      composer: "#18323A",
+      borderSubtle: "#1E3840",
+      border: "#274149",
+      borderStrong: "#304A53",
+      focusRing: "#47626B",
       textStrong: "#EEE8D5",
       textSecondary: "#8EA0A0",
       textMuted: "#8A9B9C",
@@ -578,9 +579,9 @@ const PRESET_PALETTES: Record<ThemeKind, Record<string, PresetPalette>> = {
       codeString: "#2AA198",
       codeNumber: "#D33682",
       codeType: "#B58900",
-      codeInlineBg: "#073642",
-      codeInlineFg: "#36B5AC",
-      codeInlineBorder: "#144754",
+      codeInlineBg: "#173139",
+      codeInlineFg: "#C2D0D0",
+      codeInlineBorder: "#264048",
       success: "#859900",
       warning: "#B58900",
       danger: "#DC322F",
@@ -608,18 +609,18 @@ const PRESET_PALETTES: Record<ThemeKind, Record<string, PresetPalette>> = {
       accent: "#A7C080",
       background: "#2D353B",
       foreground: "#D3C6AA",
-      shell: "#232A2E",
-      sidebar: "#232A2E",
-      surface: "#343F44",
-      card: "#333D43",
-      controlBg: "#252C30",
-      elevated: "#39444A",
-      input: "#232A2E",
-      composer: "#343F44",
-      borderSubtle: "#374147",
-      border: "#424E55",
-      borderStrong: "#505E66",
-      focusRing: "#6D7E87",
+      shell: "#272E34",
+      sidebar: "#2A3137",
+      surface: "#363B40",
+      card: "#353A3F",
+      controlBg: "#2A3137",
+      elevated: "#3B4045",
+      input: "#293036",
+      composer: "#373D41",
+      borderSubtle: "#3E4348",
+      border: "#464C51",
+      borderStrong: "#50565B",
+      focusRing: "#686E74",
       textStrong: "#EAE0C8",
       textSecondary: "#C5BA9F",
       textMuted: "#A5AD9F",
@@ -628,9 +629,9 @@ const PRESET_PALETTES: Record<ThemeKind, Record<string, PresetPalette>> = {
       codeString: "#A7C080",
       codeNumber: "#D699B6",
       codeType: "#DBBC7F",
-      codeInlineBg: "#343F44",
-      codeInlineFg: "#83C092",
-      codeInlineBorder: "#435057",
+      codeInlineBg: "#363B40",
+      codeInlineFg: "#DFD5BC",
+      codeInlineBorder: "#454B50",
       success: "#A7C080",
       warning: "#DBBC7F",
       danger: "#E67E80",
@@ -660,16 +661,16 @@ const PRESET_PALETTES: Record<ThemeKind, Record<string, PresetPalette>> = {
       foreground: "#EBDBB2",
       shell: "#1D2021",
       sidebar: "#1D2021",
-      surface: "#32302F",
-      card: "#32302F",
+      surface: "#302E2D",
+      card: "#2F2D2C",
       controlBg: "#1F2020",
-      elevated: "#3A3735",
+      elevated: "#353331",
       input: "#1D2021",
-      composer: "#32302F",
-      borderSubtle: "#343230",
-      border: "#423E3B",
-      borderStrong: "#524C48",
-      focusRing: "#736A63",
+      composer: "#312F2E",
+      borderSubtle: "#383634",
+      border: "#413E3C",
+      borderStrong: "#4A4744",
+      focusRing: "#625E5B",
       textStrong: "#FBF1C7",
       textSecondary: "#D5C4A1",
       textMuted: "#BDAE93",
@@ -678,9 +679,9 @@ const PRESET_PALETTES: Record<ThemeKind, Record<string, PresetPalette>> = {
       codeString: "#B8BB26",
       codeNumber: "#D3869B",
       codeType: "#FABD2F",
-      codeInlineBg: "#363331",
-      codeInlineFg: "#8EC07C",
-      codeInlineBorder: "#4A4440",
+      codeInlineBg: "#32302E",
+      codeInlineFg: "#EFE2C2",
+      codeInlineBorder: "#44413E",
       success: "#B8BB26",
       warning: "#FABD2F",
       danger: "#FB4934",
@@ -781,7 +782,7 @@ const PRESET_PALETTES: Record<ThemeKind, Record<string, PresetPalette>> = {
       codeNumber: "#D84315",
       codeType: "#B26A00",
       codeInlineBg: "#EDF2F6",
-      codeInlineFg: "#2C5E9E",
+      codeInlineFg: "#37474F",
       codeInlineBorder: "#D7E1EA",
       success: "#2E7D32",
       warning: "#B26A00",
@@ -831,7 +832,7 @@ const PRESET_PALETTES: Record<ThemeKind, Record<string, PresetPalette>> = {
       codeNumber: "#0550AE",
       codeType: "#953800",
       codeInlineBg: "#EFF2F5",
-      codeInlineFg: "#0550AE",
+      codeInlineFg: "#24292F",
       codeInlineBorder: "#DCE2E8",
       success: "#1A7F37",
       warning: "#9A6700",
@@ -881,7 +882,7 @@ const PRESET_PALETTES: Record<ThemeKind, Record<string, PresetPalette>> = {
       codeNumber: "#986801",
       codeType: "#C18401",
       codeInlineBg: "#EFEFF2",
-      codeInlineFg: "#3456D1",
+      codeInlineFg: "#2C2E35",
       codeInlineBorder: "#DFDFE5",
       success: "#2E8540",
       warning: "#986801",
@@ -931,7 +932,7 @@ const PRESET_PALETTES: Record<ThemeKind, Record<string, PresetPalette>> = {
       codeNumber: "#965027",
       codeType: "#007197",
       codeInlineBg: "#D5D7E0",
-      codeInlineFg: "#1B57B5",
+      codeInlineFg: "#2B314A",
       codeInlineBorder: "#C5C8D4",
       success: "#385F0D",
       warning: "#8F5E15",
@@ -981,7 +982,7 @@ const PRESET_PALETTES: Record<ThemeKind, Record<string, PresetPalette>> = {
       codeNumber: "#C75109",
       codeType: "#9C6314",
       codeInlineBg: "#E4E8F0",
-      codeInlineFg: "#1E66F5",
+      codeInlineFg: "#3B3E54",
       codeInlineBorder: "#D2D7E3",
       success: "#2D8620",
       warning: "#9C6314",
@@ -1031,7 +1032,7 @@ const PRESET_PALETTES: Record<ThemeKind, Record<string, PresetPalette>> = {
       codeNumber: "#84587C",
       codeType: "#366E6D",
       codeInlineBg: "#E2E7F0",
-      codeInlineFg: "#3D608C",
+      codeInlineFg: "#2E3440",
       codeInlineBorder: "#CFD7E6",
       success: "#4E6E3A",
       warning: "#8C6218",
@@ -1060,18 +1061,18 @@ const PRESET_PALETTES: Record<ThemeKind, Record<string, PresetPalette>> = {
       accent: "#D7827E",
       background: "#FAF4ED",
       foreground: "#575279",
-      shell: "#EFE7DF",
-      sidebar: "#F2E9E1",
-      surface: "#F2E9E1",
-      card: "#FFFAF3",
-      controlBg: "#F3ECE4",
-      elevated: "#FFFAF3",
-      input: "#F2E9E1",
-      composer: "#FFFAF3",
-      borderSubtle: "#ECE4DC",
-      border: "#DED4CA",
-      borderStrong: "#CABDB2",
-      focusRing: "#9E9187",
+      shell: "#F1ECE6",
+      sidebar: "#F4EEE8",
+      surface: "#F4EFE9",
+      card: "#FFFDFB",
+      controlBg: "#F4EFE9",
+      elevated: "#FFFFFF",
+      input: "#F4EEE8",
+      composer: "#FFFDFB",
+      borderSubtle: "#ECE7E1",
+      border: "#DFDBD7",
+      borderStrong: "#D2CEC9",
+      focusRing: "#A69E98",
       textStrong: "#353150",
       textSecondary: "#5E597E",
       textMuted: "#676286",
@@ -1081,7 +1082,7 @@ const PRESET_PALETTES: Record<ThemeKind, Record<string, PresetPalette>> = {
       codeNumber: "#907AA9",
       codeType: "#3B7A85",
       codeInlineBg: "#F2E9E1",
-      codeInlineFg: "#286983",
+      codeInlineFg: "#444061",
       codeInlineBorder: "#E2D7CE",
       success: "#3B7A85",
       warning: "#B36B12",
@@ -1131,7 +1132,7 @@ const PRESET_PALETTES: Record<ThemeKind, Record<string, PresetPalette>> = {
       codeNumber: "#7E52A8",
       codeType: "#1B76B8",
       codeInlineBg: "#F2F4F7",
-      codeInlineFg: "#1B76B8",
+      codeInlineFg: "#3E4348",
       codeInlineBorder: "#E1E5EB",
       success: "#478523",
       warning: "#A35F00",
@@ -1160,18 +1161,18 @@ const PRESET_PALETTES: Record<ThemeKind, Record<string, PresetPalette>> = {
       accent: "#268BD2",
       background: "#FDF6E3",
       foreground: "#586E75",
-      shell: "#EFE8D5",
-      sidebar: "#F2EBD9",
-      surface: "#F2EBD9",
-      card: "#FFFBF0",
-      controlBg: "#F3ECD9",
-      elevated: "#FFFBF0",
-      input: "#F2EBD9",
-      composer: "#FFFBF0",
-      borderSubtle: "#EEE7D3",
-      border: "#DFD7C1",
-      borderStrong: "#CBC2AA",
-      focusRing: "#9F9680",
+      shell: "#F3EDDC",
+      sidebar: "#F6F0DF",
+      surface: "#F6F1E1",
+      card: "#FFFEF9",
+      controlBg: "#F6F1E1",
+      elevated: "#FFFFFF",
+      input: "#F5EFE0",
+      composer: "#FFFEF9",
+      borderSubtle: "#EDE8D8",
+      border: "#E2DDD0",
+      borderStrong: "#D4CFC3",
+      focusRing: "#A6A092",
       textStrong: "#073642",
       textSecondary: "#5B7178",
       textMuted: "#5E757C",
@@ -1181,7 +1182,7 @@ const PRESET_PALETTES: Record<ThemeKind, Record<string, PresetPalette>> = {
       codeNumber: "#B0286B",
       codeType: "#876500",
       codeInlineBg: "#EFE8D5",
-      codeInlineFg: "#1B6E8C",
+      codeInlineFg: "#3F555C",
       codeInlineBorder: "#DFD7C0",
       success: "#5F6E00",
       warning: "#876500",
@@ -1210,18 +1211,18 @@ const PRESET_PALETTES: Record<ThemeKind, Record<string, PresetPalette>> = {
       accent: "#8DA101",
       background: "#FDF6E3",
       foreground: "#5C6A72",
-      shell: "#F1ECDA",
-      sidebar: "#F4F0D9",
-      surface: "#F4F0D9",
-      card: "#FFFBEF",
-      controlBg: "#F4F0DA",
-      elevated: "#FFFBEF",
-      input: "#F4F0D9",
-      composer: "#FFFBEF",
-      borderSubtle: "#EEE8D4",
-      border: "#DFD9C3",
-      borderStrong: "#CBC4AC",
-      focusRing: "#9E9882",
+      shell: "#F3EDDC",
+      sidebar: "#F6F0DF",
+      surface: "#F6F1E1",
+      card: "#FFFEF8",
+      controlBg: "#F6F1E1",
+      elevated: "#FFFFFF",
+      input: "#F5EFE0",
+      composer: "#FFFEF8",
+      borderSubtle: "#EDE8D8",
+      border: "#E2DDD0",
+      borderStrong: "#D4CFC3",
+      focusRing: "#A6A092",
       textStrong: "#354046",
       textSecondary: "#606E76",
       textMuted: "#64727A",
@@ -1231,7 +1232,7 @@ const PRESET_PALETTES: Record<ThemeKind, Record<string, PresetPalette>> = {
       codeNumber: "#B34B93",
       codeType: "#966B00",
       codeInlineBg: "#F2EED7",
-      codeInlineFg: "#247A5A",
+      codeInlineFg: "#455158",
       codeInlineBorder: "#E1DCBE",
       success: "#5E6E00",
       warning: "#946900",
@@ -1260,18 +1261,18 @@ const PRESET_PALETTES: Record<ThemeKind, Record<string, PresetPalette>> = {
       accent: "#B57614",
       background: "#FBF1C7",
       foreground: "#3C3836",
-      shell: "#EFE2B7",
-      sidebar: "#F2E5BC",
-      surface: "#EFE2B8",
-      card: "#F9F5D7",
-      controlBg: "#F2E5BC",
-      elevated: "#F9F5D7",
-      input: "#F2E5BC",
-      composer: "#F9F5D7",
-      borderSubtle: "#ECE1B6",
-      border: "#DDD0A3",
-      borderStrong: "#C9BA8B",
-      focusRing: "#9D8F66",
+      shell: "#F2E9C0",
+      sidebar: "#F4EBC5",
+      surface: "#F4ECCA",
+      card: "#FDFBF3",
+      controlBg: "#F4ECCA",
+      elevated: "#FEFDF8",
+      input: "#F4ECC7",
+      composer: "#FDFCF5",
+      borderSubtle: "#E7E0C4",
+      border: "#DED8BC",
+      borderStrong: "#D1CAAF",
+      focusRing: "#A9A187",
       textStrong: "#282828",
       textSecondary: "#504945",
       textMuted: "#665C54",
@@ -1281,7 +1282,7 @@ const PRESET_PALETTES: Record<ThemeKind, Record<string, PresetPalette>> = {
       codeNumber: "#8F3F71",
       codeType: "#8F5C0D",
       codeInlineBg: "#EFE2B8",
-      codeInlineFg: "#356648",
+      codeInlineFg: "#3C3836",
       codeInlineBorder: "#DECFA0",
       success: "#68640A",
       warning: "#8C5A0C",
@@ -1511,6 +1512,81 @@ const LEGACY_V2_PRESET_MIGRATIONS: Record<
 
 export type AppearanceMigrationSource = 0 | 1 | 2;
 
+export function findPresetName(
+  kind: ThemeKind,
+  theme: Pick<ThemeConfig, "accent" | "background" | "foreground">,
+): string | undefined {
+  const accent = theme.accent.toUpperCase();
+  const background = theme.background.toUpperCase();
+  const foreground = theme.foreground.toUpperCase();
+  return Object.entries(PRESET_PALETTES[kind]).find(
+    ([, palette]) =>
+      palette.accent === accent &&
+      palette.background === background &&
+      palette.foreground === foreground,
+  )?.[0];
+}
+
+function isOfficialPresetName(
+  kind: ThemeKind,
+  name: string | undefined,
+): name is string {
+  return (
+    typeof name === "string" &&
+    Object.prototype.hasOwnProperty.call(PRESET_PALETTES[kind], name)
+  );
+}
+
+/**
+ * Legacy v3 Material dark triple saved before `ThemeConfig.preset` existed.
+ * Resolved directly on read so existing v3 Material users render with Atom Material
+ * without adding another storage migration version key.
+ */
+const LEGACY_UNTRACKED_PRESET_ALIASES: Record<
+  ThemeKind,
+  ReadonlyArray<PresetMigrationEntry>
+> = {
+  dark: [
+    {
+      from: { accent: "#82AAFF", background: "#263238", foreground: "#EEFFFF" },
+      to: "Material",
+    },
+  ],
+  light: [],
+};
+
+function syncPresetTheme(kind: ThemeKind, theme: ThemeConfig): ThemeConfig {
+  if (isOfficialPresetName(kind, theme.preset)) {
+    const latest = presets[kind][theme.preset];
+    if (
+      theme.accent !== latest.accent ||
+      theme.background !== latest.background ||
+      theme.foreground !== latest.foreground
+    ) {
+      return { ...theme, ...latest };
+    }
+    return theme;
+  }
+  const legacyAlias = LEGACY_UNTRACKED_PRESET_ALIASES[kind].find(
+    (entry) =>
+      theme.accent === entry.from.accent &&
+      theme.background === entry.from.background &&
+      theme.foreground === entry.from.foreground,
+  );
+  if (legacyAlias) {
+    return {
+      ...theme,
+      preset: legacyAlias.to,
+      ...presets[kind][legacyAlias.to],
+    };
+  }
+  const matched = findPresetName(kind, theme);
+  if (matched) {
+    return { ...theme, preset: matched };
+  }
+  return theme;
+}
+
 function migratePresetTable(
   kind: ThemeKind,
   theme: ThemeConfig,
@@ -1522,7 +1598,9 @@ function migratePresetTable(
       theme.background === entry.from.background &&
       theme.foreground === entry.from.foreground,
   );
-  return match ? { ...theme, ...presets[kind][match.to] } : theme;
+  return match
+    ? { ...theme, preset: match.to, ...presets[kind][match.to] }
+    : theme;
 }
 
 function migrateLegacyDefaultTheme(
@@ -1575,6 +1653,7 @@ export function migrateLegacyAppearance(
 
 export function defaultTheme(kind: ThemeKind): ThemeConfig {
   return {
+    preset: "Continue",
     ...presets[kind].Continue,
     contrast: 50,
     translucentSidebar: false,
@@ -1608,9 +1687,10 @@ function choice(value: unknown, choices: string[]): boolean {
   return typeof value === "string" && choices.includes(value);
 }
 
-function parseTheme(value: unknown): ThemeConfig {
+function parseTheme(value: unknown, kind: ThemeKind): ThemeConfig {
   if (
     !record(value) ||
+    (value.preset !== undefined && typeof value.preset !== "string") ||
     ![value.accent, value.background, value.foreground].every(isColor) ||
     typeof value.contrast !== "number" ||
     !Number.isFinite(value.contrast) ||
@@ -1633,7 +1713,10 @@ function parseTheme(value: unknown): ThemeConfig {
     throw new Error("主题字段无效，请使用从 Continue 复制的主题 JSON。");
   }
   // Copy only known fields; imported data is never interpreted as CSS or HTML.
-  return {
+  const theme: ThemeConfig = {
+    ...(isOfficialPresetName(kind, value.preset)
+      ? { preset: value.preset }
+      : {}),
     accent: String(value.accent).toUpperCase(),
     background: String(value.background).toUpperCase(),
     foreground: String(value.foreground).toUpperCase(),
@@ -1646,9 +1729,38 @@ function parseTheme(value: unknown): ThemeConfig {
     contentWeight: value.contentWeight as FontWeight,
     codeWeight: value.codeWeight as FontWeight,
   };
+  return theme;
 }
 
-export function parseAppearance(text: string): Appearance {
+function normalizeImportedTheme(
+  kind: ThemeKind,
+  theme: ThemeConfig,
+): ThemeConfig {
+  const legacyAlias = LEGACY_UNTRACKED_PRESET_ALIASES[kind].find(
+    (entry) =>
+      theme.accent === entry.from.accent &&
+      theme.background === entry.from.background &&
+      theme.foreground === entry.from.foreground,
+  );
+  if (legacyAlias) {
+    return {
+      ...theme,
+      preset: legacyAlias.to,
+      ...presets[kind][legacyAlias.to],
+    };
+  }
+  const matched = findPresetName(kind, theme);
+  if (matched) {
+    return theme.preset === matched ? theme : { ...theme, preset: matched };
+  }
+  if (theme.preset !== undefined) {
+    const { preset: _dropped, ...custom } = theme;
+    return custom;
+  }
+  return theme;
+}
+
+function parseAppearanceRaw(text: string): Appearance {
   if (new TextEncoder().encode(text).length > MAX_THEME_BYTES)
     throw new Error("主题文件不能超过 32 KB。");
   let value: unknown;
@@ -1667,9 +1779,26 @@ export function parseAppearance(text: string): Appearance {
   return {
     version: 1,
     mode: value.mode as ThemeMode,
-    light: parseTheme(value.light),
-    dark: parseTheme(value.dark),
+    light: parseTheme(value.light, "light"),
+    dark: parseTheme(value.dark, "dark"),
   };
+}
+
+export function parseAppearance(text: string): Appearance {
+  const parsed = parseAppearanceRaw(text);
+  return {
+    ...parsed,
+    light: normalizeImportedTheme("light", parsed.light),
+    dark: normalizeImportedTheme("dark", parsed.dark),
+  };
+}
+
+function resolveAppearancePresets(settings: Appearance): Appearance {
+  const light = syncPresetTheme("light", settings.light);
+  const dark = syncPresetTheme("dark", settings.dark);
+  return light === settings.light && dark === settings.dark
+    ? settings
+    : { ...settings, light, dark };
 }
 
 export function readAppearance(): { settings: Appearance; error: string } {
@@ -1678,9 +1807,9 @@ export function readAppearance(): { settings: Appearance; error: string } {
     if (!raw) {
       return { settings: defaultAppearance(), error: "" };
     }
-    const parsed = parseAppearance(raw);
+    const parsed = parseAppearanceRaw(raw);
     if (readStorageItem(APPEARANCE_MIGRATED_KEY)) {
-      return { settings: parsed, error: "" };
+      return { settings: resolveAppearancePresets(parsed), error: "" };
     }
     const sourceVersion: AppearanceMigrationSource = readStorageItem(
       LEGACY_MIGRATED_V2_KEY,
@@ -1693,10 +1822,12 @@ export function readAppearance(): { settings: Appearance; error: string } {
       sourceVersion === 0 &&
       readStorageItem(INTERIM_EDITORIAL_SERIF_KEY) === "1";
     return {
-      settings: migrateLegacyAppearance(
-        parsed,
-        hadInterimEditorialSerif,
-        sourceVersion,
+      settings: resolveAppearancePresets(
+        migrateLegacyAppearance(
+          parsed,
+          hadInterimEditorialSerif,
+          sourceVersion,
+        ),
       ),
       error: "",
     };
@@ -2148,8 +2279,8 @@ export function themeTokens(theme: ThemeConfig): Record<string, string> {
   const shell = official
     ? modulateSurfaceForText(bg, official.shell, scale, fg)
     : dark
-      ? shiftLightness(bg, -0.024 * scale, 0.96)
-      : shiftLightness(bg, -0.025 * scale, 0.96);
+      ? shiftLightness(bg, -0.014 * scale, 0.96)
+      : shiftLightness(bg, -0.018 * scale, 0.96);
   const sidebarBase = official
     ? modulateSurfaceForText(bg, official.sidebar, scale, fg)
     : shell;
@@ -2618,8 +2749,8 @@ export function themeTokens(theme: ThemeConfig): Record<string, string> {
     "--color-selection": accent + (dark ? "38" : "29"),
     ...ansiEntries,
     "--shadow-island": dark
-      ? `0 0 0 1px ${borderSubtle}, -8px 0 24px -8px rgba(0, 0, 0, 0.34)`
-      : `0 0 0 1px ${borderSubtle}, -8px 0 24px -10px rgba(0, 0, 0, 0.07)`,
+      ? `0 0 0 1px color-mix(in srgb, ${borderSubtle} 55%, transparent), -2px 0 10px -6px rgba(0, 0, 0, 0.14)`
+      : `0 0 0 1px color-mix(in srgb, ${borderSubtle} 75%, transparent), -2px 0 10px -6px rgba(0, 0, 0, 0.035)`,
     "--shadow-well": `inset 0 0 0 1px ${border}`,
     "--shadow-card": dark
       ? `0 0 0 1px ${borderSubtle}, inset 0 1px 0 rgba(255, 255, 255, 0.03)`
