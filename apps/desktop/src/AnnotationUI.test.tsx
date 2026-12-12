@@ -988,8 +988,9 @@ it("renders trailing icon pill markers aligned with the selected line and hides 
   expect(marker.querySelector("svg")).toBeTruthy();
   expect(marker.textContent).toBe("1");
 
-  // Resting text stays clean: full-block highlight stays hidden until pending/active/hovered.
-  expect(window.getComputedStyle(highlight).opacity).toBe("0");
+  // Resting text uses a soft bottom underline until pending/active/hovered.
+  const highlightStyle = window.getComputedStyle(highlight);
+  expect(highlightStyle.boxShadow).toContain("inset 0 -1.5px 0");
 
   const style = window.getComputedStyle(marker);
   expect(style.height).toBe("20px");
@@ -1011,61 +1012,116 @@ it("renders trailing icon pill markers aligned with the selected line and hides 
   );
 });
 
-it("places the marker after the full visual line on a partial-line selection instead of covering following text", () => {
-  const sample = "前半句被注释，后半句不应被标记遮挡。";
-  const quote = "前半句被注释";
+it("aligns all annotation markers onto a single right-hand vertical rail regardless of line length", () => {
+  const firstLine = "第一行很长很长的一段说明文字，用于测试右侧统一对齐轨道。";
+  const secondLine = "短尾。";
+  const sample = `${firstLine}\n\n${secondLine}`;
+  const quoteA = "第一行很长";
+  const quoteB = "短尾";
   const origGetClientRects = Range.prototype.getClientRects;
-  const fullLineRect = {
-    left: 20,
+  const rectA = {
+    left: 100,
     top: 40,
-    right: 360,
-    bottom: 60,
-    width: 340,
-    height: 20,
-    x: 20,
-    y: 40,
-    toJSON: () => ({}),
-  };
-  const partialRect = {
-    left: 20,
-    top: 40,
-    right: 140,
+    right: 220,
     bottom: 60,
     width: 120,
     height: 20,
-    x: 20,
+    x: 100,
     y: 40,
+    toJSON: () => ({}),
+  };
+  const rectB = {
+    left: 100,
+    top: 84,
+    right: 136,
+    bottom: 104,
+    width: 36,
+    height: 20,
+    x: 100,
+    y: 84,
     toJSON: () => ({}),
   };
   vi.spyOn(Range.prototype, "getClientRects").mockImplementation(function (
     this: Range,
   ) {
     const text = this.toString();
-    if (text === sample) return [fullLineRect] as unknown as DOMRectList;
-    if (text === quote) return [partialRect] as unknown as DOMRectList;
+    if (text === quoteA) return [rectA] as unknown as DOMRectList;
+    if (text === quoteB) return [rectB] as unknown as DOMRectList;
     return origGetClientRects.call(this);
   });
-  const view = render(
-    <AnnotatedMessage
-      text={sample}
-      message={2}
-      entries={[
-        {
-          id: "partial-1",
-          quote,
-          comment: "只注了前半句",
-          source: { message: 2, start: 0, end: quote.length },
-        },
-      ]}
-      enabled
-      onSave={() => null}
-      onRemove={vi.fn()}
-    />,
+  const origBox = HTMLElement.prototype.getBoundingClientRect;
+  vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(
+    function (this: HTMLElement) {
+      if (this.classList.contains("conversation-scroll")) {
+        return {
+          left: 0,
+          top: 0,
+          right: 900,
+          bottom: 600,
+          width: 900,
+          height: 600,
+          x: 0,
+          y: 0,
+          toJSON: () => ({}),
+        } as DOMRect;
+      }
+      if (
+        this.classList.contains("annotated-message") ||
+        this.classList.contains("annotation-body")
+      ) {
+        return {
+          left: 100,
+          top: 20,
+          right: 760,
+          bottom: 200,
+          width: 660,
+          height: 180,
+          x: 100,
+          y: 20,
+          toJSON: () => ({}),
+        } as DOMRect;
+      }
+      return origBox.call(this);
+    },
   );
-  const marker = view.container.querySelector(
-    "button.annotation-marker",
-  ) as HTMLElement;
-  expect(parseFloat(marker.style.left)).toBe(368);
+  // Markdown puts a single "\n" text node between sibling <p> elements in root.textContent.
+  const renderedText = `${firstLine}\n${secondLine}`;
+  const startB = renderedText.indexOf(quoteB);
+  const view = render(
+    <div className="conversation-scroll">
+      <AnnotatedMessage
+        text={sample}
+        message={2}
+        entries={[
+          {
+            id: "rail-1",
+            quote: quoteA,
+            comment: "长行注释",
+            source: { message: 2, start: 0, end: quoteA.length },
+          },
+          {
+            id: "rail-2",
+            quote: quoteB,
+            comment: "短行注释",
+            source: { message: 2, start: startB, end: startB + quoteB.length },
+          },
+        ]}
+        enabled
+        onSave={() => null}
+        onRemove={vi.fn()}
+      />
+    </div>,
+  );
+  const markers = Array.from(
+    view.container.querySelectorAll<HTMLElement>("button.annotation-marker"),
+  );
+  expect(markers).toHaveLength(2);
+  // Both markers align on the exact same right-hand rail outside the 660px prose column (660 + 8 = 668).
+  expect(parseFloat(markers[0].style.left)).toBe(668);
+  expect(parseFloat(markers[1].style.left)).toBe(668);
+  expect(parseFloat(markers[1].style.top)).toBeGreaterThan(
+    parseFloat(markers[0].style.top),
+  );
 });
 
 it("anchors downward multi-line and top-clipped selections below the visible selection end inside the scroll container instead of pinning to top: 8px", () => {

@@ -202,6 +202,11 @@ export function AnnotationEditor({
       close={close}
     >
       <div className="annotation-editor-shell">
+        {entry.quote.trim() && (
+          <div className="annotation-editor-quote" title={entry.quote}>
+            <span>{entry.quote.trim()}</span>
+          </div>
+        )}
         <div className="annotation-editor">
           <textarea
             ref={input}
@@ -443,32 +448,34 @@ function AnnotationDetailPopover({
             </div>
           )}
         </div>
-        <div className="annotation-copy">
-          <blockquote>{entry.quote}</blockquote>
-          <span>用户评论：</span>
-          {isEditing ? (
-            <AnnotationInlineEditor
-              key={entry.id}
-              entry={entry}
-              number={number}
-              disabled={false}
-              onSave={onSave}
-              onCancel={() => {
-                setIsEditing(false);
-                focusEditButton();
-              }}
-            />
-          ) : comment ? (
-            <p>{comment}</p>
-          ) : (
-            <button
-              type="button"
-              className="annotation-detail-empty"
-              onClick={() => setIsEditing(true)}
-            >
-              暂无评论，点击添加…
-            </button>
-          )}
+        <div className="annotation-detail-body">
+          <div className="annotation-copy">
+            <blockquote>{entry.quote}</blockquote>
+            <span>用户评论：</span>
+            {isEditing ? (
+              <AnnotationInlineEditor
+                key={entry.id}
+                entry={entry}
+                number={number}
+                disabled={false}
+                onSave={onSave}
+                onCancel={() => {
+                  setIsEditing(false);
+                  focusEditButton();
+                }}
+              />
+            ) : comment ? (
+              <p>{comment}</p>
+            ) : (
+              <button
+                type="button"
+                className="annotation-detail-empty"
+                onClick={() => setIsEditing(true)}
+              >
+                暂无评论，点击添加…
+              </button>
+            )}
+          </div>
         </div>
       </div>
     </AnnotationPopover>
@@ -847,62 +854,7 @@ type MarkRect = { left: number; top: number; width: number; height: number };
 
 const MARKER_HEIGHT = 20;
 const MARKER_WIDTH = 34;
-
-function findLineTrailingEdge(
-  range: Range,
-  anchorRect: MarkRect,
-  root: HTMLElement,
-  origin: DOMRect,
-): number {
-  let trailing = anchorRect.left + anchorRect.width;
-  const endEl =
-    range.endContainer instanceof Element
-      ? range.endContainer
-      : range.endContainer.parentElement;
-  if (!endEl || !root.contains(endEl)) return trailing;
-
-  // Selections inside a table cell anchor at the right edge of the table so
-  // the marker never covers adjacent columns.
-  const tableWrap = endEl.closest(".markdown-table-wrap, table");
-  if (tableWrap && root.contains(tableWrap)) {
-    const box = tableWrap.getBoundingClientRect();
-    if (box.width > 0) return Math.max(trailing, box.right - origin.left);
-  }
-
-  const block = endEl.closest(
-    "p, li, blockquote, h1, h2, h3, h4, h5, h6, pre, dd, dt",
-  );
-  if (!block || !root.contains(block) || block === root) return trailing;
-
-  const anchorTop = anchorRect.top;
-  const anchorBottom = anchorRect.top + anchorRect.height;
-  const walker = document.createTreeWalker(block, NodeFilter.SHOW_TEXT);
-  for (let node = walker.nextNode(); node; node = walker.nextNode()) {
-    const text = node.textContent ?? "";
-    if (!/\S/.test(text)) continue;
-    const parent = node.parentElement;
-    if (
-      block.tagName === "LI" &&
-      parent &&
-      parent.closest("ul, ol, table") &&
-      block.contains(parent.closest("ul, ol, table"))
-    ) {
-      continue;
-    }
-    const textRange = document.createRange();
-    textRange.selectNodeContents(node);
-    if (typeof textRange.getClientRects !== "function") continue;
-    for (const r of Array.from(textRange.getClientRects())) {
-      if (r.width <= 0 || r.height <= 0) continue;
-      const top = r.top - origin.top;
-      const bottom = r.bottom - origin.top;
-      if (top < anchorBottom - 2 && bottom > anchorTop + 2) {
-        trailing = Math.max(trailing, r.right - origin.left);
-      }
-    }
-  }
-  return trailing;
-}
+const MARKER_GUTTER_GAP = 8;
 
 function collectSegmentClientRects(range: Range, root: HTMLElement): DOMRect[] {
   if (
@@ -1483,19 +1435,25 @@ export const AnnotatedMessage = memo(function AnnotatedMessage({
               : Infinity,
       };
       const viewport = findScrollViewport(root);
+      const containerWidth = container.clientWidth || origin.width;
       const extraRightGutter =
         origin.width > 0 && viewport.right > origin.right
           ? Math.max(
               0,
-              Math.min(viewport.right - origin.right - 12, MARKER_WIDTH + 10),
+              Math.min(
+                viewport.right - origin.right - MARKER_GUTTER_GAP,
+                MARKER_WIDTH + MARKER_GUTTER_GAP,
+              ),
             )
           : 0;
-      const maxLeft =
-        container.clientWidth > 0
-          ? Math.max(0, container.clientWidth + extraRightGutter - MARKER_WIDTH)
-          : Infinity;
-      const occupied: { left: number; top: number }[] = [];
-      const buildMark = (
+      const rightRailLeft =
+        containerWidth > 0
+          ? Math.max(
+              0,
+              Math.round(containerWidth + extraRightGutter - MARKER_WIDTH),
+            )
+          : null;
+      const collectMark = (
         entry: Annotation,
         number: number,
         pending: boolean,
@@ -1523,48 +1481,64 @@ export const AnnotatedMessage = memo(function AnnotatedMessage({
         }
         if (!rects.length) return [];
         const anchorRect = rects.at(-1)!;
-        const lineTrailing = findLineTrailingEdge(
-          range,
-          anchorRect,
-          root,
-          origin,
-        );
-        const markerLeft = Math.max(
-          0,
-          Math.min(Math.round(lineTrailing + 8), maxLeft),
-        );
-        let markerTop = Math.round(
-          anchorRect.top + (anchorRect.height - MARKER_HEIGHT) / 2,
-        );
-        while (
-          occupied.some(
-            (pos) =>
-              Math.abs(pos.left - markerLeft) < MARKER_WIDTH &&
-              Math.abs(pos.top - markerTop) < MARKER_HEIGHT + 2,
-          )
-        )
-          markerTop += MARKER_HEIGHT + 2;
-        occupied.push({ left: markerLeft, top: markerTop });
         return [
           {
+            entry,
+            number,
+            rects,
+            anchorRect,
+            pending,
+          },
+        ];
+      };
+      const rawMarks = [
+        ...entries.flatMap((entry, index) =>
+          entry.source.message === message
+            ? collectMark(entry, index + 1, false)
+            : [],
+        ),
+        ...(pendingEntry
+          ? collectMark(pendingEntry, entries.length + 1, true)
+          : []),
+      ];
+      // Align every marker in the message onto one vertical right-hand rail
+      // (in the outer right gutter when space allows, otherwise flush-right).
+      const fallbackLeft = rawMarks.reduce(
+        (maxRight, item) =>
+          Math.max(
+            maxRight,
+            ...item.rects.map((r) =>
+              Math.round(r.left + r.width + MARKER_GUTTER_GAP),
+            ),
+          ),
+        0,
+      );
+      const markerLeft = rightRailLeft ?? fallbackLeft;
+      const occupiedTops: number[] = [];
+      const positionedMarks = rawMarks.map(
+        ({ entry, number, rects, anchorRect, pending }) => {
+          let markerTop = Math.round(
+            anchorRect.top + (anchorRect.height - MARKER_HEIGHT) / 2,
+          );
+          while (
+            occupiedTops.some(
+              (top) => Math.abs(top - markerTop) < MARKER_HEIGHT + 4,
+            )
+          ) {
+            markerTop += MARKER_HEIGHT + 4;
+          }
+          occupiedTops.push(markerTop);
+          return {
             entry,
             number,
             rects,
             markerLeft,
             markerTop,
             pending,
-          },
-        ];
-      };
-      const savedMarks = entries.flatMap((entry, index) =>
-        entry.source.message === message
-          ? buildMark(entry, index + 1, false)
-          : [],
+          };
+        },
       );
-      const draftMarks = pendingEntry
-        ? buildMark(pendingEntry, entries.length + 1, true)
-        : [];
-      setMarks([...savedMarks, ...draftMarks]);
+      setMarks(positionedMarks);
     };
     measure();
     let frame = 0;

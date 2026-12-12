@@ -403,9 +403,12 @@ To keep every page visually calm, dense, and cohesive:
      selected — circular `--radius-pill` for radio/single-select, rounded square
      `--radius-badge` for checkbox/multi-select, never subpixel CSS inset dots).
 6. **Resting-Clean Inline Annotations**:
-   Annotated assistant prose uses a restrained underline highlight and compact
-   non-occluding hairline index badge at rest, opening an elevated detail popover
-   on click/hover so mid-line markers never obscure adjacent glyphs or line flow.
+   Annotated assistant prose uses a restrained primary-tinted underline highlight
+   at rest and aligns every marker onto a single right-hand vertical rail (in the
+   outer right gutter when space permits, otherwise flush-right) using a compact
+   `--radius-badge` hairline pill. Opening a marker reveals a header-banded
+   detail card with recessed quote surface; creating an annotation opens an
+   editor popover with an inline quote preview above the focus-ringed input well.
 
 ---
 
