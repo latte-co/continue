@@ -28,7 +28,9 @@ import { wakeSessionPoll } from "./sessionEquality";
 import { useSubagents } from "./useSubagents";
 import { IconButton, SplitHandle, StageIsland, Topbar } from "./ui";
 import { latestTurnChanges } from "./transcript";
+import { formatDesignTitleFromPath } from "./prototypeSandbox";
 import {
+  openDesignCanvas,
   openWorkspaceResource,
   openHtmlPreview,
   openTaskInfo,
@@ -59,6 +61,50 @@ export default function App() {
             markdownPreview: isMarkdownFile(path),
           }),
     [workbench.workspaceId],
+  );
+  const openCanvasFile = useCallback(
+    (path: string) => {
+      try {
+        openDesignCanvas(workbench.workspaceId, {
+          title: formatDesignTitleFromPath(path),
+          source: { type: "file", path },
+          hostId: workbench.hostId,
+          hostName: workbench.host.name,
+          project: workbench.project,
+        });
+      } catch (cause) {
+        workbench.setError(message(cause));
+      }
+    },
+    [workbench],
+  );
+  const openInlineCanvas = useCallback(
+    (payload: {
+      kind: "html" | "canvas";
+      title: string;
+      explicitTitle?: boolean;
+      code: string;
+      focusArtboardId?: string;
+    }) => {
+      try {
+        openDesignCanvas(workbench.workspaceId, {
+          title: payload.title,
+          explicitTitle: payload.explicitTitle,
+          focusArtboardId: payload.focusArtboardId,
+          source: {
+            type: "inline",
+            format: payload.kind,
+            code: payload.code,
+          },
+          hostId: workbench.hostId,
+          hostName: workbench.host.name,
+          project: workbench.project,
+        });
+      } catch (cause) {
+        workbench.setError(message(cause));
+      }
+    },
+    [workbench],
   );
   const drafts = useRef(new DraftStore()).current;
   const historyScope = JSON.stringify([
@@ -161,6 +207,9 @@ export default function App() {
         lastTurn.undo,
         lastTurn.interrupted,
         lastTurn.background_pending,
+        lastTurn.summary.entries.length,
+        lastTurn.summary.added,
+        lastTurn.summary.removed,
       ])
     : undefined;
   const showSubagents = () => openSubagents(workbench.workspaceId);
@@ -286,6 +335,55 @@ export default function App() {
   const quoteInSide = useCallback((text: string) => {
     void showSideRef.current(text, true);
   }, []);
+  const canStageDesignTask = !session?.archived;
+  const stageDesignTaskCb = useCallback(
+    (taskText: string) => {
+      const trimmed = taskText.trim();
+      if (!trimmed) return;
+      const key = session ? JSON.stringify([hostId, session.id]) : "new-task";
+      const current = drafts.get(key);
+      drafts.update(key, {
+        text: [current.text.trim(), trimmed].filter(Boolean).join("\n\n"),
+      });
+      if (
+        workbench.workspace.expanded &&
+        !workbench.workspace.conversationActive
+      ) {
+        updateWorkspace(workbench.workspaceId, {
+          conversationActive: true,
+        });
+      }
+      setMainComposerFocus((value) => value + 1);
+    },
+    [
+      drafts,
+      hostId,
+      session,
+      workbench.workspace.conversationActive,
+      workbench.workspace.expanded,
+      workbench.workspaceId,
+    ],
+  );
+  const stageDesignTask = canStageDesignTask ? stageDesignTaskCb : undefined;
+  const directSubmitRef = useRef<((text: string) => Promise<boolean>) | null>(
+    null,
+  );
+  const registerDirectSubmit = useCallback(
+    (fn: ((text: string) => Promise<boolean>) | null) => {
+      directSubmitRef.current = fn;
+    },
+    [],
+  );
+  const canSendDesignTask =
+    connected && (agent?.available ?? false) && (!session || !session.archived);
+  const sendDesignTaskCb = useCallback(async (taskText: string) => {
+    const trimmed = taskText.trim();
+    if (!trimmed) return false;
+    const submitFn = directSubmitRef.current;
+    if (!submitFn) return false;
+    return submitFn(trimmed);
+  }, []);
+  const sendDesignTask = canSendDesignTask ? sendDesignTaskCb : undefined;
   const addToMainChat =
     session && !session.archived
       ? (quote: string) => {
@@ -459,6 +557,10 @@ export default function App() {
                 }}
                 openFile={openProjectFile}
                 openHtmlPreview={openProjectHtmlPreview}
+                openCanvasFile={openCanvasFile}
+                openInlineCanvas={openInlineCanvas}
+                stageDesignTask={stageDesignTask}
+                registerDirectSubmit={registerDirectSubmit}
                 openModelSettings={() => {
                   workbench.setSettingsReturnToProject(false);
                   workbench.setSettingsTab("providers");
@@ -575,6 +677,8 @@ export default function App() {
               parentEvents={events}
               openFile={openProjectFile}
               openHtmlPreview={openProjectHtmlPreview}
+              stageDesignTask={stageDesignTask}
+              sendDesignTask={sendDesignTask}
               canOpenSideChat={canOpenSide}
               closeSideChat={
                 session

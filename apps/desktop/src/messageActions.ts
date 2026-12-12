@@ -15,6 +15,18 @@ export interface MessageActions {
   openFile?: (path: string) => void;
   /** Open an HTML file in a built-in workspace preview tab. */
   openHtmlPreview?: (target: HtmlPreviewRequest) => void;
+  /** Open a project-relative `.html` or `*.canvas.json` file in the right-hand Design Canvas. */
+  openCanvasFile?: (path: string) => void;
+  /** Promote an inline fenced prototype/canvas block into a right-hand Design Canvas tab. */
+  openInlineCanvas?: (payload: {
+    kind: "html" | "canvas";
+    title: string;
+    explicitTitle?: boolean;
+    code: string;
+    focusArtboardId?: string;
+  }) => void;
+  /** Stage a design decision or task draft into the main conversation composer (never auto-sends). */
+  stageDesignTask?: (text: string) => void;
   /** Absolute paths belong to this host and can leave the app locally. */
   localHost?: boolean;
   /** Absolute project root, used to resolve local editor and file-manager calls. */

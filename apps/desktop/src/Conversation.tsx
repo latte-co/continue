@@ -106,6 +106,18 @@ interface Props {
   openTurnChanges?: (changes: TurnChanges, path?: string) => void;
   openFile?: (path: string) => void;
   openHtmlPreview?: (target: HtmlPreviewRequest) => void;
+  openCanvasFile?: (path: string) => void;
+  openInlineCanvas?: (payload: {
+    kind: "html" | "canvas";
+    title: string;
+    explicitTitle?: boolean;
+    code: string;
+    focusArtboardId?: string;
+  }) => void;
+  stageDesignTask?: (text: string) => void;
+  registerDirectSubmit?: (
+    fn: ((text: string) => Promise<boolean>) | null,
+  ) => void;
   openModelSettings?: () => void;
   drafts: DraftStore;
   agent?: AgentInfo;
@@ -224,6 +236,10 @@ export function Conversation({
   openTurnChanges,
   openFile,
   openHtmlPreview,
+  openCanvasFile,
+  openInlineCanvas,
+  stageDesignTask,
+  registerDirectSubmit,
   openModelSettings,
   drafts,
   agent,
@@ -479,6 +495,9 @@ export function Conversation({
     events,
     openFile,
     openHtmlPreview,
+    openCanvasFile,
+    openInlineCanvas,
+    stageDesignTask,
     reportError: setInlineRefError,
   });
   const stopGeneration = useRef(0);
@@ -844,6 +863,16 @@ export function Conversation({
       setSending(false);
     }
   }
+  const submitDirectRef = useRef((prompt: string) =>
+    submit(prompt, { preserveDraft: true }),
+  );
+  submitDirectRef.current = (prompt: string) =>
+    submit(prompt, { preserveDraft: true });
+  useEffect(() => {
+    if (!registerDirectSubmit) return;
+    registerDirectSubmit((prompt: string) => submitDirectRef.current(prompt));
+    return () => registerDirectSubmit(null);
+  }, [registerDirectSubmit]);
   async function decide(id: string, allow: boolean) {
     const key = JSON.stringify([draftKey, id]);
     if (

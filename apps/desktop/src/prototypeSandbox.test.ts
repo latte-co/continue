@@ -1,0 +1,534 @@
+// @vitest-environment jsdom
+import { describe, expect, it, vi } from "vitest";
+import {
+  buildSandboxedPrototypeDocument,
+  CANVAS_CHANNEL,
+  CANVAS_PROTOCOL_VERSION,
+  classifyTokenValue,
+  detectPrototypeFence,
+  extractCssCustomProperties,
+  extractHtmlTitle,
+  formatDesignTitleFromPath,
+  isCanvasOpenableFile,
+  isDesignCanvasFile,
+  isPrototypeHtmlFile,
+  isPrototypeSourceLikelyComplete,
+  normalizeHexColor,
+  parseDesignCanvasManifest,
+  parseSandboxMessage,
+  resolveManifestRelativePath,
+  SANDBOX_DOCUMENT_CSP,
+  splitHtmlArtboards,
+  stripDangerousMetaTags,
+} from "./prototypeSandbox";
+import {
+  discoverProjectDesignDoc,
+  formatCanvasTaskPrompt,
+  parseDesignSystemDoc,
+} from "./designSystemDoc";
+
+const mocks = vi.hoisted(() => ({
+  request: vi.fn(),
+}));
+
+vi.mock("./api", () => ({
+  request: mocks.request,
+}));
+
+describe("prototypeSandbox", () => {
+  it("detects inline prototype, preview-flagged html, canvas, and plain html fences", () => {
+    expect(detectPrototypeFence("<div>hi</div>", "prototype", "")).toEqual({
+      kind: "prototype",
+      autoPreview: true,
+      title: undefined,
+    });
+    expect(
+      detectPrototypeFence("<div>hi</div>", "html", 'preview title="Hero"'),
+    ).toEqual({
+      kind: "prototype",
+      autoPreview: true,
+      title: "Hero",
+    });
+    expect(
+      detectPrototypeFence("<div>hi</div>", "html", "interactive"),
+    ).toEqual({
+      kind: "prototype",
+      autoPreview: true,
+      title: undefined,
+    });
+    expect(detectPrototypeFence('{"artboards":[]}', "canvas", "")).toEqual({
+      kind: "canvas",
+      autoPreview: true,
+      title: undefined,
+    });
+    expect(detectPrototypeFence("<div>plain</div>", "html", "")).toEqual({
+      kind: "html",
+      autoPreview: false,
+      title: undefined,
+    });
+    expect(detectPrototypeFence("const x = 1;", "typescript", "")).toBeNull();
+    expect(detectPrototypeFence("graph TD; A-->B;", "mermaid", "")).toBeNull();
+  });
+
+  it("recognizes file paths openable in Design Canvas and formats clean titles", () => {
+    expect(isPrototypeHtmlFile("design/mock.html")).toBe(true);
+    expect(isPrototypeHtmlFile("design/mock.HTM")).toBe(true);
+    expect(isPrototypeHtmlFile("design/mock.canvas.json")).toBe(false);
+    expect(isDesignCanvasFile("design/flow.canvas.json")).toBe(true);
+    expect(isDesignCanvasFile("package.json")).toBe(false);
+    expect(isCanvasOpenableFile("design/flow.canvas.json")).toBe(true);
+    expect(isCanvasOpenableFile("design/hero.html")).toBe(true);
+    expect(isCanvasOpenableFile("src/index.ts")).toBe(false);
+
+    expect(formatDesignTitleFromPath("design/checkout-flow.canvas.json")).toBe(
+      "Checkout Flow",
+    );
+    expect(formatDesignTitleFromPath("mockups/pricing_table.html")).toBe(
+      "Pricing Table",
+    );
+  });
+
+  it("guards streaming completeness so unclosed scripts/styles stay buffered", () => {
+    expect(isPrototypeSourceLikelyComplete("<div>hello</div>")).toBe(true);
+    expect(isPrototypeSourceLikelyComplete("<div><script>const x = 1")).toBe(
+      false,
+    );
+    expect(isPrototypeSourceLikelyComplete("<style>body { color: red;")).toBe(
+      false,
+    );
+    expect(
+      isPrototypeSourceLikelyComplete("<!doctype html><html><body>Hi"),
+    ).toBe(false);
+  });
+
+  it("strips dangerous CSP, refresh, and base tags before injecting Continue CSP", () => {
+    const hostile = [
+      "<!doctype html>",
+      "<html><head>",
+      '<meta http-equiv="Content-Security-Policy" content="default-src *">',
+      '<meta http-equiv="refresh" content="0;url=https://evil.example">',
+      '<base href="https://evil.example/">',
+      "<title>Demo App</title>",
+      "</head><body><h1>Hello</h1></body></html>",
+    ].join("");
+    const stripped = stripDangerousMetaTags(hostile);
+    expect(stripped).not.toMatch(/content-security-policy/i);
+    expect(stripped).not.toMatch(/http-equiv="refresh"/i);
+    expect(stripped).not.toMatch(/<base/i);
+    expect(extractHtmlTitle(stripped)).toBe("Demo App");
+
+    const wrapped = buildSandboxedPrototypeDocument({
+      html: hostile,
+      nonce: "nonce-123",
+      theme: { theme: "dark", vars: { "--color-accent": "#d97757" } },
+      mode: "inline",
+      tokenOverrides: { "--radius-card": "12px" },
+    });
+    expect(wrapped).toContain(
+      `<meta http-equiv="Content-Security-Policy" content="${SANDBOX_DOCUMENT_CSP}">`,
+    );
+    expect(wrapped).toContain("--color-accent:#d97757;");
+    expect(wrapped).toContain("--radius-card:12px;");
+    expect(wrapped).toContain('var NONCE="nonce-123"');
+    expect(wrapped).toContain('data-theme="dark"');
+    expect(wrapped).not.toContain("https://evil.example");
+  });
+
+  it("wraps HTML fragments into complete standalone sandboxed documents", () => {
+    const wrapped = buildSandboxedPrototypeDocument({
+      html: '<button data-design-id="cta">Click</button>',
+      nonce: "frag-1",
+      theme: { theme: "light", vars: {} },
+      mode: "workspace",
+    });
+    expect(wrapped.startsWith("<!doctype html>")).toBe(true);
+    expect(wrapped).toContain('data-theme="light"');
+    expect(wrapped).toContain('data-design-id="cta"');
+    expect(wrapped).toContain("window.continuePreview=");
+  });
+
+  it("validates sandbox postMessage frames strictly against source and nonce", () => {
+    const fakeWin = {} as Window;
+    const otherWin = {} as Window;
+    const validEvent = {
+      source: fakeWin,
+      data: {
+        channel: CANVAS_CHANNEL,
+        version: CANVAS_PROTOCOL_VERSION,
+        nonce: "n-1",
+        type: "resize",
+        height: 420,
+      },
+    } as unknown as MessageEvent;
+    expect(parseSandboxMessage(validEvent, fakeWin, "n-1")).toEqual({
+      channel: CANVAS_CHANNEL,
+      version: CANVAS_PROTOCOL_VERSION,
+      nonce: "n-1",
+      type: "resize",
+      height: 420,
+    });
+    expect(parseSandboxMessage(validEvent, otherWin, "n-1")).toBeNull();
+    expect(parseSandboxMessage(validEvent, fakeWin, "wrong-nonce")).toBeNull();
+
+    const decisionEvent = {
+      source: fakeWin,
+      data: {
+        channel: CANVAS_CHANNEL,
+        version: CANVAS_PROTOCOL_VERSION,
+        nonce: "n-1",
+        type: "decision",
+        text: "  Adopt Variant B  ",
+      },
+    } as unknown as MessageEvent;
+    expect(parseSandboxMessage(decisionEvent, fakeWin, "n-1")).toMatchObject({
+      type: "decision",
+      text: "Adopt Variant B",
+    });
+
+    const inspectEvent = {
+      source: fakeWin,
+      data: {
+        channel: CANVAS_CHANNEL,
+        version: CANVAS_PROTOCOL_VERSION,
+        nonce: "n-1",
+        type: "inspect-result",
+        requestId: 7,
+        element: {
+          tag: "button",
+          designId: "cta",
+          selector: '[data-design-id="cta"]',
+          text: "Continue",
+          htmlSnippet: '<button data-design-id="cta">Continue</button>',
+          rect: { x: 10, y: 20, width: 120, height: 36 },
+          styles: {
+            fontFamily: "Inter",
+            fontSize: "14px",
+            fontWeight: "600",
+            lineHeight: "20px",
+            color: "rgb(255, 255, 255)",
+            backgroundColor: "rgb(217, 119, 87)",
+            borderRadius: "8px",
+            padding: "8px 14px",
+            border: "0px none",
+          },
+        },
+      },
+    } as unknown as MessageEvent;
+    expect(parseSandboxMessage(inspectEvent, fakeWin, "n-1")).toMatchObject({
+      type: "inspect-result",
+      requestId: 7,
+      element: { selector: '[data-design-id="cta"]', designId: "cta" },
+    });
+  });
+
+  it("parses *.canvas.json manifests and blocks path traversal and URI schemes in src paths", () => {
+    const parsed = parseDesignCanvasManifest(
+      JSON.stringify({
+        version: 1,
+        title: "Checkout Exploration",
+        designDoc: "DESIGN.md",
+        tokens: { "--accent": "#d97757", "bad-key": "ignored" },
+        artboards: [
+          {
+            id: "desktop",
+            title: "Desktop",
+            src: "./desktop.html",
+            width: 1024,
+            height: 700,
+          },
+          {
+            id: "mobile",
+            title: "Mobile",
+            html: "<div>Mobile view</div>",
+            width: 390,
+            height: 700,
+            theme: "light",
+          },
+        ],
+      }),
+    );
+    expect(parsed.error).toBeUndefined();
+    expect(parsed.manifest?.title).toBe("Checkout Exploration");
+    expect(parsed.manifest?.designDoc).toBe("DESIGN.md");
+    expect(parsed.manifest?.tokens).toEqual({ "--accent": "#d97757" });
+    expect(parsed.manifest?.artboards).toHaveLength(2);
+    expect(parsed.manifest?.artboards[1].x).toBeGreaterThan(
+      parsed.manifest!.artboards[0].x,
+    );
+
+    expect(
+      resolveManifestRelativePath("design/flow.canvas.json", "./desktop.html"),
+    ).toBe("design/desktop.html");
+    expect(
+      resolveManifestRelativePath(
+        "design/flow.canvas.json",
+        "../shared/header.html",
+      ),
+    ).toBe("shared/header.html");
+    expect(
+      resolveManifestRelativePath(
+        "design/flow.canvas.json",
+        "../../etc/passwd",
+      ),
+    ).toBeNull();
+    expect(
+      resolveManifestRelativePath("design/flow.canvas.json", "/abs/path.html"),
+    ).toBeNull();
+    expect(
+      resolveManifestRelativePath("design/flow.canvas.json", "https://x.com/a"),
+    ).toBeNull();
+  });
+
+  it("splits multi-artboard HTML files marked with data-artboard while preserving shared styles", () => {
+    const html = `
+      <!doctype html>
+      <html>
+        <head><style>:root { --accent: #38bdf8; } .box { padding: 12px; }</style></head>
+        <body>
+          <section data-artboard="Desktop" data-width="960" data-height="600" data-theme="dark">
+            <div class="box">Desktop Layout</div>
+          </section>
+          <section data-artboard="Mobile" data-width="390" data-height="680" data-theme="light">
+            <div class="box">Mobile Layout</div>
+          </section>
+        </body>
+      </html>
+    `;
+    const boards = splitHtmlArtboards(html, "Sample");
+    expect(boards).not.toBeNull();
+    expect(boards).toHaveLength(2);
+    expect(boards![0]).toMatchObject({
+      title: "Desktop",
+      width: 960,
+      height: 600,
+      theme: "dark",
+    });
+    expect(boards![0].html).toContain("--accent: #38bdf8");
+    expect(boards![1]).toMatchObject({
+      title: "Mobile",
+      width: 390,
+      height: 680,
+      theme: "light",
+    });
+    expect(extractCssCustomProperties(html)).toEqual({ "--accent": "#38bdf8" });
+    expect(classifyTokenValue("#38bdf8")).toBe("color");
+    expect(classifyTokenValue("12px")).toBe("length");
+    expect(classifyTokenValue("Inter, sans-serif")).toBe("other");
+    expect(normalizeHexColor("#abc")).toBe("#aabbcc");
+  });
+  it("resists comment-spoofed <head>, quoted '>' meta attributes, '$' replacement patterns, and CSS injection", () => {
+    const adversarial = [
+      "<!doctype html>",
+      "<html>",
+      "<!-- <head> fake comment head -->",
+      "<head>",
+      '<meta title="a>b" http-equiv="Content-Security-Policy" content="default-src *">',
+      '<meta name="x" http-equiv="refresh" content="0;url=https://evil.example">',
+      '<base href="https://evil.example/">',
+      "<title>Safe</title>",
+      "</head>",
+      "<body><p>Price: $& $' $` $1</p></body></html>",
+    ].join("");
+    const wrapped = buildSandboxedPrototypeDocument({
+      html: adversarial,
+      nonce: "nonce-hardened",
+      theme: {
+        theme: "dark",
+        vars: {
+          "--good": "#112233",
+          "--evil-close": "red}</style><script>alert(1)</script>",
+          "--evil-semi": "red; background: url(https://evil.example)",
+        },
+      },
+      mode: "workspace",
+      tokenOverrides: {
+        "--accent": "#d97757",
+        "--bad-url": "url(https://evil.example/a.png)",
+      },
+    });
+    // Real CSP is injected into the real <head>, never inside an HTML comment.
+    expect(wrapped).not.toMatch(
+      /<!--[\s\S]*Content-Security-Policy[\s\S]*-->/i,
+    );
+    expect(wrapped).toContain(SANDBOX_DOCUMENT_CSP);
+    expect(wrapped).not.toContain("default-src *");
+    expect(wrapped).not.toContain("https://evil.example");
+    expect(wrapped).not.toContain("<base");
+    expect(wrapped).not.toContain("alert(1)");
+    expect(wrapped).toContain("--good:#112233;");
+    expect(wrapped).not.toContain("--evil-close");
+    expect(wrapped).not.toContain("--evil-semi");
+    expect(wrapped).not.toContain("--bad-url");
+    // $ metacharacters in body survive verbatim without expansion.
+    expect(wrapped).toContain("$&amp; $' $` $1");
+    // Bridge removes its own script tag so NONCE cannot be scraped from the DOM.
+    expect(wrapped).toContain("document.currentScript");
+    expect(wrapped).toContain('var INIT_TOKENS={"--accent":"#d97757"}');
+  });
+
+  it("rejects malformed or out-of-bounds inspect-result payloads", () => {
+    const fakeWin = {} as Window;
+    const badInspect = {
+      source: fakeWin,
+      data: {
+        channel: CANVAS_CHANNEL,
+        version: CANVAS_PROTOCOL_VERSION,
+        nonce: "n-1",
+        type: "inspect-result",
+        requestId: 3,
+        element: {
+          tag: 123,
+          rect: { x: "not-a-number" },
+        },
+      },
+    } as unknown as MessageEvent;
+    expect(parseSandboxMessage(badInspect, fakeWin, "n-1")).toEqual({
+      channel: CANVAS_CHANNEL,
+      version: CANVAS_PROTOCOL_VERSION,
+      nonce: "n-1",
+      type: "inspect-result",
+      requestId: 3,
+      element: null,
+    });
+  });
+
+  it("defaults omitted data-width and data-height on data-artboard sections to 480x440 instead of collapsing", () => {
+    const html = `
+      <!doctype html>
+      <html><body>
+        <section data-artboard="Card A"><div>A</div></section>
+        <section data-artboard="Card B"><div>B</div></section>
+      </body></html>
+    `;
+    const boards = splitHtmlArtboards(html, "Cards");
+    expect(boards).toHaveLength(2);
+    expect(boards![0]).toMatchObject({ width: 480, height: 440 });
+    expect(boards![1]).toMatchObject({ width: 480, height: 440 });
+  });
+});
+
+describe("designSystemDoc", () => {
+  it("parses DESIGN.md headings, bullet rules, and CSS custom property tokens", () => {
+    const md = [
+      "# Continue Visual Design System",
+      "",
+      "## Color Tokens",
+      "- **Quiet chrome**: Keep surfaces quiet with `--color-surface`: `#1d1d1d`.",
+      "- Reserve `--color-accent`: `#d97757` for primary interactive state.",
+      "",
+      "## Layout Rules",
+      "- Must use 8px spacing rhythm and rounded 10px card radius.",
+      "- Never add glow shadows or purple gradients.",
+      "",
+      "```css",
+      ":root {",
+      "  --radius-md: 10px;",
+      "}",
+      "```",
+    ].join("\n");
+    const parsed = parseDesignSystemDoc("DESIGN.md", md);
+    expect(parsed.path).toBe("DESIGN.md");
+    expect(parsed.title).toBe("Continue Visual Design System");
+    expect(parsed.headings).toEqual(["Color Tokens", "Layout Rules"]);
+    expect(parsed.tokens["--color-accent"]).toBe("#d97757");
+    expect(parsed.tokens["--radius-md"]).toBe("10px");
+    expect(parsed.rules.length).toBeGreaterThanOrEqual(2);
+  });
+
+  it("discovers DESIGN.md respecting preferred path before standard candidates", async () => {
+    mocks.request
+      .mockReset()
+      .mockImplementation(async (_hostId: string, body: { path?: string }) => {
+        if (body.path === "docs/DESIGN.md") {
+          return {
+            kind: "content",
+            text: "# Docs Design\n- Must use calm contrast.",
+            truncated: false,
+          };
+        }
+        throw new Error("not found");
+      });
+    const found = await discoverProjectDesignDoc(
+      "local",
+      "proj-1",
+      "docs/DESIGN.md",
+    );
+    expect(found?.path).toBe("docs/DESIGN.md");
+    expect(found?.title).toBe("Docs Design");
+    expect(mocks.request).toHaveBeenCalledTimes(1);
+
+    // Manifest-relative preferred path (e.g. "./DESIGN.md" from "design/app.canvas.json") resolves to "design/DESIGN.md".
+    mocks.request
+      .mockReset()
+      .mockImplementation(async (_hostId: string, body: { path?: string }) => {
+        if (body.path === "design/DESIGN.md") {
+          return {
+            kind: "content",
+            text: "# Nested Design\n- Use calm neutrals.",
+            truncated: false,
+          };
+        }
+        throw new Error("not found");
+      });
+    const nested = await discoverProjectDesignDoc(
+      "local",
+      "proj-1",
+      "./DESIGN.md",
+      undefined,
+      "design/app.canvas.json",
+    );
+    expect(nested?.path).toBe("design/DESIGN.md");
+  });
+
+  it("formats structured Agentic Canvas task prompts with spatial annotations, token diffs, and DESIGN.md contract", () => {
+    const prompt = formatCanvasTaskPrompt({
+      canvasTitle: "Onboarding",
+      sourcePath: "design/onboarding.canvas.json",
+      designDocPath: "DESIGN.md",
+      syncDesignDoc: true,
+      annotations: [
+        {
+          id: "ann-1",
+          artboardId: "desktop",
+          artboardTitle: "Desktop",
+          x: 240,
+          y: 120,
+          comment: "Increase button contrast and tighten horizontal padding",
+          element: {
+            tag: "button",
+            designId: "primary-cta",
+            selector: '[data-design-id="primary-cta"]',
+            text: "Start Trial",
+            htmlSnippet:
+              '<button data-design-id="primary-cta">Start Trial</button>',
+            rect: { x: 200, y: 100, width: 140, height: 40 },
+            styles: {
+              fontFamily: "Inter",
+              fontSize: "14px",
+              fontWeight: "600",
+              lineHeight: "20px",
+              color: "#fff",
+              backgroundColor: "#d97757",
+              borderRadius: "8px",
+              padding: "10px 20px",
+              border: "none",
+            },
+          },
+        },
+      ],
+      tokenOverrides: [
+        { name: "--color-accent", original: "#d97757", value: "#e06d44" },
+      ],
+    });
+
+    expect(prompt).toContain("`design/onboarding.canvas.json`（Onboarding）");
+    expect(prompt).toContain("设计规范依据：`DESIGN.md`");
+    expect(prompt).toContain("同步更新该文档");
+    expect(prompt).toContain("`--color-accent`: `#d97757` -> `#e06d44`");
+    expect(prompt).toContain("画板「Desktop」");
+    expect(prompt).toContain('`[data-design-id="primary-cta"]`');
+    expect(prompt).toContain(
+      "Increase button contrast and tighten horizontal padding",
+    );
+  });
+});

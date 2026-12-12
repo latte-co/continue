@@ -1,0 +1,302 @@
+import { expect, test } from "@playwright/test";
+import { MockWorkbenchHost } from "./mockTauri";
+
+test.describe("Agentic Design Canvas E2E", () => {
+  test("renders interactive inline prototype in sandboxed iframe and enforces origin isolation", async ({
+    page,
+  }) => {
+    const host = new MockWorkbenchHost();
+    host.seedSession({
+      id: "sess-proto",
+      project_id: "proj-continue",
+      title: "交互原型验证",
+      status: "completed",
+    });
+    host.appendEvent("sess-proto", {
+      kind: "user",
+      request_id: "req-1",
+      text: "给我一个交互按钮原型",
+    });
+    host.appendEvent("sess-proto", {
+      kind: "text",
+      text: [
+        "这是一个可以直接点击交互的原型：",
+        "",
+        "```html preview",
+        "<!doctype html>",
+        "<html><head><title>Counter Demo</title>",
+        "<style>:root{--accent:#d97757;}body{padding:16px;font-family:sans-serif;}button{background:var(--accent);color:#fff;border:0;padding:8px 14px;border-radius:8px;cursor:pointer;}</style>",
+        "</head><body>",
+        '<button id="inc" data-design-id="counter-btn">Count: 0</button>',
+        '<div id="origin-check"></div>',
+        "<script>",
+        "let n = 0;",
+        'document.getElementById("inc").addEventListener("click", () => {',
+        '  n++; document.getElementById("inc").textContent = "Count: " + n;',
+        "});",
+        'document.getElementById("origin-check").textContent = "origin:" + window.origin + "|tauri:" + String(Boolean(window.__TAURI__));',
+        "</script>",
+        "</body></html>",
+        "```",
+      ].join("\n"),
+    });
+    await host.install(page);
+
+    await page.goto("/");
+    await page.getByText("交互原型验证").first().click();
+
+    const iframe = page.locator("iframe.prototype-iframe").first();
+    await expect(iframe).toBeVisible();
+    await expect(iframe).toHaveAttribute("sandbox", "allow-scripts");
+
+    const frame = page
+      .locator("iframe.prototype-iframe")
+      .first()
+      .contentFrame();
+    const btn = frame.locator("#inc");
+    await expect(btn).toHaveText("Count: 0");
+    await btn.click();
+    await expect(btn).toHaveText("Count: 1");
+
+    // Verify opaque null origin and zero Tauri IPC exposure inside sandbox.
+    await expect(frame.locator("#origin-check")).toHaveText(
+      "origin:null|tauri:false",
+    );
+  });
+
+  test("opens *.canvas.json in right-hand Design Canvas, inspects DOM element, annotates with DESIGN.md contract, and stages task into conversation composer", async ({
+    page,
+  }) => {
+    const host = new MockWorkbenchHost();
+    host.fileContents.set(
+      "DESIGN.md",
+      [
+        "# Continue Design System",
+        "",
+        "## Rules",
+        "- **Quiet chrome**: Keep background neutral and accent intentional.",
+        "- Use `--accent`: `#d97757` for primary actions.",
+      ].join("\n"),
+    );
+    host.fileContents.set(
+      "design/pricing.canvas.json",
+      JSON.stringify({
+        version: 1,
+        title: "Pricing Canvas",
+        designDoc: "DESIGN.md",
+        tokens: { "--accent": "#d97757" },
+        artboards: [
+          {
+            id: "desktop",
+            title: "Desktop",
+            src: "./desktop.html",
+            width: 560,
+            height: 360,
+          },
+          {
+            id: "mobile",
+            title: "Mobile",
+            src: "./mobile.html",
+            width: 340,
+            height: 360,
+          },
+        ],
+      }),
+    );
+    host.fileContents.set(
+      "design/desktop.html",
+      [
+        "<!doctype html><html><head>",
+        "<style>:root{--accent:#d97757;}body{margin:0;padding:32px;background:#161618;color:#fff;}button{background:var(--accent);color:#fff;border:0;padding:12px 24px;border-radius:8px;font-size:15px;}</style>",
+        '</head><body><button data-design-id="upgrade-cta">Upgrade Now</button></body></html>',
+      ].join(""),
+    );
+    host.fileContents.set(
+      "design/mobile.html",
+      '<!doctype html><html><body style="margin:0;padding:24px;background:#161618;color:#fff;"><div data-design-id="mobile-banner">Mobile Plan</div></body></html>',
+    );
+
+    host.seedSession({
+      id: "sess-canvas",
+      project_id: "proj-continue",
+      title: "Agentic 设计画布闭环",
+      status: "completed",
+    });
+    host.appendEvent("sess-canvas", {
+      kind: "user",
+      request_id: "req-canvas-1",
+      text: "生成定价页对比画布",
+    });
+    host.appendEvent("sess-canvas", {
+      kind: "text",
+      text: "已创建多画板设计文件 `design/pricing.canvas.json`，点击可在右侧画布中操作。",
+    });
+    await host.install(page);
+
+    await page.goto("/");
+    await page.getByText("Agentic 设计画布闭环").first().click();
+
+    // Left-click the inline `design/pricing.canvas.json` file chip -> opens Design Canvas tab.
+    await page
+      .getByRole("button", { name: "在设计画布中打开，右键查看更多操作" })
+      .click();
+
+    const iframes = page.locator("iframe.design-artboard-iframe");
+    await expect(iframes).toHaveCount(2);
+
+    // Verify DESIGN.md was auto-discovered and linked.
+    const docChip = page.getByRole("button", { name: "DESIGN.md" });
+    await expect(docChip).toBeVisible();
+    await expect(docChip).toHaveClass(/is-linked/);
+
+    // Wait until the Desktop sandbox iframe has mounted its button.
+    const desktopFrame = page
+      .locator("iframe.design-artboard-iframe")
+      .first()
+      .contentFrame();
+    await expect(
+      desktopFrame.locator('[data-design-id="upgrade-cta"]'),
+    ).toBeVisible();
+
+    // Switch to Annotate mode and click directly over the Upgrade CTA button inside the Desktop artboard.
+    await page.getByRole("radio", { name: /标注/ }).click();
+    const shield = page.locator(
+      '.design-artboard-shield[data-artboard-id="desktop"]',
+    );
+    await expect(shield).toBeVisible();
+    const box = await shield.boundingBox();
+    expect(box).not.toBeNull();
+    // Button sits at logical (32..165, 32..75) inside a 560x360 artboard; click at ~15% x, ~15% y in rendered coordinates.
+    await page.mouse.click(
+      box!.x + box!.width * 0.14,
+      box!.y + box!.height * 0.15,
+    );
+
+    const commentInput = page.getByLabel("设计修改任务描述");
+    await expect(commentInput).toBeVisible();
+    await commentInput.fill("将升级按钮圆角调整为 12px 并增加次级副标题");
+    await page.getByRole("button", { name: "添加标注" }).click();
+
+    // Pin #1 appears on the artboard.
+    await expect(
+      page.getByRole("button", {
+        name: "标注 #1: 将升级按钮圆角调整为 12px 并增加次级副标题",
+      }),
+    ).toBeVisible();
+
+    // Stage the structured design task back into the main conversation composer.
+    await page.getByRole("button", { name: /发送到对话/ }).click();
+
+    const composer = page.getByLabel("任务输入");
+    await expect(composer).toContainText("design/pricing.canvas.json");
+    await expect(composer).toContainText("DESIGN.md");
+    await expect(composer).toContainText('[data-design-id="upgrade-cta"]');
+    await expect(composer).toContainText(
+      "将升级按钮圆角调整为 12px 并增加次级副标题",
+    );
+  });
+
+  test("applies manifest tokens over author :root rules, keeps ColorField focused during edits, and resizes artboards cleanly across iframes", async ({
+    page,
+  }) => {
+    const host = new MockWorkbenchHost();
+    host.fileContents.set(
+      "design/override.canvas.json",
+      JSON.stringify({
+        version: 1,
+        title: "Token Override Demo",
+        tokens: { "--accent": "#10b981" },
+        artboards: [
+          {
+            id: "a",
+            title: "Board A",
+            src: "./a.html",
+            width: 480,
+            height: 320,
+          },
+          {
+            id: "b",
+            title: "Board B",
+            html: "<!doctype html><html><body style='margin:0;padding:16px'>B</body></html>",
+            width: 420,
+            height: 320,
+          },
+        ],
+      }),
+    );
+    host.fileContents.set(
+      "design/a.html",
+      [
+        "<!doctype html><html><head>",
+        "<style>:root{--accent:#d97757;}body{margin:0;padding:24px;}button{background:var(--accent);color:#fff;border:0;padding:10px 18px;}</style>",
+        '</head><body><button id="cta">Go</button></body></html>',
+      ].join(""),
+    );
+    host.seedSession({
+      id: "sess-tokens",
+      project_id: "proj-continue",
+      title: "Token 覆盖与拖拽测试",
+      status: "completed",
+    });
+    host.appendEvent("sess-tokens", {
+      kind: "text",
+      text: "打开 `design/override.canvas.json` 查看效果。",
+    });
+    await host.install(page);
+
+    await page.goto("/");
+    await page.getByText("Token 覆盖与拖拽测试").first().click();
+    await page
+      .getByRole("button", { name: "在设计画布中打开，右键查看更多操作" })
+      .click();
+
+    const frameA = page
+      .locator("iframe.design-artboard-iframe")
+      .first()
+      .contentFrame();
+    const cta = frameA.locator("#cta");
+    await expect(cta).toBeVisible();
+    // Manifest token #10b981 (rgb(16, 185, 129)) must win over author :root #d97757.
+    await expect(cta).toHaveCSS("background-color", "rgb(16, 185, 129)");
+
+    // Open Token Studio and backspace inside ColorField without losing focus or unmounting.
+    await page.getByRole("button", { name: "Design Token 实时调参" }).click();
+    const hexInput = page
+      .locator('.design-token-row input[type="text"]')
+      .first();
+    await hexInput.click();
+    await page.keyboard.press("Backspace");
+    await expect(hexInput).toBeFocused();
+    await hexInput.fill("#3b82f6");
+    await expect(cta).toHaveCSS("background-color", "rgb(59, 130, 246)");
+
+    // Close drawer, then drag the resize handle across the adjacent iframe and release cleanly.
+    await page.getByRole("button", { name: "关闭侧栏" }).click();
+    const handle = page.locator(
+      '.design-artboard-card[data-artboard-id="a"] .design-artboard-resize-handle',
+    );
+    const dimLabel = page.locator(
+      '.design-artboard-card[data-artboard-id="a"] .design-artboard-dim',
+    );
+    await expect(dimLabel).toHaveText("480 × 320");
+    const hBox = await handle.boundingBox();
+    expect(hBox).not.toBeNull();
+    await page.mouse.move(
+      hBox!.x + hBox!.width / 2,
+      hBox!.y + hBox!.height / 2,
+    );
+    await page.mouse.down();
+    await page.mouse.move(
+      hBox!.x + hBox!.width / 2 + 80,
+      hBox!.y + hBox!.height / 2,
+      { steps: 4 },
+    );
+    await page.mouse.up();
+    const resizedText = await dimLabel.textContent();
+    const resizedWidth = Number(resizedText?.split("×")[0]?.trim() ?? "0");
+    expect(resizedWidth).toBeGreaterThan(500);
+    // Moving mouse after mouseup must NOT keep resizing (drag cleanly terminated).
+    await page.mouse.move(hBox!.x + 240, hBox!.y + hBox!.height / 2);
+    await expect(dimLabel).toHaveText(resizedText!);
+  });
+});

@@ -15,6 +15,7 @@ import {
   Eye,
   Folders,
   Globe2,
+  LayoutGrid,
   ListTree,
   RefreshCw,
   WrapText,
@@ -25,6 +26,7 @@ import { ChangesView } from "./ChangesView";
 import { WorkspaceFileTree } from "./WorkspaceFileTree";
 import { useFileTreeWidth } from "./useFileTreeWidth";
 import { useStatusIssues } from "./statusNotices";
+import { isCanvasOpenableFile } from "./prototypeSandbox";
 import {
   Badge,
   EmptyState,
@@ -60,6 +62,7 @@ export function WorkspaceFiles({
   markdownPreviewRequest,
   clearMarkdownPreviewRequest,
   openHtmlPreview,
+  openInDesignCanvas,
 }: {
   hostId: string;
   project: Project;
@@ -76,6 +79,7 @@ export function WorkspaceFiles({
     path: string;
     source: "project" | "local";
   }) => void;
+  openInDesignCanvas?: (path: string) => void;
 }) {
   const [closing, setClosing] = useState(false);
   const active = visible && !closing;
@@ -307,6 +311,20 @@ export function WorkspaceFiles({
           >
             <RefreshCw size={15} />
           </IconButton>
+          {!reference &&
+            openInDesignCanvas &&
+            file &&
+            isCanvasOpenableFile(file) && (
+              <IconButton
+                size="sm"
+                label="在设计画布中打开"
+                title="在设计画布中打开交互预览"
+                disabled={!active}
+                onClick={() => openInDesignCanvas(file)}
+              >
+                <LayoutGrid size={15} />
+              </IconButton>
+            )}
           {isMarkdownFile(file) && (
             <IconButton
               size="sm"
