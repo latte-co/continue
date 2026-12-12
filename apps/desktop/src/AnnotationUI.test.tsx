@@ -1204,3 +1204,210 @@ it("anchors downward multi-line and top-clipped selections below the visible sel
   expect(topPx).toBe(350);
   expect(topPx).toBeGreaterThanOrEqual(52);
 });
+
+it("keeps consecutive-line markers inside the owning message without cascading vertical drift", () => {
+  const lines = [
+    "第一行正文内容测试",
+    "第二行正文内容测试",
+    "第三行正文内容测试",
+    "第四行正文内容测试",
+  ];
+  const sample = lines.join("\n\n");
+  const renderedText = lines.join("\n");
+  const lineHeight = 23.1;
+  const messageTop = 20;
+  const messageHeight = lineHeight * lines.length;
+  const origGetClientRects = Range.prototype.getClientRects;
+  vi.spyOn(Range.prototype, "getClientRects").mockImplementation(function (
+    this: Range,
+  ) {
+    const idx = lines.indexOf(this.toString());
+    if (idx !== -1) {
+      const top = messageTop + idx * lineHeight + 2;
+      return [
+        {
+          left: 16,
+          top,
+          right: 200,
+          bottom: top + 19,
+          width: 184,
+          height: 19,
+          x: 16,
+          y: top,
+          toJSON: () => ({}),
+        },
+      ] as unknown as DOMRectList;
+    }
+    return origGetClientRects.call(this);
+  });
+  const origBox = HTMLElement.prototype.getBoundingClientRect;
+  vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(
+    function (this: HTMLElement) {
+      if (this.classList.contains("conversation-scroll")) {
+        return {
+          left: 0,
+          top: 0,
+          right: 360,
+          bottom: 600,
+          width: 360,
+          height: 600,
+          x: 0,
+          y: 0,
+          toJSON: () => ({}),
+        } as DOMRect;
+      }
+      if (
+        this.classList.contains("annotated-message") ||
+        this.classList.contains("annotation-body")
+      ) {
+        return {
+          left: 16,
+          top: messageTop,
+          right: 344,
+          bottom: messageTop + messageHeight,
+          width: 328,
+          height: messageHeight,
+          x: 16,
+          y: messageTop,
+          toJSON: () => ({}),
+        } as DOMRect;
+      }
+      return origBox.call(this);
+    },
+  );
+  const entries = lines.map((line, i) => {
+    const start = renderedText.indexOf(line);
+    return {
+      id: `line-${i + 1}`,
+      quote: line,
+      comment: `第 ${i + 1} 行批注`,
+      source: { message: 2, start, end: start + line.length },
+    };
+  });
+  const view = render(
+    <div className="conversation-scroll">
+      <AnnotatedMessage
+        text={sample}
+        message={2}
+        entries={entries}
+        enabled
+        onSave={() => null}
+        onRemove={vi.fn()}
+      />
+    </div>,
+  );
+  const markers = Array.from(
+    view.container.querySelectorAll<HTMLElement>("button.annotation-marker"),
+  );
+  expect(markers).toHaveLength(4);
+  const tops = markers.map((m) => parseFloat(m.style.top));
+  // Each marker stays centered on its own 23.1px line with 0px drift and within the message height.
+  expect(tops).toEqual([2, 25, 48, 71]);
+  for (const top of tops) {
+    expect(top + 20).toBeLessThanOrEqual(messageHeight);
+  }
+  fireEvent.click(markers[3]);
+  expect(screen.getByRole("dialog", { name: "注释 4" })).toBeTruthy();
+});
+
+it("resolves tight-line and bottom-line marker collisions by exact missing spacing and keeps them inside the message", () => {
+  const lines = [
+    "第一行紧密测试",
+    "第二行紧密测试",
+    "第三行紧密测试",
+    "第四行紧密测试",
+  ];
+  const sample = lines.join("\n\n");
+  const renderedText = lines.join("\n");
+  const messageTop = 20;
+  const messageHeight = 80;
+  const origGetClientRects = Range.prototype.getClientRects;
+  vi.spyOn(Range.prototype, "getClientRects").mockImplementation(function (
+    this: Range,
+  ) {
+    const idx = lines.indexOf(this.toString());
+    if (idx !== -1) {
+      // Simulate 19px dense lines plus two annotations sharing the bottom line.
+      const top = messageTop + idx * 19;
+      return [
+        {
+          left: 16,
+          top,
+          right: 200,
+          bottom: top + 19,
+          width: 184,
+          height: 19,
+          x: 16,
+          y: top,
+          toJSON: () => ({}),
+        },
+      ] as unknown as DOMRectList;
+    }
+    return origGetClientRects.call(this);
+  });
+  const origBox = HTMLElement.prototype.getBoundingClientRect;
+  vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(
+    function (this: HTMLElement) {
+      if (this.classList.contains("conversation-scroll")) {
+        return {
+          left: 0,
+          top: 0,
+          right: 360,
+          bottom: 600,
+          width: 360,
+          height: 600,
+          x: 0,
+          y: 0,
+          toJSON: () => ({}),
+        } as DOMRect;
+      }
+      if (
+        this.classList.contains("annotated-message") ||
+        this.classList.contains("annotation-body")
+      ) {
+        return {
+          left: 16,
+          top: messageTop,
+          right: 344,
+          bottom: messageTop + messageHeight,
+          width: 328,
+          height: messageHeight,
+          x: 16,
+          y: messageTop,
+          toJSON: () => ({}),
+        } as DOMRect;
+      }
+      return origBox.call(this);
+    },
+  );
+  const entries = lines.map((line, i) => {
+    const start = renderedText.indexOf(line);
+    return {
+      id: `tight-${i + 1}`,
+      quote: line,
+      comment: `紧密 ${i + 1}`,
+      source: { message: 2, start, end: start + line.length },
+    };
+  });
+  const view = render(
+    <div className="conversation-scroll">
+      <AnnotatedMessage
+        text={sample}
+        message={2}
+        entries={entries}
+        enabled
+        onSave={() => null}
+        onRemove={vi.fn()}
+      />
+    </div>,
+  );
+  const markers = Array.from(
+    view.container.querySelectorAll<HTMLElement>("button.annotation-marker"),
+  );
+  expect(markers).toHaveLength(4);
+  const tops = markers.map((m) => parseFloat(m.style.top));
+  for (let i = 1; i < tops.length; i++) {
+    expect(tops[i] - tops[i - 1]).toBeGreaterThanOrEqual(20);
+  }
+  expect(tops[tops.length - 1] + 20).toBeLessThanOrEqual(messageHeight);
+});

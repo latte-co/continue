@@ -1155,7 +1155,95 @@ it("does not let a historical settled side chat on baseline reset block parent r
   const v = f.hook.result;
   // Simulate a reconnect/app-launch baseline reset containing an already-viewed
   // child side chat (durable unread=true, unread_seq=5) whose parent has a newer
-  // main unread turn (unread=true, unread_seq=12).
+  // main unread turn (unread=true, unread_seq=12, last_event_seq=2).
+  await act(async () => {
+    window.dispatchEvent(
+      new CustomEvent(HOST_STREAM_EVENT, {
+        detail: {
+          host_id: "local",
+          server_id: "fixture-srv",
+          event: {
+            kind: "session_states",
+            server_id: "fixture-srv",
+            state_seq: 12,
+            runtime_seq: 3,
+            reset: true,
+            upserts: [
+              {
+                session: {
+                  ...session(),
+                  id: "s",
+                  status: "completed",
+                  unread: true,
+                },
+                updated_at: 12,
+                last_event_seq: 2,
+                unread_seq: 12,
+                background_unread_seq: 0,
+              },
+              {
+                session: {
+                  ...session(),
+                  id: "side-old",
+                  parent_session_id: "s",
+                  status: "completed",
+                  unread: true,
+                },
+                updated_at: 5,
+                last_event_seq: 1,
+                unread_seq: 5,
+                background_unread_seq: 0,
+              },
+            ],
+            patches: [],
+          },
+        },
+      }),
+    );
+    await flushReadRecovery();
+  });
+  await f.emitSessionEvents({ status: "completed", unread: true }, [
+    {
+      seq: 2,
+      at: 2,
+      session_id: "s",
+      event: { kind: "text", text: "New main turn reply" },
+    },
+  ]);
+  await act(async () => {
+    await flushReadRecovery();
+  });
+  expect(v.current.session?.unread).toBe(false);
+  expect(f.serverUnread()).toBe(false);
+});
+
+it("preserves background unread reminder across a parent-only baseline reset until the tasks pane is opened", async () => {
+  const f = await reviewFixture({ status: "completed", unread: false });
+  const v = f.hook.result;
+  const base = mocks.request.getMockImplementation()!;
+  let durableUnread = true;
+  let ackCount = 0;
+  mocks.request.mockImplementation(async (h, r: Request) => {
+    if (r.method === "mark_session_unread" && !r.unread) {
+      ackCount++;
+      durableUnread = false;
+      return {
+        kind: "session",
+        session: {
+          ...session(),
+          id: "s",
+          status: "completed",
+          unread: false,
+        },
+      };
+    }
+    return base(h, r);
+  });
+
+  // Lose focus before a background task completes with no new main transcript
+  // event (`last_event_seq` stays at 1). Server delivers a real parent-only
+  // baseline snapshot (`reset: true`, no side chats) per `store.rs`.
+  focused = false;
   await act(async () => {
     window.dispatchEvent(
       new CustomEvent(HOST_STREAM_EVENT, {
@@ -1181,19 +1269,6 @@ it("does not let a historical settled side chat on baseline reset block parent r
                 unread_seq: 12,
                 background_unread_seq: 0,
               },
-              {
-                session: {
-                  ...session(),
-                  id: "side-old",
-                  parent_session_id: "s",
-                  status: "completed",
-                  unread: true,
-                },
-                updated_at: 5,
-                last_event_seq: 1,
-                unread_seq: 5,
-                background_unread_seq: 0,
-              },
             ],
             patches: [],
           },
@@ -1202,18 +1277,31 @@ it("does not let a historical settled side chat on baseline reset block parent r
     );
     await flushReadRecovery();
   });
+
+  // Regaining window focus on the main conversation alone must NOT clear the
+  // unseen background task reminder.
+  focused = true;
   await act(async () => {
-    v.current.openSession({
-      ...session(),
-      id: "s",
-      status: "completed",
-      unread: true,
-      hostId: "local",
+    window.dispatchEvent(new Event("focus"));
+    await flushReadRecovery();
+  });
+  expect(ackCount).toBe(0);
+  expect(durableUnread).toBe(true);
+  expect(v.current.session?.unread).toBe(true);
+
+  // Opening the tasks (`subagents`) pane consumes the deferred background
+  // reminder and acknowledges read exactly once.
+  await act(async () => {
+    updateWorkspace(v.current.workspaceId, {
+      visible: true,
+      current: "subagents",
+      tabs: [{ id: "subagents", kind: "subagents" }],
     });
     await flushReadRecovery();
   });
+  expect(ackCount).toBe(1);
+  expect(durableUnread).toBe(false);
   expect(v.current.session?.unread).toBe(false);
-  expect(f.serverUnread()).toBe(false);
 });
 
 it("applies confirmed read receipt when unrelated metadata advances state_seq in flight", async () => {

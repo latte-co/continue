@@ -855,6 +855,7 @@ type MarkRect = { left: number; top: number; width: number; height: number };
 const MARKER_HEIGHT = 20;
 const MARKER_WIDTH = 34;
 const MARKER_GUTTER_GAP = 8;
+const MARKER_MIN_GAP = 2;
 
 function collectSegmentClientRects(range: Range, root: HTMLElement): DOMRect[] {
   if (
@@ -1514,29 +1515,59 @@ export const AnnotatedMessage = memo(function AnnotatedMessage({
         0,
       );
       const markerLeft = rightRailLeft ?? fallbackLeft;
-      const occupiedTops: number[] = [];
-      const positionedMarks = rawMarks.map(
-        ({ entry, number, rects, anchorRect, pending }) => {
-          let markerTop = Math.round(
-            anchorRect.top + (anchorRect.height - MARKER_HEIGHT) / 2,
-          );
-          while (
-            occupiedTops.some(
-              (top) => Math.abs(top - markerTop) < MARKER_HEIGHT + 4,
-            )
-          ) {
-            markerTop += MARKER_HEIGHT + 4;
+      const desiredTops = rawMarks.map(({ anchorRect }) =>
+        Math.round(anchorRect.top + (anchorRect.height - MARKER_HEIGHT) / 2),
+      );
+      const order = rawMarks
+        .map((_, index) => index)
+        .sort((a, b) => desiredTops[a] - desiredTops[b] || a - b);
+      const minStep = MARKER_HEIGHT + MARKER_MIN_GAP;
+      const placedTops = new Array<number>(rawMarks.length);
+      for (let pos = 0; pos < order.length; pos++) {
+        const index = order[pos];
+        let top = desiredTops[index];
+        if (pos > 0) {
+          const prevTop = placedTops[order[pos - 1]];
+          if (top < prevTop + minStep) {
+            top = prevTop + minStep;
           }
-          occupiedTops.push(markerTop);
-          return {
-            entry,
-            number,
-            rects,
-            markerLeft,
-            markerTop,
-            pending,
-          };
-        },
+        }
+        placedTops[index] = top;
+      }
+      const containerHeight = container.clientHeight || origin.height;
+      if (order.length > 0 && containerHeight > 0) {
+        const maxTop = Math.max(0, Math.round(containerHeight - MARKER_HEIGHT));
+        const lastIndex = order[order.length - 1];
+        if (placedTops[lastIndex] > maxTop) {
+          const minTop = Math.min(0, desiredTops[order[0]]);
+          const availableSpan = maxTop - minTop;
+          const packStep =
+            availableSpan >= (order.length - 1) * minStep
+              ? minStep
+              : availableSpan >= (order.length - 1) * MARKER_HEIGHT
+                ? MARKER_HEIGHT
+                : null;
+          if (packStep !== null) {
+            placedTops[lastIndex] = maxTop;
+            for (let pos = order.length - 2; pos >= 0; pos--) {
+              const index = order[pos];
+              const nextTop = placedTops[order[pos + 1]];
+              if (placedTops[index] > nextTop - packStep) {
+                placedTops[index] = nextTop - packStep;
+              }
+            }
+          }
+        }
+      }
+      const positionedMarks = rawMarks.map(
+        ({ entry, number, rects, pending }, index) => ({
+          entry,
+          number,
+          rects,
+          markerLeft,
+          markerTop: placedTops[index],
+          pending,
+        }),
       );
       setMarks(positionedMarks);
     };

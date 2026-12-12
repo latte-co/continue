@@ -1172,7 +1172,6 @@ export function useWorkbench() {
           upsert.session,
           {
             fromStateSync: true,
-            fromReset: effectiveFrame.reset,
             itemLastEventSeq: upsert.last_event_seq,
             prevKnownLastEventSeq: prevSelectedKnownLastEventSeq,
             backgroundGenerationAdvanced,
@@ -1233,7 +1232,6 @@ export function useWorkbench() {
           applySessionPatch(prevSelectedBeforeFrame, patch),
           {
             fromStateSync: true,
-            fromReset: effectiveFrame.reset,
             itemLastEventSeq: patch.last_event_seq,
             prevKnownLastEventSeq: prevSelectedKnownLastEventSeq,
             backgroundGenerationAdvanced,
@@ -2356,7 +2354,6 @@ export function useWorkbench() {
       sideChatSettled?: boolean;
       settledSideIds?: readonly string[];
       fromStateSync?: boolean;
-      fromReset?: boolean;
       itemLastEventSeq?: number;
       prevKnownLastEventSeq?: number;
       backgroundGenerationAdvanced?: boolean;
@@ -2478,7 +2475,7 @@ export function useWorkbench() {
       }
       return;
     }
-    if (mainEventAdvancedFromSync || options?.fromReset) {
+    if (mainEventAdvancedFromSync) {
       return;
     }
     const isBackgroundEvents =

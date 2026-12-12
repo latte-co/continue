@@ -169,4 +169,102 @@ test.describe("Continue web-ui standalone browser E2E", () => {
     }
     expect(secondSend.text).toBe("重连后手动发送的新任务");
   });
+
+  test("keeps consecutive-line annotation markers inside the owning message and clickable in a 360px viewport", async ({
+    page,
+  }) => {
+    await page.setViewportSize({ width: 360, height: 720 });
+    const host = new MockWorkbenchHost();
+    host.seedSession({
+      id: "sess-annotations",
+      project_id: "proj-continue",
+      title: "批注定位回归",
+      status: "completed",
+    });
+    host.appendEvent("sess-annotations", {
+      kind: "user",
+      request_id: "req-ann-1",
+      text: "请输出四行正文",
+    });
+    const lines = [
+      "第一行批注测试",
+      "第二行批注测试",
+      "第三行批注测试",
+      "第四行批注测试",
+    ];
+    host.appendEvent("sess-annotations", {
+      kind: "text",
+      text: lines.join("  \n"),
+    });
+    host.appendEvent("sess-annotations", {
+      kind: "user",
+      request_id: "req-ann-2",
+      text: "紧跟在助手回复后的下一条用户消息",
+    });
+    await host.install(page);
+
+    await page.goto("/");
+    const sidebarToggle = page.getByRole("button", { name: "展开侧栏" });
+    if (await sidebarToggle.isVisible()) {
+      await sidebarToggle.click();
+    }
+    await page.getByText("批注定位回归").first().click();
+    const collapseSidebar = page.getByRole("button", { name: "收起侧栏" });
+    if (await collapseSidebar.isVisible()) {
+      await collapseSidebar.click();
+    }
+    await expect(page.getByText(lines[3])).toBeVisible();
+    await expect(
+      page.getByText("紧跟在助手回复后的下一条用户消息"),
+    ).toBeVisible();
+
+    for (let i = 0; i < lines.length; i++) {
+      const target = lines[i]!;
+      await page.evaluate((needle) => {
+        const body = document.querySelector(
+          ".annotated-message .annotation-body",
+        );
+        if (!body) throw new Error("missing annotation-body");
+        const walker = document.createTreeWalker(body, NodeFilter.SHOW_TEXT);
+        for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+          const text = node.textContent ?? "";
+          const offset = text.indexOf(needle);
+          if (offset !== -1) {
+            const range = document.createRange();
+            range.setStart(node, offset);
+            range.setEnd(node, offset + needle.length);
+            const sel = window.getSelection();
+            sel?.removeAllRanges();
+            sel?.addRange(range);
+            body.dispatchEvent(new MouseEvent("mouseup", { bubbles: true }));
+            return;
+          }
+        }
+        throw new Error(`text not found: ${needle}`);
+      }, target);
+      await page.getByRole("menuitem", { name: "添加注释" }).click();
+      const input = page.getByLabel("添加可选评论");
+      await input.fill(`第 ${i + 1} 行评论`);
+      await page.getByRole("button", { name: "提交注释" }).click();
+    }
+
+    const message = page.locator(".annotated-message").first();
+    const messageBox = await message.boundingBox();
+    expect(messageBox).not.toBeNull();
+    const marker4 = page.getByRole("button", { name: "查看注释 4" });
+    await expect(marker4).toBeVisible();
+    const marker4Box = await marker4.boundingBox();
+    expect(marker4Box).not.toBeNull();
+    // Marker 4 must stay within its owning assistant message bounds, never spilling onto the next user message.
+    expect(marker4Box!.y + marker4Box!.height).toBeLessThanOrEqual(
+      messageBox!.y + messageBox!.height + 2,
+    );
+
+    // Click marker 4 at its geometric center (raw pointer coordinates, not forced) and verify dialog 4 opens.
+    await page.mouse.click(
+      marker4Box!.x + marker4Box!.width / 2,
+      marker4Box!.y + marker4Box!.height / 2,
+    );
+    await expect(page.getByRole("dialog", { name: "注释 4" })).toBeVisible();
+  });
 });
