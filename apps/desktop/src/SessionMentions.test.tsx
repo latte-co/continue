@@ -15,6 +15,7 @@ import type { Request } from "./protocol";
 import { UserMessage } from "./UserMessage";
 import type { ComposerReference } from "./pasteAttachments";
 import { referenceMessage, referencePrompt } from "./referenceMessage";
+import styleCss from "./style.css?inline";
 import type { Workbench } from "./useWorkbench";
 
 const mocks = vi.hoisted(() => ({
@@ -535,4 +536,22 @@ it("stages multiple cross-host session snapshots in bounded batches without bloc
     await capturedStage!("local", refs);
   });
   expect(stagedBatches).toEqual([2, 2, 1]);
+});
+
+it("reserves fixed inline remove-button width at rest so hovering a line-end reference never oscillates", () => {
+  const restRule = styleCss.match(
+    /\.composer-inline-reference\s*>\s*button\[data-remove-reference\]\s*\{([^}]*)\}/,
+  );
+  expect(restRule?.[1]).toContain("width: 16px;");
+  expect(restRule?.[1]).toContain("margin-left: 1px;");
+  expect(restRule?.[1]).toContain("opacity: 0;");
+  expect(restRule?.[1]).not.toMatch(/width:\s*0\b/);
+  expect(restRule?.[1]).not.toMatch(/transition:[^;]*\bwidth\b/);
+
+  const revealRule = styleCss.match(
+    /\.composer-inline-reference:hover\s*>\s*button\[data-remove-reference\],\s*\.composer-inline-reference:focus-within\s*>\s*button\[data-remove-reference\],\s*\.composer-inline-reference\.is-selected\s*>\s*button\[data-remove-reference\]\s*\{([^}]*)\}/,
+  );
+  expect(revealRule?.[1]).toContain("opacity: 0.85;");
+  expect(revealRule?.[1]).not.toMatch(/\bwidth\s*:/);
+  expect(revealRule?.[1]).not.toMatch(/\bmargin-left\s*:/);
 });

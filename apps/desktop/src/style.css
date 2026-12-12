@@ -2849,9 +2849,9 @@ button.recent-notice {
 .composer-inline-reference > button[data-remove-reference] {
   border: 0;
   border-radius: var(--radius-sm);
-  width: 0;
+  width: 16px;
   padding: 0;
-  margin-left: 0;
+  margin-left: 1px;
   overflow: hidden;
   opacity: 0;
   background: transparent;
@@ -2859,21 +2859,17 @@ button.recent-notice {
   font-size: 14px;
   line-height: 1;
   transition:
-    width var(--duration-fast) ease,
     opacity var(--duration-fast) ease,
-    margin-left var(--duration-fast) ease;
+    background-color var(--duration-fast) ease,
+    color var(--duration-fast) ease;
 }
 .composer-inline-reference:hover > button[data-remove-reference],
 .composer-inline-reference:focus-within > button[data-remove-reference],
 .composer-inline-reference.is-selected > button[data-remove-reference] {
-  width: 16px;
-  margin-left: 1px;
   opacity: 0.85;
 }
 @media (hover: none) {
   .composer-inline-reference > button[data-remove-reference] {
-    width: 16px;
-    margin-left: 1px;
     opacity: 0.85;
   }
 }

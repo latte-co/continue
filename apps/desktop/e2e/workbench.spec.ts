@@ -409,4 +409,83 @@ test.describe("Continue web-ui standalone browser E2E", () => {
       await expect(page.getByRole("dialog", { name: "注释 8" })).toBeVisible();
     });
   }
+
+  test("keeps a line-end inline @ reference geometrically stable on hover and lets the remove button be clicked cleanly", async ({
+    page,
+  }) => {
+    await page.setViewportSize({ width: 960, height: 720 });
+    const host = new MockWorkbenchHost();
+    await host.install(page);
+
+    await page.goto("/");
+    const composer = page.getByLabel("任务输入");
+    await composer.click();
+    await page.keyboard.type("@");
+
+    const picker = page.getByRole("listbox", { name: "项目引用" });
+    await expect(picker).toBeVisible();
+    await picker.getByText("README.md").click();
+
+    const chip = composer.locator(".composer-inline-reference").first();
+    await expect(chip).toBeVisible();
+
+    // Move caret before the chip and insert filler text until the chip sits within
+    // 14px of wrapping off line 1 (where a 17px hover expansion would oscillate).
+    await page.keyboard.press("Home");
+    const initialY = (await chip.boundingBox())!.y;
+    const composerBox = (await composer.boundingBox())!;
+    for (let step = 0; step < 120; step++) {
+      const box = (await chip.boundingBox())!;
+      const remaining = composerBox.x + composerBox.width - (box.x + box.width);
+      if (box.y > initialY + 4) {
+        await page.keyboard.press("Backspace");
+        break;
+      }
+      if (remaining <= 14) break;
+      await page.keyboard.type("a");
+    }
+
+    const beforeHover = (await chip.boundingBox())!;
+    expect(beforeHover.y).toBeLessThanOrEqual(initialY + 4);
+
+    await page.mouse.move(
+      beforeHover.x + beforeHover.width / 2,
+      beforeHover.y + beforeHover.height / 2,
+    );
+
+    const stability = await page.evaluate(async () => {
+      const el = document.querySelector<HTMLElement>(
+        ".composer-inline-reference",
+      );
+      if (!el) throw new Error("missing inline reference");
+      const first = el.getBoundingClientRect();
+      let jumps = 0;
+      let maxWidthDelta = 0;
+      let prevX = first.x;
+      let prevY = first.y;
+      for (let i = 0; i < 30; i++) {
+        await new Promise<void>((resolve) =>
+          requestAnimationFrame(() => resolve()),
+        );
+        const rect = el.getBoundingClientRect();
+        if (Math.abs(rect.x - prevX) > 0.5 || Math.abs(rect.y - prevY) > 0.5) {
+          jumps += 1;
+          prevX = rect.x;
+          prevY = rect.y;
+        }
+        maxWidthDelta = Math.max(
+          maxWidthDelta,
+          Math.abs(rect.width - first.width),
+        );
+      }
+      return { jumps, maxWidthDelta };
+    });
+
+    expect(stability.jumps).toBe(0);
+    expect(stability.maxWidthDelta).toBeLessThanOrEqual(0.5);
+
+    const removeBtn = chip.locator("button[data-remove-reference]");
+    await removeBtn.click();
+    await expect(composer.locator(".composer-inline-reference")).toHaveCount(0);
+  });
 });
