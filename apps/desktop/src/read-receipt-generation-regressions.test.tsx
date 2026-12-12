@@ -1149,3 +1149,207 @@ it("does not clear unread when clicking an uncached session again before initial
   expect(sentReceipts).toEqual([3]);
   expect(serverUnread).toBe(false);
 });
+
+it("does not let a historical settled side chat on baseline reset block parent read receipts", async () => {
+  const f = await reviewFixture({ status: "completed", unread: false });
+  const v = f.hook.result;
+  // Simulate a reconnect/app-launch baseline reset containing an already-viewed
+  // child side chat (durable unread=true, unread_seq=5) whose parent has a newer
+  // main unread turn (unread=true, unread_seq=12).
+  await act(async () => {
+    window.dispatchEvent(
+      new CustomEvent(HOST_STREAM_EVENT, {
+        detail: {
+          host_id: "local",
+          server_id: "fixture-srv",
+          event: {
+            kind: "session_states",
+            server_id: "fixture-srv",
+            state_seq: 12,
+            runtime_seq: 3,
+            reset: true,
+            upserts: [
+              {
+                session: {
+                  ...session(),
+                  id: "s",
+                  status: "completed",
+                  unread: true,
+                },
+                updated_at: 12,
+                last_event_seq: 1,
+                unread_seq: 12,
+                background_unread_seq: 0,
+              },
+              {
+                session: {
+                  ...session(),
+                  id: "side-old",
+                  parent_session_id: "s",
+                  status: "completed",
+                  unread: true,
+                },
+                updated_at: 5,
+                last_event_seq: 1,
+                unread_seq: 5,
+                background_unread_seq: 0,
+              },
+            ],
+            patches: [],
+          },
+        },
+      }),
+    );
+    await flushReadRecovery();
+  });
+  await act(async () => {
+    v.current.openSession({
+      ...session(),
+      id: "s",
+      status: "completed",
+      unread: true,
+      hostId: "local",
+    });
+    await flushReadRecovery();
+  });
+  expect(v.current.session?.unread).toBe(false);
+  expect(f.serverUnread()).toBe(false);
+});
+
+it("applies confirmed read receipt when unrelated metadata advances state_seq in flight", async () => {
+  const f = await reviewFixture({ status: "running", unread: false });
+  const v = f.hook.result;
+  const base = mocks.request.getMockImplementation()!;
+  let releaseRead!: () => void;
+  const waitRead = new Promise<void>((resolve) => {
+    releaseRead = resolve;
+  });
+  let serverUnread = true;
+  let readIntercepted = false;
+  mocks.request.mockImplementation(async (h, r: Request) => {
+    if (r.method === "mark_session_unread" && !r.unread && !readIntercepted) {
+      readIntercepted = true;
+      await waitRead;
+      serverUnread = false;
+      return {
+        kind: "session",
+        session: {
+          ...v.current.session!,
+          status: "completed",
+          unread: false,
+        },
+      };
+    }
+    return base(h, r);
+  });
+
+  await act(async () => {
+    await f.emitSessionEvents({ status: "completed", unread: true }, [
+      {
+        seq: 2,
+        at: 2,
+        session_id: "s",
+        event: { kind: "state", status: "completed", message: null },
+      },
+    ]);
+  });
+  expect(readIntercepted).toBe(true);
+  // While the read receipt is in flight, an async title update bumps state_seq
+  // without advancing unread_seq, background_unread_seq, or last_event_seq.
+  await act(async () => {
+    window.dispatchEvent(
+      new CustomEvent(HOST_STREAM_EVENT, {
+        detail: {
+          host_id: "local",
+          server_id: "fixture-srv",
+          event: {
+            kind: "session_states",
+            server_id: "fixture-srv",
+            state_seq: 9,
+            runtime_seq: 2,
+            reset: false,
+            upserts: [
+              {
+                session: {
+                  ...session(),
+                  id: "s",
+                  title: "Generated Title",
+                  status: "completed",
+                  unread: true,
+                },
+                updated_at: 9,
+                last_event_seq: 2,
+                unread_seq: 1,
+                background_unread_seq: 0,
+              },
+            ],
+            patches: [],
+          },
+        },
+      }),
+    );
+  });
+
+  await act(async () => {
+    releaseRead();
+    await flushReadRecovery();
+  });
+
+  expect(serverUnread).toBe(false);
+  expect(v.current.session?.title).toBe("Generated Title");
+  expect(v.current.session?.unread).toBe(false);
+});
+
+it("acknowledges main unread on window focus even when a child side chat is still running", async () => {
+  const f = await reviewFixture({ status: "running", unread: false });
+  const v = f.hook.result;
+  focused = false;
+  await f.push(
+    { status: "completed", unread: true, side_chat_status: "running" },
+    [
+      {
+        seq: 2,
+        at: 2,
+        session_id: "s",
+        event: { kind: "state", status: "completed", message: null },
+      },
+    ],
+  );
+  expect(f.serverUnread()).toBe(true);
+  expect(v.current.session?.unread).toBe(true);
+
+  focused = true;
+  await act(async () => {
+    window.dispatchEvent(new Event("focus"));
+    await flushReadRecovery();
+  });
+
+  expect(f.serverUnread()).toBe(false);
+  expect(v.current.session?.unread).toBe(false);
+});
+
+it("acknowledges a settled unread conversation when closing a modal reveals main", async () => {
+  const f = await reviewFixture({ status: "running", unread: false });
+  const v = f.hook.result;
+  await act(async () => {
+    v.current.setModal("settings");
+  });
+  await f.push({ status: "completed", unread: true }, [
+    {
+      seq: 2,
+      at: 2,
+      session_id: "s",
+      event: { kind: "state", status: "completed", message: null },
+    },
+  ]);
+  expect(f.serverUnread()).toBe(true);
+  expect(v.current.session?.unread).toBe(true);
+
+  await act(async () => {
+    v.current.setModal(null);
+    await flushReadRecovery();
+  });
+
+  expect(f.serverUnread()).toBe(false);
+  expect(v.current.session?.unread).toBe(false);
+});
