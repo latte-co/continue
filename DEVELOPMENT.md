@@ -880,6 +880,14 @@ stale responses by connection identity and daemon ID. No Send is retried.
 
 Draft acknowledgement uses content versions in the in-memory DraftStore. Duplicate input updates and empty-reference scope initialization retain the submitted version; actual text, preset, reference or host/project/Agent scope edits advance it. A successful acknowledgement clears only its version, including after first-send session adoption. Failures and unknown transport outcomes retain the draft without replay. Deleting and retyping the same text is a new edit and survives an older acknowledgement.
 
+Ordinary desktop `SendQueued` requests wait for an actor receipt within the negotiated
+server control budget measured from frame receipt. A timeout can still precede
+durable admission. The desktop tracks up to 256 outstanding request IDs in memory
+and reconciles them against `User` events, native queue handoffs, and pending queue
+entries for the same host, project, session and server. Evidence may arrive before
+or after the RPC fails. A match retires the retry ID and clears only the submitted
+draft version. Unconfirmed input remains available for manual recovery.
+
 While acknowledgement is pending, only the unchanged submitted version is hidden
 from the composer's text, reference chips and Skill preset. Its canonical contents
 remain in DraftStore; failure or disconnection reveals them again. A different
@@ -1494,9 +1502,10 @@ native resolver discovers metadata without submitting a prompt or creating a
 native thread. Shared validation rules and other call sites are unchanged; the
 error text alone never establishes non-admission,
 and an older same-ID continuation or durable identity still preserves generic /
-unknown errors. The desktop returns false and retains the pending request identity
-and draft on failure; typed rejection retires only its captured prediction token.
-An explicit retry with identical text and launch parameters reuses the request ID.
+unknown errors. Without matching admission evidence the desktop returns false
+and retains the pending request identity and draft. Typed rejection retires only
+its captured prediction token. An explicit retry with identical text and launch
+parameters reuses the request ID until admission is confirmed.
 Selecting a different valid model creates a new ID on the next explicit Send;
 Accepted plus matching User/completed evidence permits that turn's later prediction
 only when no earlier unknown Send remains unresolved. No failure auto-replays input.

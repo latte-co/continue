@@ -186,7 +186,15 @@ describe("Conversation TurnErrorRow integration", () => {
     fireEvent.click(continueBtn);
 
     await waitFor(() => {
-      expect(send).toHaveBeenCalledWith("继续", null, null, null);
+      expect(send).toHaveBeenCalledWith(
+        "继续",
+        null,
+        null,
+        null,
+        undefined,
+        undefined,
+        undefined,
+      );
     });
     // Unsent Composer draft is preserved intact!
     expect(drafts.get(JSON.stringify(["local", "s-err"])).text).toBe(
@@ -277,7 +285,15 @@ describe("Conversation TurnErrorRow integration", () => {
 
     fireEvent.click(await screen.findByRole("button", { name: "重试" }));
     await waitFor(() => {
-      expect(send).toHaveBeenCalledWith("导出评测汇总", null, null, null);
+      expect(send).toHaveBeenCalledWith(
+        "导出评测汇总",
+        null,
+        null,
+        null,
+        undefined,
+        undefined,
+        undefined,
+      );
     });
 
     view.rerender(
@@ -385,7 +401,15 @@ describe("Conversation TurnErrorRow integration", () => {
     expect(sendBtn.disabled).toBe(false);
     fireEvent.click(sendBtn);
     await waitFor(() => {
-      expect(send).toHaveBeenCalledWith("直接继续对话", null, null, null);
+      expect(send).toHaveBeenCalledWith(
+        "直接继续对话",
+        null,
+        null,
+        null,
+        undefined,
+        undefined,
+        expect.any(Function),
+      );
     });
   });
 });

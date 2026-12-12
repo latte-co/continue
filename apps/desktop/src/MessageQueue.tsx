@@ -107,6 +107,7 @@ function sameRevisionStillQueued(
 }
 
 export function MessageQueue({
+  confirmQueuedSend,
   hostId,
   sessionId,
   connected,
@@ -120,6 +121,7 @@ export function MessageQueue({
   latestEventSeq,
   captureQueuedPredictionRetirement,
 }: {
+  confirmQueuedSend?: (requestId: string) => void;
   hostId: string;
   sessionId?: string;
   connected: boolean;
@@ -233,8 +235,9 @@ export function MessageQueue({
     });
     if (response.kind !== "message_queue")
       throw new Error("此 Server 不支持消息排队，请更新 Server");
+    for (const entry of response.entries) confirmQueuedSend?.(entry.request_id);
     return response;
-  }, [hostId, sessionId]);
+  }, [hostId, sessionId, confirmQueuedSend]);
   const [queueHasWork, setQueueHasWork] = useState(false);
   const pollInterval =
     running || queueHasWork || !!feedback || !!recover ? LIVE_POLL_MS : 5000;

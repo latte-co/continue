@@ -571,6 +571,28 @@ it.each([true, false])(
     expect(input().value).toBe("");
   },
 );
+it.each([false, true])(
+  "uses the submitted version for a late first-send receipt after adoption (retyped=%s)",
+  async (retyped) => {
+    const p = props();
+    p.send.mockResolvedValue(false);
+    const view = render(<Conversation {...p} />);
+    fireEvent.change(input(), { target: { value: "first send" } });
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "发送任务" }));
+    });
+    view.rerender(<Conversation {...p} session={session("created")} />);
+    expect(input().value).toBe("first send");
+    if (retyped) {
+      fireEvent.change(input(), { target: { value: "" } });
+      fireEvent.change(input(), { target: { value: "first send" } });
+    }
+    const onLateAdmission = p.send.mock.calls[0][6];
+    act(() => onLateAdmission("created"));
+    expect(input().value).toBe(retyped ? "first send" : "");
+    expect(p.drafts.get("new-task").text).toBe("");
+  },
+);
 it("a late accepted send cannot clear a new draft written after navigation", async () => {
   const p = props();
   let finish!: (value: boolean) => void;
@@ -1785,7 +1807,15 @@ it("keeps a pending send disabled when polling reports running, then sends the n
     fireEvent.click(screen.getByRole("button", { name: "发送任务" })),
   );
   expect(p.send).toHaveBeenCalledTimes(2);
-  expect(p.send).toHaveBeenLastCalledWith("second", null, null, null);
+  expect(p.send).toHaveBeenLastCalledWith(
+    "second",
+    null,
+    null,
+    null,
+    undefined,
+    undefined,
+    expect.any(Function),
+  );
   expect(input().value).toBe("");
 });
 it("renders a question directly, submits once for its session and preserves panel navigation without a child summary card", async () => {
@@ -1879,7 +1909,15 @@ it("can queue a follow-up while the current turn runs with a single composer act
   expect(screen.queryByRole("button", { name: "停止任务" })).toBeNull();
   fireEvent.click(await screen.findByRole("button", { name: "加入队列" }));
   await waitFor(() =>
-    expect(p.send).toHaveBeenCalledWith("Next task", null, null, null),
+    expect(p.send).toHaveBeenCalledWith(
+      "Next task",
+      null,
+      null,
+      null,
+      undefined,
+      undefined,
+      expect.any(Function),
+    ),
   );
   expect(p.cancel).not.toHaveBeenCalled();
   // Clearing the draft turns the single action back into stop.
@@ -2132,6 +2170,9 @@ it("takes a queued message into the composer, retains existing draft, annotation
     null,
     null,
     null,
+    undefined,
+    undefined,
+    expect.any(Function),
   );
 });
 
@@ -2227,6 +2268,9 @@ it("retains draft and restored references when taking a queued message with an a
     null,
     null,
     null,
+    undefined,
+    undefined,
+    expect.any(Function),
   );
 });
 
@@ -3001,6 +3045,9 @@ it("displays, removes, guards slash commands, and submits side-chat quotes added
       null,
       null,
       null,
+      undefined,
+      undefined,
+      expect.any(Function),
     ),
   );
   await waitFor(() => expect(p.drafts.get(draftKey).quotes).toBeUndefined());
@@ -3247,6 +3294,9 @@ it("preserves Side Chat quote provenance when taking a genuinely forwarded queue
     null,
     null,
     null,
+    undefined,
+    undefined,
+    expect.any(Function),
   );
 });
 

@@ -417,6 +417,72 @@ const handoffEvent = (source: string, seq: number): Event => ({
   session_id: "s",
   event: { kind: "queued_message_sent", request_id: source, text: source },
 });
+it.each(["early", "late", "handoff"])(
+  "reconciles an ambiguous send exactly once with its %s receipt",
+  async (arrival) => {
+    const frame = predictionFixture();
+    const { result } = await openPredictionFixture();
+    const base = mocks.request.getMockImplementation()!;
+    const ids: string[] = [];
+    const onLateAdmission = vi.fn();
+    let timeout!: () => void;
+    mocks.request.mockImplementation(async (host, r) => {
+      if (r.method !== "send_queued") return base(host, r);
+      ids.push(r.request_id);
+      if (ids.length > 1) return { kind: "accepted", duplicate: false };
+      return new Promise((_, reject) => {
+        timeout = () =>
+          reject(new ServerRequestError("admission_unknown", "unknown"));
+      });
+    });
+    let sent!: Promise<boolean>;
+    act(() => {
+      sent = result.current.send(
+        "same",
+        null,
+        null,
+        null,
+        undefined,
+        undefined,
+        onLateAdmission,
+      );
+    });
+    if (arrival !== "early") {
+      await act(async () => {
+        timeout();
+        expect(await sent).toBe(false);
+      });
+      expect(result.current.error).toContain("unknown");
+    }
+    status = "running";
+    frame.events = [
+      userEvent("same", 20),
+      { ...userEvent(ids[0], 21), session_id: "other" },
+    ];
+    await act(async () => vi.advanceTimersByTimeAsync(650));
+    expect(onLateAdmission).not.toHaveBeenCalled();
+    frame.events = [
+      arrival === "handoff" ? handoffEvent(ids[0], 30) : userEvent(ids[0], 30),
+    ];
+    await act(async () => vi.advanceTimersByTimeAsync(1300));
+    if (arrival === "early") {
+      await act(async () => {
+        timeout();
+        expect(await sent).toBe(true);
+      });
+      expect(onLateAdmission).not.toHaveBeenCalled();
+    } else {
+      expect(onLateAdmission).toHaveBeenCalledExactlyOnceWith("s");
+    }
+    expect(result.current.error).toBe("");
+    expect(ids).toHaveLength(1);
+    await act(async () => {
+      await result.current.send("same", null, null, null);
+    });
+    expect(ids[1]).toBeDefined();
+    expect(ids[1]).not.toBe(ids[0]);
+  },
+);
 it.each(["live", "staggered", "early", "reconnect"])(
   "recovers three unknown C/D/E sends after exact matching facts via %s",
   async (arrival) => {

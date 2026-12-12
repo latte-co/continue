@@ -2,6 +2,59 @@ import { expect, test } from "@playwright/test";
 import { MockWorkbenchHost } from "./mockTauri";
 
 test.describe("Continue web-ui message queue and narrow-viewport composer stacking", () => {
+  for (const receipt of ["user event", "queue entry"]) {
+    test(`clears a timed-out send on its ${receipt} without replaying it`, async ({
+      page,
+    }) => {
+      const host = new MockWorkbenchHost();
+      const session = host.seedSession({
+        id: "delayed",
+        project_id: "proj-continue",
+        title: "Delayed receipt",
+        status: receipt === "queue entry" ? "running" : "completed",
+      });
+      host.delayAdmission = true;
+      await host.install(page);
+      await page.goto("/");
+      await page.getByText(session.title).first().click();
+      const composer = page.getByLabel("任务输入");
+      const text = "更新后解决冲突";
+      await composer.fill(text);
+      await page.getByRole("button", { name: /加入队列|发送任务/ }).click();
+      const sends = () =>
+        host.recordedRequests.filter(
+          ({ request }) => request.method === "send_queued",
+        );
+      await expect.poll(() => sends().length).toBe(1);
+      await expect(composer).toBeEnabled();
+      await expect(composer).toHaveValue(text);
+      const { request } = sends()[0];
+      if (request.method !== "send_queued") throw new Error("Missing request");
+      if (receipt === "queue entry") {
+        host.queuesBySession.set(session.id, {
+          entries: [{ ...request, revision: 1, created_at: Date.now() / 1000 }],
+          paused: false,
+          reason: null,
+        });
+        await expect(
+          page.getByLabel("待发送消息").getByText(text),
+        ).toBeVisible();
+      } else {
+        session.status = "running";
+        host.appendEvent(session.id, {
+          kind: "user",
+          request_id: request.request_id,
+          text,
+        });
+        await expect(
+          page.locator(".user-message").getByText(text),
+        ).toBeVisible();
+      }
+      await expect(composer).toHaveValue("");
+      expect(sends()).toHaveLength(1);
+    });
+  }
+
   test("queues follow-up prompts while running and cancels queued items without replaying", async ({
     page,
   }) => {
