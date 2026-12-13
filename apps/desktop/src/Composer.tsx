@@ -26,6 +26,7 @@ import {
   X,
 } from "lucide-react";
 import { chooseReferencePath, message, request } from "./api";
+import type { Draft } from "./drafts";
 import { useModelConfigVersion } from "./modelConfigVersion";
 import type {
   AgentSlashCommand,
@@ -148,6 +149,7 @@ interface Props {
   quotes?: string[];
   annotations?: Annotation[];
   referenceState?: { scope: string; entries: ComposerReference[] };
+  readDraft?: () => Draft;
   onReferencesChange?: (value: {
     scope: string;
     entries: ComposerReference[];
@@ -394,8 +396,15 @@ export function Composer(props: Props) {
   const [pasteProgress, setPasteProgress] = useState("");
   const pasteOperation = useRef(0);
   const pasteBusy = useRef(false);
-  const latestValue = useRef(value);
-  latestValue.current = value;
+  const latestDraft = useRef({ text: value, references });
+  latestDraft.current = { text: value, references };
+  function readDraft() {
+    return props.readDraft?.() ?? latestDraft.current;
+  }
+  function draftChanged() {
+    const current = readDraft();
+    return current.text !== value || current.references !== references;
+  }
   useEffect(() => {
     pasteOperation.current++;
     pasteBusy.current = false;
@@ -821,7 +830,14 @@ export function Composer(props: Props) {
       if (!valid()) return;
       if (response.kind !== "file_reference")
         throw new Error("无法解析引用，请更新项目所在主机的 Server");
-      attach(response.entry);
+      if (draftChanged()) {
+        // The old trigger and selection no longer belong to this draft.
+        appendReferences([response.entry]);
+        close();
+        setNotice("");
+      } else {
+        attach(response.entry);
+      }
     } catch (cause) {
       if (valid()) setExternalError(message(cause));
     } finally {
@@ -1022,21 +1038,40 @@ export function Composer(props: Props) {
             longText ? "text" : undefined,
           );
       if (!valid()) return;
-      added.push(
+      added.push(entry);
+    }
+    return appendReferences(added, insertionOffset);
+  }
+  function appendReferences(added: ComposerReference[], offset?: number) {
+    const current = readDraft();
+    const entries = resolveComposerReferences(
+      current.references,
+      hostId,
+      projectId,
+      agent,
+      projectPath,
+    );
+    const insertionOffset =
+      current.text === value && offset !== undefined
+        ? offset
+        : current.text.length;
+    const pathsSeen = new Set(entries.map((entry) => entry.path));
+    const unique = added
+      .filter((entry) => {
+        if (pathsSeen.has(entry.path)) return false;
+        pathsSeen.add(entry.path);
+        return true;
+      })
+      .map((entry) =>
         entry.attachmentKind
           ? entry
           : { ...entry, inlineOffset: insertionOffset },
       );
-    }
-    const pathsSeen = new Set(attached.map((entry) => entry.path));
-    const unique = added.filter((entry) => {
-      if (pathsSeen.has(entry.path)) return false;
-      pathsSeen.add(entry.path);
-      return true;
-    });
+    if (entries.length + unique.length > 20)
+      throw new Error("最多添加 20 个附件或引用");
     const lastInline = unique.filter((entry) => !entry.attachmentKind).at(-1);
     if (lastInline) restoreCaret(insertionOffset, lastInline.path);
-    setReferences({ scope, entries: [...attached, ...unique] });
+    setReferences({ scope, entries: [...entries, ...unique] });
     return !!lastInline;
   }
   async function addFiles(files: File[], retrying = false) {
@@ -1163,8 +1198,7 @@ export function Composer(props: Props) {
         !paths.length && !files.length && isLongPaste(effectiveText);
       if (!paths.length && !files.length && !longText) {
         if (!effectiveText) throw new Error("剪贴板中没有可粘贴的文本或文件");
-        if (latestValue.current !== value)
-          throw new Error("输入内容已变化，请重新粘贴");
+        if (draftChanged()) throw new Error("输入内容已变化，请重新粘贴");
         restoresCaret = replaceTrigger(
           effectiveText.replace(/\r\n?/g, "\n"),
           undefined,
@@ -1442,6 +1476,7 @@ export function Composer(props: Props) {
       if (sessionMentions && attached.some((entry) => !!entry.sessionRef)) {
         await sessionMentions.stageSessionSnapshots(hostId, attached);
       }
+      if (!root.current || currentContext.current !== commandContext) return;
       if (await onSubmit(prompt)) {
         if (!props.referenceState && currentScope.current === owner)
           setReferences({ scope: owner, entries: [] });
@@ -1468,7 +1503,7 @@ export function Composer(props: Props) {
         if (
           (await props.onOpenSideChat(value.trim().replace(/^\/\S+\s*/, ""))) &&
           currentContext.current === owner &&
-          latestValue.current === value
+          readDraft().text === value
         ) {
           onChange("");
           setNotice("");
@@ -1576,7 +1611,7 @@ export function Composer(props: Props) {
         !event.ctrlKey &&
         !event.metaKey &&
         !event.altKey &&
-        latestValue.current === "" &&
+        readDraft().text === "" &&
         input.current?.value === ""
       ) {
         event.preventDefault();

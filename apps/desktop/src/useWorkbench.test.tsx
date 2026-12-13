@@ -417,6 +417,72 @@ const handoffEvent = (source: string, seq: number): Event => ({
   session_id: "s",
   event: { kind: "queued_message_sent", request_id: source, text: source },
 });
+it.each(["early", "late", "handoff"])(
+  "reconciles an ambiguous send exactly once with its %s receipt",
+  async (arrival) => {
+    const frame = predictionFixture();
+    const { result } = await openPredictionFixture();
+    const base = mocks.request.getMockImplementation()!;
+    const ids: string[] = [];
+    const onLateAdmission = vi.fn();
+    let timeout!: () => void;
+    mocks.request.mockImplementation(async (host, r) => {
+      if (r.method !== "send_queued") return base(host, r);
+      ids.push(r.request_id);
+      if (ids.length > 1) return { kind: "accepted", duplicate: false };
+      return new Promise((_, reject) => {
+        timeout = () =>
+          reject(new ServerRequestError("admission_unknown", "unknown"));
+      });
+    });
+    let sent!: Promise<boolean>;
+    act(() => {
+      sent = result.current.send(
+        "same",
+        null,
+        null,
+        null,
+        undefined,
+        undefined,
+        { onLateAdmission },
+      );
+    });
+    if (arrival !== "early") {
+      await act(async () => {
+        timeout();
+        expect(await sent).toBe(false);
+      });
+      expect(result.current.error).toContain("unknown");
+    }
+    status = "running";
+    frame.events = [
+      userEvent("same", 20),
+      { ...userEvent(ids[0], 21), session_id: "other" },
+    ];
+    await act(async () => vi.advanceTimersByTimeAsync(650));
+    expect(onLateAdmission).not.toHaveBeenCalled();
+    frame.events = [
+      arrival === "handoff" ? handoffEvent(ids[0], 30) : userEvent(ids[0], 30),
+    ];
+    await act(async () => vi.advanceTimersByTimeAsync(1300));
+    if (arrival === "early") {
+      await act(async () => {
+        timeout();
+        expect(await sent).toBe(true);
+      });
+      expect(onLateAdmission).not.toHaveBeenCalled();
+    } else {
+      expect(onLateAdmission).toHaveBeenCalledExactlyOnceWith("s");
+    }
+    expect(result.current.error).toBe("");
+    expect(ids).toHaveLength(1);
+    await act(async () => {
+      await result.current.send("same", null, null, null);
+    });
+    expect(ids[1]).toBeDefined();
+    expect(ids[1]).not.toBe(ids[0]);
+  },
+);
 it.each(["live", "staggered", "early", "reconnect"])(
   "recovers three unknown C/D/E sends after exact matching facts via %s",
   async (arrival) => {
@@ -2310,6 +2376,61 @@ it("does not reuse a failed replacement and restores the connection indicator wi
     mocks.request.mock.calls.some(([, r]) => r.method === "send_queued"),
   ).toBe(false);
 });
+it.each(["successful", "ambiguous"])(
+  "isolates retry IDs and errors across a %s send in another session",
+  async (other) => {
+    const base = mocks.request.getMockImplementation()!;
+    const requests: Extract<Request, { method: "send_queued" }>[] = [];
+    mocks.request.mockImplementation(async (host, r: Request) => {
+      if (r.method === "sessions")
+        return {
+          kind: "sessions",
+          sessions: [session(), { ...session(), id: "b" }],
+        };
+      if (r.method === "poll")
+        return {
+          ...(await base(host, r)),
+          session: { ...session(), id: r.session_id },
+        };
+      if (r.method !== "send_queued") return base(host, r);
+      requests.push(r);
+      if (
+        requests.length === 1 ||
+        (other === "ambiguous" && requests.length === 2)
+      )
+        throw new ServerRequestError("admission_unknown", "unknown");
+      return { kind: "accepted", duplicate: requests.length === 3 };
+    });
+    const { result } = renderHook(useWorkbench);
+    await act(async () => {});
+    const sendIn = async (id: string) => {
+      await act(async () =>
+        result.current.openSession({ ...session(), id, hostId: "local" }),
+      );
+      await act(async () => {
+        await result.current.send("same", null, null, null);
+      });
+    };
+    await sendIn("s");
+    const confirmA = result.current.confirmQueuedSend;
+    await sendIn("b");
+    expect(requests[1].request_id).not.toBe(requests[0].request_id);
+    if (other === "ambiguous") {
+      // The same error text belongs to B now. Only A's retry identity can retire.
+      act(() => confirmA(requests[0].request_id));
+      expect(result.current.error).toContain("unknown");
+      await sendIn("b");
+      expect(requests[2]).toEqual(requests[1]);
+      await sendIn("s");
+      expect(requests[3].request_id).not.toBe(requests[0].request_id);
+    } else {
+      await sendIn("s");
+      expect(requests.map((r) => r.session_id)).toEqual(["s", "b", "s"]);
+      expect(requests[2]).toEqual(requests[0]);
+    }
+  },
+);
+
 it("retains history and an ambiguous send request ID without automatically replaying the message", async () => {
   const base = mocks.request.getMockImplementation()!;
   let failSend = true;

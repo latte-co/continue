@@ -955,7 +955,7 @@ it("shows and updates the selection action menu on fast mouse release outside th
   expect(sideChat).toHaveBeenLastCalledWith("划词测试段落");
 });
 
-it("renders theme-colored number-only speech-bubble markers and keeps annotation chrome neutral", () => {
+it("renders transparent numbered margin markers and keeps annotation chrome neutral", () => {
   const sample = "原有 5 个未提交测试改动保持不变";
   const quote = "未提交测试改动";
   const start = sample.indexOf(quote);
@@ -994,12 +994,10 @@ it("renders theme-colored number-only speech-bubble markers and keeps annotation
   expect(highlightStyle.boxShadow).toContain("inset 0 -1.5px 0");
 
   const style = window.getComputedStyle(marker);
-  expect(style.height).toBe("17px");
-  expect(style.borderRadius).toBe("var(--radius-badge)");
-  expect(annotationsCss).toContain(
-    "--annotation-bubble-bg: var(--color-primary);",
-  );
-  expect(annotationsCss).toContain(".annotation-marker::after");
+  expect(style.width).toBe("22px");
+  expect(style.height).toBe("20px");
+  expect(style.backgroundColor).toBe("rgba(0, 0, 0, 0)");
+  expect(style.fontVariantNumeric).toBe("tabular-nums");
 
   // Keep summary chip, quote rail, editor focus, and index badge neutral (no primary accent bleed).
   for (const selector of [
@@ -1014,7 +1012,7 @@ it("renders theme-colored number-only speech-bubble markers and keeps annotation
     expect(match?.[1]).not.toContain("--color-primary");
   }
 
-  // Trailing bubble sits to the right of the selected line and vertically centered on that line.
+  // The margin marker stays centered to the right of the selected line.
   expect(parseFloat(marker.style.left)).toBe(
     Math.round(
       parseFloat(highlight.style.left) + parseFloat(highlight.style.width) + 8,

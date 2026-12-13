@@ -1007,6 +1007,7 @@ function SideChatPane({
   function submit(prompt: string) {
     if (
       (!prompt.trim() && !quotes.length) ||
+      !drafts.isCurrent(key, draft) ||
       disabled ||
       sideOperations(drafts).has(key) ||
       running ||
@@ -1412,6 +1413,7 @@ function SideChatPane({
               )}
             </>
           }
+          readDraft={() => drafts.get(key)}
           referenceState={draft.references}
           onReferencesChange={(references) =>
             drafts.update(key, { references })

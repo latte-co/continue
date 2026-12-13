@@ -427,6 +427,7 @@ export default function App() {
                 </div>
               </Topbar>
               <Conversation
+                confirmQueuedSend={workbench.confirmQueuedSend}
                 composerPrediction={workbench.composerPrediction}
                 captureQueuedPredictionRetirement={
                   workbench.captureQueuedPredictionRetirement

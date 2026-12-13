@@ -253,6 +253,22 @@ test.describe("Continue web-ui standalone browser E2E", () => {
     expect(messageBox).not.toBeNull();
     const marker4 = page.getByRole("button", { name: "查看注释 4" });
     await expect(marker4).toBeVisible();
+    const stroke = await marker4.evaluate((marker) => {
+      const line = getComputedStyle(marker, "::after");
+      return {
+        width: parseFloat(line.width),
+        height: parseFloat(line.height),
+        left: parseFloat(line.left),
+        color: line.backgroundColor,
+      };
+    });
+    expect(stroke.width).toBe(2);
+    expect(stroke.height).toBeGreaterThan(stroke.width);
+    expect(stroke.height).toBeLessThan(20);
+    expect(stroke.left + stroke.width).toBeLessThanOrEqual(4);
+    expect(stroke.color).not.toBe("rgba(0, 0, 0, 0)");
+    await marker4.hover();
+    await expect(marker4).toHaveCSS("background-color", "rgba(0, 0, 0, 0)");
     const marker4Box = await marker4.boundingBox();
     expect(marker4Box).not.toBeNull();
     // Marker 4 must stay within its owning assistant message bounds, never spilling onto the next user message.
