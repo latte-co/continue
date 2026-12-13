@@ -580,6 +580,8 @@ mod tests {
         );
     }
 
+    // Start each sleeper before the final reply. The probe can kill the group
+    // as soon as it sees that reply, so a concurrent fork can keep stderr open.
     #[tokio::test]
     async fn acp_probe_reads_canonical_catalog_and_reaps_its_process_group() {
         let (dir, binary) = fixture(
@@ -588,8 +590,9 @@ set -eu
 IFS= read -r init
 printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}'
 IFS= read -r new
+sleep 30 &
 printf '%s\n' '{"jsonrpc":"2.0","id":2,"result":{"configOptions":[{"id":"model","type":"select","currentValue":"canonical[effort=high]","options":[{"value":"canonical[effort=high]","name":"Canonical High"}]}]}}'
-sleep 30
+wait
 "#,
         );
         let response = acp_models(
@@ -652,8 +655,9 @@ set -eu
 IFS= read -r init
 printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}'
 IFS= read -r new
+sleep 30 &
 printf '%s\n' '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"redaction-probe","configOptions":[{"id":"model","type":"select","currentValue":"model-__SECRET__","options":[{"value":"model-__SECRET__","name":"Label __SECRET__"}]}]}}'
-sleep 30
+wait
 "#
         .replace("__SECRET__", secret);
         let (dir, binary) = fixture(&body);
@@ -685,8 +689,9 @@ test ! -L "$CURSOR_CONFIG_DIR/acp-sessions"
 IFS= read -r init
 printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}'
 IFS= read -r new
+sleep 30 &
 printf '%s\n' '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"preexisting-session","configOptions":[{"id":"model","type":"select","options":[{"value":"canonical","name":"Canonical"}]}]}}'
-sleep 30
+wait
 "#,
         );
         let config = dir.path().join("cursor-config");
@@ -842,8 +847,9 @@ fi
 IFS= read -r init
 printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}'
 IFS= read -r new
+sleep 30 &
 printf '%s\n' '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"legacy-probe","configOptions":[{"id":"model","type":"select","options":[{"value":"canonical","name":"Canonical"}]}]}}'
-sleep 30
+wait
 "#,
         );
         let config = dir.path().join("cursor-config");
