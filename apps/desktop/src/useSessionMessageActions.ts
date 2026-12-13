@@ -130,7 +130,7 @@ export function useSessionMessageActions({
   openHtmlPreview?: (target: HtmlPreviewRequest) => void;
   openCanvasFile?: (path: string) => void;
   openInlineCanvas?: MessageActions["openInlineCanvas"];
-  stageDesignTask?: (task: string | CanvasTaskPayload) => void;
+  stageDesignTask?: (task: string | CanvasTaskPayload) => string | void;
   reportError?: (text: string) => void;
 }): MessageActions {
   const indexReaderRef = useRef(createSessionPathIndexReader());

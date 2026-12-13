@@ -10,6 +10,7 @@ import {
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { renderWithStatus as render } from "./test/renderWithStatus";
 import { MessageQueue } from "./MessageQueue";
+import { buildCanvasTaskMessage } from "./designSystemDoc";
 import { referencePrompt } from "./referenceMessage";
 import type { QueuedMessage } from "./protocol";
 const mocks = vi.hoisted(() => ({ request: vi.fn() }));
@@ -1066,3 +1067,111 @@ it.each([
     expect(screen.queryByText(/队列操作结果待确认/)).toBeNull();
   },
 );
+
+it("renders meaningful summaries and distinct accessible action labels for pure canvas task queue entries", async () => {
+  const firstCanvasText = buildCanvasTaskMessage("", {
+    canvasId: "file:design/a.html",
+    hostId: "ssh",
+    projectId: "p1",
+    canvasTitle: "Landing A",
+    sourcePath: "design/a.html",
+    annotations: [
+      {
+        id: "ann-a1",
+        artboardId: "desktop",
+        artboardTitle: "Desktop",
+        x: 12,
+        y: 24,
+        comment: "Tighten hero spacing",
+      },
+    ],
+    tokenOverrides: [],
+  });
+  const secondCanvasText = buildCanvasTaskMessage("", {
+    canvasId: "file:design/b.canvas.json",
+    hostId: "ssh",
+    projectId: "p1",
+    canvasTitle: "Checkout B",
+    sourcePath: "design/b.canvas.json",
+    annotations: [
+      {
+        id: "ann-b1",
+        artboardId: "mobile",
+        artboardTitle: "Mobile",
+        x: 30,
+        y: 40,
+        comment: "Increase CTA contrast",
+      },
+    ],
+    tokenOverrides: [
+      { name: "--color-accent", original: "#d97757", value: "#2255ff" },
+    ],
+  });
+
+  const canvasEntries: QueuedMessage[] = [
+    {
+      request_id: "q-canvas-1",
+      text: firstCanvasText,
+      model: null,
+      effort: null,
+      permission_mode: null,
+      revision: 1,
+      created_at: 1,
+    },
+    {
+      request_id: "q-canvas-2",
+      text: secondCanvasText,
+      model: null,
+      effort: null,
+      permission_mode: null,
+      revision: 2,
+      created_at: 2,
+    },
+  ];
+  mocks.request.mockResolvedValue({
+    kind: "message_queue",
+    entries: canvasEntries,
+    paused: false,
+    reason: null,
+  });
+
+  const firstSummary = "画布任务：Landing A (design/a.html) · 1 条画布标注";
+  const secondSummary =
+    "画布任务：Checkout B (design/b.canvas.json) · 1 条画布标注 · 1 项调参";
+
+  render(<MessageQueue {...props} onEdit={vi.fn()} />);
+
+  // Both rows display clear, distinct summaries instead of blank lines.
+  expect(await screen.findByText(firstSummary)).toBeTruthy();
+  expect(screen.getByText(secondSummary)).toBeTruthy();
+
+  // All row action buttons have distinct accessible names identifying the exact canvas task.
+  expect(
+    screen.getByRole("button", { name: `排序排队消息：${firstSummary}` }),
+  ).toBeTruthy();
+  expect(
+    screen.getByRole("button", { name: `排序排队消息：${secondSummary}` }),
+  ).toBeTruthy();
+  expect(
+    screen.getByRole("button", { name: `发送排队消息：${firstSummary}` }),
+  ).toBeTruthy();
+  expect(
+    screen.getByRole("button", { name: `发送排队消息：${secondSummary}` }),
+  ).toBeTruthy();
+  expect(
+    screen.getByRole("button", { name: `删除排队消息：${firstSummary}` }),
+  ).toBeTruthy();
+  expect(
+    screen.getByRole("button", { name: `删除排队消息：${secondSummary}` }),
+  ).toBeTruthy();
+  expect(
+    screen.getByRole("button", { name: `排队消息更多操作：${firstSummary}` }),
+  ).toBeTruthy();
+  expect(
+    screen.getByRole("button", { name: `排队消息更多操作：${secondSummary}` }),
+  ).toBeTruthy();
+
+  // Collapsing the queue header shows the first canvas task summary in nextPreview instead of empty text.
+  fireEvent.click(screen.getByRole("button", { name: "收起待发送队列" }));
+  expect(screen.getByText(firstSummary)).toBeTruthy();
+});

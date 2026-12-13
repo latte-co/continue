@@ -293,7 +293,7 @@ export function Workspace({
   parentEvents?: readonly Event[];
   openFile?: (path: string) => void;
   openHtmlPreview?: (target: HtmlPreviewRequest) => void;
-  stageDesignTask?: (task: string | CanvasTaskPayload) => void;
+  stageDesignTask?: (task: string | CanvasTaskPayload) => string | void;
   sendDesignTask?: (task: string | CanvasTaskPayload) => Promise<boolean>;
   lastTurnVersion?: string;
   conversationTitle?: string;
@@ -441,7 +441,7 @@ const WorkspacePage = memo(function WorkspacePage({
   parentEvents?: readonly Event[];
   openFile?: (path: string) => void;
   openHtmlPreview?: (target: HtmlPreviewRequest) => void;
-  stageDesignTask?: (task: string | CanvasTaskPayload) => void;
+  stageDesignTask?: (task: string | CanvasTaskPayload) => string | void;
   sendDesignTask?: (task: string | CanvasTaskPayload) => Promise<boolean>;
   lastTurnVersion?: string;
   conversationTitle: string;

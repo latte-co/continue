@@ -22,8 +22,10 @@ import { message, request } from "./api";
 import { APPEARANCE_EVENT } from "./appearance";
 import { CodeView } from "./CodeView";
 import {
+  canvasTaskError,
   DESIGN_DOC_CANDIDATES,
   discoverProjectDesignDoc,
+  MAX_CANVAS_TASK_ANNOTATIONS,
   type CanvasSpatialAnnotation,
   type CanvasTaskPayload,
   type CanvasTokenOverride,
@@ -699,7 +701,7 @@ export function DesignCanvasPane({
   contextMismatch?: boolean;
   onTitleResolved?: (title: string) => void;
   onOpenFile?: (path: string) => void;
-  onDispatchTask?: (task: string | CanvasTaskPayload) => void;
+  onDispatchTask?: (task: string | CanvasTaskPayload) => string | void;
   onDirectSendTask?: (
     task: string | CanvasTaskPayload,
   ) => Promise<boolean> | void;
@@ -1358,6 +1360,13 @@ export function DesignCanvasPane({
       y: number,
       element: InspectedElementInfo | null,
     ) => {
+      if (annotations.length >= MAX_CANVAS_TASK_ANNOTATIONS) {
+        showFeedback(
+          `单次最多添加 ${MAX_CANVAS_TASK_ANNOTATIONS} 条画布标注，请先发送或删减已有标注`,
+          3200,
+        );
+        return;
+      }
       setPendingAnnotation({
         artboardId: board.id,
         artboardTitle: board.title,
@@ -1367,11 +1376,18 @@ export function DesignCanvasPane({
       });
       setPendingComment("");
     },
-    [],
+    [annotations.length, showFeedback],
   );
 
   const commitPendingAnnotation = () => {
     if (!pendingAnnotation || !pendingComment.trim()) return;
+    if (annotations.length >= MAX_CANVAS_TASK_ANNOTATIONS) {
+      showFeedback(
+        `单次最多添加 ${MAX_CANVAS_TASK_ANNOTATIONS} 条画布标注，请先发送或删减已有标注`,
+        3200,
+      );
+      return;
+    }
     const entry: CanvasSpatialAnnotation = {
       id:
         typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
@@ -1384,12 +1400,18 @@ export function DesignCanvasPane({
       comment: pendingComment.trim(),
       element: pendingAnnotation.element,
     };
-    setAnnotations((prev) => [...prev, entry]);
+    setAnnotations((prev) =>
+      prev.length >= MAX_CANVAS_TASK_ANNOTATIONS ? prev : [...prev, entry],
+    );
     setPendingAnnotation(null);
     setPendingComment("");
   };
 
   const buildTaskPayload = (): CanvasTaskPayload => ({
+    canvasId:
+      tab.source.type === "file" ? `file:${tab.source.path}` : `tab:${tab.id}`,
+    hostId,
+    projectId: project?.id ?? "",
     canvasTitle: tab.title,
     sourcePath: tab.source.type === "file" ? tab.source.path : undefined,
     designDocPath: designDoc?.path,
@@ -1402,7 +1424,17 @@ export function DesignCanvasPane({
 
   const handleStageToConversation = () => {
     if (contextMismatch || !onDispatchTask || pendingTaskCount === 0) return;
-    onDispatchTask(buildTaskPayload());
+    const payload = buildTaskPayload();
+    const validationErr = canvasTaskError(payload);
+    if (validationErr) {
+      showFeedback(validationErr, 3600);
+      return;
+    }
+    const stageErr = onDispatchTask(payload);
+    if (typeof stageErr === "string" && stageErr) {
+      showFeedback(stageErr, 3600);
+      return;
+    }
     setActiveDrawer("none");
     showFeedback("已将画布标注任务添加到对话输入框", 2600);
   };
@@ -1416,6 +1448,12 @@ export function DesignCanvasPane({
     ) {
       return;
     }
+    const payload = buildTaskPayload();
+    const validationErr = canvasTaskError(payload);
+    if (validationErr) {
+      showFeedback(validationErr, 3600);
+      return;
+    }
     // Snapshot submitted IDs and token diffs before awaiting so any annotations or token
     // edits made while send is in flight are preserved when the promise resolves.
     const submittedIds = new Set(annotations.map((item) => item.id));
@@ -1423,7 +1461,6 @@ export function DesignCanvasPane({
     for (const diff of tokenDiffs) {
       submittedTokens[diff.name] = diff.value;
     }
-    const payload = buildTaskPayload();
     setSendingDirect(true);
     try {
       const ok = await onDirectSendTask(payload);
@@ -1757,7 +1794,7 @@ export function DesignCanvasPane({
               <div className="design-drawer-head">
                 <strong>
                   {activeDrawer === "annotations"
-                    ? `标注任务 (${annotations.length})`
+                    ? `标注任务 (${annotations.length}/${MAX_CANVAS_TASK_ANNOTATIONS})`
                     : activeDrawer === "tokens"
                       ? `Token 调参 (${Object.keys(baseTokens).length})`
                       : `DESIGN.md 规范`}

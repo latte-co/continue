@@ -178,6 +178,7 @@ export function userMessageContent(text: string): ReturnType<
 > & {
   annotations: Annotation[];
   canvasTask?: CanvasTaskPayload;
+  rawCanvasTaskPrompt?: string;
   forwardedQuoteManifest?: ForwardedQuoteManifest;
 } {
   const content = referenceMessage(text);
@@ -206,6 +207,9 @@ export function userMessageContent(text: string): ReturnType<
     text: quoteParsed.text,
     annotations: annotated.annotations,
     ...(canvasParsed.task ? { canvasTask: canvasParsed.task } : {}),
+    ...(canvasParsed.rawTaskPrompt
+      ? { rawCanvasTaskPrompt: canvasParsed.rawTaskPrompt }
+      : {}),
     references,
     ...(quoteParsed.manifest
       ? { forwardedQuoteManifest: quoteParsed.manifest }

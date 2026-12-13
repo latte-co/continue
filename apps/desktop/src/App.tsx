@@ -6,7 +6,11 @@ import { useAppLifecycle } from "./appLifecycle";
 import { StatusCenter } from "./StatusCenter";
 import { useStatusNotices, type StatusNotice } from "./statusNotices";
 import { useCallback, useEffect, useRef, useState } from "react";
-import { DraftStore } from "./drafts";
+import {
+  DraftStore,
+  patchScopedCanvasTask,
+  readScopedCanvasTask,
+} from "./drafts";
 import { Folder, PanelRight, SquarePen } from "lucide-react";
 import { request, message } from "./api";
 import { closeSideChat, SideChat, sideDraftKey } from "./SideChat";
@@ -30,6 +34,8 @@ import { IconButton, SplitHandle, StageIsland, Topbar } from "./ui";
 import { latestTurnChanges } from "./transcript";
 import {
   buildCanvasTaskMessage,
+  canvasTaskError,
+  canvasTaskMatchesScope,
   mergeCanvasTasks,
   type CanvasTaskPayload,
 } from "./designSystemDoc";
@@ -342,7 +348,7 @@ export default function App() {
   }, []);
   const canStageDesignTask = !session?.archived;
   const stageDesignTaskCb = useCallback(
-    (task: string | CanvasTaskPayload) => {
+    (task: string | CanvasTaskPayload): string | void => {
       const key = session ? JSON.stringify([hostId, session.id]) : "new-task";
       const current = drafts.get(key);
       if (typeof task === "string") {
@@ -352,12 +358,35 @@ export default function App() {
           text: [current.text.trim(), trimmed].filter(Boolean).join("\n\n"),
         });
       } else {
-        if (task.annotations.length === 0 && task.tokenOverrides.length === 0) {
-          return;
+        const scopedTask: CanvasTaskPayload = {
+          ...task,
+          hostId: task.hostId ?? hostId,
+          projectId: task.projectId ?? project?.id ?? "",
+        };
+        if (!canvasTaskMatchesScope(scopedTask, hostId, project?.id)) {
+          return "当前画布属于其他主机或项目，无法添加到此对话。";
         }
-        drafts.update(key, {
-          canvasTask: mergeCanvasTasks(current.canvasTask, task),
-        });
+        const taskErr = canvasTaskError(scopedTask);
+        if (taskErr) return taskErr;
+        const existingInScope = readScopedCanvasTask(
+          current,
+          hostId,
+          project?.id,
+        );
+        const merged = mergeCanvasTasks(existingInScope, scopedTask);
+        if (!merged.ok) {
+          return merged.error;
+        }
+        drafts.update(
+          key,
+          patchScopedCanvasTask(
+            current,
+            hostId,
+            project?.id,
+            merged.task,
+            !session,
+          ),
+        );
       }
       if (
         workbench.workspace.expanded &&
@@ -372,6 +401,7 @@ export default function App() {
     [
       drafts,
       hostId,
+      project?.id,
       session,
       workbench.workspace.conversationActive,
       workbench.workspace.expanded,
@@ -392,16 +422,29 @@ export default function App() {
     connected && (agent?.available ?? false) && (!session || !session.archived);
   const sendDesignTaskCb = useCallback(
     async (task: string | CanvasTaskPayload) => {
-      const wireText =
-        typeof task === "string"
-          ? task.trim()
-          : buildCanvasTaskMessage("", task);
+      let wireText = "";
+      if (typeof task === "string") {
+        wireText = task.trim();
+      } else {
+        const scopedTask: CanvasTaskPayload = {
+          ...task,
+          hostId: task.hostId ?? hostId,
+          projectId: task.projectId ?? project?.id ?? "",
+        };
+        if (!canvasTaskMatchesScope(scopedTask, hostId, project?.id)) {
+          return false;
+        }
+        if (canvasTaskError(scopedTask)) {
+          return false;
+        }
+        wireText = buildCanvasTaskMessage("", scopedTask);
+      }
       if (!wireText) return false;
       const submitFn = directSubmitRef.current;
       if (!submitFn) return false;
       return submitFn(wireText);
     },
-    [],
+    [hostId, project?.id],
   );
   const sendDesignTask = canSendDesignTask ? sendDesignTaskCb : undefined;
   const addToMainChat =

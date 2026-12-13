@@ -22,9 +22,20 @@ import {
   stripDangerousMetaTags,
 } from "./prototypeSandbox";
 import {
+  buildCanvasTaskMessage,
+  canvasTaskError,
+  canvasTaskMatchesScope,
+  DESIGN_CANVAS_TASK_MARKER,
   discoverProjectDesignDoc,
   formatCanvasTaskPrompt,
+  formatCanvasTaskQueueSummary,
+  MAX_CANVAS_TASK_ANNOTATIONS,
+  MAX_CANVAS_TASK_TOKENS,
+  mergeCanvasTasks,
+  parseCanvasTaskMessage,
   parseDesignSystemDoc,
+  type CanvasSpatialAnnotation,
+  type CanvasTaskPayload,
 } from "./designSystemDoc";
 
 const mocks = vi.hoisted(() => ({
@@ -529,6 +540,235 @@ describe("designSystemDoc", () => {
     expect(prompt).toContain('`[data-design-id="primary-cta"]`');
     expect(prompt).toContain(
       "Increase button contrast and tighten horizontal padding",
+    );
+  });
+
+  const makeAnnotation = (
+    index: number,
+    overrides: Partial<CanvasSpatialAnnotation> = {},
+  ): CanvasSpatialAnnotation => ({
+    id: `ann-${index}`,
+    artboardId: "desktop",
+    artboardTitle: "Desktop",
+    x: 20 + index,
+    y: 40 + index,
+    comment: `Fix item ${index}`,
+    ...overrides,
+  });
+
+  it("rejects cross-canvas and cross-scope merges instead of dropping annotations or inheriting stale metadata", () => {
+    const taskA: CanvasTaskPayload = {
+      canvasId: "file:design/a.html",
+      hostId: "local",
+      projectId: "proj-a",
+      canvasTitle: "Page A",
+      sourcePath: "design/a.html",
+      designDocPath: "DESIGN.md",
+      syncDesignDoc: true,
+      annotations: [makeAnnotation(1, { comment: "Adjust A header" })],
+      tokenOverrides: [],
+    };
+    const taskB: CanvasTaskPayload = {
+      canvasId: "file:design/b.html",
+      hostId: "local",
+      projectId: "proj-a",
+      canvasTitle: "Page B",
+      sourcePath: "design/b.html",
+      annotations: [makeAnnotation(2, { comment: "Adjust B footer" })],
+      tokenOverrides: [],
+    };
+    // Counterexample 2a: file canvas A + file canvas B must reject instead of dropping A's annotations.
+    const crossFile = mergeCanvasTasks(taskA, taskB);
+    expect(crossFile.ok).toBe(false);
+    if (!crossFile.ok) {
+      expect(crossFile.reason).toBe("different_canvas");
+      expect(crossFile.error).toContain("Page A (design/a.html)");
+    }
+
+    // Counterexample 2b: file canvas A + inline canvas B must reject instead of inheriting A's sourcePath/designDocPath/syncDesignDoc.
+    const inlineB: CanvasTaskPayload = {
+      canvasId: "tab:inline-b",
+      hostId: "local",
+      projectId: "proj-a",
+      canvasTitle: "Inline B",
+      annotations: [makeAnnotation(3, { comment: "Inline tweak" })],
+      tokenOverrides: [],
+    };
+    const filePlusInline = mergeCanvasTasks(taskA, inlineB);
+    expect(filePlusInline.ok).toBe(false);
+    if (!filePlusInline.ok) {
+      expect(filePlusInline.reason).toBe("different_canvas");
+    }
+
+    // Cross-project or cross-host merge must also be rejected even for matching relative paths.
+    const taskAOtherProject: CanvasTaskPayload = {
+      ...taskA,
+      projectId: "proj-b",
+    };
+    const crossProject = mergeCanvasTasks(taskA, taskAOtherProject);
+    expect(crossProject.ok).toBe(false);
+    if (!crossProject.ok) {
+      expect(crossProject.reason).toBe("different_scope");
+    }
+
+    // Same-canvas merge combines annotations/tokens and honors incoming's current syncDesignDoc/designDocPath (never OR'ing stale true).
+    const taskAUpdate: CanvasTaskPayload = {
+      canvasId: "file:design/a.html",
+      hostId: "local",
+      projectId: "proj-a",
+      canvasTitle: "Page A",
+      sourcePath: "design/a.html",
+      designDocPath: undefined,
+      syncDesignDoc: false,
+      annotations: [makeAnnotation(2, { comment: "Second A note" })],
+      tokenOverrides: [
+        { name: "--accent", original: "#d97757", value: "#2244cc" },
+      ],
+    };
+    const sameMerged = mergeCanvasTasks(taskA, taskAUpdate);
+    expect(sameMerged.ok).toBe(true);
+    if (sameMerged.ok) {
+      expect(sameMerged.task.annotations.map((a) => a.id)).toEqual([
+        "ann-1",
+        "ann-2",
+      ]);
+      expect(sameMerged.task.tokenOverrides).toHaveLength(1);
+      expect(sameMerged.task.syncDesignDoc).toBeUndefined();
+      expect(sameMerged.task.designDocPath).toBeUndefined();
+    }
+  });
+
+  it("enforces unified 30-annotation and 64-token limits across error check, merge, build, and parse without silent truncation", () => {
+    const thirtyOneAnnotations = Array.from(
+      { length: MAX_CANVAS_TASK_ANNOTATIONS + 1 },
+      (_, i) => makeAnnotation(i + 1),
+    );
+    const overLimitTask: CanvasTaskPayload = {
+      canvasId: "file:design/over.html",
+      hostId: "local",
+      projectId: "proj-1",
+      canvasTitle: "Over Limit",
+      sourcePath: "design/over.html",
+      annotations: thirtyOneAnnotations,
+      tokenOverrides: [],
+    };
+    expect(canvasTaskError(overLimitTask)).toContain(
+      String(MAX_CANVAS_TASK_ANNOTATIONS),
+    );
+    expect(() => buildCanvasTaskMessage("", overLimitTask)).toThrow(
+      String(MAX_CANVAS_TASK_ANNOTATIONS),
+    );
+
+    // Same-canvas merge exceeding 30 total annotations must reject cleanly.
+    const first20: CanvasTaskPayload = {
+      ...overLimitTask,
+      annotations: thirtyOneAnnotations.slice(0, 20),
+    };
+    const next11: CanvasTaskPayload = {
+      ...overLimitTask,
+      annotations: thirtyOneAnnotations.slice(20, 31),
+    };
+    const mergeOver = mergeCanvasTasks(first20, next11);
+    expect(mergeOver.ok).toBe(false);
+    if (!mergeOver.ok) {
+      expect(mergeOver.reason).toBe("limit_exceeded");
+    }
+
+    // Token limit (> 64) rejected consistently.
+    const sixtyFiveTokens = Array.from(
+      { length: MAX_CANVAS_TASK_TOKENS + 1 },
+      (_, i) => ({
+        name: `--tok-${i}`,
+        original: "#000",
+        value: "#fff",
+      }),
+    );
+    expect(
+      canvasTaskError({
+        ...overLimitTask,
+        annotations: [],
+        tokenOverrides: sixtyFiveTokens,
+      }),
+    ).toContain(String(MAX_CANVAS_TASK_TOKENS));
+  });
+
+  it("never falls back to lossy legacy parsing when an explicit v1 trailer fails validation, and preserves multi-line legacy comments", () => {
+    // Craft a pre-existing v1 message with 31 multi-line annotations (like a persisted historical message).
+    const thirtyOneMultiline = Array.from({ length: 31 }, (_, i) =>
+      makeAnnotation(i + 1, {
+        comment: `第一行说明 #${i + 1}\n第二行关键约束 #${i + 1}`,
+      }),
+    );
+    const overTask: CanvasTaskPayload = {
+      canvasId: "file:design/a.html",
+      canvasTitle: "Page A",
+      sourcePath: "design/a.html",
+      annotations: thirtyOneMultiline,
+      tokenOverrides: [],
+    };
+    const rawPrompt = formatCanvasTaskPrompt(overTask);
+    const craftedV1 = `${rawPrompt}${DESIGN_CANVAS_TASK_MARKER}${JSON.stringify(
+      {
+        version: 1,
+        bodyLength: rawPrompt.length,
+        task: overTask,
+      },
+    )} -->`;
+
+    // v1 trailer fails validation (>30) -> MUST preserve lossless raw text and MUST NOT fall back to legacy parser.
+    const parsedOver = parseCanvasTaskMessage(craftedV1);
+    expect(parsedOver.task).toBeUndefined();
+    expect(parsedOver.text).toBe(craftedV1);
+    expect(parsedOver.text).toContain("第二行关键约束 #31");
+
+    // Genuine legacy plain-text prompt (no v1 trailer, <=30 annotations) preserves multi-line comment continuation lines.
+    const legacyPrompt = formatCanvasTaskPrompt({
+      canvasTitle: "Legacy Page",
+      sourcePath: "design/legacy.html",
+      annotations: [
+        makeAnnotation(1, {
+          comment: "主按钮增大字号\n同时保持最小点击区域 44px",
+        }),
+      ],
+      tokenOverrides: [],
+    });
+    const parsedLegacy = parseCanvasTaskMessage(legacyPrompt);
+    expect(parsedLegacy.task).toBeDefined();
+    expect(parsedLegacy.task?.annotations[0]?.comment).toBe(
+      "主按钮增大字号\n同时保持最小点击区域 44px",
+    );
+
+    // Scope matching & queue summary formatting helpers.
+    expect(
+      canvasTaskMatchesScope(
+        { ...overTask, hostId: "h1", projectId: "p1", annotations: [] },
+        "h1",
+        "p1",
+      ),
+    ).toBe(true);
+    expect(
+      canvasTaskMatchesScope(
+        { ...overTask, hostId: "h1", projectId: "p1", annotations: [] },
+        "h1",
+        "p2",
+      ),
+    ).toBe(false);
+    expect(
+      canvasTaskMatchesScope(
+        { ...overTask, hostId: "h1", projectId: "p1", annotations: [] },
+        "h2",
+        "p1",
+      ),
+    ).toBe(false);
+    expect(
+      formatCanvasTaskQueueSummary({
+        canvasTitle: "Checkout",
+        sourcePath: "design/checkout.canvas.json",
+        annotations: [makeAnnotation(1), makeAnnotation(2)],
+        tokenOverrides: [{ name: "--accent", original: "#000", value: "#fff" }],
+      }),
+    ).toBe(
+      "画布任务：Checkout (design/checkout.canvas.json) · 2 条画布标注 · 1 项调参",
     );
   });
 });

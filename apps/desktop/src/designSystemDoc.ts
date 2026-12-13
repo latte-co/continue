@@ -139,6 +139,12 @@ export async function discoverProjectDesignDoc(
 }
 
 export interface CanvasTaskPayload {
+  /** Stable canvas identity (e.g. `file:design/a.html` or `tab:<tabId>`). */
+  canvasId?: string;
+  /** Owning host ID, used to prevent staging/sending across hosts. */
+  hostId?: string;
+  /** Owning project ID, used to prevent staging/sending across projects. */
+  projectId?: string;
   canvasTitle: string;
   sourcePath?: string;
   designDocPath?: string;
@@ -149,9 +155,16 @@ export interface CanvasTaskPayload {
 
 export const DESIGN_CANVAS_TASK_MARKER = "\n\n<!-- continue-canvas-task:v1 ";
 const DESIGN_CANVAS_TASK_SUFFIX = " -->";
-const MAX_CANVAS_TASK_MANIFEST_BYTES = 96 * 1024;
-const MAX_CANVAS_TASK_ANNOTATIONS = 30;
-const MAX_CANVAS_TASK_TOKENS = 64;
+export const MAX_CANVAS_TASK_MANIFEST_BYTES = 96 * 1024;
+export const MAX_CANVAS_TASK_ANNOTATIONS = 30;
+export const MAX_CANVAS_TASK_TOKENS = 64;
+
+/** Strip an embedded v1 canvas task trailer comment while keeping the human-readable body intact. */
+export function stripCanvasTaskTrailer(text: string): string {
+  const markerIdx = text.lastIndexOf(DESIGN_CANVAS_TASK_MARKER);
+  if (markerIdx < 0 || !text.endsWith(DESIGN_CANVAS_TASK_SUFFIX)) return text;
+  return text.slice(0, markerIdx);
+}
 
 export interface ParsedCanvasTaskMessage {
   /** User-authored prose (empty when the task was sent directly without extra commentary). */
@@ -160,6 +173,74 @@ export interface ParsedCanvasTaskMessage {
   task?: CanvasTaskPayload;
   /** Raw full prompt block sent to the Agent (useful for copying or fallback). */
   rawTaskPrompt?: string;
+}
+
+/** Return a stable identity key for a canvas task so distinct canvases never collide on merge. */
+export function canvasTaskIdentity(task: CanvasTaskPayload): string {
+  if (task.canvasId?.trim()) return task.canvasId.trim();
+  if (task.sourcePath?.trim()) return `file:${task.sourcePath.trim()}`;
+  return `inline:${task.canvasTitle.trim()}`;
+}
+
+/** Check whether a canvas task matches the active conversation's `(hostId, projectId)` scope. */
+export function canvasTaskMatchesScope(
+  task: CanvasTaskPayload | undefined,
+  hostId: string,
+  projectId?: string,
+): boolean {
+  if (!task) return true;
+  if (task.hostId !== undefined && task.hostId !== hostId) return false;
+  if (task.projectId !== undefined && task.projectId !== (projectId ?? "")) {
+    return false;
+  }
+  return true;
+}
+
+/** Return a concise human-readable summary for queue rows, labels, and tooltips. */
+export function formatCanvasTaskQueueSummary(task: CanvasTaskPayload): string {
+  const counts: string[] = [];
+  if (task.annotations.length > 0) {
+    counts.push(`${task.annotations.length} 条画布标注`);
+  }
+  if (task.tokenOverrides.length > 0) {
+    counts.push(`${task.tokenOverrides.length} 项调参`);
+  }
+  const target = task.sourcePath
+    ? `${task.canvasTitle} (${task.sourcePath})`
+    : task.canvasTitle;
+  return counts.length > 0
+    ? `画布任务：${target} · ${counts.join(" · ")}`
+    : `画布任务：${target}`;
+}
+
+/** Validate a canvas task against shared capacity and manifest size limits. */
+export function canvasTaskError(task: CanvasTaskPayload): string | null {
+  if (!task.canvasTitle.trim()) {
+    return "画布标题无效，无法提交画布任务。";
+  }
+  if (task.annotations.length === 0 && task.tokenOverrides.length === 0) {
+    return "画布任务不包含标注或调参内容。";
+  }
+  if (task.annotations.length > MAX_CANVAS_TASK_ANNOTATIONS) {
+    return `单次最多提交 ${MAX_CANVAS_TASK_ANNOTATIONS} 条画布标注（当前 ${task.annotations.length} 条），请删减后再提交。`;
+  }
+  if (task.tokenOverrides.length > MAX_CANVAS_TASK_TOKENS) {
+    return `单次最多提交 ${MAX_CANVAS_TASK_TOKENS} 项 Token 调参（当前 ${task.tokenOverrides.length} 项），请精简后再提交。`;
+  }
+  const promptBlock = formatCanvasTaskPrompt(task);
+  const manifestJson = JSON.stringify({
+    version: 1,
+    bodyLength: promptBlock.length,
+    task,
+  }).replace(/-->/g, "--\\u003e");
+  if (
+    manifestJson.length > MAX_CANVAS_TASK_MANIFEST_BYTES ||
+    new TextEncoder().encode(manifestJson).length >
+      MAX_CANVAS_TASK_MANIFEST_BYTES
+  ) {
+    return "画布标注任务总内容过长，请删减部分标注后再提交。";
+  }
+  return null;
 }
 
 function isPlainRecord(value: unknown): value is Record<string, unknown> {
@@ -296,6 +377,15 @@ export function validateCanvasTaskPayload(
   }
   if (annotations.length === 0 && tokenOverrides.length === 0) return null;
   return {
+    ...(typeof value.canvasId === "string" && value.canvasId.trim()
+      ? { canvasId: value.canvasId.trim().slice(0, 300) }
+      : {}),
+    ...(typeof value.hostId === "string" && value.hostId.trim()
+      ? { hostId: value.hostId.trim().slice(0, 128) }
+      : {}),
+    ...(typeof value.projectId === "string" && value.projectId.trim()
+      ? { projectId: value.projectId.trim().slice(0, 128) }
+      : {}),
     canvasTitle: value.canvasTitle.trim().slice(0, 120),
     ...(typeof value.sourcePath === "string" && value.sourcePath.trim()
       ? { sourcePath: value.sourcePath.trim().slice(0, 260) }
@@ -309,36 +399,93 @@ export function validateCanvasTaskPayload(
   };
 }
 
+export type MergeCanvasTasksResult =
+  | { ok: true; task: CanvasTaskPayload }
+  | {
+      ok: false;
+      reason: "different_canvas" | "different_scope" | "limit_exceeded";
+      error: string;
+    };
+
+/**
+ * Strictly merge an incoming canvas task into an existing staged task only when
+ * both belong to the same `(hostId, projectId)` scope and the exact same canvas,
+ * and the combined annotations/tokens stay within unified capacity limits.
+ */
 export function mergeCanvasTasks(
   existing: CanvasTaskPayload | undefined,
   incoming: CanvasTaskPayload,
-): CanvasTaskPayload {
-  if (!existing) return incoming;
-  const sameCanvas =
-    existing.sourcePath === incoming.sourcePath &&
-    existing.canvasTitle === incoming.canvasTitle;
-  const existingIds = new Set(existing.annotations.map((a) => a.id));
-  const mergedAnnotations = [
-    ...(sameCanvas ? existing.annotations : []),
-    ...incoming.annotations.filter((a) => !existingIds.has(a.id)),
-  ].slice(0, MAX_CANVAS_TASK_ANNOTATIONS);
-  const tokenMap = new Map<string, CanvasTokenOverride>();
-  if (sameCanvas) {
-    for (const token of existing.tokenOverrides)
-      tokenMap.set(token.name, token);
+): MergeCanvasTasksResult {
+  const incomingErr = canvasTaskError(incoming);
+  if (incomingErr) {
+    return { ok: false, reason: "limit_exceeded", error: incomingErr };
   }
+  if (!existing) {
+    return { ok: true, task: incoming };
+  }
+  if (
+    (existing.hostId !== undefined &&
+      incoming.hostId !== undefined &&
+      existing.hostId !== incoming.hostId) ||
+    (existing.projectId !== undefined &&
+      incoming.projectId !== undefined &&
+      existing.projectId !== incoming.projectId)
+  ) {
+    return {
+      ok: false,
+      reason: "different_scope",
+      error:
+        "输入框中已存在其他主机或项目的画布任务，请先发送或移除后再添加新任务。",
+    };
+  }
+  if (canvasTaskIdentity(existing) !== canvasTaskIdentity(incoming)) {
+    const existingLabel = existing.sourcePath
+      ? `${existing.canvasTitle} (${existing.sourcePath})`
+      : existing.canvasTitle;
+    return {
+      ok: false,
+      reason: "different_canvas",
+      error: `输入框中已有画布「${existingLabel}」的待发送标注任务，请先发送或移除后再添加其他画布的任务。`,
+    };
+  }
+  const annotationMap = new Map<string, CanvasSpatialAnnotation>();
+  for (const ann of existing.annotations) annotationMap.set(ann.id, ann);
+  for (const ann of incoming.annotations) annotationMap.set(ann.id, ann);
+  const mergedAnnotations = Array.from(annotationMap.values());
+  const tokenMap = new Map<string, CanvasTokenOverride>();
+  for (const token of existing.tokenOverrides) tokenMap.set(token.name, token);
   for (const token of incoming.tokenOverrides) tokenMap.set(token.name, token);
-  return {
+  const mergedTokens = Array.from(tokenMap.values());
+  const merged: CanvasTaskPayload = {
+    ...(incoming.canvasId
+      ? { canvasId: incoming.canvasId }
+      : existing.canvasId
+        ? { canvasId: existing.canvasId }
+        : {}),
+    ...(incoming.hostId !== undefined
+      ? { hostId: incoming.hostId }
+      : existing.hostId !== undefined
+        ? { hostId: existing.hostId }
+        : {}),
+    ...(incoming.projectId !== undefined
+      ? { projectId: incoming.projectId }
+      : existing.projectId !== undefined
+        ? { projectId: existing.projectId }
+        : {}),
     canvasTitle: incoming.canvasTitle,
-    sourcePath: incoming.sourcePath ?? existing.sourcePath,
-    designDocPath: incoming.designDocPath ?? existing.designDocPath,
+    ...(incoming.sourcePath ? { sourcePath: incoming.sourcePath } : {}),
+    ...(incoming.designDocPath
+      ? { designDocPath: incoming.designDocPath }
+      : {}),
     annotations: mergedAnnotations,
-    tokenOverrides: Array.from(tokenMap.values()).slice(
-      0,
-      MAX_CANVAS_TASK_TOKENS,
-    ),
-    syncDesignDoc: Boolean(incoming.syncDesignDoc || existing.syncDesignDoc),
+    tokenOverrides: mergedTokens,
+    ...(incoming.syncDesignDoc === true ? { syncDesignDoc: true } : {}),
   };
+  const mergedErr = canvasTaskError(merged);
+  if (mergedErr) {
+    return { ok: false, reason: "limit_exceeded", error: mergedErr };
+  }
+  return { ok: true, task: merged };
 }
 
 /**
@@ -448,6 +595,10 @@ export function buildCanvasTaskMessage(
   ) {
     return userText;
   }
+  const error = canvasTaskError(task);
+  if (error) {
+    throw new Error(error);
+  }
   const promptBlock = formatCanvasTaskPrompt(task);
   const trimmedUser = userText.trim();
   const body = trimmedUser ? `${trimmedUser}\n\n${promptBlock}` : promptBlock;
@@ -518,9 +669,11 @@ export function parseCanvasTaskMessage(text: string): ParsedCanvasTaskMessage {
           }
         }
       } catch {
-        // Malformed trailer: fall through to raw text.
+        // Malformed v1 trailer: preserve original raw text intact (never fall back to lossy legacy parser).
       }
     }
+    // Any message with an explicit v1 trailer that failed validation must stay lossless as raw text.
+    return { text };
   }
 
   // Legacy plain-text canvas task (sent prior to trailer support): parse cleanly so old transcripts also collapse!
@@ -627,9 +780,18 @@ function parseLegacyCanvasTaskPrompt(block: string): CanvasTaskPayload | null {
         continue;
       }
       const last = annotations[annotations.length - 1];
-      if (last && line.startsWith("   - 元素文本：“")) {
-        const tm = line.match(/元素文本：“(.*)”$/);
-        if (tm && last.element) last.element.text = tm[1];
+      if (last) {
+        if (line.startsWith("   - 元素文本：“")) {
+          const tm = line.match(/元素文本：“(.*)”$/);
+          if (tm && last.element) last.element.text = tm[1];
+          continue;
+        }
+        if (line.startsWith("   - 当前样式：")) {
+          continue;
+        }
+        if (line.trim()) {
+          last.comment = last.comment ? `${last.comment}\n${line}` : line;
+        }
       }
     } else if (section === "tokens") {
       const tokMatch = line.match(
@@ -645,8 +807,14 @@ function parseLegacyCanvasTaskPrompt(block: string): CanvasTaskPayload | null {
     }
   }
 
-  if (annotations.length === 0 && tokenOverrides.length === 0) return null;
-  return {
+  if (
+    (annotations.length === 0 && tokenOverrides.length === 0) ||
+    annotations.length > MAX_CANVAS_TASK_ANNOTATIONS ||
+    tokenOverrides.length > MAX_CANVAS_TASK_TOKENS
+  ) {
+    return null;
+  }
+  const candidate: CanvasTaskPayload = {
     canvasTitle,
     ...(sourcePath ? { sourcePath } : {}),
     ...(designDocPath ? { designDocPath } : {}),
@@ -654,4 +822,5 @@ function parseLegacyCanvasTaskPrompt(block: string): CanvasTaskPayload | null {
     tokenOverrides,
     ...(syncDesignDoc ? { syncDesignDoc: true } : {}),
   };
+  return canvasTaskError(candidate) ? null : candidate;
 }

@@ -79,6 +79,7 @@ import {
 } from "./annotations";
 import {
   buildCanvasTaskMessage,
+  canvasTaskMatchesScope,
   type CanvasTaskPayload,
 } from "./designSystemDoc";
 import {
@@ -1479,6 +1480,14 @@ export function Composer(props: Props) {
             placement: isSkill ? "trailing" : "leading",
           })
         : quotedText;
+      if (
+        props.canvasTask &&
+        !canvasTaskMatchesScope(props.canvasTask, hostId, projectId)
+      ) {
+        throw new Error(
+          "待发送的画布标注任务属于其他主机或项目，请先移除后再发送。",
+        );
+      }
       const withCanvasTask = props.canvasTask
         ? buildCanvasTaskMessage(withQuoteManifest, props.canvasTask)
         : withQuoteManifest;

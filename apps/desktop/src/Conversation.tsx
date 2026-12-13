@@ -11,7 +11,12 @@ import {
   AnnotationSummary,
   CanvasTaskSummary,
 } from "./AnnotationUI";
-import { mergeCanvasTasks, type CanvasTaskPayload } from "./designSystemDoc";
+import {
+  formatCanvasTaskPrompt,
+  mergeCanvasTasks,
+  stripCanvasTaskTrailer,
+  type CanvasTaskPayload,
+} from "./designSystemDoc";
 import { MessageQueue } from "./MessageQueue";
 import { TurnChangesCard } from "./TurnChangesCard";
 import { UserMessage } from "./UserMessage";
@@ -38,7 +43,14 @@ import {
 import { MessageActionsProvider } from "./MessageContent";
 import type { HtmlPreviewRequest } from "./messageActions";
 import { useSessionMessageActions } from "./useSessionMessageActions";
-import { DraftStore, useDraft, type Draft } from "./drafts";
+import {
+  canvasDraftScopeKey,
+  DraftStore,
+  patchScopedCanvasTask,
+  readScopedCanvasTask,
+  useDraft,
+  type Draft,
+} from "./drafts";
 import { useStatusIssues } from "./statusNotices";
 import { ArrowUp, ArrowDown, Bot, Quote, X } from "lucide-react";
 import type {
@@ -119,7 +131,7 @@ interface Props {
     code: string;
     focusArtboardId?: string;
   }) => void;
-  stageDesignTask?: (task: string | CanvasTaskPayload) => void;
+  stageDesignTask?: (task: string | CanvasTaskPayload) => string | void;
   registerDirectSubmit?: (
     fn: ((text: string) => Promise<boolean>) | null,
   ) => void;
@@ -179,8 +191,40 @@ type Submission = {
   key: string;
   scope: string;
   draft: Draft;
+  hostId: string;
+  projectId?: string;
   preserveDraft?: boolean;
 };
+
+function clearSubmittedDraft(
+  drafts: DraftStore,
+  submittedKey: string,
+  submittedDraft: Draft,
+  ownerHostId: string,
+  ownerProjectId?: string,
+) {
+  if (submittedKey !== "new-task") {
+    drafts.clear(submittedKey, submittedDraft);
+    return;
+  }
+  const retainedOtherScopes = Object.fromEntries(
+    Object.entries(submittedDraft.canvasTasksByScope ?? {}).filter(
+      ([scopeKey]) =>
+        scopeKey !== canvasDraftScopeKey(ownerHostId, ownerProjectId),
+    ),
+  );
+  if (
+    Object.keys(retainedOtherScopes).length > 0 &&
+    drafts.isCurrent(submittedKey, submittedDraft)
+  ) {
+    drafts.clear(submittedKey, submittedDraft);
+    drafts.update(submittedKey, {
+      canvasTasksByScope: retainedOtherScopes,
+    });
+  } else {
+    drafts.clear(submittedKey, submittedDraft);
+  }
+}
 
 // A pending receipt can outlive this render and the selected conversation.
 // Retain only the submitted version, never the transcript or the active editor.
@@ -193,12 +237,36 @@ function submissionCallbacks(
   return {
     onSessionCreated(sessionId) {
       if (submitted.key !== "new-task") return;
-      submitted.key = JSON.stringify([hostId, sessionId]);
-      drafts.adopt(submitted.key, submitted.draft);
-      drafts.clear("new-task", submitted.draft);
+      const scopedSubmittedCanvas = readScopedCanvasTask(
+        submitted.draft,
+        submitted.hostId,
+        submitted.projectId,
+      );
+      const adoptedDraft: Draft = {
+        ...submitted.draft,
+        canvasTask: scopedSubmittedCanvas,
+        canvasTasksByScope: undefined,
+      };
+      const nextKey = JSON.stringify([hostId, sessionId]);
+      drafts.adopt(nextKey, adoptedDraft);
+      clearSubmittedDraft(
+        drafts,
+        "new-task",
+        submitted.draft,
+        submitted.hostId,
+        submitted.projectId,
+      );
+      submitted.key = nextKey;
+      submitted.draft = adoptedDraft;
     },
     onLateAdmission() {
-      drafts.clear(submitted.key, submitted.draft);
+      clearSubmittedDraft(
+        drafts,
+        submitted.key,
+        submitted.draft,
+        submitted.hostId,
+        submitted.projectId,
+      );
     },
   };
 }
@@ -301,47 +369,60 @@ export function Conversation({
   editingScope.current = draftKey;
   const text = draft.text;
   const quotes = draft.quotes ?? [];
-  const canvasTask = draft.canvasTask;
+  const canvasTask = readScopedCanvasTask(draft, hostId, projectId);
   const annotations = useMemo(
     () => draft.annotations ?? [],
     [draft.annotations],
   );
   const removeCanvasTaskAnnotation = useCallback(
     (id: string) => {
-      const currentTask = drafts.get(draftKey).canvasTask;
+      const currentDraft = drafts.get(draftKey);
+      const currentTask = readScopedCanvasTask(currentDraft, hostId, projectId);
       if (!currentTask) return;
       const nextAnnotations = currentTask.annotations.filter(
         (entry) => entry.id !== id,
       );
-      if (
-        nextAnnotations.length === 0 &&
-        currentTask.tokenOverrides.length === 0
-      ) {
-        drafts.update(draftKey, { canvasTask: undefined });
-      } else {
-        drafts.update(draftKey, {
-          canvasTask: { ...currentTask, annotations: nextAnnotations },
-        });
-      }
+      const nextTask =
+        nextAnnotations.length === 0 && currentTask.tokenOverrides.length === 0
+          ? undefined
+          : { ...currentTask, annotations: nextAnnotations };
+      drafts.update(
+        draftKey,
+        patchScopedCanvasTask(
+          currentDraft,
+          hostId,
+          projectId,
+          nextTask,
+          !session,
+        ),
+      );
     },
-    [draftKey, drafts],
+    [draftKey, drafts, hostId, projectId, session],
   );
   const removeCanvasTaskToken = useCallback(
     (name: string) => {
-      const currentTask = drafts.get(draftKey).canvasTask;
+      const currentDraft = drafts.get(draftKey);
+      const currentTask = readScopedCanvasTask(currentDraft, hostId, projectId);
       if (!currentTask) return;
       const nextTokens = currentTask.tokenOverrides.filter(
         (entry) => entry.name !== name,
       );
-      if (currentTask.annotations.length === 0 && nextTokens.length === 0) {
-        drafts.update(draftKey, { canvasTask: undefined });
-      } else {
-        drafts.update(draftKey, {
-          canvasTask: { ...currentTask, tokenOverrides: nextTokens },
-        });
-      }
+      const nextTask =
+        currentTask.annotations.length === 0 && nextTokens.length === 0
+          ? undefined
+          : { ...currentTask, tokenOverrides: nextTokens };
+      drafts.update(
+        draftKey,
+        patchScopedCanvasTask(
+          currentDraft,
+          hostId,
+          projectId,
+          nextTask,
+          !session,
+        ),
+      );
     },
-    [draftKey, drafts],
+    [draftKey, drafts, hostId, projectId, session],
   );
   const saveAnnotation = useCallback(
     (entry: Annotation) => {
@@ -876,6 +957,8 @@ export function Conversation({
       key: draftKey,
       scope: submissionScope,
       draft,
+      hostId,
+      projectId,
       preserveDraft: options?.preserveDraft,
     };
     submission.current = submitted;
@@ -895,7 +978,15 @@ export function Conversation({
         submissionCallbacks(drafts, hostId, submitted),
       );
       if (accepted) {
-        if (!submitted.preserveDraft) drafts.clear(submitted.key, draft);
+        if (!submitted.preserveDraft) {
+          clearSubmittedDraft(
+            drafts,
+            submitted.key,
+            submitted.draft,
+            submitted.hostId,
+            submitted.projectId,
+          );
+        }
         follow.current = true;
         setAway(false);
         positions.delete(positionScope);
@@ -1834,15 +1925,57 @@ export function Conversation({
               ...(current.quotes ?? []),
               ...extracted.quotes,
             ];
-            const combinedCanvasTask = restored.canvasTask
-              ? mergeCanvasTasks(current.canvasTask, restored.canvasTask)
-              : current.canvasTask;
+            const scopedCurrentCanvasTask = readScopedCanvasTask(
+              current,
+              hostId,
+              projectId,
+            );
+            const scopedRestoredCanvasTask = restored.canvasTask
+              ? {
+                  ...restored.canvasTask,
+                  hostId: restored.canvasTask.hostId ?? hostId,
+                  projectId: restored.canvasTask.projectId ?? projectId ?? "",
+                }
+              : undefined;
+            const canvasMerge = scopedRestoredCanvasTask
+              ? mergeCanvasTasks(
+                  scopedCurrentCanvasTask,
+                  scopedRestoredCanvasTask,
+                )
+              : ({ ok: true, task: scopedCurrentCanvasTask } as const);
             const canRestore =
               combined.length <= 20 &&
               combinedQuotes.length <= 20 &&
-              !annotationError(combinedAnnotations);
+              !annotationError(combinedAnnotations) &&
+              canvasMerge.ok;
+            // When the structured merge cannot proceed (e.g. draft already holds a different
+            // canvas or combined counts exceed limits), keep the existing draft intact and
+            // preserve the queued message as lossless plain text without any embedded v1 trailer.
+            const fallbackEntryText =
+              restored.canvasTask &&
+              !restored.annotations.length &&
+              !extracted.references.length &&
+              !extracted.quotes.length
+                ? [
+                    restoredText,
+                    restored.rawCanvasTaskPrompt ??
+                      formatCanvasTaskPrompt(restored.canvasTask),
+                  ]
+                    .filter(Boolean)
+                    .join("\n\n")
+                : stripCanvasTaskTrailer(entry.text);
+            const nextCanvasTaskPatch = patchScopedCanvasTask(
+              current,
+              hostId,
+              projectId,
+              canRestore ? canvasMerge.task : scopedCurrentCanvasTask,
+              !session,
+            );
             drafts.update(draftKey, {
-              text: [current.text, canRestore ? restoredText : entry.text]
+              text: [
+                current.text,
+                canRestore ? restoredText : fallbackEntryText,
+              ]
                 .filter(Boolean)
                 .join("\n\n"),
               references: {
@@ -1852,7 +1985,7 @@ export function Conversation({
               annotations: canRestore
                 ? combinedAnnotations
                 : current.annotations,
-              canvasTask: canRestore ? combinedCanvasTask : current.canvasTask,
+              ...nextCanvasTaskPatch,
               quotes: canRestore
                 ? combinedQuotes.length > 0
                   ? combinedQuotes
@@ -1891,7 +2024,16 @@ export function Conversation({
                     onRemoveAnnotation={removeCanvasTaskAnnotation}
                     onRemoveToken={removeCanvasTaskToken}
                     onClear={() =>
-                      drafts.update(draftKey, { canvasTask: undefined })
+                      drafts.update(
+                        draftKey,
+                        patchScopedCanvasTask(
+                          drafts.get(draftKey),
+                          hostId,
+                          projectId,
+                          undefined,
+                          !session,
+                        ),
+                      )
                     }
                     onFocusComposer={() =>
                       setComposerFocus((value) => value + 1)

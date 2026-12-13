@@ -2975,3 +2975,34 @@ it("aligns composer input typography with session message body typography", () =
   expect(ruleBody(".new-task")).toContain("font-size: 13.5px");
   expect(ruleBody(".sidebar-footer > button")).toContain("font-size: 13.5px");
 });
+
+it("refuses to submit a canvasTask whose hostId or projectId does not match the active Composer scope", async () => {
+  mocks.send.mockResolvedValue(true);
+  render(
+    <Harness
+      hostId="local"
+      projectId="proj-b"
+      canvasTask={{
+        canvasId: "file:design/a.html",
+        hostId: "local",
+        projectId: "proj-a",
+        canvasTitle: "Project A Canvas",
+        sourcePath: "design/a.html",
+        annotations: [
+          {
+            id: "ann-1",
+            artboardId: "desktop",
+            artboardTitle: "Desktop",
+            x: 10,
+            y: 20,
+            comment: "Do not leak to proj-b",
+          },
+        ],
+        tokenOverrides: [],
+      }}
+    />,
+  );
+  fireEvent.click(screen.getByText("发送"));
+  await screen.findByText(/待发送的画布标注任务属于其他主机或项目/);
+  expect(mocks.send).not.toHaveBeenCalled();
+});

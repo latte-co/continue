@@ -1186,4 +1186,109 @@ describe("DesignCanvasPane", () => {
     ).toBeNull();
     expect(onDirectSendTask).not.toHaveBeenCalled();
   });
+
+  it("enforces the 30-annotation limit, populates ownership scope metadata, and surfaces stage rejection without closing the drawer", async () => {
+    const onDispatchTask = vi.fn(() => "输入框中已有其他画布的待发送标注任务");
+    const tab: CanvasTab = {
+      id: "canvas:cap-and-error",
+      kind: "canvas",
+      title: "Page B",
+      source: { type: "file", path: "design/desktop.html" },
+    };
+
+    const { container } = render(
+      <DesignCanvasPane
+        hostId="ssh-1"
+        project={sampleProject}
+        tab={tab}
+        active
+        connected
+        viewMode="canvas"
+        reloadTrigger={0}
+        onDispatchTask={onDispatchTask}
+      />,
+    );
+
+    await waitFor(() => {
+      expect(
+        container.querySelector("iframe.design-artboard-iframe"),
+      ).not.toBeNull();
+    });
+
+    fireEvent.click(screen.getByRole("radio", { name: /标注/ }));
+    const shield = container.querySelector(
+      ".design-artboard-shield",
+    ) as HTMLDivElement;
+    const iframe = container.querySelector(
+      "iframe.design-artboard-iframe",
+    ) as HTMLIFrameElement;
+    const nonce =
+      (iframe.getAttribute("srcdoc") ?? "").match(/var NONCE="([^"]+)"/)?.[1] ??
+      "";
+
+    for (let i = 1; i <= 30; i++) {
+      fireEvent.click(shield, { clientX: 20 + i, clientY: 20 + i });
+      act(() => {
+        window.dispatchEvent(
+          new MessageEvent("message", {
+            source: iframe.contentWindow,
+            data: {
+              channel: CANVAS_CHANNEL,
+              version: CANVAS_PROTOCOL_VERSION,
+              nonce,
+              type: "inspect-result",
+              requestId: i,
+              element: null,
+            },
+          }),
+        );
+      });
+      const input = await screen.findByLabelText("设计修改任务描述");
+      fireEvent.change(input, { target: { value: `标注 #${i}` } });
+      fireEvent.click(screen.getByRole("button", { name: "添加标注" }));
+    }
+
+    // Attempting to add a 31st annotation is blocked with clear user feedback.
+    fireEvent.click(shield, { clientX: 80, clientY: 80 });
+    act(() => {
+      window.dispatchEvent(
+        new MessageEvent("message", {
+          source: iframe.contentWindow,
+          data: {
+            channel: CANVAS_CHANNEL,
+            version: CANVAS_PROTOCOL_VERSION,
+            nonce,
+            type: "inspect-result",
+            requestId: 31,
+            element: null,
+          },
+        }),
+      );
+    });
+    expect(screen.getByText(/单次最多添加 30 条画布标注/)).toBeTruthy();
+    expect(screen.queryByLabelText("设计修改任务描述")).toBeNull();
+
+    // Open tasks drawer -> shows (30/30) and clicking stage sends canvasId/hostId/projectId.
+    fireEvent.click(screen.getByRole("button", { name: "标注任务清单" }));
+    expect(screen.getByText("标注任务 (30/30)")).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: /填入对话/ }));
+
+    expect(onDispatchTask).toHaveBeenCalledTimes(1);
+    expect(onDispatchTask).toHaveBeenCalledWith(
+      expect.objectContaining({
+        canvasId: "file:design/desktop.html",
+        hostId: "ssh-1",
+        projectId: "proj-1",
+        sourcePath: "design/desktop.html",
+        annotations: expect.arrayContaining([
+          expect.objectContaining({ comment: "标注 #30" }),
+        ]),
+      }),
+    );
+    // Error string returned by onDispatchTask stays visible and drawer remains open with annotations intact.
+    expect(
+      screen.getByText("输入框中已有其他画布的待发送标注任务"),
+    ).toBeTruthy();
+    expect(screen.getByText("标注任务 (30/30)")).toBeTruthy();
+  });
 });
