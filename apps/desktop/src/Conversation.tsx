@@ -45,6 +45,7 @@ import type {
   TurnChanges,
 } from "./protocol";
 import type { Host } from "./api";
+import type { SendCallbacks } from "./useWorkbench";
 import type { HostedProject } from "./projectCatalog";
 import type { SubagentsState } from "./useSubagents";
 import {
@@ -146,7 +147,7 @@ interface Props {
     permissionMode: string | null,
     providerSelection?: import("./protocol").ProviderSelection | null,
     providerName?: string | null,
-    onLateAdmission?: (sessionId: string) => void,
+    callbacks?: SendCallbacks,
   ) => Promise<boolean>;
   cancel: () => void | Promise<boolean>;
   approve: (id: string, allow: boolean) => Promise<void>;
@@ -162,22 +163,26 @@ type Submission = {
   scope: string;
   draft: Draft;
   preserveDraft?: boolean;
-  accepted?: boolean;
 };
 
 // A pending receipt can outlive this render and the selected conversation.
 // Retain only the submitted version, never the transcript or the active editor.
-function lateAdmissionHandler(
+function submissionCallbacks(
   drafts: DraftStore,
   hostId: string,
   submitted: Submission,
-) {
+): SendCallbacks | undefined {
   if (submitted.preserveDraft) return undefined;
-  return (sessionId: string) => {
-    submitted.accepted = true;
-    drafts.clear(submitted.key, submitted.draft);
-    if (submitted.key === "new-task")
-      drafts.clear(JSON.stringify([hostId, sessionId]), submitted.draft);
+  return {
+    onSessionCreated(sessionId) {
+      if (submitted.key !== "new-task") return;
+      submitted.key = JSON.stringify([hostId, sessionId]);
+      drafts.adopt(submitted.key, submitted.draft);
+      drafts.clear("new-task", submitted.draft);
+    },
+    onLateAdmission() {
+      drafts.clear(submitted.key, submitted.draft);
+    },
   };
 }
 
@@ -315,51 +320,18 @@ export function Conversation({
     if (draft.skillCreator && projectName && !settingsOpen)
       setComposerFocus((value) => value + 1);
   }, [draft.skillCreator, projectName, settingsOpen]);
-  const previousDraftKey = useRef(draftKey);
-  const migrated = useRef<string | null>(null);
   const submission = useRef<Submission | null>(null);
-  const pendingNewTaskMigration =
-    submission.current?.key === "new-task" &&
-    !submission.current.preserveDraft &&
-    previousDraftKey.current === "new-task" &&
-    draftKey !== "new-task";
-  useLayoutEffect(() => {
-    if (
-      submission.current?.key === "new-task" &&
-      !submission.current.preserveDraft &&
-      previousDraftKey.current === "new-task" &&
-      draftKey !== "new-task"
-    ) {
-      const submitted = submission.current;
-      drafts.adopt(draftKey, submitted.draft);
-      migrated.current = draftKey;
-      if (submitted.accepted !== undefined) {
-        if (submitted.accepted) drafts.clear(draftKey, submitted.draft);
-        drafts.clear(submitted.key, submitted.draft);
-      }
-    }
-    previousDraftKey.current = draftKey;
-  }, [draftKey, sending, drafts]);
   const currentSubmission = submission.current;
   const sendingInCurrentScope =
     sending &&
     !!currentSubmission &&
     currentSubmission.scope === submissionScope &&
-    (currentSubmission.key === draftKey ||
-      migrated.current === draftKey ||
-      pendingNewTaskMigration);
+    currentSubmission.key === draftKey;
   const concealSubmitted =
     sendingInCurrentScope &&
-    !currentSubmission?.preserveDraft &&
     connected &&
-    !!currentSubmission &&
-    (pendingNewTaskMigration
-      ? !draft.text &&
-        !draft.references.entries.length &&
-        !draft.quotes?.length &&
-        !draft.annotations?.length &&
-        !draft.skillCreator
-      : drafts.isCurrent(draftKey, currentSubmission.draft));
+    !currentSubmission.preserveDraft &&
+    drafts.isCurrent(draftKey, currentSubmission.draft);
   const agentId = session?.agent ?? agent?.id ?? "claude";
   const agentName =
     agent?.id === agentId
@@ -826,6 +798,8 @@ export function Conversation({
   ): Promise<boolean> {
     if (
       !prompt.trim() ||
+      editingScope.current !== draftKey ||
+      (!options?.preserveDraft && !drafts.isCurrent(draftKey, draft)) ||
       sending ||
       queueEditing ||
       !connected ||
@@ -836,7 +810,6 @@ export function Conversation({
       session?.archived
     )
       return false;
-    migrated.current = null;
     const submitted: Submission = {
       key: draftKey,
       scope: submissionScope,
@@ -857,14 +830,10 @@ export function Conversation({
         permissionMode,
         effectiveSelection ?? undefined,
         effectiveSelection ? effectiveName : undefined,
-        lateAdmissionHandler(drafts, hostId, submitted),
+        submissionCallbacks(drafts, hostId, submitted),
       );
-      submitted.accepted ??= accepted;
-      if (submitted.accepted) {
-        if (!submitted.preserveDraft) {
-          drafts.clear(draftKey, draft);
-          if (migrated.current) drafts.clear(migrated.current, draft);
-        }
+      if (accepted) {
+        if (!submitted.preserveDraft) drafts.clear(submitted.key, draft);
         follow.current = true;
         setAway(false);
         positions.delete(positionScope);
@@ -872,9 +841,6 @@ export function Conversation({
       }
       return false;
     } finally {
-      submitted.accepted ??= false;
-      if (!submitted.preserveDraft && migrated.current)
-        drafts.clear(draftKey, draft);
       setSending(false);
     }
   }
@@ -1056,7 +1022,7 @@ export function Conversation({
   } else if (exitingFromSend.current && draftKey !== "new-task") {
     if (
       sendTargetDraftKey.current === null &&
-      (sending || concealSubmitted || submission.current?.key === "new-task")
+      (sending || concealSubmitted || submission.current?.key === draftKey)
     ) {
       sendTargetDraftKey.current = draftKey;
     } else if (draftKey !== sendTargetDraftKey.current) {
@@ -1895,6 +1861,7 @@ export function Conversation({
           onRemoveSkillCreator={() =>
             drafts.update(draftKey, { skillCreator: undefined })
           }
+          readDraft={() => drafts.get(draftKey)}
           referenceState={draft.references}
           onReferencesChange={(references) =>
             drafts.update(draftKey, { references })

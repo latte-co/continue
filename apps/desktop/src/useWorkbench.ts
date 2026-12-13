@@ -138,12 +138,17 @@ type HostInitialization = {
   reused: boolean;
 };
 
+export type SendCallbacks = {
+  onSessionCreated?: (sessionId: string) => void;
+  onLateAdmission?: (sessionId: string) => void;
+};
+
 type SendReceipt = {
   scope: string;
   id: string;
+  sessionKey: string;
   sessionId: string;
   confirmed: boolean;
-  error?: string;
   onLateAdmission?: (sessionId: string) => void;
 };
 
@@ -1852,30 +1857,33 @@ export function useWorkbench() {
     predictionEpoch.current++;
     setPrediction(null);
   }
-  const pendingSend = useRef<
-    | {
+  const pendingSends = useRef(
+    new BoundedMap<
+      string,
+      {
         id: string;
-        host: string;
-        session: string;
         text: string;
         model: string | null;
         effort: Effort | null;
         permission_mode: string | null;
       }
-    | undefined
-  >(undefined);
+    >(MAX_EVIDENCE_ENTRIES),
+  );
   const sendReceipts = useRef(
     new BoundedMap<string, SendReceipt>(MAX_EVIDENCE_ENTRIES),
   );
+  const sendError = useRef<{ id: string; detail: string } | null>(null);
   const confirmSend = useCallback((scope: string, id: string) => {
     const receipt = sendReceipts.current.get(id);
     if (!receipt || receipt.scope !== scope) return;
     sendReceipts.current.delete(id);
     receipt.confirmed = true;
-    if (pendingSend.current?.id === id) {
-      pendingSend.current = undefined;
-      if (receipt.error)
-        setError((current) => (current === receipt.error ? "" : current));
+    if (pendingSends.current.get(receipt.sessionKey)?.id === id)
+      pendingSends.current.delete(receipt.sessionKey);
+    if (sendError.current?.id === id) {
+      const { detail } = sendError.current;
+      sendError.current = null;
+      setError((current) => (current === detail ? "" : current));
     }
     receipt.onLateAdmission?.(receipt.sessionId);
   }, []);
@@ -5175,6 +5183,7 @@ export function useWorkbench() {
     revision: number,
     providerSelection?: ProviderSelection | null,
     providerName?: string | null,
+    onSessionCreated?: (sessionId: string) => void,
   ): Promise<Session | undefined> {
     if (!project || !agent?.available) return;
     const r = await request(hostId, {
@@ -5185,6 +5194,7 @@ export function useWorkbench() {
       ...(providerName ? { provider_name: providerName } : {}),
     });
     if (r.kind === "session") {
+      onSessionCreated?.(r.session.id);
       if (
         selection.current.hostId === hostId &&
         selection.current.projectId === project.id
@@ -5253,7 +5263,7 @@ export function useWorkbench() {
     permission_mode: string | null,
     provider_selection?: ProviderSelection | null,
     provider_name?: string | null,
-    onLateAdmission?: (sessionId: string) => void,
+    callbacks?: SendCallbacks,
   ): Promise<boolean> {
     if (project && isSubagentPanelCommand(text)) {
       openSubagents(workspaceId);
@@ -5279,6 +5289,7 @@ export function useWorkbench() {
     }
     if (!connected || !text.trim() || sending.current) return false;
     sending.current = true;
+    sendError.current = null;
     invalidatePrediction();
     let retireUnadmitted = () => {};
     let wakeTargetId: string | null = null;
@@ -5290,13 +5301,14 @@ export function useWorkbench() {
           navigationRevision.current,
           provider_selection,
           provider_name,
+          callbacks?.onSessionCreated,
         ));
       if (!target) return false;
-      const old = pendingSend.current;
+      // Retry identity belongs to the persisted session, even across reconnects.
+      const sessionKey = agentSessionKey(hostId, target.id);
+      const old = pendingSends.current.get(sessionKey);
       const id =
-        old?.host === hostId &&
-        old.session === target.id &&
-        old.text === text &&
+        old?.text === text &&
         old.model === model &&
         old.effort === effort &&
         old.permission_mode === permission_mode
@@ -5317,19 +5329,18 @@ export function useWorkbench() {
         ),
       );
       retireUnadmitted = capturePredictionRetirement(sendScope, id);
-      pendingSend.current = {
+      pendingSends.current.set(sessionKey, {
         id,
-        host: hostId,
-        session: target.id,
         text,
         model,
         effort,
         permission_mode,
-      };
+      });
       // Register before IPC. The event stream can beat even a failed RPC.
       receipt = {
         scope: sendScope,
         id,
+        sessionKey,
         sessionId: target.id,
         confirmed: false,
       };
@@ -5355,9 +5366,8 @@ export function useWorkbench() {
             }
           : undefined,
       );
-      if (pendingSend.current?.id === id) pendingSend.current = undefined;
+      pendingSends.current.delete(sessionKey);
       deferredUnreadReasons.current.delete(JSON.stringify([hostId, target.id]));
-      const sessionKey = agentSessionKey(hostId, target.id);
       setAgentSessionTransitions((old) => {
         if (old[sessionKey]?.phase !== "error") return old;
         const next = { ...old };
@@ -5408,9 +5418,9 @@ export function useWorkbench() {
         if (receipt) sendReceipts.current.delete(receipt.id);
         retireUnadmitted();
       } else if (receipt) {
-        receipt.onLateAdmission = onLateAdmission;
+        receipt.onLateAdmission = callbacks?.onLateAdmission;
         if (detail !== undefined) {
-          receipt.error = detail;
+          sendError.current = { id: receipt.id, detail };
           wakeTargetId = receipt.sessionId;
         }
       }

@@ -18,13 +18,23 @@ import {
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { renderWithStatus } from "./test/renderWithStatus";
 import { Conversation } from "./Conversation";
+import { SessionMentionsContext } from "./SessionMentions";
 import { DraftStore } from "./drafts";
 import type { Event, Session } from "./protocol";
 const mocks = vi.hoisted(() => ({
   request: vi.fn(),
   modelPicker: vi.fn(),
+  storeFile: vi.fn(),
 }));
-vi.mock("./api", () => ({ request: mocks.request, message: String }));
+vi.mock("./api", () => ({
+  request: mocks.request,
+  message: String,
+  chooseReferencePath: async () => "/new.txt",
+}));
+vi.mock("./pasteAttachments", async (original) => ({
+  ...(await original<typeof import("./pasteAttachments")>()),
+  storePastedFile: mocks.storeFile,
+}));
 vi.mock("./useAgentPreferences", () => ({
   useAgentPreferences: () => ({
     model: null,
@@ -558,6 +568,7 @@ it.each([true, false])(
     const view = render(<Conversation {...p} />);
     fireEvent.change(input(), { target: { value: "first send" } });
     fireEvent.click(screen.getByRole("button", { name: "发送任务" }));
+    act(() => p.send.mock.calls[0][6].onSessionCreated("created"));
     view.rerender(<Conversation {...p} session={session("created")} />);
     expect(input().value).toBe("");
     expect(p.drafts.get(JSON.stringify(["local", "created"])).text).toBe(
@@ -581,18 +592,175 @@ it.each([false, true])(
     await act(async () => {
       fireEvent.click(screen.getByRole("button", { name: "发送任务" }));
     });
+    act(() => p.send.mock.calls[0][6].onSessionCreated("created"));
     view.rerender(<Conversation {...p} session={session("created")} />);
     expect(input().value).toBe("first send");
     if (retyped) {
       fireEvent.change(input(), { target: { value: "" } });
       fireEvent.change(input(), { target: { value: "first send" } });
     }
-    const onLateAdmission = p.send.mock.calls[0][6];
+    const { onLateAdmission } = p.send.mock.calls[0][6];
     act(() => onLateAdmission("created"));
     expect(input().value).toBe(retyped ? "first send" : "");
     expect(p.drafts.get("new-task").text).toBe("");
   },
 );
+it("only adopts a first send into its created session after navigating away", async () => {
+  const p = props();
+  let finish!: (accepted: boolean) => void;
+  p.send.mockImplementationOnce(
+    () =>
+      new Promise<boolean>((resolve) => {
+        finish = resolve;
+      }),
+  );
+  const view = render(<Conversation {...p} />);
+  fireEvent.change(input(), { target: { value: "first send" } });
+  fireEvent.click(screen.getByRole("button", { name: "发送任务" }));
+  view.rerender(<Conversation {...p} session={session("unrelated")} />);
+  const { onSessionCreated, onLateAdmission } = p.send.mock.calls[0][6];
+  act(() => onSessionCreated("created"));
+  await act(async () => finish(false));
+  expect(input().value).toBe("");
+  expect(p.drafts.get("new-task").text).toBe("");
+  view.rerender(<Conversation {...p} session={session("created")} />);
+  expect(input().value).toBe("first send");
+  act(() => onLateAdmission("created"));
+  expect(input().value).toBe("");
+});
+it("aborts a retry when its late receipt clears the draft during snapshot staging", async () => {
+  const p = props();
+  p.send.mockResolvedValue(false);
+  const key = JSON.stringify(["local", "s"]);
+  p.drafts.update(key, {
+    text: "send once",
+    references: {
+      scope: "local:p:claude",
+      entries: [
+        {
+          path: "session://remote/other",
+          name: "Other",
+          directory: false,
+          sessionRef: {
+            hostId: "remote",
+            hostName: "Remote",
+            projectId: "p",
+            sessionId: "other",
+          },
+        },
+      ],
+    },
+  });
+  let resume!: () => void;
+  const stage = vi
+    .fn()
+    .mockResolvedValueOnce(undefined)
+    .mockImplementationOnce(
+      () =>
+        new Promise<void>((resolve) => {
+          resume = resolve;
+        }),
+    );
+  render(
+    <SessionMentionsContext.Provider
+      value={{
+        stageSessionSnapshots: stage,
+        instantSessions: () => [],
+        searchSessions: async () => [],
+        openSessionReference: async () => {},
+        resolveSessionMeta: (ref) => ref,
+      }}
+    >
+      <Conversation {...p} session={session("s")} />
+    </SessionMentionsContext.Provider>,
+  );
+  const submit = () =>
+    fireEvent.click(screen.getByRole("button", { name: "发送任务" }));
+  const original = p.drafts.get(key);
+  await act(async () => {
+    submit();
+  });
+  expect(p.send).toHaveBeenCalledOnce();
+  submit();
+  expect(stage).toHaveBeenCalledTimes(2);
+  act(() => p.send.mock.calls[0][6].onLateAdmission("s"));
+  expect(p.drafts.get(key).text).toBe("");
+  // Restoring identical contents creates a new draft, not permission to resume the old retry.
+  act(() => p.drafts.update(key, original));
+  await act(async () => resume());
+  expect(p.send).toHaveBeenCalledOnce();
+  await act(async () => {
+    submit();
+  });
+  expect(p.send).toHaveBeenCalledTimes(2);
+  expect(p.send.mock.calls[1][0]).toBe(p.send.mock.calls[0][0]);
+});
+
+it.each(["reference", "upload"])(
+  "keeps only the new %s when a late receipt clears the draft during file selection",
+  async (kind) => {
+    const p = props();
+    p.send.mockResolvedValue(false);
+    const key = JSON.stringify(["local", "s"]);
+    p.drafts.update(key, {
+      text: "already sent",
+      references: {
+        scope: "local:p:claude",
+        entries: [
+          {
+            path: "/old.txt",
+            name: "old.txt",
+            directory: false,
+            attachmentKind: "file",
+          },
+        ],
+      },
+    });
+    let finish!: () => void;
+    const entry = { path: "/new.txt", name: "new.txt", directory: false };
+    const base = mocks.request.getMockImplementation()!;
+    mocks.request.mockImplementation((host, req) =>
+      req.method === "resolve_reference"
+        ? new Promise((resolve) => {
+            finish = () => resolve({ kind: "file_reference", entry });
+          })
+        : base(host, req),
+    );
+    mocks.storeFile.mockReset().mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          finish = () => resolve({ ...entry, attachmentKind: "file" });
+        }),
+    );
+    render(<Conversation {...p} session={session("s")} />);
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "发送任务" }));
+    });
+    fireEvent.click(screen.getByRole("button", { name: "添加文件" }));
+    if (kind === "reference") {
+      fireEvent.click(screen.getByRole("menuitem", { name: /引用工作区文件/ }));
+      fireEvent.click(screen.getByRole("button", { name: "引用本机路径…" }));
+      fireEvent.click(screen.getByRole("button", { name: "选择文件并引用…" }));
+    } else {
+      fireEvent.click(screen.getByRole("menuitem", { name: /添加本机文件/ }));
+      fireEvent.change(screen.getByLabelText("选择本机附件"), {
+        target: { files: [new File(["new"], "new.txt")] },
+      });
+    }
+    await waitFor(() => expect(finish).toBeTypeOf("function"));
+    act(() => p.send.mock.calls[0][6].onLateAdmission("s"));
+    expect(p.drafts.get(key).references.entries).toEqual([]);
+    await act(async () => finish());
+    const current = p.drafts.get(key);
+    expect(current.text).toBe("");
+    expect(current.references.entries.map((item) => item.path)).toEqual([
+      "/new.txt",
+    ]);
+    if (kind === "reference")
+      expect(current.references.entries[0].inlineOffset).toBe(0);
+  },
+);
+
 it("a late accepted send cannot clear a new draft written after navigation", async () => {
   const p = props();
   let finish!: (value: boolean) => void;
@@ -662,7 +830,10 @@ it.each([true, false])(
   "reconciles a session render that arrives after a fast send response (accepted=%s)",
   async (accepted) => {
     const p = props();
-    p.send.mockResolvedValue(accepted);
+    p.send.mockImplementation(async (...args) => {
+      args[6].onSessionCreated("created");
+      return accepted;
+    });
     const view = render(<Conversation {...p} />);
     fireEvent.change(input(), { target: { value: "fast response" } });
     await act(async () =>
@@ -1814,7 +1985,7 @@ it("keeps a pending send disabled when polling reports running, then sends the n
     null,
     undefined,
     undefined,
-    expect.any(Function),
+    expect.objectContaining({ onLateAdmission: expect.any(Function) }),
   );
   expect(input().value).toBe("");
 });
@@ -1916,7 +2087,7 @@ it("can queue a follow-up while the current turn runs with a single composer act
       null,
       undefined,
       undefined,
-      expect.any(Function),
+      expect.objectContaining({ onLateAdmission: expect.any(Function) }),
     ),
   );
   expect(p.cancel).not.toHaveBeenCalled();
@@ -2172,7 +2343,7 @@ it("takes a queued message into the composer, retains existing draft, annotation
     null,
     undefined,
     undefined,
-    expect.any(Function),
+    expect.objectContaining({ onLateAdmission: expect.any(Function) }),
   );
 });
 
@@ -2270,7 +2441,7 @@ it("retains draft and restored references when taking a queued message with an a
     null,
     undefined,
     undefined,
-    expect.any(Function),
+    expect.objectContaining({ onLateAdmission: expect.any(Function) }),
   );
 });
 
@@ -2482,6 +2653,7 @@ it("keeps the composer empty when a new-task submission migrates into its create
   const view = render(<Conversation {...p} session={undefined} />);
   fireEvent.change(input(), { target: { value: "新任务的第一条消息" } });
   fireEvent.click(screen.getByRole("button", { name: "发送任务" }));
+  act(() => p.send.mock.calls[0][6].onSessionCreated("created"));
   // The session materializes (persistSession) and execution starts streaming.
   view.rerender(
     <Conversation
@@ -2545,6 +2717,7 @@ it("clears rich-mode text, inline references, and attachments when a new-task se
   });
   const view = render(<Conversation {...p} session={undefined} />);
   fireEvent.click(screen.getByRole("button", { name: "发送任务" }));
+  act(() => p.send.mock.calls[0][6].onSessionCreated("created-provider"));
   // The created session materializes with a custom provider_selection (changing
   // Composer's catalogScope) while send_queued is still awaiting confirmation.
   const createdSession = {
@@ -3047,7 +3220,7 @@ it("displays, removes, guards slash commands, and submits side-chat quotes added
       null,
       undefined,
       undefined,
-      expect.any(Function),
+      expect.objectContaining({ onLateAdmission: expect.any(Function) }),
     ),
   );
   await waitFor(() => expect(p.drafts.get(draftKey).quotes).toBeUndefined());
@@ -3296,7 +3469,7 @@ it("preserves Side Chat quote provenance when taking a genuinely forwarded queue
     null,
     undefined,
     undefined,
-    expect.any(Function),
+    expect.objectContaining({ onLateAdmission: expect.any(Function) }),
   );
 });
 
@@ -3707,6 +3880,7 @@ it("keeps loading models and commands for the session's locked Provider after a 
   p.send.mockImplementationOnce(async () => {
     // Simulate `persistSession` succeeding (`create_session` locked `provider-a`)
     // while `sending` is still true, followed by `send_queued` failing (`return false`).
+    p.send.mock.calls[0][6].onSessionCreated(lockedSession.id);
     view.rerender(<Conversation {...p} session={lockedSession} />);
     return false;
   });

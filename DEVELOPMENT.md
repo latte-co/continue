@@ -880,6 +880,12 @@ stale responses by connection identity and daemon ID. No Send is retried.
 
 Draft acknowledgement uses content versions in the in-memory DraftStore. Duplicate input updates and empty-reference scope initialization retain the submitted version; actual text, preset, reference or host/project/Agent scope edits advance it. A successful acknowledgement clears only its version, including after first-send session adoption. Failures and unknown transport outcomes retain the draft without replay. Deleting and retyping the same text is a new edit and survives an older acknowledgement.
 
+Only the session ID returned by `create_session` can adopt the first submitted
+draft. Navigation never moves it. After asynchronous preparation, including
+cross-host snapshot staging, the composer rechecks the submitted version before
+sending. File selection and uploads merge new references into the current draft
+so an intervening acknowledgement cannot restore old text or attachments.
+
 Ordinary desktop `SendQueued` requests wait for an actor receipt within the negotiated
 server control budget measured from frame receipt. A timeout can still precede
 durable admission. The desktop tracks up to 256 outstanding request IDs in memory
@@ -1505,7 +1511,9 @@ and an older same-ID continuation or durable identity still preserves generic /
 unknown errors. Without matching admission evidence the desktop returns false
 and retains the pending request identity and draft. Typed rejection retires only
 its captured prediction token. An explicit retry with identical text and launch
-parameters reuses the request ID until admission is confirmed.
+parameters reuses the request ID until admission is confirmed. The desktop keeps
+the latest pending identity per host and session in memory (up to 256 sessions).
+Sending in another session leaves the original retry identity intact.
 Selecting a different valid model creates a new ID on the next explicit Send;
 Accepted plus matching User/completed evidence permits that turn's later prediction
 only when no earlier unknown Send remains unresolved. No failure auto-replays input.

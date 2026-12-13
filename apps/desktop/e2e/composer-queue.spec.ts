@@ -2,6 +2,62 @@ import { expect, test } from "@playwright/test";
 import { MockWorkbenchHost } from "./mockTauri";
 
 test.describe("Continue web-ui message queue and narrow-viewport composer stacking", () => {
+  test("a timed-out first send stays with the created session across new-task navigation", async ({
+    page,
+  }) => {
+    const host = new MockWorkbenchHost();
+    const other = host.seedSession({
+      id: "other",
+      project_id: "proj-continue",
+      title: "Other session",
+    });
+    host.appendEvent(other.id, {
+      kind: "user",
+      text: "Earlier message",
+      request_id: "old",
+    });
+    host.delayAdmission = true;
+    await host.install(page);
+    await page.goto("/");
+    const composer = page.getByLabel("任务输入");
+    await composer.fill("message for A");
+    await page.getByRole("button", { name: "发送任务" }).click();
+    await expect
+      .poll(() =>
+        host.recordedRequests.some(
+          ({ request }) => request.method === "send_queued",
+        ),
+      )
+      .toBe(true);
+    const sent = host.recordedRequests.find(
+      ({ request }) => request.method === "send_queued",
+    )!.request;
+    if (sent.method !== "send_queued") throw new Error("Missing send");
+    expect(sent.session_id).not.toBe(other.id);
+    await expect(composer).toBeEnabled();
+    await expect(composer).toHaveValue("message for A");
+    await page.getByRole("button", { name: /新任务/ }).click();
+    await expect(composer).toHaveValue("");
+    await page.getByText(other.title).first().click();
+    await expect(page.getByText("Earlier message")).toBeVisible();
+    await expect(composer).toHaveValue("");
+    await page.getByText("新对话", { exact: true }).first().click();
+    await expect(composer).toHaveValue("message for A");
+    host.sessions.get(sent.session_id)!.status = "running";
+    host.appendEvent(sent.session_id, {
+      kind: "user",
+      request_id: sent.request_id,
+      text: sent.text,
+    });
+    await expect(
+      page.locator(".user-message").getByText(sent.text),
+    ).toBeVisible({ timeout: 12000 });
+    await expect(composer).toHaveValue("");
+    await page.getByText(other.title).first().click();
+    await expect(page.getByText("Earlier message")).toBeVisible();
+    await expect(composer).toHaveValue("");
+  });
+
   for (const receipt of ["user event", "queue entry"]) {
     test(`clears a timed-out send on its ${receipt} without replaying it`, async ({
       page,

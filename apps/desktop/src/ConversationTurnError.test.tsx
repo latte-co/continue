@@ -408,7 +408,7 @@ describe("Conversation TurnErrorRow integration", () => {
         null,
         undefined,
         undefined,
-        expect.any(Function),
+        expect.objectContaining({ onLateAdmission: expect.any(Function) }),
       );
     });
   });
