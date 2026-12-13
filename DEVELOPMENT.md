@@ -260,9 +260,9 @@ and are not performed by deterministic fixtures. See [Cursor design](docs/cursor
 ## Session annotations
 
 `annotations.ts` captures exact rendered-text offsets within one assistant message
-with an optional user comment; `AnnotationUI.tsx` provides selection actions, a
-compact pill Modal editor, inline draft highlights with speech-bubble badges, and
-a read-only history disclosure. Main and side-chat drafts store annotations in
+with an optional user comment. `AnnotationUI.tsx` provides selection actions, a
+compact editor, inline highlights with numbered margin markers, and a read-only
+history disclosure. Main and side-chat drafts store annotations in
 the existing App-lifetime `DraftStore`; editing them advances the submission version.
 Cross-message selections and UI controls are excluded. Anchors validate the exact
 quote before highlighting, with no fuzzy relocation after history projection changes.

@@ -405,10 +405,12 @@ To keep every page visually calm, dense, and cohesive:
 6. **Resting-Clean Inline Annotations**:
    Annotated assistant prose uses a restrained primary-tinted underline highlight
    at rest and aligns every marker onto a single right-hand vertical rail (in the
-   outer right gutter when space permits, otherwise flush-right) using a compact
-   `--radius-badge` hairline pill. Opening a marker reveals a header-banded
-   detail card with recessed quote surface; creating an annotation opens an
-   editor popover with an inline quote preview above the focus-ringed input well.
+   outer right gutter when space permits, otherwise flush-right). Each transparent
+   22 × 20 px marker pairs a short rounded accent line with a tabular number.
+   Both use the primary color on hover, on keyboard focus and while the detail
+   card is open. The card has a distinct header and a recessed quote.
+   Creating an annotation opens an editor popover with an inline quote preview
+   above the focused input.
 
 ---
 
