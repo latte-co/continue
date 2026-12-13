@@ -483,7 +483,7 @@ export function buildSandboxedPrototypeDocument(options: {
   const isInline = options.mode === "inline";
 
   const baseCss = [
-    `:root{${hostVarsCss}}`,
+    `:root{color-scheme:${effectiveTheme};${hostVarsCss}}`,
     overrideVarsCss ? `:root{${overrideVarsCss}}` : "",
     isInline
       ? "html,body{margin:0;height:auto !important;min-height:0 !important;overflow-x:hidden;background:transparent;}"
@@ -649,7 +649,10 @@ window.addEventListener("unhandledrejection",function(e){
   var d=e&&e.data;
   if(!d||d.channel!==CH||d.version!==VER||d.nonce!==NONCE)return;
   if(d.type==="theme"){
-    if(d.theme==="dark"||d.theme==="light")document.documentElement.dataset.theme=d.theme;
+    if(d.theme==="dark"||d.theme==="light"){
+      document.documentElement.dataset.theme=d.theme;
+      document.documentElement.style.colorScheme=d.theme;
+    }
     if(d.vars&&typeof d.vars==="object"){
       var keys=Object.keys(d.vars);
       for(var i=0;i<keys.length;i++){

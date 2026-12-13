@@ -144,6 +144,7 @@ describe("prototypeSandbox", () => {
     expect(wrapped).toContain("--radius-card:12px;");
     expect(wrapped).toContain('var NONCE="nonce-123"');
     expect(wrapped).toContain('data-theme="dark"');
+    expect(wrapped).toContain("color-scheme:dark;");
     expect(wrapped).toContain("background:transparent;");
     expect(wrapped).not.toContain("https://evil.example");
   });
