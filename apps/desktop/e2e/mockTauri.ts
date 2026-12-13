@@ -88,6 +88,7 @@ export class MockWorkbenchHost {
   connectAttempts = 0;
   disconnectedHosts = new Set<string>();
   nextTurnMode: "complete" | "approval" | "running" = "complete";
+  delayAdmission = false;
 
   private seq = 1;
   private queueRevision = 1;
@@ -400,6 +401,12 @@ export class MockWorkbenchHost {
       }
       case "send":
       case "send_queued": {
+        if (this.delayAdmission)
+          return {
+            kind: "error",
+            code: "admission_unknown",
+            message: "会话接收结果待确认",
+          };
         const s = this.sessions.get(req.session_id);
         if (!s)
           return { kind: "error", code: "not_found", message: "会话不存在" };

@@ -28,7 +28,7 @@ import { resolveSideChatNavigation } from "./sideChatNavigation";
 import { settledSideChatTitle } from "./SideChatHistory";
 import type { StandaloneSideChatTarget } from "./SideChatRecoveryDialog";
 import { requestSideWriteConfirmation } from "./sideWritePrompts";
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import {
   isSubagentPanelCommand,
   appCommandAction,
@@ -136,6 +136,20 @@ type HostInitialization = {
   hello: Extract<Response, { kind: "hello" }>;
   projects: Project[];
   reused: boolean;
+};
+
+export type SendCallbacks = {
+  onSessionCreated?: (sessionId: string) => void;
+  onLateAdmission?: (sessionId: string) => void;
+};
+
+type SendReceipt = {
+  scope: string;
+  id: string;
+  sessionKey: string;
+  sessionId: string;
+  confirmed: boolean;
+  onLateAdmission?: (sessionId: string) => void;
 };
 
 type HostSyncWatermark = {
@@ -1843,11 +1857,52 @@ export function useWorkbench() {
     predictionEpoch.current++;
     setPrediction(null);
   }
-  function harvestPredictionSend(
+  const pendingSends = useRef(
+    new BoundedMap<
+      string,
+      {
+        id: string;
+        text: string;
+        model: string | null;
+        effort: Effort | null;
+        permission_mode: string | null;
+      }
+    >(MAX_EVIDENCE_ENTRIES),
+  );
+  const sendReceipts = useRef(
+    new BoundedMap<string, SendReceipt>(MAX_EVIDENCE_ENTRIES),
+  );
+  const sendError = useRef<{ id: string; detail: string } | null>(null);
+  const confirmSend = useCallback((scope: string, id: string) => {
+    const receipt = sendReceipts.current.get(id);
+    if (!receipt || receipt.scope !== scope) return;
+    sendReceipts.current.delete(id);
+    receipt.confirmed = true;
+    if (pendingSends.current.get(receipt.sessionKey)?.id === id)
+      pendingSends.current.delete(receipt.sessionKey);
+    if (sendError.current?.id === id) {
+      const { detail } = sendError.current;
+      sendError.current = null;
+      setError((current) => (current === detail ? "" : current));
+    }
+    receipt.onLateAdmission?.(receipt.sessionId);
+  }, []);
+  function harvestSendEvents(
     scope: string,
     incoming: Event[],
     targetSession: string,
   ) {
+    if (sendReceipts.current.size) {
+      for (const { session_id, seq, event } of incoming) {
+        if (
+          session_id === targetSession &&
+          Number.isSafeInteger(seq) &&
+          seq > 0 &&
+          (event.kind === "user" || event.kind === "queued_message_sent")
+        )
+          confirmSend(scope, event.request_id);
+      }
+    }
     const observed = predictionAfterSend(
       predictionSends.current.get(scope),
       incoming,
@@ -2794,18 +2849,6 @@ export function useWorkbench() {
         disconnected as EventListener,
       );
   }, []);
-  const pendingSend = useRef<
-    | {
-        id: string;
-        host: string;
-        session: string;
-        text: string;
-        model: string | null;
-        effort: Effort | null;
-        permission_mode: string | null;
-      }
-    | undefined
-  >(undefined);
   useEffect(() => {
     if (native)
       void loadHosts()
@@ -3192,7 +3235,7 @@ export function useWorkbench() {
       connectionVersion,
     ]);
     // Durable identity outlives a same-server transport replacement.
-    const predictionSendScope = JSON.stringify([
+    const sendScope = JSON.stringify([
       hostId,
       projectId,
       sessionId,
@@ -3219,7 +3262,7 @@ export function useWorkbench() {
       epoch: number,
     ) {
       if (!currentPredictionFrame(frame)) return;
-      harvestPredictionSend(predictionSendScope, frame.events, sessionId);
+      harvestSendEvents(sendScope, frame.events, sessionId);
       const previous = predictionSources.current.get(predictionScope) ?? null;
       const observed = observePredictionSource(
         previous,
@@ -3240,12 +3283,12 @@ export function useWorkbench() {
         return;
       }
       const afterSend = predictionAfterSend(
-        predictionSends.current.get(predictionSendScope),
+        predictionSends.current.get(sendScope),
         frame.events,
         frame.composer_prediction,
         sessionId,
       );
-      storePredictionSend(predictionSendScope, afterSend.send, sessionId);
+      storePredictionSend(sendScope, afterSend.send, sessionId);
       const candidate = consumePredictionSnapshot(
         observed,
         frame.composer_prediction,
@@ -3282,7 +3325,7 @@ export function useWorkbench() {
       }
       setPrediction({
         scope: predictionScope,
-        sendScope: predictionSendScope,
+        sendScope,
         epoch,
         value: { ...value, kind: "composer_prediction", session_id: sessionId },
       });
@@ -3747,7 +3790,7 @@ export function useWorkbench() {
               epoch,
             );
           } else {
-            harvestPredictionSend(predictionSendScope, r.events, sessionId);
+            harvestSendEvents(sendScope, r.events, sessionId);
           }
           if (r.needs_earlier && r.has_more) {
             timer = setTimeout(() => void poll(), 0);
@@ -5022,7 +5065,7 @@ export function useWorkbench() {
           r.session.id === targetSession &&
           r.session.project_id === projectId
         )
-          harvestPredictionSend(sendScope, r.events, targetSession);
+          harvestSendEvents(sendScope, r.events, targetSession);
         addedTurns += r.events.filter(
           (event) => event.event.kind === "user",
         ).length;
@@ -5140,6 +5183,7 @@ export function useWorkbench() {
     revision: number,
     providerSelection?: ProviderSelection | null,
     providerName?: string | null,
+    onSessionCreated?: (sessionId: string) => void,
   ): Promise<Session | undefined> {
     if (!project || !agent?.available) return;
     const r = await request(hostId, {
@@ -5150,6 +5194,7 @@ export function useWorkbench() {
       ...(providerName ? { provider_name: providerName } : {}),
     });
     if (r.kind === "session") {
+      onSessionCreated?.(r.session.id);
       if (
         selection.current.hostId === hostId &&
         selection.current.projectId === project.id
@@ -5218,6 +5263,7 @@ export function useWorkbench() {
     permission_mode: string | null,
     provider_selection?: ProviderSelection | null,
     provider_name?: string | null,
+    callbacks?: SendCallbacks,
   ): Promise<boolean> {
     if (project && isSubagentPanelCommand(text)) {
       openSubagents(workspaceId);
@@ -5243,9 +5289,11 @@ export function useWorkbench() {
     }
     if (!connected || !text.trim() || sending.current) return false;
     sending.current = true;
+    sendError.current = null;
     invalidatePrediction();
     let retireUnadmitted = () => {};
     let wakeTargetId: string | null = null;
+    let receipt: SendReceipt | undefined;
     try {
       const target =
         session ??
@@ -5253,42 +5301,50 @@ export function useWorkbench() {
           navigationRevision.current,
           provider_selection,
           provider_name,
+          callbacks?.onSessionCreated,
         ));
       if (!target) return false;
-      const old = pendingSend.current;
+      // Retry identity belongs to the persisted session, even across reconnects.
+      const sessionKey = agentSessionKey(hostId, target.id);
+      const old = pendingSends.current.get(sessionKey);
       const id =
-        old?.host === hostId &&
-        old.session === target.id &&
-        old.text === text &&
+        old?.text === text &&
         old.model === model &&
         old.effort === effort &&
         old.permission_mode === permission_mode
           ? old.id
           : crypto.randomUUID();
-      const predictionSendScope = JSON.stringify([
+      const sendScope = JSON.stringify([
         hostId,
         projectId,
         target.id,
         hostHellos.current.get(hostId)?.server_id,
       ]);
       predictionSends.current.set(
-        predictionSendScope,
+        sendScope,
         beginPredictionSend(
-          predictionSends.current.get(predictionSendScope),
+          predictionSends.current.get(sendScope),
           id,
           predictionEpoch.current,
         ),
       );
-      retireUnadmitted = capturePredictionRetirement(predictionSendScope, id);
-      pendingSend.current = {
+      retireUnadmitted = capturePredictionRetirement(sendScope, id);
+      pendingSends.current.set(sessionKey, {
         id,
-        host: hostId,
-        session: target.id,
         text,
         model,
         effort,
         permission_mode,
+      });
+      // Register before IPC. The event stream can beat even a failed RPC.
+      receipt = {
+        scope: sendScope,
+        id,
+        sessionKey,
+        sessionId: target.id,
+        confirmed: false,
       };
+      sendReceipts.current.set(id, receipt);
       const admission = await request(hostId, {
         method: "send_queued",
         session_id: target.id,
@@ -5300,6 +5356,7 @@ export function useWorkbench() {
       });
       if (admission.kind !== "accepted" && admission.kind !== "message_queued")
         throw new Error("消息未确认接收，请更新 Server 并核对状态");
+      sendReceipts.current.delete(id);
       setAdmissionNotice(
         admission.duplicate
           ? {
@@ -5309,9 +5366,8 @@ export function useWorkbench() {
             }
           : undefined,
       );
-      if (pendingSend.current?.id === id) pendingSend.current = undefined;
+      pendingSends.current.delete(sessionKey);
       deferredUnreadReasons.current.delete(JSON.stringify([hostId, target.id]));
-      const sessionKey = agentSessionKey(hostId, target.id);
       setAgentSessionTransitions((old) => {
         if (old[sessionKey]?.phase !== "error") return old;
         const next = { ...old };
@@ -5356,9 +5412,19 @@ export function useWorkbench() {
       wakeTargetId = target.id;
       return true;
     } catch (e) {
-      if (e instanceof ServerRequestError && e.code === "send_not_admitted")
+      if (receipt?.confirmed) return true;
+      const detail = e instanceof HostConnectionError ? undefined : message(e);
+      if (e instanceof ServerRequestError && e.code === "send_not_admitted") {
+        if (receipt) sendReceipts.current.delete(receipt.id);
         retireUnadmitted();
-      if (!(e instanceof HostConnectionError)) setError(message(e));
+      } else if (receipt) {
+        receipt.onLateAdmission = callbacks?.onLateAdmission;
+        if (detail !== undefined) {
+          sendError.current = { id: receipt.id, detail };
+          wakeTargetId = receipt.sessionId;
+        }
+      }
+      if (detail !== undefined) setError(detail);
       return false;
     } finally {
       sending.current = false;
@@ -5737,12 +5803,16 @@ export function useWorkbench() {
     window.addEventListener("pointerup", stop);
     window.addEventListener("pointercancel", stop);
   }
-  const selectedPredictionSendScope = JSON.stringify([
+  const selectedSendScope = JSON.stringify([
     hostId,
     projectId,
     sessionId,
     serverId,
   ]);
+  const confirmQueuedSend = useCallback(
+    (id: string) => confirmSend(selectedSendScope, id),
+    [confirmSend, selectedSendScope],
+  );
   function capturePredictionRetirement(
     scope: string,
     requestId: string,
@@ -5772,13 +5842,10 @@ export function useWorkbench() {
   }
   function captureQueuedPredictionRetirement(requestId: string): () => void {
     // Capture at queue-operation start, not render time: Send may not trigger a render.
-    return capturePredictionRetirement(
-      selectedPredictionSendScope,
-      requestId,
-      true,
-    );
+    return capturePredictionRetirement(selectedSendScope, requestId, true);
   }
   return {
+    confirmQueuedSend,
     captureQueuedPredictionRetirement,
     setPredictionVisible,
     composerPrediction:

@@ -45,6 +45,7 @@ import type {
   TurnChanges,
 } from "./protocol";
 import type { Host } from "./api";
+import type { SendCallbacks } from "./useWorkbench";
 import type { HostedProject } from "./projectCatalog";
 import type { SubagentsState } from "./useSubagents";
 import {
@@ -92,6 +93,7 @@ export const statusNames = {
   unknown: "状态待确认",
 };
 interface Props {
+  confirmQueuedSend?: (requestId: string) => void;
   composerPrediction?: ComposerPredictionResponse | null;
   captureQueuedPredictionRetirement?: (requestId: string) => () => void;
   openSideChat?: (draft?: string) => boolean | Promise<boolean>;
@@ -145,6 +147,7 @@ interface Props {
     permissionMode: string | null,
     providerSelection?: import("./protocol").ProviderSelection | null,
     providerName?: string | null,
+    callbacks?: SendCallbacks,
   ) => Promise<boolean>;
   cancel: () => void | Promise<boolean>;
   approve: (id: string, allow: boolean) => Promise<void>;
@@ -154,6 +157,34 @@ interface Props {
   ) => Promise<void>;
 }
 const FOLLOW_THRESHOLD = 90;
+
+type Submission = {
+  key: string;
+  scope: string;
+  draft: Draft;
+  preserveDraft?: boolean;
+};
+
+// A pending receipt can outlive this render and the selected conversation.
+// Retain only the submitted version, never the transcript or the active editor.
+function submissionCallbacks(
+  drafts: DraftStore,
+  hostId: string,
+  submitted: Submission,
+): SendCallbacks | undefined {
+  if (submitted.preserveDraft) return undefined;
+  return {
+    onSessionCreated(sessionId) {
+      if (submitted.key !== "new-task") return;
+      submitted.key = JSON.stringify([hostId, sessionId]);
+      drafts.adopt(submitted.key, submitted.draft);
+      drafts.clear("new-task", submitted.draft);
+    },
+    onLateAdmission() {
+      drafts.clear(submitted.key, submitted.draft);
+    },
+  };
+}
 
 function measureWorkingDotsVisible(
   scrollerEl: HTMLElement | null,
@@ -180,6 +211,7 @@ function measureWorkingDotsVisible(
 }
 
 export function Conversation({
+  confirmQueuedSend,
   composerPrediction,
   captureQueuedPredictionRetirement,
   subagents,
@@ -288,57 +320,18 @@ export function Conversation({
     if (draft.skillCreator && projectName && !settingsOpen)
       setComposerFocus((value) => value + 1);
   }, [draft.skillCreator, projectName, settingsOpen]);
-  const previousDraftKey = useRef(draftKey);
-  const migrated = useRef<string | null>(null);
-  const submission = useRef<{
-    key: string;
-    scope: string;
-    draft: Draft;
-    preserveDraft?: boolean;
-    accepted?: boolean;
-  } | null>(null);
-  const pendingNewTaskMigration =
-    submission.current?.key === "new-task" &&
-    !submission.current.preserveDraft &&
-    previousDraftKey.current === "new-task" &&
-    draftKey !== "new-task";
-  useLayoutEffect(() => {
-    if (
-      submission.current?.key === "new-task" &&
-      !submission.current.preserveDraft &&
-      previousDraftKey.current === "new-task" &&
-      draftKey !== "new-task"
-    ) {
-      const submitted = submission.current;
-      drafts.adopt(draftKey, submitted.draft);
-      migrated.current = draftKey;
-      if (submitted.accepted !== undefined) {
-        if (submitted.accepted) drafts.clear(draftKey, submitted.draft);
-        drafts.clear(submitted.key, submitted.draft);
-      }
-    }
-    previousDraftKey.current = draftKey;
-  }, [draftKey, sending, drafts]);
+  const submission = useRef<Submission | null>(null);
   const currentSubmission = submission.current;
   const sendingInCurrentScope =
     sending &&
     !!currentSubmission &&
     currentSubmission.scope === submissionScope &&
-    (currentSubmission.key === draftKey ||
-      migrated.current === draftKey ||
-      pendingNewTaskMigration);
+    currentSubmission.key === draftKey;
   const concealSubmitted =
     sendingInCurrentScope &&
-    !currentSubmission?.preserveDraft &&
     connected &&
-    !!currentSubmission &&
-    (pendingNewTaskMigration
-      ? !draft.text &&
-        !draft.references.entries.length &&
-        !draft.quotes?.length &&
-        !draft.annotations?.length &&
-        !draft.skillCreator
-      : drafts.isCurrent(draftKey, currentSubmission.draft));
+    !currentSubmission.preserveDraft &&
+    drafts.isCurrent(draftKey, currentSubmission.draft);
   const agentId = session?.agent ?? agent?.id ?? "claude";
   const agentName =
     agent?.id === agentId
@@ -805,6 +798,8 @@ export function Conversation({
   ): Promise<boolean> {
     if (
       !prompt.trim() ||
+      editingScope.current !== draftKey ||
+      (!options?.preserveDraft && !drafts.isCurrent(draftKey, draft)) ||
       sending ||
       queueEditing ||
       !connected ||
@@ -815,13 +810,11 @@ export function Conversation({
       session?.archived
     )
       return false;
-    migrated.current = null;
-    const submitted = {
+    const submitted: Submission = {
       key: draftKey,
       scope: submissionScope,
       draft,
       preserveDraft: options?.preserveDraft,
-      accepted: undefined as boolean | undefined,
     };
     submission.current = submitted;
     setSending(true);
@@ -830,21 +823,17 @@ export function Conversation({
         activeProviderSelection ?? resolvedProvider.selection;
       const effectiveName =
         session?.provider_name ?? resolvedProvider.name ?? null;
-      submitted.accepted = effectiveSelection
-        ? await send(
-            prompt,
-            model,
-            effort,
-            permissionMode,
-            effectiveSelection,
-            effectiveName,
-          )
-        : await send(prompt, model, effort, permissionMode);
-      if (submitted.accepted) {
-        if (!submitted.preserveDraft) {
-          drafts.clear(draftKey, draft);
-          if (migrated.current) drafts.clear(migrated.current, draft);
-        }
+      const accepted = await send(
+        prompt,
+        model,
+        effort,
+        permissionMode,
+        effectiveSelection ?? undefined,
+        effectiveSelection ? effectiveName : undefined,
+        submissionCallbacks(drafts, hostId, submitted),
+      );
+      if (accepted) {
+        if (!submitted.preserveDraft) drafts.clear(submitted.key, draft);
         follow.current = true;
         setAway(false);
         positions.delete(positionScope);
@@ -852,9 +841,6 @@ export function Conversation({
       }
       return false;
     } finally {
-      submitted.accepted ??= false;
-      if (!submitted.preserveDraft && migrated.current)
-        drafts.clear(draftKey, draft);
       setSending(false);
     }
   }
@@ -1036,7 +1022,7 @@ export function Conversation({
   } else if (exitingFromSend.current && draftKey !== "new-task") {
     if (
       sendTargetDraftKey.current === null &&
-      (sending || concealSubmitted || submission.current?.key === "new-task")
+      (sending || concealSubmitted || submission.current?.key === draftKey)
     ) {
       sendTargetDraftKey.current = draftKey;
     } else if (draftKey !== sendTargetDraftKey.current) {
@@ -1695,6 +1681,7 @@ export function Conversation({
           )}
         </div>
         <MessageQueue
+          confirmQueuedSend={confirmQueuedSend}
           key={`${hostId}:${session?.id}`}
           hostId={hostId}
           sessionId={session?.id}
@@ -1874,6 +1861,7 @@ export function Conversation({
           onRemoveSkillCreator={() =>
             drafts.update(draftKey, { skillCreator: undefined })
           }
+          readDraft={() => drafts.get(draftKey)}
           referenceState={draft.references}
           onReferencesChange={(references) =>
             drafts.update(draftKey, { references })

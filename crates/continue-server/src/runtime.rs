@@ -210,6 +210,7 @@ pub(crate) struct Submission {
     pub turn: SendTurn,
     pub allow_queue: bool,
     pub admission: Guard,
+    pub received_at: tokio::time::Instant,
     pub start_deadline: Option<tokio::time::Instant>,
     pub caller_liveness: crate::peer_sessions::CallerLiveness,
 }
@@ -448,6 +449,7 @@ pub async fn submit(
             turn,
             allow_queue,
             admission,
+            received_at: tokio::time::Instant::now(),
             start_deadline: None,
             caller_liveness: crate::peer_sessions::CallerLiveness::none(),
         },
@@ -468,6 +470,7 @@ pub(crate) async fn submit_reserved(
         turn,
         allow_queue,
         admission,
+        received_at,
         start_deadline,
         caller_liveness,
     } = submission;
@@ -510,7 +513,14 @@ pub(crate) async fn submit_reserved(
             "会话正在停止或请求队列已满，请重试；消息不会自动重发".into(),
         ));
     }
-    tokio::time::timeout(Duration::from_secs(10), receive)
+    // A prior turn may still be finishing its snapshot. Charge validation and
+    // actor wait to the same control budget. Peer delivery has its own deadline.
+    let reply_deadline = if allow_queue && start_deadline.is_none() {
+        received_at + crate::timeouts::current().server_control
+    } else {
+        tokio::time::Instant::now() + Duration::from_secs(10)
+    };
+    tokio::time::timeout_at(reply_deadline, receive)
         .await
         .map_err(|_| AdmissionUnknown)?
         .map_err(|_| AdmissionUnknown)?
@@ -4969,7 +4979,7 @@ mod tests {
             .unwrap()
             .turn_config("claude", None, None)
             .unwrap();
-        let result = submit(
+        let pending = submit(
             database.clone(),
             runs.clone(),
             "/missing/cli".into(),
@@ -4982,9 +4992,12 @@ mod tests {
                 fingerprint: None,
                 config: config.clone(),
             },
-            false,
-        )
-        .await;
+            true,
+        );
+        let policy = continue_protocol::TimeoutPolicy::default();
+        let started = tokio::time::Instant::now();
+        let result = crate::timeouts::scope(policy, pending).await;
+        assert_eq!(started.elapsed(), policy.server_control);
         assert!(result.unwrap_err().is::<AdmissionUnknown>());
         assert!(db(&database, |s| s.request_identity_absent("delayed")).unwrap());
         // The timed-out attempt still occupies the actor channel and can admit.

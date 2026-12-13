@@ -33,7 +33,11 @@ button.annotation-marker:focus-visible ~ .annotation-highlight {
 }
 .annotation-marker,
 button.annotation-marker {
-  --annotation-bubble-bg: var(--color-primary);
+  --annotation-line: color-mix(
+    in srgb,
+    var(--color-primary) 82%,
+    var(--color-text-muted)
+  );
   position: absolute;
   z-index: 2;
   display: inline-flex;
@@ -43,69 +47,59 @@ button.annotation-marker {
   gap: 0;
   pointer-events: auto;
   box-sizing: border-box;
-  min-width: 22px;
-  min-height: 17px;
-  height: 17px;
-  padding: 0 4px;
+  /* Match the rail slot in AnnotatedMessage and reserve the left edge for the line. */
+  width: 22px;
+  height: 20px;
+  padding: 0 0 0 4px;
   border: 0;
   border-radius: var(--radius-badge);
-  background-color: var(--annotation-bubble-bg);
-  background-image: none;
-  color: var(--color-on-primary);
+  background: transparent;
+  color: var(--color-text-secondary);
   box-shadow: none;
-  filter: drop-shadow(0 1px 2px rgba(0, 0, 0, 0.16));
   font-family: var(--font-ui);
-  font-size: 11px;
-  font-weight: 600;
+  font-size: 11.5px;
+  font-weight: 560;
+  letter-spacing: -0.015em;
   font-variant-numeric: tabular-nums;
   line-height: 1;
   cursor: pointer;
   transition:
-    background-color var(--duration-fast) ease,
     color var(--duration-fast) ease,
-    filter var(--duration-fast) ease,
     transform 100ms ease;
 }
 button.annotation-marker::before {
   content: "";
   position: absolute;
-  inset: -4px -4px -7px -4px;
+  inset: -4px;
 }
 .annotation-marker::after {
   content: "";
   position: absolute;
-  left: 50%;
-  top: calc(100% - 0.5px);
-  transform: translateX(-50%);
-  width: 0;
-  height: 0;
-  border-left: 3.5px solid transparent;
-  border-right: 3.5px solid transparent;
-  border-top: 3.5px solid var(--annotation-bubble-bg);
+  left: 2px;
+  top: 50%;
+  transform: translateY(-50%);
+  width: 2px;
+  height: 13.5px;
+  border-radius: var(--radius-pill);
+  background-color: var(--annotation-line);
   pointer-events: none;
-  transition: border-top-color var(--duration-fast) ease;
+  transition: background-color var(--duration-fast) ease;
 }
 .annotation-marker-pending {
   pointer-events: none;
   cursor: default;
   opacity: 0.78;
 }
-button.annotation-marker:hover:not(:disabled),
+button.annotation-marker:is(:hover, :focus-visible):not(:disabled),
 .annotation-mark-group[data-active="true"] button.annotation-marker {
-  --annotation-bubble-bg: var(--color-primary-hover);
-  background-color: var(--annotation-bubble-bg);
-  background-image: none;
-  color: var(--color-on-primary);
-  filter: drop-shadow(0 2px 5px rgba(0, 0, 0, 0.24));
+  --annotation-line: var(--color-primary);
+  background: transparent;
+  color: var(--color-primary);
 }
 button.annotation-marker:active:not(:disabled) {
   transform: translateY(0.5px) scale(0.96);
 }
 :root button.annotation-marker:focus-visible:not(:disabled) {
-  --annotation-bubble-bg: var(--color-primary);
-  background-color: var(--annotation-bubble-bg);
-  background-image: none;
-  color: var(--color-on-primary);
   box-shadow:
     0 0 0 1.5px var(--color-canvas),
     0 0 0 3px var(--color-focus-ring);
