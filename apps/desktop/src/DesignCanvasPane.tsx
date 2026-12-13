@@ -1754,7 +1754,6 @@ export function DesignCanvasPane({
                 aria-label="设计修改任务描述"
                 autoFocus
                 rows={2}
-                maxLength={MAX_CANVAS_TASK_COMMENT}
                 placeholder="输入修改任务（如：提亮次级字到 #C8C8CC、去掉 1px 边框）…"
                 value={pendingComment}
                 onChange={(e) => setPendingComment(e.target.value)}

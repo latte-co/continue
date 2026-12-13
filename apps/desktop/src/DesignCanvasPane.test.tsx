@@ -1349,14 +1349,20 @@ describe("DesignCanvasPane", () => {
     const textarea = (await screen.findByLabelText(
       "设计修改任务描述",
     )) as HTMLTextAreaElement;
-    expect(textarea.maxLength).toBe(4000);
+    // Do not set native `maxLength`: browsers/WebKit silently truncate pasted text before React sees it.
+    expect(textarea.hasAttribute("maxlength")).toBe(false);
+    const overComment = `${"x".repeat(4022)}\n末行约束`;
+    expect(overComment.length).toBe(4027);
     fireEvent.change(textarea, {
-      target: { value: `${"x".repeat(4020)}\n末行约束` },
+      target: { value: overComment },
     });
+    expect(textarea.value).toBe(overComment);
     fireEvent.click(screen.getByRole("button", { name: "添加标注" }));
     expect(screen.getByText(/单条画布标注说明最多 4000 字符/)).toBeTruthy();
-    // Popover stays open so user can edit without losing text, and no truncated annotation was added.
-    expect(screen.getByLabelText("设计修改任务描述")).toBeTruthy();
+    // Popover stays open with full unclipped text so user can edit without losing text, and no truncated annotation was added.
+    expect(
+      (screen.getByLabelText("设计修改任务描述") as HTMLTextAreaElement).value,
+    ).toBe(overComment);
     expect(screen.queryByRole("button", { name: /发送到对话/ })).toBeNull();
   });
 });
