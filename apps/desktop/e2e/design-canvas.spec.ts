@@ -45,6 +45,14 @@ test.describe("Agentic Design Canvas E2E", () => {
     await page.goto("/");
     await page.getByText("交互原型验证").first().click();
 
+    // Seamless chat-integrated inline widget: no permanent code-block heading bar.
+    await expect(
+      page.locator(".prototype-block.is-seamless").first(),
+    ).toBeVisible();
+    await expect(
+      page.locator(".prototype-block .code-block-heading"),
+    ).toHaveCount(0);
+
     const iframe = page.locator("iframe.prototype-iframe").first();
     await expect(iframe).toBeVisible();
     await expect(iframe).toHaveAttribute("sandbox", "allow-scripts");
@@ -211,7 +219,7 @@ test.describe("Agentic Design Canvas E2E", () => {
     ).toBeVisible();
   });
 
-  test("renders scaled thumbnail preview cards for referenced .html files and offers Canvas/Browser/Source chooser on chip click", async ({
+  test("renders .html references as clean links (left-click built-in preview / focus open canvas, right-click multi-opener)", async ({
     page,
   }) => {
     const host = new MockWorkbenchHost();
@@ -224,45 +232,52 @@ test.describe("Agentic Design Canvas E2E", () => {
       ].join(""),
     );
     host.seedSession({
-      id: "sess-html-thumb",
+      id: "sess-html-links",
       project_id: "proj-continue",
-      title: "HTML 缩略图与多方式打开",
+      title: "HTML 链接与多方式打开",
       status: "completed",
     });
-    host.appendEvent("sess-html-thumb", {
+    host.appendEvent("sess-html-links", {
       kind: "user",
-      request_id: "req-thumb-1",
+      request_id: "req-html-1",
       text: "生成一个 HTML 卡片文件",
     });
-    host.appendEvent("sess-html-thumb", {
+    host.appendEvent("sess-html-links", {
       kind: "text",
-      text: "已写入文件 `design/hero-card.html`，可在对话内查看缩略图或选择打开方式。",
+      text: "已写入文件 `design/hero-card.html`，可点击预览或右键选择打开方式。",
     });
     await host.install(page);
 
     await page.goto("/");
-    await page.getByText("HTML 缩略图与多方式打开").first().click();
+    await page.getByText("HTML 链接与多方式打开").first().click();
 
-    // Scaled thumbnail preview card appears directly beneath the assistant reply.
-    const previewCard = page.locator(
-      '.canvas-file-card[data-path="design/hero-card.html"]',
-    );
-    await expect(previewCard).toBeVisible();
+    // Referenced `.html` files stay clean inline links without scaled thumbnail cards.
+    await expect(page.locator(".canvas-file-card")).toHaveCount(0);
+
+    const htmlChip = page.getByRole("button", {
+      name: "打开 HTML，右键选择打开方式",
+    });
+    await expect(htmlChip).toBeVisible();
+
+    // Left-clicking `.html` opens the built-in HTML preview tab directly.
+    await htmlChip.click();
     await expect(
-      previewCard.locator("iframe.canvas-file-card-iframe"),
+      page.locator(".workspace-file-location", {
+        hasText: "design/hero-card.html",
+      }),
+    ).toBeVisible();
+    // Built-in preview topbar offers a one-click jump to Design Canvas.
+    await expect(
+      page.getByRole("button", { name: "在设计画布中打开" }),
     ).toBeVisible();
 
-    // Left-clicking the inline `.html` chip opens the multi-option chooser menu.
-    await page
-      .getByRole("button", {
-        name: "点击选择打开方式（画布、预览、浏览器或源码）",
-      })
-      .click();
-    await expect(
-      page.getByRole("menuitem", { name: "使用画布打开" }),
-    ).toBeVisible();
+    // Right-clicking `.html` reveals the full multi-opener context menu.
+    await htmlChip.click({ button: "right" });
     await expect(
       page.getByRole("menuitem", { name: "在内置新标签页中打开" }),
+    ).toBeVisible();
+    await expect(
+      page.getByRole("menuitem", { name: "在设计画布中打开" }),
     ).toBeVisible();
     await expect(
       page.getByRole("menuitem", { name: "在系统浏览器中打开" }),
@@ -271,12 +286,20 @@ test.describe("Agentic Design Canvas E2E", () => {
       page.getByRole("menuitem", { name: "查看源码" }),
     ).toBeVisible();
 
-    // Choosing "使用画布打开" mounts the right-hand Design Canvas tab.
-    await page.getByRole("menuitem", { name: "使用画布打开" }).click();
+    // Choosing "在设计画布中打开" mounts the right-hand Design Canvas tab.
+    await page.getByRole("menuitem", { name: "在设计画布中打开" }).click();
     await expect(page.locator("iframe.design-artboard-iframe")).toHaveCount(1);
     await expect(
       page.getByRole("button", { name: "在浏览器中打开" }).first(),
     ).toBeVisible();
+
+    // Switching to another tab then left-clicking the same `.html` link focuses
+    // the already-open Design Canvas tab instead of opening a duplicate preview.
+    await htmlChip.click({ button: "right" });
+    await page.getByRole("menuitem", { name: "查看源码" }).click();
+    await expect(page.locator("iframe.design-artboard-iframe")).toBeHidden();
+    await htmlChip.click();
+    await expect(page.locator("iframe.design-artboard-iframe")).toBeVisible();
   });
 
   test("applies manifest tokens over author :root rules, keeps ColorField focused during edits, and resizes artboards cleanly across iframes", async ({

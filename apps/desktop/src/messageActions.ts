@@ -32,7 +32,7 @@ export interface MessageActions {
   localHost?: boolean;
   /** Absolute project root, used to resolve local editor and file-manager calls. */
   projectRoot?: string;
-  /** Bounded project-file read shared by save-as, content copy, and inline canvas thumbnails. */
+  /** Bounded project-file read shared by save-as and content copy. */
   readProjectFile?: (
     path: string,
     valid?: () => boolean,

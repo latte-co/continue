@@ -410,7 +410,7 @@ export function selectedAnnotation(
   if (
     Array.from(
       root.querySelectorAll(
-        ".code-block-heading, .copy-action, .diagram-board-stage, .diagram-fallback-banner, .prototype-stage, .prototype-canvas-strip, .prototype-runtime-banner, .canvas-file-previews, img, [role=dialog], [aria-hidden=true]",
+        ".code-block-heading, .copy-action, .diagram-board-stage, .diagram-fallback-banner, .prototype-stage, .prototype-canvas-strip, .prototype-floating-actions, .prototype-runtime-banner, img, [role=dialog], [aria-hidden=true]",
       ),
     ).some((node) => range.intersectsNode(node))
   )

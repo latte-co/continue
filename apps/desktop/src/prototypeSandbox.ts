@@ -162,6 +162,13 @@ const THEME_VAR_KEYS = [
   "--weight-ui",
   "--weight-content",
   "--weight-content-emphasis",
+  "--text-xs",
+  "--text-sm",
+  "--text-md",
+  "--text-lg",
+  "--text-body",
+  "--leading-ui",
+  "--leading-content",
   "--color-shell",
   "--color-canvas",
   "--color-sidebar",
@@ -186,6 +193,13 @@ const THEME_VAR_KEYS = [
   "--color-brand",
   "--color-brand-soft",
   "--color-brand-text",
+  "--color-action",
+  "--color-on-action",
+  "--color-btn-bg",
+  "--color-btn-hover",
+  "--color-code-inline-bg",
+  "--color-code-inline-fg",
+  "--color-code-inline-border",
   "--color-success",
   "--color-warning",
   "--color-danger",
@@ -472,9 +486,11 @@ export function buildSandboxedPrototypeDocument(options: {
     `:root{${hostVarsCss}}`,
     overrideVarsCss ? `:root{${overrideVarsCss}}` : "",
     isInline
-      ? "html,body{margin:0;height:auto !important;min-height:0 !important;overflow-x:hidden;}"
+      ? "html,body{margin:0;height:auto !important;min-height:0 !important;overflow-x:hidden;background:transparent;}"
       : "html,body{margin:0;min-height:100%;}",
-    `body{color:var(--color-text,inherit);background:var(--color-canvas,transparent);font-family:var(--font-ui,-apple-system,BlinkMacSystemFont,"PingFang SC",sans-serif);}`,
+    isInline
+      ? `body{color:var(--color-text,inherit);background:transparent;font-family:var(--font-ui,-apple-system,BlinkMacSystemFont,"PingFang SC",sans-serif);font-size:var(--text-body,14px);line-height:var(--leading-content,1.65);}`
+      : `body{color:var(--color-text,inherit);background:var(--color-canvas,transparent);font-family:var(--font-ui,-apple-system,BlinkMacSystemFont,"PingFang SC",sans-serif);}`,
   ]
     .filter(Boolean)
     .join("");
@@ -494,13 +510,21 @@ function post(msg){
 function measureHeight(){
   var b=document.body,d=document.documentElement;
   if(!b||!d)return 0;
-  var h=Math.max(b.scrollHeight,b.offsetHeight,d.scrollHeight);
+  var cs=window.getComputedStyle(b);
+  var pb=parseFloat(cs.paddingBottom)||0;
+  var mb=parseFloat(cs.marginBottom)||0;
+  var maxBottom=0;
   var children=b.children;
   for(var i=0;i<children.length;i++){
-    var r=children[i].getBoundingClientRect();
-    if(r.bottom>h&&r.height>0)h=Math.ceil(r.bottom);
+    var el=children[i];
+    if(el.tagName==="SCRIPT"||el.tagName==="STYLE")continue;
+    var r=el.getBoundingClientRect();
+    if(r.height>0&&r.bottom>maxBottom)maxBottom=r.bottom;
   }
-  return Math.max(0,Math.ceil(h));
+  if(maxBottom>0){
+    return Math.max(0,Math.ceil(maxBottom+pb+mb));
+  }
+  return Math.max(0,Math.ceil(Math.max(b.scrollHeight,b.offsetHeight,d.scrollHeight)));
 }
 function emitResize(){
   if(!IS_INLINE)return;

@@ -144,6 +144,7 @@ describe("prototypeSandbox", () => {
     expect(wrapped).toContain("--radius-card:12px;");
     expect(wrapped).toContain('var NONCE="nonce-123"');
     expect(wrapped).toContain('data-theme="dark"');
+    expect(wrapped).toContain("background:transparent;");
     expect(wrapped).not.toContain("https://evil.example");
   });
 
@@ -156,6 +157,7 @@ describe("prototypeSandbox", () => {
     });
     expect(wrapped.startsWith("<!doctype html>")).toBe(true);
     expect(wrapped).toContain('data-theme="light"');
+    expect(wrapped).toContain("background:var(--color-canvas,transparent);");
     expect(wrapped).toContain('data-design-id="cta"');
     expect(wrapped).toContain("window.continuePreview=");
   });

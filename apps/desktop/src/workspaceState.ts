@@ -1018,6 +1018,30 @@ export function openDesignCanvas(
   });
 }
 
+export function focusOpenDesignCanvasFile(
+  workspaceId: string,
+  target: { path: string; hostId?: string; projectId?: string },
+): boolean {
+  const filePath = normalizeCanvasPath(target.path);
+  if (!filePath) return false;
+  const state = readWorkspace(workspaceId);
+  const existing = state.tabs.find(
+    (tab) =>
+      tab.kind === "canvas" &&
+      tab.source.type === "file" &&
+      normalizeCanvasPath(tab.source.path) === filePath &&
+      (tab.hostId ?? target.hostId) === target.hostId &&
+      (tab.project?.id ?? target.projectId) === target.projectId,
+  );
+  if (!existing) return false;
+  updateWorkspace(workspaceId, () => ({
+    current: existing.id,
+    visible: true,
+    conversationActive: false,
+  }));
+  return true;
+}
+
 export function setDesignCanvasTitle(
   workspaceId: string,
   tabId: string,

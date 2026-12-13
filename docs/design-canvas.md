@@ -65,20 +65,20 @@ All design artifacts live as ordinary, Git-friendly text files inside the projec
 
 | Fence Syntax | Default Inline Behavior | Right-Hand Canvas Action |
 | --- | --- | --- |
-| ```` ```prototype ```` or ```` ```html preview ```` or ```` ```html prototype ```` | Renders `<PrototypePreview variant="inline" />` automatically once complete. Supports optional fence title metadata (e.g. ```` ```html preview title="Theme A/B" ````). | **Open in Canvas** promotes the inline HTML into a `kind: "canvas"` workspace tab (`source.type = "inline"`). |
-| ```` ```canvas ```` | Parses a JSON `DesignCanvasManifest` inline and renders a compact interactive multi-artboard summary card with clickable artboard switcher. | **Open in Canvas** opens the full multi-artboard `DesignCanvasPane`, centered on the active artboard (`focusArtboardId`). |
+| ```` ```prototype ```` or ```` ```html preview ```` or ```` ```html prototype ```` | Renders `<PrototypePreview />` seamlessly inside the reply once complete — chromeless, transparent background, automatic content-height sizing (expanding and shrinking cleanly with interactive state changes), and a hover-revealed floating toolbar (`源码`, `刷新`, `画布`, `复制`). | **Open in Canvas** promotes the inline HTML into a `kind: "canvas"` workspace tab (`source.type = "inline"`). |
+| ```` ```canvas ```` | Parses a JSON `DesignCanvasManifest` inline and renders seamlessly with a lightweight artboard tab bar when 2+ boards exist. | **Open in Canvas** opens the full multi-artboard `DesignCanvasPane`, centered on the active artboard (`focusArtboardId`). |
 | ```` ```html ```` (plain, without `preview`/`prototype` meta) | Stays a normal source code block (avoiding noisy auto-execution for code snippets), with an opt-in **Preview** toggle in the code block header. | Clicking **Open in Canvas** promotes it when previewed. |
 
-### 3.2 File-Backed Single-File Prototypes (`*.html`, `*.htm`)
+### 3.2 File-Backed Prototypes (`*.html`, `*.htm`) & `*.canvas.json` Links
 
-- Inline file references in assistant messages (`` `path/to/proto.html` `` or Markdown links) render with the `</>` (`Code2`) icon when `openCanvasFile` is wired.
-- **Inline thumbnail preview strip (`CanvasFilePreviewStrip`)**: When an assistant reply mentions local `.html` or `*.canvas.json` project paths, Continue lazily reads up to 4 unique referenced files (bounded by `MAX_INLINE_PROTOTYPE_BYTES` / `MAX_CANVAS_MANIFEST_BYTES`, skipping missing/binary/oversized files silently) and renders compact scaled-down sandboxed thumbnail cards directly beneath the message. All visible card labels render via CSS `attr(data-label)` so `AnnotationUI` light-DOM `textContent` offsets stay unchanged.
-- **Multi-option opener for `.html` files**:
-  - **Left-click** on an `.html` inline chip or Markdown link opens a compact anchored chooser menu right below the chip with **Open in Canvas (使用画布打开)**, **Open in Browser (在浏览器中打开)** (local host via Tauri `open_path`), and **Open Source (打开源码)**, plus VS Code / Save As / Copy actions.
-  - **Thumbnail cards** expose matching quick buttons (`画布`, `浏览器` on local host, `源码`), and both `WorkspaceFiles` and the active `DesignCanvasPane` topbar also expose **Open in Browser** for local file-backed `.html` documents.
-  - **`*.canvas.json` manifests** keep direct one-click opening into the right-hand Design Canvas (with **Open Source** on right-click and on the thumbnail card).
+- Referenced `.html` and `*.canvas.json` paths in assistant messages stay clean inline file links (never auto-converted into scaled thumbnail cards):
+  - **`.html` / `.htm` links** render with the `Globe2` icon:
+    - **Left-click** opens the file in Continue's right-hand built-in HTML preview (`HtmlPreviewPane`), keeping local and remote SSH workflows identical without pulling the user out of the app. If that same project `.html` file is already open in a `DesignCanvasPane` tab, plain left-click focuses that existing Design Canvas tab instead of opening a duplicate preview tab. `Cmd/Ctrl + Click` or middle-click always opens a new built-in preview tab.
+    - **Right-click** opens the full opener menu: **Open in Built-in New Tab (在内置新标签页中打开)**, **Open in Design Canvas (在设计画布中打开)**, **Open in System Browser (在系统浏览器中打开)** (local host only), **View Source (查看源码)**, plus VS Code / Save As / Copy actions.
+    - **`HtmlPreviewPane` topbar** also exposes a one-click **Open in Design Canvas** button (alongside Refresh, Source toggle, and System Browser) so users can escalate from preview to spatial annotation at any time.
+  - **`*.canvas.json` manifests** render with the `LayoutGrid` icon and open directly into the right-hand Design Canvas on left-click (with **View Source** on right-click).
 - Inside a single `.html` file, an author or Agent may declare multiple artboards using `<section data-artboard="Option A" data-width="480" data-height="420">` (or `data-artboard-title`). When 2+ `data-artboard` markers are present, the canvas automatically switches into multi-artboard mode while preserving shared `<style>` and `<script>` blocks.
-- Note on HTML compatibility: any self-contained HTML file (inline CSS/JS, data/blob images) renders in Design Canvas; HTML files relying on external relative scripts/stylesheets, `fetch()` API calls, CDN fonts/scripts, or navigation cannot load external resources under the offline `connect-src 'none'` / `script-src 'unsafe-inline'` sandbox CSP, which is why **Open in Browser** is offered alongside **Open in Canvas**.
+- Note on HTML compatibility: any self-contained HTML file (inline CSS/JS, data/blob images) renders in Design Canvas; HTML files relying on external relative scripts/stylesheets, `fetch()` API calls, CDN fonts/scripts, or navigation cannot load external resources under the offline `connect-src 'none'` / `script-src 'unsafe-inline'` sandbox CSP, which is why **Open in Built-in Preview** and **Open in System Browser** are available alongside **Open in Design Canvas**.
 
 ### 3.3 Collapsible Canvas Task Chips (`CanvasTaskSummary`)
 
@@ -233,9 +233,9 @@ Registered in `crates/continue-server/src/skills.rs` alongside `platform:continu
 
 - Source: `skills/continue-design-canvas/SKILL.md`
 - Instructs Agents:
-  1. To default to the `*.canvas.json` v1 manifest protocol (`design/<topic>.canvas.json` + relative `./<topic>/*.html` artboards) for file-backed UI prototypes, reserving inline ```` ```prototype ```` / ```` ```html preview ```` fences for compact in-chat comparisons and bare standalone `.html` files for explicit non-prototype HTML artifacts.
+  1. When to embed seamless, chromeless inline interactive widgets (```` ```prototype ```` / ```` ```html preview ````) directly in the conversation vs. writing `*.canvas.json` multi-artboard workbenches (`design/<topic>.canvas.json` + relative `./<topic>/*.html` artboards) vs. standalone `.html` files.
   2. Complete `*.canvas.json` v1 schema (`version`, `title`, `designDoc`, `tokens`, `artboards[].{id,title,src|html,x,y,width,height,theme}`) and bounds (`256 KiB`, `1–16` artboards).
-  3. To read and respect the repository's `DESIGN.md` (and design token files) before creating prototypes, write self-contained offline HTML/CSS/SVG/ES6 (no external CDN dependencies), expose semantic `:root { --... }` custom properties for live Token Studio overrides, add stable `data-design-id` attributes, and cite the `*.canvas.json` path in backticks so Continue renders the inline thumbnail preview strip.
+  3. To read and respect the repository's `DESIGN.md` (and design token files) before creating prototypes, write self-contained offline HTML/CSS/SVG/ES6 (no external CDN dependencies), keep inline widgets transparent and host-token-aligned, expose semantic `:root { --... }` custom properties for live Token Studio overrides, add stable `data-design-id` attributes, and cite file paths as clean inline links.
   4. How to interpret incoming design-canvas review task payloads from the Agentic Design Canvas and update `*.canvas.json` tokens and artboard files cleanly so the canvas hot-reloads.
 
 ---

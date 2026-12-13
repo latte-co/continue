@@ -1744,6 +1744,18 @@ const WorkspacePage = memo(function WorkspacePage({
                   current === tab.id &&
                   (tab.source === "local" || connected)
                 }
+                onOpenInCanvas={
+                  tab.source === "project" && tabProject
+                    ? () =>
+                        openDesignCanvas(workspaceId, {
+                          title: formatDesignTitleFromPath(tab.path),
+                          source: { type: "file", path: tab.path },
+                          hostId: tabHostId,
+                          hostName: tab.hostName ?? hostName,
+                          project: tabProject,
+                        })
+                    : undefined
+                }
               />
             ) : tab.kind === "canvas" ? (
               retainRichPanes ? (

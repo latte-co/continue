@@ -824,7 +824,9 @@ it("opens, reuses, persists, and cleans up htmlPreview tabs", async () => {
 it("deduplicates normalized canvas paths, omits inline canvas tabs from storage cleanly, and drops stale file-backed canvas tabs on project path change", async () => {
   vi.resetModules();
   const {
+    focusOpenDesignCanvasFile,
     openDesignCanvas,
+    openHtmlPreview,
     readWorkspace: read,
     syncProjectInWorkspaces,
   } = await import("./workspaceState");
@@ -851,13 +853,44 @@ it("deduplicates normalized canvas paths, omits inline canvas tabs from storage 
     source: { type: "file", path: "design/pricing.canvas.json" },
   });
 
-  // Dropping file-backed canvas tabs when project root changes.
+  // Switching to another tab and calling focusOpenDesignCanvasFile focuses the existing canvas tab.
+  const canvasTabId = read(key).tabs[0]!.id;
+  openHtmlPreview(
+    key,
+    { path: "design/other.html", source: "project", ...owner },
+    true,
+  );
+  expect(read(key).current).not.toBe(canvasTabId);
+  expect(
+    focusOpenDesignCanvasFile(key, {
+      path: "design/pricing.canvas.json",
+      hostId: "local",
+      projectId: "p1",
+    }),
+  ).toBe(true);
+  expect(read(key).current).toBe(canvasTabId);
+  expect(
+    focusOpenDesignCanvasFile(key, {
+      path: "design/pricing.canvas.json",
+      hostId: "local",
+      projectId: "p2",
+    }),
+  ).toBe(false);
+  expect(
+    focusOpenDesignCanvasFile(key, {
+      path: "design/missing.html",
+      hostId: "local",
+      projectId: "p1",
+    }),
+  ).toBe(false);
+
+  // Dropping file-backed canvas tabs when project root changes (other tabs remain untouched).
   syncProjectInWorkspaces(
     "local",
     { id: "p1", name: "App", path: "/repo/app-moved" },
     { pathChanged: true, ownedWorkspaceKeys: [key] },
   );
-  expect(read(key).tabs).toHaveLength(0);
+  expect(read(key).tabs.filter((tab) => tab.kind === "canvas")).toHaveLength(0);
 
   // Inline-only canvas tab does not leave an orphan visible/current pointer in persisted storage.
   const inlineKey = crypto.randomUUID();

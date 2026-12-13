@@ -33,9 +33,9 @@ import {
 } from "./prototypeSandbox";
 
 const MAX_ACTIVE_INLINE_SANDBOXES = 6;
-const MIN_INLINE_HEIGHT = 120;
-const MAX_INLINE_HEIGHT = 720;
-const DEFAULT_INLINE_HEIGHT = 340;
+const MIN_INLINE_HEIGHT = 64;
+const MAX_INLINE_HEIGHT = 1000;
+const DEFAULT_INLINE_HEIGHT = 200;
 
 // Bounded LRU registry of mounted inline preview instances so long transcripts
 // never keep dozens of live iframes alive simultaneously.
@@ -368,82 +368,126 @@ export function PrototypePreview({
     });
   };
 
+  const isPreview = effectiveMode === "preview";
+
   return (
-    <div className="code-block prototype-block" ref={containerRef}>
-      <div className="code-block-heading prototype-block-heading">
-        <span className="prototype-heading-title">
-          {kind === "canvas" ? (
-            <LayoutGrid size={13.5} aria-hidden="true" />
-          ) : (
-            <Code2 size={13.5} aria-hidden="true" />
-          )}
-          <span
-            className="prototype-heading-label"
-            data-label={resolvedTitle}
-            aria-label={resolvedTitle}
-          />
-        </span>
-        <div className="prototype-heading-actions">
-          <div
-            className="diagram-mode-switch"
-            role="group"
-            aria-label="展示模式"
+    <div
+      className={
+        isPreview
+          ? "prototype-block is-seamless"
+          : "code-block prototype-block is-source"
+      }
+      ref={containerRef}
+    >
+      {isPreview ? (
+        <div
+          className="prototype-floating-actions"
+          role="toolbar"
+          aria-label="交互原型操作"
+        >
+          <button
+            type="button"
+            className="prototype-float-btn"
+            aria-label="源码"
+            title="查看源码"
+            onClick={() => setMode("code")}
           >
+            <Code2 size={13} aria-hidden="true" />
+          </button>
+          {!evicted && (
             <button
               type="button"
-              className={`diagram-mode-btn${effectiveMode === "preview" ? " is-active" : ""}`}
-              aria-pressed={effectiveMode === "preview"}
-              aria-label="预览"
-              disabled={fallbackToCode}
-              onClick={() => {
-                setEvicted(false);
-                setMode("preview");
-              }}
-            >
-              <Eye size={12} aria-hidden="true" />
-              <span className="prototype-btn-label" data-label="预览" />
-            </button>
-            <button
-              type="button"
-              className={`diagram-mode-btn${effectiveMode === "code" ? " is-active" : ""}`}
-              aria-pressed={effectiveMode === "code"}
-              aria-label="源码"
-              onClick={() => setMode("code")}
-            >
-              <Code2 size={12} aria-hidden="true" />
-              <span className="prototype-btn-label" data-label="源码" />
-            </button>
-          </div>
-          {effectiveMode === "preview" && !evicted && (
-            <button
-              type="button"
-              className="prototype-action-btn"
+              className="prototype-float-btn"
               aria-label="刷新原型"
               title="刷新原型"
               onClick={() => setReloadSeq((n) => n + 1)}
             >
-              <RotateCw size={12.5} aria-hidden="true" />
+              <RotateCw size={13} aria-hidden="true" />
             </button>
           )}
           {onOpenInCanvas && !oversized && (
             <button
               type="button"
-              className="prototype-action-btn prototype-open-canvas-btn"
+              className="prototype-float-btn prototype-float-open-canvas"
               aria-label="在右侧画布中打开"
               title="在右侧画布中打开（支持多画板对比、元素标注与 Token 调参）"
               onClick={() => openCanvas(activeCanvasBoard?.id)}
             >
-              <PanelRightOpen size={12.5} aria-hidden="true" />
-              <span className="prototype-btn-label" data-label="在画布中打开" />
+              <PanelRightOpen size={13} aria-hidden="true" />
+              <span className="prototype-btn-label" data-label="画布" />
             </button>
           )}
           {copyAction}
         </div>
-      </div>
+      ) : (
+        <div className="code-block-heading prototype-block-heading">
+          <span className="prototype-heading-title">
+            {kind === "canvas" ? (
+              <LayoutGrid size={13.5} aria-hidden="true" />
+            ) : (
+              <Code2 size={13.5} aria-hidden="true" />
+            )}
+            <span
+              className="prototype-heading-label"
+              data-label={resolvedTitle}
+              aria-label={resolvedTitle}
+            />
+          </span>
+          <div className="prototype-heading-actions">
+            <div
+              className="diagram-mode-switch"
+              role="group"
+              aria-label="展示模式"
+            >
+              <button
+                type="button"
+                className="diagram-mode-btn"
+                aria-pressed={false}
+                aria-label="预览"
+                disabled={fallbackToCode}
+                onClick={() => {
+                  setEvicted(false);
+                  setMode("preview");
+                }}
+              >
+                <Eye size={12} aria-hidden="true" />
+                <span className="prototype-btn-label" data-label="预览" />
+              </button>
+              <button
+                type="button"
+                className="diagram-mode-btn is-active"
+                aria-pressed={true}
+                aria-label="源码"
+                onClick={() => setMode("code")}
+              >
+                <Code2 size={12} aria-hidden="true" />
+                <span className="prototype-btn-label" data-label="源码" />
+              </button>
+            </div>
+            {onOpenInCanvas && !oversized && (
+              <button
+                type="button"
+                className="prototype-action-btn prototype-open-canvas-btn"
+                aria-label="在右侧画布中打开"
+                title="在右侧画布中打开（支持多画板对比、元素标注与 Token 调参）"
+                onClick={() => openCanvas(activeCanvasBoard?.id)}
+              >
+                <PanelRightOpen size={12.5} aria-hidden="true" />
+                <span
+                  className="prototype-btn-label"
+                  data-label="在画布中打开"
+                />
+              </button>
+            )}
+            {copyAction}
+          </div>
+        </div>
+      )}
 
       {kind === "canvas" &&
-        effectiveMode === "preview" &&
-        canvasParsed?.manifest && (
+        isPreview &&
+        canvasParsed?.manifest &&
+        canvasParsed.manifest.artboards.length > 1 && (
           <div
             className="prototype-canvas-strip"
             role="tablist"
@@ -473,13 +517,13 @@ export function PrototypePreview({
           </div>
         )}
 
-      {effectiveMode === "preview" && (
+      {isPreview && (
         <div
           className="prototype-stage"
           style={
             canRenderIframe
               ? { height: `${frameHeight}px` }
-              : { minHeight: "160px" }
+              : { minHeight: "120px" }
           }
         >
           {evicted ? (

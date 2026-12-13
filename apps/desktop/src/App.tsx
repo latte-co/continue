@@ -41,6 +41,7 @@ import {
 } from "./designSystemDoc";
 import { formatDesignTitleFromPath } from "./prototypeSandbox";
 import {
+  focusOpenDesignCanvasFile,
   openDesignCanvas,
   openWorkspaceResource,
   openHtmlPreview,
@@ -159,6 +160,21 @@ export default function App() {
   const openProjectHtmlPreview = useCallback(
     (target: HtmlPreviewRequest) => {
       try {
+        // When the same project HTML file is already open in Design Canvas,
+        // plain left-click returns directly to that canvas tab instead of
+        // spawning a duplicate preview tab. Cmd/Ctrl+click or "new tab"
+        // always opens a built-in HTML preview tab explicitly.
+        if (
+          !target.newTab &&
+          target.source === "project" &&
+          focusOpenDesignCanvasFile(workbench.workspaceId, {
+            path: target.path,
+            hostId,
+            projectId: project?.id,
+          })
+        ) {
+          return;
+        }
         openHtmlPreview(
           workbench.workspaceId,
           {

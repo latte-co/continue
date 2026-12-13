@@ -62,6 +62,16 @@ describe("PrototypePreview in MessageContent", () => {
     expect(iframe!.getAttribute("sandbox")).toBe("allow-scripts");
     expect(iframe!.getAttribute("referrerpolicy")).toBe("no-referrer");
 
+    // Seamless inline preview: no permanent code-block card shell or heading bar.
+    expect(
+      container.querySelector(".prototype-block.is-seamless"),
+    ).not.toBeNull();
+    expect(container.querySelector(".code-block.prototype-block")).toBeNull();
+    expect(container.querySelector(".code-block-heading")).toBeNull();
+    expect(
+      container.querySelector(".prototype-floating-actions"),
+    ).not.toBeNull();
+
     // Capture AnnotationUI offset before toggling Preview <-> Code.
     const anchor = "After preview anchor phrase.";
     const beforeStart = (container.textContent ?? "").indexOf(anchor);
@@ -80,9 +90,16 @@ describe("PrototypePreview in MessageContent", () => {
 
     fireEvent.click(screen.getByRole("button", { name: "源码" }));
     expect(container.querySelector("iframe.prototype-iframe")).toBeNull();
+    expect(
+      container.querySelector(".code-block.prototype-block.is-source"),
+    ).not.toBeNull();
+    expect(container.querySelector(".code-block-heading")).not.toBeNull();
     expect((container.textContent ?? "").indexOf(anchor)).toBe(beforeStart);
 
     fireEvent.click(screen.getByRole("button", { name: "预览" }));
+    expect(
+      container.querySelector(".prototype-block.is-seamless"),
+    ).not.toBeNull();
     expect((container.textContent ?? "").indexOf(anchor)).toBe(beforeStart);
 
     // Promote to right-hand Design Canvas.
@@ -201,15 +218,19 @@ describe("PrototypePreview in MessageContent", () => {
     );
   });
 
-  it("offers multi-option chooser on .html chips (canvas/browser/source) and opens *.canvas.json directly in Design Canvas", () => {
+  it("keeps .html as plain file links (left-click built-in preview, right-click multi-opener) without thumbnail cards and opens *.canvas.json in Design Canvas", () => {
+    const openHtmlPreview = vi.fn();
     const openCanvasFile = vi.fn();
     const openFile = vi.fn();
+    const readProjectFile = vi.fn();
     tauriMocks.invoke.mockResolvedValue(null);
-    render(
+    const { container } = render(
       <MessageActionsProvider
         value={{
+          openHtmlPreview,
           openCanvasFile,
           openFile,
+          readProjectFile,
           localHost: true,
           projectRoot: "/repo",
         }}
@@ -218,22 +239,46 @@ describe("PrototypePreview in MessageContent", () => {
       </MessageActionsProvider>,
     );
 
-    // Clicking `.html` opens the chooser menu with Canvas, System Browser, and Source options.
+    // No auto-generated thumbnail preview cards for referenced files.
+    expect(container.querySelector(".canvas-file-previews")).toBeNull();
+    expect(container.querySelector(".canvas-file-card")).toBeNull();
+    expect(readProjectFile).not.toHaveBeenCalled();
+
+    // Left-clicking `.html` opens the built-in HTML preview directly (reusing tab).
     const htmlChip = screen.getByRole("button", {
-      name: "点击选择打开方式（画布、预览、浏览器或源码）",
+      name: "打开 HTML，右键选择打开方式",
     });
     fireEvent.click(htmlChip);
-    expect(screen.getByRole("menuitem", { name: "使用画布打开" })).toBeTruthy();
-    expect(
-      screen.getByRole("menuitem", { name: "在系统浏览器中打开" }),
-    ).toBeTruthy();
-    expect(screen.getByRole("menuitem", { name: "查看源码" })).toBeTruthy();
+    expect(openHtmlPreview).toHaveBeenCalledWith({
+      path: "design/dashboard.html",
+      source: "project",
+      newTab: false,
+    });
 
-    fireEvent.click(screen.getByRole("menuitem", { name: "使用画布打开" }));
+    // Cmd/Ctrl+left-click forces a new built-in preview tab.
+    fireEvent.click(htmlChip, { metaKey: true });
+    expect(openHtmlPreview).toHaveBeenLastCalledWith({
+      path: "design/dashboard.html",
+      source: "project",
+      newTab: true,
+    });
+
+    // Right-clicking `.html` reveals Built-in Preview, Design Canvas, System Browser, and Source.
+    fireEvent.contextMenu(htmlChip);
+    const labels = screen
+      .getAllByRole("menuitem")
+      .map((item) => item.textContent?.trim());
+    expect(labels.slice(0, 4)).toEqual([
+      "在内置新标签页中打开",
+      "在设计画布中打开",
+      "在系统浏览器中打开",
+      "查看源码",
+    ]);
+
+    fireEvent.click(screen.getByRole("menuitem", { name: "在设计画布中打开" }));
     expect(openCanvasFile).toHaveBeenCalledWith("design/dashboard.html");
 
-    // Re-open menu and choose "在系统浏览器中打开".
-    fireEvent.click(htmlChip);
+    fireEvent.contextMenu(htmlChip);
     fireEvent.click(
       screen.getByRole("menuitem", { name: "在系统浏览器中打开" }),
     );
@@ -241,12 +286,11 @@ describe("PrototypePreview in MessageContent", () => {
       path: "/repo/design/dashboard.html",
     });
 
-    // Re-open menu and choose "查看源码".
-    fireEvent.click(htmlChip);
+    fireEvent.contextMenu(htmlChip);
     fireEvent.click(screen.getByRole("menuitem", { name: "查看源码" }));
     expect(openFile).toHaveBeenCalledWith("design/dashboard.html");
 
-    // `*.canvas.json` still opens directly in Design Canvas on left-click, with source on context menu.
+    // `*.canvas.json` opens directly in Design Canvas on left-click, with source on context menu.
     const canvasChip = screen.getByRole("button", {
       name: "在设计画布中打开，右键查看更多操作",
     });
@@ -255,98 +299,6 @@ describe("PrototypePreview in MessageContent", () => {
 
     fireEvent.contextMenu(canvasChip);
     fireEvent.click(screen.getByRole("menuitem", { name: "查看源码" }));
-    expect(openFile).toHaveBeenCalledWith("design/flow.canvas.json");
-  });
-
-  it("renders scaled thumbnail preview cards for referenced .html and *.canvas.json files without shifting textContent", async () => {
-    vi.useRealTimers();
-    const openCanvasFile = vi.fn();
-    const openFile = vi.fn();
-    tauriMocks.invoke.mockResolvedValue(null);
-    const htmlSource =
-      "<!doctype html><html><head><title>Hero Card</title></head><body><h1>Hello</h1></body></html>";
-    const manifestSource = JSON.stringify({
-      version: 1,
-      title: "Flow Deck",
-      artboards: [
-        { id: "a", title: "Step A", html: "<div>A</div>" },
-        { id: "b", title: "Step B", html: "<div>B</div>" },
-      ],
-    });
-    const readProjectFile = vi.fn(async (path: string) => {
-      const encoder = new TextEncoder();
-      if (path === "design/hero.html") {
-        const bytes = encoder.encode(htmlSource);
-        return {
-          bytes,
-          mime: "text/html",
-          size: bytes.length,
-          truncated: false,
-        };
-      }
-      if (path === "design/flow.canvas.json") {
-        const bytes = encoder.encode(manifestSource);
-        return {
-          bytes,
-          mime: "application/json",
-          size: bytes.length,
-          truncated: false,
-        };
-      }
-      throw new Error("not found");
-    });
-
-    const markdown =
-      "已生成 `design/hero.html`、`design/flow.canvas.json` 与不存在的 `design/missing.html`。";
-
-    const baseline = render(
-      <MessageActionsProvider value={{ openCanvasFile, openFile }}>
-        <MessageContent text={markdown} />
-      </MessageActionsProvider>,
-    );
-    const baselineText = baseline.container.textContent;
-    baseline.unmount();
-
-    const view = render(
-      <MessageActionsProvider
-        value={{
-          openCanvasFile,
-          openFile,
-          readProjectFile,
-          localHost: true,
-          projectRoot: "/repo",
-        }}
-      >
-        <MessageContent text={markdown} />
-      </MessageActionsProvider>,
-    );
-
-    await waitFor(() => {
-      expect(view.container.querySelectorAll(".canvas-file-card")).toHaveLength(
-        2,
-      );
-      expect(
-        view.container.querySelectorAll("iframe.canvas-file-card-iframe"),
-      ).toHaveLength(2);
-    });
-    // Zero extra light-DOM text nodes: AnnotationUI textContent offsets stay identical.
-    expect(view.container.textContent).toBe(baselineText);
-
-    fireEvent.click(
-      screen.getByRole("button", { name: "使用画布打开 design/hero.html" }),
-    );
-    expect(openCanvasFile).toHaveBeenCalledWith("design/hero.html");
-
-    fireEvent.click(
-      screen.getByRole("button", { name: "在浏览器中打开 design/hero.html" }),
-    );
-    expect(tauriMocks.invoke).toHaveBeenCalledWith("open_path", {
-      path: "/repo/design/hero.html",
-    });
-
-    fireEvent.click(
-      screen.getByRole("button", { name: "打开源码 design/flow.canvas.json" }),
-    );
     expect(openFile).toHaveBeenCalledWith("design/flow.canvas.json");
   });
 
