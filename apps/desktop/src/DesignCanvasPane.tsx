@@ -26,6 +26,7 @@ import {
   DESIGN_DOC_CANDIDATES,
   discoverProjectDesignDoc,
   MAX_CANVAS_TASK_ANNOTATIONS,
+  MAX_CANVAS_TASK_COMMENT,
   type CanvasSpatialAnnotation,
   type CanvasTaskPayload,
   type CanvasTokenOverride,
@@ -1380,7 +1381,15 @@ export function DesignCanvasPane({
   );
 
   const commitPendingAnnotation = () => {
-    if (!pendingAnnotation || !pendingComment.trim()) return;
+    const trimmedComment = pendingComment.trim();
+    if (!pendingAnnotation || !trimmedComment) return;
+    if (trimmedComment.length > MAX_CANVAS_TASK_COMMENT) {
+      showFeedback(
+        `单条画布标注说明最多 ${MAX_CANVAS_TASK_COMMENT} 字符（当前 ${trimmedComment.length} 字符），请精简后再添加`,
+        3600,
+      );
+      return;
+    }
     if (annotations.length >= MAX_CANVAS_TASK_ANNOTATIONS) {
       showFeedback(
         `单次最多添加 ${MAX_CANVAS_TASK_ANNOTATIONS} 条画布标注，请先发送或删减已有标注`,
@@ -1397,7 +1406,7 @@ export function DesignCanvasPane({
       artboardTitle: pendingAnnotation.artboardTitle,
       x: pendingAnnotation.x,
       y: pendingAnnotation.y,
-      comment: pendingComment.trim(),
+      comment: trimmedComment,
       element: pendingAnnotation.element,
     };
     setAnnotations((prev) =>
@@ -1745,6 +1754,7 @@ export function DesignCanvasPane({
                 aria-label="设计修改任务描述"
                 autoFocus
                 rows={2}
+                maxLength={MAX_CANVAS_TASK_COMMENT}
                 placeholder="输入修改任务（如：提亮次级字到 #C8C8CC、去掉 1px 边框）…"
                 value={pendingComment}
                 onChange={(e) => setPendingComment(e.target.value)}

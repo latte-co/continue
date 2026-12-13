@@ -1291,4 +1291,72 @@ describe("DesignCanvasPane", () => {
     ).toBeTruthy();
     expect(screen.getByText("标注任务 (30/30)")).toBeTruthy();
   });
+
+  it("rejects single annotations exceeding the 4,000-character limit with clear feedback instead of silently truncating", async () => {
+    const tab: CanvasTab = {
+      id: "canvas:comment-cap",
+      kind: "canvas",
+      title: "Comment Cap",
+      source: { type: "file", path: "design/desktop.html" },
+    };
+
+    const { container } = render(
+      <DesignCanvasPane
+        hostId="local"
+        project={sampleProject}
+        tab={tab}
+        active
+        connected
+        viewMode="canvas"
+        reloadTrigger={0}
+        onDispatchTask={vi.fn()}
+      />,
+    );
+
+    await waitFor(() => {
+      expect(
+        container.querySelector("iframe.design-artboard-iframe"),
+      ).not.toBeNull();
+    });
+
+    fireEvent.click(screen.getByRole("radio", { name: /标注/ }));
+    const shield = container.querySelector(
+      ".design-artboard-shield",
+    ) as HTMLDivElement;
+    const iframe = container.querySelector(
+      "iframe.design-artboard-iframe",
+    ) as HTMLIFrameElement;
+    const nonce =
+      (iframe.getAttribute("srcdoc") ?? "").match(/var NONCE="([^"]+)"/)?.[1] ??
+      "";
+    fireEvent.click(shield, { clientX: 30, clientY: 30 });
+    act(() => {
+      window.dispatchEvent(
+        new MessageEvent("message", {
+          source: iframe.contentWindow,
+          data: {
+            channel: CANVAS_CHANNEL,
+            version: CANVAS_PROTOCOL_VERSION,
+            nonce,
+            type: "inspect-result",
+            requestId: 1,
+            element: null,
+          },
+        }),
+      );
+    });
+
+    const textarea = (await screen.findByLabelText(
+      "设计修改任务描述",
+    )) as HTMLTextAreaElement;
+    expect(textarea.maxLength).toBe(4000);
+    fireEvent.change(textarea, {
+      target: { value: `${"x".repeat(4020)}\n末行约束` },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "添加标注" }));
+    expect(screen.getByText(/单条画布标注说明最多 4000 字符/)).toBeTruthy();
+    // Popover stays open so user can edit without losing text, and no truncated annotation was added.
+    expect(screen.getByLabelText("设计修改任务描述")).toBeTruthy();
+    expect(screen.queryByRole("button", { name: /发送到对话/ })).toBeNull();
+  });
 });

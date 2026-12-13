@@ -12,6 +12,7 @@ import {
   CanvasTaskSummary,
 } from "./AnnotationUI";
 import {
+  canvasTaskMatchesScope,
   formatCanvasTaskPrompt,
   mergeCanvasTasks,
   stripCanvasTaskTrailer,
@@ -1937,20 +1938,47 @@ export function Conversation({
                   projectId: restored.canvasTask.projectId ?? projectId ?? "",
                 }
               : undefined;
-            const canvasMerge = scopedRestoredCanvasTask
-              ? mergeCanvasTasks(
-                  scopedCurrentCanvasTask,
-                  scopedRestoredCanvasTask,
-                )
-              : ({ ok: true, task: scopedCurrentCanvasTask } as const);
-            const canRestore =
+            const restoredCanvasMatchesScope =
+              !scopedRestoredCanvasTask ||
+              canvasTaskMatchesScope(
+                scopedRestoredCanvasTask,
+                hostId,
+                projectId,
+              );
+            const canvasMerge =
+              scopedRestoredCanvasTask && restoredCanvasMatchesScope
+                ? mergeCanvasTasks(
+                    scopedCurrentCanvasTask,
+                    scopedRestoredCanvasTask,
+                  )
+                : scopedRestoredCanvasTask
+                  ? ({
+                      ok: false,
+                      reason: "different_scope",
+                      error:
+                        "该画布标注任务属于其他主机或项目，已按原文恢复到输入框。",
+                    } as const)
+                  : ({ ok: true, task: scopedCurrentCanvasTask } as const);
+            const canRestoreBase =
               combined.length <= 20 &&
               combinedQuotes.length <= 20 &&
-              !annotationError(combinedAnnotations) &&
-              canvasMerge.ok;
-            // When the structured merge cannot proceed (e.g. draft already holds a different
-            // canvas or combined counts exceed limits), keep the existing draft intact and
-            // preserve the queued message as lossless plain text without any embedded v1 trailer.
+              !annotationError(combinedAnnotations);
+            const canRestoreCanvas = canRestoreBase && canvasMerge.ok;
+            // When the structured canvas merge cannot proceed (different canvas,
+            // over-limit merge, or unverified scope such as a re-registered SSH
+            // hostId), keep the existing draft's canvas chip intact and restore
+            // the queued canvas task's full readable markdown into `draft.text`
+            // without any v1 trailer so nothing disappears into an invisible draft.
+            const restoredTextWithCanvasFallback =
+              canRestoreBase && !canvasMerge.ok && restored.canvasTask
+                ? [
+                    restoredText,
+                    restored.rawCanvasTaskPrompt ??
+                      formatCanvasTaskPrompt(restored.canvasTask),
+                  ]
+                    .filter(Boolean)
+                    .join("\n\n")
+                : restoredText;
             const fallbackEntryText =
               restored.canvasTask &&
               !restored.annotations.length &&
@@ -1968,25 +1996,27 @@ export function Conversation({
               current,
               hostId,
               projectId,
-              canRestore ? canvasMerge.task : scopedCurrentCanvasTask,
+              canRestoreCanvas ? canvasMerge.task : scopedCurrentCanvasTask,
               !session,
             );
             drafts.update(draftKey, {
               text: [
                 current.text,
-                canRestore ? restoredText : fallbackEntryText,
+                canRestoreBase
+                  ? restoredTextWithCanvasFallback
+                  : fallbackEntryText,
               ]
                 .filter(Boolean)
                 .join("\n\n"),
               references: {
                 scope,
-                entries: canRestore ? combined : existing,
+                entries: canRestoreBase ? combined : existing,
               },
-              annotations: canRestore
+              annotations: canRestoreBase
                 ? combinedAnnotations
                 : current.annotations,
               ...nextCanvasTaskPatch,
-              quotes: canRestore
+              quotes: canRestoreBase
                 ? combinedQuotes.length > 0
                   ? combinedQuotes
                   : undefined

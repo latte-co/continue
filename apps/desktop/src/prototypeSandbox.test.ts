@@ -30,6 +30,8 @@ import {
   formatCanvasTaskPrompt,
   formatCanvasTaskQueueSummary,
   MAX_CANVAS_TASK_ANNOTATIONS,
+  MAX_CANVAS_TASK_COMMENT,
+  MAX_CANVAS_TASK_PATH,
   MAX_CANVAS_TASK_TOKENS,
   mergeCanvasTasks,
   parseCanvasTaskMessage,
@@ -770,5 +772,78 @@ describe("designSystemDoc", () => {
     ).toBe(
       "画布任务：Checkout (design/checkout.canvas.json) · 2 条画布标注 · 1 项调参",
     );
+  });
+
+  it("enforces unified field-length contracts on send and preserves long valid paths and oversized historical messages losslessly", () => {
+    // 324-char valid relative path must round-trip intact without silent 260-char truncation.
+    const deepDir = Array.from(
+      { length: 16 },
+      (_, i) => `segment_${String(i + 1).padStart(2, "0")}_design_module`,
+    ).join("/");
+    const longValidPath = `${deepDir}/checkout-final-screen.canvas.json`;
+    expect(longValidPath.length).toBeGreaterThan(320);
+    expect(longValidPath.length).toBeLessThan(MAX_CANVAS_TASK_PATH);
+    const longPathTask: CanvasTaskPayload = {
+      canvasId: `file:${longValidPath}`,
+      hostId: "local",
+      projectId: "proj-1",
+      canvasTitle: "Checkout Final Screen",
+      sourcePath: longValidPath,
+      designDocPath: `${deepDir}/DESIGN.md`,
+      annotations: [makeAnnotation(1, { comment: "Align CTA spacing" })],
+      tokenOverrides: [],
+    };
+    expect(canvasTaskError(longPathTask)).toBeNull();
+    const longPathWire = buildCanvasTaskMessage("", longPathTask);
+    const parsedLongPath = parseCanvasTaskMessage(longPathWire);
+    expect(parsedLongPath.task?.sourcePath).toBe(longValidPath);
+    expect(parsedLongPath.task?.designDocPath).toBe(`${deepDir}/DESIGN.md`);
+    expect(parsedLongPath.task?.canvasId).toBe(`file:${longValidPath}`);
+
+    // 4,027-char comment must be rejected on send (not silently sliced to 4,000),
+    // and an existing historical v1 message with a 4,027-char comment must parse losslessly as raw text.
+    const tailConstraint = "\n末行关键约束：保持主按钮对比度 >= 4.5:1";
+    const overComment =
+      "A".repeat(MAX_CANVAS_TASK_COMMENT + 27 - tailConstraint.length) +
+      tailConstraint;
+    expect(overComment.length).toBe(MAX_CANVAS_TASK_COMMENT + 27);
+    const overCommentTask: CanvasTaskPayload = {
+      canvasId: "file:design/a.html",
+      hostId: "local",
+      projectId: "proj-1",
+      canvasTitle: "Page A",
+      sourcePath: "design/a.html",
+      annotations: [makeAnnotation(1, { comment: overComment })],
+      tokenOverrides: [],
+    };
+    expect(canvasTaskError(overCommentTask)).toContain(
+      String(MAX_CANVAS_TASK_COMMENT),
+    );
+    expect(() => buildCanvasTaskMessage("", overCommentTask)).toThrow(
+      String(MAX_CANVAS_TASK_COMMENT),
+    );
+    const rawPrompt = formatCanvasTaskPrompt(overCommentTask);
+    const historicalOverCommentWire = `${rawPrompt}${DESIGN_CANVAS_TASK_MARKER}${JSON.stringify(
+      {
+        version: 1,
+        bodyLength: rawPrompt.length,
+        task: overCommentTask,
+      },
+    )} -->`;
+    const parsedHistorical = parseCanvasTaskMessage(historicalOverCommentWire);
+    expect(parsedHistorical.task).toBeUndefined();
+    expect(parsedHistorical.text).toBe(historicalOverCommentWire);
+    expect(parsedHistorical.text).toContain(tailConstraint);
+
+    // Paths exceeding MAX_CANVAS_TASK_PATH (4096) are rejected on send and preserved losslessly on parse.
+    const overPath = `${"a/".repeat(2050)}screen.html`;
+    expect(overPath.length).toBeGreaterThan(MAX_CANVAS_TASK_PATH);
+    expect(
+      canvasTaskError({
+        ...longPathTask,
+        sourcePath: overPath,
+        canvasId: `file:${overPath}`,
+      }),
+    ).toContain(String(MAX_CANVAS_TASK_PATH));
   });
 });

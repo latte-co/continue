@@ -1003,10 +1003,12 @@ export function parseDesignCanvasManifest(
     typeof obj.title === "string" && obj.title.trim()
       ? obj.title.trim().slice(0, 120)
       : fallbackTitle;
-  const designDoc =
-    typeof obj.designDoc === "string" && obj.designDoc.trim()
-      ? obj.designDoc.trim().slice(0, 256)
-      : undefined;
+  const rawDesignDoc =
+    typeof obj.designDoc === "string" ? obj.designDoc.trim() : "";
+  if (rawDesignDoc.length > 4096) {
+    return { error: "画布清单中的 designDoc 路径过长" };
+  }
+  const designDoc = rawDesignDoc || undefined;
   return {
     manifest: {
       version: 1,

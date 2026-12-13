@@ -158,12 +158,33 @@ const DESIGN_CANVAS_TASK_SUFFIX = " -->";
 export const MAX_CANVAS_TASK_MANIFEST_BYTES = 96 * 1024;
 export const MAX_CANVAS_TASK_ANNOTATIONS = 30;
 export const MAX_CANVAS_TASK_TOKENS = 64;
+export const MAX_CANVAS_TASK_COMMENT = 4000;
+export const MAX_CANVAS_TASK_PATH = 4096;
+export const MAX_CANVAS_TASK_CANVAS_ID = MAX_CANVAS_TASK_PATH + 32;
+export const MAX_CANVAS_TASK_TITLE = 256;
+export const MAX_CANVAS_TASK_ID = 256;
+export const MAX_CANVAS_TASK_TOKEN_NAME = 128;
+export const MAX_CANVAS_TASK_TOKEN_VALUE = 512;
+export const MAX_CANVAS_TASK_ELEMENT_TAG = 64;
+export const MAX_CANVAS_TASK_ELEMENT_ID = 256;
+export const MAX_CANVAS_TASK_ELEMENT_SELECTOR = 512;
+export const MAX_CANVAS_TASK_ELEMENT_TEXT = 512;
+export const MAX_CANVAS_TASK_ELEMENT_HTML = 1024;
+export const MAX_CANVAS_TASK_STYLE_VALUE = 512;
 
 /** Strip an embedded v1 canvas task trailer comment while keeping the human-readable body intact. */
 export function stripCanvasTaskTrailer(text: string): string {
   const markerIdx = text.lastIndexOf(DESIGN_CANVAS_TASK_MARKER);
-  if (markerIdx < 0 || !text.endsWith(DESIGN_CANVAS_TASK_SUFFIX)) return text;
-  return text.slice(0, markerIdx);
+  if (markerIdx < 0) return text;
+  const suffixIdx = text.indexOf(
+    DESIGN_CANVAS_TASK_SUFFIX,
+    markerIdx + DESIGN_CANVAS_TASK_MARKER.length,
+  );
+  if (suffixIdx < 0) return text;
+  return (
+    text.slice(0, markerIdx) +
+    text.slice(suffixIdx + DESIGN_CANVAS_TASK_SUFFIX.length)
+  );
 }
 
 export interface ParsedCanvasTaskMessage {
@@ -213,20 +234,332 @@ export function formatCanvasTaskQueueSummary(task: CanvasTaskPayload): string {
     : `画布任务：${target}`;
 }
 
-/** Validate a canvas task against shared capacity and manifest size limits. */
-export function canvasTaskError(task: CanvasTaskPayload): string | null {
-  if (!task.canvasTitle.trim()) {
-    return "画布标题无效，无法提交画布任务。";
+function validateElementField(
+  raw: unknown,
+): { ok: true; element?: InspectedElementInfo } | { ok: false; error: string } {
+  if (raw === undefined || raw === null) return { ok: true };
+  if (!isPlainRecord(raw)) {
+    return { ok: false, error: "画布标注包含无效的元素信息。" };
   }
-  if (task.annotations.length === 0 && task.tokenOverrides.length === 0) {
-    return "画布任务不包含标注或调参内容。";
+  const rect = isPlainRecord(raw.rect) ? raw.rect : null;
+  const styles = isPlainRecord(raw.styles) ? raw.styles : null;
+  if (
+    typeof raw.tag !== "string" ||
+    !raw.tag ||
+    raw.tag.length > MAX_CANVAS_TASK_ELEMENT_TAG ||
+    typeof raw.selector !== "string" ||
+    raw.selector.length > MAX_CANVAS_TASK_ELEMENT_SELECTOR ||
+    !rect ||
+    typeof rect.x !== "number" ||
+    !Number.isFinite(rect.x) ||
+    typeof rect.y !== "number" ||
+    !Number.isFinite(rect.y) ||
+    typeof rect.width !== "number" ||
+    !Number.isFinite(rect.width) ||
+    typeof rect.height !== "number" ||
+    !Number.isFinite(rect.height)
+  ) {
+    return { ok: false, error: "画布标注元素选择器或坐标超出允许范围。" };
   }
-  if (task.annotations.length > MAX_CANVAS_TASK_ANNOTATIONS) {
-    return `单次最多提交 ${MAX_CANVAS_TASK_ANNOTATIONS} 条画布标注（当前 ${task.annotations.length} 条），请删减后再提交。`;
+  if (
+    raw.id !== undefined &&
+    (typeof raw.id !== "string" || raw.id.length > MAX_CANVAS_TASK_ELEMENT_ID)
+  ) {
+    return { ok: false, error: "画布标注元素 ID 超出允许长度。" };
   }
-  if (task.tokenOverrides.length > MAX_CANVAS_TASK_TOKENS) {
-    return `单次最多提交 ${MAX_CANVAS_TASK_TOKENS} 项 Token 调参（当前 ${task.tokenOverrides.length} 项），请精简后再提交。`;
+  if (
+    raw.designId !== undefined &&
+    (typeof raw.designId !== "string" ||
+      raw.designId.length > MAX_CANVAS_TASK_ELEMENT_ID)
+  ) {
+    return { ok: false, error: "画布标注元素标识超出允许长度。" };
   }
+  if (
+    raw.text !== undefined &&
+    (typeof raw.text !== "string" ||
+      raw.text.length > MAX_CANVAS_TASK_ELEMENT_TEXT)
+  ) {
+    return { ok: false, error: "画布标注元素文本超出允许长度。" };
+  }
+  if (
+    raw.htmlSnippet !== undefined &&
+    (typeof raw.htmlSnippet !== "string" ||
+      raw.htmlSnippet.length > MAX_CANVAS_TASK_ELEMENT_HTML)
+  ) {
+    return { ok: false, error: "画布标注元素片段超出允许长度。" };
+  }
+  const styleKeys = [
+    "fontFamily",
+    "fontSize",
+    "fontWeight",
+    "lineHeight",
+    "color",
+    "backgroundColor",
+    "borderRadius",
+    "padding",
+    "border",
+  ] as const;
+  const parsedStyles: InspectedElementInfo["styles"] = {
+    fontFamily: "",
+    fontSize: "",
+    fontWeight: "",
+    lineHeight: "",
+    color: "",
+    backgroundColor: "",
+    borderRadius: "",
+    padding: "",
+    border: "",
+  };
+  if (styles) {
+    for (const key of styleKeys) {
+      const val = styles[key];
+      if (val === undefined) continue;
+      if (typeof val !== "string" || val.length > MAX_CANVAS_TASK_STYLE_VALUE) {
+        return { ok: false, error: "画布标注样式属性超出允许长度。" };
+      }
+      parsedStyles[key] = val;
+    }
+  }
+  return {
+    ok: true,
+    element: {
+      tag: raw.tag,
+      ...(typeof raw.id === "string" ? { id: raw.id } : {}),
+      ...(typeof raw.designId === "string" ? { designId: raw.designId } : {}),
+      selector: raw.selector,
+      text: typeof raw.text === "string" ? raw.text : "",
+      htmlSnippet: typeof raw.htmlSnippet === "string" ? raw.htmlSnippet : "",
+      rect: {
+        x: rect.x,
+        y: rect.y,
+        width: rect.width,
+        height: rect.height,
+      },
+      styles: parsedStyles,
+    },
+  };
+}
+
+function validateParsedAnnotation(
+  raw: unknown,
+  index: number,
+):
+  | { ok: true; annotation: CanvasSpatialAnnotation }
+  | { ok: false; error: string } {
+  if (!isPlainRecord(raw)) {
+    return { ok: false, error: `第 ${index + 1} 条画布标注格式无效。` };
+  }
+  if (
+    typeof raw.id !== "string" ||
+    !raw.id ||
+    raw.id.length > MAX_CANVAS_TASK_ID
+  ) {
+    return { ok: false, error: `第 ${index + 1} 条画布标注标识无效。` };
+  }
+  if (
+    typeof raw.artboardId !== "string" ||
+    raw.artboardId.length > MAX_CANVAS_TASK_ID ||
+    typeof raw.artboardTitle !== "string" ||
+    raw.artboardTitle.length > MAX_CANVAS_TASK_TITLE
+  ) {
+    return {
+      ok: false,
+      error: `第 ${index + 1} 条画布标注的画板名称超出限制。`,
+    };
+  }
+  if (
+    typeof raw.x !== "number" ||
+    !Number.isFinite(raw.x) ||
+    typeof raw.y !== "number" ||
+    !Number.isFinite(raw.y)
+  ) {
+    return { ok: false, error: `第 ${index + 1} 条画布标注坐标无效。` };
+  }
+  if (typeof raw.comment !== "string" || !raw.comment.trim()) {
+    return { ok: false, error: `第 ${index + 1} 条画布标注缺少修改说明。` };
+  }
+  if (raw.comment.length > MAX_CANVAS_TASK_COMMENT) {
+    return {
+      ok: false,
+      error: `第 ${index + 1} 条画布标注说明超过 ${MAX_CANVAS_TASK_COMMENT} 字符上限（当前 ${raw.comment.length} 字符），请精简后再提交。`,
+    };
+  }
+  const elResult = validateElementField(raw.element);
+  if (!elResult.ok) return elResult;
+  return {
+    ok: true,
+    annotation: {
+      id: raw.id,
+      artboardId: raw.artboardId,
+      artboardTitle: raw.artboardTitle,
+      x: raw.x,
+      y: raw.y,
+      comment: raw.comment,
+      ...(elResult.element ? { element: elResult.element } : {}),
+    },
+  };
+}
+
+function validateParsedToken(
+  raw: unknown,
+  index: number,
+): { ok: true; token: CanvasTokenOverride } | { ok: false; error: string } {
+  if (!isPlainRecord(raw)) {
+    return { ok: false, error: `第 ${index + 1} 项 Token 调参格式无效。` };
+  }
+  if (
+    typeof raw.name !== "string" ||
+    !raw.name ||
+    raw.name.length > MAX_CANVAS_TASK_TOKEN_NAME
+  ) {
+    return { ok: false, error: `第 ${index + 1} 项 Token 名称无效或过长。` };
+  }
+  if (
+    typeof raw.original !== "string" ||
+    raw.original.length > MAX_CANVAS_TASK_TOKEN_VALUE ||
+    typeof raw.value !== "string" ||
+    raw.value.length > MAX_CANVAS_TASK_TOKEN_VALUE
+  ) {
+    return {
+      ok: false,
+      error: `Token「${raw.name}」的取值超过 ${MAX_CANVAS_TASK_TOKEN_VALUE} 字符上限，请精简后再提交。`,
+    };
+  }
+  return {
+    ok: true,
+    token: {
+      name: raw.name,
+      original: raw.original,
+      value: raw.value,
+    },
+  };
+}
+
+function validateCanvasTaskRecord(
+  value: unknown,
+): { ok: true; task: CanvasTaskPayload } | { ok: false; error: string } {
+  if (!isPlainRecord(value)) {
+    return { ok: false, error: "画布任务数据无效。" };
+  }
+  if (typeof value.canvasTitle !== "string" || !value.canvasTitle.trim()) {
+    return { ok: false, error: "画布标题无效，无法提交画布任务。" };
+  }
+  const trimmedTitle = value.canvasTitle.trim();
+  if (trimmedTitle.length > MAX_CANVAS_TASK_TITLE) {
+    return {
+      ok: false,
+      error: `画布标题超过 ${MAX_CANVAS_TASK_TITLE} 字符上限，无法提交画布任务。`,
+    };
+  }
+  let canvasId: string | undefined;
+  if (value.canvasId !== undefined) {
+    if (typeof value.canvasId !== "string") {
+      return { ok: false, error: "画布标识无效。" };
+    }
+    const trimmed = value.canvasId.trim();
+    if (trimmed.length > MAX_CANVAS_TASK_CANVAS_ID) {
+      return { ok: false, error: "画布标识过长，无法提交画布任务。" };
+    }
+    if (trimmed) canvasId = trimmed;
+  }
+  let hostId: string | undefined;
+  if (value.hostId !== undefined) {
+    if (typeof value.hostId !== "string") {
+      return { ok: false, error: "主机标识无效。" };
+    }
+    const trimmed = value.hostId.trim();
+    if (trimmed.length > MAX_CANVAS_TASK_ID) {
+      return { ok: false, error: "主机标识过长。" };
+    }
+    if (trimmed) hostId = trimmed;
+  }
+  let projectId: string | undefined;
+  if (value.projectId !== undefined) {
+    if (typeof value.projectId !== "string") {
+      return { ok: false, error: "项目标识无效。" };
+    }
+    const trimmed = value.projectId.trim();
+    if (trimmed.length > MAX_CANVAS_TASK_ID) {
+      return { ok: false, error: "项目标识过长。" };
+    }
+    if (trimmed) projectId = trimmed;
+  }
+  let sourcePath: string | undefined;
+  if (value.sourcePath !== undefined) {
+    if (typeof value.sourcePath !== "string") {
+      return { ok: false, error: "目标文件路径无效。" };
+    }
+    const trimmed = value.sourcePath.trim();
+    if (trimmed.length > MAX_CANVAS_TASK_PATH) {
+      return {
+        ok: false,
+        error: `目标文件路径超过 ${MAX_CANVAS_TASK_PATH} 字符上限，无法提交画布任务。`,
+      };
+    }
+    if (trimmed) sourcePath = trimmed;
+  }
+  let designDocPath: string | undefined;
+  if (value.designDocPath !== undefined) {
+    if (typeof value.designDocPath !== "string") {
+      return { ok: false, error: "设计规范路径无效。" };
+    }
+    const trimmed = value.designDocPath.trim();
+    if (trimmed.length > MAX_CANVAS_TASK_PATH) {
+      return {
+        ok: false,
+        error: `设计规范路径超过 ${MAX_CANVAS_TASK_PATH} 字符上限，无法提交画布任务。`,
+      };
+    }
+    if (trimmed) designDocPath = trimmed;
+  }
+  if (
+    !Array.isArray(value.annotations) ||
+    !Array.isArray(value.tokenOverrides)
+  ) {
+    return { ok: false, error: "画布标注或调参列表格式无效。" };
+  }
+  if (value.annotations.length > MAX_CANVAS_TASK_ANNOTATIONS) {
+    return {
+      ok: false,
+      error: `单次最多提交 ${MAX_CANVAS_TASK_ANNOTATIONS} 条画布标注（当前 ${value.annotations.length} 条），请删减后再提交。`,
+    };
+  }
+  if (value.tokenOverrides.length > MAX_CANVAS_TASK_TOKENS) {
+    return {
+      ok: false,
+      error: `单次最多提交 ${MAX_CANVAS_TASK_TOKENS} 项 Token 调参（当前 ${value.tokenOverrides.length} 项），请精简后再提交。`,
+    };
+  }
+  const annotations: CanvasSpatialAnnotation[] = [];
+  for (let i = 0; i < value.annotations.length; i++) {
+    const res = validateParsedAnnotation(value.annotations[i], i);
+    if (!res.ok) return res;
+    annotations.push(res.annotation);
+  }
+  const tokenOverrides: CanvasTokenOverride[] = [];
+  for (let i = 0; i < value.tokenOverrides.length; i++) {
+    const res = validateParsedToken(value.tokenOverrides[i], i);
+    if (!res.ok) return res;
+    tokenOverrides.push(res.token);
+  }
+  if (annotations.length === 0 && tokenOverrides.length === 0) {
+    return { ok: false, error: "画布任务不包含标注或调参内容。" };
+  }
+  const task: CanvasTaskPayload = {
+    ...(canvasId ? { canvasId } : {}),
+    ...(hostId ? { hostId } : {}),
+    ...(projectId !== undefined
+      ? { projectId }
+      : typeof value.projectId === "string"
+        ? { projectId: "" }
+        : {}),
+    canvasTitle: trimmedTitle,
+    ...(sourcePath ? { sourcePath } : {}),
+    ...(designDocPath ? { designDocPath } : {}),
+    annotations,
+    tokenOverrides,
+    ...(value.syncDesignDoc === true ? { syncDesignDoc: true } : {}),
+  };
   const promptBlock = formatCanvasTaskPrompt(task);
   const manifestJson = JSON.stringify({
     version: 1,
@@ -238,165 +571,33 @@ export function canvasTaskError(task: CanvasTaskPayload): string | null {
     new TextEncoder().encode(manifestJson).length >
       MAX_CANVAS_TASK_MANIFEST_BYTES
   ) {
-    return "画布标注任务总内容过长，请删减部分标注后再提交。";
+    return {
+      ok: false,
+      error: "画布标注任务总内容过长，请删减部分标注后再提交。",
+    };
   }
-  return null;
+  return { ok: true, task };
+}
+
+/** Validate a canvas task against shared field-length, capacity, and manifest size limits. */
+export function canvasTaskError(task: CanvasTaskPayload): string | null {
+  const result = validateCanvasTaskRecord(task);
+  return result.ok ? null : result.error;
 }
 
 function isPlainRecord(value: unknown): value is Record<string, unknown> {
   return Boolean(value) && typeof value === "object" && !Array.isArray(value);
 }
 
-function sanitizeParsedAnnotation(
-  raw: unknown,
-): CanvasSpatialAnnotation | null {
-  if (!isPlainRecord(raw)) return null;
-  if (
-    typeof raw.id !== "string" ||
-    !raw.id ||
-    typeof raw.artboardId !== "string" ||
-    typeof raw.artboardTitle !== "string" ||
-    typeof raw.x !== "number" ||
-    !Number.isFinite(raw.x) ||
-    typeof raw.y !== "number" ||
-    !Number.isFinite(raw.y) ||
-    typeof raw.comment !== "string" ||
-    !raw.comment.trim()
-  ) {
-    return null;
-  }
-  let element: InspectedElementInfo | null | undefined = undefined;
-  if (isPlainRecord(raw.element)) {
-    const el = raw.element;
-    const rect = isPlainRecord(el.rect) ? el.rect : null;
-    const styles = isPlainRecord(el.styles) ? el.styles : null;
-    if (
-      typeof el.tag === "string" &&
-      typeof el.selector === "string" &&
-      rect &&
-      typeof rect.x === "number" &&
-      typeof rect.y === "number" &&
-      typeof rect.width === "number" &&
-      typeof rect.height === "number"
-    ) {
-      element = {
-        tag: el.tag.slice(0, 32),
-        ...(typeof el.id === "string" ? { id: el.id.slice(0, 80) } : {}),
-        ...(typeof el.designId === "string"
-          ? { designId: el.designId.slice(0, 80) }
-          : {}),
-        selector: el.selector.slice(0, 160),
-        text: typeof el.text === "string" ? el.text.slice(0, 140) : "",
-        htmlSnippet:
-          typeof el.htmlSnippet === "string"
-            ? el.htmlSnippet.slice(0, 260)
-            : "",
-        rect: {
-          x: Math.round(rect.x),
-          y: Math.round(rect.y),
-          width: Math.round(rect.width),
-          height: Math.round(rect.height),
-        },
-        styles: {
-          fontFamily:
-            typeof styles?.fontFamily === "string" ? styles.fontFamily : "",
-          fontSize: typeof styles?.fontSize === "string" ? styles.fontSize : "",
-          fontWeight:
-            typeof styles?.fontWeight === "string" ? styles.fontWeight : "",
-          lineHeight:
-            typeof styles?.lineHeight === "string" ? styles.lineHeight : "",
-          color: typeof styles?.color === "string" ? styles.color : "",
-          backgroundColor:
-            typeof styles?.backgroundColor === "string"
-              ? styles.backgroundColor
-              : "",
-          borderRadius:
-            typeof styles?.borderRadius === "string" ? styles.borderRadius : "",
-          padding: typeof styles?.padding === "string" ? styles.padding : "",
-          border: typeof styles?.border === "string" ? styles.border : "",
-        },
-      };
-    }
-  }
-  return {
-    id: raw.id.slice(0, 128),
-    artboardId: raw.artboardId.slice(0, 80),
-    artboardTitle: raw.artboardTitle.slice(0, 120),
-    x: Math.round(raw.x),
-    y: Math.round(raw.y),
-    comment: raw.comment.slice(0, 4000),
-    ...(element ? { element } : {}),
-  };
-}
-
-function sanitizeParsedToken(raw: unknown): CanvasTokenOverride | null {
-  if (!isPlainRecord(raw)) return null;
-  if (
-    typeof raw.name !== "string" ||
-    !raw.name ||
-    typeof raw.original !== "string" ||
-    typeof raw.value !== "string"
-  ) {
-    return null;
-  }
-  return {
-    name: raw.name.slice(0, 80),
-    original: raw.original.slice(0, 120),
-    value: raw.value.slice(0, 120),
-  };
-}
-
+/**
+ * Strictly validate a parsed v1 canvas task payload against the exact same contract
+ * enforced on send — never silently truncating comments, paths, or other fields.
+ */
 export function validateCanvasTaskPayload(
   value: unknown,
 ): CanvasTaskPayload | null {
-  if (!isPlainRecord(value)) return null;
-  if (typeof value.canvasTitle !== "string" || !value.canvasTitle.trim()) {
-    return null;
-  }
-  const rawAnns = Array.isArray(value.annotations) ? value.annotations : [];
-  const rawTokens = Array.isArray(value.tokenOverrides)
-    ? value.tokenOverrides
-    : [];
-  if (
-    rawAnns.length > MAX_CANVAS_TASK_ANNOTATIONS ||
-    rawTokens.length > MAX_CANVAS_TASK_TOKENS
-  ) {
-    return null;
-  }
-  const annotations: CanvasSpatialAnnotation[] = [];
-  for (const item of rawAnns) {
-    const clean = sanitizeParsedAnnotation(item);
-    if (!clean) return null;
-    annotations.push(clean);
-  }
-  const tokenOverrides: CanvasTokenOverride[] = [];
-  for (const item of rawTokens) {
-    const clean = sanitizeParsedToken(item);
-    if (!clean) return null;
-    tokenOverrides.push(clean);
-  }
-  if (annotations.length === 0 && tokenOverrides.length === 0) return null;
-  return {
-    ...(typeof value.canvasId === "string" && value.canvasId.trim()
-      ? { canvasId: value.canvasId.trim().slice(0, 300) }
-      : {}),
-    ...(typeof value.hostId === "string" && value.hostId.trim()
-      ? { hostId: value.hostId.trim().slice(0, 128) }
-      : {}),
-    ...(typeof value.projectId === "string" && value.projectId.trim()
-      ? { projectId: value.projectId.trim().slice(0, 128) }
-      : {}),
-    canvasTitle: value.canvasTitle.trim().slice(0, 120),
-    ...(typeof value.sourcePath === "string" && value.sourcePath.trim()
-      ? { sourcePath: value.sourcePath.trim().slice(0, 260) }
-      : {}),
-    ...(typeof value.designDocPath === "string" && value.designDocPath.trim()
-      ? { designDocPath: value.designDocPath.trim().slice(0, 260) }
-      : {}),
-    annotations,
-    tokenOverrides,
-    ...(value.syncDesignDoc === true ? { syncDesignDoc: true } : {}),
-  };
+  const result = validateCanvasTaskRecord(value);
+  return result.ok ? result.task : null;
 }
 
 export type MergeCanvasTasksResult =

@@ -4157,3 +4157,293 @@ it("preserves both tasks when editing a queued canvas task while the draft holds
     expect(updated.text).toContain("第 1 条第二行约束");
   });
 });
+
+it("does not migrate a failed new-task canvas draft into an unrelated existing session upon subsequent navigation", async () => {
+  const p = props();
+  const alphaTask: CanvasTaskPayload = {
+    canvasId: "file:design/a.html",
+    hostId: "local",
+    projectId: "proj-a",
+    canvasTitle: "Alpha",
+    sourcePath: "design/a.html",
+    annotations: [
+      {
+        id: "ann-alpha",
+        artboardId: "desktop",
+        artboardTitle: "Alpha",
+        x: 1,
+        y: 2,
+        comment: "revise-Alpha",
+      },
+    ],
+    tokenOverrides: [],
+  };
+  p.drafts.update(
+    "new-task",
+    patchScopedCanvasTask(
+      p.drafts.get("new-task"),
+      "local",
+      "proj-a",
+      alphaTask,
+      true,
+    ),
+  );
+
+  // Step 1 & 2: Send from Project A's new-task, simulate create_session failing (`return false`, onSessionCreated never called).
+  p.send.mockResolvedValueOnce(false);
+  const view = render(
+    <Conversation
+      {...p}
+      hostId="local"
+      projectId="proj-a"
+      projectName="Alpha"
+      session={undefined}
+    />,
+  );
+  expect(screen.getByRole("button", { name: "1 条画布标注" })).toBeTruthy();
+  fireEvent.click(screen.getByRole("button", { name: "发送任务" }));
+  await waitFor(() => expect(p.send).toHaveBeenCalledTimes(1));
+
+  // Step 3: User navigates to an unrelated existing session in Project A and sends an unrelated question.
+  view.rerender(
+    <Conversation
+      {...p}
+      hostId="local"
+      projectId="proj-a"
+      projectName="Alpha"
+      session={{ ...session("existing-a"), status: "completed" }}
+    />,
+  );
+  expect(screen.queryByRole("button", { name: "1 条画布标注" })).toBeNull();
+  fireEvent.change(input(), {
+    target: { value: "UNRELATED EXISTING QUESTION" },
+  });
+  p.send.mockResolvedValueOnce(true);
+  fireEvent.click(screen.getByRole("button", { name: "发送任务" }));
+  await waitFor(() => expect(p.send).toHaveBeenCalledTimes(2));
+  expect(p.send.mock.calls[1][0]).toBe("UNRELATED EXISTING QUESTION");
+  expect(p.send.mock.calls[1][0]).not.toContain("revise-Alpha");
+
+  // Navigating to Project B also must not steal or clear Project A's failed new-task draft.
+  view.rerender(
+    <Conversation
+      {...p}
+      hostId="local"
+      projectId="proj-b"
+      projectName="Beta"
+      session={{ ...session("existing-b"), status: "completed" }}
+    />,
+  );
+  expect(screen.queryByRole("button", { name: "1 条画布标注" })).toBeNull();
+
+  // Returning to Project A's new-task still has the original staged canvas annotation intact.
+  expect(
+    readScopedCanvasTask(p.drafts.get("new-task"), "local", "proj-a"),
+  ).toEqual(alphaTask);
+  view.rerender(
+    <Conversation
+      {...p}
+      hostId="local"
+      projectId="proj-a"
+      projectName="Alpha"
+      session={undefined}
+    />,
+  );
+  expect(screen.getByRole("button", { name: "1 条画布标注" })).toBeTruthy();
+});
+
+it("restores queued canvas tasks from a re-registered SSH hostId as visible editable text and preserves long paths and comments on resend", async () => {
+  const p = props();
+  const deepDir = Array.from(
+    { length: 16 },
+    (_, i) => `segment_${String(i + 1).padStart(2, "0")}_design_module`,
+  ).join("/");
+  const longPath = `${deepDir}/checkout-screen-v2.canvas.json`;
+  expect(longPath.length).toBeGreaterThan(320);
+
+  // Entry 1: pure canvas task queued under an older SSH hostId ("ssh-old") before host re-registration.
+  const oldHostTask: CanvasTaskPayload = {
+    canvasId: "file:design/reconfigured.html",
+    hostId: "ssh-old",
+    projectId: "proj-remote",
+    canvasTitle: "Reconfigured Board",
+    sourcePath: "design/reconfigured.html",
+    annotations: [
+      {
+        id: "ann-ssh-old",
+        artboardId: "desktop",
+        artboardTitle: "Desktop",
+        x: 15,
+        y: 25,
+        comment: "Must remain visible after SSH hostId changes",
+      },
+    ],
+    tokenOverrides: [],
+  };
+  const entryOldHost = {
+    request_id: "q-old-ssh-host",
+    text: buildCanvasTaskMessage("", oldHostTask),
+    model: null,
+    effort: null,
+    permission_mode: null,
+    revision: 0,
+    created_at: 1,
+  };
+
+  // Entry 2: same-host canvas task with a 324+ char valid relative path.
+  const longPathTask: CanvasTaskPayload = {
+    canvasId: `file:${longPath}`,
+    hostId: "ssh-new",
+    projectId: "proj-remote",
+    canvasTitle: "Long Path Screen",
+    sourcePath: longPath,
+    annotations: [
+      {
+        id: "ann-long-path",
+        artboardId: "desktop",
+        artboardTitle: "Desktop",
+        x: 10,
+        y: 12,
+        comment: "Preserve complete nested file path",
+      },
+    ],
+    tokenOverrides: [],
+  };
+  const entryLongPath = {
+    request_id: "q-long-path",
+    text: buildCanvasTaskMessage("", longPathTask),
+    model: null,
+    effort: null,
+    permission_mode: null,
+    revision: 0,
+    created_at: 2,
+  };
+
+  // Entry 3: historical v1 queued message with a 4,027-char comment.
+  const tailLine = "\nFINAL-CONSTRAINT-MUST-NOT-TRUNCATE";
+  const overComment = `${"C".repeat(4027 - tailLine.length)}${tailLine}`;
+  const overCommentTask: CanvasTaskPayload = {
+    canvasId: "file:design/long-comment.html",
+    hostId: "ssh-new",
+    projectId: "proj-remote",
+    canvasTitle: "Long Comment",
+    sourcePath: "design/long-comment.html",
+    annotations: [
+      {
+        id: "ann-over-comment",
+        artboardId: "desktop",
+        artboardTitle: "Desktop",
+        x: 5,
+        y: 6,
+        comment: overComment,
+      },
+    ],
+    tokenOverrides: [],
+  };
+  const overPrompt = formatCanvasTaskPrompt(overCommentTask);
+  const entryOverComment = {
+    request_id: "q-over-comment",
+    text: `${overPrompt}${DESIGN_CANVAS_TASK_MARKER}${JSON.stringify({
+      version: 1,
+      bodyLength: overPrompt.length,
+      task: overCommentTask,
+    })} -->`,
+    model: null,
+    effort: null,
+    permission_mode: null,
+    revision: 0,
+    created_at: 3,
+  };
+
+  let pending = [entryOldHost, entryLongPath, entryOverComment];
+  mocks.request.mockImplementation(async (_, command) => {
+    if (command.method === "message_queue") {
+      return {
+        kind: "message_queue",
+        entries: pending,
+        paused: false,
+        reason: null,
+      };
+    }
+    if (command.method === "take_queued_message") {
+      const taken = pending.find((e) => e.request_id === command.request_id)!;
+      pending = pending.filter((e) => e.request_id !== command.request_id);
+      return { kind: "queued_message_taken", entry: taken };
+    }
+    return { kind: "files", entries: [] };
+  });
+
+  render(
+    <Conversation
+      {...p}
+      hostId="ssh-new"
+      projectId="proj-remote"
+      projectName="Remote"
+      session={{ ...session("s-remote"), status: "running" }}
+    />,
+  );
+
+  const remoteDraftKey = JSON.stringify(["ssh-new", "s-remote"]);
+
+  // 1. Edit the old-SSH-hostId queued canvas message -> restored as visible text, send button enabled & resends cleanly!
+  fireEvent.click(
+    await screen.findByRole("button", {
+      name: /排队消息更多操作：画布任务：Reconfigured Board/,
+    }),
+  );
+  fireEvent.click(screen.getByRole("menuitem", { name: "编辑消息" }));
+
+  await waitFor(() => {
+    const draft = p.drafts.get(remoteDraftKey);
+    expect(draft.canvasTask).toBeUndefined();
+    expect(draft.text).toContain(
+      "Must remain visible after SSH hostId changes",
+    );
+    expect(draft.text).not.toContain("continue-canvas-task:v1");
+    expect(screen.getByRole("textbox").textContent).toContain(
+      "Must remain visible after SSH hostId changes",
+    );
+  });
+  const enqueueBtn = screen.getByRole("button", {
+    name: "加入队列",
+  }) as HTMLButtonElement;
+  expect(enqueueBtn.disabled).toBe(false);
+  fireEvent.click(enqueueBtn);
+  await waitFor(() => expect(p.send).toHaveBeenCalledTimes(1));
+  expect(p.send.mock.calls[0][0]).toContain(
+    "Must remain visible after SSH hostId changes",
+  );
+
+  // 2. Edit & resend the 324+ char valid relative path canvas message -> full path & filename preserved intact!
+  fireEvent.click(
+    screen.getByRole("button", {
+      name: /排队消息更多操作：画布任务：Long Path Screen/,
+    }),
+  );
+  fireEvent.click(screen.getByRole("menuitem", { name: "编辑消息" }));
+  await waitFor(() => {
+    expect(screen.getByRole("button", { name: "1 条画布标注" })).toBeTruthy();
+  });
+  fireEvent.click(screen.getByRole("button", { name: "加入队列" }));
+  await waitFor(() => expect(p.send).toHaveBeenCalledTimes(2));
+  expect(p.send.mock.calls[1][0]).toContain(longPath);
+  expect(p.send.mock.calls[1][0]).toContain("checkout-screen-v2.canvas.json");
+
+  // 3. Edit & resend the historical 4,027-char comment v1 message -> tail constraint preserved without silent 4,000-char slicing!
+  fireEvent.click(
+    screen.getByRole("button", {
+      name: /排队消息更多操作：请根据右侧设计画布的标注任务更新 `design\/long-comment\.html`/,
+    }),
+  );
+  fireEvent.click(screen.getByRole("menuitem", { name: "编辑消息" }));
+  await waitFor(() => {
+    expect(p.drafts.get(remoteDraftKey).text).toContain(
+      "FINAL-CONSTRAINT-MUST-NOT-TRUNCATE",
+    );
+  });
+  fireEvent.click(screen.getByRole("button", { name: "加入队列" }));
+  await waitFor(() => expect(p.send).toHaveBeenCalledTimes(3));
+  expect(p.send.mock.calls[2][0]).toContain(
+    "FINAL-CONSTRAINT-MUST-NOT-TRUNCATE",
+  );
+});
