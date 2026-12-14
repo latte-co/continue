@@ -5,6 +5,7 @@ import {
   ExternalLink,
   Eye,
   FileText,
+  LayoutGrid,
   RefreshCw,
   WrapText,
 } from "lucide-react";
@@ -47,11 +48,13 @@ export function HtmlPreviewPane({
   project,
   tab,
   active: visible,
+  onOpenInCanvas,
 }: {
   hostId: string;
   project?: Project;
   tab: HtmlPreviewTab;
   active: boolean;
+  onOpenInCanvas?: () => void;
 }) {
   const [closing, setClosing] = useState(false);
   const active = visible && !closing;
@@ -192,6 +195,16 @@ export function HtmlPreviewPane({
           >
             <WrapText size={15} />
           </IconButton>
+          {onOpenInCanvas && tab.source === "project" && project && (
+            <IconButton
+              size="sm"
+              label="在设计画布中打开"
+              disabled={!active}
+              onClick={onOpenInCanvas}
+            >
+              <LayoutGrid size={15} />
+            </IconButton>
+          )}
           {systemPath && (
             <IconButton
               size="sm"

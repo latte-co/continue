@@ -11,6 +11,11 @@ import { LinkHandling } from "./LinkHandling";
 import { MessageActionsProvider } from "./MessageContent";
 import { UserMessage } from "./UserMessage";
 import { forwardedQuotePrompt } from "./annotations";
+import {
+  buildCanvasTaskMessage,
+  formatCanvasTaskPrompt,
+  type CanvasTaskPayload,
+} from "./designSystemDoc";
 import { legacyReferenceMarker, referencePrompt } from "./referenceMessage";
 import { readWorkspace } from "./workspaceState";
 const mocks = vi.hoisted(() => ({ copyText: vi.fn(), load: vi.fn() }));
@@ -320,4 +325,94 @@ it("collapses forwarded quotes from side chat and main chat into an annotation-s
   expect(
     handwritten.container.querySelector("blockquote")?.textContent,
   ).toContain("Error: ECONNRESET");
+});
+
+it("collapses structured and legacy canvas annotation tasks into an expandable chip while keeping full prompt copyable", async () => {
+  mocks.copyText.mockResolvedValue(undefined);
+  const payload: CanvasTaskPayload = {
+    canvasTitle: "Agentic Canvas Demo",
+    sourcePath: "design/agentic-canvas-demo.html",
+    designDocPath: "DESIGN.md",
+    annotations: [
+      {
+        id: "ann-1",
+        artboardId: "board-1",
+        artboardTitle: "桌面端总览",
+        x: 344,
+        y: 353,
+        comment: "这里的标注显示的内容太多了，请精简间距",
+        element: {
+          tag: "div",
+          selector: "div.bar-fill",
+          text: "Primary bar",
+          htmlSnippet: '<div class="bar-fill"></div>',
+          rect: { x: 10, y: 20, width: 120, height: 12 },
+          styles: {
+            fontFamily: "Inter",
+            fontSize: "13px",
+            fontWeight: "500",
+            lineHeight: "18px",
+            color: "#e2e2e5",
+            backgroundColor: "#d97757",
+            borderRadius: "4px",
+            padding: "0px",
+            border: "0px",
+          },
+        },
+      },
+    ],
+    tokenOverrides: [
+      { name: "--color-accent", original: "#d97757", value: "#38bdf8" },
+    ],
+    syncDesignDoc: true,
+  };
+
+  const wireMessage = buildCanvasTaskMessage("请按画布意见同步修改。", payload);
+  const view = render(<UserMessage text={wireMessage} at={10} />);
+
+  // Raw verbose Markdown task block is collapsed out of the chat bubble.
+  const bubble = view.container.querySelector(".user-message")!;
+  expect(bubble.textContent).toBe("请按画布意见同步修改。");
+  expect(bubble.textContent).not.toContain("画布标注修改任务");
+  expect(bubble.textContent).not.toContain("continue-canvas-task:v1");
+
+  // Compact annotation-style chip expands to show all annotations and token diffs.
+  const chip = screen.getByRole("button", {
+    name: "1 条画布标注 · 1 项调参",
+  });
+  fireEvent.click(chip);
+  const dialog = await screen.findByRole("dialog", { name: "画布标注任务" });
+  expect(dialog.textContent).toContain("Agentic Canvas Demo");
+  expect(dialog.textContent).toContain("design/agentic-canvas-demo.html");
+  expect(dialog.textContent).toContain("div.bar-fill");
+  expect(dialog.textContent).toContain(
+    "这里的标注显示的内容太多了，请精简间距",
+  );
+  expect(dialog.textContent).toContain("--color-accent");
+  expect(dialog.textContent).toContain("#d97757");
+  expect(dialog.textContent).toContain("#38bdf8");
+
+  fireEvent.keyDown(dialog, { key: "Escape" });
+  expect(screen.queryByRole("dialog", { name: "画布标注任务" })).toBeNull();
+
+  // Copy action still copies the exact persisted wire prompt.
+  fireEvent.click(screen.getByRole("button", { name: "复制消息" }));
+  await waitFor(() => expect(mocks.copyText).toHaveBeenCalledWith(wireMessage));
+  cleanup();
+
+  // Legacy plain-text canvas task prompts saved before v1 trailer also collapse cleanly.
+  const legacyPrompt = formatCanvasTaskPrompt(payload);
+  const legacyView = render(<UserMessage text={legacyPrompt} at={11} />);
+  expect(legacyView.container.querySelector(".user-message")).toBeNull();
+  const legacyChip = screen.getByRole("button", {
+    name: "1 条画布标注 · 1 项调参",
+  });
+  fireEvent.click(legacyChip);
+  const legacyDialog = await screen.findByRole("dialog", {
+    name: "画布标注任务",
+  });
+  expect(legacyDialog.textContent).toContain(
+    "这里的标注显示的内容太多了，请精简间距",
+  );
+  expect(legacyDialog.textContent).toContain("--color-accent");
 });

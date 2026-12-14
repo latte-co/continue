@@ -605,6 +605,32 @@ export class MockWorkbenchHost {
           text: this.fileContents.get(req.path) ?? "",
           truncated: false,
         };
+      case "preview_source": {
+        const text = this.fileContents.get(req.path);
+        if (text === undefined) {
+          return {
+            kind: "error",
+            code: "request_failed",
+            message: `文件不存在：${req.path}`,
+          };
+        }
+        const raw = new TextEncoder().encode(text);
+        const offset = Math.max(0, Number(req.offset ?? 0));
+        const end = Math.min(raw.length, offset + 65536);
+        const slice = raw.subarray(offset, end);
+        return {
+          kind: "source_preview",
+          mime_type: req.path.endsWith(".json")
+            ? "application/json"
+            : req.path.endsWith(".html") || req.path.endsWith(".htm")
+              ? "text/html"
+              : "text/plain",
+          size: raw.length,
+          next: end,
+          has_more: end < raw.length,
+          data: Array.from(slice),
+        };
+      }
       case "changes":
         return {
           kind: "changes",

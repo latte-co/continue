@@ -1,5 +1,6 @@
 import { useMemo, useRef } from "react";
 import { ServerRequestError, request } from "./api";
+import type { CanvasTaskPayload } from "./designSystemDoc";
 import { createExternalImageLoader } from "./externalImageLoader";
 import type { HtmlPreviewRequest, MessageActions } from "./messageActions";
 import type { Event } from "./protocol";
@@ -115,6 +116,9 @@ export function useSessionMessageActions({
   parentEvents,
   openFile,
   openHtmlPreview,
+  openCanvasFile,
+  openInlineCanvas,
+  stageDesignTask,
   reportError,
 }: {
   hostId: string;
@@ -124,6 +128,9 @@ export function useSessionMessageActions({
   parentEvents?: readonly Event[];
   openFile?: (path: string) => void;
   openHtmlPreview?: (target: HtmlPreviewRequest) => void;
+  openCanvasFile?: (path: string) => void;
+  openInlineCanvas?: MessageActions["openInlineCanvas"];
+  stageDesignTask?: (task: string | CanvasTaskPayload) => string | void;
   reportError?: (text: string) => void;
 }): MessageActions {
   const indexReaderRef = useRef(createSessionPathIndexReader());
@@ -192,8 +199,21 @@ export function useSessionMessageActions({
   const readProjectFile = useMemo(
     () =>
       projectId
-        ? (path: string, valid: () => boolean = () => true) =>
-            loadSource(hostId, projectId, undefined, path, valid, true)
+        ? (
+            path: string,
+            valid: () => boolean = () => true,
+            maxBytes?: number,
+          ) =>
+            loadSource(
+              hostId,
+              projectId,
+              undefined,
+              path,
+              valid,
+              true,
+              "preview_source",
+              maxBytes,
+            )
         : undefined,
     [hostId, projectId],
   );
@@ -207,6 +227,9 @@ export function useSessionMessageActions({
     () => ({
       openFile,
       openHtmlPreview,
+      openCanvasFile,
+      openInlineCanvas,
+      stageDesignTask,
       localHost: hostId === "local",
       projectRoot,
       readProjectFile,
@@ -218,6 +241,9 @@ export function useSessionMessageActions({
     [
       openFile,
       openHtmlPreview,
+      openCanvasFile,
+      openInlineCanvas,
+      stageDesignTask,
       hostId,
       projectRoot,
       readProjectFile,

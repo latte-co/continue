@@ -15,7 +15,11 @@ import {
   userMessageContent,
   type ForwardedQuoteSource,
 } from "./annotations";
-import { AnnotationSummary, ForwardedQuoteSummary } from "./AnnotationUI";
+import {
+  AnnotationSummary,
+  CanvasTaskSummary,
+  ForwardedQuoteSummary,
+} from "./AnnotationUI";
 
 export const UserMessage = memo(function UserMessage({
   text,
@@ -71,7 +75,9 @@ export const UserMessage = memo(function UserMessage({
   return (
     <ImageGalleryBoundary>
       <div className="user-message-group">
-        {(content.quotes.length > 0 || content.annotations.length > 0) && (
+        {(content.quotes.length > 0 ||
+          content.annotations.length > 0 ||
+          content.canvasTask) && (
           <div className="user-message-chips">
             {quoteSource && content.quotes.length > 0 && (
               <ForwardedQuoteSummary
@@ -81,6 +87,9 @@ export const UserMessage = memo(function UserMessage({
               />
             )}
             <AnnotationSummary entries={content.annotations} active={active} />
+            {content.canvasTask && (
+              <CanvasTaskSummary task={content.canvasTask} active={active} />
+            )}
           </div>
         )}
         {blockReferences.length > 0 && (
