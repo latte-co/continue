@@ -321,3 +321,35 @@ it("collapses forwarded quotes from side chat and main chat into an annotation-s
     handwritten.container.querySelector("blockquote")?.textContent,
   ).toContain("Error: ECONNRESET");
 });
+
+it("renders inline quote chips inside user message prose and reveals full text on hover", async () => {
+  const fullQuote =
+    "改动保持在工作区未提交，\n是否需要我继续提交、推送并开 PR？";
+  const text = referencePrompt("关于  直接提交", [
+    {
+      path: "quote://q1",
+      name: "改动保持在工作区未提交， 是否需要我继续提交、推送并开 PR？",
+      directory: false,
+      inlineOffset: 3,
+      quoteRef: { text: fullQuote },
+    },
+  ]);
+
+  const view = render(<UserMessage text={text} at={10} />);
+  const bubble = view.container.querySelector(".user-message");
+  expect(bubble?.textContent).toContain("关于");
+  expect(bubble?.textContent).toContain("直接提交");
+  expect(bubble?.textContent).not.toContain("continue-inline-quotes");
+
+  const chip = view.container.querySelector<HTMLElement>(
+    ".composer-inline-reference--quote.user-inline-reference",
+  );
+  expect(chip).toBeTruthy();
+  expect(chip?.textContent).toContain("改动保持在工作区未提交");
+
+  fireEvent.mouseEnter(chip!);
+  const tooltip = await screen.findByRole("tooltip");
+  expect(tooltip.textContent).toContain(fullQuote);
+  fireEvent.mouseLeave(chip!);
+  expect(screen.queryByRole("tooltip")).toBeNull();
+});

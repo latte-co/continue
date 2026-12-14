@@ -1,6 +1,7 @@
 import { expect, it } from "vitest";
 import type { ComposerReference } from "./pasteAttachments";
 import {
+  inlineQuoteMarker,
   legacyReferenceMarker,
   referenceMarker,
   referencePrompt,
@@ -210,5 +211,86 @@ it.each([
   '[{"path":"session://local/s","type":"session","name":"a","host_id":"local","host_name":"本机","project_id":"p","session_id":"s","extra":1}]',
 ])("rejects malformed session manifests as plain prose: %s", (raw) => {
   const text = `普通文本${referenceMarker}${raw}`;
+  expect(referenceMessage(text)).toEqual({ text, references: [] });
+});
+
+it("expands inline quotes in place for agents and round-trips mixed adjacent references without offset drift", () => {
+  const quoteA: ComposerReference = {
+    name: "改动保持在工作区未提交，是否需要我继续提交、推送并开 PR？",
+    path: "quote://q1",
+    directory: false,
+    inlineOffset: 4,
+    quoteRef: {
+      text: "改动保持在工作区未提交，\n是否需要我继续提交、推送并开 PR？",
+    },
+  };
+  const fileRef: ComposerReference = {
+    name: "annotations.css",
+    path: "apps/desktop/src/annotations.css",
+    directory: false,
+    inlineOffset: 4,
+  };
+  const quoteB: ComposerReference = {
+    name: "方案 2",
+    path: "quote://q2",
+    directory: false,
+    inlineOffset: 4,
+    quoteRef: { text: "方案 2" },
+  };
+
+  // Preserve exact [quoteA][fileRef][quoteB] order when all share offset 4.
+  const prompt = referencePrompt("直接处理 即可", [quoteA, fileRef, quoteB]);
+  expect(prompt).toContain(
+    "直接处理「改动保持在工作区未提交，\n是否需要我继续提交、推送并开 PR？」「方案 2」 即可",
+  );
+  expect(prompt).toContain(inlineQuoteMarker);
+  expect(prompt).toContain(referenceMarker);
+
+  const decoded = referenceMessage(prompt);
+  expect(decoded.text).toBe("直接处理 即可");
+  expect(decoded.references).toHaveLength(3);
+  expect(decoded.references[0]).toMatchObject({
+    inlineOffset: 4,
+    quoteRef: {
+      text: "改动保持在工作区未提交，\n是否需要我继续提交、推送并开 PR？",
+    },
+  });
+  expect(decoded.references[1]).toMatchObject({
+    path: "apps/desktop/src/annotations.css",
+    inlineOffset: 4,
+  });
+  expect(decoded.references[2]).toMatchObject({
+    inlineOffset: 4,
+    quoteRef: { text: "方案 2" },
+  });
+
+  // Also round-trips a quote-only message without appending a file reference marker or fallback sentence.
+  const quoteOnlyPrompt = referencePrompt("", [{ ...quoteB, inlineOffset: 0 }]);
+  expect(quoteOnlyPrompt).not.toContain(referenceMarker);
+  expect(quoteOnlyPrompt.startsWith("「方案 2」")).toBe(true);
+  expect(referenceMessage(quoteOnlyPrompt)).toEqual({
+    text: "",
+    references: [
+      {
+        path: "quote://0:0",
+        name: "方案 2",
+        directory: false,
+        inlineOffset: 0,
+        quoteRef: { text: "方案 2" },
+      },
+    ],
+  });
+});
+
+it.each([
+  "not-json",
+  "[]",
+  '[{"s":0,"e":1}]',
+  '[{"s":0,"e":100}]',
+  '[{"s":0,"e":5,"extra":1}]',
+  '[{"s":2,"e":6},{"s":4,"e":8}]',
+  '[{"s":0,"e":3}]',
+])("keeps malformed inline quote manifests as untouched prose: %s", (raw) => {
+  const text = `普通文本「引用」${inlineQuoteMarker}${raw} -->`;
   expect(referenceMessage(text)).toEqual({ text, references: [] });
 });

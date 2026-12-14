@@ -5,12 +5,16 @@ import { supportsBinaryBase64 } from "./hostCapabilities";
 import type { FileEntry, Request, Response, Status } from "./protocol";
 import {
   attachmentKind,
+  quoteReferenceLabel,
+  quoteReferencePath,
   sessionReferencePath,
   type AttachmentKind,
 } from "./attachmentKinds";
 export {
   attachmentKind,
   attachmentLabels,
+  quoteReferenceLabel,
+  quoteReferencePath,
   sessionReferencePath,
   type AttachmentKind,
 } from "./attachmentKinds";
@@ -25,14 +29,20 @@ export interface SessionReferenceMeta {
   status?: Status;
 }
 
+export interface QuoteReferenceMeta {
+  text: string;
+}
+
 export interface ComposerReference extends FileEntry {
   attachmentKind?: AttachmentKind;
   mimeType?: string;
   size?: number;
-  /** Draft-only caret position for a path or session reference in the composer text. */
+  /** Draft-only caret position for a path, session, or quote reference in the composer text. */
   inlineOffset?: number;
   /** Present when this `@` reference targets a local or cross-host conversation. */
   sessionRef?: SessionReferenceMeta;
+  /** Present when this inline chip quotes selected text from a conversation reply. */
+  quoteRef?: QuoteReferenceMeta;
 }
 export const MAX_PASTE_FILE = 64 * 1024 * 1024;
 export function isLongPaste(text: string) {

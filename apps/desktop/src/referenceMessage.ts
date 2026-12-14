@@ -3,12 +3,24 @@ import type {
   SessionReferenceMeta,
 } from "./pasteAttachments";
 import type { Status } from "./protocol";
-import { attachmentKind, sessionReferencePath } from "./attachmentKinds";
+import {
+  attachmentKind,
+  quoteReferenceLabel,
+  quoteReferencePath,
+  sessionReferencePath,
+} from "./attachmentKinds";
 
 export const referenceMarker =
   "\n\n引用（相对项目；绝对路径在当前主机，按现有权限读取）：\n";
 export const legacyReferenceMarker =
   "\n\n文件引用（相对路径基于当前项目根目录；绝对路径位于当前执行主机。仅引用路径，按当前权限读取）：\n";
+export const inlineQuoteMarker = "\n\n<!-- continue-inline-quotes:v1 ";
+const inlineQuoteSuffix = " -->";
+export const MAX_INLINE_QUOTES = 20;
+const MAX_INLINE_QUOTE_TEXT = 8000;
+const MAX_INLINE_QUOTE_MANIFEST = 4096;
+const INLINE_QUOTE_OPEN = "「";
+const INLINE_QUOTE_CLOSE = "」";
 
 function trimPreservingInlineOffsets(
   text: string,
@@ -104,6 +116,149 @@ function decodePart(raw: string | undefined): string {
   }
 }
 
+interface InlineQuoteSpan {
+  s: number;
+  e: number;
+}
+
+function validInlineQuoteSpan(
+  value: unknown,
+  maxLength: number,
+  prevEnd: number,
+  content: string,
+): value is InlineQuoteSpan {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+  const record = value as Record<string, unknown>;
+  if (Object.keys(record).some((key) => key !== "s" && key !== "e")) {
+    return false;
+  }
+  const s = record.s;
+  const e = record.e;
+  if (
+    typeof s !== "number" ||
+    typeof e !== "number" ||
+    !Number.isSafeInteger(s) ||
+    !Number.isSafeInteger(e) ||
+    s < prevEnd ||
+    s < 0 ||
+    e > maxLength ||
+    e - s < 3 ||
+    e - s - 2 > MAX_INLINE_QUOTE_TEXT
+  ) {
+    return false;
+  }
+  if (
+    content[s] !== INLINE_QUOTE_OPEN ||
+    content[e - 1] !== INLINE_QUOTE_CLOSE
+  ) {
+    return false;
+  }
+  return content.slice(s + 1, e - 1).trim().length > 0;
+}
+
+function extractInlineQuotes(
+  body: string,
+  otherRefs: ComposerReference[],
+): { text: string; references: ComposerReference[] } {
+  const unchanged = { text: body, references: otherRefs };
+  if (!body.endsWith(inlineQuoteSuffix)) return unchanged;
+  const markerIndex = body.lastIndexOf(inlineQuoteMarker);
+  if (markerIndex < 0) return unchanged;
+  const rawJson = body.slice(
+    markerIndex + inlineQuoteMarker.length,
+    body.length - inlineQuoteSuffix.length,
+  );
+  if (rawJson.length > MAX_INLINE_QUOTE_MANIFEST) return unchanged;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(rawJson);
+  } catch {
+    return unchanged;
+  }
+  if (
+    !Array.isArray(parsed) ||
+    parsed.length === 0 ||
+    parsed.length > MAX_INLINE_QUOTES
+  ) {
+    return unchanged;
+  }
+  const content = body.slice(0, markerIndex);
+  const spans: InlineQuoteSpan[] = [];
+  let prevEnd = 0;
+  for (const item of parsed) {
+    if (!validInlineQuoteSpan(item, content.length, prevEnd, content)) {
+      return unchanged;
+    }
+    spans.push({ s: item.s, e: item.e });
+    prevEnd = item.e;
+  }
+  if (
+    otherRefs.some(
+      (ref) =>
+        ref.inlineOffset !== undefined &&
+        spans.some(
+          (span) => span.s < ref.inlineOffset! && ref.inlineOffset! < span.e,
+        ),
+    )
+  ) {
+    return unchanged;
+  }
+
+  let collapsed = "";
+  let cursor = 0;
+  let removed = 0;
+  const inlineCombined: {
+    sortKey: number;
+    order: number;
+    entry: ComposerReference;
+  }[] = [];
+  spans.forEach((span, index) => {
+    collapsed += content.slice(cursor, span.s);
+    const rawQuote = content.slice(span.s + 1, span.e - 1);
+    inlineCombined.push({
+      sortKey: span.s + 0.5,
+      order: index,
+      entry: {
+        path: quoteReferencePath(`${index}:${span.s}`),
+        name: quoteReferenceLabel(rawQuote),
+        directory: false,
+        inlineOffset: span.s - removed,
+        quoteRef: { text: rawQuote },
+      },
+    });
+    removed += span.e - span.s;
+    cursor = span.e;
+  });
+  collapsed += content.slice(cursor);
+
+  const blockRefs: ComposerReference[] = [];
+  otherRefs.forEach((ref, index) => {
+    if (ref.inlineOffset === undefined) {
+      blockRefs.push(ref);
+      return;
+    }
+    const orig = Math.min(ref.inlineOffset, content.length);
+    let shift = 0;
+    for (const span of spans) {
+      if (span.e <= orig) shift += span.e - span.s;
+      else break;
+    }
+    inlineCombined.push({
+      sortKey: orig,
+      order: spans.length + index,
+      entry: {
+        ...ref,
+        inlineOffset: Math.max(0, Math.min(collapsed.length, orig - shift)),
+      },
+    });
+  });
+  inlineCombined.sort((a, b) => a.sortKey - b.sortKey || a.order - b.order);
+  return {
+    text: collapsed,
+    references: [...inlineCombined.map((item) => item.entry), ...blockRefs],
+  };
+}
+
 /** The same bounded manifest is sent to the Agent and persisted with the request. */
 export function referencePrompt(text: string, references: ComposerReference[]) {
   if (!references.length) return text.trim();
@@ -111,18 +266,96 @@ export function referencePrompt(text: string, references: ComposerReference[]) {
     text,
     references,
   );
-  const hasFiles = references.some((entry) => !entry.sessionRef);
+  const quoteItems: {
+    text: string;
+    offset: number;
+    originalIndex: number;
+  }[] = [];
+  const otherItems: {
+    entry: ComposerReference;
+    inlineOffset?: number;
+    originalIndex: number;
+  }[] = [];
+  references.forEach((entry, originalIndex) => {
+    if (entry.quoteRef) {
+      const normalized = entry.quoteRef.text.replace(/\r\n?/g, "\n").trim();
+      if (!normalized) return;
+      const offset = adjustOffset(
+        typeof entry.inlineOffset === "number" &&
+          Number.isFinite(entry.inlineOffset)
+          ? entry.inlineOffset
+          : text.length,
+      );
+      quoteItems.push({
+        text: normalized.slice(0, MAX_INLINE_QUOTE_TEXT),
+        offset,
+        originalIndex,
+      });
+      return;
+    }
+    const inlineOffset =
+      !entry.attachmentKind &&
+      typeof entry.inlineOffset === "number" &&
+      Number.isFinite(entry.inlineOffset)
+        ? adjustOffset(entry.inlineOffset)
+        : undefined;
+    otherItems.push({ entry, inlineOffset, originalIndex });
+  });
+
+  let expandedBody = trimmed;
+  let shiftedOther = otherItems;
+  if (quoteItems.length > 0) {
+    quoteItems.sort(
+      (a, b) => a.offset - b.offset || a.originalIndex - b.originalIndex,
+    );
+    let expanded = "";
+    let cursor = 0;
+    const spans: {
+      s: number;
+      e: number;
+      rawOffset: number;
+      originalIndex: number;
+    }[] = [];
+    for (const item of quoteItems) {
+      expanded += trimmed.slice(cursor, item.offset);
+      const s = expanded.length;
+      expanded += `${INLINE_QUOTE_OPEN}${item.text}${INLINE_QUOTE_CLOSE}`;
+      const e = expanded.length;
+      spans.push({
+        s,
+        e,
+        rawOffset: item.offset,
+        originalIndex: item.originalIndex,
+      });
+      cursor = item.offset;
+    }
+    expanded += trimmed.slice(cursor);
+    shiftedOther = otherItems.map((item) => {
+      if (item.inlineOffset === undefined) return item;
+      let shift = 0;
+      for (const span of spans) {
+        if (
+          span.rawOffset < item.inlineOffset ||
+          (span.rawOffset === item.inlineOffset &&
+            span.originalIndex < item.originalIndex)
+        ) {
+          shift += span.e - span.s;
+        }
+      }
+      return { ...item, inlineOffset: item.inlineOffset + shift };
+    });
+    expandedBody = `${expanded}${inlineQuoteMarker}${JSON.stringify(
+      spans.map(({ s, e }) => ({ s, e })),
+    )}${inlineQuoteSuffix}`;
+  }
+
+  if (!shiftedOther.length) return expandedBody;
+  const hasFiles = shiftedOther.some(({ entry }) => !entry.sessionRef);
   const body =
-    trimmed ||
+    expandedBody ||
     (hasFiles ? "请查看所附文件。" : "请结合所引用的对话上下文处理。");
   return `${body}${referenceMarker}${JSON.stringify(
-    references.map((entry) => {
-      const inlineOffset =
-        !entry.attachmentKind &&
-        typeof entry.inlineOffset === "number" &&
-        Number.isFinite(entry.inlineOffset)
-          ? adjustOffset(entry.inlineOffset)
-          : undefined;
+    shiftedOther.map(({ entry, inlineOffset }) => {
       if (entry.sessionRef) {
         // Use the v1-compatible `type: "file"` + `session://` URI envelope so
         // even unupgraded Continue clients hide the manifest and render a chip.
@@ -160,14 +393,14 @@ export function referenceMessage(text: string): {
   const marker = [referenceMarker, legacyReferenceMarker]
     .map((value) => ({ value, index: text.lastIndexOf(value) }))
     .sort((a, b) => b.index - a.index)[0];
-  const original = { text, references: [] };
-  if (marker.index < 0) return original;
+  const fallback = extractInlineQuotes(text, []);
+  if (marker.index < 0) return fallback;
   const raw = text.slice(marker.index + marker.value.length);
-  if (raw.length > 128 * 1024) return original;
+  if (raw.length > 128 * 1024) return fallback;
   try {
     const entries: unknown = JSON.parse(raw);
     if (!Array.isArray(entries) || !entries.length || entries.length > 20)
-      return original;
+      return fallback;
     const bodyText = text.slice(0, marker.index);
     const references: ComposerReference[] = [];
     const validStatuses = new Set<Status>([
@@ -181,7 +414,7 @@ export function referenceMessage(text: string): {
     ]);
     for (const entry of entries) {
       if (!entry || typeof entry !== "object" || Array.isArray(entry)) {
-        return original;
+        return fallback;
       }
       const record = entry as Record<string, unknown>;
       const offsetOk =
@@ -190,7 +423,7 @@ export function referenceMessage(text: string): {
           Number.isSafeInteger(record.offset) &&
           record.offset >= 0 &&
           record.offset <= 131072);
-      if (!offsetOk) return original;
+      if (!offsetOk) return fallback;
 
       const isSessionEntry =
         record.type === "session" ||
@@ -220,7 +453,7 @@ export function referenceMessage(text: string): {
           record.path.length > 4096 ||
           record.path.includes("\0")
         ) {
-          return original;
+          return fallback;
         }
         const withoutScheme = record.path.slice("session://".length);
         const qIndex = withoutScheme.indexOf("?");
@@ -249,7 +482,7 @@ export function referenceMessage(text: string): {
             (typeof record.status !== "string" ||
               !validStatuses.has(record.status as Status)))
         ) {
-          return original;
+          return fallback;
         }
         const hostName =
           nonEmptyStr(record.host_name, 128) ??
@@ -313,7 +546,7 @@ export function referenceMessage(text: string): {
           (typeof record.mime_type !== "string" ||
             record.mime_type.length > 128))
       )
-        return original;
+        return fallback;
       references.push({
         path: record.path,
         name:
@@ -328,8 +561,8 @@ export function referenceMessage(text: string): {
           : {}),
       });
     }
-    return { text: bodyText, references };
+    return extractInlineQuotes(bodyText, references);
   } catch {
-    return original;
+    return fallback;
   }
 }

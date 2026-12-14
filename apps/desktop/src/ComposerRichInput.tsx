@@ -56,6 +56,7 @@ import type {
 } from "./InlineReferenceInput";
 import type { ComposerReference } from "./pasteAttachments";
 import { referenceKind } from "./referenceMessage";
+import { createQuoteMarkSvg } from "./QuoteChipTooltip";
 
 // jsdom does not implement Range client-rect geometry expected by ProseMirror.
 if (typeof Range !== "undefined") {
@@ -396,6 +397,7 @@ const ReferenceChip = TiptapNode.create({
       name: { default: "" },
       directory: { default: false },
       mimeType: { default: null },
+      quoteText: { default: null },
     };
   },
 
@@ -431,6 +433,10 @@ const ReferenceChip = TiptapNode.create({
           typeof targetNode.attrs.mimeType === "string"
             ? targetNode.attrs.mimeType
             : undefined;
+        const quoteText =
+          typeof targetNode.attrs.quoteText === "string"
+            ? targetNode.attrs.quoteText
+            : undefined;
         const currentCtx = richContextMap.get(editor);
         const entry: ComposerReference = currentCtx?.references.find(
           (r) => r.path === path,
@@ -439,6 +445,7 @@ const ReferenceChip = TiptapNode.create({
           name,
           directory,
           mimeType,
+          ...(quoteText !== undefined ? { quoteRef: { text: quoteText } } : {}),
         };
         chip.dataset.referencePath = path;
 
@@ -446,6 +453,7 @@ const ReferenceChip = TiptapNode.create({
           chip.className =
             "composer-inline-reference composer-inline-reference--session";
           chip.dataset.sessionReferencePath = path;
+          delete chip.dataset.quoteReferencePath;
           chip.removeAttribute("title");
           const atEl = document.createElement("span");
           atEl.className = "composer-inline-reference-at";
@@ -456,9 +464,21 @@ const ReferenceChip = TiptapNode.create({
           nameEl.className = "composer-inline-reference-name";
           nameEl.textContent = entry.name || name;
           chip.append(nameEl);
+        } else if (entry.quoteRef) {
+          chip.className =
+            "composer-inline-reference composer-inline-reference--quote";
+          chip.dataset.quoteReferencePath = path;
+          delete chip.dataset.sessionReferencePath;
+          chip.removeAttribute("title");
+          chip.append(createQuoteMarkSvg());
+          const nameEl = document.createElement("span");
+          nameEl.className = "composer-inline-reference-name";
+          nameEl.textContent = entry.name || name;
+          chip.append(nameEl);
         } else {
           chip.className = "composer-inline-reference";
           delete chip.dataset.sessionReferencePath;
+          delete chip.dataset.quoteReferencePath;
           chip.title = path;
 
           if (!directory && referenceKind(entry) === "image") {
@@ -1095,6 +1115,7 @@ function signature(
       entry.directory,
       entry.mimeType,
       entry.sessionRef?.hostName ?? "",
+      entry.quoteRef?.text ?? "",
       Math.max(0, Math.min(text.length, entry.inlineOffset ?? text.length)),
     ]),
     matchedCommands,

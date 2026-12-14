@@ -249,6 +249,7 @@ function stripReferenceTokens(
           name: entry.name,
           directory: entry.directory,
           mimeType: entry.mimeType ?? null,
+          ...(entry.quoteRef ? { quoteText: entry.quoteRef.text } : {}),
         },
       });
     }
@@ -323,6 +324,7 @@ export function parseInlineMarkdown(
                 name: entry.name,
                 directory: entry.directory,
                 mimeType: entry.mimeType ?? null,
+                ...(entry.quoteRef ? { quoteText: entry.quoteRef.text } : {}),
               },
             });
           }
@@ -426,6 +428,7 @@ export function parseInlineMarkdown(
                 name: entry.name,
                 directory: entry.directory,
                 mimeType: entry.mimeType ?? null,
+                ...(entry.quoteRef ? { quoteText: entry.quoteRef.text } : {}),
               },
             });
           }
@@ -989,6 +992,9 @@ export function serializeDocWithSelection(
                 typeof child.attrs.mimeType === "string"
                   ? child.attrs.mimeType
                   : undefined,
+              ...(typeof child.attrs.quoteText === "string"
+                ? { quoteRef: { text: child.attrs.quoteText } }
+                : {}),
               inlineOffset: out.length,
             };
         references.push(entry);

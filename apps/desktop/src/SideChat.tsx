@@ -1,7 +1,14 @@
-import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import {
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import { ArrowDown, Quote, X } from "lucide-react";
 import { ApprovalCard } from "./ApprovalCard";
-import { Composer } from "./Composer";
+import { Composer, type ComposerHandle } from "./Composer";
 import { ComposerAction } from "./ComposerAction";
 import { leadingSlashCommand, referencePrompt } from "./composerActions";
 import { ModelPicker, type ModelPickerHandle } from "./ModelPicker";
@@ -481,6 +488,10 @@ function SideChatPane({
     });
   }
   const scroll = useRef<HTMLDivElement>(null);
+  const composerRef = useRef<ComposerHandle>(null);
+  const quoteInComposer = useCallback((quote: string) => {
+    composerRef.current?.insertInlineQuote(quote);
+  }, []);
   const savedPosition = sidePositions(drafts).get(key);
   const follow = useRef(savedPosition?.follow ?? true);
   const [away, setAway] = useState(() => !(savedPosition?.follow ?? true));
@@ -1067,17 +1078,23 @@ function SideChatPane({
             );
           }
           const quoteBlock = formattedQuotes.join("\n\n");
+          const hasInlineQuotes = parsed.references.some(
+            (ref) => !!ref.quoteRef,
+          );
           const body =
             parsed.text ||
             (parsed.annotations.length || parsed.references.length
               ? ""
               : "请结合主会话解释引用的文本。");
           const prefixLen = quoteBlock
-            ? body
+            ? body || hasInlineQuotes
               ? quoteBlock.length + 2
               : quoteBlock.length
             : 0;
-          const quotedBody = [quoteBlock, body].filter(Boolean).join("\n\n");
+          const quotedBody =
+            quoteBlock && !body && hasInlineQuotes
+              ? `${quoteBlock}\n\n`
+              : [quoteBlock, body].filter(Boolean).join("\n\n");
           const withQuotes = forwardedQuotePrompt(quotedBody, {
             count: formattedQuotes.length,
             placement: "leading",
@@ -1178,6 +1195,7 @@ function SideChatPane({
                         enabled={active && !busy && !parent.archived}
                         onSave={saveAnnotation}
                         onRemove={removeAnnotation}
+                        quoteInComposer={quoteInComposer}
                         addToMainChat={
                           !parent.archived ? addToMainChat : undefined
                         }
@@ -1366,6 +1384,7 @@ function SideChatPane({
           </div>
         )}
         <Composer
+          ref={composerRef}
           focusRequest={focus}
           inputLabel="任务分支输入"
           hasContext={quotes.length > 0 || annotations.length > 0}

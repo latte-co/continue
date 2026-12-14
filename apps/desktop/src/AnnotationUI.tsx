@@ -1200,6 +1200,7 @@ export const AnnotatedMessage = memo(function AnnotatedMessage({
   enabled,
   onSave,
   onRemove,
+  quoteInComposer,
   askInSideChat,
   addToMainChat,
 }: {
@@ -1209,6 +1210,7 @@ export const AnnotatedMessage = memo(function AnnotatedMessage({
   enabled: boolean;
   onSave: Change;
   onRemove: (id: string) => void;
+  quoteInComposer?: (quote: string) => void;
   askInSideChat?: (quote: string) => void;
   addToMainChat?: (quote: string) => void;
 }) {
@@ -1339,7 +1341,28 @@ export const AnnotatedMessage = memo(function AnnotatedMessage({
       setSelection(null);
     };
     const key = (e: KeyboardEvent) => {
-      if (e.key === "Escape") dismiss();
+      if (e.key === "Escape") {
+        dismiss();
+        return;
+      }
+      if (
+        quoteInComposer &&
+        (e.metaKey || e.ctrlKey) &&
+        !e.shiftKey &&
+        !e.altKey &&
+        !e.isComposing &&
+        e.key.toLowerCase() === "l"
+      ) {
+        e.preventDefault();
+        e.stopPropagation();
+        const quote = selection.entry.quote;
+        stopSettling();
+        setSelection(null);
+        setEditing(false);
+        releaseClick.current = null;
+        clearSelection();
+        quoteInComposer(quote);
+      }
     };
     const outside = (event: PointerEvent) => {
       if (
@@ -1391,7 +1414,7 @@ export const AnnotatedMessage = memo(function AnnotatedMessage({
       document.removeEventListener("selectionchange", changed);
       document.removeEventListener("pointerdown", outside);
     };
-  }, [selection, editing, message]);
+  }, [selection, editing, message, quoteInComposer]);
   const pendingEntry =
     editing &&
     selection &&
@@ -1947,7 +1970,10 @@ export const AnnotatedMessage = memo(function AnnotatedMessage({
                     ? bounds.bottom - 8
                     : window.innerHeight - 8,
                 );
-                const menuWidth = askInSideChat || addToMainChat ? 268 : 112;
+                const menuWidth =
+                  112 +
+                  (quoteInComposer ? 98 : 0) +
+                  (askInSideChat || addToMainChat ? 156 : 0);
                 const rawTop = selection.preferBelow
                   ? selection.anchor.bottom + SELECTION_MENU_GAP
                   : selection.anchor.top -
@@ -1996,6 +2022,30 @@ export const AnnotatedMessage = memo(function AnnotatedMessage({
                 ]?.focus();
               }}
             >
+              {quoteInComposer && (
+                <button
+                  role="menuitem"
+                  aria-label="引用"
+                  title="引用到输入框（⌘L）"
+                  onClick={() => {
+                    const quote = selection.entry.quote;
+                    setSelection(null);
+                    setEditing(false);
+                    releaseClick.current = null;
+                    clearSelection();
+                    quoteInComposer(quote);
+                  }}
+                >
+                  <Quote size={13.5} />
+                  <span>引用</span>
+                  <span
+                    className="annotation-selection-menu-kbd"
+                    aria-hidden="true"
+                  >
+                    ⌘L
+                  </span>
+                </button>
+              )}
               <button role="menuitem" onClick={() => setEditing(true)}>
                 <MessageSquareText size={14} />
                 添加注释

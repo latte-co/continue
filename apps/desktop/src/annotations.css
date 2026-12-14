@@ -158,6 +158,19 @@ button.annotation-marker:active:not(:disabled) {
 .annotation-selection-menu button:hover:not(:disabled) svg {
   color: currentColor;
 }
+.annotation-selection-menu-kbd {
+  margin-left: 2px;
+  color: var(--color-text-muted);
+  font-size: var(--text-xs);
+  font-weight: 500;
+  opacity: 0.85;
+  transition: color var(--duration-fast) ease;
+}
+.annotation-selection-menu
+  button:hover:not(:disabled)
+  .annotation-selection-menu-kbd {
+  color: var(--color-text-secondary);
+}
 .annotation-backdrop {
   position: fixed;
   inset: 0;
@@ -212,7 +225,7 @@ button.annotation-marker:active:not(:disabled) {
   gap: 6px;
   padding: 5px 5px 5px 10px;
   border-radius: var(--radius-control);
-  background: var(--color-control-bg, var(--color-input));
+  background: var(--color-composer);
   box-shadow: var(--shadow-well);
   transition: box-shadow var(--duration-fast) ease;
 }
@@ -491,7 +504,7 @@ button.annotation-marker:active:not(:disabled) {
   padding: 4px 4px 4px 10px;
   border: 0;
   border-radius: var(--radius-control);
-  background: var(--color-control-bg, var(--color-input));
+  background: var(--color-composer);
   box-shadow: var(--shadow-well);
   transition: box-shadow var(--duration-fast) ease;
 }

@@ -44,6 +44,7 @@ import { message } from "./api";
 import { hasRichComposerMarkdown } from "./composerMarkdown";
 import type { ComposerReference } from "./pasteAttachments";
 import { SessionChipTooltip, useSessionMentions } from "./SessionMentions";
+import { QuoteChipTooltip, QuoteMarkIcon } from "./QuoteChipTooltip";
 import {
   classifyInlineCode,
   classifyLinkHref,
@@ -988,6 +989,45 @@ export function UserInlineReferenceChip({
             title={reference.name}
             sessionRef={resolved}
             canOpen={canJump}
+          />
+        )}
+      </>
+    );
+  }
+  if (reference.quoteRef) {
+    const startHover = () => {
+      if (hoverTimer.current !== null) clearTimeout(hoverTimer.current);
+      hoverTimer.current = setTimeout(() => setHoverOpen(true), 250);
+    };
+    const endHover = () => {
+      if (hoverTimer.current !== null) clearTimeout(hoverTimer.current);
+      hoverTimer.current = null;
+      setHoverOpen(false);
+    };
+    return (
+      <>
+        <span
+          ref={(el) => {
+            chipRef.current = el;
+          }}
+          tabIndex={0}
+          className="composer-inline-reference composer-inline-reference--quote user-inline-reference"
+          data-quote-reference-path={reference.path}
+          aria-label={`引用：${reference.quoteRef.text}`}
+          onMouseEnter={startHover}
+          onMouseLeave={endHover}
+          onFocus={startHover}
+          onBlur={endHover}
+        >
+          <QuoteMarkIcon />
+          <span className="composer-inline-reference-name">
+            {reference.name}
+          </span>
+        </span>
+        {hoverOpen && chipRef.current && (
+          <QuoteChipTooltip
+            anchor={chipRef.current}
+            text={reference.quoteRef.text}
           />
         )}
       </>

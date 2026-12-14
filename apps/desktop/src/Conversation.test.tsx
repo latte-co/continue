@@ -3934,3 +3934,115 @@ it("keeps loading models and commands for the session's locked Provider after a 
     provider_id: "provider-a",
   });
 });
+
+it("inserts an inline quote chip into the main composer at the caret, sends expanded prose, and renders it inline", async () => {
+  const p = props();
+  const rectangle = {
+    left: 100,
+    right: 260,
+    top: 250,
+    bottom: 270,
+    width: 160,
+    height: 20,
+  } as DOMRect;
+  const origBounding = Range.prototype.getBoundingClientRect;
+  const origRects = Range.prototype.getClientRects;
+  Range.prototype.getBoundingClientRect = () => rectangle;
+  Range.prototype.getClientRects = () => [rectangle] as unknown as DOMRectList;
+  try {
+    const events: Event[] = [
+      {
+        seq: 1,
+        at: 1,
+        session_id: "a",
+        event: { kind: "user", text: "现状如何", request_id: "r1" },
+      },
+      {
+        seq: 2,
+        at: 2,
+        session_id: "a",
+        event: {
+          kind: "text",
+          text: "改动保持在工作区未提交，是否需要继续提交？",
+        },
+      },
+      {
+        seq: 3,
+        at: 3,
+        session_id: "a",
+        event: { kind: "state", status: "completed", message: null },
+      },
+    ];
+    const view = render(
+      <Conversation {...p} session={session("a")} events={events} />,
+    );
+    await waitFor(() =>
+      expect(
+        view.container.querySelector('[data-history-loading="false"]'),
+      ).toBeTruthy(),
+    );
+
+    const textarea = input();
+    fireEvent.change(textarea, { target: { value: "帮我处理 直接提交" } });
+    textarea.setSelectionRange(5, 5);
+    fireEvent.select(textarea);
+
+    const replyNode = screen.getByText(
+      "改动保持在工作区未提交，是否需要继续提交？",
+    );
+    const range = document.createRange();
+    range.selectNodeContents(replyNode);
+    window.getSelection()!.removeAllRanges();
+    window.getSelection()!.addRange(range);
+    fireEvent.mouseUp(replyNode);
+
+    fireEvent.click(screen.getByRole("menuitem", { name: "引用" }));
+
+    const editorChip = await waitFor(() => {
+      const chip = view.container.querySelector<HTMLElement>(
+        ".composer-inline-input .composer-inline-reference--quote",
+      );
+      expect(chip).toBeTruthy();
+      return chip!;
+    });
+    expect(editorChip.textContent).toContain("改动保持在工作区未提交");
+
+    fireEvent.click(screen.getByRole("button", { name: "发送任务" }));
+    await waitFor(() => expect(p.send).toHaveBeenCalledTimes(1));
+    const sentPrompt = p.send.mock.calls[0][0];
+    expect(sentPrompt).toContain(
+      "帮我处理 「改动保持在工作区未提交，是否需要继续提交？」直接提交",
+    );
+    const parsed = userMessageContent(sentPrompt);
+    expect(parsed.text).toBe("帮我处理 直接提交");
+    expect(parsed.references).toEqual([
+      expect.objectContaining({
+        inlineOffset: 5,
+        quoteRef: { text: "改动保持在工作区未提交，是否需要继续提交？" },
+      }),
+    ]);
+
+    view.rerender(
+      <Conversation
+        {...p}
+        session={session("a")}
+        events={[
+          ...events,
+          {
+            seq: 4,
+            at: 4,
+            session_id: "a",
+            event: { kind: "user", text: sentPrompt, request_id: "r2" },
+          },
+        ]}
+      />,
+    );
+    const bubbleChip = view.container.querySelector<HTMLElement>(
+      ".user-message .composer-inline-reference--quote",
+    );
+    expect(bubbleChip?.textContent).toContain("改动保持在工作区未提交");
+  } finally {
+    Range.prototype.getBoundingClientRect = origBounding;
+    Range.prototype.getClientRects = origRects;
+  }
+});

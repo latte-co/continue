@@ -1,12 +1,15 @@
 import { ImageGallery } from "./ImageGallery";
 import {
   Fragment,
+  forwardRef,
   useCallback,
   useEffect,
+  useImperativeHandle,
   useLayoutEffect,
   useId,
   useRef,
   useState,
+  type ForwardedRef,
   type ReactNode,
 } from "react";
 import {
@@ -59,6 +62,8 @@ import {
   clipboardFilePaths,
   importClipboardFile,
   isLongPaste,
+  quoteReferenceLabel,
+  quoteReferencePath,
   sessionReferencePath,
   storePastedFile,
   type ComposerReference,
@@ -68,11 +73,13 @@ import {
   sessionHostBadgeLabel,
   useSessionMentions,
 } from "./SessionMentions";
+import { QuoteChipTooltip } from "./QuoteChipTooltip";
 import { skillCreatorPrompt } from "./skillCreator";
 import { dragHasFiles } from "./fileDrag";
 import { AttachmentImage } from "./AttachmentImage";
-import { referenceKind } from "./referenceMessage";
+import { MAX_INLINE_QUOTES, referenceKind } from "./referenceMessage";
 import {
+  MAX_QUOTE,
   annotationPrompt,
   forwardedQuotePrompt,
   type Annotation,
@@ -117,10 +124,13 @@ export function resolveComposerReferences(
     references.scope.startsWith(projectScopePrefix)
   ) {
     return references.entries.filter(
-      (entry) => entry.path.startsWith("/") || !!entry.sessionRef,
+      (entry) =>
+        entry.path.startsWith("/") || !!entry.sessionRef || !!entry.quoteRef,
     );
   }
-  return references.entries.filter((entry) => !!entry.sessionRef);
+  return references.entries.filter(
+    (entry) => !!entry.sessionRef || !!entry.quoteRef,
+  );
 }
 
 const EXPANDED_TOOLBAR_CONTROL =
@@ -189,7 +199,10 @@ type Option = {
   uiAction?: AppCommandAction;
   choose: () => void;
 };
-export function Composer(props: Props) {
+export interface ComposerHandle {
+  insertInlineQuote: (quote: string) => void;
+}
+function ComposerInner(props: Props, handle: ForwardedRef<ComposerHandle>) {
   const {
     agent,
     hostId,
@@ -301,7 +314,7 @@ export function Composer(props: Props) {
   const [sessionCandidates, setSessionCandidates] = useState<
     SessionSummaryItem[]
   >([]);
-  const [hoveredSessionChip, setHoveredSessionChip] = useState<{
+  const [hoveredChip, setHoveredChip] = useState<{
     anchor: HTMLElement;
     entry: ComposerReference;
   } | null>(null);
@@ -312,6 +325,15 @@ export function Composer(props: Props) {
     },
     [],
   );
+  useEffect(() => {
+    if (
+      hoveredChip &&
+      (!hoveredChip.anchor.isConnected ||
+        !inlineAttached.some((item) => item.path === hoveredChip.entry.path))
+    ) {
+      setHoveredChip(null);
+    }
+  }, [hoveredChip, inlineAttached]);
   const [commands, setCommands] = useState<AgentSlashCommand[]>([]);
   const [commandsLoadedScope, setCommandsLoadedScope] = useState("");
   const sideAgent = !sideChat && supportsSideChatAgent(agent);
@@ -335,6 +357,28 @@ export function Composer(props: Props) {
   // The native editor may be replaced after the last reference is removed.
   // Restore the caret only after React has mounted the destination editor.
   const editorContext = JSON.stringify([scope, sessionId]);
+  const textareaSelection = useRef<{
+    context: string;
+    start: number;
+    end: number;
+    touched: boolean;
+  }>({ context: editorContext, start: 0, end: 0, touched: false });
+  useEffect(() => {
+    textareaSelection.current = {
+      context: editorContext,
+      start: 0,
+      end: 0,
+      touched: false,
+    };
+  }, [editorContext]);
+  function recordTextareaSelection(el: HTMLTextAreaElement) {
+    textareaSelection.current = {
+      context: editorContext,
+      start: el.selectionStart,
+      end: el.selectionEnd,
+      touched: true,
+    };
+  }
   const pendingCaret = useRef<{
     context: string;
     offset: number;
@@ -781,7 +825,7 @@ export function Composer(props: Props) {
     return true;
   }
   function attach(entry: ComposerReference) {
-    if (attached.length >= 20) {
+    if (attached.filter((item) => !item.quoteRef).length >= 20) {
       setNotice("最多添加 20 个文件、目录或任务引用");
       return;
     }
@@ -789,6 +833,70 @@ export function Composer(props: Props) {
     close();
     setNotice("");
   }
+  function insertInlineQuote(rawQuote: string) {
+    if (disabled || sending || hidden || concealSubmitted) return;
+    const normalized = rawQuote.replace(/\r\n?/g, "\n").trim();
+    if (!normalized) return;
+    if (normalized.length > MAX_QUOTE) {
+      setNotice(`每条引用最多 ${MAX_QUOTE} 字，请缩小选区。`);
+      return;
+    }
+    if (
+      attached.filter((item) => !!item.quoteRef).length >= MAX_INLINE_QUOTES
+    ) {
+      setNotice(`最多添加 ${MAX_INLINE_QUOTES} 条内联引用`);
+      return;
+    }
+    const range: InlineSelection =
+      inlineMode && inlineInput.current
+        ? (inlineInput.current.selection() ?? {
+            start: value.length,
+            end: value.length,
+            afterPath: undefined,
+            selectedPaths: [],
+          })
+        : textareaSelection.current.touched &&
+            textareaSelection.current.context === editorContext
+          ? {
+              start: Math.max(
+                0,
+                Math.min(value.length, textareaSelection.current.start),
+              ),
+              end: Math.max(
+                Math.max(
+                  0,
+                  Math.min(value.length, textareaSelection.current.start),
+                ),
+                Math.min(value.length, textareaSelection.current.end),
+              ),
+              afterPath: undefined,
+              selectedPaths: [],
+            }
+          : {
+              start: value.length,
+              end: value.length,
+              afterPath: undefined,
+              selectedPaths: [],
+            };
+    const entry: ComposerReference = {
+      path: quoteReferencePath(crypto.randomUUID()),
+      name: quoteReferenceLabel(normalized),
+      directory: false,
+      quoteRef: { text: normalized },
+    };
+    close();
+    setNotice("");
+    replaceTrigger("", entry, range);
+  }
+  const insertInlineQuoteRef = useRef(insertInlineQuote);
+  insertInlineQuoteRef.current = insertInlineQuote;
+  useImperativeHandle(
+    handle,
+    () => ({
+      insertInlineQuote: (quote: string) => insertInlineQuoteRef.current(quote),
+    }),
+    [],
+  );
   function attachSessionItem(item: SessionSummaryItem) {
     attach({
       path: sessionReferencePath(item.host_id, item.session_id),
@@ -1293,7 +1401,12 @@ export function Composer(props: Props) {
       return;
     }
     if (knownNonSkill && attached.length) {
-      setNotice("Agent 命令使用原生参数，请先移除项目引用，避免改变命令含义。");
+      const hasQuoteOnly = attached.every((entry) => !!entry.quoteRef);
+      setNotice(
+        hasQuoteOnly
+          ? "Agent 命令使用原生参数，请先移除内联引用，避免改变命令含义。"
+          : "Agent 命令使用原生参数，请先移除项目引用，避免改变命令含义。",
+      );
       return;
     }
     if (
@@ -1395,14 +1508,18 @@ export function Composer(props: Props) {
           return;
         }
         if (attached.length) {
+          const hasQuoteOnly = attached.every((entry) => !!entry.quoteRef);
           setNotice(
-            "Agent 命令使用原生参数，请先移除项目引用，避免改变命令含义。",
+            hasQuoteOnly
+              ? "Agent 命令使用原生参数，请先移除内联引用，避免改变命令含义。"
+              : "Agent 命令使用原生参数，请先移除项目引用，避免改变命令含义。",
           );
           return;
         }
       }
       const baseText = props.skillCreator ? skillCreatorPrompt(value) : value;
       const skillPrefixLen = baseText.length - value.length;
+      const hasInlineQuotes = attached.some((entry) => !!entry.quoteRef);
       const formattedQuotes =
         !sideChat && props.quotes?.length
           ? props.quotes.map((quote) =>
@@ -1418,15 +1535,17 @@ export function Composer(props: Props) {
       const quotedText = formattedQuotes.length
         ? isSkill
           ? [trimmedBase, ...formattedQuotes].filter(Boolean).join("\n\n")
-          : [
-              quoteBlock,
-              trimmedBase ||
-                (props.annotations?.length || attached.length
-                  ? ""
-                  : "请结合以上任务分支内容继续。"),
-            ]
-              .filter(Boolean)
-              .join("\n\n")
+          : !trimmedBase && hasInlineQuotes
+            ? `${quoteBlock}\n\n`
+            : [
+                quoteBlock,
+                trimmedBase ||
+                  (props.annotations?.length || attached.length
+                    ? ""
+                    : "请结合以上任务分支内容继续。"),
+              ]
+                .filter(Boolean)
+                .join("\n\n")
         : baseText;
       const positionedReferences = attached.map((entry) => {
         if (entry.attachmentKind) {
@@ -1448,7 +1567,8 @@ export function Composer(props: Props) {
         );
         const quotePrefixLen = isSkill
           ? 0
-          : quoteBlock.length + (quoteBlock && trimmedBase ? 2 : 0);
+          : quoteBlock.length +
+            (quoteBlock && (trimmedBase || hasInlineQuotes) ? 2 : 0);
         return {
           ...entry,
           inlineOffset: quotePrefixLen + offsetInTrimmedBase,
@@ -1465,11 +1585,13 @@ export function Composer(props: Props) {
         positionedReferences,
       );
       if (
-        (props.annotations?.length || (!sideChat && props.quotes?.length)) &&
+        (props.annotations?.length ||
+          hasInlineQuotes ||
+          (!sideChat && props.quotes?.length)) &&
         new TextEncoder().encode(prompt).length > 128 * 1024
       )
         throw new Error(
-          props.quotes?.length
+          props.quotes?.length || hasInlineQuotes
             ? "消息、引用文本与注释总内容过长，请缩短后再发送。"
             : "消息与注释总内容过长，请缩短后再发送。",
         );
@@ -1664,28 +1786,38 @@ export function Composer(props: Props) {
       onMouseOver={(event) => {
         const target = event.target as Element | null;
         const chip = target?.closest<HTMLElement>(
-          "[data-session-reference-path]",
+          "[data-session-reference-path], [data-quote-reference-path]",
         );
         if (!chip) return;
-        const refPath = chip.dataset.sessionReferencePath;
-        const entry = inlineAttached.find(
-          (item) => item.path === refPath && !!item.sessionRef,
-        );
-        if (!entry?.sessionRef) return;
-        if (hoveredSessionChip?.anchor === chip) return;
+        const sessionPath = chip.dataset.sessionReferencePath;
+        const quotePath = chip.dataset.quoteReferencePath;
+        const entry = sessionPath
+          ? inlineAttached.find(
+              (item) => item.path === sessionPath && !!item.sessionRef,
+            )
+          : quotePath
+            ? inlineAttached.find(
+                (item) => item.path === quotePath && !!item.quoteRef,
+              )
+            : undefined;
+        if (!entry) return;
+        if (hoveredChip?.anchor === chip) return;
         if (chipHoverTimer.current !== null)
           clearTimeout(chipHoverTimer.current);
-        chipHoverTimer.current = setTimeout(() => {
-          chipHoverTimer.current = null;
-          if (chip.isConnected) {
-            setHoveredSessionChip({ anchor: chip, entry });
-          }
-        }, 350);
+        chipHoverTimer.current = setTimeout(
+          () => {
+            chipHoverTimer.current = null;
+            if (chip.isConnected) {
+              setHoveredChip({ anchor: chip, entry });
+            }
+          },
+          entry.quoteRef ? 250 : 350,
+        );
       }}
       onMouseOut={(event) => {
         const target = event.target as Element | null;
         const chip = target?.closest<HTMLElement>(
-          "[data-session-reference-path]",
+          "[data-session-reference-path], [data-quote-reference-path]",
         );
         if (!chip) return;
         const related = event.relatedTarget as Node | null;
@@ -1694,7 +1826,7 @@ export function Composer(props: Props) {
           clearTimeout(chipHoverTimer.current);
           chipHoverTimer.current = null;
         }
-        setHoveredSessionChip((prev) => (prev?.anchor === chip ? null : prev));
+        setHoveredChip((prev) => (prev?.anchor === chip ? null : prev));
       }}
       onClickCapture={(event) => {
         const target = event.target as Element | null;
@@ -1709,7 +1841,7 @@ export function Composer(props: Props) {
         if (entry?.sessionRef) {
           event.preventDefault();
           event.stopPropagation();
-          setHoveredSessionChip(null);
+          setHoveredChip(null);
           void sessionMentions.openSessionReference(entry.sessionRef);
         }
       }}
@@ -2357,6 +2489,7 @@ export function Composer(props: Props) {
                   concealSubmitted
                 )
                   return;
+                recordTextareaSelection(event.target);
                 const nextValue = event.target.value;
                 const caretOffset = event.target.selectionStart;
                 const nextTrigger = composing.current
@@ -2380,12 +2513,20 @@ export function Composer(props: Props) {
                 setAddMenu(false);
                 setTrigger(nextTrigger);
               }}
+              onFocus={(event) => {
+                recordTextareaSelection(event.currentTarget);
+              }}
+              onSelect={(event) => {
+                recordTextareaSelection(event.currentTarget);
+              }}
               onClick={(event) => {
                 const el = event.currentTarget;
+                recordTextareaSelection(el);
                 setTrigger(composerTrigger(el.value, el.selectionStart));
                 setBrowse(null);
               }}
               onKeyUp={(event) => {
+                recordTextareaSelection(event.currentTarget);
                 if (
                   ["ArrowLeft", "ArrowRight", "Home", "End"].includes(event.key)
                 )
@@ -2480,20 +2621,26 @@ export function Composer(props: Props) {
           localNavigation,
         )}
       </div>
-      {hoveredSessionChip && hoveredSessionChip.entry.sessionRef && !menu && (
+      {hoveredChip && hoveredChip.entry.sessionRef && !menu && (
         <SessionChipTooltip
-          anchor={hoveredSessionChip.anchor}
-          title={hoveredSessionChip.entry.name}
+          anchor={hoveredChip.anchor}
+          title={hoveredChip.entry.name}
           sessionRef={
             sessionMentions
-              ? sessionMentions.resolveSessionMeta(
-                  hoveredSessionChip.entry.sessionRef,
-                )
-              : hoveredSessionChip.entry.sessionRef
+              ? sessionMentions.resolveSessionMeta(hoveredChip.entry.sessionRef)
+              : hoveredChip.entry.sessionRef
           }
           canOpen={!!sessionMentions}
+        />
+      )}
+      {hoveredChip && hoveredChip.entry.quoteRef && !menu && (
+        <QuoteChipTooltip
+          anchor={hoveredChip.anchor}
+          text={hoveredChip.entry.quoteRef.text}
         />
       )}
     </div>
   );
 }
+
+export const Composer = forwardRef<ComposerHandle, Props>(ComposerInner);

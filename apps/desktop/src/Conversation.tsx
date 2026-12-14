@@ -57,7 +57,10 @@ import {
   Composer,
   composerReferenceScope,
   resolveComposerReferences,
+  type ComposerHandle,
 } from "./Composer";
+import { quoteReferencePath } from "./pasteAttachments";
+import { MAX_INLINE_QUOTES } from "./referenceMessage";
 import { WelcomeSnowStage } from "./WelcomeSnow";
 import {
   setAmbientMotionEnabled,
@@ -309,7 +312,11 @@ export function Conversation({
   );
   const setText = (text: string) => drafts.update(draftKey, { text });
   const root = useRef<HTMLElement>(null);
+  const composerRef = useRef<ComposerHandle>(null);
   const modelPicker = useRef<ModelPickerHandle>(null);
+  const quoteInComposer = useCallback((quote: string) => {
+    composerRef.current?.insertInlineQuote(quote);
+  }, []);
   const [sending, setSending] = useState(false);
   const [queueEdits, setQueueEdits] = useState<ReadonlyMap<string, number>>(
     () => new Map(),
@@ -1263,6 +1270,7 @@ export function Conversation({
                           }
                           onSave={saveAnnotation}
                           onRemove={removeAnnotation}
+                          quoteInComposer={quoteInComposer}
                           askInSideChat={quoteInSideChat}
                         />
                       ) : item.type === "tool_images" ? (
@@ -1740,16 +1748,19 @@ export function Conversation({
               ...existing,
               ...extracted.references
                 .filter(
-                  (item) => !existing.some((old) => old.path === item.path),
+                  (item) =>
+                    !!item.quoteRef ||
+                    !existing.some((old) => old.path === item.path),
                 )
-                .map((item) =>
-                  item.inlineOffset === undefined
-                    ? item
-                    : {
-                        ...item,
-                        inlineOffset: item.inlineOffset + restoredOffsetDelta,
-                      },
-                ),
+                .map((item) => ({
+                  ...item,
+                  ...(item.quoteRef
+                    ? { path: quoteReferencePath(crypto.randomUUID()) }
+                    : {}),
+                  ...(item.inlineOffset !== undefined
+                    ? { inlineOffset: item.inlineOffset + restoredOffsetDelta }
+                    : {}),
+                })),
             ];
             const combinedAnnotations = [
               ...(current.annotations ?? []),
@@ -1763,7 +1774,9 @@ export function Conversation({
               ...extracted.quotes,
             ];
             const canRestore =
-              combined.length <= 20 &&
+              combined.filter((item) => !item.quoteRef).length <= 20 &&
+              combined.filter((item) => !!item.quoteRef).length <=
+                MAX_INLINE_QUOTES &&
               combinedQuotes.length <= 20 &&
               !annotationError(combinedAnnotations);
             drafts.update(draftKey, {
@@ -1788,6 +1801,7 @@ export function Conversation({
           }}
         />
         <Composer
+          ref={composerRef}
           welcomeEffect={ambientMotion.activeEffect}
           winterDecor={
             showWelcomeEffect &&
