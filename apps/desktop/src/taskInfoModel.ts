@@ -117,7 +117,12 @@ function collector(projectPath?: string, state = newState()) {
     if (user) {
       const parsed = userMessageContent(body);
       for (const entry of parsed.references) {
-        if (!entry.sessionRef && !entry.path.startsWith("session://")) {
+        if (
+          !entry.sessionRef &&
+          !entry.quoteRef &&
+          !entry.path.startsWith("session://") &&
+          !entry.path.startsWith("quote://")
+        ) {
           file(entry.path, entry.name, false, entry.directory, entry.name);
         }
       }

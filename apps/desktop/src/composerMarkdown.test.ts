@@ -4,6 +4,7 @@ import {
   type ComposerCommandTokenMeta,
   hasRichComposerMarkdown,
   htmlToComposerMarkdown,
+  isRangeInCodeBlock,
   parseMarkdownToDoc,
   smartPasteTransform,
   tsvToMarkdownTable,
@@ -212,6 +213,51 @@ describe("parseMarkdownToDoc", () => {
         },
       },
       { type: "text", text: " /doc-coauthoring" },
+    ]);
+  });
+
+  it("detects ranges inside fenced code blocks and rescues any reference tokens out of fenced code blocks", () => {
+    const fenced = "前文\n```ts\nconst a = 1;\n```\n后文";
+    const insideStart = fenced.indexOf("const");
+    const afterStart = fenced.indexOf("后文");
+
+    expect(isRangeInCodeBlock(fenced, 0, 0)).toBe(false);
+    expect(isRangeInCodeBlock(fenced, insideStart, insideStart)).toBe(true);
+    expect(isRangeInCodeBlock(fenced, afterStart, afterStart)).toBe(false);
+    expect(isRangeInCodeBlock("```ts\nconst a = 1;", 10, 10)).toBe(true);
+    expect(isRangeInCodeBlock("```ts ", 6, 6)).toBe(true);
+    expect(isRangeInCodeBlock("```python", 9, 9)).toBe(false);
+
+    const doc = parseMarkdownToDoc("```ts\nconst a = 1;\n```", [
+      {
+        path: "quote://rescued",
+        name: "兜底可见引用",
+        directory: false,
+        inlineOffset: "```ts\nconst".length,
+        quoteRef: { text: "兜底可见引用" },
+      },
+    ]);
+    expect(doc.content).toEqual([
+      {
+        type: "codeBlock",
+        attrs: { language: "ts" },
+        content: [{ type: "text", text: "const a = 1;" }],
+      },
+      {
+        type: "paragraph",
+        content: [
+          {
+            type: "referenceChip",
+            attrs: {
+              path: "quote://rescued",
+              name: "兜底可见引用",
+              directory: false,
+              mimeType: null,
+              quoteText: "兜底可见引用",
+            },
+          },
+        ],
+      },
     ]);
   });
 });

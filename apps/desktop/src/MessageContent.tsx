@@ -46,6 +46,11 @@ import { hasRichComposerMarkdown } from "./composerMarkdown";
 import type { ComposerReference } from "./pasteAttachments";
 import { SessionChipTooltip, useSessionMentions } from "./SessionMentions";
 import {
+  QuoteChipTooltip,
+  QuoteDetailPopover,
+  QuoteMarkIcon,
+} from "./QuoteChipTooltip";
+import {
   classifyInlineCode,
   classifyLinkHref,
   codeText,
@@ -1043,6 +1048,7 @@ export function UserInlineReferenceChip({
   const sessionMentions = useSessionMentions();
   const [point, setPoint] = useState<{ x: number; y: number } | null>(null);
   const [hoverOpen, setHoverOpen] = useState(false);
+  const [detailOpen, setDetailOpen] = useState(false);
   const chipRef = useRef<HTMLElement | null>(null);
   const hoverTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
 
@@ -1113,6 +1119,59 @@ export function UserInlineReferenceChip({
             title={reference.name}
             sessionRef={resolved}
             canOpen={canJump}
+          />
+        )}
+      </>
+    );
+  }
+  if (reference.quoteRef) {
+    const startHover = () => {
+      if (detailOpen) return;
+      if (hoverTimer.current !== null) clearTimeout(hoverTimer.current);
+      hoverTimer.current = setTimeout(() => setHoverOpen(true), 250);
+    };
+    const endHover = () => {
+      if (hoverTimer.current !== null) clearTimeout(hoverTimer.current);
+      hoverTimer.current = null;
+      setHoverOpen(false);
+    };
+    return (
+      <>
+        <button
+          ref={(el) => {
+            chipRef.current = el;
+          }}
+          type="button"
+          className="composer-inline-reference composer-inline-reference--quote user-inline-reference"
+          data-quote-reference-path={reference.path}
+          aria-label={`引用：${reference.quoteRef.text}`}
+          aria-haspopup="dialog"
+          aria-expanded={detailOpen}
+          onMouseEnter={startHover}
+          onMouseLeave={endHover}
+          onFocus={startHover}
+          onBlur={endHover}
+          onClick={() => {
+            endHover();
+            setDetailOpen(true);
+          }}
+        >
+          <QuoteMarkIcon />
+          <span className="composer-inline-reference-name">
+            {reference.name}
+          </span>
+        </button>
+        {hoverOpen && !detailOpen && chipRef.current && (
+          <QuoteChipTooltip
+            anchor={chipRef.current}
+            text={reference.quoteRef.text}
+          />
+        )}
+        {detailOpen && chipRef.current && (
+          <QuoteDetailPopover
+            anchor={chipRef.current}
+            text={reference.quoteRef.text}
+            close={() => setDetailOpen(false)}
           />
         )}
       </>

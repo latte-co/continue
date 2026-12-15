@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { useState, type ComponentProps } from "react";
+import { createRef, useState, type ComponentProps, type Ref } from "react";
 import {
   act,
   cleanup,
@@ -9,7 +9,8 @@ import {
   waitFor,
 } from "@testing-library/react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
-import { Composer } from "./Composer";
+import { Composer, type ComposerHandle } from "./Composer";
+import type { ComposerReference } from "./pasteAttachments";
 import { Select } from "./Select";
 import { composerTrigger } from "./composerActions";
 import { referenceMessage } from "./referenceMessage";
@@ -43,12 +44,16 @@ function Harness({
   projectId = "p",
   agent = "claude",
   sideChat = false,
+  composerRef,
   ...props
-}: Partial<ComponentProps<typeof Composer>>) {
+}: Partial<ComponentProps<typeof Composer>> & {
+  composerRef?: Ref<ComposerHandle>;
+}) {
   const [text, setText] = useState("");
   resetHarnessDraft = () => setText("");
   return (
     <Composer
+      ref={composerRef}
       agent={agent}
       hostId={hostId}
       projectId={projectId}
@@ -3005,4 +3010,204 @@ it("refuses to submit a canvasTask whose hostId or projectId does not match the 
   fireEvent.click(screen.getByText("发送"));
   await screen.findByText(/待发送的画布标注任务属于其他主机或项目/);
   expect(mocks.send).not.toHaveBeenCalled();
+});
+
+it("preserves the separating space when inserting an inline quote immediately after selecting a slash skill", async () => {
+  mocks.request.mockResolvedValue({
+    kind: "agent_commands",
+    commands: [
+      {
+        name: "fix-ci",
+        description: "Diagnose and fix CI failures",
+        argument_hint: "[log]",
+        kind: "skill",
+      },
+    ],
+  });
+  mocks.send.mockResolvedValue(true);
+  const composerRef = createRef<ComposerHandle>();
+  render(<Harness hostId="local" composerRef={composerRef} />);
+
+  type("/fix");
+  fireEvent.click(await screen.findByRole("option", { name: /fix-ci/ }));
+
+  await waitFor(() => {
+    expect(
+      screen
+        .getByRole("textbox", { name: "任务输入" })
+        .querySelector('[data-command-name="fix-ci"]'),
+    ).toBeTruthy();
+  });
+
+  act(() => {
+    composerRef.current?.insertInlineQuote("日志");
+  });
+
+  await waitFor(() => {
+    expect(
+      screen
+        .getByRole("textbox", { name: "任务输入" })
+        .querySelector(".composer-inline-reference--quote"),
+    ).toBeTruthy();
+  });
+
+  fireEvent.click(screen.getByText("发送"));
+  await waitFor(() => expect(mocks.send).toHaveBeenCalledTimes(1));
+  expect(mocks.send.mock.calls[0][0].startsWith("/fix-ci 「日志」")).toBe(true);
+});
+
+it("inserts a new inline quote before an existing adjacent quote when the caret is placed before it", async () => {
+  mocks.send.mockResolvedValue(true);
+  const composerRef = createRef<ComposerHandle>();
+  render(<Harness hostId="local" composerRef={composerRef} />);
+
+  act(() => {
+    composerRef.current?.insertInlineQuote("old");
+  });
+
+  const editor = await waitFor(() => {
+    const box = screen.getByRole("textbox", { name: "任务输入" });
+    expect(
+      box.querySelectorAll(".composer-inline-reference--quote"),
+    ).toHaveLength(1);
+    return box;
+  });
+
+  // Place DOM caret at offset 0 (before the existing "old" chip).
+  const range = document.createRange();
+  range.setStart(editor, 0);
+  range.collapse(true);
+  const sel = window.getSelection()!;
+  sel.removeAllRanges();
+  sel.addRange(range);
+
+  act(() => {
+    composerRef.current?.insertInlineQuote("new");
+  });
+
+  await waitFor(() => {
+    expect(
+      screen
+        .getByRole("textbox", { name: "任务输入" })
+        .querySelectorAll(".composer-inline-reference--quote"),
+    ).toHaveLength(2);
+  });
+
+  fireEvent.click(screen.getByText("发送"));
+  await waitFor(() => expect(mocks.send).toHaveBeenCalledTimes(1));
+  expect(mocks.send.mock.calls[0][0].startsWith("「new」「old」")).toBe(true);
+});
+
+it("enforces independent 20-item limits for inline quotes and file attachments in both insertion orders", async () => {
+  pasteMocks.paths.mockResolvedValue([]);
+  pasteMocks.store.mockResolvedValue({
+    name: "extra.txt",
+    path: "/host/cache/extra.txt",
+    directory: false,
+    attachmentKind: "file",
+    mimeType: "text/plain",
+  });
+  mocks.send.mockResolvedValue(true);
+
+  // Order 1: 20 inline quotes first -> 21st quote blocked, uploading a file succeeds.
+  const ref1 = createRef<ComposerHandle>();
+  const first = render(<Harness hostId="local" composerRef={ref1} />);
+  for (let i = 1; i <= 20; i++) {
+    act(() => {
+      ref1.current?.insertInlineQuote(`引用 ${i}`);
+    });
+  }
+  await waitFor(() => {
+    expect(
+      screen
+        .getByRole("textbox", { name: "任务输入" })
+        .querySelectorAll(".composer-inline-reference--quote"),
+    ).toHaveLength(20);
+  });
+
+  act(() => {
+    ref1.current?.insertInlineQuote("第 21 条引用");
+  });
+  expect(await screen.findByText("最多添加 20 条内联引用")).toBeTruthy();
+
+  const uploadFile = new File(["hello"], "extra.txt", { type: "text/plain" });
+  pasteData("", [uploadFile]);
+  await waitFor(() => {
+    expect(pasteMocks.store).toHaveBeenCalledTimes(1);
+    expect(screen.getByText("extra.txt")).toBeTruthy();
+  });
+  first.unmount();
+
+  // Order 2: 20 file references first -> 21st file upload blocked, inserting an inline quote succeeds.
+  pasteMocks.store.mockClear();
+  const ref2 = createRef<ComposerHandle>();
+  const twentyFiles = Array.from({ length: 20 }, (_, i) => ({
+    name: `file-${i}.ts`,
+    path: `src/file-${i}.ts`,
+    directory: false,
+    inlineOffset: 0,
+  }));
+  const Wrapper = () => {
+    const [refs, setRefs] = useState<ComposerReference[]>(twentyFiles);
+    return (
+      <Harness
+        hostId="local"
+        composerRef={ref2}
+        referenceState={{ scope: "local:p:claude", entries: refs }}
+        onReferencesChange={(next) => setRefs(next.entries)}
+      />
+    );
+  };
+  const second = render(<Wrapper />);
+  act(() => {
+    ref2.current?.insertInlineQuote("独立计数的引用");
+  });
+  await waitFor(() => {
+    expect(
+      screen
+        .getByRole("textbox", { name: "任务输入" })
+        .querySelectorAll(".composer-inline-reference--quote"),
+    ).toHaveLength(1);
+  });
+
+  pasteData("", [uploadFile]);
+  expect(await screen.findByText(/最多添加 20 个附件或引用/)).toBeTruthy();
+  expect(pasteMocks.store).not.toHaveBeenCalled();
+});
+
+it("opens a scrollable full-quote dialog when clicking an inline quote chip in the composer and allows removing it", async () => {
+  const composerRef = createRef<ComposerHandle>();
+  render(<Harness hostId="local" composerRef={composerRef} />);
+  const longQuote = Array.from(
+    { length: 16 },
+    (_, i) => `草稿引用第 ${i + 1} 行`,
+  ).join("\n");
+
+  act(() => {
+    composerRef.current?.insertInlineQuote(longQuote);
+  });
+
+  const chip = await waitFor(() => {
+    const el = screen
+      .getByRole("textbox", { name: "任务输入" })
+      .querySelector<HTMLElement>(".composer-inline-reference--quote");
+    expect(el).toBeTruthy();
+    return el!;
+  });
+
+  fireEvent.click(chip);
+  const dialog = await screen.findByRole("dialog", { name: "引用原文" });
+  expect(dialog.querySelector(".quote-detail-body")?.textContent).toBe(
+    longQuote,
+  );
+
+  fireEvent.click(screen.getByRole("button", { name: "移除引用" }));
+  await waitFor(() => {
+    expect(screen.queryByRole("dialog", { name: "引用原文" })).toBeNull();
+    expect(
+      screen
+        .getByRole("textbox", { name: "任务输入" })
+        .querySelector(".composer-inline-reference--quote"),
+    ).toBeNull();
+  });
 });

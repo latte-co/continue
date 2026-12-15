@@ -25,3 +25,13 @@ export function sessionReferencePath(
 ): string {
   return `session://${hostId}/${sessionId}`;
 }
+
+export function quoteReferencePath(id: string): string {
+  return `quote://${id}`;
+}
+
+export function quoteReferenceLabel(text: string, maxChars = 160): string {
+  const singleLine = text.replace(/\s+/g, " ").trim();
+  if (singleLine.length <= maxChars) return singleLine;
+  return `${singleLine.slice(0, maxChars - 1)}…`;
+}

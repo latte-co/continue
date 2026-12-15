@@ -25,8 +25,16 @@ import { usePollingSnapshot, LIVE_POLL_MS } from "./usePollingSnapshot";
 import { wakeSessionPoll } from "./sessionEquality";
 import { useStatusIssues } from "./statusNotices";
 import { extractForwardedQuotes, userMessageContent } from "./annotations";
+import type { ComposerReference } from "./pasteAttachments";
 import { formatCanvasTaskQueueSummary } from "./designSystemDoc";
 import { Button, IconButton, MenuRow, StatusSignal } from "./ui";
+
+function inlineQuotePreview(references: readonly ComposerReference[]): string {
+  return references
+    .filter((entry) => !!entry.quoteRef)
+    .map((entry) => `❝ ${entry.name}`)
+    .join(" ");
+}
 const initial = {
   entries: [] as QueuedMessage[],
   paused: false,
@@ -506,6 +514,7 @@ export function MessageQueue({
         return (
           forwarded.text ||
           forwarded.quotes[0] ||
+          inlineQuotePreview(forwarded.references) ||
           (parsed.canvasTask
             ? formatCanvasTaskQueueSummary(parsed.canvasTask)
             : "")
@@ -623,9 +632,12 @@ export function MessageQueue({
             const canvasSummary = parsed.canvasTask
               ? formatCanvasTaskQueueSummary(parsed.canvasTask)
               : "";
-            const displayText =
-              forwarded.text || forwarded.quotes[0] || canvasSummary;
-            const hasPrimaryText = !!(forwarded.text || forwarded.quotes[0]);
+            const primaryText =
+              forwarded.text ||
+              forwarded.quotes[0] ||
+              inlineQuotePreview(forwarded.references);
+            const displayText = primaryText || canvasSummary;
+            const hasPrimaryText = !!primaryText;
             const accessibleLabel =
               hasPrimaryText && canvasSummary
                 ? `${displayText} · ${canvasSummary}`

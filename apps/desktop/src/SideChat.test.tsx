@@ -22,6 +22,7 @@ import type { Event, Request, Session } from "./protocol";
 import { ServerRequestError } from "./api";
 import {
   annotationPrompt,
+  extractForwardedQuotes,
   forwardedQuotePrompt,
   userMessageContent,
 } from "./annotations";
@@ -1316,6 +1317,9 @@ function createSideChatReviewFixture() {
         has_more: false,
       };
     }
+    if (action.method === "send") {
+      return { kind: "accepted", duplicate: false };
+    }
     return { kind: "agent_permissions", modes: [] };
   });
   return { props, readTabTitle, state, cursors, question };
@@ -1601,6 +1605,52 @@ it("shows both Add annotation and Add to main conversation when selecting side-c
     fireEvent.click(screen.getByRole("menuitem", { name: "添加注释" }));
     fireEvent.click(screen.getByRole("button", { name: "提交注释" }));
     expect(await screen.findByText("1 条注释")).toBeTruthy();
+
+    selectNode();
+    fireEvent.click(screen.getByRole("menuitem", { name: "引用" }));
+    const quoteChip = await waitFor(() => {
+      const chip = document.querySelector<HTMLElement>(
+        ".composer-inline-input .composer-inline-reference--quote",
+      );
+      expect(chip).toBeTruthy();
+      return chip!;
+    });
+    expect(quoteChip.textContent).toContain(reply);
+
+    // Combine an existing forwarded main-task quote with the side-chat inline quote and send.
+    act(() => {
+      props.drafts.update(
+        sideDraftKey("local", props.parent.id, props.sideId),
+        {
+          quotes: ["来自主任务的上下文"],
+          annotations: [],
+        },
+      );
+    });
+    fireEvent.click(screen.getByRole("button", { name: "发送任务分支消息" }));
+    await waitFor(() =>
+      expect(request.mock.calls.some(([, cmd]) => cmd.method === "send")).toBe(
+        true,
+      ),
+    );
+    const sendCall = request.mock.calls.find(
+      ([, cmd]) => cmd.method === "send",
+    )!;
+    const sentText = (sendCall[1] as { text: string }).text;
+    const parsed = userMessageContent(sentText);
+    const forwarded = extractForwardedQuotes(
+      parsed.text,
+      parsed.references,
+      parsed.forwardedQuoteManifest,
+    );
+    expect(forwarded.quotes).toEqual(["来自主任务的上下文"]);
+    expect(forwarded.text).toBe("");
+    expect(forwarded.references).toEqual([
+      expect.objectContaining({
+        inlineOffset: 0,
+        quoteRef: { text: reply },
+      }),
+    ]);
   } finally {
     Range.prototype.getBoundingClientRect = beforeBounding;
     Range.prototype.getClientRects = beforeRects;

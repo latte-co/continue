@@ -327,6 +327,108 @@ it("collapses forwarded quotes from side chat and main chat into an annotation-s
   ).toContain("Error: ECONNRESET");
 });
 
+it("renders inline quote chips inside user message prose and reveals full text on hover", async () => {
+  const fullQuote =
+    "改动保持在工作区未提交，\n是否需要我继续提交、推送并开 PR？";
+  const text = referencePrompt("关于  直接提交", [
+    {
+      path: "quote://q1",
+      name: "改动保持在工作区未提交， 是否需要我继续提交、推送并开 PR？",
+      directory: false,
+      inlineOffset: 3,
+      quoteRef: { text: fullQuote },
+    },
+  ]);
+
+  const view = render(<UserMessage text={text} at={10} />);
+  const bubble = view.container.querySelector(".user-message");
+  expect(bubble?.textContent).toContain("关于");
+  expect(bubble?.textContent).toContain("直接提交");
+  expect(bubble?.textContent).not.toContain("continue-inline-quotes");
+
+  const chip = view.container.querySelector<HTMLElement>(
+    ".composer-inline-reference--quote.user-inline-reference",
+  );
+  expect(chip).toBeTruthy();
+  expect(chip?.textContent).toContain("改动保持在工作区未提交");
+
+  fireEvent.mouseEnter(chip!);
+  const tooltip = await screen.findByRole("tooltip");
+  expect(tooltip.textContent).toContain(fullQuote);
+  expect(tooltip.textContent).toContain("点击查看全文");
+  fireEvent.mouseLeave(chip!);
+  expect(screen.queryByRole("tooltip")).toBeNull();
+});
+
+it("keeps image-extension inline quotes as inline quote chips instead of image attachments", () => {
+  const quoteText = "预览 demo.png";
+  const text = referencePrompt("请核对  说明", [
+    {
+      path: "quote://img-ext",
+      name: quoteText,
+      directory: false,
+      inlineOffset: 4,
+      quoteRef: { text: quoteText },
+    },
+  ]);
+
+  const view = render(
+    <UserMessage
+      text={text}
+      at={11}
+      hostId="ssh"
+      projectId="p"
+      sessionId="s"
+      connected
+    />,
+  );
+
+  expect(view.container.querySelector(".user-message-attachments")).toBeNull();
+  expect(screen.queryByRole("img")).toBeNull();
+  expect(mocks.load).not.toHaveBeenCalled();
+
+  const chip = view.container.querySelector<HTMLButtonElement>(
+    "button.composer-inline-reference--quote.user-inline-reference",
+  );
+  expect(chip).toBeTruthy();
+  expect(chip?.textContent).toContain(quoteText);
+});
+
+it("opens a scrollable full-quote dialog when clicking a long inline quote chip", async () => {
+  mocks.copyText.mockResolvedValue(undefined);
+  const longQuote = Array.from(
+    { length: 20 },
+    (_, i) => `第 ${i + 1} 行：完整保留的引用原文内容`,
+  ).join("\n");
+  const text = referencePrompt("请逐行核对 ", [
+    {
+      path: "quote://long",
+      name: "第 1 行：完整保留的引用原文内容",
+      directory: false,
+      inlineOffset: 6,
+      quoteRef: { text: longQuote },
+    },
+  ]);
+
+  const view = render(<UserMessage text={text} at={12} />);
+  const chip = view.container.querySelector<HTMLButtonElement>(
+    "button.composer-inline-reference--quote",
+  )!;
+  expect(chip).toBeTruthy();
+
+  fireEvent.click(chip);
+  const dialog = await screen.findByRole("dialog", { name: "引用原文" });
+  const body = dialog.querySelector(".quote-detail-body")!;
+  expect(body.textContent).toBe(longQuote);
+  expect(body.textContent).toContain("第 20 行：完整保留的引用原文内容");
+
+  fireEvent.click(screen.getByRole("button", { name: "复制引用原文" }));
+  await waitFor(() => expect(mocks.copyText).toHaveBeenCalledWith(longQuote));
+
+  fireEvent.keyDown(dialog, { key: "Escape" });
+  expect(screen.queryByRole("dialog", { name: "引用原文" })).toBeNull();
+});
+
 it("collapses structured and legacy canvas annotation tasks into an expandable chip while keeping full prompt copyable", async () => {
   mocks.copyText.mockResolvedValue(undefined);
   const payload: CanvasTaskPayload = {

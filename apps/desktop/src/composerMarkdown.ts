@@ -25,6 +25,67 @@ const FENCE_SPACE_TRIGGER_RE =
 const HR_RE = /^[ \t]{0,3}(?:---+|\*\*\*+|___+)[ \t]*$/;
 const SINGLE_URL_RE = /^https?:\/\/[^\s<>]+$/i;
 
+export function isRangeInCodeBlock(
+  text: string,
+  start: number,
+  end: number,
+): boolean {
+  if (!text) return false;
+  const clampedStart = Math.max(0, Math.min(text.length, start));
+  const clampedEnd = Math.max(clampedStart, Math.min(text.length, end));
+  const lines = text.split("\n");
+  let offset = 0;
+  let i = 0;
+  while (i < lines.length) {
+    const line = lines[i];
+    const lineStart = offset;
+    const lineEnd = lineStart + line.length;
+
+    const spaceFence = line.match(FENCE_SPACE_TRIGGER_RE);
+    if (spaceFence && i === lines.length - 1) {
+      if (clampedEnd >= lineStart && clampedStart <= lineEnd) {
+        return true;
+      }
+      offset = lineEnd + 1;
+      i++;
+      continue;
+    }
+
+    const fenceOpen = line.match(FENCE_OPEN_RE);
+    if (fenceOpen && i < lines.length - 1) {
+      const fenceChars = fenceOpen[1];
+      const fenceChar = fenceChars[0];
+      const closeRe = new RegExp(
+        `^[ \\t]{0,3}${fenceChar}{${fenceChars.length},}[ \\t]*$`,
+      );
+      const blockStart = lineStart;
+      let blockEnd = text.length;
+      offset = lineEnd + 1;
+      i++;
+      while (i < lines.length) {
+        const curLine = lines[i];
+        const curEnd = offset + curLine.length;
+        if (closeRe.test(curLine)) {
+          blockEnd = curEnd;
+          offset = curEnd + 1;
+          i++;
+          break;
+        }
+        offset = curEnd + 1;
+        i++;
+      }
+      if (clampedEnd >= blockStart && clampedStart <= blockEnd) {
+        return true;
+      }
+      continue;
+    }
+
+    offset = lineEnd + 1;
+    i++;
+  }
+  return false;
+}
+
 export function isTableDelimiterLine(line: string): boolean {
   const trimmed = line.trim();
   if (!trimmed.includes("|") || !trimmed.includes("-")) return false;
@@ -249,6 +310,7 @@ function stripReferenceTokens(
           name: entry.name,
           directory: entry.directory,
           mimeType: entry.mimeType ?? null,
+          ...(entry.quoteRef ? { quoteText: entry.quoteRef.text } : {}),
         },
       });
     }
@@ -323,6 +385,7 @@ export function parseInlineMarkdown(
                 name: entry.name,
                 directory: entry.directory,
                 mimeType: entry.mimeType ?? null,
+                ...(entry.quoteRef ? { quoteText: entry.quoteRef.text } : {}),
               },
             });
           }
@@ -426,6 +489,7 @@ export function parseInlineMarkdown(
                 name: entry.name,
                 directory: entry.directory,
                 mimeType: entry.mimeType ?? null,
+                ...(entry.quoteRef ? { quoteText: entry.quoteRef.text } : {}),
               },
             });
           }
@@ -726,8 +790,30 @@ export function parseMarkdownToDoc(
       const fenceChar = fenceChars[0];
       const language = fenceOpen[2] || "";
       const codeLines: string[] = [];
+      const rescuedChips: JSONContent[] = [];
+      const rescueFromLine = (rawLine: string) => {
+        REF_TOKEN_GLOBAL.lastIndex = 0;
+        let match: RegExpExecArray | null;
+        while ((match = REF_TOKEN_GLOBAL.exec(rawLine)) !== null) {
+          const entry = references[Number(match[1])];
+          if (entry) {
+            rescuedChips.push({
+              type: "referenceChip",
+              attrs: {
+                path: entry.path,
+                name: entry.name,
+                directory: entry.directory,
+                mimeType: entry.mimeType ?? null,
+                ...(entry.quoteRef ? { quoteText: entry.quoteRef.text } : {}),
+              },
+            });
+          }
+        }
+      };
+      rescueFromLine(line);
       i++;
       while (i < lines.length) {
+        rescueFromLine(lines[i]);
         const candidate = lines[i]
           .replace(REF_TOKEN_GLOBAL, "")
           .replaceAll(CMD_SKIP, "");
@@ -747,6 +833,12 @@ export function parseMarkdownToDoc(
         attrs: { language },
         content: codeText ? [{ type: "text", text: codeText }] : undefined,
       });
+      if (rescuedChips.length > 0) {
+        blocks.push({
+          type: "paragraph",
+          content: rescuedChips,
+        });
+      }
       continue;
     }
 
@@ -989,6 +1081,9 @@ export function serializeDocWithSelection(
                 typeof child.attrs.mimeType === "string"
                   ? child.attrs.mimeType
                   : undefined,
+              ...(typeof child.attrs.quoteText === "string"
+                ? { quoteRef: { text: child.attrs.quoteText } }
+                : {}),
               inlineOffset: out.length,
             };
         references.push(entry);

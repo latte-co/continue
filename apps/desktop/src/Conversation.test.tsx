@@ -3945,6 +3945,118 @@ it("keeps loading models and commands for the session's locked Provider after a 
   });
 });
 
+it("inserts an inline quote chip into the main composer at the caret, sends expanded prose, and renders it inline", async () => {
+  const p = props();
+  const rectangle = {
+    left: 100,
+    right: 260,
+    top: 250,
+    bottom: 270,
+    width: 160,
+    height: 20,
+  } as DOMRect;
+  const origBounding = Range.prototype.getBoundingClientRect;
+  const origRects = Range.prototype.getClientRects;
+  Range.prototype.getBoundingClientRect = () => rectangle;
+  Range.prototype.getClientRects = () => [rectangle] as unknown as DOMRectList;
+  try {
+    const events: Event[] = [
+      {
+        seq: 1,
+        at: 1,
+        session_id: "a",
+        event: { kind: "user", text: "现状如何", request_id: "r1" },
+      },
+      {
+        seq: 2,
+        at: 2,
+        session_id: "a",
+        event: {
+          kind: "text",
+          text: "改动保持在工作区未提交，是否需要继续提交？",
+        },
+      },
+      {
+        seq: 3,
+        at: 3,
+        session_id: "a",
+        event: { kind: "state", status: "completed", message: null },
+      },
+    ];
+    const view = render(
+      <Conversation {...p} session={session("a")} events={events} />,
+    );
+    await waitFor(() =>
+      expect(
+        view.container.querySelector('[data-history-loading="false"]'),
+      ).toBeTruthy(),
+    );
+
+    const textarea = input();
+    fireEvent.change(textarea, { target: { value: "帮我处理 直接提交" } });
+    textarea.setSelectionRange(5, 5);
+    fireEvent.select(textarea);
+
+    const replyNode = screen.getByText(
+      "改动保持在工作区未提交，是否需要继续提交？",
+    );
+    const range = document.createRange();
+    range.selectNodeContents(replyNode);
+    window.getSelection()!.removeAllRanges();
+    window.getSelection()!.addRange(range);
+    fireEvent.mouseUp(replyNode);
+
+    fireEvent.click(screen.getByRole("menuitem", { name: "引用" }));
+
+    const editorChip = await waitFor(() => {
+      const chip = view.container.querySelector<HTMLElement>(
+        ".composer-inline-input .composer-inline-reference--quote",
+      );
+      expect(chip).toBeTruthy();
+      return chip!;
+    });
+    expect(editorChip.textContent).toContain("改动保持在工作区未提交");
+
+    fireEvent.click(screen.getByRole("button", { name: "发送任务" }));
+    await waitFor(() => expect(p.send).toHaveBeenCalledTimes(1));
+    const sentPrompt = p.send.mock.calls[0][0];
+    expect(sentPrompt).toContain(
+      "帮我处理 「改动保持在工作区未提交，是否需要继续提交？」直接提交",
+    );
+    const parsed = userMessageContent(sentPrompt);
+    expect(parsed.text).toBe("帮我处理 直接提交");
+    expect(parsed.references).toEqual([
+      expect.objectContaining({
+        inlineOffset: 5,
+        quoteRef: { text: "改动保持在工作区未提交，是否需要继续提交？" },
+      }),
+    ]);
+
+    view.rerender(
+      <Conversation
+        {...p}
+        session={session("a")}
+        events={[
+          ...events,
+          {
+            seq: 4,
+            at: 4,
+            session_id: "a",
+            event: { kind: "user", text: sentPrompt, request_id: "r2" },
+          },
+        ]}
+      />,
+    );
+    const bubbleChip = view.container.querySelector<HTMLElement>(
+      ".user-message .composer-inline-reference--quote",
+    );
+    expect(bubbleChip?.textContent).toContain("改动保持在工作区未提交");
+  } finally {
+    Range.prototype.getBoundingClientRect = origBounding;
+    Range.prototype.getClientRects = origRects;
+  }
+});
+
 it("isolates staged canvas tasks on shared new-task drafts across projects and hosts", async () => {
   const p = props();
   const taskA: CanvasTaskPayload = {
@@ -4446,4 +4558,239 @@ it("restores queued canvas tasks from a re-registered SSH hostId as visible edit
   expect(p.send.mock.calls[2][0]).toContain(
     "FINAL-CONSTRAINT-MUST-NOT-TRUNCATE",
   );
+});
+
+it("restores a deleted inline quote in DraftStore and submission after rich-editor undo", async () => {
+  const p = props();
+  const rectangle = {
+    left: 24,
+    top: 40,
+    right: 184,
+    bottom: 60,
+    width: 160,
+    height: 20,
+  } as DOMRect;
+  const origBounding = Range.prototype.getBoundingClientRect;
+  const origRects = Range.prototype.getClientRects;
+  Range.prototype.getBoundingClientRect = () => rectangle;
+  Range.prototype.getClientRects = () => [rectangle] as unknown as DOMRectList;
+  try {
+    const quoteText = "改动保持在工作区未提交，是否需要继续提交？";
+    const events: Event[] = [
+      {
+        seq: 1,
+        at: 1,
+        session_id: "a",
+        event: { kind: "user", text: "现状如何", request_id: "r1" },
+      },
+      {
+        seq: 2,
+        at: 2,
+        session_id: "a",
+        event: { kind: "text", text: quoteText },
+      },
+      {
+        seq: 3,
+        at: 3,
+        session_id: "a",
+        event: { kind: "state", status: "completed", message: null },
+      },
+    ];
+    const draftKey = JSON.stringify(["local", "a"]);
+    const view = render(
+      <Conversation {...p} session={session("a")} events={events} />,
+    );
+    await waitFor(() =>
+      expect(
+        view.container.querySelector('[data-history-loading="false"]'),
+      ).toBeTruthy(),
+    );
+
+    // 1. Enter TipTap rich mode via an ordered list item.
+    fireEvent.change(input(), { target: { value: "1. explain " } });
+    const rich = await waitFor(() => {
+      const box = screen.getByRole("textbox", { name: "任务输入" });
+      expect(box.classList.contains("composer-rich-input")).toBe(true);
+      return box;
+    });
+
+    // 2. Select assistant reply text and click Quote.
+    const replyNode = screen.getByText(quoteText);
+    const range = document.createRange();
+    range.selectNodeContents(replyNode);
+    window.getSelection()!.removeAllRanges();
+    window.getSelection()!.addRange(range);
+    fireEvent.mouseUp(replyNode);
+    fireEvent.click(screen.getByRole("menuitem", { name: "引用" }));
+
+    await waitFor(() => {
+      expect(
+        rich.querySelectorAll(".composer-inline-reference--quote"),
+      ).toHaveLength(1);
+      expect(p.drafts.get(draftKey).references.entries).toHaveLength(1);
+    });
+
+    // 3. Delete the quote chip in TipTap and confirm both editor and DraftStore drop it.
+    const pmEditor = (
+      rich as unknown as { editor: import("@tiptap/core").Editor }
+    ).editor;
+    act(() => {
+      const { doc } = pmEditor.state;
+      let chipPos = -1;
+      doc.descendants((node, pos) => {
+        if (node.type.name === "referenceChip" && chipPos === -1) {
+          chipPos = pos;
+          return false;
+        }
+        return true;
+      });
+      expect(chipPos).toBeGreaterThanOrEqual(0);
+      pmEditor.view.dispatch(pmEditor.state.tr.delete(chipPos, chipPos + 1));
+    });
+    await waitFor(() => {
+      expect(
+        rich.querySelectorAll(".composer-inline-reference--quote"),
+      ).toHaveLength(0);
+      expect(p.drafts.get(draftKey).references.entries).toHaveLength(0);
+    });
+
+    // 4. Undo deletion in TipTap -> chip reappears AND DraftStore restores the quote metadata.
+    act(() => {
+      expect(pmEditor.commands.undo()).toBe(true);
+    });
+    await waitFor(() => {
+      expect(
+        rich.querySelectorAll(".composer-inline-reference--quote"),
+      ).toHaveLength(1);
+      expect(p.drafts.get(draftKey).references.entries).toHaveLength(1);
+      expect(p.drafts.get(draftKey).references.entries[0]?.quoteRef?.text).toBe(
+        quoteText,
+      );
+    });
+
+    // 5. Continue editing and submit -> sent prompt contains the restored quote.
+    act(() => {
+      const endPos = pmEditor.state.doc.content.size - 2;
+      pmEditor.view.dispatch(
+        pmEditor.state.tr.insertText(" more", endPos, endPos),
+      );
+    });
+    fireEvent.click(screen.getByRole("button", { name: "发送任务" }));
+    await waitFor(() => expect(p.send).toHaveBeenCalledTimes(1));
+    const sentPrompt = p.send.mock.calls[0][0];
+    expect(sentPrompt).toContain(`「${quoteText}」`);
+    expect(sentPrompt).toContain("more");
+    const parsed = userMessageContent(sentPrompt);
+    expect(parsed.references).toEqual([
+      expect.objectContaining({ quoteRef: { text: quoteText } }),
+    ]);
+  } finally {
+    Range.prototype.getBoundingClientRect = origBounding;
+    Range.prototype.getClientRects = origRects;
+  }
+});
+
+it("rejects inserting an inline quote while the caret is inside a Markdown fenced code block", async () => {
+  const { TextSelection } = await import("@tiptap/pm/state");
+  const p = props();
+  const rectangle = {
+    left: 24,
+    top: 40,
+    right: 184,
+    bottom: 60,
+    width: 160,
+    height: 20,
+  } as DOMRect;
+  const origBounding = Range.prototype.getBoundingClientRect;
+  const origRects = Range.prototype.getClientRects;
+  Range.prototype.getBoundingClientRect = () => rectangle;
+  Range.prototype.getClientRects = () => [rectangle] as unknown as DOMRectList;
+  try {
+    const quoteText = "改动保持在工作区未提交，是否需要继续提交？";
+    const events: Event[] = [
+      {
+        seq: 1,
+        at: 1,
+        session_id: "a",
+        event: { kind: "user", text: "现状如何", request_id: "r1" },
+      },
+      {
+        seq: 2,
+        at: 2,
+        session_id: "a",
+        event: { kind: "text", text: quoteText },
+      },
+      {
+        seq: 3,
+        at: 3,
+        session_id: "a",
+        event: { kind: "state", status: "completed", message: null },
+      },
+    ];
+    const draftKey = JSON.stringify(["local", "a"]);
+    const view = render(
+      <Conversation {...p} session={session("a")} events={events} />,
+    );
+    await waitFor(() =>
+      expect(
+        view.container.querySelector('[data-history-loading="false"]'),
+      ).toBeTruthy(),
+    );
+
+    const fencedCode = "```ts\nconst a = 1;\n```";
+    fireEvent.change(input(), { target: { value: fencedCode } });
+    const rich = await waitFor(() => {
+      const box = screen.getByRole("textbox", { name: "任务输入" });
+      expect(box.querySelector("pre code")).toBeTruthy();
+      return box;
+    });
+
+    // Place TipTap caret inside `const a = 1;` inside the fenced codeBlock.
+    const pmEditor = (
+      rich as unknown as { editor: import("@tiptap/core").Editor }
+    ).editor;
+    act(() => {
+      let insidePos = -1;
+      pmEditor.state.doc.descendants((node, pos) => {
+        if (node.type.name === "codeBlock" && insidePos === -1) {
+          insidePos = pos + 1 + "const".length;
+          return false;
+        }
+        return true;
+      });
+      expect(insidePos).toBeGreaterThan(0);
+      pmEditor.view.dispatch(
+        pmEditor.state.tr.setSelection(
+          TextSelection.create(pmEditor.state.doc, insidePos),
+        ),
+      );
+    });
+
+    // Select assistant reply and click Quote -> rejected cleanly without desyncing editor and draft.
+    const replyNode = screen.getByText(quoteText);
+    const range = document.createRange();
+    range.selectNodeContents(replyNode);
+    window.getSelection()!.removeAllRanges();
+    window.getSelection()!.addRange(range);
+    fireEvent.mouseUp(replyNode);
+    fireEvent.click(screen.getByRole("menuitem", { name: "引用" }));
+
+    expect(
+      await screen.findByText(
+        "代码块内暂不支持插入内联引用，请先将光标移出代码块。",
+      ),
+    ).toBeTruthy();
+    expect(
+      rich.querySelectorAll(".composer-inline-reference--quote"),
+    ).toHaveLength(0);
+    expect(p.drafts.get(draftKey).references.entries).toHaveLength(0);
+
+    fireEvent.click(screen.getByRole("button", { name: "发送任务" }));
+    await waitFor(() => expect(p.send).toHaveBeenCalledTimes(1));
+    expect(p.send.mock.calls[0][0]).toBe(fencedCode);
+    expect(p.send.mock.calls[0][0]).not.toContain(quoteText);
+  } finally {
+    Range.prototype.getBoundingClientRect = origBounding;
+    Range.prototype.getClientRects = origRects;
+  }
 });

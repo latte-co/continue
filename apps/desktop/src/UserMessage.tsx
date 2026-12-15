@@ -95,7 +95,14 @@ export const UserMessage = memo(function UserMessage({
         {blockReferences.length > 0 && (
           <div className="user-message-attachments" aria-label="消息附件">
             {blockReferences.map((reference, index) =>
-              !reference.directory && referenceKind(reference) === "image" ? (
+              reference.quoteRef || reference.sessionRef ? (
+                <UserInlineReferenceChip
+                  key={`${reference.path}:${index}`}
+                  reference={reference}
+                  currentHostId={hostId}
+                />
+              ) : !reference.directory &&
+                referenceKind(reference) === "image" ? (
                 <AttachmentImage
                   key={`${reference.path}:${index}`}
                   reference={reference}
@@ -106,12 +113,6 @@ export const UserMessage = memo(function UserMessage({
                   sessionId={sessionId}
                   connected={connected}
                   active={active}
-                />
-              ) : reference.sessionRef ? (
-                <UserInlineReferenceChip
-                  key={`${reference.path}:${index}`}
-                  reference={reference}
-                  currentHostId={hostId}
                 />
               ) : (
                 <span
@@ -137,8 +138,13 @@ export const UserMessage = memo(function UserMessage({
                 text={content.text}
                 inlineReferences={inlineReferences}
                 renderInlineReference={(reference) =>
-                  !reference.directory &&
-                  referenceKind(reference) === "image" ? (
+                  reference.quoteRef || reference.sessionRef ? (
+                    <UserInlineReferenceChip
+                      reference={reference}
+                      currentHostId={hostId}
+                    />
+                  ) : !reference.directory &&
+                    referenceKind(reference) === "image" ? (
                     <span
                       className="composer-inline-reference user-inline-reference"
                       title={reference.path}

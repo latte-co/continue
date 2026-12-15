@@ -819,6 +819,39 @@ it("offers Add to main conversation alongside Add annotation when addToMainChat 
   );
 });
 
+it("offers an inline Quote action and Cmd/Ctrl+L shortcut in the selection menu", () => {
+  const quoteInComposer = vi.fn();
+  render(
+    <AnnotatedMessage
+      text="改动保持在工作区未提交，是否需要继续提交？"
+      message={3}
+      entries={[]}
+      enabled
+      onSave={vi.fn().mockReturnValue(null)}
+      onRemove={vi.fn()}
+      quoteInComposer={quoteInComposer}
+      askInSideChat={vi.fn()}
+    />,
+  );
+
+  select(screen.getByText("改动保持在工作区未提交，是否需要继续提交？"));
+  const quoteButton = screen.getByRole("menuitem", { name: "引用" });
+  expect(quoteButton.textContent).toContain("⌘L");
+  fireEvent.click(quoteButton);
+  expect(quoteInComposer).toHaveBeenCalledWith(
+    "改动保持在工作区未提交，是否需要继续提交？",
+  );
+  expect(screen.queryByRole("menu")).toBeNull();
+  expect(window.getSelection()?.toString()).toBe("");
+
+  // Triggering Cmd+L while selection menu is open also quotes into the composer.
+  select(screen.getByText("改动保持在工作区未提交，是否需要继续提交？"));
+  expect(screen.getByRole("menuitem", { name: "引用" })).toBeTruthy();
+  fireEvent.keyDown(document, { key: "l", metaKey: true });
+  expect(quoteInComposer).toHaveBeenCalledTimes(2);
+  expect(screen.queryByRole("menu")).toBeNull();
+});
+
 it("restores focus with preventScroll and never mutates annotated-message padding width when adding or deleting annotations", async () => {
   const focusCalls: Array<{ target: HTMLElement; options?: FocusOptions }> = [];
   const origFocus = HTMLElement.prototype.focus;
@@ -1010,6 +1043,16 @@ it("renders transparent numbered margin markers and keeps annotation chrome neut
     const match = annotationsCss.match(selector);
     expect(match?.[1]).toBeTruthy();
     expect(match?.[1]).not.toContain("--color-primary");
+  }
+
+  // Keep annotation inputs aligned with the composer surface instead of sinking to --color-control-bg.
+  for (const selector of [
+    /\.annotation-editor\s*\{([^}]*)\}/,
+    /\.annotation-inline-editor\s*\{([^}]*)\}/,
+  ]) {
+    const match = annotationsCss.match(selector);
+    expect(match?.[1]).toBeTruthy();
+    expect(match?.[1]).toContain("background: var(--color-composer);");
   }
 
   // The margin marker stays centered to the right of the selected line.

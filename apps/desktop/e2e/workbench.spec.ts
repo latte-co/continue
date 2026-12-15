@@ -531,4 +531,121 @@ test.describe("Continue web-ui standalone browser E2E", () => {
     await page.keyboard.press("Backspace");
     await expect(composer.locator(".composer-inline-reference")).toHaveCount(0);
   });
+
+  test("quotes selected assistant text inline via menu and shortcut, previews full text on hover, deletes atomically, and renders inline in sent bubble", async ({
+    page,
+  }) => {
+    const host = new MockWorkbenchHost();
+    host.seedSession({
+      id: "sess-inline-quote",
+      project_id: "proj-continue",
+      title: "划词内联引用回归",
+      status: "completed",
+    });
+    host.appendEvent("sess-inline-quote", {
+      kind: "user",
+      request_id: "req-q-1",
+      text: "帮我检查当前状态",
+    });
+    const quoteText =
+      "改动保持在工作区未提交，是否需要我继续提交、推送并开 PR？";
+    host.appendEvent("sess-inline-quote", {
+      kind: "text",
+      text: quoteText,
+    });
+    await host.install(page);
+
+    await page.goto("/");
+    await page.getByText("划词内联引用回归").first().click();
+    await expect(page.getByText(quoteText)).toBeVisible();
+
+    const selectReply = async () => {
+      await page.evaluate((needle) => {
+        const body = document.querySelector(
+          ".annotated-message .annotation-body",
+        );
+        if (!body) throw new Error("missing annotation-body");
+        const walker = document.createTreeWalker(body, NodeFilter.SHOW_TEXT);
+        for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+          const text = node.textContent ?? "";
+          const offset = text.indexOf(needle);
+          if (offset !== -1) {
+            const range = document.createRange();
+            range.setStart(node, offset);
+            range.setEnd(node, offset + needle.length);
+            const sel = window.getSelection();
+            sel?.removeAllRanges();
+            sel?.addRange(range);
+            body.dispatchEvent(new MouseEvent("mouseup", { bubbles: true }));
+            return;
+          }
+        }
+        throw new Error(`text not found: ${needle}`);
+      }, quoteText);
+    };
+
+    // Insert inline quote via the floating selection menu button.
+    await selectReply();
+    const quoteMenuItem = page.getByRole("menuitem", { name: "引用" });
+    await expect(quoteMenuItem).toBeVisible();
+    await quoteMenuItem.click();
+
+    const composerQuote = page
+      .locator(".composer .composer-inline-reference--quote")
+      .first();
+    await expect(composerQuote).toBeVisible();
+    await expect(composerQuote).toContainText("改动保持在工作区未提交");
+
+    // Hovering reveals the full quoted text tooltip.
+    await composerQuote.hover();
+    const tooltip = page.getByRole("tooltip");
+    await expect(tooltip).toBeVisible();
+    await expect(tooltip).toContainText(quoteText);
+
+    // Backspace deletes the inline quote chip atomically.
+    await page.keyboard.press("Backspace");
+    await expect(
+      page.locator(".composer .composer-inline-reference--quote"),
+    ).toHaveCount(0);
+
+    // Type surrounding prose, quote again via Cmd/Ctrl+L, and submit.
+    const textarea = page.getByRole("textbox", { name: "任务输入" });
+    await textarea.fill("关于 ");
+    await selectReply();
+    await expect(page.getByRole("menuitem", { name: "引用" })).toBeVisible();
+    await page.keyboard.press("ControlOrMeta+l");
+
+    const inlineEditor = page.locator(".composer-inline-input");
+    await expect(
+      inlineEditor.locator(".composer-inline-reference--quote"),
+    ).toHaveCount(1);
+    await page.keyboard.type(" 直接提交");
+    await page.getByRole("button", { name: "发送任务" }).click();
+
+    const sentChip = page
+      .locator(".user-message .composer-inline-reference--quote")
+      .first();
+    await expect(sentChip).toBeVisible();
+    await expect(sentChip).toContainText("改动保持在工作区未提交");
+    // Clicking the quote chip opens the interactive full-quote dialog.
+    await sentChip.click();
+    const quoteDialog = page.getByRole("dialog", { name: "引用原文" });
+    await expect(quoteDialog).toBeVisible();
+    await expect(quoteDialog.locator(".quote-detail-body")).toContainText(
+      quoteText,
+    );
+    await page.keyboard.press("Escape");
+    await expect(quoteDialog).toBeHidden();
+    const sends = host.recordedRequests.filter(
+      (entry) =>
+        entry.request.method === "send" ||
+        entry.request.method === "send_queued",
+    );
+    expect(sends).toHaveLength(1);
+    const lastSend = sends[0]!.request;
+    if (lastSend.method !== "send" && lastSend.method !== "send_queued") {
+      throw new Error(`unexpected method: ${lastSend.method}`);
+    }
+    expect(lastSend.text).toContain(`「${quoteText}」`);
+  });
 });

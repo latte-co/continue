@@ -93,6 +93,14 @@ const SHORTCUT_GROUPS: readonly ShortcutGroup[] = [
         keywords: ["skill", "command", "技能"],
       },
       {
+        id: "quote-selection",
+        label: "引用划词内容到输入框",
+        description:
+          "在回复文本划词后按 ⌘L 将选中片段以内联引用插入当前输入框。",
+        keys: ["⌘", "L"],
+        keywords: ["引用", "quote", "划词", "cmd+l", "ctrl+l"],
+      },
+      {
         id: "submit-annotation",
         label: "提交消息划词批注",
         description: "在回复文本划词评论框中快速确认批注。",
