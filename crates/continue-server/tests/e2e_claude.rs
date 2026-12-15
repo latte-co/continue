@@ -1162,7 +1162,7 @@ async fn agent_commands_discovery_dispatch_resume_and_unsupported_are_native() {
         &mut client,
         Request::AgentCommands {
             agent: "claude".into(),
-            project_id: project_id.clone(),
+            project_id: Some(project_id.clone()),
             provider: None,
             provider_selection: None,
         },
@@ -1189,7 +1189,7 @@ async fn agent_commands_discovery_dispatch_resume_and_unsupported_are_native() {
                 &mut client,
                 Request::AgentCommands {
                     agent: agent.into(),
-                    project_id: project.into(),
+                    project_id: Some(project.into()),
                     provider: None,
                     provider_selection: None,
                 }

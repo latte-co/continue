@@ -587,6 +587,34 @@ pub enum SshAuthentication<'a> {
     Password { askpass: &'a Path, socket: &'a Path },
 }
 
+/// Best-effort local IANA timezone detection (`TZ`, `/etc/localtime`, `/etc/timezone`).
+fn detect_local_iana_timezone() -> Option<String> {
+    if let Ok(tz) = std::env::var("TZ") {
+        let cleaned = tz.trim().trim_start_matches(':');
+        if !cleaned.is_empty() && cleaned.len() <= 64 && !cleaned.chars().any(char::is_control) {
+            return Some(cleaned.to_owned());
+        }
+    }
+    #[cfg(unix)]
+    {
+        if let Ok(link) = std::fs::read_link("/etc/localtime")
+            && let Some(text) = link.to_str()
+            && let Some((_, iana)) = text.split_once("zoneinfo/")
+            && !iana.is_empty()
+            && iana.len() <= 64
+        {
+            return Some(iana.to_owned());
+        }
+        if let Ok(raw) = std::fs::read_to_string("/etc/timezone") {
+            let cleaned = raw.trim();
+            if !cleaned.is_empty() && cleaned.len() <= 64 {
+                return Some(cleaned.to_owned());
+            }
+        }
+    }
+    None
+}
+
 impl Client {
     pub async fn local(binary: &Path, state: Option<&Path>) -> Result<Self> {
         Self::local_with_profile(binary, state, TimeoutProfile::Standard).await
@@ -700,10 +728,12 @@ impl Client {
         };
         let advertised_profile =
             (timeout_policy.profile != TimeoutProfile::Standard).then_some(timeout_policy.profile);
+        let client_timezone = detect_local_iana_timezone();
         let hello = match client
             .request(Request::Hello {
                 version: VERSION,
                 timeout_profile: advertised_profile,
+                timezone: client_timezone,
             })
             .await
         {
@@ -1209,6 +1239,7 @@ impl Client {
         let response: lifecycle::Response = self
             .exchange(&lifecycle::Request::PrepareUpgrade {
                 server_id: self.server_id.clone(),
+                preserve_scheduled: true,
             })
             .await?;
         match response {

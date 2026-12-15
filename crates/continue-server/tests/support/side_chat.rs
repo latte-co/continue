@@ -12,7 +12,8 @@ async fn side_chat_forks_while_parent_waits_and_resumes_independently() {
                 &mut client,
                 Request::Hello {
                     version: 1,
-                    timeout_profile: None
+                    timeout_profile: None,
+                    timezone: None,
                 }
             )
             .await,
@@ -25,7 +26,7 @@ async fn side_chat_forks_while_parent_waits_and_resumes_independently() {
         let Response::Session { session: parent } = ask(
             &mut client,
             Request::CreateSession {
-                project_id: project.clone(),
+                project_id: Some(project.clone()),
                 agent: agent.into(),
                 provider_selection: None,
                 provider_name: None,
@@ -227,7 +228,7 @@ async fn claude_side_chat_resumes_its_own_native_session_and_denies_readonly_app
     let Response::Session { session: parent } = ask(
         &mut client,
         Request::CreateSession {
-            project_id,
+            project_id: Some(project_id),
             agent: "claude".into(),
             provider_selection: None,
             provider_name: None,
@@ -347,7 +348,7 @@ async fn create_session(client: &mut Client, project_id: String, agent: &str) ->
     match ask(
         client,
         Request::CreateSession {
-            project_id,
+            project_id: Some(project_id),
             agent: agent.into(),
             provider_selection: None,
             provider_name: None,
@@ -2921,6 +2922,21 @@ async fn claude_side_chat_disables_cron_on_fork_and_resume_while_main_keeps_cron
     host.wait_ready().await;
     let root = tempfile::tempdir().unwrap();
     let mut client = host.client().await;
+    // Disable the built-in durable schedules skill so main sessions keep native Claude cron
+    // enabled, verifying that side chats independently disable Claude cron.
+    assert!(matches!(
+        ask(
+            &mut client,
+            Request::SetSkillState {
+                project_id: None,
+                id: "platform:latte-continue-schedules".into(),
+                state: continue_protocol::SkillState::Disabled,
+                expected_state: continue_protocol::SkillState::Enabled,
+            }
+        )
+        .await,
+        Response::Skills { .. }
+    ));
     let project = terminal_project(&mut client, root.path()).await;
 
     let parent = create_session(&mut client, project, "claude").await;

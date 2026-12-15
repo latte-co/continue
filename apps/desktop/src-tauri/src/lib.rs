@@ -558,7 +558,7 @@ async fn local_client(
 fn peer_query_selector(query: &continue_protocol::peer::Query) -> (Option<&str>, bool, bool) {
     use continue_protocol::peer::Query;
     match query {
-        Query::Hosts => (None, false, true),
+        Query::Hosts | Query::ResolveLaunchConfig { .. } => (None, false, true),
         Query::List { host_id, .. } | Query::Search { host_id, .. } => {
             let single = host_id
                 .as_deref()
@@ -830,7 +830,8 @@ async fn remember_server_event_agents(
                 continue_client::SessionLaunchTarget::from_session(session),
             );
         }
-        continue_protocol::ServerEvent::SessionResyncRequired { .. } => {}
+        continue_protocol::ServerEvent::SessionResyncRequired { .. }
+        | continue_protocol::ServerEvent::SchedulesUpdated { .. } => {}
     }
 }
 async fn spawn_host_event_bridge(
@@ -1135,6 +1136,15 @@ fn request_method_name(request: &Request) -> &'static str {
         Request::ResizeTerminal { .. } => "resize_terminal",
         Request::ReadTerminal { .. } => "read_terminal",
         Request::CloseTerminal { .. } => "close_terminal",
+        Request::ListScheduledTasks { .. } => "list_scheduled_tasks",
+        Request::GetScheduledTask { .. } => "get_scheduled_task",
+        Request::CreateScheduledTask { .. } => "create_scheduled_task",
+        Request::UpdateScheduledTask { .. } => "update_scheduled_task",
+        Request::SetScheduledTaskEnabled { .. } => "set_scheduled_task_enabled",
+        Request::DeleteScheduledTask { .. } => "delete_scheduled_task",
+        Request::RunScheduledTaskNow { .. } => "run_scheduled_task_now",
+        Request::ListScheduledRuns { .. } => "list_scheduled_runs",
+        Request::PreviewSchedule { .. } => "preview_schedule",
         Request::Providers
         | Request::SaveProvider { .. }
         | Request::DeleteProvider { .. }
@@ -1593,6 +1603,46 @@ async fn host_request(
             }
             other => other,
         }
+    } else if let Request::CreateScheduledTask { mut input } = request {
+        if input.provider_selection.is_some() {
+            let (effective_selection, effective_name) = providers::prepare_create_session(
+                app.clone(),
+                host_id.clone(),
+                input.agent.clone(),
+                input.provider_selection.clone(),
+                input.provider_name.clone(),
+            )
+            .await?;
+            input.provider_selection = Some(effective_selection);
+            input.provider_name = effective_name;
+        } else {
+            input.provider_name = None;
+        }
+        client
+            .lock()
+            .await
+            .request(Request::CreateScheduledTask { input })
+            .await
+    } else if let Request::UpdateScheduledTask { task_id, mut input } = request {
+        if input.provider_selection.is_some() {
+            let (effective_selection, effective_name) = providers::prepare_create_session(
+                app.clone(),
+                host_id.clone(),
+                input.agent.clone(),
+                input.provider_selection.clone(),
+                input.provider_name.clone(),
+            )
+            .await?;
+            input.provider_selection = Some(effective_selection);
+            input.provider_name = effective_name;
+        } else {
+            input.provider_name = None;
+        }
+        client
+            .lock()
+            .await
+            .request(Request::UpdateScheduledTask { task_id, input })
+            .await
     } else {
         client.lock().await.request(request).await
     };

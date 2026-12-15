@@ -4,6 +4,18 @@ import { transcript } from "./transcript";
 import { readStorageItem } from "./storageMigration";
 
 export type HostedSession = Session & { hostId: string };
+export function isManagedWorkspaceProjectId(projectId: string): boolean {
+  return (
+    projectId.startsWith("ws-session:") || projectId.startsWith("ws-schedule:")
+  );
+}
+export function isManagedWorkspaceSession(session: Session): boolean {
+  return (
+    session.workspace_kind === "general" ||
+    session.workspace_kind === "schedule" ||
+    isManagedWorkspaceProjectId(session.project_id)
+  );
+}
 export function sessionKey(hostId: string, id: string) {
   return JSON.stringify([hostId, id]);
 }
@@ -122,7 +134,8 @@ export function recentSessions(
       if (
         !value.archived &&
         value.pinned_at === null &&
-        known.has(sessionKey(hostId, value.project_id))
+        (known.has(sessionKey(hostId, value.project_id)) ||
+          isManagedWorkspaceSession(value))
       )
         rows.set(key, value);
     }
@@ -152,7 +165,8 @@ export function pinnedSessions(
       (s) =>
         s.pinned_at !== null &&
         !s.archived &&
-        knownProjects.has(sessionKey(s.hostId, s.project_id)),
+        (knownProjects.has(sessionKey(s.hostId, s.project_id)) ||
+          isManagedWorkspaceSession(s)),
     )
     .sort(
       (a, b) =>

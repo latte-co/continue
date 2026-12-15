@@ -94,7 +94,7 @@ async fn session(client: &mut Client, path: &Path) -> String {
     let Response::Session { session } = ask(
         client,
         Request::CreateSession {
-            project_id: project.id,
+            project_id: Some(project.id),
             agent: "codex".into(),
             provider_selection: None,
             provider_name: None,
@@ -154,6 +154,7 @@ async fn codex_catalog_prompt_free_open_stream_resume_and_reconnect_preserve_ide
         Request::Hello {
             version: VERSION,
             timeout_profile: None,
+            timezone: None,
         },
     )
     .await

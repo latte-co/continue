@@ -56,12 +56,13 @@ export function isNativeSubagentCommand(command: AgentSlashCommand) {
   );
 }
 
-export type AppCommandAction = "subagents" | "model" | "effort" | "side";
+export type AppCommandAction =
+  "subagents" | "model" | "effort" | "side" | "schedule";
 export type ComposerCommand = Omit<AgentSlashCommand, "ui_action"> & {
   ui_action?: AppCommandAction;
 };
 export type CommandPillIconKind =
-  "skill" | "command" | "model" | "effort" | "subagents" | "side";
+  "skill" | "command" | "model" | "effort" | "subagents" | "side" | "schedule";
 export interface ComposerCommandTokenMeta {
   name: string;
   icon: CommandPillIconKind;
@@ -76,14 +77,27 @@ export function isSideChatCommand(text: string) {
   return /^\/(side|btw)(?:\s|$)/.test(text.trim());
 }
 
+export function isScheduleCommand(text: string) {
+  return /^\/(schedule|cron)(?:\s|$)/.test(text.trim());
+}
+
+export function extractScheduleCommandPrompt(text: string): string {
+  return text
+    .trim()
+    .replace(/^\/(?:schedule|cron)(?:\s+|$)/, "")
+    .trim();
+}
+
 /** App-owned names take precedence even with an older or unavailable catalog. */
 export function appCommandAction(
   text: string,
   commands: AgentSlashCommand[] = [],
   sideChat = false,
+  schedule = false,
 ): AppCommandAction | null {
   const name = /^\/([^\s]+)(?:\s|$)/.exec(text.trim())?.[1];
   if (!name) return null;
+  if (schedule && (name === "schedule" || name === "cron")) return "schedule";
   if (sideChat && (name === "side" || name === "btw")) return "side";
   if (name === "model" || name === "effort") return name;
   if (subagentPanelAliases.includes(name)) return "subagents";
@@ -132,6 +146,7 @@ export function unifiedComposerCommands(
   commands: AgentSlashCommand[],
   ownsSideCommands: boolean,
   showSideChat: boolean,
+  showSchedule = false,
 ): ComposerCommand[] {
   return [
     {
@@ -170,10 +185,23 @@ export function unifiedComposerCommands(
           },
         ]
       : []),
+    ...(showSchedule
+      ? [
+          {
+            name: "schedule",
+            display_name: "定时任务",
+            description: "将当前指令配置为自动定时执行的任务",
+            argument_hint: "[任务指令]",
+            kind: "command" as const,
+            ui_action: "schedule" as const,
+          },
+        ]
+      : []),
     ...commands.filter(
       (command) =>
         !isNativeSubagentCommand(command) &&
         (!ownsSideCommands || !isSideChatCommand(`/${command.name}`)) &&
+        (!showSchedule || !isScheduleCommand(`/${command.name}`)) &&
         command.name !== "model" &&
         command.name !== "effort",
     ),

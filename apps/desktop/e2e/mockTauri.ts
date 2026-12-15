@@ -294,6 +294,8 @@ export class MockWorkbenchHost {
         multiplexed_rpc: false,
         long_poll: false,
         event_stream: false,
+        managed_workspaces: true,
+        scheduled_tasks: true,
       };
     }
     if (cmd === "provider_request" || cmd === "agent_providers") {
@@ -349,12 +351,25 @@ export class MockWorkbenchHost {
         const id = `sess-${this.sessions.size + 1}`;
         const created = this.seedSession({
           id,
-          project_id: req.project_id,
+          project_id: req.project_id ?? `ws-session:${id}`,
+          workspace_kind: req.project_id ? "project" : "general",
           title: "新对话",
           agent: req.agent,
         });
         return { kind: "session", session: created };
       }
+      case "list_scheduled_tasks":
+        return { kind: "scheduled_tasks", tasks: [] };
+      case "preview_schedule":
+        return {
+          kind: "schedule_preview",
+          preview: {
+            valid: true,
+            summary: "定期触发",
+            timezone: req.timezone,
+            next_runs: [Math.floor(Date.now() / 1000) + 3600],
+          },
+        };
       case "session": {
         const found = this.sessions.get(req.session_id);
         return found

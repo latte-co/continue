@@ -1,0 +1,130 @@
+//! Isolated host-managed workspace directories for project-less conversations and scheduled tasks.
+//!
+//! For the standard installation layout (`~/.latte/continue/data`), managed workspaces live at the
+//! sibling directory `~/.latte/continue/workspaces/` so agent working directories, snapshots, and
+//! file previews are strictly separated from `data/` (SQLite, sockets, snapshot objects) and
+//! `config/` (App Provider credentials and SSH hosts). For custom `--state-dir <dir>` instances
+//! (such as isolated tests), workspaces live under `<dir>/workspaces/`.
+use anyhow::{Context, Result, bail};
+use std::{
+    os::unix::fs::PermissionsExt,
+    path::{Path, PathBuf},
+};
+
+const WORKSPACES_DIR_NAME: &str = "workspaces";
+const PROBE_DIR_NAME: &str = "_probe";
+const SESSIONS_DIR_NAME: &str = "sessions";
+const SCHEDULES_DIR_NAME: &str = "schedules";
+
+/// Resolve the managed workspaces root for a server `state_dir`.
+pub fn root_for_state_dir(state_dir: &Path) -> Result<PathBuf> {
+    let canonical = state_dir
+        .canonicalize()
+        .with_context(|| format!("无法定位状态目录：{}", state_dir.display()))?;
+    let root = if canonical.file_name().is_some_and(|name| name == "data")
+        && let Some(parent) = canonical.parent()
+    {
+        parent.join(WORKSPACES_DIR_NAME)
+    } else {
+        canonical.join(WORKSPACES_DIR_NAME)
+    };
+    ensure_private_dir(&root)?;
+    Ok(root)
+}
+
+/// Ensure a clean, empty probe directory used for pre-session CLI discovery on project-less drafts.
+pub fn probe_dir(state_dir: &Path) -> Result<PathBuf> {
+    let root = root_for_state_dir(state_dir)?;
+    let probe = root.join(PROBE_DIR_NAME);
+    ensure_private_dir(&probe)?;
+    Ok(probe)
+}
+
+/// Ensure an isolated workspace directory for one project-less general conversation.
+pub fn session_dir(state_dir: &Path, session_id: &str) -> Result<PathBuf> {
+    validate_component(session_id, "会话 ID")?;
+    let root = root_for_state_dir(state_dir)?;
+    let sessions = root.join(SESSIONS_DIR_NAME);
+    ensure_private_dir(&sessions)?;
+    let dir = sessions.join(session_id);
+    ensure_private_dir(&dir)?;
+    Ok(dir)
+}
+
+/// Ensure an isolated workspace directory for one project-less scheduled task.
+pub fn schedule_dir(state_dir: &Path, task_id: &str) -> Result<PathBuf> {
+    validate_component(task_id, "定时任务 ID")?;
+    let root = root_for_state_dir(state_dir)?;
+    let schedules = root.join(SCHEDULES_DIR_NAME);
+    ensure_private_dir(&schedules)?;
+    let dir = schedules.join(task_id);
+    ensure_private_dir(&dir)?;
+    Ok(dir)
+}
+
+fn validate_component(value: &str, label: &str) -> Result<()> {
+    if value.is_empty()
+        || value.len() > 128
+        || !value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        bail!("{label}包含无效路径字符");
+    }
+    Ok(())
+}
+
+fn ensure_private_dir(path: &Path) -> Result<()> {
+    if let Ok(meta) = std::fs::symlink_metadata(path) {
+        if meta.file_type().is_symlink() {
+            bail!("托管工作区路径不能是符号链接：{}", path.display());
+        }
+        if !meta.is_dir() {
+            bail!("托管工作区路径被非目录文件占用：{}", path.display());
+        }
+    } else {
+        std::fs::create_dir_all(path)
+            .with_context(|| format!("无法创建托管工作区目录：{}", path.display()))?;
+    }
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))
+        .with_context(|| format!("无法设置托管工作区目录权限：{}", path.display()))?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn standard_data_state_dir_places_workspaces_as_sibling() {
+        let tmp = tempfile::tempdir().unwrap();
+        let data_dir = tmp.path().join("data");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        let ws = root_for_state_dir(&data_dir).unwrap();
+        assert_eq!(ws, tmp.path().canonicalize().unwrap().join("workspaces"));
+        let sess = session_dir(&data_dir, "sess-1").unwrap();
+        assert_eq!(sess, ws.join("sessions/sess-1"));
+        let sched = schedule_dir(&data_dir, "task-1").unwrap();
+        assert_eq!(sched, ws.join("schedules/task-1"));
+        let probe = probe_dir(&data_dir).unwrap();
+        assert_eq!(probe, ws.join("_probe"));
+    }
+
+    #[test]
+    fn custom_state_dir_keeps_workspaces_contained_and_rejects_traversal() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = root_for_state_dir(tmp.path()).unwrap();
+        assert_eq!(ws, tmp.path().canonicalize().unwrap().join("workspaces"));
+        assert!(session_dir(tmp.path(), "../escape").is_err());
+        assert!(schedule_dir(tmp.path(), "a/b").is_err());
+        assert!(session_dir(tmp.path(), "").is_err());
+    }
+
+    #[test]
+    fn symlink_workspace_directory_is_rejected() {
+        let tmp = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        std::os::unix::fs::symlink(outside.path(), tmp.path().join("workspaces")).unwrap();
+        assert!(root_for_state_dir(tmp.path()).is_err());
+    }
+}

@@ -396,6 +396,17 @@ impl Redactor {
                     *text = self.text(text);
                 }
             }
+            EventKind::ScheduledTrigger { task_name, .. } => {
+                *task_name = self.text(task_name);
+            }
+            EventKind::ScheduleAction {
+                task_name,
+                schedule_summary,
+                ..
+            } => {
+                *task_name = self.text(task_name);
+                *schedule_summary = self.text(schedule_summary);
+            }
             EventKind::Progress { .. }
             | EventKind::Usage { .. }
             | EventKind::ApprovalResolved { .. } => {}

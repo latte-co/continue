@@ -46,6 +46,7 @@ fn exported_typescript_protocol_matches_checked_in_ui_contract_without_leaking_l
         lifecycle::Request::ServerStatus,
         lifecycle::Request::PrepareUpgrade {
             server_id: "srv".into(),
+            preserve_scheduled: false,
         },
         lifecycle::Request::ClaimResources {
             owner_id: "owner".into(),
@@ -243,6 +244,7 @@ fn timeout_policy_profiles_enforce_non_inversion_invariants_and_hello_wire_compa
     let legacy_hello = Request::Hello {
         version: VERSION,
         timeout_profile: None,
+        timezone: None,
     };
     let legacy_wire = serde_json::to_string(&legacy_hello).unwrap();
     assert_eq!(legacy_wire, r#"{"method":"hello","version":1}"#);
@@ -250,13 +252,15 @@ fn timeout_policy_profiles_enforce_non_inversion_invariants_and_hello_wire_compa
         serde_json::from_str::<Request>(&legacy_wire).unwrap(),
         Request::Hello {
             version: 1,
-            timeout_profile: None
+            timeout_profile: None,
+            timezone: None,
         }
     ));
 
     let profiled_hello = Request::Hello {
         version: VERSION,
         timeout_profile: Some(TimeoutProfile::SlowDisk),
+        timezone: None,
     };
     let profiled_wire = serde_json::to_string(&profiled_hello).unwrap();
     assert!(profiled_wire.contains("\"timeout_profile\":\"slow_disk\""));

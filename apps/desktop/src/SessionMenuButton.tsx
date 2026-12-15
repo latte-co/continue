@@ -4,7 +4,15 @@ import { SessionActions } from "./SessionActions";
 import type { Workbench } from "./useWorkbench";
 import { IconButton } from "./ui";
 
-export function SessionMenuButton({ state }: { state: Workbench }) {
+import type { HostedSession } from "./sessionNavigation";
+
+export function SessionMenuButton({
+  state,
+  onCreateSchedule,
+}: {
+  state: Workbench;
+  onCreateSchedule?: (session: HostedSession) => void;
+}) {
   const trigger = useRef<HTMLButtonElement>(null);
   const scope = JSON.stringify([state.hostId, state.session?.id]);
   const [anchor, setAnchor] = useState<{
@@ -51,6 +59,7 @@ export function SessionMenuButton({ state }: { state: Workbench }) {
           align="end"
           trigger={trigger.current}
           close={() => setAnchor(null)}
+          onCreateSchedule={onCreateSchedule}
         />
       )}
     </>

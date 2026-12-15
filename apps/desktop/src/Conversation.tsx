@@ -58,6 +58,7 @@ import type {
   AgentInfo,
   Effort,
   Event,
+  ScheduledTask,
   Session,
   Subagent,
   TurnChanges,
@@ -92,7 +93,9 @@ import { useAgentPreferences } from "./useAgentPreferences";
 import { PermissionPicker } from "./PermissionPicker";
 import { UsageIndicator } from "./UsageIndicator";
 import { ModelPicker, type ModelPickerHandle } from "./ModelPicker";
+import { TaskHostPicker } from "./TaskHostPicker";
 import { TaskProjectPicker } from "./TaskProjectPicker";
+import { ScheduleActionCard } from "./ScheduleActionCard";
 import { TurnTranscript, turnTranscript } from "./TurnTranscript";
 import {
   TURN_PAGE_SIZE,
@@ -171,8 +174,23 @@ interface Props {
   project?: HostedProject;
   projects: HostedProject[];
   hosts: Host[];
+  hostConnectionStatus?: (id: string) => "connected" | "failed" | "connecting";
+  supportsManagedWorkspaces?: boolean;
+  supportsScheduledTasks?: boolean;
   selectTaskProject: (project: HostedProject) => void;
+  selectTaskHost?: (hostId: string) => void;
+  clearTaskProject?: () => void;
   openProject: () => void;
+  scheduledTasksById?: ReadonlyMap<string, ScheduledTask>;
+  onOpenScheduleDialog?: (defaults?: {
+    prompt?: string;
+    model?: string;
+    effort?: Effort;
+    permissionMode?: string;
+  }) => void;
+  onInspectSchedule?: (taskId: string) => void;
+  onRunScheduleNow?: (taskId: string) => Promise<void>;
+  onToggleScheduleEnabled?: (taskId: string, enabled: boolean) => Promise<void>;
   send: (
     text: string,
     model: string | null,
@@ -349,8 +367,18 @@ export function Conversation({
   project,
   projects,
   hosts,
+  hostConnectionStatus,
+  supportsManagedWorkspaces = false,
+  supportsScheduledTasks = false,
   selectTaskProject,
+  selectTaskHost,
+  clearTaskProject,
   openProject,
+  scheduledTasksById,
+  onOpenScheduleDialog,
+  onInspectSchedule,
+  onRunScheduleNow,
+  onToggleScheduleEnabled,
   send,
   cancel,
   approve,
@@ -1346,29 +1374,39 @@ export function Conversation({
               <p>
                 {projectName
                   ? `在 ${projectName} 中与 ${agentName} 一起工作。`
-                  : `选择本地或远程项目，与 ${agentName} 一起工作。`}
+                  : supportsManagedWorkspaces
+                    ? `直接输入即可与 ${agentName} 一起工作，或按需选择项目。`
+                    : `选择本地或远程项目，与 ${agentName} 一起工作。`}
               </p>
               {!text.trim() && (
                 <div className="suggestions">
-                  {["梳理项目结构", "帮我实现一个功能", "检查最近的改动"].map(
-                    (s) => (
-                      <button
-                        key={s}
-                        disabled={!projectName || !!session?.archived}
-                        onClick={() => {
-                          setText(s);
-                          root.current
-                            ?.querySelector<HTMLElement>(
-                              '[aria-label="任务输入"]',
-                            )
-                            ?.focus();
-                        }}
-                      >
-                        {s}
-                        <ArrowUp size={14} />
-                      </button>
-                    ),
-                  )}
+                  {(projectName
+                    ? ["梳理项目结构", "帮我实现一个功能", "检查最近的改动"]
+                    : [
+                        "帮我调研一个技术问题",
+                        "写一段自动化脚本",
+                        "整理今天的待办计划",
+                      ]
+                  ).map((s) => (
+                    <button
+                      key={s}
+                      disabled={
+                        (!projectName && !supportsManagedWorkspaces) ||
+                        !!session?.archived
+                      }
+                      onClick={() => {
+                        setText(s);
+                        root.current
+                          ?.querySelector<HTMLElement>(
+                            '[aria-label="任务输入"]',
+                          )
+                          ?.focus();
+                      }}
+                    >
+                      {s}
+                      <ArrowUp size={14} />
+                    </button>
+                  ))}
                 </div>
               )}
             </div>
@@ -1418,6 +1456,19 @@ export function Conversation({
                           connected={connected}
                           active={!settingsOpen && !preparingHistory}
                           quoteSource="side"
+                          scheduledTrigger={item.scheduledTrigger}
+                          onInspectSchedule={onInspectSchedule}
+                          onScheduleMessage={
+                            supportsScheduledTasks && onOpenScheduleDialog
+                              ? (promptText) =>
+                                  onOpenScheduleDialog({
+                                    prompt: promptText,
+                                    model: model || undefined,
+                                    effort: effort || undefined,
+                                    permissionMode: permissionMode || undefined,
+                                  })
+                              : undefined
+                          }
                         />
                       ) : item.type === "assistant" ? (
                         <AnnotatedMessage
@@ -1471,6 +1522,17 @@ export function Conversation({
                       ) : (
                         (() => {
                           const v = item.value;
+                          if (v.kind === "schedule_action")
+                            return (
+                              <ScheduleActionCard
+                                key={item.key}
+                                event={v}
+                                liveTask={scheduledTasksById?.get(v.task_id)}
+                                onInspect={onInspectSchedule}
+                                onRunNow={onRunScheduleNow}
+                                onToggleEnabled={onToggleScheduleEnabled}
+                              />
+                            );
                           if (v.kind === "turn_changes" && openTurnChanges)
                             return (
                               <TurnChangesCard
@@ -1797,14 +1859,28 @@ export function Conversation({
           )}
 
           {!session && (
-            <TaskProjectPicker
-              project={project}
-              projects={projects}
-              hosts={hosts}
-              disabled={sending}
-              onSelect={selectTaskProject}
-              onAddProject={openProject}
-            />
+            <div className="task-context-pickers">
+              {selectTaskHost && (
+                <TaskHostPicker
+                  hostId={hostId}
+                  hosts={hosts}
+                  disabled={sending}
+                  hostConnectionStatus={hostConnectionStatus}
+                  onSelect={selectTaskHost}
+                />
+              )}
+              <TaskProjectPicker
+                project={project}
+                projects={projects}
+                hosts={hosts}
+                hostId={selectTaskHost ? hostId : undefined}
+                allowProjectless={supportsManagedWorkspaces}
+                disabled={sending}
+                onSelect={selectTaskProject}
+                onClearProject={clearTaskProject}
+                onAddProject={openProject}
+              />
+            </div>
           )}
           {!session && draft.skillCreator && !projectName && (
             <div className="skill-creator-context">
@@ -2155,7 +2231,11 @@ export function Conversation({
           providerSelection={activeProviderSelection}
           connected={connected}
           hidden={settingsOpen}
-          disabled={!projectName || !!session?.archived || queueEditing}
+          disabled={
+            (!projectName && !session && !supportsManagedWorkspaces) ||
+            !!session?.archived ||
+            queueEditing
+          }
           sending={sending}
           concealSubmitted={concealSubmitted}
           value={text}
@@ -2163,6 +2243,17 @@ export function Conversation({
           onSubmit={submit}
           onOpenSubagents={openSubagents}
           onOpenSideChat={openSideChat}
+          onOpenScheduleDialog={
+            supportsScheduledTasks && onOpenScheduleDialog
+              ? (promptDraft) =>
+                  onOpenScheduleDialog({
+                    prompt: promptDraft,
+                    model: model || undefined,
+                    effort: effort || undefined,
+                    permissionMode: permissionMode || undefined,
+                  })
+              : undefined
+          }
           onOpenModelSettings={(target, isCurrent) =>
             modelPicker.current?.openMenu(target, isCurrent) ??
             (modelPicker.current ? null : "无法打开模型设置。")
@@ -2176,7 +2267,7 @@ export function Conversation({
                   : "暂时无法连接"
                 : session?.archived
                   ? "会话已归档，请通过右键菜单取消归档后继续"
-                  : projectName
+                  : projectName || session || supportsManagedWorkspaces
                     ? draft.skillCreator
                       ? "描述你想创建的技能…"
                       : "描述任务，@ 添加引用，/ 调用命令和技能…"
@@ -2195,7 +2286,10 @@ export function Conversation({
                 value={permissionMode}
                 onChange={preferences.choosePermissionMode}
                 disabled={
-                  !!active || sending || !projectName || !!session?.archived
+                  !!active ||
+                  sending ||
+                  (!projectName && !session && !supportsManagedWorkspaces) ||
+                  !!session?.archived
                 }
               />
               <UsageIndicator
@@ -2232,30 +2326,39 @@ export function Conversation({
                 onEffortChange={preferences.chooseEffort}
                 onEffortInvalid={preferences.clearUnsupportedEffort}
                 disabled={
-                  !!active || sending || !projectName || !!session?.archived
+                  !!active ||
+                  sending ||
+                  (!projectName && !session && !supportsManagedWorkspaces) ||
+                  !!session?.archived
                 }
               />
               <ComposerAction
                 active={!!active && !hasContent && !localNavigation}
                 label={
-                  localNavigation === "side"
-                    ? "打开任务分支"
-                    : localNavigation === "subagents"
-                      ? "打开子智能体"
-                      : localNavigation === "model"
-                        ? "选择模型"
-                        : localNavigation === "effort"
-                          ? "思考强度"
-                          : active && hasContent
-                            ? "加入队列"
-                            : undefined
+                  localNavigation === "schedule"
+                    ? "创建定时任务"
+                    : localNavigation === "side"
+                      ? "打开任务分支"
+                      : localNavigation === "subagents"
+                        ? "打开子智能体"
+                        : localNavigation === "model"
+                          ? "选择模型"
+                          : localNavigation === "effort"
+                            ? "思考强度"
+                            : active && hasContent
+                              ? "加入队列"
+                              : undefined
                 }
                 sending={sending}
                 disabled={
                   (queueEditing &&
                     (!active || hasContent || !!localNavigation)) ||
                   (localNavigation
-                    ? !!session?.archived || !projectName || sending
+                    ? !!session?.archived ||
+                      (!projectName &&
+                        !session &&
+                        !supportsManagedWorkspaces) ||
+                      sending
                     : active
                       ? !connected ||
                         sending ||
@@ -2265,7 +2368,9 @@ export function Conversation({
                         liveSessionState === "opening" ||
                         liveSessionState === "restoring" ||
                         !hasContent ||
-                        !projectName ||
+                        (!projectName &&
+                          !session &&
+                          !supportsManagedWorkspaces) ||
                         !connected ||
                         !available ||
                         sending)

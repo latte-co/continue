@@ -15,7 +15,7 @@ async fn create(client: &mut Client, root: &Path, agent: &str) -> String {
     let Response::Session { session } = ask(
         client,
         Request::CreateSession {
-            project_id: project.id,
+            project_id: Some(project.id),
             agent: agent.into(),
             provider_selection: None,
             provider_name: None,

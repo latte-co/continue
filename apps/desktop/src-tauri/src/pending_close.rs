@@ -1178,7 +1178,8 @@ for line in sys.stdin:
             client
                 .request(continue_protocol::Request::Hello {
                     version: 1,
-                    timeout_profile: None
+                    timeout_profile: None,
+                    timezone: None,
                 })
                 .await
                 .unwrap(),

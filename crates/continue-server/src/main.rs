@@ -5,6 +5,7 @@ mod agent_workdir;
 mod agents;
 mod attachments;
 mod cli_tools;
+mod cron;
 mod files;
 mod git_review;
 mod image_preview;
@@ -15,6 +16,8 @@ mod providers;
 mod questions;
 mod redaction;
 mod runtime;
+mod schedule_store;
+mod scheduler;
 mod skill_staging;
 mod skill_worker;
 mod skills;
@@ -26,6 +29,7 @@ mod task_changes;
 mod terminal;
 mod timeouts;
 mod upgrade;
+mod workspaces;
 use anyhow::{Context, Result, bail};
 use continue_protocol::{AgentInfo, MAX_FRAME, Request, Response, VERSION};
 use futures_util::StreamExt;
@@ -99,8 +103,10 @@ pub(crate) struct Service {
     file_admission: Arc<tokio::sync::RwLock<()>>,
     agents: Arc<tokio::sync::OnceCell<Vec<(String, AgentInfo)>>>,
     server_id: String,
+    pub(crate) state_dir: PathBuf,
     pub(crate) providers: Arc<Mutex<providers::ProviderStore>>,
     pub(crate) peer_hub: peer_sessions::PeerHub,
+    pub(crate) scheduler: scheduler::SchedulerHandle,
 }
 impl Service {
     async fn agents_list(&self) -> &[(String, AgentInfo)] {
@@ -505,7 +511,9 @@ async fn serve(dir: &Path) -> Result<()> {
         file_admission: Arc::new(tokio::sync::RwLock::new(())),
         agents,
         server_id: uuid::Uuid::new_v4().to_string(),
+        state_dir: dir.to_path_buf(),
         peer_hub: peer_sessions::PeerHub::default(),
+        scheduler: scheduler::SchedulerHandle::new(),
     };
     let (cli_listener, cli_socket) = cli_tools::provision_and_bind(dir)?;
     let bound_cli_socket = socket_identity(&cli_socket);
@@ -514,6 +522,7 @@ async fn serve(dir: &Path) -> Result<()> {
         service.peer_hub.activate_watchers();
     }
     let watcher_task = tokio::spawn(cli_tools::run_watcher_loop(service.clone()));
+    let scheduler_task = tokio::spawn(scheduler::run_scheduler_loop(service.clone()));
     snapshot_storage::begin_startup_gc_window();
     let listener = UnixListener::bind(&socket)?;
     std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o600))?;
@@ -629,6 +638,7 @@ async fn serve(dir: &Path) -> Result<()> {
         }
     }
     watcher_task.abort();
+    scheduler_task.abort();
     drain_service(&service, &active_connections, &active_connections_done).await?;
     if upgrade_shutdown {
         // Give already-connected local bridges (`connect-local`) a bounded window
@@ -799,6 +809,7 @@ struct ConnectionSubscriptions {
     host_subscribed: bool,
     sent_state_seq: u64,
     sent_runtime_seq: u64,
+    sent_schedules_seq: u64,
     focus: Option<FocusSub>,
 }
 
@@ -945,8 +956,9 @@ fn spawn_connection_push_task(
                     Err(poisoned) => poisoned.into_inner(),
                 };
                 let host_pending = guard.host_subscribed
-                    && service.state_hub.current_watermarks()
-                        != (guard.sent_state_seq, guard.sent_runtime_seq);
+                    && (service.state_hub.current_watermarks()
+                        != (guard.sent_state_seq, guard.sent_runtime_seq)
+                        || service.state_hub.schedules_seq() != guard.sent_schedules_seq);
                 let pred = guard
                     .focus
                     .as_ref()
@@ -977,6 +989,33 @@ fn spawn_connection_push_task(
 
             if *service.lifecycle.draining.read().await {
                 return;
+            }
+
+            let schedules_pending = {
+                let guard = match subs.lock() {
+                    Ok(g) => g,
+                    Err(poisoned) => poisoned.into_inner(),
+                };
+                if guard.host_subscribed {
+                    let current = service.state_hub.schedules_seq();
+                    (current != guard.sent_schedules_seq).then_some(current)
+                } else {
+                    None
+                }
+            };
+            if let Some(next_sched_seq) = schedules_pending {
+                let ev = continue_protocol::ServerEvent::SchedulesUpdated {
+                    server_id: service.server_id.clone(),
+                };
+                if send_pushed_event(&out_tx, &service.lifecycle, &ev)
+                    .await
+                    .is_err()
+                {
+                    return;
+                }
+                if let Ok(mut guard) = subs.lock() {
+                    guard.sent_schedules_seq = guard.sent_schedules_seq.max(next_sched_seq);
+                }
             }
 
             // Layer 1 (Host-wide): lightweight state/unread/metadata deltas ONLY.
@@ -1339,9 +1378,13 @@ async fn execute_decoded_request(
             Ok(Request::Hello {
                 version,
                 timeout_profile,
+                timezone,
             }) => {
                 if version == VERSION {
                     ready.store(true, std::sync::atomic::Ordering::SeqCst);
+                    if let Some(tz) = timezone.as_deref() {
+                        service.scheduler.record_client_timezone(tz);
+                    }
                     if let Ok(mut anchor) = hello_anchor_slot.lock() {
                         *anchor = Some((tokio::time::Instant::now(), std::time::SystemTime::now()));
                     }
@@ -1373,6 +1416,8 @@ async fn execute_decoded_request(
                         multiplexed_rpc: true,
                         long_poll: true,
                         event_stream: true,
+                        managed_workspaces: true,
+                        scheduled_tasks: true,
                     }
                 } else {
                     tracing::error!(
@@ -2217,6 +2262,15 @@ fn request_telemetry(request: &Request) -> (&'static str, Option<String>, Option
         Request::ModelsForProvider { .. } => ("models_for_provider", None, None),
         Request::AgentPermissions { .. } => ("agent_permissions", None, None),
         Request::AgentCommands { .. } => ("agent_commands", None, None),
+        Request::ListScheduledTasks { .. } => ("list_scheduled_tasks", None, None),
+        Request::GetScheduledTask { .. } => ("get_scheduled_task", None, None),
+        Request::CreateScheduledTask { .. } => ("create_scheduled_task", None, None),
+        Request::UpdateScheduledTask { .. } => ("update_scheduled_task", None, None),
+        Request::SetScheduledTaskEnabled { .. } => ("set_scheduled_task_enabled", None, None),
+        Request::DeleteScheduledTask { .. } => ("delete_scheduled_task", None, None),
+        Request::RunScheduledTaskNow { .. } => ("run_scheduled_task_now", None, None),
+        Request::ListScheduledRuns { .. } => ("list_scheduled_runs", None, None),
+        Request::PreviewSchedule { .. } => ("preview_schedule", None, None),
         Request::Subagents { session_id, .. } => ("subagents", Some(session_id.clone()), None),
         Request::SubagentTranscript { session_id, .. } => {
             ("subagent_transcript", Some(session_id.clone()), None)
@@ -2824,7 +2878,12 @@ async fn dispatch_admitted(
             provider,
         } => {
             let binary = s.agent_binary(&agent).await?;
-            let project = s.read_pool.read(move |d| d.project(&project_id)).await?;
+            let probe_path = match project_id {
+                Some(pid) => s.read_pool.read(move |d| d.project(&pid)).await?.path,
+                None => workspaces::probe_dir(&s.state_dir)?
+                    .to_string_lossy()
+                    .into_owned(),
+            };
             let _permit = s
                 .command_probes
                 .try_acquire()
@@ -2855,12 +2914,12 @@ async fn dispatch_admitted(
                 store.turn_config(&agent, None, effective_provider)?
             };
             let (commands, skill_paths) =
-                runtime::commands(&binary, &agent, &project.path, &config).await?;
+                runtime::commands(&binary, &agent, &probe_path, &config).await?;
             if let Some(paths) = skill_paths {
                 agents::cache_command_skill_paths(
                     &s.command_skill_paths,
                     &agent,
-                    &project.path,
+                    &probe_path,
                     &config.environment,
                     paths,
                 )
@@ -3273,6 +3332,7 @@ async fn dispatch_admitted(
         }
         Request::RemoveProject { project_id } => {
             db(&s.database, |d| d.remove_project(&project_id))?;
+            s.scheduler.notify();
             Response::Projects {
                 projects: db(&s.database, |d| d.projects())?,
             }
@@ -3698,14 +3758,21 @@ async fn dispatch_admitted(
             provider_name,
         } => {
             s.agent_binary(&agent).await?;
+            let state_dir = s.state_dir.clone();
             Response::Session {
-                session: runtime::db_async(&s.database, move |d| {
-                    d.create_session_with_provider(
-                        project_id,
+                session: runtime::db_async(&s.database, move |d| match project_id {
+                    Some(pid) if !pid.trim().is_empty() => d.create_session_with_provider(
+                        pid,
                         agent,
                         provider_selection,
                         provider_name,
-                    )
+                    ),
+                    _ => d.create_general_session(
+                        &state_dir,
+                        agent,
+                        provider_selection,
+                        provider_name,
+                    ),
                 })
                 .await?,
             }
@@ -5317,6 +5384,114 @@ async fn dispatch_admitted(
             let (text, truncated) = files::diff(Path::new(&p.path)).await?;
             Response::Content { text, truncated }
         }
+        Request::ListScheduledTasks {
+            project_id,
+            session_id,
+            include_disabled,
+        } => {
+            let tasks = s
+                .read_pool
+                .read(move |d| {
+                    d.list_scheduled_tasks(
+                        project_id.as_deref(),
+                        session_id.as_deref(),
+                        include_disabled,
+                    )
+                })
+                .await?;
+            Response::ScheduledTasks { tasks }
+        }
+        Request::GetScheduledTask {
+            task_id,
+            runs_limit,
+        } => {
+            let limit = usize::try_from(runs_limit.unwrap_or(50)).unwrap_or(50);
+            let (task, runs) = s
+                .read_pool
+                .read(move |d| {
+                    let task = d.get_scheduled_task(&task_id)?;
+                    let (runs, _) = d.list_scheduled_runs(&task_id, limit, None)?;
+                    Ok((task, runs))
+                })
+                .await?;
+            Response::ScheduledTaskDetail {
+                task: Box::new(task),
+                runs,
+            }
+        }
+        Request::CreateScheduledTask { input } => {
+            s.agent_binary(&input.agent).await?;
+            let state_dir = s.state_dir.clone();
+            let task = runtime::db_async(&s.database, move |d| {
+                d.create_scheduled_task(&state_dir, input, None)
+            })
+            .await?;
+            s.scheduler.notify();
+            Response::ScheduledTask {
+                task: Box::new(task),
+            }
+        }
+        Request::UpdateScheduledTask { task_id, input } => {
+            s.agent_binary(&input.agent).await?;
+            let state_dir = s.state_dir.clone();
+            let task = runtime::db_async(&s.database, move |d| {
+                d.update_scheduled_task(&state_dir, &task_id, input)
+            })
+            .await?;
+            s.scheduler.notify();
+            Response::ScheduledTask {
+                task: Box::new(task),
+            }
+        }
+        Request::SetScheduledTaskEnabled { task_id, enabled } => {
+            let task = runtime::db_async(&s.database, move |d| {
+                d.set_scheduled_task_enabled(&task_id, enabled)
+            })
+            .await?;
+            s.scheduler.notify();
+            Response::ScheduledTask {
+                task: Box::new(task),
+            }
+        }
+        Request::DeleteScheduledTask { task_id } => {
+            let task =
+                runtime::db_async(&s.database, move |d| d.delete_scheduled_task(&task_id)).await?;
+            s.scheduler.notify();
+            Response::ScheduledTask {
+                task: Box::new(task),
+            }
+        }
+        Request::RunScheduledTaskNow { task_id } => {
+            let claimed = runtime::db_async(&s.database, move |d| {
+                d.prepare_manual_run(&task_id, cron::now_secs())
+            })
+            .await?;
+            let run = tokio::spawn(scheduler::execute_claimed_trigger(s.clone(), claimed))
+                .await
+                .map_err(|e| anyhow::anyhow!("定时任务执行异常：{e}"))??;
+            Response::ScheduledRunStarted { run: Box::new(run) }
+        }
+        Request::ListScheduledRuns {
+            task_id,
+            limit,
+            before_id,
+        } => {
+            let limit = usize::try_from(limit.unwrap_or(50)).unwrap_or(50);
+            let (runs, has_more) = s
+                .read_pool
+                .read(move |d| d.list_scheduled_runs(&task_id, limit, before_id.as_deref()))
+                .await?;
+            Response::ScheduledRuns { runs, has_more }
+        }
+        Request::PreviewSchedule {
+            spec,
+            timezone,
+            count,
+        } => {
+            let count = usize::try_from(count.unwrap_or(3)).unwrap_or(3);
+            let preview = cron::preview_schedule(&spec, &timezone, cron::now_secs(), count);
+            Response::SchedulePreview { preview }
+        }
     };
     if let Some(resource) = closed_resource {
         let mut guard = claims
@@ -5405,8 +5580,10 @@ mod send_admission_tests {
                 },
             )])),
             server_id: "fixture".into(),
+            state_dir: dir.to_path_buf(),
             providers: Arc::new(Mutex::new(providers::ProviderStore::open(dir).unwrap())),
             peer_hub: peer_sessions::PeerHub::default(),
+            scheduler: scheduler::SchedulerHandle::new(),
         }
     }
 
@@ -5436,7 +5613,8 @@ mod send_admission_tests {
                     "{}\n",
                     serde_json::to_string(&Request::Hello {
                         version: VERSION,
-                        timeout_profile: None
+                        timeout_profile: None,
+                        timezone: None,
                     })
                     .unwrap()
                 )
@@ -6060,8 +6238,10 @@ mod skill_admission_tests {
                 },
             )])),
             server_id: "fixture".into(),
+            state_dir: dir.to_path_buf(),
             providers: Arc::new(Mutex::new(providers::ProviderStore::open(dir).unwrap())),
             peer_hub: peer_sessions::PeerHub::default(),
+            scheduler: scheduler::SchedulerHandle::new(),
         };
         let mut config = service
             .providers
@@ -6132,8 +6312,10 @@ mod skill_admission_tests {
                 },
             )])),
             server_id: "fixture".into(),
+            state_dir: dir.to_path_buf(),
             providers: Arc::new(Mutex::new(providers::ProviderStore::open(dir).unwrap())),
             peer_hub: peer_sessions::PeerHub::default(),
+            scheduler: scheduler::SchedulerHandle::new(),
         };
         let (started, start) = tokio::sync::oneshot::channel();
         let (release, wait) = tokio::sync::oneshot::channel();
@@ -6221,8 +6403,10 @@ mod skill_admission_tests {
             file_admission: Arc::new(tokio::sync::RwLock::new(())),
             agents,
             server_id: "fixture".into(),
+            state_dir: dir.to_path_buf(),
             providers: Arc::new(Mutex::new(providers::ProviderStore::open(dir).unwrap())),
             peer_hub: peer_sessions::PeerHub::default(),
+            scheduler: scheduler::SchedulerHandle::new(),
         }
     }
 
@@ -6266,6 +6450,7 @@ mod skill_admission_tests {
         let hello = serde_json::to_vec(&Request::Hello {
             version: VERSION,
             timeout_profile: None,
+            timezone: None,
         })
         .unwrap();
         client_a.write_all(&hello).await.unwrap();
@@ -6619,6 +6804,7 @@ mod skill_admission_tests {
         let mut hello = serde_json::to_vec(&Request::Hello {
             version: VERSION,
             timeout_profile: None,
+            timezone: None,
         })
         .unwrap();
         hello.push(b'\n');
@@ -6993,6 +7179,7 @@ mod skill_admission_tests {
             &service,
             upgrade::Request::PrepareUpgrade {
                 server_id: service.server_id.clone(),
+                preserve_scheduled: false,
             },
             &upgrade_claims,
         )
@@ -7296,6 +7483,7 @@ mod skill_admission_tests {
             &service,
             upgrade::Request::PrepareUpgrade {
                 server_id: service.server_id.clone(),
+                preserve_scheduled: false,
             },
             &upgrade_claims,
         )
@@ -7378,6 +7566,7 @@ mod skill_admission_tests {
             Ok(Request::Hello {
                 version: VERSION,
                 timeout_profile: Some(continue_protocol::TimeoutProfile::HighLatency),
+                timezone: None,
             }),
             None,
             Ok(None),
@@ -7406,6 +7595,7 @@ mod skill_admission_tests {
             Ok(Request::Hello {
                 version: VERSION,
                 timeout_profile: None,
+                timezone: None,
             }),
             None,
             Ok(None),
@@ -7428,6 +7618,7 @@ mod skill_admission_tests {
             Ok(Request::Hello {
                 version: VERSION,
                 timeout_profile: None,
+                timezone: None,
             }),
             None,
             Ok(None),

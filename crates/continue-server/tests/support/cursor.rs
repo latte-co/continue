@@ -21,7 +21,7 @@ async fn session(client: &mut Client, path: &Path) -> String {
     let response = ask(
         client,
         Request::CreateSession {
-            project_id: project.id,
+            project_id: Some(project.id),
             agent: "cursor".into(),
             provider_selection: None,
             provider_name: None,
@@ -109,6 +109,7 @@ async fn cursor_catalog_open_and_two_process_turns_preserve_native_identity() {
         Request::Hello {
             version: VERSION,
             timeout_profile: None,
+            timezone: None,
         },
     )
     .await
@@ -474,7 +475,7 @@ async fn cursor_models_and_unsupported_overrides_are_host_owned() {
         &mut client,
         Request::AgentCommands {
             agent: "cursor".into(),
-            project_id: project_id.clone(),
+            project_id: Some(project_id.clone()),
             provider: Some(TurnProvider::Cli),
             provider_selection: None,
         },
@@ -514,7 +515,7 @@ async fn cursor_models_and_unsupported_overrides_are_host_owned() {
             &mut client,
             Request::AgentCommands {
                 agent: "cursor".into(),
-                project_id,
+                project_id: Some(project_id),
                 provider: Some(TurnProvider::Snapshot(Box::new(
                     continue_protocol::ProviderSnapshot {
                         provider: continue_protocol::Provider {

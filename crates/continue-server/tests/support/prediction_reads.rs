@@ -20,7 +20,7 @@ async fn composer_prediction_reads_carry_source_when_history_window_has_no_user(
     let Response::Session { session } = ask(
         &mut client,
         Request::CreateSession {
-            project_id: project.id,
+            project_id: Some(project.id),
             agent: "codex".into(),
             provider_selection: None,
             provider_name: None,

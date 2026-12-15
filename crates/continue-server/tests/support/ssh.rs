@@ -47,7 +47,8 @@ async fn global_skills_over_real_ssh_are_isolated_reversible_and_reconnectable()
             &mut client,
             Request::Hello {
                 version: VERSION,
-                timeout_profile: None
+                timeout_profile: None,
+                timezone: None,
             }
         )
         .await,

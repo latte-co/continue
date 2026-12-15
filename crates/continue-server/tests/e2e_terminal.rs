@@ -468,7 +468,7 @@ async fn terminal_opens_in_active_agent_worktree_across_all_agents_and_falls_bac
         let Response::Session { session } = ask(
             client,
             Request::CreateSession {
-                project_id: project_id.into(),
+                project_id: Some(project_id.into()),
                 agent: agent.into(),
                 provider_selection: None,
                 provider_name: None,
@@ -907,7 +907,7 @@ async fn terminal_tracks_live_cwd_changes_resolves_workdir_and_supports_explicit
     let Response::Session { session } = ask(
         &mut client,
         Request::CreateSession {
-            project_id: project_id.clone(),
+            project_id: Some(project_id.clone()),
             agent: "claude".into(),
             provider_selection: None,
             provider_name: None,

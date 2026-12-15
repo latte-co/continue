@@ -1,0 +1,474 @@
+import type {
+  Effort,
+  ProviderSelection,
+  ScheduleMisfirePolicy,
+  ScheduleNotifyPolicy,
+  ScheduleOverlapPolicy,
+  ScheduleSessionMode,
+  ScheduleSpec,
+  ScheduledTask,
+  ScheduledTaskInput,
+} from "./protocol";
+import { detectBrowserTimezone } from "./useSchedules";
+
+export type ScheduleBuilderMode = "interval" | "recurring" | "once" | "cron";
+export type RecurringFrequency = "daily" | "weekly" | "monthly";
+export type IntervalUnit = "minutes" | "hours" | "days";
+
+export interface ScheduleFormState {
+  hostId: string;
+  name: string;
+  prompt: string;
+  mode: ScheduleBuilderMode;
+  intervalValue: number;
+  intervalUnit: IntervalUnit;
+  recurringFreq: RecurringFrequency;
+  recurringTime: string; // "HH:MM"
+  recurringWeekdays: number[]; // 0=Sun .. 6=Sat
+  recurringMonthDay: number; // 1..31
+  onceDateTime: string; // "YYYY-MM-DDTHH:MM"
+  cronExpression: string;
+  timezone: string;
+  projectId: string; // "" = unbound (no project)
+  agent: string;
+  model: string;
+  effort: Effort | "";
+  permissionMode: string;
+  providerSelection: ProviderSelection | null;
+  providerName: string;
+  sessionMode: ScheduleSessionMode;
+  targetSessionId: string;
+  overlapPolicy: ScheduleOverlapPolicy;
+  misfireKind: "skip" | "run_once";
+  misfireGraceMins: number;
+  timeoutMins: number;
+  maxConsecutiveFailures: number;
+  notifyPolicy: ScheduleNotifyPolicy;
+  enabled: boolean;
+}
+
+export interface ScheduleTemplate {
+  id: string;
+  label: string;
+  name: string;
+  prompt: string;
+  mode: ScheduleBuilderMode;
+  recurringFreq?: RecurringFrequency;
+  recurringTime?: string;
+  recurringWeekdays?: number[];
+  intervalValue?: number;
+  intervalUnit?: IntervalUnit;
+  sessionMode?: ScheduleSessionMode;
+}
+
+export const SCHEDULE_TEMPLATES: ScheduleTemplate[] = [
+  {
+    id: "daily-digest",
+    label: "每日信息摘要",
+    name: "每日要点整理",
+    prompt: "整理今天值得关注的关键进展与待办事项，用简洁条目输出。",
+    mode: "recurring",
+    recurringFreq: "daily",
+    recurringTime: "09:00",
+    sessionMode: "new_session",
+  },
+  {
+    id: "weekday-review",
+    label: "工作日代码巡检",
+    name: "工作日 PR 风险巡检",
+    prompt:
+      "检查最近 24 小时的代码变更和未合并 PR，汇总潜在风险、回归点与建议动作。",
+    mode: "recurring",
+    recurringFreq: "weekly",
+    recurringTime: "09:30",
+    recurringWeekdays: [1, 2, 3, 4, 5],
+    sessionMode: "dedicated_session",
+  },
+  {
+    id: "interval-check",
+    label: "定时状态巡检",
+    name: "定时状态巡检",
+    prompt: "检查当前任务/服务运行状态，如有异常给出定位线索与恢复建议。",
+    mode: "interval",
+    intervalValue: 30,
+    intervalUnit: "minutes",
+    sessionMode: "dedicated_session",
+  },
+  {
+    id: "once-followup",
+    label: "一次性提醒",
+    name: "一次性跟进任务",
+    prompt: "跟进并汇总此前约定的事项进展，给出下一步建议。",
+    mode: "once",
+    sessionMode: "new_session",
+  },
+];
+
+export const COMMON_TIMEZONES: { value: string; label: string }[] = [
+  { value: "Asia/Shanghai", label: "Asia/Shanghai (UTC+8)" },
+  { value: "Asia/Tokyo", label: "Asia/Tokyo (UTC+9)" },
+  { value: "Asia/Singapore", label: "Asia/Singapore (UTC+8)" },
+  { value: "America/Los_Angeles", label: "America/Los_Angeles (PT)" },
+  { value: "America/New_York", label: "America/New_York (ET)" },
+  { value: "Europe/London", label: "Europe/London (UK)" },
+  { value: "Europe/Berlin", label: "Europe/Berlin (CET)" },
+  { value: "UTC", label: "UTC" },
+];
+
+export function timezoneOptions(currentTz?: string) {
+  const browserTz = detectBrowserTimezone();
+  const seen = new Set<string>();
+  const result: { value: string; label: string }[] = [];
+  const push = (value: string, label?: string) => {
+    if (!value || seen.has(value)) return;
+    seen.add(value);
+    result.push({ value, label: label ?? value });
+  };
+  if (currentTz) {
+    const match = COMMON_TIMEZONES.find((t) => t.value === currentTz);
+    push(currentTz, match?.label ?? currentTz);
+  }
+  const browserMatch = COMMON_TIMEZONES.find((t) => t.value === browserTz);
+  push(browserTz, browserMatch?.label ?? `${browserTz} (本机)`);
+  for (const tz of COMMON_TIMEZONES) push(tz.value, tz.label);
+  return result;
+}
+
+export function pad2(n: number): string {
+  return String(Math.floor(Math.max(0, n))).padStart(2, "0");
+}
+
+export function formatDateTimeLocalInput(date: Date): string {
+  return `${date.getFullYear()}-${pad2(date.getMonth() + 1)}-${pad2(date.getDate())}T${pad2(date.getHours())}:${pad2(date.getMinutes())}`;
+}
+
+export function defaultOnceDateTime(offsetMins = 60): string {
+  const d = new Date(Date.now() + offsetMins * 60_000);
+  d.setSeconds(0, 0);
+  return formatDateTimeLocalInput(d);
+}
+
+/**
+ * Attempt to parse a simple 5-field Cron expression back into visual `recurring` fields.
+ * Returns null for complex expressions (lists of hours, steps, ranges across months, etc.).
+ */
+export function parseSimpleCron(expr: string): {
+  freq: RecurringFrequency;
+  time: string;
+  weekdays: number[];
+  monthDay: number;
+} | null {
+  const parts = expr.trim().split(/\s+/);
+  if (parts.length !== 5) return null;
+  const [minStr, hourStr, domStr, monStr, dowStr] = parts;
+  if (!/^\d+$/.test(minStr) || !/^\d+$/.test(hourStr) || monStr !== "*") {
+    return null;
+  }
+  const min = Number(minStr);
+  const hour = Number(hourStr);
+  if (min < 0 || min > 59 || hour < 0 || hour > 23) return null;
+  const time = `${pad2(hour)}:${pad2(min)}`;
+
+  if (domStr === "*" && dowStr === "*") {
+    return { freq: "daily", time, weekdays: [1, 2, 3, 4, 5], monthDay: 1 };
+  }
+  if (domStr === "*" && dowStr !== "*") {
+    const days = new Set<number>();
+    for (const seg of dowStr.split(",")) {
+      const range = /^(\d)-(\d)$/.exec(seg);
+      if (range) {
+        const a = Number(range[1]);
+        const b = Number(range[2]);
+        if (a > b || a < 0 || b > 7) return null;
+        for (let d = a; d <= b; d++) days.add(d === 7 ? 0 : d);
+      } else if (/^\d$/.test(seg)) {
+        const d = Number(seg);
+        if (d < 0 || d > 7) return null;
+        days.add(d === 7 ? 0 : d);
+      } else {
+        return null;
+      }
+    }
+    if (days.size === 0) return null;
+    return {
+      freq: "weekly",
+      time,
+      weekdays: [...days].sort((a, b) => a - b),
+      monthDay: 1,
+    };
+  }
+  if (/^\d+$/.test(domStr) && dowStr === "*") {
+    const dom = Number(domStr);
+    if (dom < 1 || dom > 31) return null;
+    return {
+      freq: "monthly",
+      time,
+      weekdays: [1, 2, 3, 4, 5],
+      monthDay: dom,
+    };
+  }
+  return null;
+}
+
+export function buildCronFromRecurring(
+  freq: RecurringFrequency,
+  time: string,
+  weekdays: number[],
+  monthDay: number,
+): string {
+  const [hRaw, mRaw] = time.split(":");
+  const h = Math.min(23, Math.max(0, Number(hRaw) || 0));
+  const m = Math.min(59, Math.max(0, Number(mRaw) || 0));
+  if (freq === "daily") {
+    return `${m} ${h} * * *`;
+  }
+  if (freq === "monthly") {
+    const dom = Math.min(31, Math.max(1, Math.round(monthDay) || 1));
+    return `${m} ${h} ${dom} * *`;
+  }
+  const unique = [...new Set(weekdays)]
+    .filter((d) => d >= 0 && d <= 6)
+    .sort((a, b) => a - b);
+  if (unique.length === 0 || unique.length === 7) {
+    return `${m} ${h} * * *`;
+  }
+  if (unique.join(",") === "1,2,3,4,5") {
+    return `${m} ${h} * * 1-5`;
+  }
+  return `${m} ${h} * * ${unique.join(",")}`;
+}
+
+export function buildSpecFromForm(
+  state: ScheduleFormState,
+): ScheduleSpec | null {
+  if (state.mode === "interval") {
+    const mult =
+      state.intervalUnit === "days"
+        ? 86400
+        : state.intervalUnit === "hours"
+          ? 3600
+          : 60;
+    const secs = Math.round((Number(state.intervalValue) || 0) * mult);
+    if (secs < 60) return null;
+    return { kind: "interval", every_secs: secs };
+  }
+  if (state.mode === "recurring") {
+    return {
+      kind: "cron",
+      expression: buildCronFromRecurring(
+        state.recurringFreq,
+        state.recurringTime,
+        state.recurringWeekdays,
+        state.recurringMonthDay,
+      ),
+    };
+  }
+  if (state.mode === "once") {
+    if (!state.onceDateTime) return null;
+    const ms = new Date(state.onceDateTime).getTime();
+    if (!Number.isFinite(ms)) return null;
+    return { kind: "once", run_at: Math.floor(ms / 1000) };
+  }
+  const expr = state.cronExpression.trim();
+  if (!expr) return null;
+  return { kind: "cron", expression: expr };
+}
+
+export function buildTaskInputFromForm(
+  state: ScheduleFormState,
+): ScheduledTaskInput {
+  const spec = buildSpecFromForm(state);
+  if (!spec) {
+    throw new Error("请填写有效的触发时间或周期");
+  }
+  const misfire: ScheduleMisfirePolicy =
+    state.misfireKind === "run_once"
+      ? {
+          kind: "run_once",
+          grace_secs: Math.max(60, Math.round(state.misfireGraceMins * 60)),
+        }
+      : { kind: "skip" };
+  return {
+    name: state.name.trim(),
+    prompt: state.prompt.trim(),
+    spec,
+    timezone: state.timezone.trim() || detectBrowserTimezone(),
+    ...(state.projectId ? { project_id: state.projectId } : {}),
+    agent: state.agent || "claude",
+    ...(state.model.trim() ? { model: state.model.trim() } : {}),
+    ...(state.effort ? { effort: state.effort } : {}),
+    ...(state.permissionMode ? { permission_mode: state.permissionMode } : {}),
+    ...(state.providerSelection
+      ? { provider_selection: state.providerSelection }
+      : {}),
+    ...(state.providerName ? { provider_name: state.providerName } : {}),
+    session_mode: state.sessionMode,
+    ...(state.sessionMode === "target_session" && state.targetSessionId
+      ? { target_session_id: state.targetSessionId }
+      : {}),
+    overlap_policy: state.overlapPolicy,
+    misfire_policy: misfire,
+    timeout_secs: Math.max(
+      60,
+      Math.min(14400, Math.round(state.timeoutMins * 60)),
+    ),
+    max_consecutive_failures: Math.max(
+      1,
+      Math.min(50, Math.round(state.maxConsecutiveFailures)),
+    ),
+    notify_policy: state.notifyPolicy,
+    enabled: state.enabled,
+  };
+}
+
+export function createInitialFormState(defaults?: {
+  hostId?: string;
+  projectId?: string;
+  agent?: string;
+  model?: string;
+  effort?: Effort | "";
+  permissionMode?: string;
+  prompt?: string;
+  name?: string;
+  sessionMode?: ScheduleSessionMode;
+  targetSessionId?: string;
+}): ScheduleFormState {
+  return {
+    hostId: defaults?.hostId || "local",
+    name: defaults?.name ?? "",
+    prompt: defaults?.prompt ?? "",
+    mode: "recurring",
+    intervalValue: 30,
+    intervalUnit: "minutes",
+    recurringFreq: "weekly",
+    recurringTime: "09:00",
+    recurringWeekdays: [1, 2, 3, 4, 5],
+    recurringMonthDay: 1,
+    onceDateTime: defaultOnceDateTime(60),
+    cronExpression: "0 9 * * 1-5",
+    timezone: detectBrowserTimezone(),
+    projectId: defaults?.projectId ?? "",
+    agent: defaults?.agent || "claude",
+    model: defaults?.model ?? "",
+    effort: defaults?.effort ?? "",
+    permissionMode: defaults?.permissionMode ?? "",
+    providerSelection: null,
+    providerName: "",
+    sessionMode: defaults?.sessionMode ?? "new_session",
+    targetSessionId: defaults?.targetSessionId ?? "",
+    overlapPolicy: "skip",
+    misfireKind: "skip",
+    misfireGraceMins: 60,
+    timeoutMins: 30,
+    maxConsecutiveFailures: 5,
+    notifyPolicy: "errors_and_waiting",
+    enabled: true,
+  };
+}
+
+export function formStateFromTask(
+  hostId: string,
+  task: ScheduledTask,
+): ScheduleFormState {
+  const base = createInitialFormState({
+    hostId,
+    projectId: task.project_id ?? "",
+    agent: task.agent,
+    model: task.model ?? "",
+    effort: task.effort ?? "",
+    permissionMode: task.permission_mode ?? "",
+    prompt: task.prompt,
+    name: task.name,
+    sessionMode: task.session_mode,
+    targetSessionId: task.target_session_id ?? "",
+  });
+  base.timezone = task.timezone || detectBrowserTimezone();
+  base.providerSelection = task.provider_selection ?? null;
+  base.providerName = task.provider_name ?? "";
+  base.overlapPolicy = task.overlap_policy;
+  if (task.misfire_policy.kind === "run_once") {
+    base.misfireKind = "run_once";
+    base.misfireGraceMins = Math.max(
+      1,
+      Math.round((task.misfire_policy.grace_secs ?? 3600) / 60),
+    );
+  } else {
+    base.misfireKind = "skip";
+  }
+  base.timeoutMins = Math.max(1, Math.round((task.timeout_secs || 1800) / 60));
+  base.maxConsecutiveFailures = task.max_consecutive_failures || 5;
+  base.notifyPolicy = task.notify_policy;
+  base.enabled = task.status === "enabled";
+
+  if (task.spec.kind === "interval") {
+    base.mode = "interval";
+    const s = task.spec.every_secs;
+    if (s % 86400 === 0) {
+      base.intervalUnit = "days";
+      base.intervalValue = s / 86400;
+    } else if (s % 3600 === 0) {
+      base.intervalUnit = "hours";
+      base.intervalValue = s / 3600;
+    } else {
+      base.intervalUnit = "minutes";
+      base.intervalValue = Math.max(1, Math.round(s / 60));
+    }
+  } else if (task.spec.kind === "once") {
+    base.mode = "once";
+    base.onceDateTime = formatDateTimeLocalInput(
+      new Date(task.spec.run_at * 1000),
+    );
+  } else {
+    const simple = parseSimpleCron(task.spec.expression);
+    if (simple) {
+      base.mode = "recurring";
+      base.recurringFreq = simple.freq;
+      base.recurringTime = simple.time;
+      base.recurringWeekdays = simple.weekdays;
+      base.recurringMonthDay = simple.monthDay;
+      base.cronExpression = task.spec.expression;
+    } else {
+      base.mode = "cron";
+      base.cronExpression = task.spec.expression;
+    }
+  }
+  return base;
+}
+
+export function scheduleStatusLabel(status: ScheduledTask["status"]): string {
+  switch (status) {
+    case "enabled":
+      return "已启用";
+    case "paused":
+      return "已暂停";
+    case "auto_paused":
+      return "异常自动暂停";
+    case "completed":
+      return "已完成";
+  }
+}
+
+export function runStatusLabel(
+  status: ScheduledTask["last_run_status"],
+): string {
+  switch (status) {
+    case "running":
+      return "执行中";
+    case "waiting":
+      return "等待审批";
+    case "completed":
+      return "成功";
+    case "failed":
+      return "失败";
+    case "stopped":
+      return "已停止";
+    case "timed_out":
+      return "超时";
+    case "skipped":
+      return "已跳过";
+    case "unknown":
+      return "结果待确认";
+    default:
+      return "未运行";
+  }
+}

@@ -900,7 +900,7 @@ async fn custom_agent_environment_reaches_all_adapters_and_reconfigures_without_
         let Response::Session { session } = ask(
             &mut observer,
             Request::CreateSession {
-                project_id: project.id,
+                project_id: Some(project.id),
                 agent: agent.into(),
                 provider_selection: None,
                 provider_name: None,
@@ -1171,7 +1171,7 @@ async fn custom_agent_environment_resolves_agent_commands_and_skill_info_for_col
             &target,
             Request::AgentCommands {
                 agent: agent.into(),
-                project_id: project.id.clone(),
+                project_id: Some(project.id.clone()),
                 provider: None,
                 provider_selection: None,
             },
@@ -1197,7 +1197,7 @@ async fn custom_agent_environment_resolves_agent_commands_and_skill_info_for_col
         let Response::Session { session } = ask(
             &mut observer,
             Request::CreateSession {
-                project_id: project.id.clone(),
+                project_id: Some(project.id.clone()),
                 agent: agent.into(),
                 provider_selection: None,
                 provider_name: None,
@@ -1313,7 +1313,7 @@ async fn custom_agent_environment_resolves_agent_commands_and_skill_info_for_col
                     &target,
                     Request::AgentCommands {
                         agent: "codex".into(),
-                        project_id: project.id.clone(),
+                        project_id: Some(project.id.clone()),
                         provider: None,
                         provider_selection: None,
                     },
@@ -1380,7 +1380,7 @@ async fn custom_agent_environment_resolves_agent_commands_and_skill_info_for_col
                 } = ask(
                     &mut observer,
                     Request::CreateSession {
-                        project_id: project.id.clone(),
+                        project_id: Some(project.id.clone()),
                         agent: "codex".into(),
                         provider_selection: None,
                         provider_name: None,
@@ -1394,7 +1394,7 @@ async fn custom_agent_environment_resolves_agent_commands_and_skill_info_for_col
                     &target,
                     Request::AgentCommands {
                         agent: "codex".into(),
-                        project_id: project.id.clone(),
+                        project_id: Some(project.id.clone()),
                         provider: None,
                         provider_selection: None,
                     },
@@ -1474,7 +1474,7 @@ async fn custom_agent_environment_resolves_agent_commands_and_skill_info_for_col
                     &target,
                     Request::AgentCommands {
                         agent: "codex".into(),
-                        project_id: project.id.clone(),
+                        project_id: Some(project.id.clone()),
                         provider: None,
                         provider_selection: None,
                     },
@@ -1625,7 +1625,7 @@ async fn custom_agent_environment_resolves_agent_commands_and_skill_info_for_col
                 } = ask(
                     &mut observer,
                     Request::CreateSession {
-                        project_id: project.id.clone(),
+                        project_id: Some(project.id.clone()),
                         agent: agent.into(),
                         provider_selection: None,
                         provider_name: None,
@@ -1665,7 +1665,7 @@ async fn custom_agent_environment_resolves_agent_commands_and_skill_info_for_col
                     &target,
                     Request::AgentCommands {
                         agent: agent.into(),
-                        project_id: project.id.clone(),
+                        project_id: Some(project.id.clone()),
                         provider: None,
                         provider_selection: None,
                     },
@@ -1767,7 +1767,7 @@ async fn custom_agent_environment_resolves_agent_commands_and_skill_info_for_col
                         &target,
                         Request::AgentCommands {
                             agent: "codex".into(),
-                            project_id: project.id.clone(),
+                            project_id: Some(project.id.clone()),
                             provider: None,
                             provider_selection: None,
                         },
@@ -1818,7 +1818,7 @@ async fn custom_agent_environment_resolves_agent_commands_and_skill_info_for_col
                         &target,
                         Request::AgentCommands {
                             agent: "codex".into(),
-                            project_id: project.id.clone(),
+                            project_id: Some(project.id.clone()),
                             provider: None,
                             provider_selection: None,
                         },

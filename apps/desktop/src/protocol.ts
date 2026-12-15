@@ -102,6 +102,19 @@ export type Session = {
    * Elapsed inactivity duration in milliseconds computed on the host clock; live server projection.
    */
   idle_ms?: number;
+  /**
+   * Owning workspace classification (`project` for normal user projects, `general` for
+   * project-less conversations, `schedule` for project-less scheduled tasks).
+   */
+  workspace_kind?: WorkspaceKind;
+  /**
+   * Owning scheduled task ID when this conversation was created by or dedicated to a schedule.
+   */
+  scheduled_task_id?: string;
+  /**
+   * Scheduled run ID when this conversation was spawned for a specific schedule execution.
+   */
+  scheduled_run_id?: string;
 };
 export type RecentCursor = { updated_at: number; id: string };
 export type RecentSession = { session: Session; updated_at: number };
@@ -333,6 +346,14 @@ export type EventKind =
   | { kind: "progress"; phase: ExecutionPhase }
   | { kind: "usage"; context: ContextUsage | null; totals: TurnUsage | null }
   | { kind: "user"; text: string; request_id: string }
+  | {
+      kind: "scheduled_trigger";
+      request_id: string;
+      task_id: string;
+      task_name: string;
+      run_id: string;
+      trigger: ScheduledRunTrigger;
+    }
   | { kind: "queued_message_sent"; text: string; request_id: string }
   | { kind: "text"; text: string }
   | { kind: "tool"; id: string; name: string; input: JsonValue }
@@ -357,7 +378,22 @@ export type EventKind =
     }
   | { kind: "approval_resolved"; request_id: string; allow: boolean }
   | { kind: "state"; status: Status; message: string | null }
-  | { kind: "notice"; text: string };
+  | { kind: "notice"; text: string }
+  | {
+      kind: "schedule_action";
+      action: ScheduleActionKind;
+      task_id: string;
+      task_name: string;
+      schedule_summary: string;
+      timezone: string;
+      next_run_at?: number;
+      session_mode: ScheduleSessionMode;
+      project_id?: string;
+      project_name?: string;
+      agent?: string;
+      permission_mode?: string;
+      status: ScheduledTaskStatus;
+    };
 export type QuestionOption = { label: string; description: string };
 export type UserQuestion = {
   id: string;
@@ -607,8 +643,147 @@ export type TurnProvider =
       };
     }
   | { kind: "cached"; snapshot: { digest: string } };
+export type WorkspaceKind = "project" | "general" | "schedule";
+export type ScheduleSpec =
+  | { kind: "once"; run_at: number }
+  | { kind: "interval"; every_secs: number }
+  | { kind: "cron"; expression: string };
+export type ScheduleSessionMode =
+  "new_session" | "dedicated_session" | "target_session";
+export type ScheduleOverlapPolicy = "skip" | "queue" | "allow";
+export type ScheduleMisfirePolicy =
+  { kind: "skip" } | { kind: "run_once"; grace_secs?: number };
+export type ScheduleNotifyPolicy = "errors_and_waiting" | "always" | "silent";
+export type ScheduledTaskStatus =
+  "enabled" | "paused" | "completed" | "auto_paused";
+export type ScheduledRunStatus =
+  | "running"
+  | "waiting"
+  | "completed"
+  | "failed"
+  | "stopped"
+  | "timed_out"
+  | "skipped"
+  | "unknown";
+export type ScheduledRunTrigger = "scheduled" | "manual" | "misfire_catchup";
+export type ScheduleActionKind =
+  "created" | "updated" | "paused" | "resumed" | "deleted" | "triggered";
+export type ScheduledTaskInput = {
+  /**
+   * Optional user-registered project ID. `None` runs inside a host-managed isolated workspace.
+   */
+  project_id?: string;
+  /**
+   * Display name; when blank, the server derives a concise title from `prompt`.
+   */
+  name: string;
+  prompt: string;
+  spec: ScheduleSpec;
+  /**
+   * IANA timezone identifier (for example `Asia/Shanghai`).
+   */
+  timezone: string;
+  agent: string;
+  model?: string;
+  effort?: Effort;
+  permission_mode?: string;
+  provider_selection?: ProviderSelection;
+  provider_name?: string;
+  session_mode: ScheduleSessionMode;
+  target_session_id?: string;
+  overlap_policy: ScheduleOverlapPolicy;
+  misfire_policy: ScheduleMisfirePolicy;
+  /**
+   * Single-run execution timeout in seconds (clamped server-side).
+   */
+  timeout_secs?: number;
+  max_runs?: number;
+  expires_at?: number;
+  max_consecutive_failures?: number;
+  notify_policy: ScheduleNotifyPolicy;
+  /**
+   * Whether the task starts enabled (`true` by default on create).
+   */
+  enabled?: boolean;
+};
+export type ScheduledTask = {
+  id: string;
+  /**
+   * Optional user-registered project ID (`None` for project-less tasks).
+   */
+  project_id?: string;
+  /**
+   * Display name of the linked user project when `project_id` is present.
+   */
+  project_name?: string;
+  name: string;
+  prompt: string;
+  spec: ScheduleSpec;
+  timezone: string;
+  /**
+   * Human-readable summary of the schedule in the configured timezone.
+   */
+  schedule_summary: string;
+  agent: string;
+  model?: string;
+  effort?: Effort;
+  permission_mode?: string;
+  provider_selection?: ProviderSelection;
+  provider_name?: string;
+  session_mode: ScheduleSessionMode;
+  target_session_id?: string;
+  overlap_policy: ScheduleOverlapPolicy;
+  misfire_policy: ScheduleMisfirePolicy;
+  timeout_secs: number;
+  max_runs?: number;
+  expires_at?: number;
+  max_consecutive_failures: number;
+  notify_policy: ScheduleNotifyPolicy;
+  status: ScheduledTaskStatus;
+  pause_reason?: string;
+  next_run_at?: number;
+  last_run_at?: number;
+  last_run_status?: ScheduledRunStatus;
+  last_run_summary?: string;
+  last_run_duration_ms?: number;
+  active_runs: number;
+  run_count: number;
+  consecutive_failures: number;
+  created_by_session_id?: string;
+  created_at: number;
+  updated_at: number;
+};
+export type ScheduledRun = {
+  id: string;
+  task_id: string;
+  trigger: ScheduledRunTrigger;
+  scheduled_for: number;
+  started_at: number;
+  finished_at?: number;
+  status: ScheduledRunStatus;
+  session_id?: string;
+  request_id?: string;
+  summary?: string;
+  error_message?: string;
+};
+export type SchedulePreview = {
+  valid: boolean;
+  summary: string;
+  normalized_expr?: string;
+  timezone: string;
+  next_runs: Array<number>;
+  error?: string;
+};
 export type Request =
-  | { method: "hello"; version: number; timeout_profile?: TimeoutProfile }
+  | {
+      method: "hello";
+      version: number;
+      timeout_profile?: TimeoutProfile;
+      /**
+       * Client's local IANA timezone used as the default timezone for schedule operations.
+       */
+      timezone?: string;
+    }
   | { method: "composer_prediction"; session_id: string }
   | { method: "projects" }
   | { method: "terminals"; project_id: string }
@@ -650,7 +825,7 @@ export type Request =
   | {
       method: "agent_commands";
       agent: string;
-      project_id: string;
+      project_id?: string;
       provider_selection?: ProviderSelection;
       /**
        * Added by the App outside the WebView for Provider-backed discovery.
@@ -808,7 +983,11 @@ export type Request =
   | { method: "archive_session"; session_id: string; archived: boolean }
   | {
       method: "create_session";
-      project_id: string;
+      /**
+       * Optional user project ID. `None` creates a project-less conversation in an isolated
+       * host-managed workspace.
+       */
+      project_id?: string;
       agent: string;
       provider_selection?: ProviderSelection;
       provider_name?: string;
@@ -1067,6 +1246,34 @@ export type Request =
       project_id: string;
       path: string;
       section: ChangeSection;
+    }
+  | {
+      method: "list_scheduled_tasks";
+      project_id?: string;
+      session_id?: string;
+      include_disabled: boolean;
+    }
+  | { method: "get_scheduled_task"; task_id: string; runs_limit?: number }
+  | { method: "create_scheduled_task"; input: ScheduledTaskInput }
+  | {
+      method: "update_scheduled_task";
+      task_id: string;
+      input: ScheduledTaskInput;
+    }
+  | { method: "set_scheduled_task_enabled"; task_id: string; enabled: boolean }
+  | { method: "delete_scheduled_task"; task_id: string }
+  | { method: "run_scheduled_task_now"; task_id: string }
+  | {
+      method: "list_scheduled_runs";
+      task_id: string;
+      limit?: number;
+      before_id?: string;
+    }
+  | {
+      method: "preview_schedule";
+      spec: ScheduleSpec;
+      timezone: string;
+      count?: number;
     };
 export type Response =
   | {
@@ -1236,6 +1443,8 @@ export type Response =
       multiplexed_rpc: boolean;
       long_poll: boolean;
       event_stream: boolean;
+      managed_workspaces: boolean;
+      scheduled_tasks: boolean;
     }
   | { kind: "projects"; projects: Array<Project> }
   | { kind: "project"; project: Project }
@@ -1308,6 +1517,16 @@ export type Response =
       truncated: boolean;
     }
   | { kind: "content"; text: string; truncated: boolean }
+  | { kind: "scheduled_tasks"; tasks: Array<ScheduledTask> }
+  | {
+      kind: "scheduled_task_detail";
+      task: ScheduledTask;
+      runs: Array<ScheduledRun>;
+    }
+  | { kind: "scheduled_task"; task: ScheduledTask }
+  | { kind: "scheduled_runs"; runs: Array<ScheduledRun>; has_more: boolean }
+  | { kind: "scheduled_run_started"; run: ScheduledRun }
+  | { kind: "schedule_preview"; preview: SchedulePreview }
   | { kind: "side_chat_closed" }
   | { kind: "ok" }
   | { kind: "error"; code: string; message: string };
@@ -1329,4 +1548,5 @@ export type ServerEvent =
       has_more: boolean;
       composer_prediction?: ComposerPredictionSnapshot;
     }
-  | { kind: "session_resync_required"; session_id: string };
+  | { kind: "session_resync_required"; session_id: string }
+  | { kind: "schedules_updated"; server_id: string };

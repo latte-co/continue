@@ -757,6 +757,36 @@ pub async fn execute_query_with_deadline(
                 Err(err) => err,
             }
         }
+        Query::ResolveLaunchConfig {
+            host_id,
+            agent,
+            provider_selection,
+        } => {
+            let desc = match resolve_target(&hosts, origin_host_id, &host_id) {
+                Ok(desc) => desc,
+                Err(err) => return err,
+            };
+            let Some(resolver) = &desc.launch_config else {
+                return QueryResult::Error {
+                    code: "provider_unavailable".into(),
+                    message: "当前客户端未注册 Provider 快照解析器".into(),
+                };
+            };
+            match resolver(crate::SessionLaunchTarget {
+                session_id: None,
+                agent,
+                provider_selection: Some(provider_selection),
+                provider_name: None,
+            })
+            .await
+            {
+                Ok(provider) => QueryResult::LaunchConfig { provider },
+                Err(message) => QueryResult::Error {
+                    code: "provider_unavailable".into(),
+                    message,
+                },
+            }
+        }
     }
 }
 
