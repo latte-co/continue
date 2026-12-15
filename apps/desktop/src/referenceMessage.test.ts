@@ -3,6 +3,7 @@ import type { ComposerReference } from "./pasteAttachments";
 import {
   inlineQuoteMarker,
   legacyReferenceMarker,
+  referenceKind,
   referenceMarker,
   referencePrompt,
   referenceMessage,
@@ -293,4 +294,80 @@ it.each([
 ])("keeps malformed inline quote manifests as untouched prose: %s", (raw) => {
   const text = `普通文本「引用」${inlineQuoteMarker}${raw} -->`;
   expect(referenceMessage(text)).toEqual({ text, references: [] });
+});
+
+it("preserves significant whitespace adjacent to inline quotes for slash skills and trimmed outer spaces", () => {
+  const quoteLog: ComposerReference = {
+    path: "quote://log",
+    name: "日志",
+    directory: false,
+    inlineOffset: "/fix-ci ".length,
+    quoteRef: { text: "日志" },
+  };
+  const skillPrompt = referencePrompt("/fix-ci ", [quoteLog]);
+  expect(skillPrompt.startsWith("/fix-ci 「日志」")).toBe(true);
+  expect(referenceMessage(skillPrompt)).toEqual({
+    text: "/fix-ci ",
+    references: [
+      {
+        path: "quote://0:8",
+        name: "日志",
+        directory: false,
+        inlineOffset: 8,
+        quoteRef: { text: "日志" },
+      },
+    ],
+  });
+
+  // Preserves space after a leading inline quote and trims outer whitespace outside quote bounds.
+  const leadingQuote = referencePrompt("   说明  ", [
+    {
+      path: "quote://lead",
+      name: "前文",
+      directory: false,
+      inlineOffset: 2,
+      quoteRef: { text: "前文" },
+    },
+  ]);
+  expect(leadingQuote.startsWith("「前文」 说明")).toBe(true);
+  expect(referenceMessage(leadingQuote)).toMatchObject({
+    text: " 说明",
+    references: [{ inlineOffset: 0, quoteRef: { text: "前文" } }],
+  });
+
+  // Preserves spaces separating two quote-only references.
+  const twoQuotes = referencePrompt("   ", [
+    {
+      path: "quote://q1",
+      name: "一",
+      directory: false,
+      inlineOffset: 1,
+      quoteRef: { text: "一" },
+    },
+    {
+      path: "quote://q2",
+      name: "二",
+      directory: false,
+      inlineOffset: 2,
+      quoteRef: { text: "二" },
+    },
+  ]);
+  expect(twoQuotes.startsWith("「一」 「二」")).toBe(true);
+  expect(referenceMessage(twoQuotes)).toMatchObject({
+    text: " ",
+    references: [
+      { inlineOffset: 0, quoteRef: { text: "一" } },
+      { inlineOffset: 1, quoteRef: { text: "二" } },
+    ],
+  });
+
+  // Never classifies quote references ending in image extensions as images.
+  expect(
+    referenceKind({
+      path: "quote://0:3",
+      name: "预览 demo.png",
+      directory: false,
+      quoteRef: { text: "预览 demo.png" },
+    }),
+  ).toBe("file");
 });

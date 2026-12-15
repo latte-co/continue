@@ -36,6 +36,7 @@ import {
   FolderOpen,
   Globe,
   Globe2,
+  LayoutGrid,
   Save,
   WrapText,
 } from "lucide-react";
@@ -44,7 +45,11 @@ import { message } from "./api";
 import { hasRichComposerMarkdown } from "./composerMarkdown";
 import type { ComposerReference } from "./pasteAttachments";
 import { SessionChipTooltip, useSessionMentions } from "./SessionMentions";
-import { QuoteChipTooltip, QuoteMarkIcon } from "./QuoteChipTooltip";
+import {
+  QuoteChipTooltip,
+  QuoteDetailPopover,
+  QuoteMarkIcon,
+} from "./QuoteChipTooltip";
 import {
   classifyInlineCode,
   classifyLinkHref,
@@ -54,6 +59,12 @@ import {
 import { InlineRefMenu, type InlineRefMenuItem } from "./InlineRefMenu";
 import { InlineRefTooltip } from "./InlineRefTooltip";
 import { DiagramWhiteboard, detectDiagramKind } from "./DiagramWhiteboard";
+import { PrototypePreview } from "./PrototypePreview";
+import {
+  detectPrototypeFence,
+  isCanvasOpenableFile,
+  isDesignCanvasFile,
+} from "./prototypeSandbox";
 import { MarkdownImage, markdownImageTarget } from "./MessageImage";
 import {
   MessageActionsContext,
@@ -62,7 +73,7 @@ import {
 } from "./messageActions";
 import type { PathReference } from "./sessionPathResolver";
 import type { SourceData } from "./sourceLoader";
-import { readLinkTarget, webLink } from "./browserLinks";
+import { webLink } from "./browserLinks";
 import { isHtmlFile } from "./fileTypes";
 
 export function CopyButton({
@@ -98,11 +109,41 @@ export function CopyButton({
 }
 function CodeBlock({ children }: { children?: ReactNode }) {
   const [wrap, setWrap] = useState(false);
+  const actions = useContext(MessageActionsContext);
   const code = Children.toArray(children).find(isValidElement);
   const props = code?.props as
-    { className?: string; children?: ReactNode } | undefined;
+    | {
+        className?: string;
+        children?: ReactNode;
+        "data-fence-meta"?: string;
+        node?: {
+          data?: { meta?: string };
+          properties?: { dataFenceMeta?: string; "data-fence-meta"?: string };
+        };
+      }
+    | undefined;
   const raw = codeText(props?.children).replace(/\n$/, "");
   const language = props?.className?.replace("language-", "");
+  const meta =
+    props?.["data-fence-meta"] ??
+    props?.node?.data?.meta ??
+    props?.node?.properties?.dataFenceMeta ??
+    props?.node?.properties?.["data-fence-meta"];
+  const prototypeMatch = detectPrototypeFence(raw, language, meta);
+  if (prototypeMatch) {
+    return (
+      <PrototypePreview
+        kind={prototypeMatch.kind}
+        raw={raw}
+        autoPreview={prototypeMatch.autoPreview}
+        title={prototypeMatch.title}
+        codeClassName={props?.className}
+        copyAction={<CopyButton label="复制代码" text={raw} />}
+        onOpenInCanvas={actions.openInlineCanvas}
+        onStageDecision={actions.stageDesignTask}
+      />
+    );
+  }
   const diagramKind = detectDiagramKind(raw, language);
   if (diagramKind) {
     return (
@@ -270,14 +311,6 @@ function openInlineReference(
     actions.openHtmlPreview
   ) {
     const htmlTarget = resolveHtmlPreviewTarget(reference, actions);
-    const target = options?.forceNewTab ? "internal" : readLinkTarget();
-    const canOpenSystem =
-      Boolean(actions.localHost) &&
-      (reference.kind === "externalPath" || actions.projectRoot !== undefined);
-    if (target === "system" && canOpenSystem) {
-      openHtmlInSystemBrowser(reference, actions, report);
-      return;
-    }
     if (htmlTarget) {
       actions.openHtmlPreview({
         ...htmlTarget,
@@ -287,15 +320,25 @@ function openInlineReference(
     }
   }
   if (reference.kind === "projectPath") {
+    if (isDesignCanvasFile(reference.path) && actions.openCanvasFile) {
+      actions.openCanvasFile(reference.path);
+      return;
+    }
     actions.openFile?.(reference.path);
     return;
   }
-  // Absolute paths inside the current project open in the workspace file tab;
+  // Absolute paths inside the current project open in the workspace canvas/file tab;
   // only paths outside any project fall back to the guarded system opener.
   const relative = projectRelative(actions.projectRoot, reference.path);
-  if (relative && actions.openFile) {
-    actions.openFile(relative);
-    return;
+  if (relative) {
+    if (isDesignCanvasFile(relative) && actions.openCanvasFile) {
+      actions.openCanvasFile(relative);
+      return;
+    }
+    if (actions.openFile) {
+      actions.openFile(relative);
+      return;
+    }
   }
   if (!actions.localHost) {
     // Remote absolutes are copy-only; left click runs the only available
@@ -423,6 +466,17 @@ function inlineRefMenuItems(
   const file = !directory;
   const isHtml = file && isHtmlFile(reference.path);
   const items: InlineRefMenuItem[] = [];
+  const canvasProjectPath =
+    file && actions.openCanvasFile !== undefined
+      ? reference.kind === "projectPath"
+        ? isCanvasOpenableFile(reference.path)
+          ? reference.path
+          : null
+        : (() => {
+            const rel = projectRelative(actions.projectRoot, reference.path);
+            return rel && isCanvasOpenableFile(rel) ? rel : null;
+          })()
+      : null;
   if (isHtml) {
     const canOpenInternal =
       actions.openHtmlPreview !== undefined &&
@@ -448,6 +502,21 @@ function inlineRefMenuItems(
           }),
       });
     }
+    if (canvasProjectPath) {
+      items.push({
+        key: "open-canvas",
+        icon: <LayoutGrid size={16} />,
+        label: "在设计画布中打开",
+        run: () =>
+          runAction((resolved) => {
+            const target =
+              resolved.kind === "projectPath"
+                ? resolved.path
+                : projectRelative(actions.projectRoot, resolved.path);
+            if (target) actions.openCanvasFile?.(target);
+          }),
+      });
+    }
     if (canOpenSystem) {
       items.push({
         key: "open-html-system",
@@ -459,7 +528,7 @@ function inlineRefMenuItems(
           ),
       });
     }
-    if (canOpenInternal || canOpenSystem) {
+    if (canvasProjectPath || canOpenInternal || canOpenSystem) {
       items.push({ key: "sep-html", separator: true });
     }
     if (canOpenSourceFile) {
@@ -478,23 +547,46 @@ function inlineRefMenuItems(
       });
     }
   } else {
-    // The open action exists only where something can actually open: the file
-    // tab for project paths (or absolutes inside the root), or the guarded
-    // system opener for other local absolutes. Remote paths stay copy-only.
+    if (canvasProjectPath) {
+      items.push({
+        key: "open-canvas",
+        icon: <LayoutGrid size={16} />,
+        label: "在设计画布中打开",
+        run: () =>
+          runAction((resolved) => {
+            const target =
+              resolved.kind === "projectPath"
+                ? resolved.path
+                : projectRelative(actions.projectRoot, resolved.path);
+            if (target) actions.openCanvasFile?.(target);
+          }),
+      });
+    }
     const openable =
-      reference.kind === "projectPath" ||
-      actions.localHost ||
-      (actions.openFile !== undefined &&
-        projectRelative(actions.projectRoot, reference.path) !== null);
+      (reference.kind === "projectPath" && actions.openFile !== undefined) ||
+      (reference.kind === "externalPath" &&
+        (actions.localHost ||
+          (actions.openFile !== undefined &&
+            projectRelative(actions.projectRoot, reference.path) !== null)));
     if (openable)
       items.push({
         key: "open",
         icon: directory ? <FolderOpen size={16} /> : <FileText size={16} />,
-        label: "打开文件",
+        label: canvasProjectPath ? "查看源码" : "打开文件",
         run: () =>
-          runAction((resolved) =>
-            openInlineReference(resolved, actions, report),
-          ),
+          runAction((resolved) => {
+            if (canvasProjectPath) {
+              const target =
+                resolved.kind === "projectPath"
+                  ? resolved.path
+                  : projectRelative(actions.projectRoot, resolved.path);
+              if (target) {
+                actions.openFile?.(target);
+                return;
+              }
+            }
+            openInlineReference(resolved, actions, report);
+          }),
       });
   }
   if (actions.localHost) {
@@ -677,8 +769,14 @@ function InlineCodeRef({ children }: { children?: ReactNode }) {
   // Outside the conversation (markdown previews, settings) the chips degrade
   // back to plain code instead of dead ends.
   const provided =
-    actions.openFile !== undefined || actions.localHost !== undefined;
-  if (reference.kind === "projectPath" && !actions.openFile)
+    actions.openFile !== undefined ||
+    actions.openCanvasFile !== undefined ||
+    actions.localHost !== undefined;
+  if (
+    reference.kind === "projectPath" &&
+    !actions.openFile &&
+    !actions.openCanvasFile
+  )
     return <code>{children}</code>;
   if (reference.kind === "externalPath" && !provided)
     return <code>{children}</code>;
@@ -686,14 +784,26 @@ function InlineCodeRef({ children }: { children?: ReactNode }) {
   const directory = reference.path.endsWith("/");
   const isHtml = !directory && isHtmlFile(reference.path);
   const local = reference.kind === "externalPath";
+  const externalRelative =
+    local && !directory
+      ? projectRelative(actions.projectRoot, reference.path)
+      : null;
+  const isCanvasManifest =
+    !directory &&
+    actions.openCanvasFile !== undefined &&
+    ((reference.kind === "projectPath" && isDesignCanvasFile(reference.path)) ||
+      (externalRelative !== null && isDesignCanvasFile(externalRelative)));
   const title =
-    isHtml && (actions.openHtmlPreview || actions.localHost)
+    isHtml &&
+    (actions.openHtmlPreview || actions.openCanvasFile || actions.localHost)
       ? "打开 HTML，右键选择打开方式"
-      : local
-        ? actions.localHost
-          ? "打开文件，右键查看更多操作"
-          : "点击复制路径，右键查看更多操作"
-        : "在工作区中打开，右键查看更多操作";
+      : isCanvasManifest
+        ? "在设计画布中打开，右键查看更多操作"
+        : local
+          ? actions.localHost
+            ? "打开文件，右键查看更多操作"
+            : "点击复制路径，右键查看更多操作"
+          : "在工作区中打开，右键查看更多操作";
   const open = (forceNewTab = false) =>
     runWithResolved((resolved) =>
       openInlineReference(resolved, actions, report, { forceNewTab }),
@@ -708,13 +818,16 @@ function InlineCodeRef({ children }: { children?: ReactNode }) {
     ? `${tipPath} (${reference.line.includes("-") ? "lines" : "line"} ${reference.line})`
     : tipPath;
   const tipHint =
-    isHtml && (actions.openHtmlPreview || actions.localHost)
-      ? "左键预览 HTML · 右键选择打开方式"
-      : reference.kind === "projectPath"
-        ? "左键在工作区打开 · 右键更多操作"
-        : actions.localHost
-          ? "左键打开 · 右键更多操作"
-          : "点击复制路径 · 右键更多操作";
+    isHtml &&
+    (actions.openHtmlPreview || actions.openCanvasFile || actions.localHost)
+      ? "左键内置预览 · 右键选择打开方式"
+      : isCanvasManifest
+        ? "左键在设计画布打开 · 右键更多操作"
+        : reference.kind === "projectPath"
+          ? "左键在工作区打开 · 右键更多操作"
+          : actions.localHost
+            ? "左键打开 · 右键更多操作"
+            : "点击复制路径 · 右键更多操作";
   const items = inlineRefMenuItems(reference, actions, report, runWithResolved);
   return (
     <code className="inline-code-ref">
@@ -744,7 +857,15 @@ function InlineCodeRef({ children }: { children?: ReactNode }) {
           setPoint({ x: event.clientX, y: event.clientY });
         }}
       >
-        {directory ? <FolderOpen size={12} /> : <FileText size={12} />}
+        {directory ? (
+          <FolderOpen size={12} />
+        ) : isHtml ? (
+          <Globe2 size={12} />
+        ) : isCanvasManifest ? (
+          <LayoutGrid size={12} />
+        ) : (
+          <FileText size={12} />
+        )}
         {raw}
       </button>
       {point && (
@@ -817,14 +938,22 @@ function MarkdownLink({
     );
   if (href && webLink(href)) return <WebLink href={href}>{children}</WebLink>;
   const provided =
-    actions.openFile !== undefined || actions.localHost !== undefined;
+    actions.openFile !== undefined ||
+    actions.openCanvasFile !== undefined ||
+    actions.localHost !== undefined;
   const inert = <span className="markdown-link-inert">{children}</span>;
   if (reference.kind !== "projectPath" && reference.kind !== "externalPath")
     return inert;
-  if (reference.kind === "projectPath" && !actions.openFile) return inert;
+  if (
+    reference.kind === "projectPath" &&
+    !actions.openFile &&
+    !actions.openCanvasFile
+  )
+    return inert;
   if (reference.kind === "externalPath" && !provided) return inert;
   const report = actions.reportError ?? (() => undefined);
-  const isHtml = !reference.path.endsWith("/") && isHtmlFile(reference.path);
+  const directory = reference.path.endsWith("/");
+  const isHtml = !directory && isHtmlFile(reference.path);
   return (
     <>
       <button
@@ -833,13 +962,13 @@ function MarkdownLink({
         title={reference.path}
         onMouseEnter={triggerResolve}
         onFocus={triggerResolve}
-        onClick={(event) =>
+        onClick={(event) => {
           runWithResolved((resolved) =>
             openInlineReference(resolved, actions, report, {
               forceNewTab: event.metaKey || event.ctrlKey,
             }),
-          )
-        }
+          );
+        }}
         onAuxClick={(event) => {
           if (isHtml && event.button === 1) {
             event.preventDefault();
@@ -919,6 +1048,7 @@ export function UserInlineReferenceChip({
   const sessionMentions = useSessionMentions();
   const [point, setPoint] = useState<{ x: number; y: number } | null>(null);
   const [hoverOpen, setHoverOpen] = useState(false);
+  const [detailOpen, setDetailOpen] = useState(false);
   const chipRef = useRef<HTMLElement | null>(null);
   const hoverTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
 
@@ -996,6 +1126,7 @@ export function UserInlineReferenceChip({
   }
   if (reference.quoteRef) {
     const startHover = () => {
+      if (detailOpen) return;
       if (hoverTimer.current !== null) clearTimeout(hoverTimer.current);
       hoverTimer.current = setTimeout(() => setHoverOpen(true), 250);
     };
@@ -1006,28 +1137,41 @@ export function UserInlineReferenceChip({
     };
     return (
       <>
-        <span
+        <button
           ref={(el) => {
             chipRef.current = el;
           }}
-          tabIndex={0}
+          type="button"
           className="composer-inline-reference composer-inline-reference--quote user-inline-reference"
           data-quote-reference-path={reference.path}
           aria-label={`引用：${reference.quoteRef.text}`}
+          aria-haspopup="dialog"
+          aria-expanded={detailOpen}
           onMouseEnter={startHover}
           onMouseLeave={endHover}
           onFocus={startHover}
           onBlur={endHover}
+          onClick={() => {
+            endHover();
+            setDetailOpen(true);
+          }}
         >
           <QuoteMarkIcon />
           <span className="composer-inline-reference-name">
             {reference.name}
           </span>
-        </span>
-        {hoverOpen && chipRef.current && (
+        </button>
+        {hoverOpen && !detailOpen && chipRef.current && (
           <QuoteChipTooltip
             anchor={chipRef.current}
             text={reference.quoteRef.text}
+          />
+        )}
+        {detailOpen && chipRef.current && (
+          <QuoteDetailPopover
+            anchor={chipRef.current}
+            text={reference.quoteRef.text}
+            close={() => setDetailOpen(false)}
           />
         )}
       </>
@@ -1140,7 +1284,7 @@ interface MdastNode {
   children?: MdastNode[];
   data?: {
     hName?: string;
-    hProperties?: Record<string, string>;
+    hProperties?: Record<string, string | string[]>;
   };
   position?: {
     start?: { offset?: number };
@@ -1695,12 +1839,41 @@ function MarkdownTableCell({
   );
 }
 
+function remarkCodeFenceMeta() {
+  return (tree: MdastNode) => {
+    const visit = (
+      node: MdastNode & { meta?: string | null; lang?: string | null },
+    ) => {
+      if (
+        node.type === "code" &&
+        typeof node.meta === "string" &&
+        node.meta.trim()
+      ) {
+        const className = node.lang ? [`language-${node.lang}`] : [];
+        node.data = {
+          ...node.data,
+          hProperties: {
+            ...node.data?.hProperties,
+            ...(className.length ? { className } : {}),
+            "data-fence-meta": node.meta.trim(),
+          },
+        };
+      }
+      if (Array.isArray(node.children)) {
+        for (const child of node.children) visit(child);
+      }
+    };
+    visit(tree);
+  };
+}
+
 const ASSISTANT_REMARK_PLUGINS: ComponentPropsWithoutRef<
   typeof ReactMarkdown
 >["remarkPlugins"] = [
   REMARK_GFM_PLUGIN,
   remarkCjkFriendlyAttention,
   remarkBreakTags,
+  remarkCodeFenceMeta,
 ];
 const ASSISTANT_MARKDOWN_COMPONENTS = {
   pre: CodeBlock,

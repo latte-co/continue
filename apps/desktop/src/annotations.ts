@@ -1,5 +1,15 @@
 import type { ComposerReference } from "./pasteAttachments";
-import { referenceMessage } from "./referenceMessage";
+import {
+  appendInlineQuoteManifest,
+  expandInlineQuotesInText,
+  referenceMessage,
+  referencePrompt,
+} from "./referenceMessage";
+import {
+  buildCanvasTaskMessage,
+  parseCanvasTaskMessage,
+  type CanvasTaskPayload,
+} from "./designSystemDoc";
 
 export type ForwardedQuoteSource = "main" | "side";
 
@@ -169,12 +179,133 @@ export function forwardedQuoteMessage(text: string): {
   }
 }
 
-export function userMessageContent(text: string) {
+export function composeUserPrompt({
+  text,
+  references = [],
+  annotations = [],
+  forwardedQuotes = [],
+  canvasTask,
+  isSkill = false,
+  emptyForwardedQuoteFallback = "请结合以上任务分支内容继续。",
+}: {
+  text: string;
+  references?: ComposerReference[];
+  annotations?: Annotation[];
+  forwardedQuotes?: readonly string[];
+  canvasTask?: CanvasTaskPayload;
+  isSkill?: boolean;
+  emptyForwardedQuoteFallback?: string;
+}): string {
+  // Normalize outer whitespace once and expand inline quotes in place before
+  // appending forwarded quotes, canvas tasks, annotations, or file manifests.
+  const expanded = expandInlineQuotesInText(text, references);
+  let body = expanded.text;
+  let spans = expanded.spans;
+  let remainingRefs = expanded.references;
+
+  const formattedQuotes = forwardedQuotes.map((quote) =>
+    quote
+      .split("\n")
+      .map((line) => `> ${line}`)
+      .join("\n"),
+  );
+  if (formattedQuotes.length > 0) {
+    const quoteBlock = formattedQuotes.join("\n\n");
+    if (isSkill) {
+      body = [body, ...formattedQuotes].filter(Boolean).join("\n\n");
+    } else {
+      const hasContext =
+        body.length > 0 ||
+        annotations.length > 0 ||
+        remainingRefs.length > 0 ||
+        !!canvasTask;
+      const bodyPart = body || (hasContext ? "" : emptyForwardedQuoteFallback);
+      const prefixLen = quoteBlock.length + (quoteBlock && bodyPart ? 2 : 0);
+      body = [quoteBlock, bodyPart].filter(Boolean).join("\n\n");
+      if (prefixLen > 0) {
+        spans = spans.map((span) => ({
+          s: span.s + prefixLen,
+          e: span.e + prefixLen,
+        }));
+        remainingRefs = remainingRefs.map((entry) =>
+          entry.inlineOffset !== undefined
+            ? { ...entry, inlineOffset: entry.inlineOffset + prefixLen }
+            : entry,
+        );
+      }
+    }
+    body = forwardedQuotePrompt(body, {
+      count: formattedQuotes.length,
+      placement: isSkill ? "trailing" : "leading",
+    });
+  }
+
+  if (canvasTask) {
+    const leadingTrim = body.length - body.trimStart().length;
+    body = buildCanvasTaskMessage(body, canvasTask);
+    if (leadingTrim > 0) {
+      spans = spans.map((span) => ({
+        s: Math.max(0, span.s - leadingTrim),
+        e: Math.max(0, span.e - leadingTrim),
+      }));
+      remainingRefs = remainingRefs.map((entry) =>
+        entry.inlineOffset !== undefined
+          ? {
+              ...entry,
+              inlineOffset: Math.max(0, entry.inlineOffset - leadingTrim),
+            }
+          : entry,
+      );
+    }
+  }
+
+  if (annotations.length > 0) {
+    const leadingSpaces = body.match(/^[ \t\r]+/)?.[0].length ?? 0;
+    const hadText = body.trim().length > 0;
+    body = annotationPrompt(body, annotations);
+    if (hadText && leadingSpaces > 0) {
+      spans = spans.map((span) => ({
+        s: Math.max(0, span.s - leadingSpaces),
+        e: Math.max(0, span.e - leadingSpaces),
+      }));
+      remainingRefs = remainingRefs.map((entry) =>
+        entry.inlineOffset !== undefined
+          ? {
+              ...entry,
+              inlineOffset: Math.max(0, entry.inlineOffset - leadingSpaces),
+            }
+          : entry,
+      );
+    }
+  }
+
+  body = appendInlineQuoteManifest(body, spans);
+  const preserveBody =
+    spans.length > 0 ||
+    annotations.length > 0 ||
+    formattedQuotes.length > 0 ||
+    !!canvasTask;
+  return remainingRefs.length > 0
+    ? referencePrompt(body, remainingRefs, { preserveBody })
+    : body;
+}
+
+export function userMessageContent(text: string): ReturnType<
+  typeof referenceMessage
+> & {
+  annotations: Annotation[];
+  canvasTask?: CanvasTaskPayload;
+  rawCanvasTaskPrompt?: string;
+  forwardedQuoteManifest?: ForwardedQuoteManifest;
+} {
   const content = referenceMessage(text);
   const annotated = annotationMessage(content.text);
-  const quoteParsed = forwardedQuoteMessage(annotated.text);
+  const canvasParsed = parseCanvasTaskMessage(annotated.text);
+  const quoteParsed = forwardedQuoteMessage(canvasParsed.text);
   const strippedManifests =
-    annotated.annotations.length > 0 || quoteParsed.manifest !== undefined;
+    annotated.annotations.length > 0 ||
+    canvasParsed.task !== undefined ||
+    quoteParsed.manifest !== undefined;
   const references = strippedManifests
     ? content.references.map((entry) =>
         entry.inlineOffset !== undefined
@@ -192,6 +323,10 @@ export function userMessageContent(text: string) {
     ...content,
     text: quoteParsed.text,
     annotations: annotated.annotations,
+    ...(canvasParsed.task ? { canvasTask: canvasParsed.task } : {}),
+    ...(canvasParsed.rawTaskPrompt
+      ? { rawCanvasTaskPrompt: canvasParsed.rawTaskPrompt }
+      : {}),
     references,
     ...(quoteParsed.manifest
       ? { forwardedQuoteManifest: quoteParsed.manifest }
@@ -392,7 +527,7 @@ export function selectedAnnotation(
   if (
     Array.from(
       root.querySelectorAll(
-        ".code-block-heading, .copy-action, .diagram-board-stage, .diagram-fallback-banner, img, [role=dialog], [aria-hidden=true]",
+        ".code-block-heading, .copy-action, .diagram-board-stage, .diagram-fallback-banner, .prototype-stage, .prototype-canvas-strip, .prototype-floating-actions, .prototype-runtime-banner, img, [role=dialog], [aria-hidden=true]",
       ),
     ).some((node) => range.intersectsNode(node))
   )

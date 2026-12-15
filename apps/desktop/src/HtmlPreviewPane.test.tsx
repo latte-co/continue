@@ -25,6 +25,8 @@ describe("HtmlPreviewPane", () => {
     });
     mocks.invoke.mockResolvedValue(undefined);
 
+    const onOpenInCanvas = vi.fn();
+
     render(
       <HtmlPreviewPane
         hostId="local"
@@ -37,6 +39,7 @@ describe("HtmlPreviewPane", () => {
           source: "project",
         }}
         active
+        onOpenInCanvas={onOpenInCanvas}
       />,
     );
 
@@ -50,6 +53,10 @@ describe("HtmlPreviewPane", () => {
     expect(
       screen.getByRole("button", { name: "自动换行" }).hasAttribute("disabled"),
     ).toBe(true);
+
+    // One-click jump from built-in HTML preview to Design Canvas.
+    fireEvent.click(screen.getByRole("button", { name: "在设计画布中打开" }));
+    expect(onOpenInCanvas).toHaveBeenCalledTimes(1);
 
     // Toggle to source view without re-reading the file.
     const readCount = mocks.request.mock.calls.length;

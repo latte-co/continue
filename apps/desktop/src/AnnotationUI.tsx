@@ -9,6 +9,7 @@ import {
 import { createPortal } from "react-dom";
 import {
   ArrowUp,
+  LayoutGrid,
   MessageSquareText,
   Pencil,
   Quote,
@@ -25,6 +26,7 @@ import {
   type Annotation,
   type ForwardedQuoteSource,
 } from "./annotations";
+import type { CanvasTaskPayload } from "./designSystemDoc";
 import "./annotations.css";
 
 type Change = (entry: Annotation) => string | null;
@@ -673,6 +675,176 @@ export function AnnotationSummary({
                 </li>
               );
             })}
+          </ol>
+        </AnnotationPopover>
+      )}
+    </div>
+  );
+}
+
+export function CanvasTaskSummary({
+  task,
+  onRemoveAnnotation,
+  onRemoveToken,
+  onClear,
+  onFocusComposer,
+  disabled = false,
+  active = true,
+}: {
+  task: CanvasTaskPayload;
+  onRemoveAnnotation?: (id: string) => void;
+  onRemoveToken?: (name: string) => void;
+  onClear?: () => void;
+  onFocusComposer?: () => void;
+  disabled?: boolean;
+  active?: boolean;
+}) {
+  const trigger = useRef<HTMLButtonElement>(null);
+  const [anchor, setAnchor] = useState<Rect | null>(null);
+  const totalCount = task.annotations.length + task.tokenOverrides.length;
+
+  useEffect(() => {
+    if (!active || disabled || totalCount === 0) {
+      setAnchor(null);
+    }
+  }, [active, disabled, totalCount]);
+
+  if (totalCount === 0) return null;
+
+  const close = () => {
+    setAnchor(null);
+    queueMicrotask(() => {
+      if (trigger.current?.isConnected && !isHiddenOrInert(trigger.current)) {
+        trigger.current.focus({ preventScroll: true });
+      }
+    });
+  };
+
+  const parts: string[] = [];
+  if (task.annotations.length > 0) {
+    parts.push(`${task.annotations.length} 条画布标注`);
+  }
+  if (task.tokenOverrides.length > 0) {
+    parts.push(`${task.tokenOverrides.length} 项调参`);
+  }
+  const summaryLabel = parts.join(" · ");
+
+  return (
+    <div className="annotation-summary">
+      <div className="annotation-chip">
+        <button
+          type="button"
+          ref={trigger}
+          className="annotation-chip-trigger"
+          aria-expanded={!!anchor}
+          aria-haspopup="dialog"
+          disabled={disabled}
+          onClick={() => {
+            trigger.current?.focus({ preventScroll: true });
+            setAnchor(trigger.current!.getBoundingClientRect());
+          }}
+        >
+          <LayoutGrid size={13} />
+          <span>{summaryLabel}</span>
+        </button>
+        {onClear && (
+          <button
+            type="button"
+            disabled={disabled}
+            className="annotation-clear"
+            aria-label="移除画布标注"
+            title="移除画布标注"
+            onClick={() => {
+              onClear();
+              queueMicrotask(() => onFocusComposer?.());
+            }}
+          >
+            <X size={13} />
+          </button>
+        )}
+      </div>
+      {anchor && active && (
+        <AnnotationPopover
+          anchor={anchor}
+          label="画布标注任务"
+          maxWidth={480}
+          gap={8}
+          className="annotation-list-popover"
+          close={close}
+        >
+          <div className="canvas-task-popover-meta">
+            <strong>{task.canvasTitle}</strong>
+            {task.sourcePath && <code>{task.sourcePath}</code>}
+            {task.designDocPath && (
+              <span className="canvas-task-popover-doc">
+                规范：{task.designDocPath}
+              </span>
+            )}
+          </div>
+          <ol className="annotation-list">
+            {task.annotations.map((ann, index) => (
+              <li key={ann.id}>
+                <div className="annotation-copy">
+                  <div className="annotation-eyebrow">
+                    <span className="annotation-index">{index + 1}</span>
+                    <span className="annotation-eyebrow-dot" aria-hidden="true">
+                      ·
+                    </span>
+                    <span className="annotation-label">
+                      画板「{ann.artboardTitle}」
+                      {ann.element?.selector
+                        ? ` · ${ann.element.selector}`
+                        : ` · (${Math.round(ann.x)}, ${Math.round(ann.y)})`}
+                    </span>
+                  </div>
+                  {ann.element?.text && (
+                    <blockquote>{ann.element.text}</blockquote>
+                  )}
+                  <p>{ann.comment}</p>
+                </div>
+                {onRemoveAnnotation && (
+                  <div className="annotation-entry-actions">
+                    <button
+                      type="button"
+                      className="icon-button"
+                      aria-label={`删除画布标注 ${index + 1}`}
+                      title="删除画布标注"
+                      disabled={disabled}
+                      onClick={() => onRemoveAnnotation(ann.id)}
+                    >
+                      <Trash2 size={14} />
+                    </button>
+                  </div>
+                )}
+              </li>
+            ))}
+            {task.tokenOverrides.map((tok) => (
+              <li key={`token:${tok.name}`}>
+                <div className="annotation-copy">
+                  <div className="annotation-eyebrow">
+                    <span className="annotation-label">Token 调参</span>
+                  </div>
+                  <p>
+                    <code>{tok.name}</code>: <code>{tok.original}</code> →{" "}
+                    <code>{tok.value}</code>
+                  </p>
+                </div>
+                {onRemoveToken && (
+                  <div className="annotation-entry-actions">
+                    <button
+                      type="button"
+                      className="icon-button"
+                      aria-label={`移除 Token 调参 ${tok.name}`}
+                      title="移除 Token 调参"
+                      disabled={disabled}
+                      onClick={() => onRemoveToken(tok.name)}
+                    >
+                      <Trash2 size={14} />
+                    </button>
+                  </div>
+                )}
+              </li>
+            ))}
           </ol>
         </AnnotationPopover>
       )}

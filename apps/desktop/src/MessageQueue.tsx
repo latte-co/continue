@@ -26,6 +26,7 @@ import { wakeSessionPoll } from "./sessionEquality";
 import { useStatusIssues } from "./statusNotices";
 import { extractForwardedQuotes, userMessageContent } from "./annotations";
 import type { ComposerReference } from "./pasteAttachments";
+import { formatCanvasTaskQueueSummary } from "./designSystemDoc";
 import { Button, IconButton, MenuRow, StatusSignal } from "./ui";
 
 function inlineQuotePreview(references: readonly ComposerReference[]): string {
@@ -514,7 +515,9 @@ export function MessageQueue({
           forwarded.text ||
           forwarded.quotes[0] ||
           inlineQuotePreview(forwarded.references) ||
-          ""
+          (parsed.canvasTask
+            ? formatCanvasTaskQueueSummary(parsed.canvasTask)
+            : "")
         );
       })()
     : "";
@@ -626,13 +629,24 @@ export function MessageQueue({
               parsed.references,
               parsed.forwardedQuoteManifest,
             );
+            const canvasSummary = parsed.canvasTask
+              ? formatCanvasTaskQueueSummary(parsed.canvasTask)
+              : "";
+            const primaryText =
+              forwarded.text ||
+              forwarded.quotes[0] ||
+              inlineQuotePreview(forwarded.references);
+            const displayText = primaryText || canvasSummary;
+            const hasPrimaryText = !!primaryText;
+            const accessibleLabel =
+              hasPrimaryText && canvasSummary
+                ? `${displayText} · ${canvasSummary}`
+                : displayText;
             const content = {
               ...parsed,
-              text:
-                forwarded.text ||
-                forwarded.quotes[0] ||
-                inlineQuotePreview(forwarded.references) ||
-                "",
+              text: displayText,
+              accessibleLabel,
+              canvasSummary: hasPrimaryText ? canvasSummary : "",
               quotes: forwarded.quotes,
               references: forwarded.references,
             };
@@ -666,7 +680,7 @@ export function MessageQueue({
                     }}
                     type="button"
                     className="message-queue-grip"
-                    aria-label={`排序排队消息：${content.text}`}
+                    aria-label={`排序排队消息：${content.accessibleLabel}`}
                     title="拖动排序，或按上、下方向键调整"
                     disabled={!canReorder}
                     onPointerDown={(event) => {
@@ -779,8 +793,14 @@ export function MessageQueue({
                     />
                   </button>
                 )}
-                <span className="message-queue-text" title={content.text}>
+                <span
+                  className="message-queue-text"
+                  title={content.accessibleLabel}
+                >
                   {content.text}
+                  {content.canvasSummary && (
+                    <small> · {content.canvasSummary}</small>
+                  )}
                   {content.quotes.length > 0 && <small> · 来自任务分支</small>}
                   {content.references.length > 0 && (
                     <small> · {content.references.length} 个引用</small>
@@ -796,7 +816,7 @@ export function MessageQueue({
                   data-busy={rowPending ? "true" : undefined}
                 >
                   <IconButton
-                    label={`发送排队消息：${content.text}`}
+                    label={`发送排队消息：${content.accessibleLabel}`}
                     title="发送给 Agent（不中断当前任务）"
                     variant="ghost"
                     size="xs"
@@ -820,7 +840,7 @@ export function MessageQueue({
                     <ArrowUp size={13.5} />
                   </IconButton>
                   <IconButton
-                    label={`删除排队消息：${content.text}`}
+                    label={`删除排队消息：${content.accessibleLabel}`}
                     title="移除"
                     variant="ghost"
                     intent="danger"
@@ -850,7 +870,7 @@ export function MessageQueue({
                         provider: null,
                       })
                     }
-                    name={content.text}
+                    name={content.accessibleLabel}
                     edit={() =>
                       void act({
                         method: "take_queued_message",

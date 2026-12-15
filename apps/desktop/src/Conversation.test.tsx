@@ -19,7 +19,17 @@ import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { renderWithStatus } from "./test/renderWithStatus";
 import { Conversation } from "./Conversation";
 import { SessionMentionsContext } from "./SessionMentions";
-import { DraftStore } from "./drafts";
+import {
+  buildCanvasTaskMessage,
+  DESIGN_CANVAS_TASK_MARKER,
+  formatCanvasTaskPrompt,
+  type CanvasTaskPayload,
+} from "./designSystemDoc";
+import {
+  DraftStore,
+  patchScopedCanvasTask,
+  readScopedCanvasTask,
+} from "./drafts";
 import type { Event, Session } from "./protocol";
 const mocks = vi.hoisted(() => ({
   request: vi.fn(),
@@ -4041,6 +4051,744 @@ it("inserts an inline quote chip into the main composer at the caret, sends expa
       ".user-message .composer-inline-reference--quote",
     );
     expect(bubbleChip?.textContent).toContain("改动保持在工作区未提交");
+  } finally {
+    Range.prototype.getBoundingClientRect = origBounding;
+    Range.prototype.getClientRects = origRects;
+  }
+});
+
+it("isolates staged canvas tasks on shared new-task drafts across projects and hosts", async () => {
+  const p = props();
+  const taskA: CanvasTaskPayload = {
+    canvasId: "file:design/a.html",
+    hostId: "local",
+    projectId: "p-a",
+    canvasTitle: "Project A Landing",
+    sourcePath: "design/a.html",
+    annotations: [
+      {
+        id: "ann-a",
+        artboardId: "desktop",
+        artboardTitle: "Desktop",
+        x: 10,
+        y: 20,
+        comment: "Fix Project A header",
+      },
+    ],
+    tokenOverrides: [],
+  };
+  p.drafts.update(
+    "new-task",
+    patchScopedCanvasTask(
+      p.drafts.get("new-task"),
+      "local",
+      "p-a",
+      taskA,
+      true,
+    ),
+  );
+
+  // Project A sees its staged canvas task chip.
+  const view = render(
+    <Conversation {...p} hostId="local" projectId="p-a" projectName="Alpha" />,
+  );
+  expect(screen.getByRole("button", { name: "1 条画布标注" })).toBeTruthy();
+
+  // Switching to Project B on the same host hides Project A's canvas task and sending only sends Project B's text.
+  view.rerender(
+    <Conversation {...p} hostId="local" projectId="p-b" projectName="Beta" />,
+  );
+  expect(screen.queryByRole("button", { name: "1 条画布标注" })).toBeNull();
+
+  // Switching to another host with the same projectId also hides Project A's canvas task.
+  view.rerender(
+    <Conversation {...p} hostId="ssh-2" projectId="p-a" projectName="Alpha" />,
+  );
+  expect(screen.queryByRole("button", { name: "1 条画布标注" })).toBeNull();
+
+  // Submitting in Project B must NOT leak Project A's canvas task AND must preserve Project A's staged task.
+  view.rerender(
+    <Conversation {...p} hostId="local" projectId="p-b" projectName="Beta" />,
+  );
+  fireEvent.change(input(), { target: { value: "只发送给项目 B 的消息" } });
+  fireEvent.click(screen.getByRole("button", { name: "发送任务" }));
+  await waitFor(() => expect(p.send).toHaveBeenCalledTimes(1));
+  expect(p.send.mock.calls[0][0]).toBe("只发送给项目 B 的消息");
+  expect(p.send.mock.calls[0][0]).not.toContain("design/a.html");
+
+  // Switching back to Project A restores its staged canvas task intact.
+  expect(
+    readScopedCanvasTask(p.drafts.get("new-task"), "local", "p-a"),
+  ).toEqual(taskA);
+  view.rerender(
+    <Conversation {...p} hostId="local" projectId="p-a" projectName="Alpha" />,
+  );
+  expect(screen.getByRole("button", { name: "1 条画布标注" })).toBeTruthy();
+});
+
+it("preserves both tasks when editing a queued canvas task while the draft holds a different canvas, and keeps over-limit v1 messages lossless", async () => {
+  const p = props();
+  const canvasA: CanvasTaskPayload = {
+    canvasId: "file:design/a.html",
+    hostId: "local",
+    projectId: "p",
+    canvasTitle: "Canvas A",
+    sourcePath: "design/a.html",
+    annotations: [
+      {
+        id: "ann-a1",
+        artboardId: "desktop",
+        artboardTitle: "Desktop",
+        x: 10,
+        y: 20,
+        comment: "Keep A annotation intact",
+      },
+    ],
+    tokenOverrides: [],
+  };
+  const canvasB: CanvasTaskPayload = {
+    canvasId: "file:design/b.html",
+    hostId: "local",
+    projectId: "p",
+    canvasTitle: "Canvas B",
+    sourcePath: "design/b.html",
+    annotations: [
+      {
+        id: "ann-b1",
+        artboardId: "mobile",
+        artboardTitle: "Mobile",
+        x: 30,
+        y: 40,
+        comment: "Keep B annotation intact",
+      },
+    ],
+    tokenOverrides: [],
+  };
+
+  const entryB = {
+    request_id: "queued-canvas-b",
+    text: buildCanvasTaskMessage("请调整页面 B", canvasB),
+    model: null,
+    effort: null,
+    permission_mode: null,
+    revision: 0,
+    created_at: 1,
+  };
+
+  // Pre-existing historical v1 message with 31 multi-line annotations.
+  const thirtyOneAnns = Array.from({ length: 31 }, (_, i) => ({
+    id: `ann-over-${i + 1}`,
+    artboardId: "desktop",
+    artboardTitle: "Desktop",
+    x: 10 + i,
+    y: 20 + i,
+    comment: `第 ${i + 1} 条第一行\n第 ${i + 1} 条第二行约束`,
+  }));
+  const overLimitPayload: CanvasTaskPayload = {
+    canvasId: "file:design/over.html",
+    hostId: "local",
+    projectId: "p",
+    canvasTitle: "Over Canvas",
+    sourcePath: "design/over.html",
+    annotations: thirtyOneAnns,
+    tokenOverrides: [],
+  };
+  const overPrompt = formatCanvasTaskPrompt(overLimitPayload);
+  const overWire = `${overPrompt}${DESIGN_CANVAS_TASK_MARKER}${JSON.stringify({
+    version: 1,
+    bodyLength: overPrompt.length,
+    task: overLimitPayload,
+  })} -->`;
+  const entryOver = {
+    request_id: "queued-canvas-over",
+    text: overWire,
+    model: null,
+    effort: null,
+    permission_mode: null,
+    revision: 0,
+    created_at: 2,
+  };
+
+  let pending = [entryB, entryOver];
+  mocks.request.mockImplementation(async (_, command) => {
+    if (command.method === "message_queue") {
+      return {
+        kind: "message_queue",
+        entries: pending,
+        paused: false,
+        reason: null,
+      };
+    }
+    if (command.method === "take_queued_message") {
+      const taken = pending.find((e) => e.request_id === command.request_id)!;
+      pending = pending.filter((e) => e.request_id !== command.request_id);
+      return { kind: "queued_message_taken", entry: taken };
+    }
+    return { kind: "files", entries: [] };
+  });
+
+  const draftKey = JSON.stringify(["local", "s"]);
+  p.drafts.update(draftKey, { canvasTask: canvasA });
+
+  render(
+    <Conversation {...p} session={{ ...session("s"), status: "running" }} />,
+  );
+
+  // Edit queued Canvas B while draft already holds Canvas A -> A stays staged as chip, B's readable prompt moves into draft.text without v1 trailer!
+  fireEvent.click(
+    await screen.findByRole("button", {
+      name: /排队消息更多操作：请调整页面 B · 画布任务：Canvas B/,
+    }),
+  );
+  fireEvent.click(screen.getByRole("menuitem", { name: "编辑消息" }));
+
+  await waitFor(() => {
+    const updated = p.drafts.get(draftKey);
+    expect(updated.canvasTask?.canvasTitle).toBe("Canvas A");
+    expect(updated.canvasTask?.annotations[0]?.comment).toBe(
+      "Keep A annotation intact",
+    );
+    expect(updated.text).toContain("请调整页面 B");
+    expect(updated.text).toContain("Keep B annotation intact");
+    expect(updated.text).not.toContain("continue-canvas-task:v1");
+  });
+
+  // Clear draft and edit the 31-annotation historical message -> stays lossless (line 2 & #31 preserved, no lossy legacy truncation).
+  p.drafts.update(draftKey, { text: "", canvasTask: undefined });
+  fireEvent.click(
+    screen.getByRole("button", {
+      name: /排队消息更多操作：请根据右侧设计画布的标注任务更新/,
+    }),
+  );
+  fireEvent.click(screen.getByRole("menuitem", { name: "编辑消息" }));
+
+  await waitFor(() => {
+    const updated = p.drafts.get(draftKey);
+    expect(updated.canvasTask).toBeUndefined();
+    expect(updated.text).toContain("第 31 条第二行约束");
+    expect(updated.text).toContain("第 1 条第二行约束");
+  });
+});
+
+it("does not migrate a failed new-task canvas draft into an unrelated existing session upon subsequent navigation", async () => {
+  const p = props();
+  const alphaTask: CanvasTaskPayload = {
+    canvasId: "file:design/a.html",
+    hostId: "local",
+    projectId: "proj-a",
+    canvasTitle: "Alpha",
+    sourcePath: "design/a.html",
+    annotations: [
+      {
+        id: "ann-alpha",
+        artboardId: "desktop",
+        artboardTitle: "Alpha",
+        x: 1,
+        y: 2,
+        comment: "revise-Alpha",
+      },
+    ],
+    tokenOverrides: [],
+  };
+  p.drafts.update(
+    "new-task",
+    patchScopedCanvasTask(
+      p.drafts.get("new-task"),
+      "local",
+      "proj-a",
+      alphaTask,
+      true,
+    ),
+  );
+
+  // Step 1 & 2: Send from Project A's new-task, simulate create_session failing (`return false`, onSessionCreated never called).
+  p.send.mockResolvedValueOnce(false);
+  const view = render(
+    <Conversation
+      {...p}
+      hostId="local"
+      projectId="proj-a"
+      projectName="Alpha"
+      session={undefined}
+    />,
+  );
+  expect(screen.getByRole("button", { name: "1 条画布标注" })).toBeTruthy();
+  fireEvent.click(screen.getByRole("button", { name: "发送任务" }));
+  await waitFor(() => expect(p.send).toHaveBeenCalledTimes(1));
+
+  // Step 3: User navigates to an unrelated existing session in Project A and sends an unrelated question.
+  view.rerender(
+    <Conversation
+      {...p}
+      hostId="local"
+      projectId="proj-a"
+      projectName="Alpha"
+      session={{ ...session("existing-a"), status: "completed" }}
+    />,
+  );
+  expect(screen.queryByRole("button", { name: "1 条画布标注" })).toBeNull();
+  fireEvent.change(input(), {
+    target: { value: "UNRELATED EXISTING QUESTION" },
+  });
+  p.send.mockResolvedValueOnce(true);
+  fireEvent.click(screen.getByRole("button", { name: "发送任务" }));
+  await waitFor(() => expect(p.send).toHaveBeenCalledTimes(2));
+  expect(p.send.mock.calls[1][0]).toBe("UNRELATED EXISTING QUESTION");
+  expect(p.send.mock.calls[1][0]).not.toContain("revise-Alpha");
+
+  // Navigating to Project B also must not steal or clear Project A's failed new-task draft.
+  view.rerender(
+    <Conversation
+      {...p}
+      hostId="local"
+      projectId="proj-b"
+      projectName="Beta"
+      session={{ ...session("existing-b"), status: "completed" }}
+    />,
+  );
+  expect(screen.queryByRole("button", { name: "1 条画布标注" })).toBeNull();
+
+  // Returning to Project A's new-task still has the original staged canvas annotation intact.
+  expect(
+    readScopedCanvasTask(p.drafts.get("new-task"), "local", "proj-a"),
+  ).toEqual(alphaTask);
+  view.rerender(
+    <Conversation
+      {...p}
+      hostId="local"
+      projectId="proj-a"
+      projectName="Alpha"
+      session={undefined}
+    />,
+  );
+  expect(screen.getByRole("button", { name: "1 条画布标注" })).toBeTruthy();
+});
+
+it("restores queued canvas tasks from a re-registered SSH hostId as visible editable text and preserves long paths and comments on resend", async () => {
+  const p = props();
+  const deepDir = Array.from(
+    { length: 16 },
+    (_, i) => `segment_${String(i + 1).padStart(2, "0")}_design_module`,
+  ).join("/");
+  const longPath = `${deepDir}/checkout-screen-v2.canvas.json`;
+  expect(longPath.length).toBeGreaterThan(320);
+
+  // Entry 1: pure canvas task queued under an older SSH hostId ("ssh-old") before host re-registration.
+  const oldHostTask: CanvasTaskPayload = {
+    canvasId: "file:design/reconfigured.html",
+    hostId: "ssh-old",
+    projectId: "proj-remote",
+    canvasTitle: "Reconfigured Board",
+    sourcePath: "design/reconfigured.html",
+    annotations: [
+      {
+        id: "ann-ssh-old",
+        artboardId: "desktop",
+        artboardTitle: "Desktop",
+        x: 15,
+        y: 25,
+        comment: "Must remain visible after SSH hostId changes",
+      },
+    ],
+    tokenOverrides: [],
+  };
+  const entryOldHost = {
+    request_id: "q-old-ssh-host",
+    text: buildCanvasTaskMessage("", oldHostTask),
+    model: null,
+    effort: null,
+    permission_mode: null,
+    revision: 0,
+    created_at: 1,
+  };
+
+  // Entry 2: same-host canvas task with a 324+ char valid relative path.
+  const longPathTask: CanvasTaskPayload = {
+    canvasId: `file:${longPath}`,
+    hostId: "ssh-new",
+    projectId: "proj-remote",
+    canvasTitle: "Long Path Screen",
+    sourcePath: longPath,
+    annotations: [
+      {
+        id: "ann-long-path",
+        artboardId: "desktop",
+        artboardTitle: "Desktop",
+        x: 10,
+        y: 12,
+        comment: "Preserve complete nested file path",
+      },
+    ],
+    tokenOverrides: [],
+  };
+  const entryLongPath = {
+    request_id: "q-long-path",
+    text: buildCanvasTaskMessage("", longPathTask),
+    model: null,
+    effort: null,
+    permission_mode: null,
+    revision: 0,
+    created_at: 2,
+  };
+
+  // Entry 3: historical v1 queued message with a 4,027-char comment.
+  const tailLine = "\nFINAL-CONSTRAINT-MUST-NOT-TRUNCATE";
+  const overComment = `${"C".repeat(4027 - tailLine.length)}${tailLine}`;
+  const overCommentTask: CanvasTaskPayload = {
+    canvasId: "file:design/long-comment.html",
+    hostId: "ssh-new",
+    projectId: "proj-remote",
+    canvasTitle: "Long Comment",
+    sourcePath: "design/long-comment.html",
+    annotations: [
+      {
+        id: "ann-over-comment",
+        artboardId: "desktop",
+        artboardTitle: "Desktop",
+        x: 5,
+        y: 6,
+        comment: overComment,
+      },
+    ],
+    tokenOverrides: [],
+  };
+  const overPrompt = formatCanvasTaskPrompt(overCommentTask);
+  const entryOverComment = {
+    request_id: "q-over-comment",
+    text: `${overPrompt}${DESIGN_CANVAS_TASK_MARKER}${JSON.stringify({
+      version: 1,
+      bodyLength: overPrompt.length,
+      task: overCommentTask,
+    })} -->`,
+    model: null,
+    effort: null,
+    permission_mode: null,
+    revision: 0,
+    created_at: 3,
+  };
+
+  let pending = [entryOldHost, entryLongPath, entryOverComment];
+  mocks.request.mockImplementation(async (_, command) => {
+    if (command.method === "message_queue") {
+      return {
+        kind: "message_queue",
+        entries: pending,
+        paused: false,
+        reason: null,
+      };
+    }
+    if (command.method === "take_queued_message") {
+      const taken = pending.find((e) => e.request_id === command.request_id)!;
+      pending = pending.filter((e) => e.request_id !== command.request_id);
+      return { kind: "queued_message_taken", entry: taken };
+    }
+    return { kind: "files", entries: [] };
+  });
+
+  render(
+    <Conversation
+      {...p}
+      hostId="ssh-new"
+      projectId="proj-remote"
+      projectName="Remote"
+      session={{ ...session("s-remote"), status: "running" }}
+    />,
+  );
+
+  const remoteDraftKey = JSON.stringify(["ssh-new", "s-remote"]);
+
+  // 1. Edit the old-SSH-hostId queued canvas message -> restored as visible text, send button enabled & resends cleanly!
+  fireEvent.click(
+    await screen.findByRole("button", {
+      name: /排队消息更多操作：画布任务：Reconfigured Board/,
+    }),
+  );
+  fireEvent.click(screen.getByRole("menuitem", { name: "编辑消息" }));
+
+  await waitFor(() => {
+    const draft = p.drafts.get(remoteDraftKey);
+    expect(draft.canvasTask).toBeUndefined();
+    expect(draft.text).toContain(
+      "Must remain visible after SSH hostId changes",
+    );
+    expect(draft.text).not.toContain("continue-canvas-task:v1");
+    expect(screen.getByRole("textbox").textContent).toContain(
+      "Must remain visible after SSH hostId changes",
+    );
+  });
+  const enqueueBtn = screen.getByRole("button", {
+    name: "加入队列",
+  }) as HTMLButtonElement;
+  expect(enqueueBtn.disabled).toBe(false);
+  fireEvent.click(enqueueBtn);
+  await waitFor(() => expect(p.send).toHaveBeenCalledTimes(1));
+  expect(p.send.mock.calls[0][0]).toContain(
+    "Must remain visible after SSH hostId changes",
+  );
+
+  // 2. Edit & resend the 324+ char valid relative path canvas message -> full path & filename preserved intact!
+  fireEvent.click(
+    screen.getByRole("button", {
+      name: /排队消息更多操作：画布任务：Long Path Screen/,
+    }),
+  );
+  fireEvent.click(screen.getByRole("menuitem", { name: "编辑消息" }));
+  await waitFor(() => {
+    expect(screen.getByRole("button", { name: "1 条画布标注" })).toBeTruthy();
+  });
+  fireEvent.click(screen.getByRole("button", { name: "加入队列" }));
+  await waitFor(() => expect(p.send).toHaveBeenCalledTimes(2));
+  expect(p.send.mock.calls[1][0]).toContain(longPath);
+  expect(p.send.mock.calls[1][0]).toContain("checkout-screen-v2.canvas.json");
+
+  // 3. Edit & resend the historical 4,027-char comment v1 message -> tail constraint preserved without silent 4,000-char slicing!
+  fireEvent.click(
+    screen.getByRole("button", {
+      name: /排队消息更多操作：请根据右侧设计画布的标注任务更新 `design\/long-comment\.html`/,
+    }),
+  );
+  fireEvent.click(screen.getByRole("menuitem", { name: "编辑消息" }));
+  await waitFor(() => {
+    expect(p.drafts.get(remoteDraftKey).text).toContain(
+      "FINAL-CONSTRAINT-MUST-NOT-TRUNCATE",
+    );
+  });
+  fireEvent.click(screen.getByRole("button", { name: "加入队列" }));
+  await waitFor(() => expect(p.send).toHaveBeenCalledTimes(3));
+  expect(p.send.mock.calls[2][0]).toContain(
+    "FINAL-CONSTRAINT-MUST-NOT-TRUNCATE",
+  );
+});
+
+it("restores a deleted inline quote in DraftStore and submission after rich-editor undo", async () => {
+  const p = props();
+  const rectangle = {
+    left: 24,
+    top: 40,
+    right: 184,
+    bottom: 60,
+    width: 160,
+    height: 20,
+  } as DOMRect;
+  const origBounding = Range.prototype.getBoundingClientRect;
+  const origRects = Range.prototype.getClientRects;
+  Range.prototype.getBoundingClientRect = () => rectangle;
+  Range.prototype.getClientRects = () => [rectangle] as unknown as DOMRectList;
+  try {
+    const quoteText = "改动保持在工作区未提交，是否需要继续提交？";
+    const events: Event[] = [
+      {
+        seq: 1,
+        at: 1,
+        session_id: "a",
+        event: { kind: "user", text: "现状如何", request_id: "r1" },
+      },
+      {
+        seq: 2,
+        at: 2,
+        session_id: "a",
+        event: { kind: "text", text: quoteText },
+      },
+      {
+        seq: 3,
+        at: 3,
+        session_id: "a",
+        event: { kind: "state", status: "completed", message: null },
+      },
+    ];
+    const draftKey = JSON.stringify(["local", "a"]);
+    const view = render(
+      <Conversation {...p} session={session("a")} events={events} />,
+    );
+    await waitFor(() =>
+      expect(
+        view.container.querySelector('[data-history-loading="false"]'),
+      ).toBeTruthy(),
+    );
+
+    // 1. Enter TipTap rich mode via an ordered list item.
+    fireEvent.change(input(), { target: { value: "1. explain " } });
+    const rich = await waitFor(() => {
+      const box = screen.getByRole("textbox", { name: "任务输入" });
+      expect(box.classList.contains("composer-rich-input")).toBe(true);
+      return box;
+    });
+
+    // 2. Select assistant reply text and click Quote.
+    const replyNode = screen.getByText(quoteText);
+    const range = document.createRange();
+    range.selectNodeContents(replyNode);
+    window.getSelection()!.removeAllRanges();
+    window.getSelection()!.addRange(range);
+    fireEvent.mouseUp(replyNode);
+    fireEvent.click(screen.getByRole("menuitem", { name: "引用" }));
+
+    await waitFor(() => {
+      expect(
+        rich.querySelectorAll(".composer-inline-reference--quote"),
+      ).toHaveLength(1);
+      expect(p.drafts.get(draftKey).references.entries).toHaveLength(1);
+    });
+
+    // 3. Delete the quote chip in TipTap and confirm both editor and DraftStore drop it.
+    const pmEditor = (
+      rich as unknown as { editor: import("@tiptap/core").Editor }
+    ).editor;
+    act(() => {
+      const { doc } = pmEditor.state;
+      let chipPos = -1;
+      doc.descendants((node, pos) => {
+        if (node.type.name === "referenceChip" && chipPos === -1) {
+          chipPos = pos;
+          return false;
+        }
+        return true;
+      });
+      expect(chipPos).toBeGreaterThanOrEqual(0);
+      pmEditor.view.dispatch(pmEditor.state.tr.delete(chipPos, chipPos + 1));
+    });
+    await waitFor(() => {
+      expect(
+        rich.querySelectorAll(".composer-inline-reference--quote"),
+      ).toHaveLength(0);
+      expect(p.drafts.get(draftKey).references.entries).toHaveLength(0);
+    });
+
+    // 4. Undo deletion in TipTap -> chip reappears AND DraftStore restores the quote metadata.
+    act(() => {
+      expect(pmEditor.commands.undo()).toBe(true);
+    });
+    await waitFor(() => {
+      expect(
+        rich.querySelectorAll(".composer-inline-reference--quote"),
+      ).toHaveLength(1);
+      expect(p.drafts.get(draftKey).references.entries).toHaveLength(1);
+      expect(p.drafts.get(draftKey).references.entries[0]?.quoteRef?.text).toBe(
+        quoteText,
+      );
+    });
+
+    // 5. Continue editing and submit -> sent prompt contains the restored quote.
+    act(() => {
+      const endPos = pmEditor.state.doc.content.size - 2;
+      pmEditor.view.dispatch(
+        pmEditor.state.tr.insertText(" more", endPos, endPos),
+      );
+    });
+    fireEvent.click(screen.getByRole("button", { name: "发送任务" }));
+    await waitFor(() => expect(p.send).toHaveBeenCalledTimes(1));
+    const sentPrompt = p.send.mock.calls[0][0];
+    expect(sentPrompt).toContain(`「${quoteText}」`);
+    expect(sentPrompt).toContain("more");
+    const parsed = userMessageContent(sentPrompt);
+    expect(parsed.references).toEqual([
+      expect.objectContaining({ quoteRef: { text: quoteText } }),
+    ]);
+  } finally {
+    Range.prototype.getBoundingClientRect = origBounding;
+    Range.prototype.getClientRects = origRects;
+  }
+});
+
+it("rejects inserting an inline quote while the caret is inside a Markdown fenced code block", async () => {
+  const { TextSelection } = await import("@tiptap/pm/state");
+  const p = props();
+  const rectangle = {
+    left: 24,
+    top: 40,
+    right: 184,
+    bottom: 60,
+    width: 160,
+    height: 20,
+  } as DOMRect;
+  const origBounding = Range.prototype.getBoundingClientRect;
+  const origRects = Range.prototype.getClientRects;
+  Range.prototype.getBoundingClientRect = () => rectangle;
+  Range.prototype.getClientRects = () => [rectangle] as unknown as DOMRectList;
+  try {
+    const quoteText = "改动保持在工作区未提交，是否需要继续提交？";
+    const events: Event[] = [
+      {
+        seq: 1,
+        at: 1,
+        session_id: "a",
+        event: { kind: "user", text: "现状如何", request_id: "r1" },
+      },
+      {
+        seq: 2,
+        at: 2,
+        session_id: "a",
+        event: { kind: "text", text: quoteText },
+      },
+      {
+        seq: 3,
+        at: 3,
+        session_id: "a",
+        event: { kind: "state", status: "completed", message: null },
+      },
+    ];
+    const draftKey = JSON.stringify(["local", "a"]);
+    const view = render(
+      <Conversation {...p} session={session("a")} events={events} />,
+    );
+    await waitFor(() =>
+      expect(
+        view.container.querySelector('[data-history-loading="false"]'),
+      ).toBeTruthy(),
+    );
+
+    const fencedCode = "```ts\nconst a = 1;\n```";
+    fireEvent.change(input(), { target: { value: fencedCode } });
+    const rich = await waitFor(() => {
+      const box = screen.getByRole("textbox", { name: "任务输入" });
+      expect(box.querySelector("pre code")).toBeTruthy();
+      return box;
+    });
+
+    // Place TipTap caret inside `const a = 1;` inside the fenced codeBlock.
+    const pmEditor = (
+      rich as unknown as { editor: import("@tiptap/core").Editor }
+    ).editor;
+    act(() => {
+      let insidePos = -1;
+      pmEditor.state.doc.descendants((node, pos) => {
+        if (node.type.name === "codeBlock" && insidePos === -1) {
+          insidePos = pos + 1 + "const".length;
+          return false;
+        }
+        return true;
+      });
+      expect(insidePos).toBeGreaterThan(0);
+      pmEditor.view.dispatch(
+        pmEditor.state.tr.setSelection(
+          TextSelection.create(pmEditor.state.doc, insidePos),
+        ),
+      );
+    });
+
+    // Select assistant reply and click Quote -> rejected cleanly without desyncing editor and draft.
+    const replyNode = screen.getByText(quoteText);
+    const range = document.createRange();
+    range.selectNodeContents(replyNode);
+    window.getSelection()!.removeAllRanges();
+    window.getSelection()!.addRange(range);
+    fireEvent.mouseUp(replyNode);
+    fireEvent.click(screen.getByRole("menuitem", { name: "引用" }));
+
+    expect(
+      await screen.findByText(
+        "代码块内暂不支持插入内联引用，请先将光标移出代码块。",
+      ),
+    ).toBeTruthy();
+    expect(
+      rich.querySelectorAll(".composer-inline-reference--quote"),
+    ).toHaveLength(0);
+    expect(p.drafts.get(draftKey).references.entries).toHaveLength(0);
+
+    fireEvent.click(screen.getByRole("button", { name: "发送任务" }));
+    await waitFor(() => expect(p.send).toHaveBeenCalledTimes(1));
+    expect(p.send.mock.calls[0][0]).toBe(fencedCode);
+    expect(p.send.mock.calls[0][0]).not.toContain(quoteText);
   } finally {
     Range.prototype.getBoundingClientRect = origBounding;
     Range.prototype.getClientRects = origRects;

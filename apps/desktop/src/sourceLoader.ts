@@ -17,6 +17,7 @@ export async function loadSource(
   valid: () => boolean,
   full = false,
   method: "preview_source" | "preview_message_image" = "preview_source",
+  maxBytes?: number,
 ): Promise<SourceData> {
   const chunks: Uint8Array[] = [];
   let offset = 0,
@@ -72,18 +73,29 @@ export async function loadSource(
     mime = response.mime_type;
     size = response.size;
     const media = /^(image\/|video\/|application\/pdf$)/.test(mime);
-    const limit = full
+    const defaultLimit = full
       ? 32 * 1024 * 1024
       : media
         ? 16 * 1024 * 1024
         : mime === "text/plain"
           ? 512 * 1024
           : 65536;
-    if ((full || media) && size > limit)
+    const limit =
+      typeof maxBytes === "number" && maxBytes > 0
+        ? Math.min(defaultLimit, maxBytes)
+        : defaultLimit;
+    if (maxBytes === undefined && (full || media) && size > limit)
       throw new Error(`来源超过 ${limit / 1024 / 1024} MiB 预览上限`);
-    if (response.next > limit) throw new Error("来源预览超出读取上限");
-    chunks.push(chunkBytes);
-    offset = response.next;
+    if (maxBytes === undefined && response.next > limit)
+      throw new Error("来源预览超出读取上限");
+    const remaining = Math.max(0, limit - offset);
+    const slice =
+      chunkBytes.length > remaining
+        ? chunkBytes.subarray(0, remaining)
+        : chunkBytes;
+    const clipped = slice.length < chunkBytes.length;
+    chunks.push(slice);
+    offset += slice.length;
     if (!response.has_more || offset >= limit) {
       const bytes = new Uint8Array(offset);
       let cursor = 0;
@@ -91,7 +103,12 @@ export async function loadSource(
         bytes.set(chunk, cursor);
         cursor += chunk.length;
       }
-      return { bytes, mime, size, truncated: response.has_more };
+      return {
+        bytes,
+        mime,
+        size,
+        truncated: response.has_more || clipped || size > offset,
+      };
     }
   }
   throw new Error("来源预览已取消");

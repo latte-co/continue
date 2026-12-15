@@ -4,6 +4,7 @@ mod browser_native;
 pub mod lifecycle;
 mod paste;
 mod pending_close;
+pub mod prototype_sandbox;
 mod providers;
 pub mod request_channels;
 mod source_preview;
@@ -2639,7 +2640,18 @@ pub fn run() {
         .manage(Connections::default())
         .manage(FrontendLogLimiter::default())
         .manage(browser::Tools::default())
-        .manage(browser_downloads::Downloads::default());
+        .manage(browser_downloads::Downloads::default())
+        .manage(prototype_sandbox::PrototypeSandboxStore::default())
+        .register_uri_scheme_protocol(prototype_sandbox::SANDBOX_SCHEME, |ctx, req| {
+            let store = ctx
+                .app_handle()
+                .state::<prototype_sandbox::PrototypeSandboxStore>();
+            prototype_sandbox::build_protocol_response(
+                &store,
+                req.method().as_str(),
+                req.uri().path(),
+            )
+        });
     #[cfg(target_os = "macos")]
     let builder = builder
         .manage(WebContentRecoveryGuard::default())
@@ -2703,8 +2715,12 @@ pub fn run() {
             if webview.label() == "main"
                 && matches!(payload.event(), tauri::webview::PageLoadEvent::Started)
             {
-                // Reclaim any child browser WKWebViews orphaned by a main WebView reload or crash.
+                // Reclaim any child browser WKWebViews and ephemeral sandbox docs orphaned by a main reload.
                 browser::close_all(webview.app_handle());
+                webview
+                    .app_handle()
+                    .state::<prototype_sandbox::PrototypeSandboxStore>()
+                    .clear();
                 #[cfg(target_os = "macos")]
                 webview
                     .app_handle()
@@ -2759,6 +2775,8 @@ pub fn run() {
             choose_reference_path,
             source_preview::system_preview,
             source_preview::preview_pdf,
+            prototype_sandbox::prototype_sandbox_register,
+            prototype_sandbox::prototype_sandbox_release,
             paste::clipboard_file_paths,
             paste::copy_image,
             paste::paste_stage,

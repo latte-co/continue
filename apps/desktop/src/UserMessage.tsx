@@ -15,7 +15,11 @@ import {
   userMessageContent,
   type ForwardedQuoteSource,
 } from "./annotations";
-import { AnnotationSummary, ForwardedQuoteSummary } from "./AnnotationUI";
+import {
+  AnnotationSummary,
+  CanvasTaskSummary,
+  ForwardedQuoteSummary,
+} from "./AnnotationUI";
 
 export const UserMessage = memo(function UserMessage({
   text,
@@ -71,7 +75,9 @@ export const UserMessage = memo(function UserMessage({
   return (
     <ImageGalleryBoundary>
       <div className="user-message-group">
-        {(content.quotes.length > 0 || content.annotations.length > 0) && (
+        {(content.quotes.length > 0 ||
+          content.annotations.length > 0 ||
+          content.canvasTask) && (
           <div className="user-message-chips">
             {quoteSource && content.quotes.length > 0 && (
               <ForwardedQuoteSummary
@@ -81,12 +87,22 @@ export const UserMessage = memo(function UserMessage({
               />
             )}
             <AnnotationSummary entries={content.annotations} active={active} />
+            {content.canvasTask && (
+              <CanvasTaskSummary task={content.canvasTask} active={active} />
+            )}
           </div>
         )}
         {blockReferences.length > 0 && (
           <div className="user-message-attachments" aria-label="消息附件">
             {blockReferences.map((reference, index) =>
-              !reference.directory && referenceKind(reference) === "image" ? (
+              reference.quoteRef || reference.sessionRef ? (
+                <UserInlineReferenceChip
+                  key={`${reference.path}:${index}`}
+                  reference={reference}
+                  currentHostId={hostId}
+                />
+              ) : !reference.directory &&
+                referenceKind(reference) === "image" ? (
                 <AttachmentImage
                   key={`${reference.path}:${index}`}
                   reference={reference}
@@ -97,12 +113,6 @@ export const UserMessage = memo(function UserMessage({
                   sessionId={sessionId}
                   connected={connected}
                   active={active}
-                />
-              ) : reference.sessionRef ? (
-                <UserInlineReferenceChip
-                  key={`${reference.path}:${index}`}
-                  reference={reference}
-                  currentHostId={hostId}
                 />
               ) : (
                 <span
@@ -128,8 +138,13 @@ export const UserMessage = memo(function UserMessage({
                 text={content.text}
                 inlineReferences={inlineReferences}
                 renderInlineReference={(reference) =>
-                  !reference.directory &&
-                  referenceKind(reference) === "image" ? (
+                  reference.quoteRef || reference.sessionRef ? (
+                    <UserInlineReferenceChip
+                      reference={reference}
+                      currentHostId={hostId}
+                    />
+                  ) : !reference.directory &&
+                    referenceKind(reference) === "image" ? (
                     <span
                       className="composer-inline-reference user-inline-reference"
                       title={reference.path}

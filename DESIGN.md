@@ -414,8 +414,9 @@ To keep every page visually calm, dense, and cohesive:
    inline Quote action (`引用` / `⌘L`) in both the main conversation and task
    branches, inserting a borderless atomic `❝` quote chip
    (`.composer-inline-reference--quote`) directly into the active composer text
-   flow and sent user message bubble with a hover tooltip showing the full
-   quoted passage.
+   flow and sent user message bubble with a hover tooltip preview and a
+   click-to-open scrollable full-quote popover (supporting copy and, inside the
+   composer, removal).
 
 ---
 

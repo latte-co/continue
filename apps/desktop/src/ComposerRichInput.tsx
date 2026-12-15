@@ -31,6 +31,7 @@ import {
   TableHeader,
   TableRow,
 } from "@tiptap/extension-table";
+import { closeHistory } from "@tiptap/pm/history";
 import type { Node as ProseMirrorNode, ResolvedPos } from "@tiptap/pm/model";
 import { AllSelection, NodeSelection, TextSelection } from "@tiptap/pm/state";
 import { CellSelection } from "@tiptap/pm/tables";
@@ -1833,6 +1834,9 @@ export const ComposerRichInput = forwardRef<InlineReferenceInputHandle, Props>(
           props.activeCommandTriggerStart,
         );
         editor.commands.setContent(nextDoc, { emitUpdate: false });
+        // Seal the external sync as its own undo boundary so an immediate
+        // follow-up edit (e.g. Backspace within 500ms) is not merged with it.
+        editor.view.dispatch(closeHistory(editor.state.tr));
         lastSerializedSig.current = incomingSig;
         collectImageTargets();
         if (focused) {
@@ -1895,6 +1899,14 @@ export const ComposerRichInput = forwardRef<InlineReferenceInputHandle, Props>(
             afterPath,
             selectedPaths: [],
           };
+        },
+        isInCodeBlock: () => {
+          if (!editor || editor.isDestroyed) return false;
+          const { $from, $to } = editor.state.selection;
+          return (
+            $from.parent.type.name === "codeBlock" ||
+            $to.parent.type.name === "codeBlock"
+          );
         },
       }),
       [editor],

@@ -6,6 +6,7 @@ import {
   annotationMessage,
   annotationPrompt,
   annotationRange,
+  composeUserPrompt,
   extractForwardedQuotes,
   forwardedQuotePrompt,
   selectedAnnotation,
@@ -13,6 +14,7 @@ import {
   type Annotation,
   MAX_QUOTE,
 } from "./annotations";
+import type { CanvasTaskPayload } from "./designSystemDoc";
 import { referencePrompt } from "./referenceMessage";
 
 const entry: Annotation = {
@@ -301,4 +303,170 @@ it("extracts multi-paragraph and multi-item cross-conversation quotes while real
     quotes: ["历史侧聊引用"],
     references: [],
   });
+});
+
+it("composes and round-trips inline quotes with whitespace, annotations, skills, forwarded quotes, and canvas tasks without offset drift", () => {
+  // Scenario B: leading/trailing spaces + mid-text inline quote + annotations.
+  const annotatedPrompt = composeUserPrompt({
+    text: "  AB  ",
+    references: [
+      {
+        path: "quote://mid",
+        name: "quote",
+        directory: false,
+        inlineOffset: 3,
+        quoteRef: { text: "quote" },
+      },
+    ],
+    annotations: [entry],
+  });
+  expect(annotatedPrompt.startsWith(`A「quote」B${annotationMarker}`)).toBe(
+    true,
+  );
+  const parsedAnnotated = userMessageContent(annotatedPrompt);
+  expect(parsedAnnotated.text).toBe("AB");
+  expect(parsedAnnotated.annotations).toEqual([entry]);
+  expect(parsedAnnotated.references).toEqual([
+    {
+      path: "quote://0:1",
+      name: "quote",
+      directory: false,
+      inlineOffset: 1,
+      quoteRef: { text: "quote" },
+    },
+  ]);
+
+  // Skill command + space + inline quote + trailing forwarded quote.
+  const skillWithQuotes = composeUserPrompt({
+    text: "/fix-ci ",
+    references: [
+      {
+        path: "quote://log",
+        name: "日志",
+        directory: false,
+        inlineOffset: "/fix-ci ".length,
+        quoteRef: { text: "日志" },
+      },
+    ],
+    forwardedQuotes: ["主会话报错上下文"],
+    isSkill: true,
+  });
+  expect(
+    skillWithQuotes.startsWith("/fix-ci 「日志」\n\n> 主会话报错上下文"),
+  ).toBe(true);
+  const parsedSkill = userMessageContent(skillWithQuotes);
+  expect(
+    extractForwardedQuotes(
+      parsedSkill.text,
+      parsedSkill.references,
+      parsedSkill.forwardedQuoteManifest,
+    ),
+  ).toEqual({
+    text: "/fix-ci ",
+    quotes: ["主会话报错上下文"],
+    references: [
+      {
+        path: "quote://0:8",
+        name: "日志",
+        directory: false,
+        inlineOffset: 8,
+        quoteRef: { text: "日志" },
+      },
+    ],
+  });
+
+  // Leading forwarded quote + quote-only inline quote (no extra user prose).
+  const quoteOnlyForwarded = composeUserPrompt({
+    text: "",
+    references: [
+      {
+        path: "quote://only",
+        name: "分支结论",
+        directory: false,
+        inlineOffset: 0,
+        quoteRef: { text: "分支结论" },
+      },
+    ],
+    forwardedQuotes: ["侧聊来源段落"],
+    isSkill: false,
+  });
+  expect(quoteOnlyForwarded.startsWith("> 侧聊来源段落\n\n「分支结论」")).toBe(
+    true,
+  );
+  const parsedOnlyForwarded = userMessageContent(quoteOnlyForwarded);
+  expect(
+    extractForwardedQuotes(
+      parsedOnlyForwarded.text,
+      parsedOnlyForwarded.references,
+      parsedOnlyForwarded.forwardedQuoteManifest,
+    ),
+  ).toEqual({
+    text: "",
+    quotes: ["侧聊来源段落"],
+    references: [
+      {
+        path: "quote://0:10",
+        name: "分支结论",
+        directory: false,
+        inlineOffset: 0,
+        quoteRef: { text: "分支结论" },
+      },
+    ],
+  });
+
+  // Mixed inline quote + @file + canvas task + annotation.
+  const canvasTask: CanvasTaskPayload = {
+    canvasTitle: "Demo Board",
+    sourcePath: "design/demo.html",
+    annotations: [
+      {
+        id: "c1",
+        artboardId: "b1",
+        artboardTitle: "Main",
+        x: 10,
+        y: 20,
+        comment: "Tighten spacing",
+      },
+    ],
+    tokenOverrides: [],
+  };
+  const mixedPrompt = composeUserPrompt({
+    text: "  结合  调整 ",
+    references: [
+      {
+        path: "quote://q",
+        name: "原句",
+        directory: false,
+        inlineOffset: 5,
+        quoteRef: { text: "原句" },
+      },
+      {
+        name: "app.ts",
+        path: "src/app.ts",
+        directory: false,
+        inlineOffset: 8,
+      },
+    ],
+    annotations: [commentlessEntry],
+    canvasTask,
+  });
+  const parsedMixed = userMessageContent(mixedPrompt);
+  expect(parsedMixed.text).toBe("结合  调整");
+  expect(parsedMixed.canvasTask?.canvasTitle).toBe("Demo Board");
+  expect(parsedMixed.annotations).toEqual([commentlessEntry]);
+  expect(parsedMixed.references).toEqual([
+    {
+      path: "quote://0:3",
+      name: "原句",
+      directory: false,
+      inlineOffset: 3,
+      quoteRef: { text: "原句" },
+    },
+    {
+      name: "app.ts",
+      path: "src/app.ts",
+      directory: false,
+      inlineOffset: 6,
+    },
+  ]);
 });

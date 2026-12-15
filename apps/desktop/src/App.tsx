@@ -6,7 +6,11 @@ import { useAppLifecycle } from "./appLifecycle";
 import { StatusCenter } from "./StatusCenter";
 import { useStatusNotices, type StatusNotice } from "./statusNotices";
 import { useCallback, useEffect, useRef, useState } from "react";
-import { DraftStore } from "./drafts";
+import {
+  DraftStore,
+  patchScopedCanvasTask,
+  readScopedCanvasTask,
+} from "./drafts";
 import { Folder, PanelRight, SquarePen } from "lucide-react";
 import { request, message } from "./api";
 import { closeSideChat, SideChat, sideDraftKey } from "./SideChat";
@@ -29,6 +33,16 @@ import { useSubagents } from "./useSubagents";
 import { IconButton, SplitHandle, StageIsland, Topbar } from "./ui";
 import { latestTurnChanges } from "./transcript";
 import {
+  buildCanvasTaskMessage,
+  canvasTaskError,
+  canvasTaskMatchesScope,
+  mergeCanvasTasks,
+  type CanvasTaskPayload,
+} from "./designSystemDoc";
+import { formatDesignTitleFromPath } from "./prototypeSandbox";
+import {
+  focusOpenDesignCanvasFile,
+  openDesignCanvas,
   openWorkspaceResource,
   openHtmlPreview,
   openTaskInfo,
@@ -59,6 +73,50 @@ export default function App() {
             markdownPreview: isMarkdownFile(path),
           }),
     [workbench.workspaceId],
+  );
+  const openCanvasFile = useCallback(
+    (path: string) => {
+      try {
+        openDesignCanvas(workbench.workspaceId, {
+          title: formatDesignTitleFromPath(path),
+          source: { type: "file", path },
+          hostId: workbench.hostId,
+          hostName: workbench.host.name,
+          project: workbench.project,
+        });
+      } catch (cause) {
+        workbench.setError(message(cause));
+      }
+    },
+    [workbench],
+  );
+  const openInlineCanvas = useCallback(
+    (payload: {
+      kind: "html" | "canvas";
+      title: string;
+      explicitTitle?: boolean;
+      code: string;
+      focusArtboardId?: string;
+    }) => {
+      try {
+        openDesignCanvas(workbench.workspaceId, {
+          title: payload.title,
+          explicitTitle: payload.explicitTitle,
+          focusArtboardId: payload.focusArtboardId,
+          source: {
+            type: "inline",
+            format: payload.kind,
+            code: payload.code,
+          },
+          hostId: workbench.hostId,
+          hostName: workbench.host.name,
+          project: workbench.project,
+        });
+      } catch (cause) {
+        workbench.setError(message(cause));
+      }
+    },
+    [workbench],
   );
   const drafts = useRef(new DraftStore()).current;
   const historyScope = JSON.stringify([
@@ -102,6 +160,21 @@ export default function App() {
   const openProjectHtmlPreview = useCallback(
     (target: HtmlPreviewRequest) => {
       try {
+        // When the same project HTML file is already open in Design Canvas,
+        // plain left-click returns directly to that canvas tab instead of
+        // spawning a duplicate preview tab. Cmd/Ctrl+click or "new tab"
+        // always opens a built-in HTML preview tab explicitly.
+        if (
+          !target.newTab &&
+          target.source === "project" &&
+          focusOpenDesignCanvasFile(workbench.workspaceId, {
+            path: target.path,
+            hostId,
+            projectId: project?.id,
+          })
+        ) {
+          return;
+        }
         openHtmlPreview(
           workbench.workspaceId,
           {
@@ -161,6 +234,9 @@ export default function App() {
         lastTurn.undo,
         lastTurn.interrupted,
         lastTurn.background_pending,
+        lastTurn.summary.entries.length,
+        lastTurn.summary.added,
+        lastTurn.summary.removed,
       ])
     : undefined;
   const showSubagents = () => openSubagents(workbench.workspaceId);
@@ -286,6 +362,107 @@ export default function App() {
   const quoteInSide = useCallback((text: string) => {
     void showSideRef.current(text, true);
   }, []);
+  const canStageDesignTask = !session?.archived;
+  const stageDesignTaskCb = useCallback(
+    (task: string | CanvasTaskPayload): string | void => {
+      const key = session ? JSON.stringify([hostId, session.id]) : "new-task";
+      const current = drafts.get(key);
+      if (typeof task === "string") {
+        const trimmed = task.trim();
+        if (!trimmed) return;
+        drafts.update(key, {
+          text: [current.text.trim(), trimmed].filter(Boolean).join("\n\n"),
+        });
+      } else {
+        const scopedTask: CanvasTaskPayload = {
+          ...task,
+          hostId: task.hostId ?? hostId,
+          projectId: task.projectId ?? project?.id ?? "",
+        };
+        if (!canvasTaskMatchesScope(scopedTask, hostId, project?.id)) {
+          return "当前画布属于其他主机或项目，无法添加到此对话。";
+        }
+        const taskErr = canvasTaskError(scopedTask);
+        if (taskErr) return taskErr;
+        const existingInScope = readScopedCanvasTask(
+          current,
+          hostId,
+          project?.id,
+        );
+        const merged = mergeCanvasTasks(existingInScope, scopedTask);
+        if (!merged.ok) {
+          return merged.error;
+        }
+        drafts.update(
+          key,
+          patchScopedCanvasTask(
+            current,
+            hostId,
+            project?.id,
+            merged.task,
+            !session,
+          ),
+        );
+      }
+      if (
+        workbench.workspace.expanded &&
+        !workbench.workspace.conversationActive
+      ) {
+        updateWorkspace(workbench.workspaceId, {
+          conversationActive: true,
+        });
+      }
+      setMainComposerFocus((value) => value + 1);
+    },
+    [
+      drafts,
+      hostId,
+      project?.id,
+      session,
+      workbench.workspace.conversationActive,
+      workbench.workspace.expanded,
+      workbench.workspaceId,
+    ],
+  );
+  const stageDesignTask = canStageDesignTask ? stageDesignTaskCb : undefined;
+  const directSubmitRef = useRef<((text: string) => Promise<boolean>) | null>(
+    null,
+  );
+  const registerDirectSubmit = useCallback(
+    (fn: ((text: string) => Promise<boolean>) | null) => {
+      directSubmitRef.current = fn;
+    },
+    [],
+  );
+  const canSendDesignTask =
+    connected && (agent?.available ?? false) && (!session || !session.archived);
+  const sendDesignTaskCb = useCallback(
+    async (task: string | CanvasTaskPayload) => {
+      let wireText = "";
+      if (typeof task === "string") {
+        wireText = task.trim();
+      } else {
+        const scopedTask: CanvasTaskPayload = {
+          ...task,
+          hostId: task.hostId ?? hostId,
+          projectId: task.projectId ?? project?.id ?? "",
+        };
+        if (!canvasTaskMatchesScope(scopedTask, hostId, project?.id)) {
+          return false;
+        }
+        if (canvasTaskError(scopedTask)) {
+          return false;
+        }
+        wireText = buildCanvasTaskMessage("", scopedTask);
+      }
+      if (!wireText) return false;
+      const submitFn = directSubmitRef.current;
+      if (!submitFn) return false;
+      return submitFn(wireText);
+    },
+    [hostId, project?.id],
+  );
+  const sendDesignTask = canSendDesignTask ? sendDesignTaskCb : undefined;
   const addToMainChat =
     session && !session.archived
       ? (quote: string) => {
@@ -459,6 +636,10 @@ export default function App() {
                 }}
                 openFile={openProjectFile}
                 openHtmlPreview={openProjectHtmlPreview}
+                openCanvasFile={openCanvasFile}
+                openInlineCanvas={openInlineCanvas}
+                stageDesignTask={stageDesignTask}
+                registerDirectSubmit={registerDirectSubmit}
                 openModelSettings={() => {
                   workbench.setSettingsReturnToProject(false);
                   workbench.setSettingsTab("providers");
@@ -575,6 +756,8 @@ export default function App() {
               parentEvents={events}
               openFile={openProjectFile}
               openHtmlPreview={openProjectHtmlPreview}
+              stageDesignTask={stageDesignTask}
+              sendDesignTask={sendDesignTask}
               canOpenSideChat={canOpenSide}
               closeSideChat={
                 session

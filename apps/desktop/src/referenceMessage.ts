@@ -22,22 +22,18 @@ const MAX_INLINE_QUOTE_MANIFEST = 4096;
 const INLINE_QUOTE_OPEN = "「";
 const INLINE_QUOTE_CLOSE = "」";
 
-function trimPreservingInlineOffsets(
+export function trimPreservingInlineOffsets(
   text: string,
   references: ComposerReference[],
 ): { trimmed: string; adjustOffset: (rawOffset: number) => number } {
-  const inlineOffsets = references
-    .filter(
-      (entry) =>
-        !entry.attachmentKind &&
-        typeof entry.inlineOffset === "number" &&
-        Number.isFinite(entry.inlineOffset),
-    )
-    .map((entry) =>
-      Math.max(0, Math.min(text.length, Math.trunc(entry.inlineOffset!))),
-    );
+  const inlineRefs = references.filter(
+    (entry) =>
+      !entry.attachmentKind &&
+      typeof entry.inlineOffset === "number" &&
+      Number.isFinite(entry.inlineOffset),
+  );
 
-  if (inlineOffsets.length === 0) {
+  if (inlineRefs.length === 0) {
     const leading = text.length - text.trimStart().length;
     const trimmed = text.trim();
     return {
@@ -47,12 +43,25 @@ function trimPreservingInlineOffsets(
     };
   }
 
+  const inlineOffsets = inlineRefs.map((entry) =>
+    Math.max(0, Math.min(text.length, Math.trunc(entry.inlineOffset!))),
+  );
+  const quoteOffsets = inlineRefs
+    .filter((entry) => !!entry.quoteRef)
+    .map((entry) =>
+      Math.max(0, Math.min(text.length, Math.trunc(entry.inlineOffset!))),
+    );
   const minChip = Math.min(...inlineOffsets);
   const maxChip = Math.max(...inlineOffsets);
+  const hasQuotes = quoteOffsets.length > 0;
+  const minQuote = hasQuotes ? Math.min(...quoteOffsets) : Infinity;
+  const maxQuote = hasQuotes ? Math.max(...quoteOffsets) : -Infinity;
+
   let start = 0;
   while (start < text.length) {
     const ch = text[start];
     if (ch === " " || ch === "\t" || ch === "\r") {
+      if (hasQuotes && start >= minQuote) break;
       start++;
       continue;
     }
@@ -66,6 +75,7 @@ function trimPreservingInlineOffsets(
   while (end > start) {
     const ch = text[end - 1];
     if (ch === " " || ch === "\t" || ch === "\r") {
+      if (hasQuotes && end <= maxQuote) break;
       end--;
       continue;
     }
@@ -77,6 +87,21 @@ function trimPreservingInlineOffsets(
   }
   const sliced = text.slice(start, end);
   if (!sliced.trim()) {
+    if (hasQuotes) {
+      const innerStart = Math.max(start, minQuote);
+      const innerEnd = Math.min(end, maxQuote);
+      if (innerStart < innerEnd) {
+        const between = text.slice(innerStart, innerEnd);
+        return {
+          trimmed: between,
+          adjustOffset: (rawOffset) =>
+            Math.max(
+              0,
+              Math.min(between.length, Math.trunc(rawOffset) - innerStart),
+            ),
+        };
+      }
+    }
     return {
       trimmed: "",
       adjustOffset: () => 0,
@@ -116,7 +141,7 @@ function decodePart(raw: string | undefined): string {
   }
 }
 
-interface InlineQuoteSpan {
+export interface InlineQuoteSpan {
   s: number;
   e: number;
 }
@@ -259,9 +284,24 @@ function extractInlineQuotes(
   };
 }
 
-/** The same bounded manifest is sent to the Agent and persisted with the request. */
-export function referencePrompt(text: string, references: ComposerReference[]) {
-  if (!references.length) return text.trim();
+export function appendInlineQuoteManifest(
+  text: string,
+  spans: readonly InlineQuoteSpan[],
+): string {
+  if (!spans.length) return text;
+  return `${text}${inlineQuoteMarker}${JSON.stringify(
+    spans.map(({ s, e }) => ({ s, e })),
+  )}${inlineQuoteSuffix}`;
+}
+
+export function expandInlineQuotesInText(
+  text: string,
+  references: ComposerReference[],
+): {
+  text: string;
+  spans: InlineQuoteSpan[];
+  references: ComposerReference[];
+} {
   const { trimmed, adjustOffset } = trimPreservingInlineOffsets(
     text,
     references,
@@ -302,60 +342,97 @@ export function referencePrompt(text: string, references: ComposerReference[]) {
     otherItems.push({ entry, inlineOffset, originalIndex });
   });
 
-  let expandedBody = trimmed;
-  let shiftedOther = otherItems;
-  if (quoteItems.length > 0) {
-    quoteItems.sort(
-      (a, b) => a.offset - b.offset || a.originalIndex - b.originalIndex,
-    );
-    let expanded = "";
-    let cursor = 0;
-    const spans: {
-      s: number;
-      e: number;
-      rawOffset: number;
-      originalIndex: number;
-    }[] = [];
-    for (const item of quoteItems) {
-      expanded += trimmed.slice(cursor, item.offset);
-      const s = expanded.length;
-      expanded += `${INLINE_QUOTE_OPEN}${item.text}${INLINE_QUOTE_CLOSE}`;
-      const e = expanded.length;
-      spans.push({
-        s,
-        e,
-        rawOffset: item.offset,
-        originalIndex: item.originalIndex,
-      });
-      cursor = item.offset;
-    }
-    expanded += trimmed.slice(cursor);
-    shiftedOther = otherItems.map((item) => {
-      if (item.inlineOffset === undefined) return item;
+  if (!quoteItems.length) {
+    return {
+      text: trimmed,
+      spans: [],
+      references: otherItems.map(({ entry, inlineOffset }) =>
+        inlineOffset !== undefined ? { ...entry, inlineOffset } : entry,
+      ),
+    };
+  }
+
+  quoteItems.sort(
+    (a, b) => a.offset - b.offset || a.originalIndex - b.originalIndex,
+  );
+  let expanded = "";
+  let cursor = 0;
+  const spans: {
+    s: number;
+    e: number;
+    rawOffset: number;
+    originalIndex: number;
+  }[] = [];
+  for (const item of quoteItems) {
+    expanded += trimmed.slice(cursor, item.offset);
+    const s = expanded.length;
+    expanded += `${INLINE_QUOTE_OPEN}${item.text}${INLINE_QUOTE_CLOSE}`;
+    const e = expanded.length;
+    spans.push({
+      s,
+      e,
+      rawOffset: item.offset,
+      originalIndex: item.originalIndex,
+    });
+    cursor = item.offset;
+  }
+  expanded += trimmed.slice(cursor);
+
+  const shiftedOther = otherItems.map(
+    ({ entry, inlineOffset, originalIndex }) => {
+      if (inlineOffset === undefined) return entry;
       let shift = 0;
       for (const span of spans) {
         if (
-          span.rawOffset < item.inlineOffset ||
-          (span.rawOffset === item.inlineOffset &&
-            span.originalIndex < item.originalIndex)
+          span.rawOffset < inlineOffset ||
+          (span.rawOffset === inlineOffset &&
+            span.originalIndex < originalIndex)
         ) {
           shift += span.e - span.s;
         }
       }
-      return { ...item, inlineOffset: item.inlineOffset + shift };
-    });
-    expandedBody = `${expanded}${inlineQuoteMarker}${JSON.stringify(
-      spans.map(({ s, e }) => ({ s, e })),
-    )}${inlineQuoteSuffix}`;
+      return { ...entry, inlineOffset: inlineOffset + shift };
+    },
+  );
+
+  return {
+    text: expanded,
+    spans: spans.map(({ s, e }) => ({ s, e })),
+    references: shiftedOther,
+  };
+}
+
+/** The same bounded manifest is sent to the Agent and persisted with the request. */
+export function referencePrompt(
+  text: string,
+  references: ComposerReference[],
+  options?: { preserveBody?: boolean },
+) {
+  if (!references.length) return options?.preserveBody ? text : text.trim();
+  let expandedBody: string;
+  let remainingRefs: ComposerReference[];
+  if (options?.preserveBody) {
+    expandedBody = text;
+    remainingRefs = references;
+  } else {
+    const expanded = expandInlineQuotesInText(text, references);
+    expandedBody = appendInlineQuoteManifest(expanded.text, expanded.spans);
+    remainingRefs = expanded.references;
   }
 
-  if (!shiftedOther.length) return expandedBody;
-  const hasFiles = shiftedOther.some(({ entry }) => !entry.sessionRef);
+  if (!remainingRefs.length) return expandedBody;
+  const hasFiles = remainingRefs.some((entry) => !entry.sessionRef);
   const body =
     expandedBody ||
     (hasFiles ? "请查看所附文件。" : "请结合所引用的对话上下文处理。");
   return `${body}${referenceMarker}${JSON.stringify(
-    shiftedOther.map(({ entry, inlineOffset }) => {
+    remainingRefs.map((entry) => {
+      const inlineOffset =
+        !entry.attachmentKind &&
+        typeof entry.inlineOffset === "number" &&
+        Number.isFinite(entry.inlineOffset)
+          ? Math.max(0, Math.min(body.length, Math.trunc(entry.inlineOffset)))
+          : undefined;
       if (entry.sessionRef) {
         // Use the v1-compatible `type: "file"` + `session://` URI envelope so
         // even unupgraded Continue clients hide the manifest and render a chip.
@@ -382,6 +459,7 @@ export function referencePrompt(text: string, references: ComposerReference[]) {
 }
 
 export function referenceKind(entry: ComposerReference) {
+  if (entry.quoteRef || entry.sessionRef) return "file";
   return entry.attachmentKind ?? attachmentKind(entry.name, entry.mimeType);
 }
 

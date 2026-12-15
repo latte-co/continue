@@ -10,7 +10,7 @@ import { ArrowDown, Quote, X } from "lucide-react";
 import { ApprovalCard } from "./ApprovalCard";
 import { Composer, type ComposerHandle } from "./Composer";
 import { ComposerAction } from "./ComposerAction";
-import { leadingSlashCommand, referencePrompt } from "./composerActions";
+import { leadingSlashCommand } from "./composerActions";
 import { ModelPicker, type ModelPickerHandle } from "./ModelPicker";
 import { modelSelectionScope } from "./modelSelectionScope";
 import { PermissionPicker } from "./PermissionPicker";
@@ -22,8 +22,7 @@ import type { HtmlPreviewRequest } from "./messageActions";
 import { useSessionMessageActions } from "./useSessionMessageActions";
 import {
   annotationError,
-  annotationPrompt,
-  forwardedQuotePrompt,
+  composeUserPrompt,
   userMessageContent,
   type Annotation,
 } from "./annotations";
@@ -1043,70 +1042,18 @@ function SideChatPane({
       );
       return Promise.resolve(false);
     }
-    const formattedQuotes = quotes.map((quote) =>
-      quote
-        .split("\n")
-        .map((line) => `> ${line}`)
-        .join("\n"),
-    );
-    const sendText = formattedQuotes.length
+    const sendText = quotes.length
       ? (() => {
           const parsed = userMessageContent(prompt);
-          if (leadingSlashCommand(parsed.text)) {
-            const leading = parsed.text.length - parsed.text.trimStart().length;
-            const trimmed = parsed.text.trim();
-            const quotedBody = [trimmed, ...formattedQuotes]
-              .filter(Boolean)
-              .join("\n\n");
-            const withQuotes = forwardedQuotePrompt(quotedBody, {
-              count: formattedQuotes.length,
-              placement: "trailing",
-            });
-            return referencePrompt(
-              annotationPrompt(withQuotes, parsed.annotations),
-              parsed.references.map((ref) =>
-                ref.inlineOffset !== undefined
-                  ? {
-                      ...ref,
-                      inlineOffset: Math.max(
-                        0,
-                        Math.min(trimmed.length, ref.inlineOffset - leading),
-                      ),
-                    }
-                  : ref,
-              ),
-            );
-          }
-          const quoteBlock = formattedQuotes.join("\n\n");
-          const hasInlineQuotes = parsed.references.some(
-            (ref) => !!ref.quoteRef,
-          );
-          const body =
-            parsed.text ||
-            (parsed.annotations.length || parsed.references.length
-              ? ""
-              : "请结合主会话解释引用的文本。");
-          const prefixLen = quoteBlock
-            ? body || hasInlineQuotes
-              ? quoteBlock.length + 2
-              : quoteBlock.length
-            : 0;
-          const quotedBody =
-            quoteBlock && !body && hasInlineQuotes
-              ? `${quoteBlock}\n\n`
-              : [quoteBlock, body].filter(Boolean).join("\n\n");
-          const withQuotes = forwardedQuotePrompt(quotedBody, {
-            count: formattedQuotes.length,
-            placement: "leading",
+          return composeUserPrompt({
+            text: parsed.text,
+            references: parsed.references,
+            annotations: parsed.annotations,
+            forwardedQuotes: quotes,
+            canvasTask: parsed.canvasTask,
+            isSkill: !!leadingSlashCommand(parsed.text),
+            emptyForwardedQuoteFallback: "请结合主会话解释引用的文本。",
           });
-          return referencePrompt(
-            annotationPrompt(withQuotes, parsed.annotations),
-            parsed.references.map((ref) =>
-              ref.inlineOffset !== undefined
-                ? { ...ref, inlineOffset: ref.inlineOffset + prefixLen }
-                : ref,
-            ),
-          );
         })()
       : prompt || "请结合主会话解释引用的文本。";
     const send: Send =

@@ -627,6 +627,15 @@ test.describe("Continue web-ui standalone browser E2E", () => {
       .first();
     await expect(sentChip).toBeVisible();
     await expect(sentChip).toContainText("改动保持在工作区未提交");
+    // Clicking the quote chip opens the interactive full-quote dialog.
+    await sentChip.click();
+    const quoteDialog = page.getByRole("dialog", { name: "引用原文" });
+    await expect(quoteDialog).toBeVisible();
+    await expect(quoteDialog.locator(".quote-detail-body")).toContainText(
+      quoteText,
+    );
+    await page.keyboard.press("Escape");
+    await expect(quoteDialog).toBeHidden();
     const sends = host.recordedRequests.filter(
       (entry) =>
         entry.request.method === "send" ||

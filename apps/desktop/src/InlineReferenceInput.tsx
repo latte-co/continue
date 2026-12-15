@@ -25,6 +25,7 @@ export interface InlineReferenceInputHandle {
   focus: () => void;
   selection: () => InlineSelection | null;
   setCaret: (offset: number, afterPath?: string) => void;
+  isInCodeBlock?: () => boolean;
 }
 
 interface Props {

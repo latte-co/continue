@@ -53,7 +53,6 @@ import {
   subagentPanelAliases,
   subagentPanelArgumentNotice,
   unifiedComposerCommands,
-  referencePrompt,
   type ComposerTrigger,
 } from "./composerActions";
 
@@ -73,17 +72,16 @@ import {
   sessionHostBadgeLabel,
   useSessionMentions,
 } from "./SessionMentions";
-import { QuoteChipTooltip } from "./QuoteChipTooltip";
+import { QuoteChipTooltip, QuoteDetailPopover } from "./QuoteChipTooltip";
 import { skillCreatorPrompt } from "./skillCreator";
 import { dragHasFiles } from "./fileDrag";
 import { AttachmentImage } from "./AttachmentImage";
 import { MAX_INLINE_QUOTES, referenceKind } from "./referenceMessage";
+import { MAX_QUOTE, composeUserPrompt, type Annotation } from "./annotations";
 import {
-  MAX_QUOTE,
-  annotationPrompt,
-  forwardedQuotePrompt,
-  type Annotation,
-} from "./annotations";
+  canvasTaskMatchesScope,
+  type CanvasTaskPayload,
+} from "./designSystemDoc";
 import {
   InlineReferenceInput,
   type InlineReferenceInputHandle,
@@ -95,8 +93,17 @@ import { ComposerWinterDecor } from "./WelcomeSnow";
 import type { WelcomeEffect } from "./welcomeSnowStore";
 import {
   hasRichComposerMarkdown,
+  isRangeInCodeBlock,
   smartPasteTransform,
 } from "./composerMarkdown";
+
+function nonQuoteReferenceCount(entries: readonly ComposerReference[]): number {
+  return entries.filter((entry) => !entry.quoteRef).length;
+}
+
+function inlineQuoteCount(entries: readonly ComposerReference[]): number {
+  return entries.filter((entry) => !!entry.quoteRef).length;
+}
 
 export function composerReferenceScope(
   hostId: string,
@@ -158,6 +165,7 @@ interface Props {
   hasContext?: boolean;
   quotes?: string[];
   annotations?: Annotation[];
+  canvasTask?: CanvasTaskPayload;
   referenceState?: { scope: string; entries: ComposerReference[] };
   readDraft?: () => Draft;
   onReferencesChange?: (value: {
@@ -318,6 +326,10 @@ function ComposerInner(props: Props, handle: ForwardedRef<ComposerHandle>) {
     anchor: HTMLElement;
     entry: ComposerReference;
   } | null>(null);
+  const [openQuoteChip, setOpenQuoteChip] = useState<{
+    anchor: HTMLElement;
+    entry: ComposerReference;
+  } | null>(null);
   const chipHoverTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   useEffect(
     () => () => {
@@ -333,7 +345,14 @@ function ComposerInner(props: Props, handle: ForwardedRef<ComposerHandle>) {
     ) {
       setHoveredChip(null);
     }
-  }, [hoveredChip, inlineAttached]);
+    if (
+      openQuoteChip &&
+      (!openQuoteChip.anchor.isConnected ||
+        !inlineAttached.some((item) => item.path === openQuoteChip.entry.path))
+    ) {
+      setOpenQuoteChip(null);
+    }
+  }, [hoveredChip, openQuoteChip, inlineAttached]);
   const [commands, setCommands] = useState<AgentSlashCommand[]>([]);
   const [commandsLoadedScope, setCommandsLoadedScope] = useState("");
   const sideAgent = !sideChat && supportsSideChatAgent(agent);
@@ -357,6 +376,82 @@ function ComposerInner(props: Props, handle: ForwardedRef<ComposerHandle>) {
   // The native editor may be replaced after the last reference is removed.
   // Restore the caret only after React has mounted the destination editor.
   const editorContext = JSON.stringify([scope, sessionId]);
+  // Remember inline references seen in this editor context so rich-editor undo
+  // (Cmd+Z) restores deleted quote, file, or session chips back into DraftStore.
+  const knownInlineReferences = useRef<Map<string, ComposerReference>>(
+    new Map(),
+  );
+  const knownInlineContext = useRef(editorContext);
+  if (knownInlineContext.current !== editorContext) {
+    knownInlineContext.current = editorContext;
+    knownInlineReferences.current = new Map();
+  }
+  for (const entry of inlineAttached) {
+    knownInlineReferences.current.set(entry.path, entry);
+  }
+  function mergeEditedInlineReferences(
+    entries: ComposerReference[],
+  ): ComposerReference[] {
+    const currentByPath = new Map(
+      inlineAttached.map((entry) => [entry.path, entry]),
+    );
+    const seen = new Set<string>();
+    const nextInline: ComposerReference[] = [];
+    let nonQuoteCount = nonQuoteReferenceCount(separateAttached);
+    let quoteCount = 0;
+    for (const edited of entries) {
+      if (seen.has(edited.path)) continue;
+      const existing =
+        currentByPath.get(edited.path) ??
+        knownInlineReferences.current.get(edited.path);
+      let resolved: ComposerReference | null = null;
+      if (existing && !existing.attachmentKind) {
+        resolved = { ...existing, inlineOffset: edited.inlineOffset };
+      } else if (
+        edited.quoteRef &&
+        edited.path.startsWith("quote://") &&
+        typeof edited.quoteRef.text === "string"
+      ) {
+        const normalized = edited.quoteRef.text.replace(/\r\n?/g, "\n").trim();
+        if (normalized && normalized.length <= MAX_QUOTE) {
+          resolved = {
+            path: edited.path,
+            name: quoteReferenceLabel(normalized),
+            directory: false,
+            inlineOffset: edited.inlineOffset,
+            quoteRef: { text: normalized },
+          };
+        }
+      }
+      if (!resolved) continue;
+      if (resolved.quoteRef) {
+        if (quoteCount >= MAX_INLINE_QUOTES) continue;
+        quoteCount++;
+      } else {
+        if (nonQuoteCount >= 20) continue;
+        nonQuoteCount++;
+      }
+      seen.add(resolved.path);
+      knownInlineReferences.current.set(resolved.path, resolved);
+      nextInline.push(resolved);
+    }
+    return [...separateAttached, ...nextInline];
+  }
+  function referencesChanged(
+    prev: readonly ComposerReference[],
+    next: readonly ComposerReference[],
+  ): boolean {
+    if (prev.length !== next.length) return true;
+    return next.some((entry, index) => {
+      const old = prev[index];
+      return (
+        !old ||
+        entry.path !== old.path ||
+        entry.inlineOffset !== old.inlineOffset ||
+        entry.quoteRef?.text !== old.quoteRef?.text
+      );
+    });
+  }
   const textareaSelection = useRef<{
     context: string;
     start: number;
@@ -792,9 +887,15 @@ function ComposerInner(props: Props, handle: ForwardedRef<ComposerHandle>) {
     const delta = replacement.length - (end - start);
     let afterPath: string | undefined;
     if (entry || inlineAttached.length) {
-      const shifted = attached.flatMap((item, index) => {
-        if (selectedPaths.has(item.path)) return [];
-        if (item.attachmentKind) return [item];
+      const shifted: ComposerReference[] = [];
+      let insertAt = 0;
+      attached.forEach((item, index) => {
+        if (selectedPaths.has(item.path)) return;
+        if (item.attachmentKind) {
+          shifted.push(item);
+          insertAt = shifted.length;
+          return;
+        }
         const offset = Math.max(
           0,
           Math.min(value.length, item.inlineOffset ?? value.length),
@@ -803,19 +904,18 @@ function ComposerInner(props: Props, handle: ForwardedRef<ComposerHandle>) {
           offset < start ||
           (offset === start && (completing !== null || index <= afterIndex));
         if (staysBefore && offset === caret) afterPath = item.path;
-        return [
-          {
-            ...item,
-            inlineOffset: staysBefore
-              ? offset
-              : offset >= end
-                ? offset + delta
-                : caret,
-          },
-        ];
+        shifted.push({
+          ...item,
+          inlineOffset: staysBefore
+            ? offset
+            : offset >= end
+              ? offset + delta
+              : caret,
+        });
+        if (staysBefore) insertAt = shifted.length;
       });
       if (entry && !shifted.some((item) => item.path === entry.path)) {
-        shifted.push({ ...entry, inlineOffset: caret });
+        shifted.splice(insertAt, 0, { ...entry, inlineOffset: caret });
         afterPath = entry.path;
       }
       setReferences({ scope, entries: shifted });
@@ -825,7 +925,7 @@ function ComposerInner(props: Props, handle: ForwardedRef<ComposerHandle>) {
     return true;
   }
   function attach(entry: ComposerReference) {
-    if (attached.filter((item) => !item.quoteRef).length >= 20) {
+    if (nonQuoteReferenceCount(attached) >= 20) {
       setNotice("最多添加 20 个文件、目录或任务引用");
       return;
     }
@@ -841,9 +941,7 @@ function ComposerInner(props: Props, handle: ForwardedRef<ComposerHandle>) {
       setNotice(`每条引用最多 ${MAX_QUOTE} 字，请缩小选区。`);
       return;
     }
-    if (
-      attached.filter((item) => !!item.quoteRef).length >= MAX_INLINE_QUOTES
-    ) {
+    if (inlineQuoteCount(attached) >= MAX_INLINE_QUOTES) {
       setNotice(`最多添加 ${MAX_INLINE_QUOTES} 条内联引用`);
       return;
     }
@@ -878,6 +976,13 @@ function ComposerInner(props: Props, handle: ForwardedRef<ComposerHandle>) {
               afterPath: undefined,
               selectedPaths: [],
             };
+    if (
+      (inlineMode && inlineInput.current?.isInCodeBlock?.()) ||
+      isRangeInCodeBlock(value, range.start, range.end)
+    ) {
+      setNotice("代码块内暂不支持插入内联引用，请先将光标移出代码块。");
+      return;
+    }
     const entry: ComposerReference = {
       path: quoteReferencePath(crypto.randomUUID()),
       name: quoteReferenceLabel(normalized),
@@ -1120,7 +1225,7 @@ function ComposerInner(props: Props, handle: ForwardedRef<ComposerHandle>) {
     if (!connected || !projectId)
       throw new Error("请先连接项目所在主机，再添加附件");
     const count = paths.length || files.length;
-    if (attached.length + count > 20)
+    if (nonQuoteReferenceCount(attached) + count > 20)
       throw new Error("最多添加 20 个附件或引用");
     if (files.some((file) => file.size > MAX_PASTE_FILE))
       throw new Error("单个附件不能超过 64 MiB");
@@ -1175,8 +1280,13 @@ function ComposerInner(props: Props, handle: ForwardedRef<ComposerHandle>) {
           ? entry
           : { ...entry, inlineOffset: insertionOffset },
       );
-    if (entries.length + unique.length > 20)
+    if (nonQuoteReferenceCount(entries) + nonQuoteReferenceCount(unique) > 20)
       throw new Error("最多添加 20 个附件或引用");
+    if (
+      inlineQuoteCount(entries) + inlineQuoteCount(unique) >
+      MAX_INLINE_QUOTES
+    )
+      throw new Error(`最多添加 ${MAX_INLINE_QUOTES} 条内联引用`);
     const lastInline = unique.filter((entry) => !entry.attachmentKind).at(-1);
     if (lastInline) restoreCaret(insertionOffset, lastInline.path);
     setReferences({ scope, entries: [...entries, ...unique] });
@@ -1400,6 +1510,10 @@ function ComposerInner(props: Props, handle: ForwardedRef<ComposerHandle>) {
       setNotice("请先移除注释，再使用 Agent 原生命令。");
       return;
     }
+    if (knownNonSkill && props.canvasTask) {
+      setNotice("请先移除画布标注，再使用 Agent 原生命令。");
+      return;
+    }
     if (knownNonSkill && attached.length) {
       const hasQuoteOnly = attached.every((entry) => !!entry.quoteRef);
       setNotice(
@@ -1413,7 +1527,8 @@ function ComposerInner(props: Props, handle: ForwardedRef<ComposerHandle>) {
       !value.trim() &&
       !attached.length &&
       !props.hasContext &&
-      !props.quotes?.length
+      !props.quotes?.length &&
+      !props.canvasTask
     )
       return;
     const owner = scope;
@@ -1430,6 +1545,7 @@ function ComposerInner(props: Props, handle: ForwardedRef<ComposerHandle>) {
           agent !== "opencode" ||
           props.quotes?.length ||
           props.annotations?.length ||
+          props.canvasTask ||
           attached.length)
       ) {
         try {
@@ -1464,6 +1580,10 @@ function ComposerInner(props: Props, handle: ForwardedRef<ComposerHandle>) {
           }
           if (props.annotations?.length) {
             setNotice("请先移除注释，再使用 Agent 原生命令。");
+            return;
+          }
+          if (props.canvasTask) {
+            setNotice("请先移除画布标注任务，再使用 Agent 原生命令。");
             return;
           }
           if (agent !== "opencode") {
@@ -1507,6 +1627,10 @@ function ComposerInner(props: Props, handle: ForwardedRef<ComposerHandle>) {
           setNotice("请先移除注释，再使用 Agent 原生命令。");
           return;
         }
+        if (props.canvasTask) {
+          setNotice("请先移除画布标注任务，再使用 Agent 原生命令。");
+          return;
+        }
         if (attached.length) {
           const hasQuoteOnly = attached.every((entry) => !!entry.quoteRef);
           setNotice(
@@ -1520,80 +1644,44 @@ function ComposerInner(props: Props, handle: ForwardedRef<ComposerHandle>) {
       const baseText = props.skillCreator ? skillCreatorPrompt(value) : value;
       const skillPrefixLen = baseText.length - value.length;
       const hasInlineQuotes = attached.some((entry) => !!entry.quoteRef);
-      const formattedQuotes =
-        !sideChat && props.quotes?.length
-          ? props.quotes.map((quote) =>
-              quote
-                .split("\n")
-                .map((line) => `> ${line}`)
-                .join("\n"),
-            )
-          : [];
-      const trimmedBase = baseText.trim();
-      const baseLeading = baseText.length - baseText.trimStart().length;
-      const quoteBlock = formattedQuotes.join("\n\n");
-      const quotedText = formattedQuotes.length
-        ? isSkill
-          ? [trimmedBase, ...formattedQuotes].filter(Boolean).join("\n\n")
-          : !trimmedBase && hasInlineQuotes
-            ? `${quoteBlock}\n\n`
-            : [
-                quoteBlock,
-                trimmedBase ||
-                  (props.annotations?.length || attached.length
-                    ? ""
-                    : "请结合以上任务分支内容继续。"),
-              ]
-                .filter(Boolean)
-                .join("\n\n")
-        : baseText;
-      const positionedReferences = attached.map((entry) => {
-        if (entry.attachmentKind) {
-          return entry;
-        }
-        const rawInlineOffset = entry.inlineOffset ?? value.length;
-        if (!formattedQuotes.length) {
-          return {
-            ...entry,
-            inlineOffset: rawInlineOffset + skillPrefixLen,
-          };
-        }
-        const offsetInTrimmedBase = Math.max(
-          0,
-          Math.min(
-            trimmedBase.length,
-            rawInlineOffset + skillPrefixLen - baseLeading,
-          ),
-        );
-        const quotePrefixLen = isSkill
-          ? 0
-          : quoteBlock.length +
-            (quoteBlock && (trimmedBase || hasInlineQuotes) ? 2 : 0);
-        return {
-          ...entry,
-          inlineOffset: quotePrefixLen + offsetInTrimmedBase,
-        };
-      });
-      const withQuoteManifest = formattedQuotes.length
-        ? forwardedQuotePrompt(quotedText, {
-            count: formattedQuotes.length,
-            placement: isSkill ? "trailing" : "leading",
-          })
-        : quotedText;
-      const prompt = referencePrompt(
-        annotationPrompt(withQuoteManifest, props.annotations ?? []),
-        positionedReferences,
+      const positionedReferences = attached.map((entry) =>
+        entry.attachmentKind
+          ? entry
+          : {
+              ...entry,
+              inlineOffset:
+                (entry.inlineOffset ?? value.length) + skillPrefixLen,
+            },
       );
+      if (
+        props.canvasTask &&
+        !canvasTaskMatchesScope(props.canvasTask, hostId, projectId)
+      ) {
+        throw new Error(
+          "待发送的画布标注任务属于其他主机或项目，请先移除后再发送。",
+        );
+      }
+      const prompt = composeUserPrompt({
+        text: baseText,
+        references: positionedReferences,
+        annotations: props.annotations ?? [],
+        forwardedQuotes: !sideChat ? (props.quotes ?? []) : [],
+        canvasTask: props.canvasTask,
+        isSkill,
+      });
       if (
         (props.annotations?.length ||
           hasInlineQuotes ||
+          props.canvasTask ||
           (!sideChat && props.quotes?.length)) &&
         new TextEncoder().encode(prompt).length > 128 * 1024
       )
         throw new Error(
           props.quotes?.length || hasInlineQuotes
             ? "消息、引用文本与注释总内容过长，请缩短后再发送。"
-            : "消息与注释总内容过长，请缩短后再发送。",
+            : props.canvasTask
+              ? "消息与画布标注总内容过长，请缩短后再发送。"
+              : "消息与注释总内容过长，请缩短后再发送。",
         );
       if (sessionMentions && attached.some((entry) => !!entry.sessionRef)) {
         await sessionMentions.stageSessionSnapshots(hostId, attached);
@@ -1830,19 +1918,40 @@ function ComposerInner(props: Props, handle: ForwardedRef<ComposerHandle>) {
       }}
       onClickCapture={(event) => {
         const target = event.target as Element | null;
-        const chip = target?.closest<HTMLElement>(
+        const sessionChip = target?.closest<HTMLElement>(
           "[data-session-reference-path]",
         );
-        if (!chip || !sessionMentions) return;
-        const refPath = chip.dataset.sessionReferencePath;
-        const entry = inlineAttached.find(
-          (item) => item.path === refPath && !!item.sessionRef,
+        if (sessionChip && sessionMentions) {
+          const refPath = sessionChip.dataset.sessionReferencePath;
+          const entry = inlineAttached.find(
+            (item) => item.path === refPath && !!item.sessionRef,
+          );
+          if (entry?.sessionRef) {
+            event.preventDefault();
+            event.stopPropagation();
+            setHoveredChip(null);
+            void sessionMentions.openSessionReference(entry.sessionRef);
+            return;
+          }
+        }
+        const quoteChip = target?.closest<HTMLElement>(
+          "[data-quote-reference-path]",
         );
-        if (entry?.sessionRef) {
-          event.preventDefault();
-          event.stopPropagation();
-          setHoveredChip(null);
-          void sessionMentions.openSessionReference(entry.sessionRef);
+        if (quoteChip) {
+          const refPath = quoteChip.dataset.quoteReferencePath;
+          const entry = inlineAttached.find(
+            (item) => item.path === refPath && !!item.quoteRef,
+          );
+          if (entry?.quoteRef) {
+            event.preventDefault();
+            event.stopPropagation();
+            if (chipHoverTimer.current !== null) {
+              clearTimeout(chipHoverTimer.current);
+              chipHoverTimer.current = null;
+            }
+            setHoveredChip(null);
+            setOpenQuoteChip({ anchor: quoteChip, entry });
+          }
         }
       }}
     >
@@ -2289,21 +2398,8 @@ function ComposerInner(props: Props, handle: ForwardedRef<ComposerHandle>) {
                 )
                   restoreCaret(caret.start, caret.afterPath);
                 if (text !== value) onChange(text);
-                const paths = new Map(
-                  entries.map((entry) => [entry.path, entry]),
-                );
-                const next = attached
-                  .map((entry) =>
-                    entry.attachmentKind ? entry : paths.get(entry.path),
-                  )
-                  .filter((entry): entry is ComposerReference => !!entry);
-                if (
-                  next.length !== attached.length ||
-                  next.some(
-                    (entry, index) =>
-                      entry.inlineOffset !== attached[index].inlineOffset,
-                  )
-                )
+                const next = mergeEditedInlineReferences(entries);
+                if (referencesChanged(attached, next))
                   setReferences({ scope, entries: next });
                 setNotice("");
               }}
@@ -2387,21 +2483,8 @@ function ComposerInner(props: Props, handle: ForwardedRef<ComposerHandle>) {
                 )
                   restoreCaret(caret.start, caret.afterPath);
                 if (text !== value) onChange(text);
-                const paths = new Map(
-                  entries.map((entry) => [entry.path, entry]),
-                );
-                const next = attached
-                  .map((entry) =>
-                    entry.attachmentKind ? entry : paths.get(entry.path),
-                  )
-                  .filter((entry): entry is ComposerReference => !!entry);
-                if (
-                  next.length !== attached.length ||
-                  next.some(
-                    (entry, index) =>
-                      entry.inlineOffset !== attached[index].inlineOffset,
-                  )
-                )
+                const next = mergeEditedInlineReferences(entries);
+                if (referencesChanged(attached, next))
                   setReferences({ scope, entries: next });
                 setNotice("");
               }}
@@ -2617,7 +2700,8 @@ function ComposerInner(props: Props, handle: ForwardedRef<ComposerHandle>) {
             (!!value.trim() ||
               !!attached.length ||
               !!props.hasContext ||
-              !!props.quotes?.length),
+              !!props.quotes?.length ||
+              !!props.canvasTask),
           localNavigation,
         )}
       </div>
@@ -2633,10 +2717,33 @@ function ComposerInner(props: Props, handle: ForwardedRef<ComposerHandle>) {
           canOpen={!!sessionMentions}
         />
       )}
-      {hoveredChip && hoveredChip.entry.quoteRef && !menu && (
-        <QuoteChipTooltip
-          anchor={hoveredChip.anchor}
-          text={hoveredChip.entry.quoteRef.text}
+      {hoveredChip &&
+        hoveredChip.entry.quoteRef &&
+        !menu &&
+        openQuoteChip?.entry.path !== hoveredChip.entry.path && (
+          <QuoteChipTooltip
+            anchor={hoveredChip.anchor}
+            text={hoveredChip.entry.quoteRef.text}
+          />
+        )}
+      {openQuoteChip && openQuoteChip.entry.quoteRef && (
+        <QuoteDetailPopover
+          anchor={openQuoteChip.anchor}
+          text={openQuoteChip.entry.quoteRef.text}
+          onRemove={
+            disabled || sending
+              ? undefined
+              : () => {
+                  const removedOffset =
+                    openQuoteChip.entry.inlineOffset ?? value.length;
+                  const next = attached.filter(
+                    (item) => item.path !== openQuoteChip.entry.path,
+                  );
+                  restoreCaret(Math.min(value.length, removedOffset));
+                  setReferences({ scope, entries: next });
+                }
+          }
+          close={() => setOpenQuoteChip(null)}
         />
       )}
     </div>

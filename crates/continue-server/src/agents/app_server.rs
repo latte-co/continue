@@ -2207,7 +2207,7 @@ mod tests {
         let mut config = config();
         config.settings_dir = dir.path().into();
         for enabled in [true, false] {
-            std::fs::write(dir.path().join("skills.json"), json!({"platform":{"platform:continue-context":if enabled { "enabled" } else { "uninstalled" }}}).to_string()).unwrap();
+            std::fs::write(dir.path().join("skills.json"), json!({"platform":{"platform:continue-context":if enabled { "enabled" } else { "uninstalled" },"platform:continue-design-canvas":if enabled { "enabled" } else { "uninstalled" }}}).to_string()).unwrap();
             for resume in [None, Some("native-thread")] {
                 let mut agent = AppServer::default();
                 agent.command("traex", "/tmp", resume, &config).unwrap();
