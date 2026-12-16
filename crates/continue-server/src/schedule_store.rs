@@ -749,19 +749,23 @@ impl Store {
         )?;
 
         let now_ts = now();
-        let want_enabled = input
-            .enabled
-            .unwrap_or(existing.status == ScheduledTaskStatus::Enabled);
+        let was_enabled = existing.status == ScheduledTaskStatus::Enabled;
+        let want_enabled = input.enabled.unwrap_or(was_enabled);
+        let schedule_changed = existing.spec != spec || existing.timezone != timezone;
         let (status, pause_reason, next_run_at): (
             ScheduledTaskStatus,
             Option<String>,
             Option<f64>,
         ) = if want_enabled {
-            let next = cron::next_fire_after(&spec, &timezone, now_ts)?;
-            if next.is_none() {
-                bail!("触发时间已过期，请选择未来的时间点");
+            if was_enabled && !schedule_changed && existing.next_run_at.is_some() {
+                (ScheduledTaskStatus::Enabled, None, existing.next_run_at)
+            } else {
+                let next = cron::next_fire_after(&spec, &timezone, now_ts)?;
+                if next.is_none() {
+                    bail!("触发时间已过期，请选择未来的时间点");
+                }
+                (ScheduledTaskStatus::Enabled, None, next)
             }
-            (ScheduledTaskStatus::Enabled, None, next)
         } else {
             (ScheduledTaskStatus::Paused, None, None)
         };
@@ -1927,5 +1931,43 @@ mod tests {
                 error: None,
             }
         );
+    }
+
+    #[test]
+    fn renaming_enabled_task_preserves_next_run_at() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("state.sqlite3");
+        let store = Store::open(&db_path).unwrap();
+
+        let mut input = sample_input(ScheduleSpec::Interval { every_secs: 90 });
+        input.max_runs = Some(3);
+        input.expires_at = Some(2_000_000_000.0);
+        input.timeout_secs = Some(90);
+        let created = store
+            .create_scheduled_task(dir.path(), input.clone(), None)
+            .unwrap();
+        let original_next = created.next_run_at.expect("initial next_run_at");
+
+        std::thread::sleep(std::time::Duration::from_millis(40));
+        input.name = "Renamed Task Only".into();
+        let renamed = store
+            .update_scheduled_task(dir.path(), &created.id, input.clone())
+            .unwrap();
+        assert_eq!(renamed.name, "Renamed Task Only");
+        assert_eq!(
+            renamed.next_run_at,
+            Some(original_next),
+            "renaming an enabled task must preserve next_run_at verbatim"
+        );
+        assert_eq!(renamed.max_runs, Some(3));
+        assert_eq!(renamed.expires_at, Some(2_000_000_000.0));
+        assert_eq!(renamed.timeout_secs, 90);
+
+        // Changing the schedule spec MUST recompute next_run_at.
+        input.spec = ScheduleSpec::Interval { every_secs: 300 };
+        let rescheduled = store
+            .update_scheduled_task(dir.path(), &created.id, input)
+            .unwrap();
+        assert!(rescheduled.next_run_at.unwrap() > original_next + 100.0);
     }
 }

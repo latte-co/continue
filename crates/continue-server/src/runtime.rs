@@ -3388,14 +3388,21 @@ async fn actor(
                     expected_request_id,
                 }) => async {
                     if let Some(expected) = expected_request_id.as_deref() {
-                        let owns_immediate = immediate
-                            .as_ref()
-                            .is_some_and(|pending| pending.turn.request_id == expected);
                         let owns_active = process.as_ref().is_some_and(|p| {
                             p.turn_active && p.active_request_id.as_deref() == Some(expected)
                         });
-                        let owns_forwarded = forwarded.0.contains_key(expected);
-                        if !owns_immediate && !owns_active && !owns_forwarded {
+                        if !owns_active {
+                            // Never interrupt an active user turn or reset the process when
+                            // `expected` is merely sitting in `forwarded` or has already settled.
+                            if immediate
+                                .as_ref()
+                                .is_some_and(|pending| pending.turn.request_id == expected)
+                                && let Some(pending) = immediate.take()
+                            {
+                                let _ = pending
+                                    .reply
+                                    .send(Err("发送已取消，消息保留在队列".into()));
+                            }
                             let _ = reply.send(Ok(()));
                             return Ok(());
                         }
@@ -6096,6 +6103,178 @@ for raw in sys.stdin:
             );
             tokio::time::sleep(Duration::from_millis(15)).await;
         }
+
+        let _ = close(&database, &runs, &session.id, false).await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn interrupt_if_request_does_not_stop_active_user_turn_for_forwarded_request() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let cli_path =
+            std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/claude.py");
+
+        let store = Store::open(&dir.path().join("state.sqlite3")).unwrap();
+        let project = store.add_project(root.path()).unwrap();
+        let mut session = store.create_session(project.id, "claude".into()).unwrap();
+        session.custom_title = true;
+        store.save(&session).unwrap();
+        let database = Arc::new(Mutex::new(store));
+        let runs: Runs = Arc::default();
+
+        let mut env_map = std::collections::BTreeMap::new();
+        env_map.insert(
+            "CLAUDE_CONFIG_DIR".to_owned(),
+            dir.path()
+                .join("claude-config")
+                .to_string_lossy()
+                .into_owned(),
+        );
+        let launch_cfg = LaunchConfig {
+            environment: continue_protocol::AgentEnvironment(env_map),
+            traex_model: None,
+            provider: None,
+            model: None,
+            effort: None,
+            permission_mode: None,
+            settings_dir: dir.path().into(),
+        };
+
+        // 1. Start slow user turn (`user-active`).
+        submit(
+            database.clone(),
+            runs.clone(),
+            cli_path.to_string_lossy().into_owned(),
+            session.clone(),
+            root.path().to_string_lossy().into_owned(),
+            SendTurn {
+                request_id: "user-active".into(),
+                text: "sleep-echo:900:user-turn-survived".into(),
+                model: None,
+                fingerprint: None,
+                config: launch_cfg.clone(),
+            },
+            true,
+        )
+        .await
+        .unwrap();
+
+        // Wait until the user turn is actively Running inside the Claude process (native_id ready).
+        let running_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let cur = db(&database, |s| s.session(&session.id)).unwrap();
+            if cur.status == Status::Running && cur.native_id.is_some() {
+                break;
+            }
+            assert!(tokio::time::Instant::now() < running_deadline);
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+
+        // 2. Enqueue a scheduled task message (`sched-forwarded`) while user turn is running.
+        submit(
+            database.clone(),
+            runs.clone(),
+            cli_path.to_string_lossy().into_owned(),
+            session.clone(),
+            root.path().to_string_lossy().into_owned(),
+            SendTurn {
+                request_id: "sched-forwarded".into(),
+                text: "echo-reply:scheduled-forwarded-ok".into(),
+                model: None,
+                fingerprint: None,
+                config: launch_cfg.clone(),
+            },
+            true,
+        )
+        .await
+        .unwrap();
+
+        let queued_rev = db(&database, |s| s.queued(&session.id))
+            .unwrap()
+            .into_iter()
+            .find(|(e, _)| e.request_id == "sched-forwarded")
+            .expect("queued scheduled entry")
+            .0
+            .revision;
+
+        // 3. User clicks "Send to Agent (without interrupting current turn)" -> moves into `forwarded`.
+        let control = runs
+            .lock()
+            .unwrap()
+            .get(&session.id)
+            .unwrap()
+            .control
+            .clone();
+        let (reply, rx) = oneshot::channel();
+        control
+            .send(Control::Queue {
+                action: QueueAction::Dispatch {
+                    interrupt: false,
+                    request_id: "sched-forwarded".into(),
+                    revision: queued_rev,
+                    config: Box::new(launch_cfg),
+                },
+                reply,
+            })
+            .await
+            .unwrap();
+        rx.await.unwrap().unwrap();
+
+        // Verify the message is actually `forwarded` in DB right now.
+        let status_in_queue: String = db(&database, |s| {
+            Ok(s.db.query_row(
+                "SELECT status FROM message_queue WHERE session_id=?1 AND request_id=?2",
+                rusqlite::params![&session.id, "sched-forwarded"],
+                |r| r.get(0),
+            )?)
+        })
+        .unwrap();
+        assert_eq!(status_in_queue, "forwarded");
+
+        // 4. Simulate scheduled task timeout calling `interrupt_if_request` for `sched-forwarded`.
+        interrupt_if_request(&runs, &session.id, "sched-forwarded")
+            .await
+            .unwrap();
+
+        // 5. Verify user turn is STILL Running and queue is NOT paused!
+        let after_timeout = db(&database, |s| {
+            Ok((s.session(&session.id)?, s.queue_state(&session.id)?))
+        })
+        .unwrap();
+        assert_eq!(
+            after_timeout.0.status,
+            Status::Running,
+            "forwarded scheduled request timeout must NOT interrupt active user turn"
+        );
+        assert!(
+            !after_timeout.1.0,
+            "forwarded scheduled request timeout must NOT pause message queue"
+        );
+
+        // 6. Wait for user turn to finish cleanly as Completed (NOT Stopped)!
+        let done_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let cur = db(&database, |s| s.session(&session.id)).unwrap();
+            if cur.status == Status::Completed {
+                break;
+            }
+            assert_ne!(cur.status, Status::Stopped, "user turn must not be stopped");
+            assert!(tokio::time::Instant::now() < done_deadline);
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let (evs, _) = db(&database, |s| s.events(&session.id, 0.0)).unwrap();
+        let combined: String = evs
+            .iter()
+            .filter_map(|e| match &e.event {
+                EventKind::Text { text } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            combined.contains("user-turn-survived"),
+            "expected active user turn output intact, got: {combined}"
+        );
 
         let _ = close(&database, &runs, &session.id, false).await;
     }

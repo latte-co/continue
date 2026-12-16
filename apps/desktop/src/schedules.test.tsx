@@ -339,6 +339,42 @@ describe("Schedule form review regressions (fidelity, IANA timezone, provider, d
     expect(input.provider_name).toBe("My App Provider");
   });
 
+  it("preserves sub-minute seconds on one-shot tasks when only renaming", () => {
+    // 2027-01-10 09:00:45 America/New_York (EST, UTC-5) == 2027-01-10T14:00:45Z
+    const exactRunAt = Date.UTC(2027, 0, 10, 14, 0, 45) / 1000;
+    const task = makeTask({
+      name: "One-Shot With Seconds",
+      timezone: "America/New_York",
+      spec: { kind: "once", run_at: exactRunAt },
+    });
+    const loaded = formStateFromTask("local", task);
+    expect(loaded.onceDateTime).toBe("2027-01-10T09:00");
+    const renamed = { ...loaded, name: "Renamed One-Shot" };
+    const input = buildTaskInputFromForm(renamed);
+    expect(input.spec).toEqual({ kind: "once", run_at: exactRunAt });
+  });
+
+  it("rejects non-existent DST spring-forward times and chooses earliest occurrence on fall-back overlap", () => {
+    // America/New_York 2027-03-14 02:00 -> 03:00 spring forward: 02:30 does not exist!
+    expect(
+      parseDateTimeInputInTimeZone("2027-03-14T02:30", "America/New_York"),
+    ).toBeNull();
+    const gapForm = createInitialFormState({
+      timezone: "America/New_York",
+      prompt: "Run at invalid gap time",
+    });
+    gapForm.mode = "once";
+    gapForm.onceDateTime = "2027-03-14T02:30";
+    expect(buildSpecFromForm(gapForm)).toBeNull();
+    expect(() => buildTaskInputFromForm(gapForm)).toThrow(/夏令时/);
+
+    // Europe/Berlin 2027-10-31 03:00 -> 02:00 fall back: 02:30 occurs twice (00:30Z CEST, 01:30Z CET).
+    // Must match server chrono_tz `LocalResult::Ambiguous(earliest, _)` -> 00:30Z.
+    expect(
+      parseDateTimeInputInTimeZone("2027-10-31T02:30", "Europe/Berlin"),
+    ).toBe(Date.UTC(2027, 9, 31, 0, 30, 0) / 1000);
+  });
+
   it("interprets and formats one-shot datetimes strictly in the selected IANA timezone (winter & DST)", () => {
     // 2027-01-10 09:00 America/New_York (EST, UTC-5) == 2027-01-10T14:00:00Z
     const winterEpoch = parseDateTimeInputInTimeZone(

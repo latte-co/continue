@@ -76,6 +76,7 @@ async fn prepared_sidecar_connect_local_claims_vetoes_drain_closes_and_shuts_dow
             version: VERSION,
             timeout_profile: None,
             timezone: None,
+            schedule_events: None,
         })
         .await
         .expect("hello handshake");

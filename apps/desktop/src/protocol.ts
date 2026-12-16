@@ -792,6 +792,12 @@ export type Request =
        * Client's local IANA timezone used as the default timezone for schedule operations.
        */
       timezone?: string;
+      /**
+       * Advertises that the client understands schedule-related `EventKind` variants
+       * (`scheduled_trigger`, `schedule_action`). Older clients omit this field and receive
+       * downgraded `notice` events with preserved sequence numbers.
+       */
+      schedule_events?: boolean;
     }
   | { method: "composer_prediction"; session_id: string }
   | { method: "projects" }

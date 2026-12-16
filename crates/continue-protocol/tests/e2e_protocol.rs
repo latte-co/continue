@@ -245,6 +245,7 @@ fn timeout_policy_profiles_enforce_non_inversion_invariants_and_hello_wire_compa
         version: VERSION,
         timeout_profile: None,
         timezone: None,
+        schedule_events: None,
     };
     let legacy_wire = serde_json::to_string(&legacy_hello).unwrap();
     assert_eq!(legacy_wire, r#"{"method":"hello","version":1}"#);
@@ -254,6 +255,7 @@ fn timeout_policy_profiles_enforce_non_inversion_invariants_and_hello_wire_compa
             version: 1,
             timeout_profile: None,
             timezone: None,
+            schedule_events: None,
         }
     ));
 
@@ -261,6 +263,7 @@ fn timeout_policy_profiles_enforce_non_inversion_invariants_and_hello_wire_compa
         version: VERSION,
         timeout_profile: Some(TimeoutProfile::SlowDisk),
         timezone: None,
+        schedule_events: None,
     };
     let profiled_wire = serde_json::to_string(&profiled_hello).unwrap();
     assert!(profiled_wire.contains("\"timeout_profile\":\"slow_disk\""));

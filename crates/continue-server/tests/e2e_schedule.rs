@@ -94,6 +94,7 @@ async fn general_session_uses_isolated_managed_workspace_and_is_excluded_from_pr
                 version: VERSION,
                 timeout_profile: None,
                 timezone: Some("Asia/Shanghai".into()),
+                schedule_events: None,
             }
         )
         .await,
@@ -1333,4 +1334,225 @@ async fn list_scales_with_large_prompts_and_rejects_new_session_queue() {
     };
     assert_eq!(detail.prompt_truncated, None);
     assert_eq!(detail.prompt.len(), 60 * 1024);
+}
+
+#[tokio::test]
+async fn legacy_client_reads_and_receives_downgraded_schedule_events_with_advancing_cursor() {
+    // Regression test for P1 #5:
+    // An older v1 client sending `{"method":"hello","version":1}` (no `schedule_events`,
+    // no `subscribe_schedules`) must receive downgraded `notice` events instead of unknown
+    // `scheduled_trigger` / `schedule_action` variants on live push, Poll, and History,
+    // with sequence cursors advancing cleanly.
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    use tokio::net::UnixStream;
+
+    let host = Host::start().await;
+    let mut modern = host.client().await;
+
+    // 1. Create a session and produce BOTH `ScheduleAction` (via CLI) and `ScheduledTrigger` (via run).
+    let sess = match ask(
+        &mut modern,
+        Request::CreateSession {
+            project_id: None,
+            agent: "claude".into(),
+            provider_selection: None,
+            provider_name: None,
+        },
+    )
+    .await
+    {
+        Response::Session { session } => session,
+        other => panic!("{other:?}"),
+    };
+    let create_out = run_turn(
+        &mut modern,
+        &sess.id,
+        "legacy-compat-cli",
+        "latte-continue:schedule create --name 'Legacy Compat Task' --every 30m --session-mode target --prompt 'echo-reply:compat-ran' --json",
+    )
+    .await;
+    let created: serde_json::Value = serde_json::from_str(create_out.trim()).unwrap();
+    let task_id = created["task"]["id"].as_str().unwrap().to_owned();
+
+    // 2. Connect a raw legacy v1 client (exact wire format from main@3ee568a).
+    let sock = UnixStream::connect(host.directory.path().join("control.sock"))
+        .await
+        .expect("connect control.sock");
+    let (read_half, mut write_half) = sock.into_split();
+    let mut reader = BufReader::new(read_half);
+
+    async fn send_raw(writer: &mut tokio::net::unix::OwnedWriteHalf, line: String) {
+        writer.write_all(line.as_bytes()).await.unwrap();
+        writer.write_all(b"\n").await.unwrap();
+        writer.flush().await.unwrap();
+    }
+
+    // Legacy Hello (no timezone, no schedule_events) via multiplexed envelope.
+    send_raw(
+        &mut write_half,
+        r#"{"id":1,"request":{"method":"hello","version":1}}"#.into(),
+    )
+    .await;
+    let mut line = String::new();
+    reader.read_line(&mut line).await.unwrap();
+    let hello_json: serde_json::Value = serde_json::from_str(&line).unwrap();
+    assert_eq!(hello_json["id"], 1);
+    assert_eq!(hello_json["response"]["kind"], "hello");
+
+    // Legacy Poll on session containing `ScheduleAction`: must NOT contain `schedule_action`.
+    send_raw(
+        &mut write_half,
+        serde_json::json!({
+            "id": 2,
+            "request": { "method": "poll", "session_id": sess.id, "after": 0.0 }
+        })
+        .to_string(),
+    )
+    .await;
+    line.clear();
+    reader.read_line(&mut line).await.unwrap();
+    assert!(
+        !line.contains("\"schedule_action\"") && !line.contains("\"scheduled_trigger\""),
+        "legacy Poll must downgrade schedule events to notice, got: {line}"
+    );
+    let poll_json: serde_json::Value = serde_json::from_str(&line).unwrap();
+    let poll_events = poll_json["response"]["events"].as_array().unwrap();
+    assert!(
+        poll_events.iter().any(|e| e["event"]["kind"] == "notice"
+            && e["event"]["text"]
+                .as_str()
+                .unwrap_or("")
+                .contains("Legacy Compat Task")),
+        "expected downgraded notice for ScheduleAction in legacy Poll"
+    );
+    let cursor_after_poll = poll_events
+        .last()
+        .and_then(|e| e["seq"].as_f64())
+        .unwrap_or(0.0);
+    assert!(cursor_after_poll > 0.0);
+
+    // Legacy History on the same session: must also downgrade cleanly.
+    send_raw(
+        &mut write_half,
+        serde_json::json!({
+            "id": 3,
+            "request": { "method": "history", "session_id": sess.id, "limit": 50 }
+        })
+        .to_string(),
+    )
+    .await;
+    line.clear();
+    reader.read_line(&mut line).await.unwrap();
+    assert!(
+        !line.contains("\"schedule_action\"") && !line.contains("\"scheduled_trigger\""),
+        "legacy History must downgrade schedule events to notice, got: {line}"
+    );
+
+    // Focus the session on the legacy connection, then trigger a scheduled run (emits `ScheduledTrigger`).
+    send_raw(
+        &mut write_half,
+        serde_json::json!({
+            "id": 4,
+            "request": {
+                "method": "set_focus_session",
+                "session_id": sess.id,
+                "after_seq": cursor_after_poll
+            }
+        })
+        .to_string(),
+    )
+    .await;
+    line.clear();
+    reader.read_line(&mut line).await.unwrap();
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&line).unwrap()["id"],
+        4
+    );
+
+    assert!(matches!(
+        ask(
+            &mut modern,
+            Request::RunScheduledTaskNow {
+                task_id: task_id.clone(),
+            }
+        )
+        .await,
+        Response::ScheduledRunStarted { .. }
+    ));
+
+    // Read pushed `SessionEvents` on legacy connection until the run's notice & assistant text arrive.
+    let mut saw_trigger_notice = false;
+    let mut max_pushed_seq = cursor_after_poll;
+    let push_deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(8);
+    while tokio::time::Instant::now() < push_deadline {
+        line.clear();
+        let read_res = tokio::time::timeout(
+            std::time::Duration::from_millis(400),
+            reader.read_line(&mut line),
+        )
+        .await;
+        let Ok(Ok(n)) = read_res else { continue };
+        if n == 0 {
+            break;
+        }
+        assert!(
+            !line.contains("\"scheduled_trigger\"")
+                && !line.contains("\"schedule_action\"")
+                && !line.contains("\"schedules_updated\""),
+            "legacy pushed frame must never contain unknown schedule variants: {line}"
+        );
+        let frame: serde_json::Value = serde_json::from_str(&line).unwrap();
+        if frame["event"]["kind"] == "session_events"
+            && let Some(evs) = frame["event"]["events"].as_array()
+        {
+            for ev in evs {
+                if let Some(seq) = ev["seq"].as_f64() {
+                    max_pushed_seq = max_pushed_seq.max(seq);
+                }
+                if ev["event"]["kind"] == "notice"
+                    && ev["event"]["text"]
+                        .as_str()
+                        .unwrap_or("")
+                        .contains("Legacy Compat Task")
+                {
+                    saw_trigger_notice = true;
+                }
+            }
+            if saw_trigger_notice && frame["event"]["session"]["status"] == "completed" {
+                break;
+            }
+        }
+    }
+    assert!(
+        saw_trigger_notice,
+        "legacy client must receive downgraded notice for ScheduledTrigger"
+    );
+    assert!(
+        max_pushed_seq > cursor_after_poll,
+        "legacy client event cursor must advance past cursor_after_poll"
+    );
+
+    // Modern client must STILL see the typed `ScheduledTrigger` & `ScheduleAction` events.
+    let modern_evs = match ask(
+        &mut modern,
+        Request::Poll {
+            session_id: sess.id,
+            after: 0.0,
+        },
+    )
+    .await
+    {
+        Response::Events { events, .. } => events,
+        other => panic!("{other:?}"),
+    };
+    assert!(
+        modern_evs
+            .iter()
+            .any(|e| matches!(e.event, EventKind::ScheduleAction { .. }))
+    );
+    assert!(
+        modern_evs
+            .iter()
+            .any(|e| matches!(e.event, EventKind::ScheduledTrigger { .. }))
+    );
 }

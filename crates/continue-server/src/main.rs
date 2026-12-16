@@ -934,11 +934,64 @@ async fn send_pushed_event(
     }
 }
 
+/// Convert schedule-specific session `EventKind` variants into v1-compatible `Notice` events
+/// for older clients while preserving every `seq`, `at`, and `session_id` so cursors advance cleanly.
+fn downgrade_schedule_events_for_legacy(events: &mut [continue_protocol::Event]) {
+    for item in events {
+        match &item.event {
+            continue_protocol::EventKind::ScheduledTrigger {
+                task_name, trigger, ..
+            } => {
+                let label = match trigger {
+                    continue_protocol::ScheduledRunTrigger::Manual => "手动触发定时任务",
+                    continue_protocol::ScheduledRunTrigger::MisfireCatchup => "补跑定时任务",
+                    continue_protocol::ScheduledRunTrigger::Scheduled => "定时任务触发",
+                };
+                item.event = continue_protocol::EventKind::Notice {
+                    text: format!("{label}：{task_name}"),
+                };
+            }
+            continue_protocol::EventKind::ScheduleAction {
+                action,
+                task_name,
+                schedule_summary,
+                ..
+            } => {
+                let verb = match action {
+                    continue_protocol::ScheduleActionKind::Created => "已创建",
+                    continue_protocol::ScheduleActionKind::Updated => "已更新",
+                    continue_protocol::ScheduleActionKind::Paused => "已暂停",
+                    continue_protocol::ScheduleActionKind::Resumed => "已恢复",
+                    continue_protocol::ScheduleActionKind::Deleted => "已删除",
+                    continue_protocol::ScheduleActionKind::Triggered => "已触发",
+                };
+                item.event = continue_protocol::EventKind::Notice {
+                    text: format!("定时任务{verb}：{task_name}（{schedule_summary}）"),
+                };
+            }
+            _ => {}
+        }
+    }
+}
+
+fn sanitize_response_for_legacy(resp: &mut Response) {
+    match resp {
+        Response::Events { events, .. }
+        | Response::History { events, .. }
+        | Response::SubagentTranscript { events, .. }
+        | Response::SubagentHistory { events, .. } => {
+            downgrade_schedule_events_for_legacy(events);
+        }
+        _ => {}
+    }
+}
+
 fn spawn_connection_push_task(
     service: Service,
     subs: Arc<Mutex<ConnectionSubscriptions>>,
     sub_wake: Arc<tokio::sync::Notify>,
     out_tx: OutFrameSender,
+    schedule_events_supported: Arc<std::sync::atomic::AtomicBool>,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let mut immediate_focus_poll = false;
@@ -1157,12 +1210,16 @@ fn spawn_connection_push_task(
                         let _ = runtime::project_session_state(&service.runs, &mut resp);
                         if let Response::Events {
                             session,
-                            events,
+                            mut events,
                             has_more,
                             composer_prediction,
                             ..
                         } = resp
                         {
+                            if !schedule_events_supported.load(std::sync::atomic::Ordering::Acquire)
+                            {
+                                downgrade_schedule_events_for_legacy(&mut events);
+                            }
                             let (s_rev, p_key, p_pending) =
                                 compute_events_revisions(&session, &composer_prediction);
                             let changed = !events.is_empty()
@@ -1342,6 +1399,7 @@ fn bridge_writer_adapter(
 async fn execute_decoded_request(
     service: &Service,
     ready: &std::sync::atomic::AtomicBool,
+    schedule_events_supported: &std::sync::atomic::AtomicBool,
     hello_anchor_slot: &HelloAnchorSlot,
     conn_timeout_policy: &Mutex<continue_protocol::TimeoutPolicy>,
     claims: &Mutex<upgrade::ConnectionClaims>,
@@ -1396,9 +1454,13 @@ async fn execute_decoded_request(
                 version,
                 timeout_profile,
                 timezone,
+                schedule_events,
             }) => {
                 if version == VERSION {
                     ready.store(true, std::sync::atomic::Ordering::SeqCst);
+                    if schedule_events == Some(true) {
+                        schedule_events_supported.store(true, std::sync::atomic::Ordering::Release);
+                    }
                     if let Some(tz) = timezone.as_deref() {
                         service.scheduler.record_client_timezone(tz);
                     }
@@ -1463,6 +1525,9 @@ async fn execute_decoded_request(
                     0
                 };
                 let srv_id = service.server_id.clone();
+                if subscribe_schedules == Some(true) {
+                    schedule_events_supported.store(true, std::sync::atomic::Ordering::Release);
+                }
                 let schedules_seq = service.state_hub.schedules_seq();
                 let result = async {
                     let mut resp = service
@@ -1594,6 +1659,9 @@ async fn execute_decoded_request(
         }
     };
     drop(draining_guard);
+    if !schedule_events_supported.load(std::sync::atomic::Ordering::Acquire) {
+        sanitize_response_for_legacy(&mut response);
+    }
     if use_base64 {
         response.encode_binary_base64();
     }
@@ -1649,6 +1717,7 @@ async fn connection_tracked(
     let (reader, mut writer) = stream.into_split();
     let mut lines = FramedRead::new(reader, LinesCodec::new_with_max_length(MAX_FRAME));
     let ready = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let schedule_events_supported = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let hello_anchor: Arc<HelloAnchorSlot> = Arc::new(Mutex::new(None));
     let conn_timeout_policy = Arc::new(Mutex::new(timeouts::host_base_policy()));
     let claims = Arc::new(Mutex::new(upgrade::ConnectionClaims::default()));
@@ -1703,6 +1772,7 @@ async fn connection_tracked(
     // the socket reader loop to continuously consume reverse `peer::WireReply` frames.
     let seq_service = service.clone();
     let seq_ready = Arc::clone(&ready);
+    let seq_schedule_events = Arc::clone(&schedule_events_supported);
     let seq_anchor = Arc::clone(&hello_anchor);
     let seq_timeout_policy = Arc::clone(&conn_timeout_policy);
     let seq_claims = Arc::clone(&claims);
@@ -1761,6 +1831,7 @@ async fn connection_tracked(
             let (mut bytes, _) = execute_decoded_request(
                 &seq_service,
                 &seq_ready,
+                &seq_schedule_events,
                 &seq_anchor,
                 &seq_timeout_policy,
                 &seq_claims,
@@ -1797,6 +1868,7 @@ async fn connection_tracked(
         Arc::clone(&subs),
         Arc::clone(&sub_wake),
         out_tx.clone(),
+        Arc::clone(&schedule_events_supported),
     );
 
     const MAX_PREBUFFERED_FRAMES: usize = 256;
@@ -1971,6 +2043,7 @@ async fn connection_tracked(
                     let raw_len = inner_raw.len();
                     let svc = service.clone();
                     let ready_ref = Arc::clone(&ready);
+                    let sched_events_ref = Arc::clone(&schedule_events_supported);
                     let anchor_ref = Arc::clone(&hello_anchor);
                     let timeout_ref = Arc::clone(&conn_timeout_policy);
                     let claims_ref = Arc::clone(&claims);
@@ -1984,6 +2057,7 @@ async fn connection_tracked(
                         if let Ok((payload_bytes, post_action)) = execute_decoded_request(
                             &svc,
                             &ready_ref,
+                            &sched_events_ref,
                             &anchor_ref,
                             &timeout_ref,
                             &claims_ref,
@@ -5673,6 +5747,7 @@ mod send_admission_tests {
                         version: VERSION,
                         timeout_profile: None,
                         timezone: None,
+                        schedule_events: None,
                     })
                     .unwrap()
                 )
@@ -6509,6 +6584,7 @@ mod skill_admission_tests {
             version: VERSION,
             timeout_profile: None,
             timezone: None,
+            schedule_events: None,
         })
         .unwrap();
         client_a.write_all(&hello).await.unwrap();
@@ -6863,6 +6939,7 @@ mod skill_admission_tests {
             version: VERSION,
             timeout_profile: None,
             timezone: None,
+            schedule_events: None,
         })
         .unwrap();
         hello.push(b'\n');
@@ -7612,12 +7689,14 @@ mod skill_admission_tests {
 
         // Connection 1 negotiates HighLatency.
         let ready_1 = std::sync::atomic::AtomicBool::new(false);
+        let sched_1 = std::sync::atomic::AtomicBool::new(false);
         let anchor_1 = Mutex::new(None);
         let policy_1 = Mutex::new(timeouts::host_base_policy());
         let claims_1 = Mutex::new(upgrade::ConnectionClaims::default());
         execute_decoded_request(
             &service,
             &ready_1,
+            &sched_1,
             &anchor_1,
             &policy_1,
             &claims_1,
@@ -7625,6 +7704,7 @@ mod skill_admission_tests {
                 version: VERSION,
                 timeout_profile: Some(continue_protocol::TimeoutProfile::HighLatency),
                 timezone: None,
+                schedule_events: None,
             }),
             None,
             Ok(None),
@@ -7641,12 +7721,14 @@ mod skill_admission_tests {
 
         // Connection 2 connects as Standard (omitting timeout_profile) and must get host_base_policy.
         let ready_2 = std::sync::atomic::AtomicBool::new(false);
+        let sched_2 = std::sync::atomic::AtomicBool::new(false);
         let anchor_2 = Mutex::new(None);
         let policy_2 = Mutex::new(timeouts::host_base_policy());
         let claims_2 = Mutex::new(upgrade::ConnectionClaims::default());
         execute_decoded_request(
             &service,
             &ready_2,
+            &sched_2,
             &anchor_2,
             &policy_2,
             &claims_2,
@@ -7654,6 +7736,7 @@ mod skill_admission_tests {
                 version: VERSION,
                 timeout_profile: None,
                 timezone: None,
+                schedule_events: None,
             }),
             None,
             Ok(None),
@@ -7670,6 +7753,7 @@ mod skill_admission_tests {
         execute_decoded_request(
             &service,
             &ready_1,
+            &sched_1,
             &anchor_1,
             &policy_1,
             &claims_1,
@@ -7677,6 +7761,7 @@ mod skill_admission_tests {
                 version: VERSION,
                 timeout_profile: None,
                 timezone: None,
+                schedule_events: None,
             }),
             None,
             Ok(None),

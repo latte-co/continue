@@ -1180,6 +1180,7 @@ for line in sys.stdin:
                     version: 1,
                     timeout_profile: None,
                     timezone: None,
+                    schedule_events: None,
                 })
                 .await
                 .unwrap(),

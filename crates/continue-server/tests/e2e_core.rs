@@ -179,6 +179,7 @@ async fn singleton_multi_client_reconnect_approval_dedup_and_resume() {
                     version: VERSION,
                     timeout_profile: None,
                     timezone: None,
+                    schedule_events: None,
                 }
             )
             .await
@@ -190,6 +191,7 @@ async fn singleton_multi_client_reconnect_approval_dedup_and_resume() {
                     version: VERSION,
                     timeout_profile: None,
                     timezone: None,
+                    schedule_events: None,
                 }
             )
             .await

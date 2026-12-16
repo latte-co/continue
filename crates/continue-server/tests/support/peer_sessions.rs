@@ -79,6 +79,7 @@ async fn cross_host_peer_bridge_cli_redaction_and_offline_snapshot_fallback() {
                 version: VERSION,
                 timeout_profile: None,
                 timezone: None,
+                schedule_events: None,
             }
         )
         .await,

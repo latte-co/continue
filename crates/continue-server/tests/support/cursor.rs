@@ -110,6 +110,7 @@ async fn cursor_catalog_open_and_two_process_turns_preserve_native_identity() {
             version: VERSION,
             timeout_profile: None,
             timezone: None,
+            schedule_events: None,
         },
     )
     .await

@@ -825,6 +825,7 @@ async fn skill_import_copies_full_packages_and_rejects_unsafe_content_without_pr
                 version: VERSION,
                 timeout_profile: None,
                 timezone: None,
+                schedule_events: None,
             }
         )
         .await,
@@ -984,6 +985,7 @@ async fn skill_file_upload_installs_globally_and_rejects_foreign_attachment_path
                 version: VERSION,
                 timeout_profile: None,
                 timezone: None,
+                schedule_events: None,
             }
         )
         .await,

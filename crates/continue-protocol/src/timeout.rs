@@ -904,6 +904,7 @@ mod tests {
                 version: 1,
                 timeout_profile: None,
                 timezone: None,
+                schedule_events: None,
             }),
             RpcTier::Control
         );

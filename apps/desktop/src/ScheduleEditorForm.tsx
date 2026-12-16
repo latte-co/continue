@@ -691,13 +691,15 @@ export function ScheduleEditorForm({
           <div className="schedule-preview-header">
             <span className="schedule-preview-summary">
               <Clock size={14} />
-              {previewBusy
-                ? "正在计算未来触发时间…"
-                : preview
-                  ? preview.valid
-                    ? preview.summary
-                    : preview.error || "触发规则无效"
-                  : "配置触发规则后预览未来执行时间"}
+              {form.mode === "once" && form.onceDateTime.trim() && !spec
+                ? "该时间落入夏令时跳变缺失区间或格式无效，请调整时间"
+                : previewBusy
+                  ? "正在计算未来触发时间…"
+                  : preview
+                    ? preview.valid
+                      ? preview.summary
+                      : preview.error || "触发规则无效"
+                    : "配置触发规则后预览未来执行时间"}
             </span>
             {preview?.normalized_expr && (
               <Badge tone="neutral">{preview.normalized_expr}</Badge>
@@ -1025,7 +1027,7 @@ export function ScheduleEditorForm({
         <Button
           type="submit"
           variant="primary"
-          disabled={busy || (preview !== null && !preview.valid)}
+          disabled={busy || !spec || (preview !== null && !preview.valid)}
         >
           {busy
             ? "保存中…"

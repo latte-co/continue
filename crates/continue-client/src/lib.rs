@@ -734,6 +734,7 @@ impl Client {
                 version: VERSION,
                 timeout_profile: advertised_profile,
                 timezone: client_timezone,
+                schedule_events: Some(true),
             })
             .await
         {

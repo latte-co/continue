@@ -903,6 +903,12 @@ pub enum Request {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[ts(optional)]
         timezone: Option<String>,
+        /// Advertises that the client understands schedule-related `EventKind` variants
+        /// (`scheduled_trigger`, `schedule_action`). Older clients omit this field and receive
+        /// downgraded `notice` events with preserved sequence numbers.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        schedule_events: Option<bool>,
     },
     /// Read an existing memory-only prediction; never starts inference.
     ComposerPrediction {
@@ -2478,6 +2484,7 @@ mod tests {
                 version: 1,
                 timeout_profile: None,
                 timezone: None,
+                schedule_events: None,
             }
         ));
         assert_eq!(
@@ -2485,12 +2492,13 @@ mod tests {
                 version: 1,
                 timeout_profile: None,
                 timezone: None,
+                schedule_events: None,
             })
             .unwrap(),
             r#"{"method":"hello","version":1}"#
         );
         let scaled_hello: Request =
-            serde_json::from_str(r#"{"method":"hello","version":1,"timeout_profile":"slow_disk","timezone":"Asia/Shanghai"}"#)
+            serde_json::from_str(r#"{"method":"hello","version":1,"timeout_profile":"slow_disk","timezone":"Asia/Shanghai","schedule_events":true}"#)
                 .unwrap();
         assert!(matches!(
             scaled_hello,
@@ -2498,6 +2506,7 @@ mod tests {
                 version: 1,
                 timeout_profile: Some(TimeoutProfile::SlowDisk),
                 timezone: Some(tz),
+                schedule_events: Some(true),
             } if tz == "Asia/Shanghai"
         ));
         let create_general: Request =

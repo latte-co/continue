@@ -92,6 +92,7 @@ async fn opencode_rejects_v1_at_discovery() {
             version: VERSION,
             timeout_profile: None,
             timezone: None,
+            schedule_events: None,
         },
     )
     .await

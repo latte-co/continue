@@ -303,6 +303,7 @@ async fn codex_composer_predictions_are_isolated_source_bound_read_only_and_not_
                 version: VERSION,
                 timeout_profile: None,
                 timezone: None,
+                schedule_events: None,
             }
         )
         .await,

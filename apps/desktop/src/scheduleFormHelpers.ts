@@ -28,6 +28,8 @@ export interface ScheduleFormState {
   recurringWeekdays: number[]; // 0=Sun .. 6=Sat
   recurringMonthDay: number; // 1..31
   onceDateTime: string; // "YYYY-MM-DDTHH:MM" interpreted in `timezone`
+  /** Exact original one-shot timestamp preserved across non-time edits (e.g. sub-minute seconds). */
+  preservedOnce: { dateTime: string; timezone: string; runAt: number } | null;
   cronExpression: string;
   timezone: string;
   projectId: string; // "" = unbound (no project)
@@ -230,6 +232,10 @@ export function formatEpochInTimeZoneForInput(
 /**
  * Parse a `YYYY-MM-DDTHH:MM` (or `YYYY-MM-DDTHH:MM:SS`) wall-clock string strictly
  * in the selected IANA timezone and return Unix epoch seconds (UTC).
+ *
+ * Matches server `chrono_tz` (`cron::parse_once_timestamp`) semantics:
+ * - Non-existent DST spring-forward gap times return `null` (rejected).
+ * - Ambiguous DST fall-back overlap times resolve to the earliest occurrence.
  */
 export function parseDateTimeInputInTimeZone(
   dateTimeLocal: string,
@@ -270,37 +276,40 @@ export function parseDateTimeInputInTimeZone(
   ) {
     return null;
   }
-  const offset1 = timeZoneOffsetMs(wallAsUtcMs, tz);
-  if (offset1 === null) return null;
-  const guess1 = wallAsUtcMs - offset1;
-  const offset2 = timeZoneOffsetMs(guess1, tz);
-  if (offset2 === null) return null;
-  const guess2 = wallAsUtcMs - offset2;
-  // On DST fall-back transitions (ambiguous local hour), check if guess1 already hits the
-  // target wall-clock earlier; on spring-forward gaps, guess2 resolves to the post-gap instant.
-  const verify2 = getTimeZoneDateParts(guess2, tz);
-  if (
-    verify2 &&
-    verify2.year === year &&
-    verify2.month === month &&
-    verify2.day === day &&
-    verify2.hour === hour &&
-    verify2.minute === minute
-  ) {
-    return Math.floor(guess2 / 1000);
+  // Probe offsets across ±24h so every possible offset around a DST transition is tested.
+  const offsets = new Set<number>();
+  for (const probeMs of [
+    wallAsUtcMs - 86_400_000,
+    wallAsUtcMs,
+    wallAsUtcMs + 86_400_000,
+  ]) {
+    const off = timeZoneOffsetMs(probeMs, tz);
+    if (off !== null) offsets.add(off);
   }
-  const verify1 = getTimeZoneDateParts(guess1, tz);
-  if (
-    verify1 &&
-    verify1.year === year &&
-    verify1.month === month &&
-    verify1.day === day &&
-    verify1.hour === hour &&
-    verify1.minute === minute
-  ) {
-    return Math.floor(guess1 / 1000);
+  if (offsets.size === 0) return null;
+
+  const validInstants: number[] = [];
+  for (const offset of offsets) {
+    const candidateMs = wallAsUtcMs - offset;
+    const parts = getTimeZoneDateParts(candidateMs, tz);
+    if (
+      parts &&
+      parts.year === year &&
+      parts.month === month &&
+      parts.day === day &&
+      parts.hour === hour &&
+      parts.minute === minute &&
+      parts.second === second
+    ) {
+      validInstants.push(candidateMs);
+    }
   }
-  return Math.floor(guess2 / 1000);
+  if (validInstants.length === 0) {
+    // Non-existent local time inside a DST spring-forward gap: reject.
+    return null;
+  }
+  validInstants.sort((a, b) => a - b);
+  return Math.floor(validInstants[0] / 1000);
 }
 
 function addCalendarDay(
@@ -475,6 +484,13 @@ export function buildSpecFromForm(
   }
   if (state.mode === "once") {
     if (!state.onceDateTime) return null;
+    if (
+      state.preservedOnce &&
+      state.preservedOnce.dateTime === state.onceDateTime &&
+      state.preservedOnce.timezone === state.timezone
+    ) {
+      return { kind: "once", run_at: state.preservedOnce.runAt };
+    }
     const runAt = parseDateTimeInputInTimeZone(
       state.onceDateTime,
       state.timezone,
@@ -492,6 +508,11 @@ export function buildTaskInputFromForm(
 ): ScheduledTaskInput {
   const spec = buildSpecFromForm(state);
   if (!spec) {
+    if (state.mode === "once" && state.onceDateTime.trim()) {
+      throw new Error(
+        "该时间落入夏令时跳变缺失区间或格式无效，请调整时间后再保存",
+      );
+    }
     throw new Error("请填写有效的触发时间或周期");
   }
   const graceMult = state.misfireGraceUnit === "minutes" ? 60 : 1;
@@ -585,6 +606,7 @@ export function createInitialFormState(defaults?: {
     recurringWeekdays: [1, 2, 3, 4, 5],
     recurringMonthDay: 1,
     onceDateTime: defaultOnceDateTime(60, tz),
+    preservedOnce: null,
     cronExpression: "0 9 * * 1-5",
     timezone: tz,
     projectId: defaults?.projectId ?? "",
@@ -676,7 +698,13 @@ export function formStateFromTask(
     }
   } else if (task.spec.kind === "once") {
     base.mode = "once";
-    base.onceDateTime = formatEpochInTimeZoneForInput(task.spec.run_at, tz);
+    const formatted = formatEpochInTimeZoneForInput(task.spec.run_at, tz);
+    base.onceDateTime = formatted;
+    base.preservedOnce = {
+      dateTime: formatted,
+      timezone: tz,
+      runAt: task.spec.run_at,
+    };
   } else {
     const simple = parseSimpleCron(task.spec.expression);
     if (simple) {

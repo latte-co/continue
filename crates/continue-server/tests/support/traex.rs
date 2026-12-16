@@ -606,6 +606,7 @@ async fn traex_discovery_open_stream_reconnect_resume_and_queue_use_the_selected
             version: VERSION,
             timeout_profile: None,
             timezone: None,
+            schedule_events: None,
         },
     )
     .await
@@ -1183,6 +1184,7 @@ async fn traex_queue_metadata_survives_restart_without_an_installed_cli() {
             version: VERSION,
             timeout_profile: None,
             timezone: None,
+            schedule_events: None,
         },
     )
     .await

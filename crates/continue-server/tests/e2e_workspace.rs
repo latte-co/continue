@@ -329,6 +329,7 @@ async fn image_outputs_and_frozen_previews_survive_bridge_reconnect_without_live
                 version: VERSION,
                 timeout_profile: None,
                 timezone: None,
+                schedule_events: None,
             }
         )
         .await,

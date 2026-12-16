@@ -155,6 +155,7 @@ async fn codex_catalog_prompt_free_open_stream_resume_and_reconnect_preserve_ide
             version: VERSION,
             timeout_profile: None,
             timezone: None,
+            schedule_events: None,
         },
     )
     .await

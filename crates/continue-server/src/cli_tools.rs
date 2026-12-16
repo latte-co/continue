@@ -1290,20 +1290,21 @@ fn ensure_schedule_write_allowed(
     Ok(Some(d.session(sid)?))
 }
 
-/// Conservative monotonic privilege rank for permission modes.
-/// Unrecognized non-empty modes fail closed to the highest rank so a lower-privileged
-/// session can never inherit or hijack them via the in-session CLI.
-fn permission_privilege_rank(mode: Option<&str>) -> u8 {
+/// Conservative monotonic privilege rank for known permission modes across all agents.
+/// Unknown non-empty modes return `None` so both caller and target fail closed.
+fn known_permission_privilege_rank(mode: Option<&str>) -> Option<u8> {
     match mode.map(str::trim).filter(|s| !s.is_empty()) {
-        Some("plan" | "read-only" | "readOnly" | "ask") => 0,
-        None | Some("default" | "on-request" | "untrusted") => 1,
-        Some("acceptEdits" | "accept_edits" | "workspace-write" | "autoEdit" | "auto-edit") => 2,
-        Some("dontAsk" | "dont_ask" | "auto") => 3,
+        Some("plan" | "read-only" | "readOnly" | "ask") => Some(0),
+        None | Some("default" | "manual" | "on-request" | "untrusted") => Some(1),
+        Some("acceptEdits" | "accept_edits" | "workspace-write" | "autoEdit" | "auto-edit") => {
+            Some(2)
+        }
+        Some("dontAsk" | "dont_ask" | "auto") => Some(3),
         Some(
             "bypassPermissions" | "bypass_permissions" | "danger-full-access" | "full-access"
             | "yolo" | "allow-all" | "force",
-        ) => 4,
-        Some(_) => 4,
+        ) => Some(4),
+        Some(_) => None,
     }
 }
 
@@ -1313,8 +1314,14 @@ fn ensure_schedule_task_authorized(
     target: &continue_protocol::ScheduledTask,
     check_execution_identity: bool,
 ) -> Result<()> {
-    let caller_rank = permission_privilege_rank(caller.permission_mode.as_deref());
-    let target_rank = permission_privilege_rank(target.permission_mode.as_deref());
+    let Some(caller_rank) = known_permission_privilege_rank(caller.permission_mode.as_deref())
+    else {
+        bail!("权限不足：当前对话权限模式未识别，禁止通过 CLI 操作定时任务");
+    };
+    let Some(target_rank) = known_permission_privilege_rank(target.permission_mode.as_deref())
+    else {
+        bail!("权限不足：目标定时任务权限模式未识别，请在桌面端定时任务页面操作");
+    };
     if target_rank > caller_rank {
         bail!("权限不足：目标定时任务的执行权限高于当前对话，请在桌面端定时任务页面操作");
     }
@@ -2956,5 +2963,101 @@ mod tests {
         assert!(!allowed.iter().any(|r| r.contains("schedule delete")));
         assert!(!allowed.iter().any(|r| r.contains("schedule pause")));
         assert!(!allowed.iter().any(|r| r.contains("schedule run ")));
+    }
+
+    #[test]
+    fn manual_and_unknown_permission_modes_fail_closed() {
+        assert_eq!(known_permission_privilege_rank(Some("manual")), Some(1));
+        assert_eq!(known_permission_privilege_rank(Some("default")), Some(1));
+        assert_eq!(
+            known_permission_privilege_rank(Some("bypassPermissions")),
+            Some(4)
+        );
+        assert_eq!(
+            known_permission_privilege_rank(Some("futureCustomMode")),
+            None
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = store::Store::open(&dir.path().join("state.sqlite3")).unwrap();
+        let mut caller = store
+            .create_general_session(dir.path(), "claude".into(), None, None)
+            .unwrap();
+        caller.permission_mode = Some("manual".into());
+        store.save(&caller).unwrap();
+
+        let high_task = store
+            .create_scheduled_task(
+                dir.path(),
+                ScheduledTaskInput {
+                    name: "High Priv".into(),
+                    prompt: "check".into(),
+                    spec: ScheduleSpec::Interval { every_secs: 300 },
+                    timezone: "UTC".into(),
+                    project_id: None,
+                    agent: "claude".into(),
+                    model: None,
+                    effort: None,
+                    permission_mode: Some("bypassPermissions".into()),
+                    provider_selection: None,
+                    provider_name: None,
+                    session_mode: ScheduleSessionMode::NewSession,
+                    target_session_id: None,
+                    overlap_policy: ScheduleOverlapPolicy::Skip,
+                    misfire_policy: ScheduleMisfirePolicy::Skip,
+                    timeout_secs: Some(600),
+                    max_runs: None,
+                    expires_at: None,
+                    max_consecutive_failures: Some(3),
+                    notify_policy: ScheduleNotifyPolicy::ErrorsAndWaiting,
+                    enabled: Some(true),
+                },
+                None,
+            )
+            .unwrap();
+
+        // Modern Claude `manual` caller MUST be blocked from mutating/running a `bypassPermissions` task.
+        let err = ensure_schedule_task_authorized(&store, &caller, &high_task, true).unwrap_err();
+        assert!(
+            err.to_string().contains("权限不足"),
+            "expected privilege denial for manual caller, got: {err}"
+        );
+
+        // Unrecognized caller permission mode MUST fail closed even against a default-permission task.
+        let default_task = store
+            .create_scheduled_task(
+                dir.path(),
+                ScheduledTaskInput {
+                    name: "Normal".into(),
+                    prompt: "check".into(),
+                    spec: ScheduleSpec::Interval { every_secs: 300 },
+                    timezone: "UTC".into(),
+                    project_id: None,
+                    agent: "claude".into(),
+                    model: None,
+                    effort: None,
+                    permission_mode: Some("manual".into()),
+                    provider_selection: None,
+                    provider_name: None,
+                    session_mode: ScheduleSessionMode::NewSession,
+                    target_session_id: None,
+                    overlap_policy: ScheduleOverlapPolicy::Skip,
+                    misfire_policy: ScheduleMisfirePolicy::Skip,
+                    timeout_secs: Some(600),
+                    max_runs: None,
+                    expires_at: None,
+                    max_consecutive_failures: Some(3),
+                    notify_policy: ScheduleNotifyPolicy::ErrorsAndWaiting,
+                    enabled: Some(true),
+                },
+                None,
+            )
+            .unwrap();
+        // `manual` caller CAN operate on a `manual` task.
+        assert!(ensure_schedule_task_authorized(&store, &caller, &default_task, true).is_ok());
+
+        caller.permission_mode = Some("unrecognized_future_mode".into());
+        assert!(ensure_schedule_task_authorized(&store, &caller, &default_task, true).is_err());
+        assert!(ensure_schedule_task_authorized(&store, &caller, &high_task, true).is_err());
     }
 }

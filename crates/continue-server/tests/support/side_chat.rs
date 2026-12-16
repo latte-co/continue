@@ -14,6 +14,7 @@ async fn side_chat_forks_while_parent_waits_and_resumes_independently() {
                     version: 1,
                     timeout_profile: None,
                     timezone: None,
+                    schedule_events: None,
                 }
             )
             .await,
