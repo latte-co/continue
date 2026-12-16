@@ -181,11 +181,13 @@ export default function App() {
     rightWidth,
     host,
     project,
+    workspaceProject: rawWorkspaceProject,
     session,
     send,
     resize,
     setRetry,
   } = workbench;
+  const workspaceProject = rawWorkspaceProject ?? project;
   const openProjectHtmlPreview = useCallback(
     (target: HtmlPreviewRequest) => {
       try {
@@ -199,7 +201,7 @@ export default function App() {
           focusOpenDesignCanvasFile(workbench.workspaceId, {
             path: target.path,
             hostId,
-            projectId: project?.id,
+            projectId: workspaceProject?.id,
           })
         ) {
           return;
@@ -211,7 +213,7 @@ export default function App() {
             source: target.source,
             hostId,
             hostName: host?.name,
-            project: target.source === "project" ? project : undefined,
+            project: target.source === "project" ? workspaceProject : undefined,
           },
           target.newTab ?? true,
         );
@@ -219,7 +221,7 @@ export default function App() {
         setError(message(cause));
       }
     },
-    [workbench.workspaceId, hostId, host?.name, project, setError],
+    [workbench.workspaceId, hostId, host?.name, workspaceProject, setError],
   );
   const dialogOpen =
     !!workbench.passwordPrompt ||
@@ -390,6 +392,8 @@ export default function App() {
       model?: string;
       effort?: Effort;
       permissionMode?: string;
+      providerSelection?: import("./protocol").ProviderSelection | null;
+      providerName?: string;
       prompt?: string;
       name?: string;
       targetSessionId?: string;
@@ -401,6 +405,14 @@ export default function App() {
           : project && !isManagedWorkspaceProjectId(project.id)
             ? project.id
             : "";
+      const inheritedProviderSelection =
+        defaults?.providerSelection !== undefined
+          ? defaults.providerSelection
+          : (session?.provider_selection ?? null);
+      const inheritedProviderName =
+        defaults?.providerName !== undefined
+          ? defaults.providerName
+          : (session?.provider_name ?? "");
       setScheduleDialog({
         open: true,
         initialState: createInitialFormState({
@@ -411,6 +423,8 @@ export default function App() {
           effort: defaults?.effort ?? session?.effort ?? "",
           permissionMode:
             defaults?.permissionMode ?? session?.permission_mode ?? "",
+          providerSelection: inheritedProviderSelection,
+          providerName: inheritedProviderName,
           prompt: defaults?.prompt ?? "",
           name: defaults?.name ?? "",
           sessionMode: defaults?.targetSessionId
@@ -437,6 +451,8 @@ export default function App() {
         model: targetSession.model ?? "",
         effort: targetSession.effort ?? undefined,
         permissionMode: targetSession.permission_mode ?? "",
+        providerSelection: targetSession.provider_selection ?? null,
+        providerName: targetSession.provider_name ?? "",
         name: targetSession.title,
         prompt:
           lastUserPrompt && lastUserPrompt.kind === "user"
@@ -968,7 +984,7 @@ export default function App() {
                         isDraft={tab.draft}
                         hostId={hostId}
                         serverId={workbench.serverId}
-                        projectPath={project?.path}
+                        projectPath={workspaceProject?.path}
                         openFile={openProjectFile}
                         openHtmlPreview={openProjectHtmlPreview}
                         drafts={drafts}
@@ -1014,7 +1030,7 @@ export default function App() {
                     session?.status === "waiting"
                   }
                   hostId={hostId}
-                  project={project}
+                  project={workspaceProject}
                   sessionId={session?.id}
                   connected={connected}
                   events={events}
@@ -1034,7 +1050,7 @@ export default function App() {
               toggleSidebar={toggleSidebar}
               hostId={hostId}
               hostName={host.name}
-              project={project}
+              project={workspaceProject}
               visible={
                 panel && workbench.modal !== "settings" && !stageOverlayOpen
               }

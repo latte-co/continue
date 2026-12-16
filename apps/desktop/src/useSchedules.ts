@@ -294,7 +294,7 @@ export function useSchedules({
         method: "delete_scheduled_task",
         task_id: taskId,
       });
-      if (resp.kind !== "ok") {
+      if (resp.kind !== "scheduled_task" && resp.kind !== "ok") {
         throw new Error("删除定时任务失败");
       }
       emitSchedulesUpdated(targetHostId);

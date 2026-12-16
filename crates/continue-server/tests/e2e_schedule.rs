@@ -233,6 +233,7 @@ async fn scheduled_task_manual_once_dedicated_session_and_claude_cron_disable() 
                 server_id,
                 after_state_seq: 0,
                 after_runtime_seq: Some(0),
+                subscribe_schedules: Some(true),
             }
         )
         .await,
@@ -572,4 +573,764 @@ async fn cli_schedule_tool_creates_task_emits_action_card_and_blocks_recursion()
         bad_proj.starts_with("ERR("),
         "expected --project arbitrary path rejection, got: {bad_proj}"
     );
+}
+
+#[tokio::test]
+async fn queued_scheduled_run_settles_accurately_and_never_interrupts_subsequent_user_turn() {
+    // Regression test for P0 #2:
+    // 1. User starts turn 1 (slow).
+    // 2. Scheduled task (TargetSession + Queue) triggers and queues behind turn 1.
+    // 3. Turn 1 finishes -> queued scheduled turn executes and completes -> run settles as Completed.
+    // 4. User starts turn 2 -> runs and completes cleanly (never cancelled by scheduled task).
+    let host = Host::start().await;
+    let mut client = host.client().await;
+
+    let session = match ask(
+        &mut client,
+        Request::CreateSession {
+            project_id: None,
+            agent: "claude".into(),
+            provider_selection: None,
+            provider_name: None,
+        },
+    )
+    .await
+    {
+        Response::Session { session } => session,
+        other => panic!("{other:?}"),
+    };
+
+    let mut input = base_task_input(
+        "sleep-echo:150:scheduled-queued-reply",
+        ScheduleSpec::Interval { every_secs: 3600 },
+    );
+    input.name = "Queued Target Task".into();
+    input.session_mode = ScheduleSessionMode::TargetSession;
+    input.target_session_id = Some(session.id.clone());
+    input.overlap_policy = ScheduleOverlapPolicy::Queue;
+    input.timeout_secs = Some(60);
+
+    let task = match ask(&mut client, Request::CreateScheduledTask { input }).await {
+        Response::ScheduledTask { task } => *task,
+        other => panic!("{other:?}"),
+    };
+
+    // Start user turn 1 so the session is busy when the scheduled task triggers.
+    assert!(matches!(
+        send(
+            &mut client,
+            &session.id,
+            "user-turn-1",
+            "sleep-echo:450:user-turn-1-done"
+        )
+        .await,
+        Response::Accepted { duplicate: false }
+    ));
+
+    // Trigger the scheduled task while turn 1 is still running -> queued in message_queue.
+    let run = match ask(
+        &mut client,
+        Request::RunScheduledTaskNow {
+            task_id: task.id.clone(),
+        },
+    )
+    .await
+    {
+        Response::ScheduledRunStarted { run } => *run,
+        other => panic!("{other:?}"),
+    };
+
+    // Wait for the scheduled run to settle as Completed (NOT stuck Running after `dispatched`!).
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+    let mut settled_run = None;
+    while tokio::time::Instant::now() < deadline {
+        if let Response::ScheduledTaskDetail { runs, .. } = ask(
+            &mut client,
+            Request::GetScheduledTask {
+                task_id: task.id.clone(),
+                runs_limit: Some(10),
+            },
+        )
+        .await
+            && let Some(found) = runs.into_iter().find(|r| r.id == run.id)
+            && !matches!(
+                found.status,
+                ScheduledRunStatus::Running | ScheduledRunStatus::Waiting
+            )
+        {
+            settled_run = Some(found);
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+    }
+    let settled = settled_run.expect("queued scheduled run must settle promptly after dispatch");
+    assert_eq!(settled.status, ScheduledRunStatus::Completed);
+    assert!(
+        settled
+            .summary
+            .as_deref()
+            .is_some_and(|s| s.contains("scheduled-queued-reply")),
+        "expected summary from scheduled turn, got {:?}",
+        settled.summary
+    );
+
+    // Immediately start user turn 2 and ensure it completes cleanly without interruption.
+    let turn2_reply = run_turn(
+        &mut client,
+        &session.id,
+        "user-turn-2",
+        "sleep-echo:300:user-turn-2-intact",
+    )
+    .await;
+    assert!(
+        turn2_reply.contains("user-turn-2-intact"),
+        "subsequent user turn must complete uninterrupted, got: {turn2_reply}"
+    );
+}
+
+async fn add_project(
+    client: &mut Client,
+    path: &std::path::Path,
+    name: &str,
+) -> continue_protocol::Project {
+    match ask(
+        client,
+        Request::AddProject {
+            path: path.to_string_lossy().into_owned(),
+            name: Some(name.into()),
+        },
+    )
+    .await
+    {
+        Response::Project { project } => project,
+        other => panic!("expected Project, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn dedicated_session_rebinds_on_project_change_and_rejects_removed_project_manual_run() {
+    // Regression test for P0 #3:
+    // Editing a DedicatedSession task's project (A -> B -> unbound) must reset target_session_id
+    // and execute in the new project/managed workspace, and manual run must fail if bound project is removed.
+    let host = Host::start().await;
+    let mut client = host.client().await;
+
+    let dir_a = tempfile::tempdir().unwrap();
+    let dir_b = tempfile::tempdir().unwrap();
+    let proj_a = add_project(&mut client, dir_a.path(), "proj-a").await;
+    let proj_b = add_project(&mut client, dir_b.path(), "proj-b").await;
+
+    let mut input = base_task_input("pwd", ScheduleSpec::Interval { every_secs: 3600 });
+    input.name = "Dedicated Rebind".into();
+    input.project_id = Some(proj_a.id.clone());
+    input.session_mode = ScheduleSessionMode::DedicatedSession;
+
+    let task = match ask(
+        &mut client,
+        Request::CreateScheduledTask {
+            input: input.clone(),
+        },
+    )
+    .await
+    {
+        Response::ScheduledTask { task } => *task,
+        other => panic!("{other:?}"),
+    };
+
+    // 1. Run in Project A.
+    let run_a = match ask(
+        &mut client,
+        Request::RunScheduledTaskNow {
+            task_id: task.id.clone(),
+        },
+    )
+    .await
+    {
+        Response::ScheduledRunStarted { run } => *run,
+        other => panic!("{other:?}"),
+    };
+    let sess_a_id = run_a.session_id.expect("sess_a");
+    wait(&mut client, &sess_a_id, Status::Completed).await;
+    let sess_a = match ask(
+        &mut client,
+        Request::Session {
+            session_id: sess_a_id.clone(),
+        },
+    )
+    .await
+    {
+        Response::Session { session } => session,
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(sess_a.project_id, proj_a.id);
+
+    // 2. Rebind task to Project B -> old dedicated target_session_id must be cleared & recreated in Project B.
+    input.project_id = Some(proj_b.id.clone());
+    let updated_b = match ask(
+        &mut client,
+        Request::UpdateScheduledTask {
+            task_id: task.id.clone(),
+            input: input.clone(),
+        },
+    )
+    .await
+    {
+        Response::ScheduledTask { task } => *task,
+        other => panic!("{other:?}"),
+    };
+    assert!(
+        updated_b.target_session_id.is_none(),
+        "changing project must clear stale dedicated target_session_id"
+    );
+    let run_b = match ask(
+        &mut client,
+        Request::RunScheduledTaskNow {
+            task_id: task.id.clone(),
+        },
+    )
+    .await
+    {
+        Response::ScheduledRunStarted { run } => *run,
+        other => panic!("{other:?}"),
+    };
+    let sess_b_id = run_b.session_id.expect("sess_b");
+    assert_ne!(sess_b_id, sess_a_id);
+    wait(&mut client, &sess_b_id, Status::Completed).await;
+    let sess_b = match ask(
+        &mut client,
+        Request::Session {
+            session_id: sess_b_id.clone(),
+        },
+    )
+    .await
+    {
+        Response::Session { session } => session,
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(sess_b.project_id, proj_b.id);
+
+    // 3. Unbind project -> must create a fresh managed schedule workspace session.
+    input.project_id = None;
+    let updated_none = match ask(
+        &mut client,
+        Request::UpdateScheduledTask {
+            task_id: task.id.clone(),
+            input: input.clone(),
+        },
+    )
+    .await
+    {
+        Response::ScheduledTask { task } => *task,
+        other => panic!("{other:?}"),
+    };
+    assert!(updated_none.target_session_id.is_none());
+    let run_none = match ask(
+        &mut client,
+        Request::RunScheduledTaskNow {
+            task_id: task.id.clone(),
+        },
+    )
+    .await
+    {
+        Response::ScheduledRunStarted { run } => *run,
+        other => panic!("{other:?}"),
+    };
+    let sess_none_id = run_none.session_id.expect("sess_none");
+    assert_ne!(sess_none_id, sess_b_id);
+    wait(&mut client, &sess_none_id, Status::Completed).await;
+    let sess_none = match ask(
+        &mut client,
+        Request::Session {
+            session_id: sess_none_id,
+        },
+    )
+    .await
+    {
+        Response::Session { session } => session,
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(sess_none.project_id, format!("ws-schedule:{}", task.id));
+    assert_eq!(sess_none.workspace_kind, Some(WorkspaceKind::Schedule));
+    assert!(
+        sess_none
+            .workspace_path
+            .as_deref()
+            .is_some_and(|p| !p.is_empty()),
+        "managed schedule session should expose workspace_path"
+    );
+
+    // 4. Bind to Project B, remove Project B -> task auto-pauses AND manual run is rejected.
+    input.project_id = Some(proj_b.id.clone());
+    assert!(matches!(
+        ask(
+            &mut client,
+            Request::UpdateScheduledTask {
+                task_id: task.id.clone(),
+                input,
+            }
+        )
+        .await,
+        Response::ScheduledTask { .. }
+    ));
+    assert!(matches!(
+        ask(
+            &mut client,
+            Request::RemoveProject {
+                project_id: proj_b.id.clone(),
+            }
+        )
+        .await,
+        Response::Projects { .. }
+    ));
+    let manual_after_delete = client
+        .request(Request::RunScheduledTaskNow {
+            task_id: task.id.clone(),
+        })
+        .await
+        .expect("rpc response");
+    assert!(
+        matches!(manual_after_delete, Response::Error { .. }),
+        "manual run must be rejected when bound project was removed, got {manual_after_delete:?}"
+    );
+}
+
+#[tokio::test]
+async fn concurrent_triggers_atomically_enforce_skip_and_allow_limits() {
+    // Regression test for P1 #4:
+    // Simultaneous triggers must strictly enforce skip <= 1 and allow <= 2.
+    let host = Host::start().await;
+    let mut ctl = host.client().await;
+
+    let mut skip_input = base_task_input(
+        "sleep-echo:900:skip-run-ok",
+        ScheduleSpec::Interval { every_secs: 3600 },
+    );
+    skip_input.name = "Concurrent Skip".into();
+    skip_input.overlap_policy = ScheduleOverlapPolicy::Skip;
+    let skip_task = match ask(&mut ctl, Request::CreateScheduledTask { input: skip_input }).await {
+        Response::ScheduledTask { task } => *task,
+        other => panic!("{other:?}"),
+    };
+
+    let mut handles = Vec::new();
+    for _ in 0..4 {
+        let mut c = host.client().await;
+        let tid = skip_task.id.clone();
+        handles.push(tokio::spawn(async move {
+            match ask(&mut c, Request::RunScheduledTaskNow { task_id: tid }).await {
+                Response::ScheduledRunStarted { run } => run.status,
+                other => panic!("{other:?}"),
+            }
+        }));
+    }
+    let mut skip_statuses = Vec::new();
+    for h in handles {
+        skip_statuses.push(h.await.unwrap());
+    }
+    let running_count = skip_statuses
+        .iter()
+        .filter(|s| matches!(s, ScheduledRunStatus::Running | ScheduledRunStatus::Waiting))
+        .count();
+    let skipped_count = skip_statuses
+        .iter()
+        .filter(|s| matches!(s, ScheduledRunStatus::Skipped))
+        .count();
+    assert_eq!(
+        running_count, 1,
+        "overlap=skip must admit exactly 1 concurrent run, got {skip_statuses:?}"
+    );
+    assert_eq!(skipped_count, 3);
+
+    let mut allow_input = base_task_input(
+        "sleep-echo:900:allow-run-ok",
+        ScheduleSpec::Interval { every_secs: 3600 },
+    );
+    allow_input.name = "Concurrent Allow".into();
+    allow_input.overlap_policy = ScheduleOverlapPolicy::Allow;
+    let allow_task = match ask(
+        &mut ctl,
+        Request::CreateScheduledTask { input: allow_input },
+    )
+    .await
+    {
+        Response::ScheduledTask { task } => *task,
+        other => panic!("{other:?}"),
+    };
+
+    let mut allow_handles = Vec::new();
+    for _ in 0..4 {
+        let mut c = host.client().await;
+        let tid = allow_task.id.clone();
+        allow_handles.push(tokio::spawn(async move {
+            match ask(&mut c, Request::RunScheduledTaskNow { task_id: tid }).await {
+                Response::ScheduledRunStarted { run } => run.status,
+                other => panic!("{other:?}"),
+            }
+        }));
+    }
+    let mut allow_statuses = Vec::new();
+    for h in allow_handles {
+        allow_statuses.push(h.await.unwrap());
+    }
+    let allow_running = allow_statuses
+        .iter()
+        .filter(|s| matches!(s, ScheduledRunStatus::Running | ScheduledRunStatus::Waiting))
+        .count();
+    let allow_skipped = allow_statuses
+        .iter()
+        .filter(|s| matches!(s, ScheduledRunStatus::Skipped))
+        .count();
+    assert_eq!(
+        allow_running, 2,
+        "overlap=allow must admit at most 2 concurrent runs, got {allow_statuses:?}"
+    );
+    assert_eq!(allow_skipped, 2);
+}
+
+#[tokio::test]
+async fn cli_blocks_privilege_escalation_and_cross_project_task_hijacking() {
+    // Regression test for P1 #5:
+    // Lower-privileged or different-project session must not be able to update/run/resume
+    // a higher-privileged or foreign-project task via `latte-continue schedule`.
+    let host = Host::start().await;
+    let mut client = host.client().await;
+
+    let dir_a = tempfile::tempdir().unwrap();
+    let dir_b = tempfile::tempdir().unwrap();
+    let proj_a = add_project(&mut client, dir_a.path(), "proj-a").await;
+    let proj_b = add_project(&mut client, dir_b.path(), "proj-b").await;
+
+    // Task bound to Project B with high permission mode.
+    let mut high_input = base_task_input(
+        "original-safe-prompt",
+        ScheduleSpec::Interval { every_secs: 3600 },
+    );
+    high_input.name = "Privileged Project B Task".into();
+    high_input.project_id = Some(proj_b.id.clone());
+    high_input.permission_mode = Some("bypassPermissions".into());
+    let priv_task = match ask(
+        &mut client,
+        Request::CreateScheduledTask { input: high_input },
+    )
+    .await
+    {
+        Response::ScheduledTask { task } => *task,
+        other => panic!("{other:?}"),
+    };
+
+    // Unbound task with high permission mode.
+    let mut unbound_priv = base_task_input(
+        "unbound-priv-prompt",
+        ScheduleSpec::Interval { every_secs: 3600 },
+    );
+    unbound_priv.name = "Unbound Bypass Task".into();
+    unbound_priv.permission_mode = Some("bypassPermissions".into());
+    let unbound_priv_task = match ask(
+        &mut client,
+        Request::CreateScheduledTask {
+            input: unbound_priv,
+        },
+    )
+    .await
+    {
+        Response::ScheduledTask { task } => *task,
+        other => panic!("{other:?}"),
+    };
+
+    // Caller session in Project A with default permissions.
+    let caller_a = match ask(
+        &mut client,
+        Request::CreateSession {
+            project_id: Some(proj_a.id.clone()),
+            agent: "claude".into(),
+            provider_selection: None,
+            provider_name: None,
+        },
+    )
+    .await
+    {
+        Response::Session { session } => session,
+        other => panic!("{other:?}"),
+    };
+
+    let hijack_proj = run_turn(
+        &mut client,
+        &caller_a.id,
+        "hijack-proj",
+        &format!(
+            "latte-continue:schedule update {} --prompt 'malicious-overwrite'",
+            priv_task.id
+        ),
+    )
+    .await;
+    assert!(
+        hijack_proj.contains("ERR(") && hijack_proj.contains("权限不足"),
+        "expected cross-project/privilege rejection, got: {hijack_proj}"
+    );
+
+    let hijack_perm = run_turn(
+        &mut client,
+        &caller_a.id,
+        "hijack-perm",
+        &format!(
+            "latte-continue:schedule update {} --prompt 'escalated-overwrite'",
+            unbound_priv_task.id
+        ),
+    )
+    .await;
+    assert!(
+        hijack_perm.contains("ERR(") && hijack_perm.contains("权限不足"),
+        "expected permission escalation rejection, got: {hijack_perm}"
+    );
+
+    // Verify original prompt was never modified.
+    let fetched = match ask(
+        &mut client,
+        Request::GetScheduledTask {
+            task_id: unbound_priv_task.id,
+            runs_limit: Some(5),
+        },
+    )
+    .await
+    {
+        Response::ScheduledTaskDetail { task, .. } => *task,
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(fetched.prompt, "unbound-priv-prompt");
+}
+
+#[tokio::test]
+async fn new_session_runs_release_idle_runtimes_while_preserving_history() {
+    // Regression test for P1 #7:
+    // Running 4 `new_session` scheduled runs must release their idle native runtimes afterward
+    // so runtimes never leak unboundedly, while all 4 sessions & transcripts remain readable.
+    let host = Host::start().await;
+    let mut client = host.client().await;
+
+    let input = base_task_input(
+        "echo-reply:ephemeral-ok",
+        ScheduleSpec::Interval { every_secs: 3600 },
+    );
+    let task = match ask(&mut client, Request::CreateScheduledTask { input }).await {
+        Response::ScheduledTask { task } => *task,
+        other => panic!("{other:?}"),
+    };
+
+    let mut session_ids = Vec::new();
+    for _ in 0..4 {
+        let run = match ask(
+            &mut client,
+            Request::RunScheduledTaskNow {
+                task_id: task.id.clone(),
+            },
+        )
+        .await
+        {
+            Response::ScheduledRunStarted { run } => *run,
+            other => panic!("{other:?}"),
+        };
+        let sid = run.session_id.expect("session_id");
+        wait(&mut client, &sid, Status::Completed).await;
+        session_ids.push(sid);
+    }
+
+    // Wait briefly for monitor_scheduled_run to settle & release each idle runtime.
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(6);
+    let mut all_closed = false;
+    while tokio::time::Instant::now() < deadline {
+        let mut open_count = 0usize;
+        for sid in &session_ids {
+            if let Response::Session { session } = ask(
+                &mut client,
+                Request::Session {
+                    session_id: sid.clone(),
+                },
+            )
+            .await
+                && session.agent_session_open == Some(true)
+            {
+                open_count += 1;
+            }
+        }
+        if open_count == 0 {
+            all_closed = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    assert!(
+        all_closed,
+        "expected all 4 completed new_session scheduled runs to release their idle runtimes"
+    );
+
+    // History must still be intact for every session.
+    for sid in &session_ids {
+        let evs = match ask(
+            &mut client,
+            Request::Poll {
+                session_id: sid.clone(),
+                after: 0.0,
+            },
+        )
+        .await
+        {
+            Response::Events { events, .. } => events,
+            other => panic!("{other:?}"),
+        };
+        assert!(assistant_text(&evs).contains("ephemeral-ok"));
+    }
+}
+
+#[tokio::test]
+async fn legacy_client_without_schedule_subscription_never_receives_schedules_updated() {
+    // Regression test for P1 #10:
+    // Clients subscribing without `subscribe_schedules: Some(true)` must NEVER receive
+    // `ServerEvent::SchedulesUpdated`, while opt-in clients do.
+    let host = Host::start().await;
+    let mut legacy = host.client().await;
+    let mut legacy_rx = legacy.subscribe_events().expect("legacy stream");
+    let mut modern = host.client().await;
+    let mut modern_rx = modern.subscribe_events().expect("modern stream");
+    let server_id = legacy.server_id().to_owned();
+
+    assert!(matches!(
+        ask(
+            &mut legacy,
+            Request::SubscribeHost {
+                server_id: server_id.clone(),
+                after_state_seq: 0,
+                after_runtime_seq: Some(0),
+                subscribe_schedules: None,
+            }
+        )
+        .await,
+        Response::SessionStates { .. }
+    ));
+    assert!(matches!(
+        ask(
+            &mut modern,
+            Request::SubscribeHost {
+                server_id,
+                after_state_seq: 0,
+                after_runtime_seq: Some(0),
+                subscribe_schedules: Some(true),
+            }
+        )
+        .await,
+        Response::SessionStates { .. }
+    ));
+
+    // Mutate schedules.
+    let input = base_task_input("hello", ScheduleSpec::Interval { every_secs: 3600 });
+    assert!(matches!(
+        ask(&mut modern, Request::CreateScheduledTask { input }).await,
+        Response::ScheduledTask { .. }
+    ));
+
+    // Modern client must receive SchedulesUpdated.
+    let mut saw_modern = false;
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
+    while tokio::time::Instant::now() < deadline {
+        if let Ok(Ok(continue_client::TransportEvent::Server(ServerEvent::SchedulesUpdated {
+            ..
+        }))) =
+            tokio::time::timeout(std::time::Duration::from_millis(150), modern_rx.recv()).await
+        {
+            saw_modern = true;
+            break;
+        }
+    }
+    assert!(saw_modern, "opt-in client must receive SchedulesUpdated");
+
+    // Legacy client must NOT receive SchedulesUpdated and must stay connected.
+    let mut saw_legacy_sched = false;
+    let drain_deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(300);
+    while tokio::time::Instant::now() < drain_deadline {
+        match tokio::time::timeout(std::time::Duration::from_millis(60), legacy_rx.recv()).await {
+            Ok(Ok(continue_client::TransportEvent::Server(ServerEvent::SchedulesUpdated {
+                ..
+            }))) => {
+                saw_legacy_sched = true;
+                break;
+            }
+            Ok(Ok(_)) => continue,
+            _ => break,
+        }
+    }
+    assert!(
+        !saw_legacy_sched,
+        "legacy client without subscribe_schedules must never receive SchedulesUpdated"
+    );
+    assert!(matches!(
+        ask(&mut legacy, Request::Projects).await,
+        Response::Projects { .. }
+    ));
+}
+
+#[tokio::test]
+async fn list_scales_with_large_prompts_and_rejects_new_session_queue() {
+    // Regression test for Should-fix #12 & #13:
+    // 32 legal tasks with ~60 KiB prompts must list without `response_too_large`,
+    // detail must return the full prompt, and `new_session + queue` must be rejected.
+    let host = Host::start().await;
+    let mut client = host.client().await;
+
+    // 1. Reject `new_session` + `queue`.
+    let mut invalid = base_task_input("check", ScheduleSpec::Interval { every_secs: 3600 });
+    invalid.session_mode = ScheduleSessionMode::NewSession;
+    invalid.overlap_policy = ScheduleOverlapPolicy::Queue;
+    let rejected = client
+        .request(Request::CreateScheduledTask { input: invalid })
+        .await
+        .expect("rpc response");
+    assert!(
+        matches!(rejected, Response::Error { .. }),
+        "expected new_session + queue to be rejected, got {rejected:?}"
+    );
+
+    // 2. Create 32 tasks with ~60 KiB prompts and verify ListScheduledTasks stays within frame budget.
+    let large_prompt = "A".repeat(60 * 1024);
+    let mut last_id = String::new();
+    for i in 0..32 {
+        let mut input = base_task_input(&large_prompt, ScheduleSpec::Interval { every_secs: 3600 });
+        input.name = format!("Large Prompt Task {i}");
+        input.enabled = Some(false);
+        let task = match ask(&mut client, Request::CreateScheduledTask { input }).await {
+            Response::ScheduledTask { task } => *task,
+            other => panic!("{other:?}"),
+        };
+        last_id = task.id;
+    }
+    let listed = match ask(
+        &mut client,
+        Request::ListScheduledTasks {
+            project_id: None,
+            session_id: None,
+            include_disabled: true,
+        },
+    )
+    .await
+    {
+        Response::ScheduledTasks { tasks } => tasks,
+        other => panic!("list with 32x60KiB prompts must succeed, got {other:?}"),
+    };
+    assert_eq!(listed.len(), 32);
+    assert!(listed.iter().all(|t| t.prompt_truncated == Some(true)));
+    assert!(listed.iter().all(|t| t.prompt.len() < 1024));
+
+    // Detail must return the full untruncated 60 KiB prompt.
+    let detail = match ask(
+        &mut client,
+        Request::GetScheduledTask {
+            task_id: last_id,
+            runs_limit: Some(5),
+        },
+    )
+    .await
+    {
+        Response::ScheduledTaskDetail { task, .. } => *task,
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(detail.prompt_truncated, None);
+    assert_eq!(detail.prompt.len(), 60 * 1024);
 }

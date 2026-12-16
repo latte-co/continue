@@ -588,6 +588,73 @@ fn selector_matches_host(selector: &str, origin: &str, host_id: &str, host_name:
     host_id == effective || host_name.eq_ignore_ascii_case(effective)
 }
 
+fn make_peer_launch_config_resolver(
+    app: tauri::AppHandle,
+    provider_host: String,
+) -> continue_client::peer_router::LaunchConfigResolver {
+    Arc::new(move |info| {
+        let app = app.clone();
+        let provider_host = provider_host.clone();
+        Box::pin(async move {
+            if info.is_new_session {
+                providers::with_store(app, move |store| {
+                    let (resolved_selection, resolved_name) = store.resolve_new_session_selection(
+                        &provider_host,
+                        &info.agent,
+                        info.provider_selection.as_ref(),
+                        info.provider_name.as_deref(),
+                    )?;
+                    if let Some(sid) = info
+                        .session_id
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        && provider_host != "local"
+                    {
+                        store.record_host_session_provider(
+                            &provider_host,
+                            sid,
+                            resolved_selection.clone(),
+                        )?;
+                    }
+                    store.launch_for_host_session(
+                        &provider_host,
+                        info.session_id.as_deref(),
+                        &info.agent,
+                        Some(&resolved_selection),
+                        resolved_name.as_deref().or(info.provider_name.as_deref()),
+                    )
+                })
+                .await
+            } else {
+                if provider_host != "local"
+                    && info
+                        .session_id
+                        .as_deref()
+                        .map(str::trim)
+                        .is_none_or(str::is_empty)
+                    && matches!(
+                        info.provider_selection,
+                        Some(continue_protocol::ProviderSelection::Provider { .. })
+                    )
+                {
+                    return Err("远端主机解析 App Provider 凭据必须绑定具体会话".into());
+                }
+                providers::with_readonly_store(app, move |store| {
+                    store.launch_for_host_session(
+                        &provider_host,
+                        info.session_id.as_deref(),
+                        &info.agent,
+                        info.provider_selection.as_ref(),
+                        info.provider_name.as_deref(),
+                    )
+                })
+                .await
+            }
+        })
+    })
+}
+
 fn peer_handler_for_host(
     app: tauri::AppHandle,
     origin_host_id: String,
@@ -607,6 +674,10 @@ fn peer_handler_for_host(
                     message: "桌面端正在退出".into(),
                 };
             }
+            let is_resolve_launch = matches!(
+                query,
+                continue_protocol::peer::Query::ResolveLaunchConfig { .. }
+            );
             let (target_selector, is_mutation, hosts_only) = peer_query_selector(&query);
             let mut descriptors = Vec::new();
             let local_name = state
@@ -665,26 +736,18 @@ fn peer_handler_for_host(
             } else {
                 None
             };
-            let app_local = app.clone();
             descriptors.push(continue_client::peer_router::PeerHostDescriptor {
                 host_id: "local".into(),
                 host_name: local_name,
                 client: local_lane,
-                launch_config: Some(Arc::new(move |info| {
-                    let app = app_local.clone();
-                    Box::pin(async move {
-                        providers::with_readonly_store(app, move |store| {
-                            store.launch_for_host_session(
-                                "local",
-                                info.session_id.as_deref(),
-                                &info.agent,
-                                info.provider_selection.as_ref(),
-                                info.provider_name.as_deref(),
-                            )
-                        })
-                        .await
-                    })
-                })),
+                launch_config: if !is_resolve_launch || origin == "local" {
+                    Some(make_peer_launch_config_resolver(
+                        app.clone(),
+                        "local".into(),
+                    ))
+                } else {
+                    None
+                },
             });
             let mut known: std::collections::BTreeMap<String, String> =
                 std::collections::BTreeMap::new();
@@ -760,28 +823,19 @@ fn peer_handler_for_host(
                 } else {
                     None
                 };
-                let app_remote = app.clone();
-                let provider_host = host_id.clone();
+                let launch_config = if !is_resolve_launch || host_id == origin {
+                    Some(make_peer_launch_config_resolver(
+                        app.clone(),
+                        host_id.clone(),
+                    ))
+                } else {
+                    None
+                };
                 descriptors.push(continue_client::peer_router::PeerHostDescriptor {
                     host_id,
                     host_name: effective_name,
                     client: lane,
-                    launch_config: Some(Arc::new(move |info| {
-                        let app = app_remote.clone();
-                        let provider_host = provider_host.clone();
-                        Box::pin(async move {
-                            providers::with_readonly_store(app, move |store| {
-                                store.launch_for_host_session(
-                                    &provider_host,
-                                    info.session_id.as_deref(),
-                                    &info.agent,
-                                    info.provider_selection.as_ref(),
-                                    info.provider_name.as_deref(),
-                                )
-                            })
-                            .await
-                        })
-                    })),
+                    launch_config,
                 });
             }
             continue_client::peer_router::execute_query_with_deadline(

@@ -204,6 +204,10 @@ pub struct ScheduledTask {
     pub project_name: Option<String>,
     pub name: String,
     pub prompt: String,
+    /// True when `prompt` was shortened for a list response; fetch full prompt via `get_scheduled_task`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub prompt_truncated: Option<bool>,
     pub spec: ScheduleSpec,
     pub timezone: String,
     /// Human-readable summary of the schedule in the configured timezone.

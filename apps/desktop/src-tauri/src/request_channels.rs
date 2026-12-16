@@ -407,6 +407,7 @@ mod tests {
                 server_id: "srv-1".into(),
                 after_state_seq: 0,
                 after_runtime_seq: None,
+                subscribe_schedules: None,
             }),
             Lane::Sync
         );

@@ -100,6 +100,12 @@ pub enum Query {
         host_id: String,
         agent: String,
         provider_selection: ProviderSelection,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        session_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        provider_name: Option<String>,
+        #[serde(default)]
+        is_new_session: bool,
     },
 }
 

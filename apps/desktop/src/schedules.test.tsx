@@ -4,15 +4,21 @@ import {
   cleanup,
   fireEvent,
   render,
+  renderHook,
   screen,
 } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import * as api from "./api";
+import { useSchedules } from "./useSchedules";
 import {
   buildCronFromRecurring,
   buildSpecFromForm,
   buildTaskInputFromForm,
+  computeOnceQuickDateTime,
   createInitialFormState,
+  formatEpochInTimeZoneForInput,
   formStateFromTask,
+  parseDateTimeInputInTimeZone,
   parseSimpleCron,
 } from "./scheduleFormHelpers";
 import {
@@ -301,5 +307,133 @@ describe("ScheduleActionCard & TaskProjectPicker", () => {
     expect(screen.queryByText("remote-repo")).toBeNull();
     fireEvent.click(screen.getByText("不在项目中工作"));
     expect(onClear).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("Schedule form review regressions (fidelity, IANA timezone, provider, delete)", () => {
+  it("preserves max_runs, expires_at, sub-minute every_secs, timeout_secs, and grace_secs when renaming", () => {
+    const task = makeTask({
+      name: "Original Name",
+      spec: { kind: "interval", every_secs: 90 },
+      timeout_secs: 90,
+      max_runs: 3,
+      expires_at: 2_000_000_000,
+      misfire_policy: { kind: "run_once", grace_secs: 90 },
+      provider_selection: { mode: "provider", provider_id: "prov-1" },
+      provider_name: "My App Provider",
+    });
+    const loaded = formStateFromTask("local", task);
+    const renamed = { ...loaded, name: "Renamed Only" };
+    const input = buildTaskInputFromForm(renamed);
+
+    expect(input.name).toBe("Renamed Only");
+    expect(input.max_runs).toBe(3);
+    expect(input.expires_at).toBe(2_000_000_000);
+    expect(input.spec).toEqual({ kind: "interval", every_secs: 90 });
+    expect(input.timeout_secs).toBe(90);
+    expect(input.misfire_policy).toEqual({ kind: "run_once", grace_secs: 90 });
+    expect(input.provider_selection).toEqual({
+      mode: "provider",
+      provider_id: "prov-1",
+    });
+    expect(input.provider_name).toBe("My App Provider");
+  });
+
+  it("interprets and formats one-shot datetimes strictly in the selected IANA timezone (winter & DST)", () => {
+    // 2027-01-10 09:00 America/New_York (EST, UTC-5) == 2027-01-10T14:00:00Z
+    const winterEpoch = parseDateTimeInputInTimeZone(
+      "2027-01-10T09:00",
+      "America/New_York",
+    );
+    expect(winterEpoch).toBe(Date.UTC(2027, 0, 10, 14, 0, 0) / 1000);
+    expect(
+      formatEpochInTimeZoneForInput(winterEpoch!, "America/New_York"),
+    ).toBe("2027-01-10T09:00");
+
+    // 2027-07-10 09:00 America/New_York (EDT, UTC-4) == 2027-07-10T13:00:00Z
+    const summerEpoch = parseDateTimeInputInTimeZone(
+      "2027-07-10T09:00",
+      "America/New_York",
+    );
+    expect(summerEpoch).toBe(Date.UTC(2027, 6, 10, 13, 0, 0) / 1000);
+    expect(
+      formatEpochInTimeZoneForInput(summerEpoch!, "America/New_York"),
+    ).toBe("2027-07-10T09:00");
+
+    // Form round-trip in America/New_York regardless of local browser timezone
+    const form = createInitialFormState({ timezone: "America/New_York" });
+    form.mode = "once";
+    form.onceDateTime = "2027-01-10T09:00";
+    expect(buildSpecFromForm(form)).toEqual({
+      kind: "once",
+      run_at: Date.UTC(2027, 0, 10, 14, 0, 0) / 1000,
+    });
+
+    // Quick-pick "tonight" at 2027-01-10T15:00Z (10:00 AM New York) -> 2027-01-10T20:00 NY
+    expect(
+      computeOnceQuickDateTime(
+        "tonight",
+        "America/New_York",
+        Date.UTC(2027, 0, 10, 15, 0, 0),
+      ),
+    ).toBe("2027-01-10T20:00");
+    // Quick-pick "tomorrow_morning" at 2027-01-10T15:00Z -> 2027-01-11T09:00 NY
+    expect(
+      computeOnceQuickDateTime(
+        "tomorrow_morning",
+        "America/New_York",
+        Date.UTC(2027, 0, 10, 15, 0, 0),
+      ),
+    ).toBe("2027-01-11T09:00");
+  });
+
+  it("preserves providerSelection from session defaults and forbids new_session + queue", () => {
+    const form = createInitialFormState({
+      agent: "claude",
+      providerSelection: { mode: "provider", provider_id: "locked-prov" },
+      providerName: "Locked Provider",
+      sessionMode: "new_session",
+      prompt: "Check build",
+    });
+    form.overlapPolicy = "queue";
+    const input = buildTaskInputFromForm(form);
+    expect(input.provider_selection).toEqual({
+      mode: "provider",
+      provider_id: "locked-prov",
+    });
+    expect(input.provider_name).toBe("Locked Provider");
+    expect(input.overlap_policy).toBe("skip");
+  });
+
+  it("useSchedules.deleteTask accepts real server scheduled_task response without throwing", async () => {
+    const deletedTask = makeTask({ id: "task-del-1" });
+    const reqSpy = vi
+      .spyOn(api, "request")
+      .mockImplementation(async (_h, req) => {
+        if (req.method === "list_scheduled_tasks") {
+          return { kind: "scheduled_tasks", tasks: [deletedTask] };
+        }
+        if (req.method === "delete_scheduled_task") {
+          return { kind: "scheduled_task", task: deletedTask };
+        }
+        return { kind: "ok" };
+      });
+    try {
+      const { result } = renderHook(() =>
+        useSchedules({
+          hosts: [{ id: "local", name: "本机", ssh: null, server_path: null }],
+          isHostConnected: () => true,
+          hostSupportsSchedules: () => true,
+          hostConnectionVersions: { local: 1 },
+        }),
+      );
+      await act(async () => {
+        await expect(
+          result.current.deleteTask("local", "task-del-1"),
+        ).resolves.toBeUndefined();
+      });
+    } finally {
+      reqSpy.mockRestore();
+    }
   });
 });

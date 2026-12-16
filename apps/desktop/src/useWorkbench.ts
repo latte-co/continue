@@ -110,6 +110,7 @@ import {
 
 import {
   isManagedWorkspaceProjectId,
+  isManagedWorkspaceSession,
   pinnedSessions,
   readPinnedCache,
   type HostedSession,
@@ -1707,6 +1708,7 @@ export function useWorkbench() {
               server_id: sameServer ? wm.serverId : hello.server_id,
               after_state_seq: after.stateSeq,
               after_runtime_seq: after.runtimeSeq,
+              ...(hello.scheduled_tasks ? { subscribe_schedules: true } : {}),
             });
             if (!disposed && result.kind === "session_states") {
               subscribed = true;
@@ -2779,6 +2781,19 @@ export function useWorkbench() {
     (p) => p.id === projectId && p.hostId === hostId,
   );
   const session = sessions.find((s) => s.id === sessionId);
+  const workspaceProject: HostedProject | undefined =
+    project ??
+    (session && isManagedWorkspaceSession(session)
+      ? {
+          id: session.project_id,
+          hostId,
+          name:
+            session.workspace_kind === "schedule"
+              ? "定时任务工作区"
+              : "临时工作区",
+          path: session.workspace_path ?? "",
+        }
+      : undefined);
   const projectAgentScopeKey = projectId
     ? JSON.stringify([hostId, projectId])
     : "";
@@ -6067,6 +6082,7 @@ export function useWorkbench() {
     rightWidth,
     host,
     project,
+    workspaceProject,
     session,
     createSession,
     selectTaskProject,

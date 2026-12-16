@@ -1634,6 +1634,7 @@ pub struct SessionLaunchTarget {
     pub agent: String,
     pub provider_selection: Option<continue_protocol::ProviderSelection>,
     pub provider_name: Option<String>,
+    pub is_new_session: bool,
 }
 
 impl SessionLaunchTarget {
@@ -1643,6 +1644,7 @@ impl SessionLaunchTarget {
             agent: session.agent.clone(),
             provider_selection: session.provider_selection.clone(),
             provider_name: session.provider_name.clone(),
+            is_new_session: false,
         }
     }
 }
@@ -1675,6 +1677,7 @@ where
         agent,
         provider_selection: None,
         provider_name: None,
+        is_new_session: false,
     });
     let (resp, learned) =
         request_with_known_session_config(target, known, request, |info| resolve(info.agent))
@@ -1710,6 +1713,7 @@ where
             agent: agent.clone(),
             provider_selection: provider_selection.clone(),
             provider_name: None,
+            is_new_session: false,
         },
         Request::Send { session_id, .. }
         | Request::SendQueued { session_id, .. }
@@ -2963,6 +2967,7 @@ for line in sys.stdin:
                 server_id: "stream-srv".into(),
                 after_state_seq: 0,
                 after_runtime_seq: None,
+                subscribe_schedules: None,
             })
             .await
             .unwrap();

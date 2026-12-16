@@ -187,6 +187,8 @@ interface Props {
     model?: string;
     effort?: Effort;
     permissionMode?: string;
+    providerSelection?: import("./protocol").ProviderSelection | null;
+    providerName?: string;
   }) => void;
   onInspectSchedule?: (taskId: string) => void;
   onRunScheduleNow?: (taskId: string) => Promise<void>;
@@ -1466,6 +1468,14 @@ export function Conversation({
                                     model: model || undefined,
                                     effort: effort || undefined,
                                     permissionMode: permissionMode || undefined,
+                                    providerSelection:
+                                      activeProviderSelection ??
+                                      resolvedProvider.selection ??
+                                      null,
+                                    providerName:
+                                      session?.provider_name ??
+                                      resolvedProvider.name ??
+                                      undefined,
                                   })
                               : undefined
                           }
@@ -2251,6 +2261,14 @@ export function Conversation({
                     model: model || undefined,
                     effort: effort || undefined,
                     permissionMode: permissionMode || undefined,
+                    providerSelection:
+                      activeProviderSelection ??
+                      resolvedProvider.selection ??
+                      null,
+                    providerName:
+                      session?.provider_name ??
+                      resolvedProvider.name ??
+                      undefined,
                   })
               : undefined
           }

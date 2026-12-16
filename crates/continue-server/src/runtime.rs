@@ -274,6 +274,7 @@ pub enum Control {
     },
     Interrupt {
         reply: oneshot::Sender<Result<(), String>>,
+        expected_request_id: Option<String>,
     },
     Send {
         turn: SendTurn,
@@ -1067,6 +1068,29 @@ pub async fn archive(
         })?;
     }
     db(database, |s| s.archive_session(id, archived))
+}
+
+/// Atomically interrupt a running turn ONLY if the runtime actor is still executing `request_id`.
+/// Never interrupts or pauses the queue for a subsequent user turn.
+pub async fn interrupt_if_request(runs: &Runs, id: &str, request_id: &str) -> Result<()> {
+    let control = runs
+        .lock()
+        .map_err(|_| anyhow::anyhow!("执行状态锁异常"))?
+        .get(id)
+        .map(|run| run.control.clone());
+    let Some(control) = control else {
+        return Ok(());
+    };
+    let (reply, receive) = oneshot::channel();
+    control
+        .send(Control::Interrupt {
+            reply,
+            expected_request_id: Some(request_id.to_owned()),
+        })
+        .await?;
+    tokio::time::timeout(crate::timeouts::current().server_control, receive)
+        .await??
+        .map_err(anyhow::Error::msg)
 }
 
 /// Returns whether an actor acknowledged closure.
@@ -3359,7 +3383,23 @@ async fn actor(
                     }
                     Ok(())
                 }
-                Some(Control::Interrupt { reply }) => async {
+                Some(Control::Interrupt {
+                    reply,
+                    expected_request_id,
+                }) => async {
+                    if let Some(expected) = expected_request_id.as_deref() {
+                        let owns_immediate = immediate
+                            .as_ref()
+                            .is_some_and(|pending| pending.turn.request_id == expected);
+                        let owns_active = process.as_ref().is_some_and(|p| {
+                            p.turn_active && p.active_request_id.as_deref() == Some(expected)
+                        });
+                        let owns_forwarded = forwarded.0.contains_key(expected);
+                        if !owns_immediate && !owns_active && !owns_forwarded {
+                            let _ = reply.send(Ok(()));
+                            return Ok(());
+                        }
+                    }
                     snapshot_cancel.store(false, Ordering::Release);
                     let pause_result = if immediate.is_some() {
                         db(&database, |d| {

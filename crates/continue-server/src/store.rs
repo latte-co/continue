@@ -268,10 +268,40 @@ pub struct StateHub {
     runtime_seq: std::sync::atomic::AtomicU64,
     schedules_seq: std::sync::atomic::AtomicU64,
     runtime_dirty: std::sync::Mutex<RuntimeDirtyLog>,
+    focused_sessions: std::sync::Mutex<std::collections::HashMap<String, usize>>,
     pub notify: tokio::sync::Notify,
 }
 
 impl StateHub {
+    pub fn acquire_focus(&self, session_id: &str) {
+        let mut guard = match self.focused_sessions.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        *guard.entry(session_id.to_owned()).or_insert(0) += 1;
+    }
+
+    pub fn release_focus(&self, session_id: &str) {
+        let mut guard = match self.focused_sessions.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        if let Some(count) = guard.get_mut(session_id) {
+            if *count <= 1 {
+                guard.remove(session_id);
+            } else {
+                *count -= 1;
+            }
+        }
+    }
+
+    pub fn is_session_focused(&self, session_id: &str) -> bool {
+        let guard = match self.focused_sessions.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        guard.get(session_id).copied().unwrap_or(0) > 0
+    }
     pub fn current_watermarks(&self) -> (u64, u64) {
         (
             self.latest_db_seq.load(std::sync::atomic::Ordering::SeqCst),
@@ -2135,9 +2165,10 @@ impl Store {
             }
             _ => None,
         };
-        self.project(&project_id)?;
+        let project = self.project(&project_id)?;
         let kind = self.project_kind(&project_id)?;
         let workspace_kind = (kind != WorkspaceKind::Project).then_some(kind);
+        let workspace_path = (kind != WorkspaceKind::Project).then_some(project.path);
         let session = Session {
             id: id.to_string(),
             project_id,
@@ -2165,6 +2196,7 @@ impl Store {
             agent_closed_by_confirmation: None,
             idle_ms: None,
             workspace_kind,
+            workspace_path,
             scheduled_task_id: None,
             scheduled_run_id: None,
         };
@@ -2193,8 +2225,9 @@ impl Store {
         self.create_session_with_id(project_id, agent, provider_selection, provider_name, id)
     }
     #[allow(clippy::too_many_arguments)]
-    pub fn create_scheduled_session(
+    pub fn create_scheduled_session_with_id(
         &self,
+        id: Uuid,
         project_id: String,
         title: String,
         task_id: String,
@@ -2206,12 +2239,8 @@ impl Store {
         provider_selection: Option<ProviderSelection>,
         provider_name: Option<String>,
     ) -> Result<Session> {
-        let mut session = self.create_session_with_provider(
-            project_id,
-            agent,
-            provider_selection,
-            provider_name,
-        )?;
+        let mut session =
+            self.create_session_with_id(project_id, agent, provider_selection, provider_name, id)?;
         session.title = title;
         session.custom_title = true;
         session.model = model;

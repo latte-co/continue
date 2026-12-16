@@ -21,7 +21,9 @@ pub const MAX_TIMEOUT_SECS: u64 = 14_400;
 pub const DEFAULT_MAX_CONSECUTIVE_FAILURES: u32 = 5;
 pub const MAX_PROMPT_BYTES: usize = 64 * 1024;
 pub const MAX_NAME_CHARS: usize = 100;
+pub const MAX_CONCURRENT_RUNS_PER_TASK: u32 = 2;
 const DEFAULT_MISFIRE_GRACE_SECS: u64 = 3600;
+const LIST_PROMPT_PREVIEW_BYTES: usize = 512;
 
 /// One atomically claimed trigger ready for the scheduler loop to launch.
 #[derive(Debug, Clone)]
@@ -30,6 +32,49 @@ pub struct ClaimedTrigger {
     pub effective_project_id: String,
     pub trigger: ScheduledRunTrigger,
     pub scheduled_for: f64,
+}
+
+/// Result of atomically evaluating overlap limits and reserving a run slot in SQLite.
+#[derive(Debug, Clone)]
+pub enum RunSlotReservation {
+    Reserved(ScheduledRun),
+    Skipped(ScheduledRun),
+}
+
+/// Request-scoped lifecycle state of a single scheduled run turn.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RequestTurnState {
+    Queued,
+    Running,
+    Waiting,
+    Settled {
+        status: ScheduledRunStatus,
+        error: Option<String>,
+    },
+}
+
+/// Compare two optional `ProviderSelection` values treating `None` and `Some(Cli)` as equivalent.
+pub fn providers_equivalent(a: Option<&ProviderSelection>, b: Option<&ProviderSelection>) -> bool {
+    match (a, b) {
+        (None | Some(ProviderSelection::Cli), None | Some(ProviderSelection::Cli)) => true,
+        (
+            Some(ProviderSelection::Provider { provider_id: pa }),
+            Some(ProviderSelection::Provider { provider_id: pb }),
+        ) => pa == pb,
+        _ => false,
+    }
+}
+
+fn truncate_prompt_preview(prompt: &str) -> (String, bool) {
+    if prompt.len() <= LIST_PROMPT_PREVIEW_BYTES {
+        return (prompt.to_owned(), false);
+    }
+    let mut end = LIST_PROMPT_PREVIEW_BYTES.min(prompt.len());
+    while end > 0 && !prompt.is_char_boundary(end) {
+        end -= 1;
+    }
+    let trimmed = prompt[..end].trim_end();
+    (format!("{trimmed}…"), true)
 }
 
 fn effort_to_str(effort: Effort) -> &'static str {
@@ -217,11 +262,20 @@ fn validate_provider(
 }
 
 impl Store {
-    fn map_scheduled_task_row(&self, row: &rusqlite::Row<'_>) -> Result<ScheduledTask> {
+    fn map_scheduled_task_row(
+        &self,
+        row: &rusqlite::Row<'_>,
+        truncate_prompt: bool,
+    ) -> Result<ScheduledTask> {
         let id: String = row.get(0)?;
         let project_id: Option<String> = row.get(1)?;
         let name: String = row.get(2)?;
-        let prompt: String = row.get(3)?;
+        let raw_prompt: String = row.get(3)?;
+        let (prompt, prompt_truncated) = if truncate_prompt {
+            truncate_prompt_preview(&raw_prompt)
+        } else {
+            (raw_prompt, false)
+        };
         let spec_json: String = row.get(4)?;
         let timezone: String = row.get(5)?;
         let agent: String = row.get(6)?;
@@ -270,6 +324,7 @@ impl Store {
             project_name,
             name,
             prompt,
+            prompt_truncated: prompt_truncated.then_some(true),
             spec,
             timezone,
             schedule_summary,
@@ -334,7 +389,7 @@ impl Store {
         )?;
         let rows = stmt.query_map(
             params![project_id, session_id, if include_disabled { 1 } else { 0 }],
-            |row| Ok(self.map_scheduled_task_row(row)),
+            |row| Ok(self.map_scheduled_task_row(row, true)),
         )?;
         let mut out = Vec::new();
         for item in rows {
@@ -360,7 +415,7 @@ impl Store {
              LEFT JOIN projects p ON p.id = t.project_id
              WHERE t.id = ?1",
         )?;
-        stmt.query_row([task_id], |row| Ok(self.map_scheduled_task_row(row)))
+        stmt.query_row([task_id], |row| Ok(self.map_scheduled_task_row(row, false)))
             .optional()?
             .context("定时任务不存在")?
     }
@@ -423,30 +478,44 @@ impl Store {
         Ok((runs, has_more))
     }
 
+    fn validate_bound_project(&self, project_id: &str) -> Result<()> {
+        let kind = self.project_kind(project_id)?;
+        if kind != WorkspaceKind::Project {
+            bail!("只能关联用户项目，或留空以不绑定项目");
+        }
+        let hidden: bool = self.db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM hidden_projects WHERE project_id=?1)",
+            [project_id],
+            |row| row.get(0),
+        )?;
+        if hidden {
+            bail!("所选项目已移除，请重新选择项目或留空");
+        }
+        Ok(())
+    }
+
     fn validate_task_targets(
         &self,
         project_id: Option<&str>,
         session_mode: ScheduleSessionMode,
+        overlap_policy: ScheduleOverlapPolicy,
         target_session_id: Option<&str>,
+        agent: &str,
+        provider_selection: Option<&ProviderSelection>,
     ) -> Result<(Option<String>, Option<String>)> {
-        let mut resolved_project = match project_id.map(str::trim).filter(|s| !s.is_empty()) {
+        if session_mode == ScheduleSessionMode::NewSession
+            && overlap_policy == ScheduleOverlapPolicy::Queue
+        {
+            bail!("「每次新建独立对话」模式不支持排队重叠策略，请改用「跳过本次」或「允许并发」");
+        }
+        let explicit_project = match project_id.map(str::trim).filter(|s| !s.is_empty()) {
             Some(pid) => {
-                let kind = self.project_kind(pid)?;
-                if kind != WorkspaceKind::Project {
-                    bail!("只能关联用户项目，或留空以不绑定项目");
-                }
-                let hidden: bool = self.db.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM hidden_projects WHERE project_id=?1)",
-                    [pid],
-                    |row| row.get(0),
-                )?;
-                if hidden {
-                    bail!("所选项目已移除，请重新选择项目或留空");
-                }
+                self.validate_bound_project(pid)?;
                 Some(pid.to_owned())
             }
             None => None,
         };
+        let mut resolved_project = explicit_project.clone();
         let resolved_target = match session_mode {
             ScheduleSessionMode::TargetSession => {
                 let sid = target_session_id
@@ -460,18 +529,63 @@ impl Store {
                 if self.side_parent(sid)?.is_some() {
                     bail!("侧边聊天不支持绑定定时任务，请选择主对话");
                 }
+                if session.agent != agent {
+                    bail!(
+                        "目标对话使用的 Agent（{}）与任务配置（{}）不一致",
+                        session.agent,
+                        agent
+                    );
+                }
+                if !providers_equivalent(session.provider_selection.as_ref(), provider_selection) {
+                    bail!("目标对话已锁定的 Provider 与任务配置不一致");
+                }
                 let sess_proj_kind = self.project_kind(&session.project_id)?;
                 if sess_proj_kind == WorkspaceKind::Project {
+                    self.validate_bound_project(&session.project_id)?;
+                    if let Some(pid) = explicit_project.as_deref()
+                        && pid != session.project_id
+                    {
+                        bail!("所选项目与目标对话所属项目不一致");
+                    }
                     resolved_project = Some(session.project_id);
                 } else {
+                    if explicit_project.is_some() {
+                        bail!("目标对话未绑定项目，不能与所选项目同时绑定");
+                    }
                     resolved_project = None;
                 }
                 Some(sid.to_owned())
             }
-            ScheduleSessionMode::DedicatedSession => target_session_id
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_owned),
+            ScheduleSessionMode::DedicatedSession => {
+                if let Some(sid) = target_session_id.map(str::trim).filter(|s| !s.is_empty()) {
+                    let session = self.session(sid)?;
+                    if session.archived {
+                        bail!("专属对话已归档，请取消归档或清空专属对话后再修改");
+                    }
+                    if session.agent != agent {
+                        bail!(
+                            "专属对话使用的 Agent（{}）与任务配置（{}）不一致",
+                            session.agent,
+                            agent
+                        );
+                    }
+                    if !providers_equivalent(
+                        session.provider_selection.as_ref(),
+                        provider_selection,
+                    ) {
+                        bail!("专属对话已锁定的 Provider 与任务配置不一致");
+                    }
+                    let sess_proj_kind = self.project_kind(&session.project_id)?;
+                    match (&resolved_project, sess_proj_kind) {
+                        (Some(pid), WorkspaceKind::Project) if pid == &session.project_id => {}
+                        (None, WorkspaceKind::Schedule) => {}
+                        _ => bail!("专属对话所属工作区与任务项目配置不一致"),
+                    }
+                    Some(sid.to_owned())
+                } else {
+                    None
+                }
+            }
             ScheduleSessionMode::NewSession => None,
         };
         Ok((resolved_project, resolved_target))
@@ -499,7 +613,10 @@ impl Store {
         let (project_id, target_session_id) = self.validate_task_targets(
             input.project_id.as_deref(),
             input.session_mode,
+            input.overlap_policy,
             input.target_session_id.as_deref(),
+            &input.agent,
+            provider_selection.as_ref(),
         )?;
 
         let now_ts = now();
@@ -602,9 +719,21 @@ impl Store {
         let (spec, _) = cron::validate_and_summarize(&input.spec, &timezone)?;
         let (provider_selection, provider_name) =
             validate_provider(input.provider_selection, input.provider_name)?;
+        let normalized_input_project = input
+            .project_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let dedicated_env_unchanged = existing.project_id.as_deref() == normalized_input_project
+            && existing.agent == input.agent
+            && providers_equivalent(
+                existing.provider_selection.as_ref(),
+                provider_selection.as_ref(),
+            );
         let keep_dedicated = if input.session_mode == ScheduleSessionMode::DedicatedSession
             && existing.session_mode == ScheduleSessionMode::DedicatedSession
             && input.target_session_id.is_none()
+            && dedicated_env_unchanged
         {
             existing.target_session_id.as_deref()
         } else {
@@ -613,7 +742,10 @@ impl Store {
         let (project_id, target_session_id) = self.validate_task_targets(
             input.project_id.as_deref(),
             input.session_mode,
+            input.overlap_policy,
             keep_dedicated,
+            &input.agent,
+            provider_selection.as_ref(),
         )?;
 
         let now_ts = now();
@@ -724,7 +856,10 @@ impl Store {
             self.validate_task_targets(
                 task.project_id.as_deref(),
                 task.session_mode,
+                task.overlap_policy,
                 task.target_session_id.as_deref(),
+                &task.agent,
+                task.provider_selection.as_ref(),
             )?;
             let next = cron::next_fire_after(&task.spec, &task.timezone, now_ts)?;
             if next.is_none() {
@@ -787,13 +922,18 @@ impl Store {
             .optional()?
             .context("定时任务不存在")?;
         if let Some(pid) = project_id {
+            self.validate_bound_project(&pid)?;
             return Ok(pid);
         }
         if let Some(mpid) = managed_project_id {
             return Ok(mpid);
         }
         if let Some(sid) = target_session_id {
-            return Ok(self.session(&sid)?.project_id);
+            let sess = self.session(&sid)?;
+            if self.project_kind(&sess.project_id)? == WorkspaceKind::Project {
+                self.validate_bound_project(&sess.project_id)?;
+            }
+            return Ok(sess.project_id);
         }
         bail!("定时任务缺少有效的工作区配置")
     }
@@ -893,7 +1033,20 @@ impl Store {
             self.bump_schedules_hub();
 
             if should_fire {
-                let effective_project_id = self.scheduled_task_effective_project_id(&task.id)?;
+                let effective_project_id = match self.scheduled_task_effective_project_id(&task.id)
+                {
+                    Ok(pid) => pid,
+                    Err(err) => {
+                        self.db.execute(
+                            "UPDATE scheduled_tasks
+                             SET status='auto_paused', pause_reason=?2, next_run_at=NULL, updated_at=?3
+                             WHERE id=?1",
+                            params![task.id, err.to_string(), now_ts],
+                        )?;
+                        self.bump_schedules_hub();
+                        continue;
+                    }
+                };
                 claimed.push(ClaimedTrigger {
                     task,
                     effective_project_id,
@@ -907,6 +1060,11 @@ impl Store {
 
     pub fn prepare_manual_run(&self, task_id: &str, now_ts: f64) -> Result<ClaimedTrigger> {
         let task = self.get_scheduled_task(task_id)?;
+        // Re-validate bound project and target session before allowing a manual run
+        // so deleted/hidden projects or archived target sessions cannot execute stale state.
+        if let Some(pid) = task.project_id.as_deref() {
+            self.validate_bound_project(pid)?;
+        }
         let effective_project_id = self.scheduled_task_effective_project_id(task_id)?;
         Ok(ClaimedTrigger {
             task,
@@ -916,15 +1074,185 @@ impl Store {
         })
     }
 
-    pub fn active_run_count(&self, task_id: &str) -> Result<u32> {
-        let count: i64 = self.db.query_row(
-            "SELECT COUNT(*) FROM scheduled_runs WHERE task_id=?1 AND status IN ('running','waiting')",
-            [task_id],
-            |r| r.get(0),
+    /// Atomically evaluate overlap policy and reserve a running slot inside a single
+    /// `BEGIN IMMEDIATE` transaction so simultaneous triggers can never exceed concurrency limits.
+    pub fn reserve_scheduled_run_slot(
+        &self,
+        task: &ScheduledTask,
+        trigger: ScheduledRunTrigger,
+        scheduled_for: f64,
+        run_id: &str,
+        request_id: &str,
+    ) -> Result<RunSlotReservation> {
+        let tx = rusqlite::Transaction::new_unchecked(
+            &self.db,
+            rusqlite::TransactionBehavior::Immediate,
         )?;
-        Ok(u32::try_from(count.max(0)).unwrap_or(0))
+        let active_runs: u32 = {
+            let count: i64 = tx.query_row(
+                "SELECT COUNT(*) FROM scheduled_runs WHERE task_id=?1 AND status IN ('running','waiting')",
+                [&task.id],
+                |r| r.get(0),
+            )?;
+            u32::try_from(count.max(0)).unwrap_or(0)
+        };
+        let skip_reason: Option<&str> = if active_runs > 0 {
+            match task.overlap_policy {
+                ScheduleOverlapPolicy::Skip => Some("上一次运行尚未完成，已按重叠策略跳过本次触发"),
+                ScheduleOverlapPolicy::Queue
+                    if task.session_mode == ScheduleSessionMode::NewSession =>
+                {
+                    Some("每次新建对话模式不支持排队，已跳过本次重叠触发")
+                }
+                ScheduleOverlapPolicy::Allow if active_runs >= MAX_CONCURRENT_RUNS_PER_TASK => {
+                    Some("已达到单任务最大并发运行数（2），已跳过本次触发")
+                }
+                _ => None,
+            }
+        } else {
+            None
+        };
+
+        let ts = now();
+        if let Some(reason) = skip_reason {
+            let skipped = ScheduledRun {
+                id: run_id.to_owned(),
+                task_id: task.id.clone(),
+                trigger,
+                scheduled_for,
+                started_at: ts,
+                finished_at: Some(ts),
+                status: ScheduledRunStatus::Skipped,
+                session_id: None,
+                request_id: None,
+                summary: Some(reason.to_owned()),
+                error_message: Some(reason.to_owned()),
+            };
+            tx.execute(
+                "INSERT INTO scheduled_runs(
+                    id, task_id, trigger_kind, scheduled_for, started_at, finished_at,
+                    status, session_id, request_id, summary, error_message
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'skipped', NULL, NULL, ?7, ?7)",
+                params![
+                    skipped.id,
+                    skipped.task_id,
+                    trigger_to_str(skipped.trigger),
+                    skipped.scheduled_for,
+                    skipped.started_at,
+                    skipped.finished_at,
+                    reason,
+                ],
+            )?;
+            tx.execute(
+                "UPDATE scheduled_tasks
+                 SET last_run_at=?2, last_run_status='skipped', last_run_summary=?3,
+                     last_run_duration_ms=0, updated_at=?2
+                 WHERE id=?1",
+                params![task.id, ts, reason],
+            )?;
+            tx.commit()?;
+            self.bump_schedules_hub();
+            return Ok(RunSlotReservation::Skipped(skipped));
+        }
+
+        let reserved = ScheduledRun {
+            id: run_id.to_owned(),
+            task_id: task.id.clone(),
+            trigger,
+            scheduled_for,
+            started_at: ts,
+            finished_at: None,
+            status: ScheduledRunStatus::Running,
+            session_id: None,
+            request_id: Some(request_id.to_owned()),
+            summary: Some("正在执行定时任务…".to_owned()),
+            error_message: None,
+        };
+        tx.execute(
+            "INSERT INTO scheduled_runs(
+                id, task_id, trigger_kind, scheduled_for, started_at, finished_at,
+                status, session_id, request_id, summary, error_message
+             ) VALUES (?1, ?2, ?3, ?4, ?5, NULL, 'running', NULL, ?6, ?7, NULL)",
+            params![
+                reserved.id,
+                reserved.task_id,
+                trigger_to_str(reserved.trigger),
+                reserved.scheduled_for,
+                reserved.started_at,
+                reserved.request_id,
+                reserved.summary,
+            ],
+        )?;
+        tx.execute(
+            "UPDATE scheduled_tasks
+             SET last_run_at=?2, last_run_status='running', last_run_summary=?3,
+                 run_count=run_count+1, updated_at=?2
+             WHERE id=?1",
+            params![reserved.task_id, reserved.started_at, reserved.summary],
+        )?;
+        tx.commit()?;
+        self.bump_schedules_hub();
+        Ok(RunSlotReservation::Reserved(reserved))
     }
 
+    pub fn attach_scheduled_run_session(&self, run_id: &str, session_id: &str) -> Result<()> {
+        self.db.execute(
+            "UPDATE scheduled_runs SET session_id=?2 WHERE id=?1",
+            params![run_id, session_id],
+        )?;
+        self.bump_schedules_hub();
+        Ok(())
+    }
+
+    /// Release a pre-dispatch reserved slot as `skipped` (e.g., when offline desktop cannot
+    /// resolve an App Provider snapshot) and roll back the optimistic `run_count` increment.
+    pub fn settle_reserved_run_skipped(&self, run_id: &str, reason: &str) -> Result<ScheduledRun> {
+        let tx = rusqlite::Transaction::new_unchecked(
+            &self.db,
+            rusqlite::TransactionBehavior::Immediate,
+        )?;
+        let (task_id, trigger_raw, scheduled_for, started_at): (String, String, f64, f64) = tx
+            .query_row(
+                "SELECT task_id, trigger_kind, scheduled_for, started_at FROM scheduled_runs WHERE id=?1",
+                [run_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .context("定时运行记录不存在")?;
+        let finished_at = now();
+        let clean_summary: String = reason.trim().chars().take(280).collect();
+        tx.execute(
+            "UPDATE scheduled_runs
+             SET status='skipped', finished_at=?2, summary=?3, error_message=?4
+             WHERE id=?1 AND status IN ('running','waiting')",
+            params![run_id, finished_at, clean_summary, reason],
+        )?;
+        tx.execute(
+            "UPDATE scheduled_tasks
+             SET last_run_at=?2, last_run_status='skipped', last_run_summary=?3,
+                 last_run_duration_ms=0,
+                 run_count=CASE WHEN run_count > 0 THEN run_count - 1 ELSE 0 END,
+                 updated_at=?2
+             WHERE id=?1",
+            params![task_id, finished_at, clean_summary],
+        )?;
+        tx.commit()?;
+        self.bump_schedules_hub();
+        Ok(ScheduledRun {
+            id: run_id.to_owned(),
+            task_id,
+            trigger: str_to_trigger(&trigger_raw),
+            scheduled_for,
+            started_at,
+            finished_at: Some(finished_at),
+            status: ScheduledRunStatus::Skipped,
+            session_id: None,
+            request_id: None,
+            summary: Some(clean_summary),
+            error_message: Some(reason.to_owned()),
+        })
+    }
+
+    #[cfg(test)]
     pub fn record_scheduled_run_start(&self, run: &ScheduledRun) -> Result<()> {
         self.db.execute(
             "INSERT INTO scheduled_runs(
@@ -959,53 +1287,6 @@ impl Store {
         )?;
         self.bump_schedules_hub();
         Ok(())
-    }
-
-    pub fn record_scheduled_run_skipped(
-        &self,
-        task_id: &str,
-        trigger: ScheduledRunTrigger,
-        scheduled_for: f64,
-        reason: &str,
-    ) -> Result<ScheduledRun> {
-        let ts = now();
-        let run = ScheduledRun {
-            id: Uuid::new_v4().to_string(),
-            task_id: task_id.to_owned(),
-            trigger,
-            scheduled_for,
-            started_at: ts,
-            finished_at: Some(ts),
-            status: ScheduledRunStatus::Skipped,
-            session_id: None,
-            request_id: None,
-            summary: Some(reason.to_owned()),
-            error_message: Some(reason.to_owned()),
-        };
-        self.db.execute(
-            "INSERT INTO scheduled_runs(
-                id, task_id, trigger_kind, scheduled_for, started_at, finished_at,
-                status, session_id, request_id, summary, error_message
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'skipped', NULL, NULL, ?7, ?7)",
-            params![
-                run.id,
-                run.task_id,
-                trigger_to_str(run.trigger),
-                run.scheduled_for,
-                run.started_at,
-                run.finished_at,
-                reason,
-            ],
-        )?;
-        self.db.execute(
-            "UPDATE scheduled_tasks
-             SET last_run_at=?2, last_run_status='skipped', last_run_summary=?3,
-                 last_run_duration_ms=0, updated_at=?2
-             WHERE id=?1",
-            params![task_id, ts, reason],
-        )?;
-        self.bump_schedules_hub();
-        Ok(run)
     }
 
     pub fn update_scheduled_run_waiting(&self, run_id: &str, waiting: bool) -> Result<()> {
@@ -1181,28 +1462,252 @@ impl Store {
         Ok(active)
     }
 
-    /// Extract the latest assistant text produced after `request_id` for a concise run summary.
+    /// Locate the `(user_seq, next_turn_seq)` event bounds for a specific `request_id`
+    /// using the `events_turn_starts` partial index (works across arbitrarily long sessions).
+    fn request_event_bounds(
+        &self,
+        session_id: &str,
+        request_id: &str,
+    ) -> Result<Option<(i64, Option<i64>)>> {
+        let user_seq: Option<i64> = self
+            .db
+            .prepare_cached(
+                "SELECT seq FROM events
+                 WHERE session_id=?1
+                   AND json_extract(data,'$.kind') IN ('user','queued_message_sent')
+                   AND json_extract(data,'$.request_id')=?2
+                 ORDER BY seq DESC
+                 LIMIT 1",
+            )?
+            .query_row(params![session_id, request_id], |r| r.get(0))
+            .optional()?;
+        let Some(start_seq) = user_seq else {
+            return Ok(None);
+        };
+        let next_seq: Option<i64> = self
+            .db
+            .prepare_cached(
+                "SELECT seq FROM events
+                 WHERE session_id=?1
+                   AND json_extract(data,'$.kind') IN ('user','queued_message_sent')
+                   AND seq > ?2
+                 ORDER BY seq ASC
+                 LIMIT 1",
+            )?
+            .query_row(params![session_id, start_seq], |r| r.get(0))
+            .optional()?;
+        Ok(Some((start_seq, next_seq)))
+    }
+
+    /// Track a scheduled run strictly by its own `request_id` across queue admission,
+    /// execution, waiting-for-approval, and terminal settlement — immune to subsequent user turns.
+    pub fn request_turn_status(
+        &self,
+        session_id: &str,
+        request_id: &str,
+    ) -> Result<RequestTurnState> {
+        let queue_status: Option<String> = self
+            .db
+            .prepare_cached(
+                "SELECT status FROM message_queue WHERE session_id=?1 AND request_id=?2",
+            )?
+            .query_row(params![session_id, request_id], |r| r.get(0))
+            .optional()?;
+
+        if let Some((start_seq, next_seq)) = self.request_event_bounds(session_id, request_id)? {
+            let latest_state_raw: Option<String> = self
+                .db
+                .prepare_cached(
+                    "SELECT data FROM events
+                     WHERE session_id=?1
+                       AND json_extract(data,'$.kind')='state'
+                       AND seq > ?2
+                       AND (?3 IS NULL OR seq < ?3)
+                     ORDER BY seq DESC
+                     LIMIT 1",
+                )?
+                .query_row(params![session_id, start_seq, next_seq], |r| r.get(0))
+                .optional()?;
+            if let Some(raw) = latest_state_raw
+                && let Ok(continue_protocol::EventKind::State { status, message }) =
+                    serde_json::from_str::<continue_protocol::EventKind>(&raw)
+            {
+                match status {
+                    continue_protocol::Status::Completed | continue_protocol::Status::Ready => {
+                        return Ok(RequestTurnState::Settled {
+                            status: ScheduledRunStatus::Completed,
+                            error: None,
+                        });
+                    }
+                    continue_protocol::Status::Failed => {
+                        return Ok(RequestTurnState::Settled {
+                            status: ScheduledRunStatus::Failed,
+                            error: message,
+                        });
+                    }
+                    continue_protocol::Status::Stopped => {
+                        return Ok(RequestTurnState::Settled {
+                            status: ScheduledRunStatus::Stopped,
+                            error: message,
+                        });
+                    }
+                    continue_protocol::Status::Unknown => {
+                        return Ok(RequestTurnState::Settled {
+                            status: ScheduledRunStatus::Unknown,
+                            error: message,
+                        });
+                    }
+                    continue_protocol::Status::Waiting => {
+                        if next_seq.is_none() {
+                            return Ok(RequestTurnState::Waiting);
+                        }
+                    }
+                    continue_protocol::Status::Running => {
+                        if next_seq.is_none() {
+                            // If session itself already transitioned to a terminal state without
+                            // another turn starting, settle accordingly.
+                            let session = self.session(session_id)?;
+                            return match session.status {
+                                continue_protocol::Status::Running => Ok(RequestTurnState::Running),
+                                continue_protocol::Status::Waiting => Ok(RequestTurnState::Waiting),
+                                continue_protocol::Status::Completed
+                                | continue_protocol::Status::Ready => {
+                                    Ok(RequestTurnState::Settled {
+                                        status: ScheduledRunStatus::Completed,
+                                        error: None,
+                                    })
+                                }
+                                continue_protocol::Status::Failed => {
+                                    Ok(RequestTurnState::Settled {
+                                        status: ScheduledRunStatus::Failed,
+                                        error: None,
+                                    })
+                                }
+                                continue_protocol::Status::Stopped => {
+                                    Ok(RequestTurnState::Settled {
+                                        status: ScheduledRunStatus::Stopped,
+                                        error: None,
+                                    })
+                                }
+                                continue_protocol::Status::Unknown => {
+                                    Ok(RequestTurnState::Settled {
+                                        status: ScheduledRunStatus::Unknown,
+                                        error: None,
+                                    })
+                                }
+                            };
+                        }
+                    }
+                }
+            }
+            // A subsequent turn has already started after our turn, so ours is no longer active.
+            if next_seq.is_some() {
+                return Ok(RequestTurnState::Settled {
+                    status: ScheduledRunStatus::Completed,
+                    error: None,
+                });
+            }
+            // No state event yet after our user event; fall back to session status while still latest.
+            let session = self.session(session_id)?;
+            return match session.status {
+                continue_protocol::Status::Running => Ok(RequestTurnState::Running),
+                continue_protocol::Status::Waiting => Ok(RequestTurnState::Waiting),
+                continue_protocol::Status::Completed | continue_protocol::Status::Ready => {
+                    Ok(RequestTurnState::Settled {
+                        status: ScheduledRunStatus::Completed,
+                        error: None,
+                    })
+                }
+                continue_protocol::Status::Failed => Ok(RequestTurnState::Settled {
+                    status: ScheduledRunStatus::Failed,
+                    error: None,
+                }),
+                continue_protocol::Status::Stopped => Ok(RequestTurnState::Settled {
+                    status: ScheduledRunStatus::Stopped,
+                    error: None,
+                }),
+                continue_protocol::Status::Unknown => Ok(RequestTurnState::Settled {
+                    status: ScheduledRunStatus::Unknown,
+                    error: None,
+                }),
+            };
+        }
+
+        // Not yet admitted to `events` — rely on exact `message_queue.status`.
+        match queue_status.as_deref() {
+            Some("pending" | "forwarded") => Ok(RequestTurnState::Queued),
+            Some("cancelled" | "taken") => Ok(RequestTurnState::Settled {
+                status: ScheduledRunStatus::Stopped,
+                error: Some("排队中的定时消息已被取消".to_owned()),
+            }),
+            Some("uncertain") => Ok(RequestTurnState::Settled {
+                status: ScheduledRunStatus::Unknown,
+                error: Some("排队中的定时消息派发状态待确认".to_owned()),
+            }),
+            _ => {
+                // Direct `Send` not yet committed to `events` (still in pre-launch snapshot).
+                let session = self.session(session_id)?;
+                match session.status {
+                    continue_protocol::Status::Waiting => Ok(RequestTurnState::Waiting),
+                    _ => Ok(RequestTurnState::Running),
+                }
+            }
+        }
+    }
+
+    /// Cancel a scheduled request ONLY if it is still `pending` in `message_queue`,
+    /// leaving any currently running user turn untouched.
+    pub fn cancel_pending_queued_request(
+        &self,
+        session_id: &str,
+        request_id: &str,
+    ) -> Result<bool> {
+        let changed = self.db.execute(
+            "UPDATE message_queue SET status='cancelled' WHERE session_id=?1 AND request_id=?2 AND status='pending'",
+            params![session_id, request_id],
+        )?;
+        Ok(changed > 0)
+    }
+
+    /// True if a subsequent user/scheduled turn has started after `request_id` in `session_id`.
+    pub fn has_subsequent_user_turn(&self, session_id: &str, request_id: &str) -> Result<bool> {
+        Ok(self
+            .request_event_bounds(session_id, request_id)?
+            .is_some_and(|(_, next)| next.is_some()))
+    }
+
+    /// Extract the latest assistant text produced for `request_id` using indexed SQL bounds,
+    /// unaffected by event pagination in long-lived sessions.
     pub fn latest_assistant_summary_for_request(
         &self,
         session_id: &str,
         request_id: &str,
     ) -> Result<Option<String>> {
-        let (events, _) = self.events(session_id, 0.0)?;
-        let mut seen_turn = false;
+        let Some((start_seq, next_seq)) = self.request_event_bounds(session_id, request_id)? else {
+            return Ok(None);
+        };
+        let mut stmt = self.db.prepare_cached(
+            "SELECT data FROM events
+             WHERE session_id=?1
+               AND json_extract(data,'$.kind')='text'
+               AND seq > ?2
+               AND (?3 IS NULL OR seq < ?3)
+             ORDER BY seq ASC
+             LIMIT 64",
+        )?;
+        let rows = stmt.query_map(params![session_id, start_seq, next_seq], |r| {
+            r.get::<_, String>(0)
+        })?;
         let mut buf = String::new();
-        for ev in events {
-            match ev.event {
-                continue_protocol::EventKind::User {
-                    request_id: rid, ..
-                } if rid == request_id => {
-                    seen_turn = true;
-                    buf.clear();
+        for row in rows {
+            let raw = row?;
+            if let Ok(continue_protocol::EventKind::Text { text }) =
+                serde_json::from_str::<continue_protocol::EventKind>(&raw)
+            {
+                buf.push_str(&text);
+                if buf.len() >= 1024 {
+                    break;
                 }
-                continue_protocol::EventKind::User { .. } if seen_turn => break,
-                continue_protocol::EventKind::Text { text } if seen_turn && buf.len() < 512 => {
-                    buf.push_str(&text);
-                }
-                _ => {}
             }
         }
         let first_line = buf
@@ -1356,6 +1861,71 @@ mod tests {
                 .as_deref()
                 .unwrap_or("")
                 .contains("项目")
+        );
+    }
+
+    #[test]
+    fn latest_assistant_summary_works_beyond_first_event_page() {
+        // Regression test for Should-fix #15:
+        // Long-lived dedicated sessions with hundreds of events spanning multiple pages
+        // must still resolve `latest_assistant_summary_for_request` and `request_turn_status`.
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("state.sqlite3");
+        let store = Store::open(&db_path).unwrap();
+        let sess = store
+            .create_general_session(dir.path(), "claude".into(), None, None)
+            .unwrap();
+
+        // Write 350 historical events so page 1 cannot possibly reach the later scheduled turn.
+        for i in 0..350 {
+            store
+                .event(
+                    &sess.id,
+                    continue_protocol::EventKind::Text {
+                        text: format!("historical-line-{i}\n"),
+                    },
+                )
+                .unwrap();
+        }
+        store
+            .event(
+                &sess.id,
+                continue_protocol::EventKind::User {
+                    text: "run check".into(),
+                    request_id: "sched-req-page2".into(),
+                },
+            )
+            .unwrap();
+        store
+            .event(
+                &sess.id,
+                continue_protocol::EventKind::Text {
+                    text: "Final summary on deep page\nDetails below".into(),
+                },
+            )
+            .unwrap();
+        store
+            .event(
+                &sess.id,
+                continue_protocol::EventKind::State {
+                    status: continue_protocol::Status::Completed,
+                    message: None,
+                },
+            )
+            .unwrap();
+
+        let summary = store
+            .latest_assistant_summary_for_request(&sess.id, "sched-req-page2")
+            .unwrap();
+        assert_eq!(summary.as_deref(), Some("Final summary on deep page"));
+        assert_eq!(
+            store
+                .request_turn_status(&sess.id, "sched-req-page2")
+                .unwrap(),
+            RequestTurnState::Settled {
+                status: ScheduledRunStatus::Completed,
+                error: None,
+            }
         );
     }
 }

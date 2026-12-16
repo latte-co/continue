@@ -14,9 +14,11 @@ import {
   Well,
 } from "./ui";
 import type { Host } from "./api";
+import { request } from "./api";
 import type { HostedProject } from "./projectCatalog";
 import type {
   AgentInfo,
+  AgentPermissionMode,
   Effort,
   SchedulePreview,
   ScheduledTaskInput,
@@ -25,8 +27,9 @@ import {
   SCHEDULE_TEMPLATES,
   buildSpecFromForm,
   buildTaskInputFromForm,
-  formatDateTimeLocalInput,
+  computeOnceQuickDateTime,
   timezoneOptions,
+  type DurationUnit,
   type IntervalUnit,
   type RecurringFrequency,
   type ScheduleBuilderMode,
@@ -99,6 +102,10 @@ export function ScheduleEditorForm({
   const [form, setForm] = useState<ScheduleFormState>(initialState);
   const [preview, setPreview] = useState<SchedulePreview | null>(null);
   const [previewBusy, setPreviewBusy] = useState(false);
+  const [agentPermissionModes, setAgentPermissionModes] = useState<{
+    scope: string;
+    modes: AgentPermissionMode[];
+  } | null>(null);
   const [localError, setLocalError] = useState("");
   const timeInputRef = useRef<HTMLInputElement>(null);
 
@@ -106,6 +113,27 @@ export function ScheduleEditorForm({
     setForm(initialState);
     setLocalError("");
   }, [initialState]);
+
+  const permissionScope = JSON.stringify([form.hostId, form.agent]);
+  useEffect(() => {
+    if (!form.hostId || !form.agent) return;
+    let disposed = false;
+    void request(form.hostId, {
+      method: "agent_permissions",
+      agent: form.agent,
+    })
+      .then((res) => {
+        if (!disposed && res.kind === "agent_permissions") {
+          setAgentPermissionModes({ scope: permissionScope, modes: res.modes });
+        }
+      })
+      .catch(() => {
+        if (!disposed) setAgentPermissionModes(null);
+      });
+    return () => {
+      disposed = true;
+    };
+  }, [form.hostId, form.agent, permissionScope]);
 
   useEffect(() => {
     if (focusScheduleTime) {
@@ -202,14 +230,30 @@ export function ScheduleEditorForm({
     [agents, form.agent],
   );
 
+  const loadedPermissionModes =
+    agentPermissionModes?.scope === permissionScope
+      ? agentPermissionModes.modes
+      : null;
+
   const permissionOpts = useMemo(() => {
-    const base = [
+    const base: { value: string; label: string; description?: string }[] = [
       { value: "", label: "跟随默认权限" },
-      { value: "default", label: "默认询问" },
-      { value: "acceptEdits", label: "自动接受编辑" },
-      { value: "plan", label: "只读规划（plan）" },
-      { value: "bypassPermissions", label: "自动放行全部权限" },
     ];
+    if (loadedPermissionModes && loadedPermissionModes.length > 0) {
+      for (const m of loadedPermissionModes) {
+        base.push({
+          value: m.id,
+          label: m.label || m.id,
+          description: m.description,
+        });
+      }
+    } else {
+      // Conservative fallback while agent capabilities are loading or offline.
+      base.push(
+        { value: "default", label: "默认询问" },
+        { value: "plan", label: "只读规划（plan）" },
+      );
+    }
     if (
       form.permissionMode &&
       !base.some((m) => m.value === form.permissionMode)
@@ -217,7 +261,7 @@ export function ScheduleEditorForm({
       base.push({ value: form.permissionMode, label: form.permissionMode });
     }
     return base;
-  }, [form.permissionMode]);
+  }, [loadedPermissionModes, form.permissionMode]);
 
   const effortOpts: { value: Effort | ""; label: string }[] = [
     { value: "", label: "默认" },
@@ -227,40 +271,42 @@ export function ScheduleEditorForm({
     { value: "xhigh", label: "极高" },
   ];
 
-  const isElevatedPermission = ELEVATED_PERMISSION_MODES.has(
-    form.permissionMode,
-  );
+  const isElevatedPermission =
+    ELEVATED_PERMISSION_MODES.has(form.permissionMode) ||
+    Boolean(
+      loadedPermissionModes?.find((m) => m.id === form.permissionMode)
+        ?.elevated,
+    );
   const isRemoteAppProvider =
     form.hostId !== "local" && form.providerSelection?.mode === "provider";
 
   function applyTemplate(tpl: (typeof SCHEDULE_TEMPLATES)[number]) {
-    setForm((old) => ({
-      ...old,
-      name: tpl.name,
-      prompt: tpl.prompt,
-      mode: tpl.mode,
-      recurringFreq: tpl.recurringFreq ?? old.recurringFreq,
-      recurringTime: tpl.recurringTime ?? old.recurringTime,
-      recurringWeekdays: tpl.recurringWeekdays ?? old.recurringWeekdays,
-      intervalValue: tpl.intervalValue ?? old.intervalValue,
-      intervalUnit: tpl.intervalUnit ?? old.intervalUnit,
-      sessionMode: tpl.sessionMode ?? old.sessionMode,
-    }));
+    setForm((old) => {
+      const nextSessionMode = tpl.sessionMode ?? old.sessionMode;
+      return {
+        ...old,
+        name: tpl.name,
+        prompt: tpl.prompt,
+        mode: tpl.mode,
+        recurringFreq: tpl.recurringFreq ?? old.recurringFreq,
+        recurringTime: tpl.recurringTime ?? old.recurringTime,
+        recurringWeekdays: tpl.recurringWeekdays ?? old.recurringWeekdays,
+        intervalValue: tpl.intervalValue ?? old.intervalValue,
+        intervalUnit: tpl.intervalUnit ?? old.intervalUnit,
+        sessionMode: nextSessionMode,
+        overlapPolicy:
+          nextSessionMode === "new_session" && old.overlapPolicy === "queue"
+            ? "skip"
+            : old.overlapPolicy,
+      };
+    });
   }
 
   function applyOnceQuick(offsetMins: number | "tonight" | "tomorrow_morning") {
-    const d = new Date();
-    if (typeof offsetMins === "number") {
-      d.setTime(d.getTime() + offsetMins * 60_000);
-    } else if (offsetMins === "tonight") {
-      d.setHours(20, 0, 0, 0);
-      if (d.getTime() <= Date.now() + 60_000) d.setDate(d.getDate() + 1);
-    } else {
-      d.setDate(d.getDate() + 1);
-      d.setHours(9, 0, 0, 0);
-    }
-    d.setSeconds(0, 0);
-    setForm((old) => ({ ...old, onceDateTime: formatDateTimeLocalInput(d) }));
+    setForm((old) => ({
+      ...old,
+      onceDateTime: computeOnceQuickDateTime(offsetMins, old.timezone),
+    }));
   }
 
   function toggleWeekday(day: number) {
@@ -303,8 +349,9 @@ export function ScheduleEditorForm({
         : "允许并发",
     form.misfireKind === "skip"
       ? "错过跳过"
-      : `错过补跑 (${form.misfireGraceMins}m)`,
-    `超时 ${form.timeoutMins}m`,
+      : `错过补跑 (${form.misfireGraceValue}${form.misfireGraceUnit === "minutes" ? "m" : "s"})`,
+    `超时 ${form.timeoutValue}${form.timeoutUnit === "minutes" ? "m" : "s"}`,
+    ...(form.maxRuns.trim() ? [`最多 ${form.maxRuns.trim()} 次`] : []),
     `连续失败 ${form.maxConsecutiveFailures} 次暂停`,
   ].join(" · ");
 
@@ -387,14 +434,17 @@ export function ScheduleEditorForm({
               <span className="schedule-inline-label">每隔</span>
               <TextInput
                 type="number"
-                min={1}
-                max={366}
+                min={form.intervalUnit === "seconds" ? 60 : 1}
+                max={form.intervalUnit === "seconds" ? 86400 : 366}
                 className="schedule-num-input"
                 value={String(form.intervalValue)}
                 onChange={(e) =>
                   setForm((old) => ({
                     ...old,
-                    intervalValue: Math.max(1, Number(e.target.value) || 1),
+                    intervalValue: Math.max(
+                      old.intervalUnit === "seconds" ? 60 : 1,
+                      Number(e.target.value) || 1,
+                    ),
                   }))
                 }
               />
@@ -402,12 +452,22 @@ export function ScheduleEditorForm({
                 label="间隔单位"
                 value={form.intervalUnit}
                 onChange={(unit) =>
-                  setForm((old) => ({
-                    ...old,
-                    intervalUnit: unit as IntervalUnit,
-                  }))
+                  setForm((old) => {
+                    const nextUnit = unit as IntervalUnit;
+                    return {
+                      ...old,
+                      intervalUnit: nextUnit,
+                      intervalValue:
+                        nextUnit === "seconds"
+                          ? Math.max(60, old.intervalValue)
+                          : Math.max(1, old.intervalValue),
+                    };
+                  })
                 }
                 options={[
+                  ...(form.intervalUnit === "seconds"
+                    ? [{ value: "seconds", label: "秒" }]
+                    : []),
                   { value: "minutes", label: "分钟" },
                   { value: "hours", label: "小时" },
                   { value: "days", label: "天" },
@@ -743,11 +803,15 @@ export function ScheduleEditorForm({
           </NoticeBanner>
         )}
 
-        {isRemoteAppProvider && (
+        {form.providerSelection?.mode === "provider" && (
           <NoticeBanner tone="info">
-            <strong>远程主机使用 App 托管 Provider：</strong>
-            触发时将向当前桌面端按需获取凭证；若桌面端离线将自动跳过，绝不回退远程
-            CLI 默认配置。
+            <strong>
+              已绑定 App Provider：
+              {form.providerName || form.providerSelection.provider_id}
+            </strong>
+            {isRemoteAppProvider
+              ? "（远程主机触发时将向当前桌面端按需获取凭证；若桌面端离线将自动跳过，绝不回退 CLI 默认配置。）"
+              : "（触发时将使用该 App Provider 凭证，绝不回退 CLI 默认配置。）"}
           </NoticeBanner>
         )}
       </div>
@@ -759,10 +823,17 @@ export function ScheduleEditorForm({
           layout="stack"
           value={form.sessionMode}
           onChange={(sessionMode) =>
-            setForm((old) => ({
-              ...old,
-              sessionMode: sessionMode as ScheduleFormState["sessionMode"],
-            }))
+            setForm((old) => {
+              const nextMode = sessionMode as ScheduleFormState["sessionMode"];
+              return {
+                ...old,
+                sessionMode: nextMode,
+                overlapPolicy:
+                  nextMode === "new_session" && old.overlapPolicy === "queue"
+                    ? "skip"
+                    : old.overlapPolicy,
+              };
+            })
           }
           options={[
             {
@@ -797,7 +868,12 @@ export function ScheduleEditorForm({
           <Field label="重叠触发策略">
             <Select
               label="重叠触发策略"
-              value={form.overlapPolicy}
+              value={
+                form.sessionMode === "new_session" &&
+                form.overlapPolicy === "queue"
+                  ? "skip"
+                  : form.overlapPolicy
+              }
               onChange={(overlapPolicy) =>
                 setForm((old) => ({
                   ...old,
@@ -807,7 +883,9 @@ export function ScheduleEditorForm({
               }
               options={[
                 { value: "skip", label: "跳过本次（推荐）" },
-                { value: "queue", label: "排队等待上次完成" },
+                ...(form.sessionMode !== "new_session"
+                  ? [{ value: "queue", label: "排队等待上次完成" }]
+                  : []),
                 { value: "allow", label: "允许并发（最多 2 个）" },
               ]}
             />
@@ -830,16 +908,66 @@ export function ScheduleEditorForm({
             />
           </Field>
 
-          <Field label="单次运行超时（分钟）">
+          <Field
+            label={
+              form.timeoutUnit === "seconds"
+                ? "单次运行超时（秒）"
+                : "单次运行超时（分钟）"
+            }
+          >
+            <div className="schedule-inline-row">
+              <TextInput
+                type="number"
+                min={form.timeoutUnit === "seconds" ? 60 : 1}
+                max={form.timeoutUnit === "seconds" ? 14400 : 240}
+                value={String(form.timeoutValue)}
+                onChange={(e) =>
+                  setForm((old) => ({
+                    ...old,
+                    timeoutValue: Math.max(
+                      old.timeoutUnit === "seconds" ? 60 : 1,
+                      Number(e.target.value) ||
+                        (old.timeoutUnit === "seconds" ? 60 : 30),
+                    ),
+                  }))
+                }
+              />
+              {form.timeoutUnit === "seconds" && (
+                <Select
+                  label="超时单位"
+                  value={form.timeoutUnit}
+                  onChange={(unit) =>
+                    setForm((old) => {
+                      const nextUnit = unit as DurationUnit;
+                      return {
+                        ...old,
+                        timeoutUnit: nextUnit,
+                        timeoutValue:
+                          nextUnit === "minutes"
+                            ? Math.max(1, Math.round(old.timeoutValue / 60))
+                            : Math.max(60, old.timeoutValue * 60),
+                      };
+                    })
+                  }
+                  options={[
+                    { value: "seconds", label: "秒" },
+                    { value: "minutes", label: "分钟" },
+                  ]}
+                />
+              )}
+            </div>
+          </Field>
+
+          <Field label="最大执行次数（选填）" hint="留空表示不限次数">
             <TextInput
               type="number"
               min={1}
-              max={240}
-              value={String(form.timeoutMins)}
+              placeholder="不限"
+              value={form.maxRuns}
               onChange={(e) =>
                 setForm((old) => ({
                   ...old,
-                  timeoutMins: Math.max(1, Number(e.target.value) || 30),
+                  maxRuns: e.target.value,
                 }))
               }
             />
@@ -862,6 +990,26 @@ export function ScheduleEditorForm({
               }
             />
           </Field>
+
+          {form.expiresAt !== null && (
+            <Field label="任务过期时间">
+              <div className="schedule-inline-row">
+                <span className="schedule-inline-label">
+                  {formatEpochLocal(form.expiresAt, form.timezone)}
+                </span>
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="ghost"
+                  onClick={() =>
+                    setForm((old) => ({ ...old, expiresAt: null }))
+                  }
+                >
+                  清除过期限制
+                </Button>
+              </div>
+            </Field>
+          )}
         </div>
       </Disclosure>
 

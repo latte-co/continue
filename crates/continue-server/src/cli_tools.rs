@@ -1069,8 +1069,11 @@ async fn dispatch_cli_command(
             max_runs,
         } => {
             let updated = db(&service.database, |d| {
-                let caller = ensure_schedule_write_allowed(d, caller_session_id, false)?;
+                let caller = ensure_schedule_write_allowed(d, caller_session_id, true)?;
                 let existing = d.get_scheduled_task(&task_id)?;
+                if let Some(sess) = caller.as_ref() {
+                    ensure_schedule_task_authorized(d, sess, &existing, true)?;
+                }
                 let timezone = tz.unwrap_or_else(|| existing.timezone.clone());
                 let spec = if cron_expr.is_some() || every.is_some() || at.is_some() {
                     build_schedule_spec(
@@ -1088,11 +1091,20 @@ async fn dispatch_cli_command(
                 };
                 let new_mode = session_mode.unwrap_or(existing.session_mode);
                 let target_session_id = match new_mode {
-                    ScheduleSessionMode::TargetSession => existing
-                        .target_session_id
-                        .clone()
-                        .or_else(|| caller.as_ref().map(|s| s.id.clone())),
-                    ScheduleSessionMode::DedicatedSession => existing.target_session_id.clone(),
+                    ScheduleSessionMode::TargetSession => {
+                        if let Some(sess) = caller.as_ref() {
+                            if existing.session_mode == ScheduleSessionMode::TargetSession
+                                && existing.target_session_id.as_deref() == Some(sess.id.as_str())
+                            {
+                                existing.target_session_id.clone()
+                            } else {
+                                Some(sess.id.clone())
+                            }
+                        } else {
+                            existing.target_session_id.clone()
+                        }
+                    }
+                    ScheduleSessionMode::DedicatedSession => None,
                     ScheduleSessionMode::NewSession => None,
                 };
                 let input = ScheduledTaskInput {
@@ -1142,6 +1154,10 @@ async fn dispatch_cli_command(
         CliCommand::SchedulePause { task_id } => {
             let res = db(&service.database, |d| {
                 let caller = ensure_schedule_write_allowed(d, caller_session_id, false)?;
+                let existing = d.get_scheduled_task(&task_id)?;
+                if let Some(sess) = caller.as_ref() {
+                    ensure_schedule_task_authorized(d, sess, &existing, false)?;
+                }
                 let task = d.set_scheduled_task_enabled(&task_id, false)?;
                 if let Some(sess) = &caller {
                     emit_schedule_action_event(d, &sess.id, ScheduleActionKind::Paused, &task)?;
@@ -1163,7 +1179,11 @@ async fn dispatch_cli_command(
         }
         CliCommand::ScheduleResume { task_id } => {
             let res = db(&service.database, |d| {
-                let caller = ensure_schedule_write_allowed(d, caller_session_id, false)?;
+                let caller = ensure_schedule_write_allowed(d, caller_session_id, true)?;
+                let existing = d.get_scheduled_task(&task_id)?;
+                if let Some(sess) = caller.as_ref() {
+                    ensure_schedule_task_authorized(d, sess, &existing, true)?;
+                }
                 let task = d.set_scheduled_task_enabled(&task_id, true)?;
                 if let Some(sess) = &caller {
                     emit_schedule_action_event(d, &sess.id, ScheduleActionKind::Resumed, &task)?;
@@ -1186,6 +1206,10 @@ async fn dispatch_cli_command(
         CliCommand::ScheduleRun { task_id } => {
             let prep = db(&service.database, |d| {
                 let caller = ensure_schedule_write_allowed(d, caller_session_id, true)?;
+                let existing = d.get_scheduled_task(&task_id)?;
+                if let Some(sess) = caller.as_ref() {
+                    ensure_schedule_task_authorized(d, sess, &existing, true)?;
+                }
                 let claimed = d.prepare_manual_run(&task_id, cron::now_secs())?;
                 Ok((caller, claimed))
             });
@@ -1222,7 +1246,11 @@ async fn dispatch_cli_command(
         }
         CliCommand::ScheduleDelete { task_id } => {
             let res = db(&service.database, |d| {
-                let caller = ensure_schedule_write_allowed(d, caller_session_id, false)?;
+                let caller = ensure_schedule_write_allowed(d, caller_session_id, true)?;
+                let existing = d.get_scheduled_task(&task_id)?;
+                if let Some(sess) = caller.as_ref() {
+                    ensure_schedule_task_authorized(d, sess, &existing, false)?;
+                }
                 let task = d.delete_scheduled_task(&task_id)?;
                 if let Some(sess) = &caller {
                     emit_schedule_action_event(d, &sess.id, ScheduleActionKind::Deleted, &task)?;
@@ -1257,9 +1285,68 @@ fn ensure_schedule_write_allowed(
         bail!("侧边聊天不支持创建或修改定时任务，请在主对话中操作");
     }
     if block_inside_scheduled_run && d.is_scheduled_run_session(sid)? {
-        bail!("定时任务执行期间禁止递归创建或触发新的定时任务");
+        bail!("定时任务执行期间禁止递归创建、修改、启用或触发定时任务");
     }
     Ok(Some(d.session(sid)?))
+}
+
+/// Conservative monotonic privilege rank for permission modes.
+/// Unrecognized non-empty modes fail closed to the highest rank so a lower-privileged
+/// session can never inherit or hijack them via the in-session CLI.
+fn permission_privilege_rank(mode: Option<&str>) -> u8 {
+    match mode.map(str::trim).filter(|s| !s.is_empty()) {
+        Some("plan" | "read-only" | "readOnly" | "ask") => 0,
+        None | Some("default" | "on-request" | "untrusted") => 1,
+        Some("acceptEdits" | "accept_edits" | "workspace-write" | "autoEdit" | "auto-edit") => 2,
+        Some("dontAsk" | "dont_ask" | "auto") => 3,
+        Some(
+            "bypassPermissions" | "bypass_permissions" | "danger-full-access" | "full-access"
+            | "yolo" | "allow-all" | "force",
+        ) => 4,
+        Some(_) => 4,
+    }
+}
+
+fn ensure_schedule_task_authorized(
+    d: &store::Store,
+    caller: &continue_protocol::Session,
+    target: &continue_protocol::ScheduledTask,
+    check_execution_identity: bool,
+) -> Result<()> {
+    let caller_rank = permission_privilege_rank(caller.permission_mode.as_deref());
+    let target_rank = permission_privilege_rank(target.permission_mode.as_deref());
+    if target_rank > caller_rank {
+        bail!("权限不足：目标定时任务的执行权限高于当前对话，请在桌面端定时任务页面操作");
+    }
+    if let Some(task_pid) = target.project_id.as_deref() {
+        let caller_is_same_project = caller.project_id == task_pid
+            && d.project_kind(&caller.project_id)? == WorkspaceKind::Project;
+        if !caller_is_same_project {
+            bail!("权限不足：当前对话无权操作绑定到其他项目的定时任务");
+        }
+    }
+    if target.session_mode == ScheduleSessionMode::TargetSession {
+        let owns_target = target.target_session_id.as_deref() == Some(caller.id.as_str())
+            || target.created_by_session_id.as_deref() == Some(caller.id.as_str());
+        if !owns_target {
+            bail!("权限不足：不能从其他对话操作绑定到指定对话的定时任务");
+        }
+    }
+    if check_execution_identity {
+        if target.agent != caller.agent {
+            bail!(
+                "权限不足：不能从当前对话修改、启用或触发使用其他 Agent（{}）的定时任务",
+                target.agent
+            );
+        }
+        if !crate::schedule_store::providers_equivalent(
+            target.provider_selection.as_ref(),
+            caller.provider_selection.as_ref(),
+        ) {
+            bail!("权限不足：目标定时任务的 Provider 与当前对话不一致，禁止借用其他 Provider 凭据");
+        }
+    }
+    Ok(())
 }
 
 fn resolve_cli_project_scope(

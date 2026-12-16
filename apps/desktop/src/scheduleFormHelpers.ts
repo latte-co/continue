@@ -13,7 +13,8 @@ import { detectBrowserTimezone } from "./useSchedules";
 
 export type ScheduleBuilderMode = "interval" | "recurring" | "once" | "cron";
 export type RecurringFrequency = "daily" | "weekly" | "monthly";
-export type IntervalUnit = "minutes" | "hours" | "days";
+export type IntervalUnit = "seconds" | "minutes" | "hours" | "days";
+export type DurationUnit = "seconds" | "minutes";
 
 export interface ScheduleFormState {
   hostId: string;
@@ -26,7 +27,7 @@ export interface ScheduleFormState {
   recurringTime: string; // "HH:MM"
   recurringWeekdays: number[]; // 0=Sun .. 6=Sat
   recurringMonthDay: number; // 1..31
-  onceDateTime: string; // "YYYY-MM-DDTHH:MM"
+  onceDateTime: string; // "YYYY-MM-DDTHH:MM" interpreted in `timezone`
   cronExpression: string;
   timezone: string;
   projectId: string; // "" = unbound (no project)
@@ -40,8 +41,12 @@ export interface ScheduleFormState {
   targetSessionId: string;
   overlapPolicy: ScheduleOverlapPolicy;
   misfireKind: "skip" | "run_once";
-  misfireGraceMins: number;
-  timeoutMins: number;
+  misfireGraceValue: number;
+  misfireGraceUnit: DurationUnit;
+  timeoutValue: number;
+  timeoutUnit: DurationUnit;
+  maxRuns: string; // "" = unlimited
+  expiresAt: number | null; // Unix epoch seconds, null = no expiry
   maxConsecutiveFailures: number;
   notifyPolicy: ScheduleNotifyPolicy;
   enabled: boolean;
@@ -138,14 +143,217 @@ export function pad2(n: number): string {
   return String(Math.floor(Math.max(0, n))).padStart(2, "0");
 }
 
+function getTimeZoneDateParts(
+  utcMs: number,
+  timeZone: string,
+): {
+  year: number;
+  month: number;
+  day: number;
+  hour: number;
+  minute: number;
+  second: number;
+} | null {
+  try {
+    const formatter = new Intl.DateTimeFormat("en-CA", {
+      timeZone,
+      year: "numeric",
+      month: "2-digit",
+      day: "2-digit",
+      hour: "2-digit",
+      minute: "2-digit",
+      second: "2-digit",
+      hourCycle: "h23",
+    });
+    const parts = formatter.formatToParts(new Date(utcMs));
+    const lookup = (type: Intl.DateTimeFormatPartTypes) =>
+      Number(parts.find((p) => p.type === type)?.value ?? NaN);
+    const year = lookup("year");
+    const month = lookup("month");
+    const day = lookup("day");
+    const rawHour = lookup("hour");
+    const hour = rawHour === 24 ? 0 : rawHour;
+    const minute = lookup("minute");
+    const second = lookup("second");
+    if (
+      !Number.isFinite(year) ||
+      !Number.isFinite(month) ||
+      !Number.isFinite(day) ||
+      !Number.isFinite(hour) ||
+      !Number.isFinite(minute) ||
+      !Number.isFinite(second)
+    ) {
+      return null;
+    }
+    return { year, month, day, hour, minute, second };
+  } catch {
+    return null;
+  }
+}
+
+function timeZoneOffsetMs(utcMs: number, timeZone: string): number | null {
+  const parts = getTimeZoneDateParts(utcMs, timeZone);
+  if (!parts) return null;
+  const asUtc = Date.UTC(
+    parts.year,
+    parts.month - 1,
+    parts.day,
+    parts.hour,
+    parts.minute,
+    parts.second,
+  );
+  // Truncate sub-second ms on utcMs so offset is an exact integer number of seconds.
+  const truncatedUtcMs = Math.floor(utcMs / 1000) * 1000;
+  return asUtc - truncatedUtcMs;
+}
+
 export function formatDateTimeLocalInput(date: Date): string {
   return `${date.getFullYear()}-${pad2(date.getMonth() + 1)}-${pad2(date.getDate())}T${pad2(date.getHours())}:${pad2(date.getMinutes())}`;
 }
 
-export function defaultOnceDateTime(offsetMins = 60): string {
-  const d = new Date(Date.now() + offsetMins * 60_000);
-  d.setSeconds(0, 0);
-  return formatDateTimeLocalInput(d);
+/**
+ * Format a Unix epoch timestamp (seconds) into a `YYYY-MM-DDTHH:MM` wall-clock string
+ * in the selected IANA timezone (independent of the browser's local timezone).
+ */
+export function formatEpochInTimeZoneForInput(
+  epochSecs: number,
+  timeZone: string,
+): string {
+  const tz = timeZone.trim() || detectBrowserTimezone();
+  const parts = getTimeZoneDateParts(epochSecs * 1000, tz);
+  if (!parts) {
+    return formatDateTimeLocalInput(new Date(epochSecs * 1000));
+  }
+  return `${String(parts.year).padStart(4, "0")}-${pad2(parts.month)}-${pad2(parts.day)}T${pad2(parts.hour)}:${pad2(parts.minute)}`;
+}
+
+/**
+ * Parse a `YYYY-MM-DDTHH:MM` (or `YYYY-MM-DDTHH:MM:SS`) wall-clock string strictly
+ * in the selected IANA timezone and return Unix epoch seconds (UTC).
+ */
+export function parseDateTimeInputInTimeZone(
+  dateTimeLocal: string,
+  timeZone: string,
+): number | null {
+  const match = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})(?::(\d{2}))?$/.exec(
+    dateTimeLocal.trim(),
+  );
+  if (!match) return null;
+  const year = Number(match[1]);
+  const month = Number(match[2]);
+  const day = Number(match[3]);
+  const hour = Number(match[4]);
+  const minute = Number(match[5]);
+  const second = match[6] ? Number(match[6]) : 0;
+  if (
+    month < 1 ||
+    month > 12 ||
+    day < 1 ||
+    day > 31 ||
+    hour < 0 ||
+    hour > 23 ||
+    minute < 0 ||
+    minute > 59 ||
+    second < 0 ||
+    second > 59
+  ) {
+    return null;
+  }
+  const tz = timeZone.trim() || detectBrowserTimezone();
+  const wallAsUtcMs = Date.UTC(year, month - 1, day, hour, minute, second);
+  // Verify calendar date didn't overflow (e.g. Feb 30).
+  const checkDate = new Date(wallAsUtcMs);
+  if (
+    checkDate.getUTCFullYear() !== year ||
+    checkDate.getUTCMonth() + 1 !== month ||
+    checkDate.getUTCDate() !== day
+  ) {
+    return null;
+  }
+  const offset1 = timeZoneOffsetMs(wallAsUtcMs, tz);
+  if (offset1 === null) return null;
+  const guess1 = wallAsUtcMs - offset1;
+  const offset2 = timeZoneOffsetMs(guess1, tz);
+  if (offset2 === null) return null;
+  const guess2 = wallAsUtcMs - offset2;
+  // On DST fall-back transitions (ambiguous local hour), check if guess1 already hits the
+  // target wall-clock earlier; on spring-forward gaps, guess2 resolves to the post-gap instant.
+  const verify2 = getTimeZoneDateParts(guess2, tz);
+  if (
+    verify2 &&
+    verify2.year === year &&
+    verify2.month === month &&
+    verify2.day === day &&
+    verify2.hour === hour &&
+    verify2.minute === minute
+  ) {
+    return Math.floor(guess2 / 1000);
+  }
+  const verify1 = getTimeZoneDateParts(guess1, tz);
+  if (
+    verify1 &&
+    verify1.year === year &&
+    verify1.month === month &&
+    verify1.day === day &&
+    verify1.hour === hour &&
+    verify1.minute === minute
+  ) {
+    return Math.floor(guess1 / 1000);
+  }
+  return Math.floor(guess2 / 1000);
+}
+
+function addCalendarDay(
+  year: number,
+  month: number,
+  day: number,
+): {
+  year: number;
+  month: number;
+  day: number;
+} {
+  const next = new Date(Date.UTC(year, month - 1, day + 1));
+  return {
+    year: next.getUTCFullYear(),
+    month: next.getUTCMonth() + 1,
+    day: next.getUTCDate(),
+  };
+}
+
+export function computeOnceQuickDateTime(
+  preset: number | "tonight" | "tomorrow_morning",
+  timeZone: string,
+  nowMs = Date.now(),
+): string {
+  const tz = timeZone.trim() || detectBrowserTimezone();
+  if (typeof preset === "number") {
+    const targetSecs = Math.floor((nowMs + preset * 60_000) / 1000);
+    return formatEpochInTimeZoneForInput(targetSecs - (targetSecs % 60), tz);
+  }
+  const nowParts = getTimeZoneDateParts(nowMs, tz);
+  if (!nowParts) {
+    const fallback = new Date(nowMs + 3600_000);
+    fallback.setSeconds(0, 0);
+    return formatDateTimeLocalInput(fallback);
+  }
+  if (preset === "tonight") {
+    const tonightStr = `${String(nowParts.year).padStart(4, "0")}-${pad2(nowParts.month)}-${pad2(nowParts.day)}T20:00`;
+    const tonightSecs = parseDateTimeInputInTimeZone(tonightStr, tz);
+    if (tonightSecs !== null && tonightSecs * 1000 > nowMs + 60_000) {
+      return tonightStr;
+    }
+    const next = addCalendarDay(nowParts.year, nowParts.month, nowParts.day);
+    return `${String(next.year).padStart(4, "0")}-${pad2(next.month)}-${pad2(next.day)}T20:00`;
+  }
+  const next = addCalendarDay(nowParts.year, nowParts.month, nowParts.day);
+  return `${String(next.year).padStart(4, "0")}-${pad2(next.month)}-${pad2(next.day)}T09:00`;
+}
+
+export function defaultOnceDateTime(
+  offsetMins = 60,
+  timeZone = detectBrowserTimezone(),
+): string {
+  return computeOnceQuickDateTime(offsetMins, timeZone);
 }
 
 /**
@@ -247,7 +455,9 @@ export function buildSpecFromForm(
         ? 86400
         : state.intervalUnit === "hours"
           ? 3600
-          : 60;
+          : state.intervalUnit === "minutes"
+            ? 60
+            : 1;
     const secs = Math.round((Number(state.intervalValue) || 0) * mult);
     if (secs < 60) return null;
     return { kind: "interval", every_secs: secs };
@@ -265,9 +475,12 @@ export function buildSpecFromForm(
   }
   if (state.mode === "once") {
     if (!state.onceDateTime) return null;
-    const ms = new Date(state.onceDateTime).getTime();
-    if (!Number.isFinite(ms)) return null;
-    return { kind: "once", run_at: Math.floor(ms / 1000) };
+    const runAt = parseDateTimeInputInTimeZone(
+      state.onceDateTime,
+      state.timezone,
+    );
+    if (runAt === null || !Number.isFinite(runAt)) return null;
+    return { kind: "once", run_at: runAt };
   }
   const expr = state.cronExpression.trim();
   if (!expr) return null;
@@ -281,13 +494,35 @@ export function buildTaskInputFromForm(
   if (!spec) {
     throw new Error("请填写有效的触发时间或周期");
   }
+  const graceMult = state.misfireGraceUnit === "minutes" ? 60 : 1;
   const misfire: ScheduleMisfirePolicy =
     state.misfireKind === "run_once"
       ? {
           kind: "run_once",
-          grace_secs: Math.max(60, Math.round(state.misfireGraceMins * 60)),
+          grace_secs: Math.max(
+            60,
+            Math.round(state.misfireGraceValue * graceMult),
+          ),
         }
       : { kind: "skip" };
+  const timeoutMult = state.timeoutUnit === "minutes" ? 60 : 1;
+  const timeoutSecs = Math.max(
+    60,
+    Math.min(14400, Math.round(state.timeoutValue * timeoutMult)),
+  );
+  const parsedMaxRuns = state.maxRuns.trim()
+    ? Math.floor(Number(state.maxRuns.trim()))
+    : null;
+  const validMaxRuns =
+    parsedMaxRuns !== null &&
+    Number.isFinite(parsedMaxRuns) &&
+    parsedMaxRuns > 0
+      ? parsedMaxRuns
+      : undefined;
+  const overlapPolicy =
+    state.sessionMode === "new_session" && state.overlapPolicy === "queue"
+      ? "skip"
+      : state.overlapPolicy;
   return {
     name: state.name.trim(),
     prompt: state.prompt.trim(),
@@ -306,12 +541,13 @@ export function buildTaskInputFromForm(
     ...(state.sessionMode === "target_session" && state.targetSessionId
       ? { target_session_id: state.targetSessionId }
       : {}),
-    overlap_policy: state.overlapPolicy,
+    overlap_policy: overlapPolicy,
     misfire_policy: misfire,
-    timeout_secs: Math.max(
-      60,
-      Math.min(14400, Math.round(state.timeoutMins * 60)),
-    ),
+    timeout_secs: timeoutSecs,
+    ...(validMaxRuns !== undefined ? { max_runs: validMaxRuns } : {}),
+    ...(state.expiresAt !== null && Number.isFinite(state.expiresAt)
+      ? { expires_at: state.expiresAt }
+      : {}),
     max_consecutive_failures: Math.max(
       1,
       Math.min(50, Math.round(state.maxConsecutiveFailures)),
@@ -328,11 +564,15 @@ export function createInitialFormState(defaults?: {
   model?: string;
   effort?: Effort | "";
   permissionMode?: string;
+  providerSelection?: ProviderSelection | null;
+  providerName?: string;
   prompt?: string;
   name?: string;
   sessionMode?: ScheduleSessionMode;
   targetSessionId?: string;
+  timezone?: string;
 }): ScheduleFormState {
+  const tz = defaults?.timezone?.trim() || detectBrowserTimezone();
   return {
     hostId: defaults?.hostId || "local",
     name: defaults?.name ?? "",
@@ -344,22 +584,26 @@ export function createInitialFormState(defaults?: {
     recurringTime: "09:00",
     recurringWeekdays: [1, 2, 3, 4, 5],
     recurringMonthDay: 1,
-    onceDateTime: defaultOnceDateTime(60),
+    onceDateTime: defaultOnceDateTime(60, tz),
     cronExpression: "0 9 * * 1-5",
-    timezone: detectBrowserTimezone(),
+    timezone: tz,
     projectId: defaults?.projectId ?? "",
     agent: defaults?.agent || "claude",
     model: defaults?.model ?? "",
     effort: defaults?.effort ?? "",
     permissionMode: defaults?.permissionMode ?? "",
-    providerSelection: null,
-    providerName: "",
+    providerSelection: defaults?.providerSelection ?? null,
+    providerName: defaults?.providerName ?? "",
     sessionMode: defaults?.sessionMode ?? "new_session",
     targetSessionId: defaults?.targetSessionId ?? "",
     overlapPolicy: "skip",
     misfireKind: "skip",
-    misfireGraceMins: 60,
-    timeoutMins: 30,
+    misfireGraceValue: 60,
+    misfireGraceUnit: "minutes",
+    timeoutValue: 30,
+    timeoutUnit: "minutes",
+    maxRuns: "",
+    expiresAt: null,
     maxConsecutiveFailures: 5,
     notifyPolicy: "errors_and_waiting",
     enabled: true,
@@ -370,6 +614,7 @@ export function formStateFromTask(
   hostId: string,
   task: ScheduledTask,
 ): ScheduleFormState {
+  const tz = task.timezone || detectBrowserTimezone();
   const base = createInitialFormState({
     hostId,
     projectId: task.project_id ?? "",
@@ -377,25 +622,38 @@ export function formStateFromTask(
     model: task.model ?? "",
     effort: task.effort ?? "",
     permissionMode: task.permission_mode ?? "",
+    providerSelection: task.provider_selection ?? null,
+    providerName: task.provider_name ?? "",
     prompt: task.prompt,
     name: task.name,
     sessionMode: task.session_mode,
     targetSessionId: task.target_session_id ?? "",
+    timezone: tz,
   });
-  base.timezone = task.timezone || detectBrowserTimezone();
-  base.providerSelection = task.provider_selection ?? null;
-  base.providerName = task.provider_name ?? "";
   base.overlapPolicy = task.overlap_policy;
   if (task.misfire_policy.kind === "run_once") {
     base.misfireKind = "run_once";
-    base.misfireGraceMins = Math.max(
-      1,
-      Math.round((task.misfire_policy.grace_secs ?? 3600) / 60),
-    );
+    const graceSecs = task.misfire_policy.grace_secs ?? 3600;
+    if (graceSecs % 60 === 0) {
+      base.misfireGraceUnit = "minutes";
+      base.misfireGraceValue = Math.max(1, graceSecs / 60);
+    } else {
+      base.misfireGraceUnit = "seconds";
+      base.misfireGraceValue = Math.max(60, graceSecs);
+    }
   } else {
     base.misfireKind = "skip";
   }
-  base.timeoutMins = Math.max(1, Math.round((task.timeout_secs || 1800) / 60));
+  const rawTimeout = task.timeout_secs || 1800;
+  if (rawTimeout % 60 === 0) {
+    base.timeoutUnit = "minutes";
+    base.timeoutValue = Math.max(1, rawTimeout / 60);
+  } else {
+    base.timeoutUnit = "seconds";
+    base.timeoutValue = Math.max(60, rawTimeout);
+  }
+  base.maxRuns = task.max_runs != null ? String(task.max_runs) : "";
+  base.expiresAt = task.expires_at ?? null;
   base.maxConsecutiveFailures = task.max_consecutive_failures || 5;
   base.notifyPolicy = task.notify_policy;
   base.enabled = task.status === "enabled";
@@ -409,15 +667,16 @@ export function formStateFromTask(
     } else if (s % 3600 === 0) {
       base.intervalUnit = "hours";
       base.intervalValue = s / 3600;
-    } else {
+    } else if (s % 60 === 0) {
       base.intervalUnit = "minutes";
-      base.intervalValue = Math.max(1, Math.round(s / 60));
+      base.intervalValue = Math.max(1, s / 60);
+    } else {
+      base.intervalUnit = "seconds";
+      base.intervalValue = Math.max(60, s);
     }
   } else if (task.spec.kind === "once") {
     base.mode = "once";
-    base.onceDateTime = formatDateTimeLocalInput(
-      new Date(task.spec.run_at * 1000),
-    );
+    base.onceDateTime = formatEpochInTimeZoneForInput(task.spec.run_at, tz);
   } else {
     const simple = parseSimpleCron(task.spec.expression);
     if (simple) {

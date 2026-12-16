@@ -238,29 +238,52 @@ export function SchedulesPage({
     });
   }
 
-  function openEditEditor(
+  async function openEditEditor(
     targetHostId: string,
     task: ScheduledTask,
     options?: { focusTime?: boolean },
   ) {
     setEditorError("");
-    const nextState = formStateFromTask(targetHostId, task);
+    let fullTask = task;
+    if (task.prompt_truncated) {
+      try {
+        const detail = await schedules.getTaskDetail(targetHostId, task.id, 1);
+        fullTask = detail.task;
+      } catch (err) {
+        setActionError(message(err));
+        return;
+      }
+    }
+    const nextState = formStateFromTask(targetHostId, fullTask);
     if (options?.focusTime) {
       nextState.enabled = true;
     }
     onNavChange({
       view: "editor",
       hostId: targetHostId,
-      editingTaskId: task.id,
+      editingTaskId: fullTask.id,
       initialState: nextState,
       focusScheduleTime: options?.focusTime,
     });
   }
 
-  function openDuplicateEditor(targetHostId: string, task: ScheduledTask) {
+  async function openDuplicateEditor(
+    targetHostId: string,
+    task: ScheduledTask,
+  ) {
     setEditorError("");
-    const copy = formStateFromTask(targetHostId, task);
-    copy.name = `${task.name}（副本）`;
+    let fullTask = task;
+    if (task.prompt_truncated) {
+      try {
+        const detail = await schedules.getTaskDetail(targetHostId, task.id, 1);
+        fullTask = detail.task;
+      } catch (err) {
+        setActionError(message(err));
+        return;
+      }
+    }
+    const copy = formStateFromTask(targetHostId, fullTask);
+    copy.name = `${fullTask.name}（副本）`;
     copy.enabled = true;
     onNavChange({
       view: "editor",

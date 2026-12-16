@@ -130,6 +130,11 @@ pub struct Session {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub workspace_kind: Option<WorkspaceKind>,
+    /// Absolute directory path for host-managed workspaces (`general` / `schedule`) so the
+    /// desktop Workspace panel can open Files and Terminal without listing them as user projects.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub workspace_path: Option<String>,
     /// Owning scheduled task ID when this conversation was created by or dedicated to a schedule.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
@@ -1169,6 +1174,11 @@ pub enum Request {
         #[ts(optional)]
         #[ts(type = "number")]
         after_runtime_seq: Option<u64>,
+        /// Opt in to receive pushed `ServerEvent::SchedulesUpdated` notifications on this stream.
+        /// Older clients omit this field so servers never emit unknown event kinds.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        subscribe_schedules: Option<bool>,
     },
     /// Select or clear the single foreground conversation that receives pushed
     /// `ServerEvent::SessionEvents` on this multiplexed connection. Unfocused conversations
@@ -2669,16 +2679,33 @@ mod session_projection_compatibility {
             server_id: "srv-1".into(),
             after_state_seq: 42,
             after_runtime_seq: Some(7),
+            subscribe_schedules: None,
         };
-        let sub_parsed: Request =
-            serde_json::from_value(serde_json::to_value(&sub_req).unwrap()).unwrap();
+        let sub_val = serde_json::to_value(&sub_req).unwrap();
+        assert!(sub_val.get("subscribe_schedules").is_none());
+        let sub_parsed: Request = serde_json::from_value(sub_val).unwrap();
         assert!(matches!(
             sub_parsed,
             Request::SubscribeHost {
                 server_id,
                 after_state_seq: 42,
                 after_runtime_seq: Some(7),
+                subscribe_schedules: None,
             } if server_id == "srv-1"
+        ));
+        let sub_sched: Request = serde_json::from_value(serde_json::json!({
+            "method": "subscribe_host",
+            "server_id": "srv-1",
+            "after_state_seq": 42,
+            "subscribe_schedules": true,
+        }))
+        .unwrap();
+        assert!(matches!(
+            sub_sched,
+            Request::SubscribeHost {
+                subscribe_schedules: Some(true),
+                ..
+            }
         ));
 
         let focus_req = Request::SetFocusSession {

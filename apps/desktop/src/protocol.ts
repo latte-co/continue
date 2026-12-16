@@ -108,6 +108,11 @@ export type Session = {
    */
   workspace_kind?: WorkspaceKind;
   /**
+   * Absolute directory path for host-managed workspaces (`general` / `schedule`) so the
+   * desktop Workspace panel can open Files and Terminal without listing them as user projects.
+   */
+  workspace_path?: string;
+  /**
    * Owning scheduled task ID when this conversation was created by or dedicated to a schedule.
    */
   scheduled_task_id?: string;
@@ -718,6 +723,10 @@ export type ScheduledTask = {
   project_name?: string;
   name: string;
   prompt: string;
+  /**
+   * True when `prompt` was shortened for a list response; fetch full prompt via `get_scheduled_task`.
+   */
+  prompt_truncated?: boolean;
   spec: ScheduleSpec;
   timezone: string;
   /**
@@ -950,6 +959,11 @@ export type Request =
       server_id: string;
       after_state_seq: number;
       after_runtime_seq?: number;
+      /**
+       * Opt in to receive pushed `ServerEvent::SchedulesUpdated` notifications on this stream.
+       * Older clients omit this field so servers never emit unknown event kinds.
+       */
+      subscribe_schedules?: boolean;
     }
   | {
       method: "set_focus_session";

@@ -807,6 +807,7 @@ struct FocusSub {
 #[derive(Default)]
 struct ConnectionSubscriptions {
     host_subscribed: bool,
+    schedules_subscribed: bool,
     sent_state_seq: u64,
     sent_runtime_seq: u64,
     sent_schedules_seq: u64,
@@ -847,24 +848,39 @@ fn compute_events_revisions(
 }
 
 enum PostSendSubAction {
-    ActivateHost { state_seq: u64, runtime_seq: u64 },
+    ActivateHost {
+        state_seq: u64,
+        runtime_seq: u64,
+        subscribe_schedules: bool,
+        schedules_seq: u64,
+    },
     SetFocus(Option<FocusSub>),
 }
 
 impl PostSendSubAction {
-    fn apply(self, sub_handle: &ConnectionSubHandle) {
+    fn apply(self, sub_handle: &ConnectionSubHandle, state_hub: &store::StateHub) {
         let (subs, wake) = sub_handle;
         if let Ok(mut guard) = subs.lock() {
             match self {
                 Self::ActivateHost {
                     state_seq,
                     runtime_seq,
+                    subscribe_schedules,
+                    schedules_seq,
                 } => {
                     guard.host_subscribed = true;
+                    guard.schedules_subscribed = subscribe_schedules;
                     guard.sent_state_seq = guard.sent_state_seq.max(state_seq);
                     guard.sent_runtime_seq = guard.sent_runtime_seq.max(runtime_seq);
+                    guard.sent_schedules_seq = guard.sent_schedules_seq.max(schedules_seq);
                 }
                 Self::SetFocus(focus) => {
+                    if let Some(prev) = guard.focus.as_ref() {
+                        state_hub.release_focus(&prev.session_id);
+                    }
+                    if let Some(next) = focus.as_ref() {
+                        state_hub.acquire_focus(&next.session_id);
+                    }
                     guard.focus = focus;
                 }
             }
@@ -958,7 +974,8 @@ fn spawn_connection_push_task(
                 let host_pending = guard.host_subscribed
                     && (service.state_hub.current_watermarks()
                         != (guard.sent_state_seq, guard.sent_runtime_seq)
-                        || service.state_hub.schedules_seq() != guard.sent_schedules_seq);
+                        || (guard.schedules_subscribed
+                            && service.state_hub.schedules_seq() != guard.sent_schedules_seq));
                 let pred = guard
                     .focus
                     .as_ref()
@@ -996,7 +1013,7 @@ fn spawn_connection_push_task(
                     Ok(g) => g,
                     Err(poisoned) => poisoned.into_inner(),
                 };
-                if guard.host_subscribed {
+                if guard.host_subscribed && guard.schedules_subscribed {
                     let current = service.state_hub.schedules_seq();
                     (current != guard.sent_schedules_seq).then_some(current)
                 } else {
@@ -1437,6 +1454,7 @@ async fn execute_decoded_request(
                 server_id,
                 after_state_seq,
                 after_runtime_seq,
+                subscribe_schedules,
             }) if ready.load(std::sync::atomic::Ordering::SeqCst) => {
                 let after_rt = after_runtime_seq.unwrap_or(0);
                 let effective_after = if server_id == service.server_id {
@@ -1445,6 +1463,7 @@ async fn execute_decoded_request(
                     0
                 };
                 let srv_id = service.server_id.clone();
+                let schedules_seq = service.state_hub.schedules_seq();
                 let result = async {
                     let mut resp = service
                         .read_pool
@@ -1465,6 +1484,8 @@ async fn execute_decoded_request(
                             post_action = Some(PostSendSubAction::ActivateHost {
                                 state_seq: *state_seq,
                                 runtime_seq: *runtime_seq,
+                                subscribe_schedules: subscribe_schedules.unwrap_or(false),
+                                schedules_seq,
                             });
                         }
                         resp
@@ -2003,7 +2024,7 @@ async fn connection_tracked(
                                         // Activate subscriptions strictly AFTER the RPC response is
                                         // enqueued in FIFO `out_tx` so pushed deltas can never overtake
                                         // `SubscribeHost`'s baseline or `SetFocusSession`'s `Ok`.
-                                        action.apply(&sub_ref);
+                                        action.apply(&sub_ref, &svc.state_hub);
                                     }
                                     let _ = ack_rx.await;
                                 }
@@ -2074,6 +2095,11 @@ async fn connection_tracked(
     }
     push_task.abort();
     let _ = push_task.await;
+    if let Ok(mut guard) = subs.lock()
+        && let Some(prev) = guard.focus.take()
+    {
+        service.state_hub.release_focus(&prev.session_id);
+    }
     let seq_res = seq_dispatch_task.await?;
     while mux_tasks.join_next().await.is_some() {}
     drop(out_tx);
@@ -3623,6 +3649,7 @@ async fn dispatch_admitted(
             server_id,
             after_state_seq,
             after_runtime_seq,
+            subscribe_schedules: _,
         } => {
             let after_rt = after_runtime_seq.unwrap_or(0);
             let effective_after = if server_id == s.server_id {
@@ -4723,7 +4750,12 @@ async fn dispatch_admitted(
             // behind slow disk scanning before Control::Interrupt is processed.
             snapshot_cancel.store(true, std::sync::atomic::Ordering::Release);
             let (reply, receive) = oneshot::channel();
-            control.send(Control::Interrupt { reply }).await?;
+            control
+                .send(Control::Interrupt {
+                    reply,
+                    expected_request_id: None,
+                })
+                .await?;
             tokio::time::timeout(timeouts::current().server_control, receive)
                 .await??
                 .map_err(anyhow::Error::msg)?;
@@ -5420,7 +5452,20 @@ async fn dispatch_admitted(
             }
         }
         Request::CreateScheduledTask { input } => {
-            s.agent_binary(&input.agent).await?;
+            let binary = s.agent_binary(&input.agent).await?;
+            if let Some(mode) = input
+                .permission_mode
+                .as_deref()
+                .map(str::trim)
+                .filter(|m| !m.is_empty())
+            {
+                let modes = s
+                    .cached_permission_modes(&input.agent, &binary, true)
+                    .await?;
+                if !modes.iter().any(|item| item.id == mode) {
+                    anyhow::bail!("此 Agent 不支持所选权限模式：{mode}");
+                }
+            }
             let state_dir = s.state_dir.clone();
             let task = runtime::db_async(&s.database, move |d| {
                 d.create_scheduled_task(&state_dir, input, None)
@@ -5432,7 +5477,20 @@ async fn dispatch_admitted(
             }
         }
         Request::UpdateScheduledTask { task_id, input } => {
-            s.agent_binary(&input.agent).await?;
+            let binary = s.agent_binary(&input.agent).await?;
+            if let Some(mode) = input
+                .permission_mode
+                .as_deref()
+                .map(str::trim)
+                .filter(|m| !m.is_empty())
+            {
+                let modes = s
+                    .cached_permission_modes(&input.agent, &binary, true)
+                    .await?;
+                if !modes.iter().any(|item| item.id == mode) {
+                    anyhow::bail!("此 Agent 不支持所选权限模式：{mode}");
+                }
+            }
             let state_dir = s.state_dir.clone();
             let task = runtime::db_async(&s.database, move |d| {
                 d.update_scheduled_task(&state_dir, &task_id, input)
