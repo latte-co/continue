@@ -1293,6 +1293,38 @@ impl Store {
         Ok(())
     }
 
+    /// Record that a running scheduled task exceeded its timeout while already forwarded to
+    /// the native Agent and therefore could not be recalled without interrupting an active turn.
+    /// Keeps the run in an active status (`running`/`waiting`, `finished_at = NULL`) so
+    /// concurrency slots remain held and UI/API never falsely report "已自动停止".
+    pub fn mark_scheduled_run_unrecallable_timeout(&self, run_id: &str, note: &str) -> Result<()> {
+        let clean_note: String = note.trim().chars().take(280).collect();
+        let changed = self.db.execute(
+            "UPDATE scheduled_runs
+             SET summary=?2, error_message=?3
+             WHERE id=?1 AND status IN ('running','waiting')",
+            params![run_id, clean_note, note],
+        )?;
+        if changed > 0 {
+            let task_id: Option<String> = self
+                .db
+                .query_row(
+                    "SELECT task_id FROM scheduled_runs WHERE id=?1",
+                    [run_id],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if let Some(tid) = task_id {
+                self.db.execute(
+                    "UPDATE scheduled_tasks SET last_run_summary=?2, updated_at=?3 WHERE id=?1",
+                    params![tid, clean_note, now()],
+                )?;
+            }
+            self.bump_schedules_hub();
+        }
+        Ok(())
+    }
+
     pub fn update_scheduled_run_waiting(&self, run_id: &str, waiting: bool) -> Result<()> {
         let status = if waiting { "waiting" } else { "running" };
         let changed = self.db.execute(
@@ -1518,6 +1550,27 @@ impl Store {
             .query_row(params![session_id, request_id], |r| r.get(0))
             .optional()?;
 
+        // While the request is still in `message_queue` as `pending` or `forwarded` (not yet
+        // consumed via `InputsConsumed` / host dequeue), NEVER consult session `events` —
+        // a preceding user turn's `State { Completed }` emitted after `QueuedMessageSent`
+        // must not falsely settle the forwarded scheduled request before the Agent consumes it.
+        match queue_status.as_deref() {
+            Some("pending" | "forwarded") => return Ok(RequestTurnState::Queued),
+            Some("cancelled" | "taken") => {
+                return Ok(RequestTurnState::Settled {
+                    status: ScheduledRunStatus::Stopped,
+                    error: Some("排队中的定时消息已被取消".to_owned()),
+                });
+            }
+            Some("uncertain") => {
+                return Ok(RequestTurnState::Settled {
+                    status: ScheduledRunStatus::Unknown,
+                    error: Some("排队中的定时消息派发状态待确认".to_owned()),
+                });
+            }
+            Some("dispatched") | None | Some(_) => {}
+        }
+
         if let Some((start_seq, next_seq)) = self.request_event_bounds(session_id, request_id)? {
             let latest_state_raw: Option<String> = self
                 .db
@@ -1637,25 +1690,11 @@ impl Store {
             };
         }
 
-        // Not yet admitted to `events` — rely on exact `message_queue.status`.
-        match queue_status.as_deref() {
-            Some("pending" | "forwarded") => Ok(RequestTurnState::Queued),
-            Some("cancelled" | "taken") => Ok(RequestTurnState::Settled {
-                status: ScheduledRunStatus::Stopped,
-                error: Some("排队中的定时消息已被取消".to_owned()),
-            }),
-            Some("uncertain") => Ok(RequestTurnState::Settled {
-                status: ScheduledRunStatus::Unknown,
-                error: Some("排队中的定时消息派发状态待确认".to_owned()),
-            }),
-            _ => {
-                // Direct `Send` not yet committed to `events` (still in pre-launch snapshot).
-                let session = self.session(session_id)?;
-                match session.status {
-                    continue_protocol::Status::Waiting => Ok(RequestTurnState::Waiting),
-                    _ => Ok(RequestTurnState::Running),
-                }
-            }
+        // Direct `Send` not yet committed to `events` (still in pre-launch snapshot).
+        let session = self.session(session_id)?;
+        match session.status {
+            continue_protocol::Status::Waiting => Ok(RequestTurnState::Waiting),
+            _ => Ok(RequestTurnState::Running),
         }
     }
 

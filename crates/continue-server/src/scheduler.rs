@@ -3,8 +3,10 @@
 //! Runs inside `latte-continue-server` on both local and SSH hosts, evaluating due tasks against
 //! wall-clock time (`SystemTime`) so macOS sleep/wake clock jumps are caught promptly.
 use crate::{
-    Service, admission, cron, dispatch_reserved_at, peer_sessions, runtime,
+    Service, admission, cron, dispatch_reserved_at, peer_sessions,
+    runtime::{self, Database, RequestInterruptOutcome, Runs},
     schedule_store::{ClaimedTrigger, RequestTurnState, RunSlotReservation, providers_equivalent},
+    store::StateHub,
     upgrade,
 };
 use anyhow::{Result, bail};
@@ -404,14 +406,18 @@ async fn execute_claimed_trigger_inner(
     let auto_release_runtime = task.session_mode == ScheduleSessionMode::NewSession;
     match dispatch_res {
         Ok(Response::Accepted { .. }) | Ok(Response::MessageQueued { .. }) => {
-            let monitor_service = service.clone();
+            let monitor_db = service.database.clone();
+            let monitor_runs = service.runs.clone();
+            let monitor_hub = Arc::clone(&service.state_hub);
             let monitor_run_id = run_id.clone();
             let monitor_session_id = session_id.clone();
             let monitor_request_id = request_id.clone();
             let timeout = Duration::from_secs(task.timeout_secs);
             tokio::spawn(async move {
                 monitor_scheduled_run(
-                    monitor_service,
+                    monitor_db,
+                    monitor_runs,
+                    monitor_hub,
                     monitor_run_id,
                     monitor_session_id,
                     monitor_request_id,
@@ -432,7 +438,14 @@ async fn execute_claimed_trigger_inner(
                 )
             });
             if auto_release_runtime {
-                release_idle_scheduled_session(&service, &session_id, &request_id).await;
+                release_idle_scheduled_session(
+                    &service.database,
+                    &service.runs,
+                    &service.state_hub,
+                    &session_id,
+                    &request_id,
+                )
+                .await;
             }
             Ok(ScheduledRun {
                 status: ScheduledRunStatus::Failed,
@@ -448,7 +461,14 @@ async fn execute_claimed_trigger_inner(
                 d.settle_scheduled_run(&run_id, ScheduledRunStatus::Failed, None, Some(msg.clone()))
             });
             if auto_release_runtime {
-                release_idle_scheduled_session(&service, &session_id, &request_id).await;
+                release_idle_scheduled_session(
+                    &service.database,
+                    &service.runs,
+                    &service.state_hub,
+                    &session_id,
+                    &request_id,
+                )
+                .await;
             }
             Ok(ScheduledRun {
                 status: ScheduledRunStatus::Failed,
@@ -464,7 +484,14 @@ async fn execute_claimed_trigger_inner(
                 d.settle_scheduled_run(&run_id, ScheduledRunStatus::Failed, None, Some(msg.clone()))
             });
             if auto_release_runtime {
-                release_idle_scheduled_session(&service, &session_id, &request_id).await;
+                release_idle_scheduled_session(
+                    &service.database,
+                    &service.runs,
+                    &service.state_hub,
+                    &session_id,
+                    &request_id,
+                )
+                .await;
             }
             Ok(ScheduledRun {
                 status: ScheduledRunStatus::Failed,
@@ -477,11 +504,17 @@ async fn execute_claimed_trigger_inner(
     }
 }
 
-async fn release_idle_scheduled_session(service: &Service, session_id: &str, request_id: &str) {
-    if service.state_hub.is_session_focused(session_id) {
+async fn release_idle_scheduled_session(
+    database: &Database,
+    runs: &Runs,
+    state_hub: &StateHub,
+    session_id: &str,
+    request_id: &str,
+) {
+    if state_hub.is_session_focused(session_id) {
         return;
     }
-    let can_release = runtime::db(&service.database, |d| {
+    let can_release = runtime::db(database, |d| {
         let has_followup = d.has_subsequent_user_turn(session_id, request_id)?;
         let has_queued = !d.queued(session_id)?.is_empty();
         Ok(!has_followup && !has_queued)
@@ -492,11 +525,52 @@ async fn release_idle_scheduled_session(service: &Service, session_id: &str, req
     }
     // `only_if_idle: true` atomically verifies inside the runtime actor that no active turn,
     // pending approval, forwarded input, or background job exists before closing.
-    let _ = runtime::close(&service.database, &service.runs, session_id, true).await;
+    let _ = runtime::close(database, runs, session_id, true).await;
 }
 
+#[allow(clippy::too_many_arguments)]
+async fn settle_observed_run(
+    database: &Database,
+    runs: &Runs,
+    state_hub: &StateHub,
+    run_id: &str,
+    session_id: &str,
+    request_id: &str,
+    status: ScheduledRunStatus,
+    error: Option<String>,
+    unrecallable_after_timeout: bool,
+    timeout_mins: u64,
+    auto_release_runtime: bool,
+) {
+    let summary = runtime::db(database, |d| {
+        d.latest_assistant_summary_for_request(session_id, request_id)
+    })
+    .ok()
+    .flatten();
+    let err_msg = error.or_else(|| {
+        if status == ScheduledRunStatus::Failed {
+            Some("执行失败，请打开对话查看详情".to_owned())
+        } else if unrecallable_after_timeout && status == ScheduledRunStatus::Completed {
+            Some(format!(
+                "已超过超时上限（{timeout_mins} 分钟），因消息已转发给 Agent 无法撤回，原生 Agent 已完成执行"
+            ))
+        } else {
+            None
+        }
+    });
+    let _ = runtime::db(database, |d| {
+        d.settle_scheduled_run(run_id, status, summary, err_msg)
+    });
+    if auto_release_runtime {
+        release_idle_scheduled_session(database, runs, state_hub, session_id, request_id).await;
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn monitor_scheduled_run(
-    service: Service,
+    database: Database,
+    runs: Runs,
+    state_hub: Arc<StateHub>,
     run_id: String,
     session_id: String,
     request_id: String,
@@ -504,8 +578,10 @@ async fn monitor_scheduled_run(
     auto_release_runtime: bool,
 ) {
     let deadline = tokio::time::Instant::now() + timeout;
+    let mins = (timeout.as_secs() / 60).max(1);
+    let mut unrecallable_after_timeout = false;
     loop {
-        let check = runtime::db(&service.database, |d| {
+        let check = runtime::db(&database, |d| {
             d.request_turn_status(&session_id, &request_id)
         });
 
@@ -514,35 +590,32 @@ async fn monitor_scheduled_run(
                 // Still waiting in FIFO queue (`pending` or `forwarded`) for an earlier turn.
             }
             Ok(RequestTurnState::Waiting) => {
-                let _ = runtime::db(&service.database, |d| {
-                    d.update_scheduled_run_waiting(&run_id, true)
-                });
+                let _ = runtime::db(&database, |d| d.update_scheduled_run_waiting(&run_id, true));
             }
             Ok(RequestTurnState::Running) => {
-                let _ = runtime::db(&service.database, |d| {
+                let _ = runtime::db(&database, |d| {
                     d.update_scheduled_run_waiting(&run_id, false)
                 });
             }
             Ok(RequestTurnState::Settled { status, error }) => {
-                let summary = runtime::db(&service.database, |d| {
-                    d.latest_assistant_summary_for_request(&session_id, &request_id)
-                })
-                .ok()
-                .flatten();
-                let err_msg = error.or_else(|| {
-                    (status == ScheduledRunStatus::Failed)
-                        .then(|| "执行失败，请打开对话查看详情".to_owned())
-                });
-                let _ = runtime::db(&service.database, |d| {
-                    d.settle_scheduled_run(&run_id, status, summary, err_msg)
-                });
-                if auto_release_runtime {
-                    release_idle_scheduled_session(&service, &session_id, &request_id).await;
-                }
+                settle_observed_run(
+                    &database,
+                    &runs,
+                    &state_hub,
+                    &run_id,
+                    &session_id,
+                    &request_id,
+                    status,
+                    error,
+                    unrecallable_after_timeout,
+                    mins,
+                    auto_release_runtime,
+                )
+                .await;
                 return;
             }
             Err(error) => {
-                let _ = runtime::db(&service.database, |d| {
+                let _ = runtime::db(&database, |d| {
                     d.settle_scheduled_run(
                         &run_id,
                         ScheduledRunStatus::Unknown,
@@ -556,60 +629,255 @@ async fn monitor_scheduled_run(
 
         let now_inst = tokio::time::Instant::now();
         if now_inst >= deadline {
-            // Re-check terminal state right before cancelling so a turn that finished right
-            // at the deadline settles accurately and never cancels a subsequent user turn.
-            if let Ok(RequestTurnState::Settled { status, error }) =
-                runtime::db(&service.database, |d| {
-                    d.request_turn_status(&session_id, &request_id)
-                })
-            {
-                let summary = runtime::db(&service.database, |d| {
-                    d.latest_assistant_summary_for_request(&session_id, &request_id)
-                })
-                .ok()
-                .flatten();
-                let err_msg = error.or_else(|| {
-                    (status == ScheduledRunStatus::Failed)
-                        .then(|| "执行失败，请打开对话查看详情".to_owned())
-                });
-                let _ = runtime::db(&service.database, |d| {
-                    d.settle_scheduled_run(&run_id, status, summary, err_msg)
-                });
-                if auto_release_runtime {
-                    release_idle_scheduled_session(&service, &session_id, &request_id).await;
+            if !unrecallable_after_timeout {
+                // Re-check terminal state right before cancelling so a turn that finished right
+                // at the deadline settles accurately and never cancels a subsequent user turn.
+                if let Ok(RequestTurnState::Settled { status, error }) =
+                    runtime::db(&database, |d| {
+                        d.request_turn_status(&session_id, &request_id)
+                    })
+                {
+                    settle_observed_run(
+                        &database,
+                        &runs,
+                        &state_hub,
+                        &run_id,
+                        &session_id,
+                        &request_id,
+                        status,
+                        error,
+                        false,
+                        mins,
+                        auto_release_runtime,
+                    )
+                    .await;
+                    return;
                 }
-                return;
-            }
 
-            // If still pending in queue, cancel ONLY our queued message without disturbing any
-            // active user turn; otherwise atomically interrupt ONLY if runtime owns `request_id`.
-            let cancelled_from_queue = runtime::db(&service.database, |d| {
-                d.cancel_pending_queued_request(&session_id, &request_id)
-            })
-            .unwrap_or(false);
-            if !cancelled_from_queue {
-                let _ =
-                    runtime::interrupt_if_request(&service.runs, &session_id, &request_id).await;
-            }
+                // If still `pending` in the host queue, cancel ONLY our queued message without
+                // disturbing any active user turn.
+                let cancelled_from_queue = runtime::db(&database, |d| {
+                    d.cancel_pending_queued_request(&session_id, &request_id)
+                })
+                .unwrap_or(false);
+                if cancelled_from_queue {
+                    let _ = runtime::db(&database, |d| {
+                        d.settle_scheduled_run(
+                            &run_id,
+                            ScheduledRunStatus::TimedOut,
+                            None,
+                            Some(format!("执行超过超时上限（{mins} 分钟）已自动停止")),
+                        )
+                    });
+                    if auto_release_runtime {
+                        release_idle_scheduled_session(
+                            &database,
+                            &runs,
+                            &state_hub,
+                            &session_id,
+                            &request_id,
+                        )
+                        .await;
+                    }
+                    return;
+                }
 
-            let mins = (timeout.as_secs() / 60).max(1);
-            let _ = runtime::db(&service.database, |d| {
-                d.settle_scheduled_run(
-                    &run_id,
-                    ScheduledRunStatus::TimedOut,
-                    None,
-                    Some(format!("执行超过超时上限（{mins} 分钟）已自动停止")),
-                )
-            });
-            if auto_release_runtime {
-                release_idle_scheduled_session(&service, &session_id, &request_id).await;
+                // Otherwise atomically interrupt ONLY if runtime owns `request_id`, and
+                // inspect the explicit outcome before settling.
+                match runtime::interrupt_if_request(&runs, &session_id, &request_id).await {
+                    Ok(RequestInterruptOutcome::Interrupted) => {
+                        let _ = runtime::db(&database, |d| {
+                            d.cancel_pending_queued_request(&session_id, &request_id)
+                        });
+                        let _ = runtime::db(&database, |d| {
+                            d.settle_scheduled_run(
+                                &run_id,
+                                ScheduledRunStatus::TimedOut,
+                                None,
+                                Some(format!("执行超过超时上限（{mins} 分钟）已自动停止")),
+                            )
+                        });
+                        if auto_release_runtime {
+                            release_idle_scheduled_session(
+                                &database,
+                                &runs,
+                                &state_hub,
+                                &session_id,
+                                &request_id,
+                            )
+                            .await;
+                        }
+                        return;
+                    }
+                    Ok(RequestInterruptOutcome::ForwardedUnrecallable) => {
+                        // Already handed off to the native Agent while another turn is active.
+                        // Do NOT interrupt the active user turn, do NOT claim "已自动停止", and
+                        // do NOT release the active run slot while the Agent may still run it.
+                        unrecallable_after_timeout = true;
+                        let note = format!(
+                            "已超过超时上限（{mins} 分钟），但消息已转发给 Agent 无法撤回，执行状态待确认，将继续跟踪直至结束"
+                        );
+                        let _ = runtime::db(&database, |d| {
+                            d.mark_scheduled_run_unrecallable_timeout(&run_id, &note)
+                        });
+                    }
+                    Ok(RequestInterruptOutcome::NotActive) => {
+                        if let Ok(RequestTurnState::Settled { status, error }) =
+                            runtime::db(&database, |d| {
+                                d.request_turn_status(&session_id, &request_id)
+                            })
+                        {
+                            settle_observed_run(
+                                &database,
+                                &runs,
+                                &state_hub,
+                                &run_id,
+                                &session_id,
+                                &request_id,
+                                status,
+                                error,
+                                false,
+                                mins,
+                                auto_release_runtime,
+                            )
+                            .await;
+                            return;
+                        }
+                        if runtime::has_live_actor(&runs, &session_id) {
+                            // E.g. steered into another active turn (`InputsConsumed` already
+                            // cleared `forwarded`, while the session turn is still running).
+                            unrecallable_after_timeout = true;
+                            let note = format!(
+                                "已超过超时上限（{mins} 分钟），但消息已由 Agent 接收无法在不中断当前任务的情况下撤回，执行状态待确认，将继续跟踪直至结束"
+                            );
+                            let _ = runtime::db(&database, |d| {
+                                d.mark_scheduled_run_unrecallable_timeout(&run_id, &note)
+                            });
+                        } else {
+                            let _ = runtime::db(&database, |d| {
+                                d.settle_scheduled_run(
+                                    &run_id,
+                                    ScheduledRunStatus::Unknown,
+                                    None,
+                                    Some(format!(
+                                        "执行超过超时上限（{mins} 分钟），未检测到活跃执行，执行状态待确认"
+                                    )),
+                                )
+                            });
+                            return;
+                        }
+                    }
+                    Err(error) => {
+                        if let Ok(RequestTurnState::Settled { status, error }) =
+                            runtime::db(&database, |d| {
+                                d.request_turn_status(&session_id, &request_id)
+                            })
+                        {
+                            settle_observed_run(
+                                &database,
+                                &runs,
+                                &state_hub,
+                                &run_id,
+                                &session_id,
+                                &request_id,
+                                status,
+                                error,
+                                false,
+                                mins,
+                                auto_release_runtime,
+                            )
+                            .await;
+                            return;
+                        }
+                        let _ = runtime::db(&database, |d| {
+                            d.settle_scheduled_run(
+                                &run_id,
+                                ScheduledRunStatus::Unknown,
+                                None,
+                                Some(format!(
+                                    "执行超过超时上限（{mins} 分钟），尝试停止失败（{error}），执行状态待确认"
+                                )),
+                            )
+                        });
+                        return;
+                    }
+                }
+            } else {
+                // Past timeout and tracking an unrecallable forwarded/steered request.
+                // If the native Agent rejects it back to `pending`, we can now cancel cleanly.
+                let cancelled_after_reject = runtime::db(&database, |d| {
+                    d.cancel_pending_queued_request(&session_id, &request_id)
+                })
+                .unwrap_or(false);
+                if cancelled_after_reject {
+                    let _ = runtime::db(&database, |d| {
+                        d.settle_scheduled_run(
+                            &run_id,
+                            ScheduledRunStatus::TimedOut,
+                            None,
+                            Some(format!(
+                                "执行超过超时上限（{mins} 分钟），消息退回队列后已自动取消"
+                            )),
+                        )
+                    });
+                    if auto_release_runtime {
+                        release_idle_scheduled_session(
+                            &database,
+                            &runs,
+                            &state_hub,
+                            &session_id,
+                            &request_id,
+                        )
+                        .await;
+                    }
+                    return;
+                }
+                if !runtime::has_live_actor(&runs, &session_id) {
+                    if let Ok(RequestTurnState::Settled { status, error }) =
+                        runtime::db(&database, |d| {
+                            d.request_turn_status(&session_id, &request_id)
+                        })
+                    {
+                        settle_observed_run(
+                            &database,
+                            &runs,
+                            &state_hub,
+                            &run_id,
+                            &session_id,
+                            &request_id,
+                            status,
+                            error,
+                            true,
+                            mins,
+                            auto_release_runtime,
+                        )
+                        .await;
+                        return;
+                    }
+                    let _ = runtime::db(&database, |d| {
+                        d.settle_scheduled_run(
+                            &run_id,
+                            ScheduledRunStatus::Unknown,
+                            None,
+                            Some(format!(
+                                "执行超过超时上限（{mins} 分钟），Agent 进程已退出，执行状态待确认"
+                            )),
+                        )
+                    });
+                    return;
+                }
             }
-            return;
         }
 
-        let wait_step = (deadline - now_inst).min(Duration::from_millis(500));
+        let wait_step = if unrecallable_after_timeout {
+            Duration::from_millis(500)
+        } else {
+            deadline
+                .saturating_duration_since(now_inst)
+                .min(Duration::from_millis(500))
+        };
         tokio::select! {
-            _ = service.state_hub.notify.notified() => {},
+            _ = state_hub.notify.notified() => {},
             _ = tokio::time::sleep(wait_step) => {},
         }
     }
@@ -623,4 +891,308 @@ fn format_run_session_title(task_name: &str, epoch_secs: f64, tz_raw: &str) -> S
     };
     let clean: String = task_name.trim().chars().take(36).collect();
     format!("{clean} · {stamp}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        providers::LaunchConfig,
+        runtime::{Control, QueueAction, SendTurn, close, db, submit},
+        store::Store,
+    };
+    use continue_protocol::{
+        ScheduleMisfirePolicy, ScheduleNotifyPolicy, ScheduleSpec, ScheduledRunTrigger,
+        ScheduledTaskInput, Status,
+    };
+    use tokio::sync::oneshot;
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn forwarded_timeout_keeps_run_active_and_tracks_native_agent_completion() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let cli_path =
+            std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/claude.py");
+
+        let store = Store::open(&dir.path().join("state.sqlite3")).unwrap();
+        let state_hub = store.state_hub();
+        let project = store.add_project(root.path()).unwrap();
+        let mut session = store
+            .create_session(project.id.clone(), "claude".into())
+            .unwrap();
+        session.custom_title = true;
+        store.save(&session).unwrap();
+
+        let task = store
+            .create_scheduled_task(
+                dir.path(),
+                ScheduledTaskInput {
+                    name: "Forwarded timeout tracking".into(),
+                    prompt: "native-message-scheduled".into(),
+                    spec: ScheduleSpec::Interval { every_secs: 300 },
+                    timezone: "UTC".into(),
+                    project_id: Some(project.id.clone()),
+                    agent: "claude".into(),
+                    model: None,
+                    effort: None,
+                    permission_mode: None,
+                    provider_selection: None,
+                    provider_name: None,
+                    session_mode: ScheduleSessionMode::DedicatedSession,
+                    target_session_id: Some(session.id.clone()),
+                    overlap_policy: ScheduleOverlapPolicy::Skip,
+                    misfire_policy: ScheduleMisfirePolicy::Skip,
+                    timeout_secs: Some(60),
+                    max_runs: None,
+                    expires_at: None,
+                    max_consecutive_failures: Some(3),
+                    notify_policy: ScheduleNotifyPolicy::default(),
+                    enabled: Some(true),
+                },
+                None,
+            )
+            .unwrap();
+
+        let run_id = "run-forwarded-timeout".to_owned();
+        let request_id = format!("sched:{}:{run_id}", task.id);
+        let reserved = store
+            .reserve_scheduled_run_slot(
+                &task,
+                ScheduledRunTrigger::Manual,
+                cron::now_secs(),
+                &run_id,
+                &request_id,
+            )
+            .unwrap();
+        assert!(matches!(reserved, RunSlotReservation::Reserved(_)));
+        store
+            .attach_scheduled_run_session(&run_id, &session.id)
+            .unwrap();
+
+        let database = Arc::new(Mutex::new(store));
+        let runs: Runs = Arc::default();
+
+        let mut env_map = std::collections::BTreeMap::new();
+        env_map.insert(
+            "CLAUDE_CONFIG_DIR".to_owned(),
+            dir.path()
+                .join("claude-config")
+                .to_string_lossy()
+                .into_owned(),
+        );
+        let launch_cfg = LaunchConfig {
+            environment: continue_protocol::AgentEnvironment(env_map),
+            traex_model: None,
+            provider: None,
+            model: None,
+            effort: None,
+            permission_mode: None,
+            settings_dir: dir.path().into(),
+        };
+
+        // 1. Start active user turn blocked on `native-release`.
+        submit(
+            database.clone(),
+            runs.clone(),
+            cli_path.to_string_lossy().into_owned(),
+            session.clone(),
+            root.path().to_string_lossy().into_owned(),
+            SendTurn {
+                request_id: "user-active".into(),
+                text: "native-queue-head".into(),
+                model: None,
+                fingerprint: None,
+                config: launch_cfg.clone(),
+            },
+            true,
+        )
+        .await
+        .unwrap();
+
+        let wait_head = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let (cur, (evs, _)) = db(&database, |s| {
+                Ok((s.session(&session.id)?, s.events(&session.id, 0.0)?))
+            })
+            .unwrap();
+            let waiting = evs.iter().any(|e| {
+                matches!(&e.event, EventKind::Text { text } if text.contains("NATIVE_HEAD_WAITING"))
+            });
+            if cur.status == Status::Running && cur.native_id.is_some() && waiting {
+                break;
+            }
+            assert!(tokio::time::Instant::now() < wait_head);
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+
+        // 2. Enqueue scheduled message and forward it without interrupting the user turn.
+        submit(
+            database.clone(),
+            runs.clone(),
+            cli_path.to_string_lossy().into_owned(),
+            session.clone(),
+            root.path().to_string_lossy().into_owned(),
+            SendTurn {
+                request_id: request_id.clone(),
+                text: "native-message-scheduled".into(),
+                model: None,
+                fingerprint: None,
+                config: launch_cfg.clone(),
+            },
+            true,
+        )
+        .await
+        .unwrap();
+
+        let queued_rev = db(&database, |s| s.queued(&session.id))
+            .unwrap()
+            .into_iter()
+            .find(|(e, _)| e.request_id == request_id)
+            .expect("queued scheduled message")
+            .0
+            .revision;
+        let control = runs
+            .lock()
+            .unwrap()
+            .get(&session.id)
+            .unwrap()
+            .control
+            .clone();
+        let (reply, rx) = oneshot::channel();
+        control
+            .send(Control::Queue {
+                action: QueueAction::Dispatch {
+                    interrupt: false,
+                    request_id: request_id.clone(),
+                    revision: queued_rev,
+                    config: Box::new(launch_cfg),
+                },
+                reply,
+            })
+            .await
+            .unwrap();
+        rx.await.unwrap().unwrap();
+
+        // 3. Start `monitor_scheduled_run` with a short timeout (250ms).
+        let monitor_handle = tokio::spawn(monitor_scheduled_run(
+            database.clone(),
+            runs.clone(),
+            Arc::clone(&state_hub),
+            run_id.clone(),
+            session.id.clone(),
+            request_id.clone(),
+            Duration::from_millis(250),
+            false,
+        ));
+
+        // 4. Wait until timeout fires and the unrecallable warning is persisted.
+        let warn_deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        loop {
+            let (runs_list, _) =
+                db(&database, |s| s.list_scheduled_runs(&task.id, 10, None)).unwrap();
+            let current_run = runs_list.iter().find(|r| r.id == run_id).unwrap();
+            if current_run
+                .error_message
+                .as_deref()
+                .is_some_and(|m| m.contains("无法撤回"))
+            {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < warn_deadline,
+                "timed out waiting for unrecallable timeout note, got: {current_run:?}"
+            );
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+
+        // Verify post-timeout invariants BEFORE `native-release`:
+        // - Active user turn is untouched (`Running`, queue NOT paused).
+        // - Scheduled run is NOT marked `TimedOut`, NOT marked "已自动停止", and `finished_at` is still None.
+        // - Concurrency slot remains held (`active_runs == 1`, overlap=Skip rejects a duplicate run).
+        let (sess_mid, q_state_mid, task_mid, run_mid) = db(&database, |s| {
+            let (runs_list, _) = s.list_scheduled_runs(&task.id, 10, None)?;
+            let run = runs_list
+                .into_iter()
+                .find(|r| r.id == run_id)
+                .expect("scheduled run");
+            Ok((
+                s.session(&session.id)?,
+                s.queue_state(&session.id)?,
+                s.get_scheduled_task(&task.id)?,
+                run,
+            ))
+        })
+        .unwrap();
+        assert_eq!(sess_mid.status, Status::Running);
+        assert!(!q_state_mid.0, "queue must remain unpaused");
+        assert_eq!(run_mid.status, ScheduledRunStatus::Running);
+        assert!(run_mid.finished_at.is_none());
+        assert_eq!(task_mid.active_runs, 1);
+        let msg = run_mid.error_message.as_deref().unwrap_or("");
+        assert!(
+            !msg.contains("已自动停止"),
+            "must never claim 已自动停止 while forwarded message can still run: {msg}"
+        );
+        assert!(msg.contains("待确认"), "expected 待确认 in note: {msg}");
+
+        let dup_attempt = db(&database, |s| {
+            s.reserve_scheduled_run_slot(
+                &task_mid,
+                ScheduledRunTrigger::Manual,
+                cron::now_secs(),
+                "run-duplicate-should-skip",
+                "sched:dup",
+            )
+        })
+        .unwrap();
+        assert!(
+            matches!(dup_attempt, RunSlotReservation::Skipped(_)),
+            "overlap_policy=skip must block concurrent rerun while unrecallable run is active"
+        );
+
+        // 5. Release the user turn -> native Agent finishes user turn AND processes the
+        //    already-forwarded scheduled message -> monitor settles the run accurately.
+        std::fs::write(root.path().join("native-release"), "go").unwrap();
+        tokio::time::timeout(Duration::from_secs(5), monitor_handle)
+            .await
+            .expect("monitor must settle once native Agent consumes forwarded message")
+            .unwrap();
+
+        let (task_after, run_after, (evs, _)) = db(&database, |s| {
+            let (runs_list, _) = s.list_scheduled_runs(&task.id, 10, None)?;
+            let run = runs_list
+                .into_iter()
+                .find(|r| r.id == run_id)
+                .expect("scheduled run");
+            Ok((
+                s.get_scheduled_task(&task.id)?,
+                run,
+                s.events(&session.id, 0.0)?,
+            ))
+        })
+        .unwrap();
+        let combined: String = evs
+            .iter()
+            .filter_map(|e| match &e.event {
+                EventKind::Text { text } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert!(combined.contains("NATIVE_HEAD_COMPLETE"));
+        assert!(combined.contains("NATIVE_PROCESSED:native-message-scheduled"));
+        assert_eq!(run_after.status, ScheduledRunStatus::Completed);
+        assert!(run_after.finished_at.is_some());
+        assert_eq!(task_after.active_runs, 0);
+        assert!(
+            run_after
+                .error_message
+                .as_deref()
+                .is_some_and(|m| m.contains("无法撤回") && m.contains("已完成")),
+            "expected honest post-timeout completion note, got: {:?}",
+            run_after.error_message
+        );
+
+        let _ = close(&database, &runs, &session.id, false).await;
+    }
 }

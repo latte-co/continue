@@ -4828,6 +4828,7 @@ async fn dispatch_admitted(
                 .send(Control::Interrupt {
                     reply,
                     expected_request_id: None,
+                    outcome: None,
                 })
                 .await?;
             tokio::time::timeout(timeouts::current().server_control, receive)

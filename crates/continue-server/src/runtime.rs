@@ -239,6 +239,20 @@ pub enum QueueAction {
         configs: HashMap<String, LaunchConfig>,
     },
 }
+/// Outcome reported by [`interrupt_if_request`] so callers can distinguish
+/// confirmed cancellation from already-settled or unrecallable forwarded requests.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RequestInterruptOutcome {
+    /// The runtime actor owned the target request (as the active turn or a pending
+    /// immediate handoff) and stopped/cancelled it.
+    Interrupted,
+    /// The target request was already forwarded to the native agent while another turn
+    /// owns the process, so it was NOT interrupted and may still execute.
+    ForwardedUnrecallable,
+    /// The runtime actor does not own the target request (already settled or no live actor).
+    NotActive,
+}
+
 pub enum Control {
     TitleContext {
         reply: oneshot::Sender<Option<LaunchConfig>>,
@@ -275,6 +289,7 @@ pub enum Control {
     Interrupt {
         reply: oneshot::Sender<Result<(), String>>,
         expected_request_id: Option<String>,
+        outcome: Option<oneshot::Sender<RequestInterruptOutcome>>,
     },
     Send {
         turn: SendTurn,
@@ -1070,27 +1085,52 @@ pub async fn archive(
     db(database, |s| s.archive_session(id, archived))
 }
 
+/// True if `id` currently has a live runtime actor registered in `runs`.
+pub fn has_live_actor(runs: &Runs, id: &str) -> bool {
+    runs.lock()
+        .ok()
+        .and_then(|map| map.get(id).map(|run| !run.control.is_closed()))
+        .unwrap_or(false)
+}
+
 /// Atomically interrupt a running turn ONLY if the runtime actor is still executing `request_id`.
 /// Never interrupts or pauses the queue for a subsequent user turn.
-pub async fn interrupt_if_request(runs: &Runs, id: &str, request_id: &str) -> Result<()> {
+///
+/// Returns [`RequestInterruptOutcome`] so callers can distinguish confirmed interruption
+/// from already-finished turns and unrecallable native-forwarded inputs.
+pub async fn interrupt_if_request(
+    runs: &Runs,
+    id: &str,
+    request_id: &str,
+) -> Result<RequestInterruptOutcome> {
     let control = runs
         .lock()
         .map_err(|_| anyhow::anyhow!("执行状态锁异常"))?
         .get(id)
+        .filter(|run| !run.control.is_closed())
         .map(|run| run.control.clone());
     let Some(control) = control else {
-        return Ok(());
+        return Ok(RequestInterruptOutcome::NotActive);
     };
     let (reply, receive) = oneshot::channel();
-    control
+    let (outcome_tx, outcome_rx) = oneshot::channel();
+    if control
         .send(Control::Interrupt {
             reply,
             expected_request_id: Some(request_id.to_owned()),
+            outcome: Some(outcome_tx),
         })
-        .await?;
+        .await
+        .is_err()
+    {
+        return Ok(RequestInterruptOutcome::NotActive);
+    }
     tokio::time::timeout(crate::timeouts::current().server_control, receive)
         .await??
-        .map_err(anyhow::Error::msg)
+        .map_err(anyhow::Error::msg)?;
+    Ok(outcome_rx
+        .await
+        .unwrap_or(RequestInterruptOutcome::Interrupted))
 }
 
 /// Returns whether an actor acknowledged closure.
@@ -3386,6 +3426,7 @@ async fn actor(
                 Some(Control::Interrupt {
                     reply,
                     expected_request_id,
+                    outcome,
                 }) => async {
                     if let Some(expected) = expected_request_id.as_deref() {
                         let owns_active = process.as_ref().is_some_and(|p| {
@@ -3394,7 +3435,7 @@ async fn actor(
                         if !owns_active {
                             // Never interrupt an active user turn or reset the process when
                             // `expected` is merely sitting in `forwarded` or has already settled.
-                            if immediate
+                            let reported = if immediate
                                 .as_ref()
                                 .is_some_and(|pending| pending.turn.request_id == expected)
                                 && let Some(pending) = immediate.take()
@@ -3402,10 +3443,21 @@ async fn actor(
                                 let _ = pending
                                     .reply
                                     .send(Err("发送已取消，消息保留在队列".into()));
+                                RequestInterruptOutcome::Interrupted
+                            } else if forwarded.0.contains_key(expected) {
+                                RequestInterruptOutcome::ForwardedUnrecallable
+                            } else {
+                                RequestInterruptOutcome::NotActive
+                            };
+                            if let Some(tx) = outcome {
+                                let _ = tx.send(reported);
                             }
                             let _ = reply.send(Ok(()));
                             return Ok(());
                         }
+                    }
+                    if let Some(tx) = outcome {
+                        let _ = tx.send(RequestInterruptOutcome::Interrupted);
                     }
                     snapshot_cancel.store(false, Ordering::Release);
                     let pause_result = if immediate.is_some() {
@@ -6141,7 +6193,7 @@ for raw in sys.stdin:
             settings_dir: dir.path().into(),
         };
 
-        // 1. Start slow user turn (`user-active`).
+        // 1. Start gated user turn (`user-active`) using `native-queue-head`.
         submit(
             database.clone(),
             runs.clone(),
@@ -6150,7 +6202,7 @@ for raw in sys.stdin:
             root.path().to_string_lossy().into_owned(),
             SendTurn {
                 request_id: "user-active".into(),
-                text: "sleep-echo:900:user-turn-survived".into(),
+                text: "native-queue-head".into(),
                 model: None,
                 fingerprint: None,
                 config: launch_cfg.clone(),
@@ -6160,11 +6212,17 @@ for raw in sys.stdin:
         .await
         .unwrap();
 
-        // Wait until the user turn is actively Running inside the Claude process (native_id ready).
+        // Wait until `native-queue-head` is actively running inside `claude.py`.
         let running_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
         loop {
-            let cur = db(&database, |s| s.session(&session.id)).unwrap();
-            if cur.status == Status::Running && cur.native_id.is_some() {
+            let (cur, (evs, _)) = db(&database, |s| {
+                Ok((s.session(&session.id)?, s.events(&session.id, 0.0)?))
+            })
+            .unwrap();
+            let waiting = evs.iter().any(|e| {
+                matches!(&e.event, EventKind::Text { text } if text.contains("NATIVE_HEAD_WAITING"))
+            });
+            if cur.status == Status::Running && cur.native_id.is_some() && waiting {
                 break;
             }
             assert!(tokio::time::Instant::now() < running_deadline);
@@ -6180,7 +6238,7 @@ for raw in sys.stdin:
             root.path().to_string_lossy().into_owned(),
             SendTurn {
                 request_id: "sched-forwarded".into(),
-                text: "echo-reply:scheduled-forwarded-ok".into(),
+                text: "native-message-scheduled".into(),
                 model: None,
                 fingerprint: None,
                 config: launch_cfg.clone(),
@@ -6233,9 +6291,11 @@ for raw in sys.stdin:
         assert_eq!(status_in_queue, "forwarded");
 
         // 4. Simulate scheduled task timeout calling `interrupt_if_request` for `sched-forwarded`.
-        interrupt_if_request(&runs, &session.id, "sched-forwarded")
+        // Runtime must explicitly report `ForwardedUnrecallable` without interrupting the user turn.
+        let outcome = interrupt_if_request(&runs, &session.id, "sched-forwarded")
             .await
             .unwrap();
+        assert_eq!(outcome, RequestInterruptOutcome::ForwardedUnrecallable);
 
         // 5. Verify user turn is STILL Running and queue is NOT paused!
         let after_timeout = db(&database, |s| {
@@ -6252,17 +6312,35 @@ for raw in sys.stdin:
             "forwarded scheduled request timeout must NOT pause message queue"
         );
 
-        // 6. Wait for user turn to finish cleanly as Completed (NOT Stopped)!
+        // 6. Release the user turn and verify BOTH the user turn and the native-forwarded
+        // scheduled message are processed by the native Agent, and `request_turn_status`
+        // only settles AFTER `InputsConsumed` marks `message_queue.status = 'dispatched'`.
+        std::fs::write(root.path().join("native-release"), "go").unwrap();
         let done_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
         loop {
-            let cur = db(&database, |s| s.session(&session.id)).unwrap();
-            if cur.status == Status::Completed {
+            let (cur, q_status, (evs, _)) = db(&database, |s| {
+                let q: String = s.db.query_row(
+                    "SELECT status FROM message_queue WHERE session_id=?1 AND request_id=?2",
+                    rusqlite::params![&session.id, "sched-forwarded"],
+                    |r| r.get(0),
+                )?;
+                Ok((s.session(&session.id)?, q, s.events(&session.id, 0.0)?))
+            })
+            .unwrap();
+            assert_ne!(cur.status, Status::Stopped, "user turn must not be stopped");
+            let saw_forwarded_output = evs.iter().any(|e| {
+                matches!(
+                    &e.event,
+                    EventKind::Text { text } if text.contains("NATIVE_PROCESSED:native-message-scheduled")
+                )
+            });
+            if cur.status == Status::Completed && q_status == "dispatched" && saw_forwarded_output {
                 break;
             }
-            assert_ne!(cur.status, Status::Stopped, "user turn must not be stopped");
             assert!(tokio::time::Instant::now() < done_deadline);
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
+
         let (evs, _) = db(&database, |s| s.events(&session.id, 0.0)).unwrap();
         let combined: String = evs
             .iter()
@@ -6272,8 +6350,127 @@ for raw in sys.stdin:
             })
             .collect();
         assert!(
-            combined.contains("user-turn-survived"),
+            combined.contains("NATIVE_HEAD_COMPLETE"),
             "expected active user turn output intact, got: {combined}"
+        );
+        assert!(
+            combined.contains("NATIVE_PROCESSED:native-message-scheduled"),
+            "expected native-forwarded scheduled message output, got: {combined}"
+        );
+        let turn_state = db(&database, |s| {
+            s.request_turn_status(&session.id, "sched-forwarded")
+        })
+        .unwrap();
+        assert!(
+            matches!(
+                turn_state,
+                crate::schedule_store::RequestTurnState::Settled {
+                    status: continue_protocol::ScheduledRunStatus::Completed,
+                    ..
+                }
+            ),
+            "expected settled Completed turn state, got: {turn_state:?}"
+        );
+        assert_eq!(
+            interrupt_if_request(&runs, &session.id, "sched-forwarded")
+                .await
+                .unwrap(),
+            RequestInterruptOutcome::NotActive
+        );
+
+        let _ = close(&database, &runs, &session.id, false).await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn interrupt_if_request_reports_interrupted_for_active_turn_owner() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let cli_path =
+            std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/claude.py");
+
+        let store = Store::open(&dir.path().join("state.sqlite3")).unwrap();
+        let project = store.add_project(root.path()).unwrap();
+        let mut session = store.create_session(project.id, "claude".into()).unwrap();
+        session.custom_title = true;
+        store.save(&session).unwrap();
+        let database = Arc::new(Mutex::new(store));
+        let runs: Runs = Arc::default();
+
+        let mut env_map = std::collections::BTreeMap::new();
+        env_map.insert(
+            "CLAUDE_CONFIG_DIR".to_owned(),
+            dir.path()
+                .join("claude-config")
+                .to_string_lossy()
+                .into_owned(),
+        );
+        let launch_cfg = LaunchConfig {
+            environment: continue_protocol::AgentEnvironment(env_map),
+            traex_model: None,
+            provider: None,
+            model: None,
+            effort: None,
+            permission_mode: None,
+            settings_dir: dir.path().into(),
+        };
+
+        submit(
+            database.clone(),
+            runs.clone(),
+            cli_path.to_string_lossy().into_owned(),
+            session.clone(),
+            root.path().to_string_lossy().into_owned(),
+            SendTurn {
+                request_id: "sched-owner".into(),
+                text: "native-queue-head".into(),
+                model: None,
+                fingerprint: None,
+                config: launch_cfg,
+            },
+            true,
+        )
+        .await
+        .unwrap();
+
+        let running_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let (cur, (evs, _)) = db(&database, |s| {
+                Ok((s.session(&session.id)?, s.events(&session.id, 0.0)?))
+            })
+            .unwrap();
+            let waiting = evs.iter().any(|e| {
+                matches!(&e.event, EventKind::Text { text } if text.contains("NATIVE_HEAD_WAITING"))
+            });
+            if cur.status == Status::Running && cur.native_id.is_some() && waiting {
+                break;
+            }
+            assert!(tokio::time::Instant::now() < running_deadline);
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+
+        // Calling with a different request_id must be a no-op (`NotActive`).
+        assert_eq!(
+            interrupt_if_request(&runs, &session.id, "unrelated-request")
+                .await
+                .unwrap(),
+            RequestInterruptOutcome::NotActive
+        );
+        assert_eq!(
+            db(&database, |s| s.session(&session.id)).unwrap().status,
+            Status::Running
+        );
+
+        // Calling with the actual active request_id must interrupt it (`Interrupted`).
+        assert_eq!(
+            interrupt_if_request(&runs, &session.id, "sched-owner")
+                .await
+                .unwrap(),
+            RequestInterruptOutcome::Interrupted
+        );
+        assert_eq!(
+            db(&database, |s| s.session(&session.id)).unwrap().status,
+            Status::Stopped
         );
 
         let _ = close(&database, &runs, &session.id, false).await;
