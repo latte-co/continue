@@ -77,7 +77,9 @@ async fn cross_host_peer_bridge_cli_redaction_and_offline_snapshot_fallback() {
             &mut devbox_ctl,
             Request::Hello {
                 version: VERSION,
-                timeout_profile: None
+                timeout_profile: None,
+                timezone: None,
+                schedule_events: None,
             }
         )
         .await,
@@ -165,7 +167,7 @@ async fn cross_host_peer_bridge_cli_redaction_and_offline_snapshot_fallback() {
             match ask(
                 &mut local_ctl,
                 Request::CreateSession {
-                    project_id: pid,
+                    project_id: Some(pid),
                     agent: "claude".into(),
                     provider_selection: None,
                     provider_name: None,
@@ -703,7 +705,7 @@ async fn cross_host_peer_bridge_cli_redaction_and_offline_snapshot_fallback() {
     let offline_sess = match ask(
         &mut local_ctl,
         Request::CreateSession {
-            project_id: visible_proj_id,
+            project_id: Some(visible_proj_id),
             agent: "claude".into(),
             provider_selection: None,
             provider_name: None,

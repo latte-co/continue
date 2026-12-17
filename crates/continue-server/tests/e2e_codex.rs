@@ -43,7 +43,7 @@ async fn app_server_commands_and_skills_discover_and_execute_natively_for_codex_
             &mut client,
             Request::AgentCommands {
                 agent: agent.into(),
-                project_id: project_id.clone(),
+                project_id: Some(project_id.clone()),
                 provider: Some(continue_protocol::TurnProvider::Cli),
                 provider_selection: None,
             },
@@ -97,7 +97,7 @@ async fn app_server_commands_and_skills_discover_and_execute_natively_for_codex_
         let Response::Session { session } = ask(
             &mut client,
             Request::CreateSession {
-                project_id: project_id.clone(),
+                project_id: Some(project_id.clone()),
                 agent: agent.into(),
                 provider_selection: None,
                 provider_name: None,

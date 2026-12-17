@@ -46,7 +46,12 @@ pub fn lane(request: &Request) -> Lane {
         | Request::ClearMessageQueue { .. }
         | Request::Approve { .. }
         | Request::AnswerQuestion { .. }
-        | Request::Cancel { .. } => Lane::Control,
+        | Request::Cancel { .. }
+        | Request::CreateScheduledTask { .. }
+        | Request::UpdateScheduledTask { .. }
+        | Request::SetScheduledTaskEnabled { .. }
+        | Request::DeleteScheduledTask { .. }
+        | Request::RunScheduledTaskNow { .. } => Lane::Control,
         Request::Skills { .. }
         | Request::SkillDetail { .. }
         | Request::SetSkillState { .. }
@@ -402,6 +407,7 @@ mod tests {
                 server_id: "srv-1".into(),
                 after_state_seq: 0,
                 after_runtime_seq: None,
+                subscribe_schedules: None,
             }),
             Lane::Sync
         );

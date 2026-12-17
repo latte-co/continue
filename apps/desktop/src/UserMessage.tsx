@@ -7,7 +7,8 @@ import {
 } from "./MessageContent";
 import { MessageTimestamp } from "./MessageTimestamp";
 import { memo, useMemo } from "react";
-import { FileText, Folder } from "lucide-react";
+import { Clock, FileText, Folder } from "lucide-react";
+import type { ScheduledTriggerMeta } from "./transcript";
 import { AttachmentImage } from "./AttachmentImage";
 import { referenceKind } from "./referenceMessage";
 import {
@@ -31,6 +32,9 @@ export const UserMessage = memo(function UserMessage({
   connected = false,
   active = true,
   quoteSource,
+  scheduledTrigger,
+  onInspectSchedule,
+  onScheduleMessage,
 }: {
   text: string;
   at: number;
@@ -41,6 +45,9 @@ export const UserMessage = memo(function UserMessage({
   connected?: boolean;
   active?: boolean;
   quoteSource?: ForwardedQuoteSource;
+  scheduledTrigger?: ScheduledTriggerMeta;
+  onInspectSchedule?: (taskId: string) => void;
+  onScheduleMessage?: (text: string) => void;
 }) {
   const content = useMemo(() => {
     const parsed = userMessageContent(text);
@@ -75,6 +82,25 @@ export const UserMessage = memo(function UserMessage({
   return (
     <ImageGalleryBoundary>
       <div className="user-message-group">
+        {scheduledTrigger && (
+          <button
+            type="button"
+            className="user-scheduled-trigger-badge"
+            title={`查看定时任务「${scheduledTrigger.task_name}」`}
+            onClick={() => onInspectSchedule?.(scheduledTrigger.task_id)}
+          >
+            <Clock size={12} />
+            <span>
+              {scheduledTrigger.trigger === "manual"
+                ? "手动触发"
+                : scheduledTrigger.trigger === "misfire_catchup"
+                  ? "补跑触发"
+                  : "定时触发"}
+              {" · "}
+              {scheduledTrigger.task_name}
+            </span>
+          </button>
+        )}
         {(content.quotes.length > 0 ||
           content.annotations.length > 0 ||
           content.canvasTask) && (
@@ -177,6 +203,17 @@ export const UserMessage = memo(function UserMessage({
         <div className="user-message-meta">
           <MessageTimestamp at={at} label="发送时间" />
           <CopyButton text={text} label="复制消息" iconOnly />
+          {onScheduleMessage && content.text.trim() && (
+            <button
+              type="button"
+              className="copy-button icon-only"
+              aria-label="设为定时任务"
+              title="设为定时任务…"
+              onClick={() => onScheduleMessage(content.text.trim())}
+            >
+              <Clock size={13} />
+            </button>
+          )}
         </div>
       </div>
     </ImageGalleryBoundary>

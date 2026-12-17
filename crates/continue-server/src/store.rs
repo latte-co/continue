@@ -3,7 +3,7 @@ use anyhow::{Context, Result, bail};
 use continue_protocol::{
     BackgroundTask, BackgroundTaskUpdate, ContentEncoding, Effort, Event, EventKind, Project,
     ProviderSelection, RecentCursor, RecentSession, Session, Status, Subagent, SubagentStatus,
-    SubagentUpdate,
+    SubagentUpdate, WorkspaceKind,
 };
 use rusqlite::{Connection, OptionalExtension, params};
 use std::{
@@ -266,16 +266,58 @@ struct RuntimeDirtyLog {
 pub struct StateHub {
     latest_db_seq: std::sync::atomic::AtomicU64,
     runtime_seq: std::sync::atomic::AtomicU64,
+    schedules_seq: std::sync::atomic::AtomicU64,
     runtime_dirty: std::sync::Mutex<RuntimeDirtyLog>,
+    focused_sessions: std::sync::Mutex<std::collections::HashMap<String, usize>>,
     pub notify: tokio::sync::Notify,
 }
 
 impl StateHub {
+    pub fn acquire_focus(&self, session_id: &str) {
+        let mut guard = match self.focused_sessions.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        *guard.entry(session_id.to_owned()).or_insert(0) += 1;
+    }
+
+    pub fn release_focus(&self, session_id: &str) {
+        let mut guard = match self.focused_sessions.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        if let Some(count) = guard.get_mut(session_id) {
+            if *count <= 1 {
+                guard.remove(session_id);
+            } else {
+                *count -= 1;
+            }
+        }
+    }
+
+    pub fn is_session_focused(&self, session_id: &str) -> bool {
+        let guard = match self.focused_sessions.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        guard.get(session_id).copied().unwrap_or(0) > 0
+    }
     pub fn current_watermarks(&self) -> (u64, u64) {
         (
             self.latest_db_seq.load(std::sync::atomic::Ordering::SeqCst),
             self.runtime_seq.load(std::sync::atomic::Ordering::Acquire),
         )
+    }
+
+    pub fn schedules_seq(&self) -> u64 {
+        self.schedules_seq
+            .load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    pub fn bump_schedules(&self) {
+        self.schedules_seq
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        self.notify.notify_waiters();
     }
 
     pub fn update_db_seq(&self, seq: u64) {
@@ -513,6 +555,59 @@ impl Store {
         CREATE INDEX IF NOT EXISTS peer_session_notices_created ON peer_session_notices(created_at ASC);
         CREATE TABLE IF NOT EXISTS peer_session_watchers(id TEXT PRIMARY KEY, target_session_id TEXT NOT NULL, subscriber_host_id TEXT NOT NULL, subscriber_host_name TEXT NOT NULL, subscriber_session_id TEXT NOT NULL, subscriber_title TEXT NOT NULL, mode TEXT NOT NULL, note TEXT, hop INTEGER NOT NULL, baseline_turns INTEGER NOT NULL, target_user_seq INTEGER, after_event_seq INTEGER, retries INTEGER NOT NULL DEFAULT 0, next_retry_at REAL NOT NULL DEFAULT 0, settled_at REAL, settled_summary TEXT, settled_title TEXT, created_at REAL NOT NULL, UNIQUE(target_session_id, subscriber_host_id, subscriber_session_id));
         CREATE INDEX IF NOT EXISTS peer_session_watchers_scan ON peer_session_watchers(created_at ASC, id ASC);
+        CREATE TABLE IF NOT EXISTS scheduled_tasks(
+            id TEXT PRIMARY KEY,
+            project_id TEXT,
+            managed_project_id TEXT REFERENCES projects(id),
+            name TEXT NOT NULL,
+            prompt TEXT NOT NULL,
+            spec_json TEXT NOT NULL,
+            timezone TEXT NOT NULL,
+            agent TEXT NOT NULL,
+            model TEXT,
+            effort TEXT,
+            permission_mode TEXT,
+            provider_selection_json TEXT,
+            provider_name TEXT,
+            session_mode TEXT NOT NULL,
+            target_session_id TEXT,
+            overlap_policy TEXT NOT NULL DEFAULT 'skip',
+            misfire_policy_json TEXT NOT NULL,
+            timeout_secs INTEGER NOT NULL DEFAULT 1800,
+            max_runs INTEGER,
+            expires_at REAL,
+            max_consecutive_failures INTEGER NOT NULL DEFAULT 5,
+            notify_policy TEXT NOT NULL DEFAULT 'errors_and_waiting',
+            status TEXT NOT NULL DEFAULT 'enabled',
+            pause_reason TEXT,
+            next_run_at REAL,
+            last_run_at REAL,
+            last_run_status TEXT,
+            last_run_summary TEXT,
+            last_run_duration_ms REAL,
+            run_count INTEGER NOT NULL DEFAULT 0,
+            consecutive_failures INTEGER NOT NULL DEFAULT 0,
+            created_by_session_id TEXT,
+            created_at REAL NOT NULL,
+            updated_at REAL NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS scheduled_tasks_due ON scheduled_tasks(status, next_run_at);
+        CREATE INDEX IF NOT EXISTS scheduled_tasks_project ON scheduled_tasks(project_id, updated_at DESC);
+        CREATE TABLE IF NOT EXISTS scheduled_runs(
+            id TEXT PRIMARY KEY,
+            task_id TEXT NOT NULL REFERENCES scheduled_tasks(id) ON DELETE CASCADE,
+            trigger_kind TEXT NOT NULL,
+            scheduled_for REAL NOT NULL,
+            started_at REAL NOT NULL,
+            finished_at REAL,
+            status TEXT NOT NULL,
+            session_id TEXT,
+            request_id TEXT,
+            summary TEXT,
+            error_message TEXT
+        );
+        CREATE INDEX IF NOT EXISTS scheduled_runs_task ON scheduled_runs(task_id, started_at DESC);
+        CREATE UNIQUE INDEX IF NOT EXISTS scheduled_runs_request ON scheduled_runs(request_id) WHERE request_id IS NOT NULL;
         CREATE TABLE IF NOT EXISTS requests(id TEXT PRIMARY KEY,session_id TEXT NOT NULL,text TEXT NOT NULL);")?;
         let migration =
             rusqlite::Transaction::new_unchecked(&db, rusqlite::TransactionBehavior::Immediate)?;
@@ -530,6 +625,16 @@ impl Store {
              DROP TRIGGER IF EXISTS trg_side_launch_writes_change;
              DROP TRIGGER IF EXISTS trg_side_launch_writes_update;",
         )?;
+        if !migration.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('projects') WHERE name='kind')",
+            [],
+            |row| row.get::<_, bool>(0),
+        )? {
+            migration.execute(
+                "ALTER TABLE projects ADD COLUMN kind TEXT NOT NULL DEFAULT 'user'",
+                [],
+            )?;
+        }
         if !migration.query_row(
             "SELECT EXISTS(SELECT 1 FROM pragma_table_info('native_session_contexts') WHERE name='environment_proof')",
             [],
@@ -1085,6 +1190,23 @@ impl Store {
                 },
             )?;
         }
+        // Preserve unknown state for any scheduled runs interrupted by daemon restart; never infer success.
+        let now_ts = crate::cron::now_secs();
+        store.db.execute(
+            "UPDATE scheduled_runs
+             SET status='unknown',
+                 finished_at=COALESCE(finished_at, ?1),
+                 error_message=COALESCE(error_message, 'Server 已重启，先前执行结果未知；请核对后继续。')
+             WHERE status IN ('running', 'waiting')",
+            params![now_ts],
+        )?;
+        store.db.execute(
+            "UPDATE scheduled_tasks
+             SET last_run_status='unknown',
+                 last_run_summary=COALESCE(last_run_summary, 'Server 已重启，先前执行结果未知')
+             WHERE last_run_status IN ('running', 'waiting')",
+            [],
+        )?;
         if !defer_gc && let Err(error) = store.collect_snapshot_garbage(None) {
             tracing::warn!(
                 target: "continue_server::store",
@@ -1103,6 +1225,10 @@ impl Store {
 
     pub fn state_hub(&self) -> std::sync::Arc<StateHub> {
         std::sync::Arc::clone(&self.state_hub)
+    }
+
+    pub(crate) fn bump_schedules_hub(&self) {
+        self.state_hub.bump_schedules();
     }
 
     pub fn publish_state_seq(&self) {
@@ -1488,8 +1614,18 @@ impl Store {
             .prepare("SELECT project_id FROM hidden_projects")?
             .query_map([], |r| r.get::<_, String>(0))?
             .collect::<rusqlite::Result<Vec<_>>>()?;
-        Ok(self
-            .all_projects()?
+        let rows = self
+            .db
+            .prepare("SELECT id,name,path FROM projects WHERE kind='user' ORDER BY name")?
+            .query_map([], |r| {
+                Ok(Project {
+                    id: r.get(0)?,
+                    name: r.get(1)?,
+                    path: r.get(2)?,
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows
             .into_iter()
             .filter(|p| !hidden.contains(&p.id))
             .collect())
@@ -1506,6 +1642,48 @@ impl Store {
                 })
             })?
             .collect::<rusqlite::Result<_>>()?)
+    }
+    pub fn project_kind(&self, id: &str) -> Result<WorkspaceKind> {
+        let raw: String = self
+            .db
+            .prepare_cached("SELECT kind FROM projects WHERE id=?1")?
+            .query_row([id], |r| r.get(0))
+            .context("项目不存在")?;
+        Ok(match raw.as_str() {
+            "general" => WorkspaceKind::General,
+            "schedule" => WorkspaceKind::Schedule,
+            _ => WorkspaceKind::Project,
+        })
+    }
+    pub fn ensure_managed_project(
+        &self,
+        id: &str,
+        name: &str,
+        path: &Path,
+        kind: WorkspaceKind,
+    ) -> Result<Project> {
+        let kind_str = match kind {
+            WorkspaceKind::Project => "user",
+            WorkspaceKind::General => "general",
+            WorkspaceKind::Schedule => "schedule",
+        };
+        let canonical = path.canonicalize().context("托管工作区目录不存在")?;
+        let path_str = canonical
+            .to_str()
+            .context("托管工作区路径不是 UTF-8")?
+            .to_owned();
+        if let Ok(existing) = self.project(id) {
+            return Ok(existing);
+        }
+        self.db.execute(
+            "INSERT INTO projects(id, name, path, kind) VALUES (?1, ?2, ?3, ?4)",
+            params![id, name, path_str, kind_str],
+        )?;
+        Ok(Project {
+            id: id.to_owned(),
+            name: name.to_owned(),
+            path: path_str,
+        })
     }
     pub fn project(&self, id: &str) -> Result<Project> {
         self.all_projects()?
@@ -1525,6 +1703,9 @@ impl Store {
             .transpose()?;
         let (canonical, path) = Self::canonical_project_path(path)?;
         if let Some(existing) = self.all_projects()?.into_iter().find(|p| p.path == path) {
+            if self.project_kind(&existing.id)? != WorkspaceKind::Project {
+                bail!("该目录为系统托管工作区，不能作为普通项目添加");
+            }
             self.db.execute(
                 "DELETE FROM hidden_projects WHERE project_id=?1",
                 [&existing.id],
@@ -1543,7 +1724,7 @@ impl Store {
             path,
         };
         self.db.execute(
-            "INSERT INTO projects VALUES (?1,?2,?3)",
+            "INSERT INTO projects(id, name, path, kind) VALUES (?1,?2,?3,'user')",
             params![project.id, project.name, project.path],
         )?;
         Ok(project)
@@ -1567,6 +1748,9 @@ impl Store {
         Ok((canonical, text))
     }
     pub fn rename_project(&self, id: &str, name: &str) -> Result<Project> {
+        if self.project_kind(id)? != WorkspaceKind::Project {
+            bail!("系统托管工作区不支持重命名");
+        }
         let name = Self::validate_project_name(name)?;
         let mut project = self.project(id)?;
         self.db
@@ -1580,6 +1764,9 @@ impl Store {
         name: &str,
         path: &Path,
     ) -> Result<PreparedProjectUpdate> {
+        if self.project_kind(id)? != WorkspaceKind::Project {
+            bail!("系统托管工作区不支持修改目录");
+        }
         let name = Self::validate_project_name(name)?.to_owned();
         let (_, canonical_path) = Self::canonical_project_path(path)?;
         let current = self.project(id)?;
@@ -1736,6 +1923,9 @@ impl Store {
         ))
     }
     pub fn remove_project(&self, id: &str) -> Result<()> {
+        if self.project_kind(id)? != WorkspaceKind::Project {
+            bail!("系统托管工作区不支持移除");
+        }
         self.project(id)?;
         if self
             .all_sessions()?
@@ -1748,6 +1938,15 @@ impl Store {
             "INSERT OR IGNORE INTO hidden_projects(project_id) VALUES(?1)",
             [id],
         )?;
+        let paused = self.db.execute(
+            "UPDATE scheduled_tasks
+             SET status='auto_paused', pause_reason='所属项目已移除', next_run_at=NULL, updated_at=?2
+             WHERE project_id=?1 AND status='enabled'",
+            params![id, crate::cron::now_secs()],
+        )?;
+        if paused > 0 {
+            self.state_hub.bump_schedules();
+        }
         Ok(())
     }
     pub fn has_active_sessions(&self) -> Result<bool> {
@@ -1845,10 +2044,22 @@ impl Store {
             "SELECT s.data, a.updated_at
              FROM session_activity a
              JOIN sessions s ON s.id = a.session_id
+             JOIN projects p ON p.id = s.project_id
              WHERE (?1 IS NULL OR a.updated_at < ?1 OR (a.updated_at = ?1 AND a.session_id < ?2))
                AND COALESCE(json_extract(s.data, '$.archived'), 0) = 0
                AND a.session_id NOT IN (SELECT session_id FROM side_chats)
                AND s.project_id NOT IN (SELECT project_id FROM hidden_projects)
+               AND (
+                   p.kind IN ('user', 'general')
+                   OR (
+                       p.kind = 'schedule'
+                       AND (
+                           json_extract(s.data, '$.status') IN ('running', 'waiting')
+                           OR COALESCE(json_extract(s.data, '$.unread'), 0) = 1
+                           OR json_extract(s.data, '$.pinned_at') IS NOT NULL
+                       )
+                   )
+               )
              ORDER BY a.updated_at DESC, a.session_id DESC
              LIMIT 101",
         )?;
@@ -1954,7 +2165,10 @@ impl Store {
             }
             _ => None,
         };
-        self.project(&project_id)?;
+        let project = self.project(&project_id)?;
+        let kind = self.project_kind(&project_id)?;
+        let workspace_kind = (kind != WorkspaceKind::Project).then_some(kind);
+        let workspace_path = (kind != WorkspaceKind::Project).then_some(project.path);
         let session = Session {
             id: id.to_string(),
             project_id,
@@ -1981,6 +2195,10 @@ impl Store {
             agent_close_pending: None,
             agent_closed_by_confirmation: None,
             idle_ms: None,
+            workspace_kind,
+            workspace_path,
+            scheduled_task_id: None,
+            scheduled_run_id: None,
         };
         self.db.execute(
             "INSERT INTO sessions VALUES (?1,?2,?3)",
@@ -1990,6 +2208,47 @@ impl Store {
                 serde_json::to_string(&session)?
             ],
         )?;
+        Ok(session)
+    }
+    pub fn create_general_session(
+        &self,
+        state_dir: &Path,
+        agent: String,
+        provider_selection: Option<ProviderSelection>,
+        provider_name: Option<String>,
+    ) -> Result<Session> {
+        let id = Uuid::new_v4();
+        let id_str = id.to_string();
+        let dir = crate::workspaces::session_dir(state_dir, &id_str)?;
+        let project_id = format!("ws-session:{id_str}");
+        self.ensure_managed_project(&project_id, "通用", &dir, WorkspaceKind::General)?;
+        self.create_session_with_id(project_id, agent, provider_selection, provider_name, id)
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_scheduled_session_with_id(
+        &self,
+        id: Uuid,
+        project_id: String,
+        title: String,
+        task_id: String,
+        run_id: Option<String>,
+        agent: String,
+        model: Option<String>,
+        effort: Option<Effort>,
+        permission_mode: Option<String>,
+        provider_selection: Option<ProviderSelection>,
+        provider_name: Option<String>,
+    ) -> Result<Session> {
+        let mut session =
+            self.create_session_with_id(project_id, agent, provider_selection, provider_name, id)?;
+        session.title = title;
+        session.custom_title = true;
+        session.model = model;
+        session.effort = effort;
+        session.permission_mode = permission_mode;
+        session.scheduled_task_id = Some(task_id);
+        session.scheduled_run_id = run_id;
+        self.save(&session)?;
         Ok(session)
     }
     pub fn side_parent(&self, child: &str) -> Result<Option<(String, String)>> {
@@ -2368,6 +2627,17 @@ impl Store {
             session.pinned_at = None;
         }
         self.save(&session)?;
+        if archived {
+            let paused = self.db.execute(
+                "UPDATE scheduled_tasks
+                 SET status='auto_paused', pause_reason='绑定的目标对话已归档', next_run_at=NULL, updated_at=?2
+                 WHERE target_session_id=?1 AND status='enabled'",
+                params![id, crate::cron::now_secs()],
+            )?;
+            if paused > 0 {
+                self.state_hub.bump_schedules();
+            }
+        }
         Ok(session)
     }
     pub fn save(&self, session: &Session) -> Result<()> {

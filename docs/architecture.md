@@ -342,3 +342,33 @@ worktrees inside umbrella project directories.
 The optional right-pane browser (`apps/desktop`) uses an isolated WebKit surface
 with bounded site-data inspection/clearing and localhost favicon guards; it never
 acts as an Agent execution or permission-approval channel.
+
+## Host-managed workspaces and scheduled tasks
+
+Conversations can run without a user-registered project when a host advertises
+`managed_workspaces`. Each project-less session receives a dedicated `0700`
+directory under `~/.latte/continue/workspaces/sessions/<session_id>` (or under
+`<state_dir>/workspaces/` for custom state directories), stored in SQLite with
+`projects.kind = 'general'` so user `projects` listings remain uncluttered while
+snapshots, file browsing, terminal, and side chats keep identical invariants.
+
+Each execution host owns its durable scheduled tasks in SQLite (`scheduled_tasks`,
+`scheduled_runs`, `schedule_store.rs`, `cron.rs`, `scheduler.rs`). Tasks default
+to unbound host-managed workspaces (`workspaces/schedules/<task_id>`) and may
+optionally bind a user project. A pure-Rust 5-field Cron and IANA timezone
+(`chrono-tz`) engine evaluates DST transitions deterministically, caps sleep ticks
+at 15 seconds for macOS sleep/wake recovery, enforces overlap (`skip`/`queue`/`allow`),
+misfire (`skip`/`run_once`), single-run timeouts, and consecutive-failure
+auto-pause circuit breakers, and marks in-flight runs `unknown` across daemon
+restarts without replaying prompts. App-owned Provider credentials remain strictly
+on the desktop and are fetched on demand via `Peer::Query::ResolveLaunchConfig`,
+never persisted remotely or downgraded to CLI defaults. Local idle shutdown
+(`PrepareUpgrade { preserve_scheduled: true }`) keeps `latte-continue-server`
+alive while enabled scheduled tasks exist, while binary upgrades drain normally.
+
+In-conversation agents manage tasks uniformly through the built-in
+`latte-continue schedule` CLI and `platform:latte-continue-schedules` skill
+(`cli_tools.rs`), with read-only subcommands pre-allowed in Claude launch settings,
+write mutations gated by native approval and emitting inline `ScheduleAction`
+transcript cards, anti-recursion guards inside scheduled runs, and
+`CLAUDE_CODE_DISABLE_CRON=1` injected while the built-in schedule skill is active.

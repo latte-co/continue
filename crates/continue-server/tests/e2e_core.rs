@@ -27,7 +27,7 @@ async fn recent_sessions_page_across_projects_with_live_evidence() {
         let Response::Session { session } = ask(
             &mut client,
             Request::CreateSession {
-                project_id: projects[n % 2].id.clone(),
+                project_id: Some(projects[n % 2].id.clone()),
                 agent: "claude".into(),
                 provider_selection: None,
                 provider_name: None,
@@ -177,7 +177,9 @@ async fn singleton_multi_client_reconnect_approval_dedup_and_resume() {
                 &mut a,
                 Request::Hello {
                     version: VERSION,
-                    timeout_profile: None
+                    timeout_profile: None,
+                    timezone: None,
+                    schedule_events: None,
                 }
             )
             .await
@@ -187,7 +189,9 @@ async fn singleton_multi_client_reconnect_approval_dedup_and_resume() {
                 &mut b,
                 Request::Hello {
                     version: VERSION,
-                    timeout_profile: None
+                    timeout_profile: None,
+                    timezone: None,
+                    schedule_events: None,
                 }
             )
             .await
@@ -368,7 +372,7 @@ async fn denies_permissions_and_bounds_paths_and_failures() {
         ask(
             &mut c,
             Request::CreateSession {
-                project_id,
+                project_id: Some(project_id),
                 agent: "unknown".into(),
                 provider_selection: None,
                 provider_name: None,
@@ -1149,7 +1153,7 @@ async fn update_project_directory_closes_idle_sessions_blocks_active_turns_and_g
     let idle_sid = match ask(
         &mut c,
         Request::CreateSession {
-            project_id: pid.clone(),
+            project_id: Some(pid.clone()),
             agent: "claude".into(),
             provider_selection: None,
             provider_name: None,
@@ -1445,7 +1449,7 @@ async fn update_project_directory_guards_terminals_and_preserves_claude_resume_f
     let idle_sid = match ask(
         &mut c,
         Request::CreateSession {
-            project_id: pid.clone(),
+            project_id: Some(pid.clone()),
             agent: "claude".into(),
             provider_selection: None,
             provider_name: None,

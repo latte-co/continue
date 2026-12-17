@@ -587,6 +587,34 @@ pub enum SshAuthentication<'a> {
     Password { askpass: &'a Path, socket: &'a Path },
 }
 
+/// Best-effort local IANA timezone detection (`TZ`, `/etc/localtime`, `/etc/timezone`).
+fn detect_local_iana_timezone() -> Option<String> {
+    if let Ok(tz) = std::env::var("TZ") {
+        let cleaned = tz.trim().trim_start_matches(':');
+        if !cleaned.is_empty() && cleaned.len() <= 64 && !cleaned.chars().any(char::is_control) {
+            return Some(cleaned.to_owned());
+        }
+    }
+    #[cfg(unix)]
+    {
+        if let Ok(link) = std::fs::read_link("/etc/localtime")
+            && let Some(text) = link.to_str()
+            && let Some((_, iana)) = text.split_once("zoneinfo/")
+            && !iana.is_empty()
+            && iana.len() <= 64
+        {
+            return Some(iana.to_owned());
+        }
+        if let Ok(raw) = std::fs::read_to_string("/etc/timezone") {
+            let cleaned = raw.trim();
+            if !cleaned.is_empty() && cleaned.len() <= 64 {
+                return Some(cleaned.to_owned());
+            }
+        }
+    }
+    None
+}
+
 impl Client {
     pub async fn local(binary: &Path, state: Option<&Path>) -> Result<Self> {
         Self::local_with_profile(binary, state, TimeoutProfile::Standard).await
@@ -700,10 +728,13 @@ impl Client {
         };
         let advertised_profile =
             (timeout_policy.profile != TimeoutProfile::Standard).then_some(timeout_policy.profile);
+        let client_timezone = detect_local_iana_timezone();
         let hello = match client
             .request(Request::Hello {
                 version: VERSION,
                 timeout_profile: advertised_profile,
+                timezone: client_timezone,
+                schedule_events: Some(true),
             })
             .await
         {
@@ -1209,6 +1240,7 @@ impl Client {
         let response: lifecycle::Response = self
             .exchange(&lifecycle::Request::PrepareUpgrade {
                 server_id: self.server_id.clone(),
+                preserve_scheduled: true,
             })
             .await?;
         match response {
@@ -1603,6 +1635,7 @@ pub struct SessionLaunchTarget {
     pub agent: String,
     pub provider_selection: Option<continue_protocol::ProviderSelection>,
     pub provider_name: Option<String>,
+    pub is_new_session: bool,
 }
 
 impl SessionLaunchTarget {
@@ -1612,6 +1645,7 @@ impl SessionLaunchTarget {
             agent: session.agent.clone(),
             provider_selection: session.provider_selection.clone(),
             provider_name: session.provider_name.clone(),
+            is_new_session: false,
         }
     }
 }
@@ -1644,6 +1678,7 @@ where
         agent,
         provider_selection: None,
         provider_name: None,
+        is_new_session: false,
     });
     let (resp, learned) =
         request_with_known_session_config(target, known, request, |info| resolve(info.agent))
@@ -1679,6 +1714,7 @@ where
             agent: agent.clone(),
             provider_selection: provider_selection.clone(),
             provider_name: None,
+            is_new_session: false,
         },
         Request::Send { session_id, .. }
         | Request::SendQueued { session_id, .. }
@@ -2932,6 +2968,7 @@ for line in sys.stdin:
                 server_id: "stream-srv".into(),
                 after_state_seq: 0,
                 after_runtime_seq: None,
+                subscribe_schedules: None,
             })
             .await
             .unwrap();

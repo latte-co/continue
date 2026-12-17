@@ -2,6 +2,10 @@
 //! These control messages are native-only and deliberately excluded from the WebView API.
 use serde::{Deserialize, Serialize};
 
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
 /// Maximum resources in one native lifecycle RPC, not a limit on a quit journal.
 pub const RESOURCE_BATCH_LIMIT: usize = 128;
 
@@ -25,6 +29,9 @@ pub enum Request {
     ServerStatus,
     PrepareUpgrade {
         server_id: String,
+        /// When true (App Quit idle shutdown), veto exit if enabled scheduled tasks are registered.
+        #[serde(default, skip_serializing_if = "is_false")]
+        preserve_scheduled: bool,
     },
     ClaimResources {
         owner_id: String,

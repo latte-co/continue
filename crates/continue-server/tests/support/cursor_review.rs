@@ -54,6 +54,8 @@ async fn cursor_available(client: &mut Client) -> bool {
         Request::Hello {
             version: VERSION,
             timeout_profile: None,
+            timezone: None,
+            schedule_events: None,
         },
     )
     .await

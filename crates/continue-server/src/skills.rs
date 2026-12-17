@@ -19,6 +19,8 @@ const BUILTIN_SESSIONS: &str = include_str!("../../../skills/latte-continue-sess
 pub const BUILTIN_SESSIONS_ID: &str = "platform:latte-continue-sessions";
 const BUILTIN_DESIGN_CANVAS: &str = include_str!("../../../skills/continue-design-canvas/SKILL.md");
 pub const BUILTIN_DESIGN_CANVAS_ID: &str = "platform:continue-design-canvas";
+const BUILTIN_SCHEDULES: &str = include_str!("../../../skills/latte-continue-schedules/SKILL.md");
+pub const BUILTIN_SCHEDULES_ID: &str = "platform:latte-continue-schedules";
 const BUILTINS: &[(&str, &str, &str)] = &[
     (BUILTIN_ID, "continue-context", BUILTIN),
     (
@@ -30,6 +32,11 @@ const BUILTINS: &[(&str, &str, &str)] = &[
         BUILTIN_DESIGN_CANVAS_ID,
         "continue-design-canvas",
         BUILTIN_DESIGN_CANVAS,
+    ),
+    (
+        BUILTIN_SCHEDULES_ID,
+        "latte-continue-schedules",
+        BUILTIN_SCHEDULES,
     ),
 ];
 #[derive(Default, Serialize, Deserialize)]
@@ -832,7 +839,9 @@ pub fn platform_instructions(directory: &Path) -> String {
         if builtin_state(&prefs, id) != SkillState::Enabled {
             continue;
         }
-        if id == BUILTIN_SESSIONS_ID && !crate::cli_tools::is_provisioned(directory) {
+        if (id == BUILTIN_SESSIONS_ID || id == BUILTIN_SCHEDULES_ID)
+            && !crate::cli_tools::is_provisioned(directory)
+        {
             continue;
         }
         blocks.push(format!(

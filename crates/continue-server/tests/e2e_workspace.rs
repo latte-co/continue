@@ -327,7 +327,9 @@ async fn image_outputs_and_frozen_previews_survive_bridge_reconnect_without_live
             &mut client,
             Request::Hello {
                 version: VERSION,
-                timeout_profile: None
+                timeout_profile: None,
+                timezone: None,
+                schedule_events: None,
             }
         )
         .await,

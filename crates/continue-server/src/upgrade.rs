@@ -428,7 +428,10 @@ async fn handle_inner(
             build_id: service.lifecycle.build_id.clone(),
             draining: *service.lifecycle.draining.read().await,
         }),
-        Request::PrepareUpgrade { server_id } => {
+        Request::PrepareUpgrade {
+            server_id,
+            preserve_scheduled,
+        } => {
             if server_id != service.server_id {
                 bail!("后台实例已变化，请重新连接");
             }
@@ -456,10 +459,13 @@ async fn handle_inner(
                 .values()
                 .any(|owner| owner.closing);
             let auxiliary = !crate::agents::codex_jobs::registry().inventory().is_empty();
+            let preserve_for_schedules =
+                preserve_scheduled && db(&service.database, |d| d.has_enabled_scheduled_tasks())?;
             if running
                 || terminals
                 || closing
                 || auxiliary
+                || preserve_for_schedules
                 || db(&service.database, |d| d.has_active_sessions())?
             {
                 bail!(
@@ -661,6 +667,7 @@ async fn connect_local_inner(dir: &Path) -> Result<UnixStream> {
                     stream,
                     &Request::PrepareUpgrade {
                         server_id: server_id.clone(),
+                        preserve_scheduled: false,
                     },
                 )
                 .await?

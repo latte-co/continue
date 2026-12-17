@@ -80,6 +80,12 @@ export function latestTurnChanges(events: Event[]): TurnChanges | undefined {
     undefined,
   )?.changes;
 }
+export type ScheduledTriggerMeta = {
+  task_id: string;
+  task_name: string;
+  run_id: string;
+  trigger: "scheduled" | "manual" | "misfire_catchup";
+};
 export type Item =
   | {
       key: number;
@@ -88,6 +94,7 @@ export type Item =
       at: number;
       handoff?: true;
       hidden?: true;
+      scheduledTrigger?: ScheduledTriggerMeta;
     }
   | { key: number; type: "assistant"; text: string }
   | {
@@ -186,6 +193,17 @@ export function transcript(
     )
     .map((e) => e.seq);
   const turnChanges = allTurnChanges ?? sessionTurnChanges(events);
+  const scheduledTriggers = new Map<string, ScheduledTriggerMeta>();
+  for (const { event } of events) {
+    if (event.kind === "scheduled_trigger") {
+      scheduledTriggers.set(event.request_id, {
+        task_id: event.task_id,
+        task_name: event.task_name,
+        run_id: event.run_id,
+        trigger: event.trigger,
+      });
+    }
+  }
   const renderedChanges = new Set<string>();
   for (let index = 0; index < events.length; index++) {
     const { seq, event, at, session_id } = events[index];
@@ -208,25 +226,31 @@ export function transcript(
     if (
       event.kind === "usage" ||
       event.kind === "progress" ||
-      event.kind === "subagent"
+      event.kind === "subagent" ||
+      event.kind === "scheduled_trigger"
     )
       continue;
     if (event.kind === "queued_message_sent") {
-      if (receipts.get(inputKey(session_id, event.request_id))?.seq === seq)
+      if (receipts.get(inputKey(session_id, event.request_id))?.seq === seq) {
+        const scheduledTrigger = scheduledTriggers.get(event.request_id);
         items.push({
           key: seq,
           type: "user",
           text: event.text,
           at,
           handoff: true,
+          ...(scheduledTrigger ? { scheduledTrigger } : {}),
         });
+      }
     } else if (event.kind === "user") {
       const receipt = receipts.get(inputKey(session_id, event.request_id));
+      const scheduledTrigger = scheduledTriggers.get(event.request_id);
       items.push({
         key: seq,
         type: "user",
         text: event.text,
         at,
+        ...(scheduledTrigger ? { scheduledTrigger } : {}),
         ...(receipt?.text === event.text && receipt.seq < seq
           ? { hidden: true as const }
           : {}),

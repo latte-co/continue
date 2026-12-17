@@ -757,6 +757,73 @@ pub async fn execute_query_with_deadline(
                 Err(err) => err,
             }
         }
+        Query::ResolveLaunchConfig {
+            host_id,
+            agent,
+            provider_selection,
+            session_id,
+            provider_name,
+            is_new_session,
+        } => {
+            // Security invariant: reverse credential resolution is strictly bound to the
+            // authenticated connection's `origin_host_id`. Never trust `host_id` from the
+            // remote peer to select another host's credential resolver.
+            let requested = host_id.trim();
+            if !requested.is_empty()
+                && !requested.eq_ignore_ascii_case("self")
+                && requested != origin_host_id
+            {
+                return QueryResult::Error {
+                    code: "forbidden".into(),
+                    message: format!(
+                        "跨主机凭据解析被拒绝：来源主机 `{origin_host_id}` 无权请求主机 `{requested}` 的 Provider 凭据"
+                    ),
+                };
+            }
+            if origin_host_id != "local"
+                && !is_new_session
+                && session_id
+                    .as_deref()
+                    .map(str::trim)
+                    .is_none_or(str::is_empty)
+                && matches!(
+                    provider_selection,
+                    continue_protocol::ProviderSelection::Provider { .. }
+                )
+            {
+                return QueryResult::Error {
+                    code: "forbidden".into(),
+                    message: "远端主机解析 App Provider 凭据必须绑定具体会话".into(),
+                };
+            }
+            let Some(desc) = hosts.iter().find(|h| h.host_id == origin_host_id) else {
+                return QueryResult::Error {
+                    code: "host_not_found".into(),
+                    message: format!("未找到来源主机 `{origin_host_id}` 的凭据上下文"),
+                };
+            };
+            let Some(resolver) = &desc.launch_config else {
+                return QueryResult::Error {
+                    code: "provider_unavailable".into(),
+                    message: "当前客户端未注册 Provider 快照解析器".into(),
+                };
+            };
+            match resolver(crate::SessionLaunchTarget {
+                session_id,
+                agent,
+                provider_selection: Some(provider_selection),
+                provider_name,
+                is_new_session,
+            })
+            .await
+            {
+                Ok(provider) => QueryResult::LaunchConfig { provider },
+                Err(message) => QueryResult::Error {
+                    code: "provider_unavailable".into(),
+                    message,
+                },
+            }
+        }
     }
 }
 
@@ -805,5 +872,144 @@ impl StaticPeerHub {
                 .await
             })
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use continue_protocol::ProviderSelection;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    #[tokio::test]
+    async fn resolve_launch_config_rejects_cross_host_without_invoking_resolver() {
+        let local_called = Arc::new(AtomicBool::new(false));
+        let ssh_b_called = Arc::new(AtomicBool::new(false));
+        let local_flag = Arc::clone(&local_called);
+        let ssh_b_flag = Arc::clone(&ssh_b_called);
+
+        let hosts = vec![
+            PeerHostDescriptor {
+                host_id: "local".into(),
+                host_name: "本机".into(),
+                client: None,
+                launch_config: Some(Arc::new(move |_| {
+                    local_flag.store(true, Ordering::SeqCst);
+                    Box::pin(async { Ok(TurnProvider::Cli) })
+                })),
+            },
+            PeerHostDescriptor {
+                host_id: "ssh-a".into(),
+                host_name: "SSH A".into(),
+                client: None,
+                launch_config: Some(Arc::new(|_| Box::pin(async { Ok(TurnProvider::Cli) }))),
+            },
+            PeerHostDescriptor {
+                host_id: "ssh-b".into(),
+                host_name: "SSH B".into(),
+                client: None,
+                launch_config: Some(Arc::new(move |_| {
+                    ssh_b_flag.store(true, Ordering::SeqCst);
+                    Box::pin(async { Ok(TurnProvider::Cli) })
+                })),
+            },
+        ];
+
+        for bad_host in ["local", "本机", "ssh-b", "SSH B"] {
+            let result = execute_query(
+                "ssh-a",
+                hosts.clone(),
+                Query::ResolveLaunchConfig {
+                    host_id: bad_host.into(),
+                    agent: "claude".into(),
+                    provider_selection: ProviderSelection::Provider {
+                        provider_id: "p1".into(),
+                    },
+                    session_id: Some("sess-1".into()),
+                    provider_name: None,
+                    is_new_session: false,
+                },
+            )
+            .await;
+            assert!(
+                matches!(result, QueryResult::Error { ref code, .. } if code == "forbidden"),
+                "expected forbidden for cross-host {bad_host}, got {result:?}"
+            );
+        }
+        assert!(
+            !local_called.load(Ordering::SeqCst),
+            "local resolver must never be invoked for an SSH origin"
+        );
+        assert!(
+            !ssh_b_called.load(Ordering::SeqCst),
+            "ssh-b resolver must never be invoked for ssh-a origin"
+        );
+    }
+
+    #[tokio::test]
+    async fn resolve_launch_config_rejects_remote_sessionless_provider() {
+        let called = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&called);
+        let hosts = vec![PeerHostDescriptor {
+            host_id: "ssh-a".into(),
+            host_name: "SSH A".into(),
+            client: None,
+            launch_config: Some(Arc::new(move |_| {
+                flag.store(true, Ordering::SeqCst);
+                Box::pin(async { Ok(TurnProvider::Cli) })
+            })),
+        }];
+        let result = execute_query(
+            "ssh-a",
+            hosts,
+            Query::ResolveLaunchConfig {
+                host_id: "ssh-a".into(),
+                agent: "claude".into(),
+                provider_selection: ProviderSelection::Provider {
+                    provider_id: "p1".into(),
+                },
+                session_id: None,
+                provider_name: None,
+                is_new_session: false,
+            },
+        )
+        .await;
+        assert!(matches!(result, QueryResult::Error { ref code, .. } if code == "forbidden"));
+        assert!(!called.load(Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn resolve_launch_config_forwards_session_and_new_flag_for_origin_host() {
+        let seen = Arc::new(std::sync::Mutex::new(None));
+        let seen_clone = Arc::clone(&seen);
+        let hosts = vec![PeerHostDescriptor {
+            host_id: "ssh-a".into(),
+            host_name: "SSH A".into(),
+            client: None,
+            launch_config: Some(Arc::new(move |info| {
+                *seen_clone.lock().unwrap() = Some(info);
+                Box::pin(async { Ok(TurnProvider::Cli) })
+            })),
+        }];
+        let result = execute_query(
+            "ssh-a",
+            hosts,
+            Query::ResolveLaunchConfig {
+                host_id: "self".into(),
+                agent: "claude".into(),
+                provider_selection: ProviderSelection::Provider {
+                    provider_id: "p1".into(),
+                },
+                session_id: Some("sched-sess-1".into()),
+                provider_name: Some("My Provider".into()),
+                is_new_session: true,
+            },
+        )
+        .await;
+        assert!(matches!(result, QueryResult::LaunchConfig { .. }));
+        let captured = seen.lock().unwrap().clone().expect("resolver called");
+        assert_eq!(captured.session_id.as_deref(), Some("sched-sess-1"));
+        assert_eq!(captured.provider_name.as_deref(), Some("My Provider"));
+        assert!(captured.is_new_session);
     }
 }

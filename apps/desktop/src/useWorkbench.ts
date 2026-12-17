@@ -109,10 +109,13 @@ import {
 } from "./pinnedOrder";
 
 import {
+  isManagedWorkspaceProjectId,
+  isManagedWorkspaceSession,
   pinnedSessions,
   readPinnedCache,
   type HostedSession,
 } from "./sessionNavigation";
+import { emitSchedulesUpdated } from "./useSchedules";
 
 import {
   beginPredictionSend,
@@ -1518,6 +1521,10 @@ export function useWorkbench() {
         focusedStreamHandlers.current
           .get(JSON.stringify([targetHostId, event.session_id]))
           ?.onSessionEvents(event);
+        return;
+      }
+      if (event.kind === "schedules_updated") {
+        emitSchedulesUpdated(targetHostId);
       }
     });
   }, []);
@@ -1701,6 +1708,7 @@ export function useWorkbench() {
               server_id: sameServer ? wm.serverId : hello.server_id,
               after_state_seq: after.stateSeq,
               after_runtime_seq: after.runtimeSeq,
+              ...(hello.scheduled_tasks ? { subscribe_schedules: true } : {}),
             });
             if (!disposed && result.kind === "session_states") {
               subscribed = true;
@@ -2698,9 +2706,10 @@ export function useWorkbench() {
   );
   const currentRestoreVersions = useRef(restoreVersions);
   currentRestoreVersions.current = restoreVersions;
-  const [modal, setModal] = useState<"project" | "settings" | "skills" | null>(
-    null,
-  );
+  const [modal, setModal] = useState<
+    "project" | "settings" | "skills" | "schedules" | null
+  >(null);
+  const projectlessDraft = useRef(false);
   const [settingsTab, setSettingsTab] = useState<
     | "environments"
     | "agents"
@@ -2772,6 +2781,19 @@ export function useWorkbench() {
     (p) => p.id === projectId && p.hostId === hostId,
   );
   const session = sessions.find((s) => s.id === sessionId);
+  const workspaceProject: HostedProject | undefined =
+    project ??
+    (session && isManagedWorkspaceSession(session)
+      ? {
+          id: session.project_id,
+          hostId,
+          name:
+            session.workspace_kind === "schedule"
+              ? "定时任务工作区"
+              : "临时工作区",
+          path: session.workspace_path ?? "",
+        }
+      : undefined);
   const projectAgentScopeKey = projectId
     ? JSON.stringify([hostId, projectId])
     : "";
@@ -3010,13 +3032,17 @@ export function useWorkbench() {
         missingProject =
           selection.current.hostId === host.id &&
           !!selection.current.projectId &&
+          !isManagedWorkspaceProjectId(selection.current.projectId) &&
           !hostProjects.some((p) => p.id === selection.current.projectId);
         setProjectId((id) =>
           id
-            ? hostProjects.some((p) => p.id === id)
+            ? hostProjects.some((p) => p.id === id) ||
+              isManagedWorkspaceProjectId(id)
               ? id
               : ""
-            : (hostProjects[0]?.id ?? ""),
+            : projectlessDraft.current
+              ? ""
+              : (hostProjects[0]?.id ?? ""),
         );
         connectedHosts.current.add(host.id);
         liveHosts.current.add(host.id);
@@ -4839,7 +4865,7 @@ export function useWorkbench() {
     target: HostedSession,
     options?: { preserveWorkspaceFocus?: boolean },
   ) {
-    if (modal === "skills") setModal(null);
+    if (modal === "skills" || modal === "schedules") setModal(null);
     setStandaloneSideChat(null);
     const targetWorkspaceKey = workspaceKey(target.id);
     if (!options?.preserveWorkspaceFocus) {
@@ -4855,7 +4881,7 @@ export function useWorkbench() {
     const targetKey = JSON.stringify([target.hostId, target.id]);
     const revealMain =
       !options?.preserveWorkspaceFocus &&
-      (modal === null || modal === "skills") &&
+      (modal === null || modal === "skills" || modal === "schedules") &&
       !passwordPromptRef.current;
     if (revealMain) {
       // Opening the main conversation consumes only the manual/hidden-main
@@ -5135,7 +5161,7 @@ export function useWorkbench() {
     const targetHostId = target?.hostId ?? draftHostId ?? hostId;
     if (!hosts.some((h) => h.id === targetHostId))
       throw new Error("项目所在主机已移除");
-    if (modal === "skills") setModal(null);
+    if (modal === "skills" || modal === "schedules") setModal(null);
     setStandaloneSideChat(null);
     pendingSession.current = null;
     draft.current = true;
@@ -5148,7 +5174,11 @@ export function useWorkbench() {
     setSessionId("");
     setEvents([]);
     setError("");
-    if (targetHostId !== hostId || (target && target.id !== projectId)) {
+    if (
+      targetHostId !== hostId ||
+      (target && target.id !== projectId) ||
+      (!target && isManagedWorkspaceProjectId(projectId))
+    ) {
       setSessions([]);
       if (targetHostId !== hostId) {
         activateHost(targetHostId);
@@ -5163,6 +5193,7 @@ export function useWorkbench() {
     const id = target.id;
     if (!hosts.some((h) => h.id === targetHostId))
       throw new Error("项目所在主机已移除");
+    projectlessDraft.current = false;
     if (targetHostId === hostId && id === projectId) return;
     invalidatePrediction();
     pendingSession.current = null;
@@ -5179,16 +5210,66 @@ export function useWorkbench() {
     }
     setProjectId(id);
   }
+  function selectTaskHost(targetHostId: string) {
+    if (!hosts.some((h) => h.id === targetHostId))
+      throw new Error("所选主机已移除");
+    projectlessDraft.current = true;
+    if (targetHostId === hostId && !sessionId) return;
+    invalidatePrediction();
+    pendingSession.current = null;
+    draft.current = true;
+    selectedSessionId.current = "";
+    activeEventsRef.current = { scope: "", events: [] };
+    activeEarlierRef.current = null;
+    setSessionId("");
+    setSessions([]);
+    setEvents([]);
+    setError("");
+    if (targetHostId !== hostId) {
+      activateHost(targetHostId);
+    }
+    setProjectId("");
+  }
+  function clearTaskProject() {
+    projectlessDraft.current = true;
+    if (!projectId && !sessionId) return;
+    invalidatePrediction();
+    pendingSession.current = null;
+    draft.current = true;
+    selectedSessionId.current = "";
+    activeEventsRef.current = { scope: "", events: [] };
+    activeEarlierRef.current = null;
+    setSessionId("");
+    setSessions([]);
+    setEvents([]);
+    setError("");
+    setProjectId("");
+  }
+  async function openSessionById(
+    targetHostId: string,
+    targetSessionId: string,
+  ): Promise<void> {
+    const resp = await request(targetHostId, {
+      method: "session",
+      session_id: targetSessionId,
+    });
+    if (resp.kind !== "session") {
+      throw new Error("无法加载目标对话");
+    }
+    openSession({ ...resp.session, hostId: targetHostId });
+  }
   async function persistSession(
     revision: number,
     providerSelection?: ProviderSelection | null,
     providerName?: string | null,
     onSessionCreated?: (sessionId: string) => void,
   ): Promise<Session | undefined> {
-    if (!project || !agent?.available) return;
+    const canRunProjectless = cachedHello(host)?.managed_workspaces === true;
+    if ((!project && !canRunProjectless) || !agent?.available) return;
+    const expectedProjectId = project?.id ?? "";
     const r = await request(hostId, {
       method: "create_session",
-      project_id: project.id,
+      ...(project ? { project_id: project.id } : {}),
       agent: agent.id,
       ...(providerSelection ? { provider_selection: providerSelection } : {}),
       ...(providerName ? { provider_name: providerName } : {}),
@@ -5197,8 +5278,12 @@ export function useWorkbench() {
       onSessionCreated?.(r.session.id);
       if (
         selection.current.hostId === hostId &&
-        selection.current.projectId === project.id
+        selection.current.projectId === expectedProjectId
       ) {
+        if (!project && r.session.project_id) {
+          selection.current = { hostId, projectId: r.session.project_id };
+          setProjectId(r.session.project_id);
+        }
         setSessions((old) => [
           r.session,
           ...old.filter((s) => s.id !== r.session.id),
@@ -5569,7 +5654,8 @@ export function useWorkbench() {
     setHostId(id);
   }
   function selectProject(targetHostId: string, id: string) {
-    if (modal === "skills") setModal(null);
+    if (modal === "skills" || modal === "schedules") setModal(null);
+    projectlessDraft.current = false;
     pendingSession.current = null;
     const current = selection.current;
     if (id === current.projectId && targetHostId === current.hostId) return;
@@ -5881,6 +5967,8 @@ export function useWorkbench() {
     supportsSideChatInheritPermission:
       cachedHello(host)?.side_chat_inherit_permission === true,
     supportsClaudeSideChat: cachedHello(host)?.claude_side_chat === true,
+    supportsManagedWorkspaces: cachedHello(host)?.managed_workspaces === true,
+    supportsScheduledTasks: cachedHello(host)?.scheduled_tasks === true,
     connectionLost: connectedHosts.current.has(hostId),
     agentSessionTransitions,
     agentSessionState: (target: HostedSession) =>
@@ -5912,6 +6000,18 @@ export function useWorkbench() {
     hostSupportsSkillFiles: (id: string) => {
       const target = hosts.find((host) => host.id === id);
       return !!target && cachedHello(target)?.skill_file_import === true;
+    },
+    hostSupportsManagedWorkspaces: (id: string) => {
+      const target = hosts.find((host) => host.id === id);
+      return !!target && cachedHello(target)?.managed_workspaces === true;
+    },
+    hostSupportsSchedules: (id: string) => {
+      const target = hosts.find((host) => host.id === id);
+      return !!target && cachedHello(target)?.scheduled_tasks === true;
+    },
+    hostAgents: (id: string) => {
+      const target = hosts.find((host) => host.id === id);
+      return target ? (cachedHello(target)?.agents ?? []) : [];
     },
     connecting,
     serverId,
@@ -5982,9 +6082,13 @@ export function useWorkbench() {
     rightWidth,
     host,
     project,
+    workspaceProject,
     session,
     createSession,
     selectTaskProject,
+    selectTaskHost,
+    clearTaskProject,
+    openSessionById,
     send,
     addProject,
     selectProject,

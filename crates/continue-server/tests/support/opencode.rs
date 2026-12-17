@@ -21,7 +21,7 @@ async fn create(client: &mut Client, project_id: &str) -> String {
     let response = ask(
         client,
         Request::CreateSession {
-            project_id: project_id.into(),
+            project_id: Some(project_id.into()),
             agent: "opencode".into(),
             provider_selection: None,
             provider_name: None,
@@ -91,6 +91,8 @@ async fn opencode_rejects_v1_at_discovery() {
         Request::Hello {
             version: VERSION,
             timeout_profile: None,
+            timezone: None,
+            schedule_events: None,
         },
     )
     .await
@@ -108,7 +110,7 @@ async fn opencode_rejects_v1_at_discovery() {
         ask(
             &mut client,
             Request::CreateSession {
-                project_id,
+                project_id: Some(project_id),
                 agent: "opencode".into(),
                 provider_selection: None,
                 provider_name: None,
@@ -143,7 +145,7 @@ async fn opencode_metadata_resume_and_reconciliation_use_native_identity() {
         if default_model.as_deref() == Some("test/default") && effort_levels == [Effort::Medium, Effort::Max] && model_labels["test/other"] == "Configured")
     );
     assert!(
-        matches!(ask(&mut client, Request::AgentCommands { agent: "opencode".into(), project_id: project_id.clone(), provider: None, provider_selection: None }).await,
+        matches!(ask(&mut client, Request::AgentCommands { agent: "opencode".into(), project_id: Some(project_id.clone()), provider: None, provider_selection: None }).await,
         Response::AgentCommands { commands } if commands.iter().any(|c| c.name == "compact") && commands.iter().any(|c| c.name == "project:check"))
     );
     assert_eq!(
@@ -454,7 +456,7 @@ async fn opencode_skill_metadata_reads_project_install_without_starting_agent() 
         &mut client,
         Request::AgentCommands {
             agent: "opencode".into(),
-            project_id,
+            project_id: Some(project_id),
             provider: Some(TurnProvider::Cli),
             provider_selection: None,
         },

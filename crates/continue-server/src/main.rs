@@ -5,6 +5,7 @@ mod agent_workdir;
 mod agents;
 mod attachments;
 mod cli_tools;
+mod cron;
 mod files;
 mod git_review;
 mod image_preview;
@@ -15,6 +16,8 @@ mod providers;
 mod questions;
 mod redaction;
 mod runtime;
+mod schedule_store;
+mod scheduler;
 mod skill_staging;
 mod skill_worker;
 mod skills;
@@ -26,6 +29,7 @@ mod task_changes;
 mod terminal;
 mod timeouts;
 mod upgrade;
+mod workspaces;
 use anyhow::{Context, Result, bail};
 use continue_protocol::{AgentInfo, MAX_FRAME, Request, Response, VERSION};
 use futures_util::StreamExt;
@@ -99,8 +103,10 @@ pub(crate) struct Service {
     file_admission: Arc<tokio::sync::RwLock<()>>,
     agents: Arc<tokio::sync::OnceCell<Vec<(String, AgentInfo)>>>,
     server_id: String,
+    pub(crate) state_dir: PathBuf,
     pub(crate) providers: Arc<Mutex<providers::ProviderStore>>,
     pub(crate) peer_hub: peer_sessions::PeerHub,
+    pub(crate) scheduler: scheduler::SchedulerHandle,
 }
 impl Service {
     async fn agents_list(&self) -> &[(String, AgentInfo)] {
@@ -505,7 +511,9 @@ async fn serve(dir: &Path) -> Result<()> {
         file_admission: Arc::new(tokio::sync::RwLock::new(())),
         agents,
         server_id: uuid::Uuid::new_v4().to_string(),
+        state_dir: dir.to_path_buf(),
         peer_hub: peer_sessions::PeerHub::default(),
+        scheduler: scheduler::SchedulerHandle::new(),
     };
     let (cli_listener, cli_socket) = cli_tools::provision_and_bind(dir)?;
     let bound_cli_socket = socket_identity(&cli_socket);
@@ -514,6 +522,7 @@ async fn serve(dir: &Path) -> Result<()> {
         service.peer_hub.activate_watchers();
     }
     let watcher_task = tokio::spawn(cli_tools::run_watcher_loop(service.clone()));
+    let scheduler_task = tokio::spawn(scheduler::run_scheduler_loop(service.clone()));
     snapshot_storage::begin_startup_gc_window();
     let listener = UnixListener::bind(&socket)?;
     std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o600))?;
@@ -629,6 +638,7 @@ async fn serve(dir: &Path) -> Result<()> {
         }
     }
     watcher_task.abort();
+    scheduler_task.abort();
     drain_service(&service, &active_connections, &active_connections_done).await?;
     if upgrade_shutdown {
         // Give already-connected local bridges (`connect-local`) a bounded window
@@ -797,8 +807,10 @@ struct FocusSub {
 #[derive(Default)]
 struct ConnectionSubscriptions {
     host_subscribed: bool,
+    schedules_subscribed: bool,
     sent_state_seq: u64,
     sent_runtime_seq: u64,
+    sent_schedules_seq: u64,
     focus: Option<FocusSub>,
 }
 
@@ -836,24 +848,39 @@ fn compute_events_revisions(
 }
 
 enum PostSendSubAction {
-    ActivateHost { state_seq: u64, runtime_seq: u64 },
+    ActivateHost {
+        state_seq: u64,
+        runtime_seq: u64,
+        subscribe_schedules: bool,
+        schedules_seq: u64,
+    },
     SetFocus(Option<FocusSub>),
 }
 
 impl PostSendSubAction {
-    fn apply(self, sub_handle: &ConnectionSubHandle) {
+    fn apply(self, sub_handle: &ConnectionSubHandle, state_hub: &store::StateHub) {
         let (subs, wake) = sub_handle;
         if let Ok(mut guard) = subs.lock() {
             match self {
                 Self::ActivateHost {
                     state_seq,
                     runtime_seq,
+                    subscribe_schedules,
+                    schedules_seq,
                 } => {
                     guard.host_subscribed = true;
+                    guard.schedules_subscribed = subscribe_schedules;
                     guard.sent_state_seq = guard.sent_state_seq.max(state_seq);
                     guard.sent_runtime_seq = guard.sent_runtime_seq.max(runtime_seq);
+                    guard.sent_schedules_seq = guard.sent_schedules_seq.max(schedules_seq);
                 }
                 Self::SetFocus(focus) => {
+                    if let Some(prev) = guard.focus.as_ref() {
+                        state_hub.release_focus(&prev.session_id);
+                    }
+                    if let Some(next) = focus.as_ref() {
+                        state_hub.acquire_focus(&next.session_id);
+                    }
                     guard.focus = focus;
                 }
             }
@@ -907,11 +934,64 @@ async fn send_pushed_event(
     }
 }
 
+/// Convert schedule-specific session `EventKind` variants into v1-compatible `Notice` events
+/// for older clients while preserving every `seq`, `at`, and `session_id` so cursors advance cleanly.
+fn downgrade_schedule_events_for_legacy(events: &mut [continue_protocol::Event]) {
+    for item in events {
+        match &item.event {
+            continue_protocol::EventKind::ScheduledTrigger {
+                task_name, trigger, ..
+            } => {
+                let label = match trigger {
+                    continue_protocol::ScheduledRunTrigger::Manual => "手动触发定时任务",
+                    continue_protocol::ScheduledRunTrigger::MisfireCatchup => "补跑定时任务",
+                    continue_protocol::ScheduledRunTrigger::Scheduled => "定时任务触发",
+                };
+                item.event = continue_protocol::EventKind::Notice {
+                    text: format!("{label}：{task_name}"),
+                };
+            }
+            continue_protocol::EventKind::ScheduleAction {
+                action,
+                task_name,
+                schedule_summary,
+                ..
+            } => {
+                let verb = match action {
+                    continue_protocol::ScheduleActionKind::Created => "已创建",
+                    continue_protocol::ScheduleActionKind::Updated => "已更新",
+                    continue_protocol::ScheduleActionKind::Paused => "已暂停",
+                    continue_protocol::ScheduleActionKind::Resumed => "已恢复",
+                    continue_protocol::ScheduleActionKind::Deleted => "已删除",
+                    continue_protocol::ScheduleActionKind::Triggered => "已触发",
+                };
+                item.event = continue_protocol::EventKind::Notice {
+                    text: format!("定时任务{verb}：{task_name}（{schedule_summary}）"),
+                };
+            }
+            _ => {}
+        }
+    }
+}
+
+fn sanitize_response_for_legacy(resp: &mut Response) {
+    match resp {
+        Response::Events { events, .. }
+        | Response::History { events, .. }
+        | Response::SubagentTranscript { events, .. }
+        | Response::SubagentHistory { events, .. } => {
+            downgrade_schedule_events_for_legacy(events);
+        }
+        _ => {}
+    }
+}
+
 fn spawn_connection_push_task(
     service: Service,
     subs: Arc<Mutex<ConnectionSubscriptions>>,
     sub_wake: Arc<tokio::sync::Notify>,
     out_tx: OutFrameSender,
+    schedule_events_supported: Arc<std::sync::atomic::AtomicBool>,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let mut immediate_focus_poll = false;
@@ -945,8 +1025,10 @@ fn spawn_connection_push_task(
                     Err(poisoned) => poisoned.into_inner(),
                 };
                 let host_pending = guard.host_subscribed
-                    && service.state_hub.current_watermarks()
-                        != (guard.sent_state_seq, guard.sent_runtime_seq);
+                    && (service.state_hub.current_watermarks()
+                        != (guard.sent_state_seq, guard.sent_runtime_seq)
+                        || (guard.schedules_subscribed
+                            && service.state_hub.schedules_seq() != guard.sent_schedules_seq));
                 let pred = guard
                     .focus
                     .as_ref()
@@ -977,6 +1059,33 @@ fn spawn_connection_push_task(
 
             if *service.lifecycle.draining.read().await {
                 return;
+            }
+
+            let schedules_pending = {
+                let guard = match subs.lock() {
+                    Ok(g) => g,
+                    Err(poisoned) => poisoned.into_inner(),
+                };
+                if guard.host_subscribed && guard.schedules_subscribed {
+                    let current = service.state_hub.schedules_seq();
+                    (current != guard.sent_schedules_seq).then_some(current)
+                } else {
+                    None
+                }
+            };
+            if let Some(next_sched_seq) = schedules_pending {
+                let ev = continue_protocol::ServerEvent::SchedulesUpdated {
+                    server_id: service.server_id.clone(),
+                };
+                if send_pushed_event(&out_tx, &service.lifecycle, &ev)
+                    .await
+                    .is_err()
+                {
+                    return;
+                }
+                if let Ok(mut guard) = subs.lock() {
+                    guard.sent_schedules_seq = guard.sent_schedules_seq.max(next_sched_seq);
+                }
             }
 
             // Layer 1 (Host-wide): lightweight state/unread/metadata deltas ONLY.
@@ -1101,12 +1210,16 @@ fn spawn_connection_push_task(
                         let _ = runtime::project_session_state(&service.runs, &mut resp);
                         if let Response::Events {
                             session,
-                            events,
+                            mut events,
                             has_more,
                             composer_prediction,
                             ..
                         } = resp
                         {
+                            if !schedule_events_supported.load(std::sync::atomic::Ordering::Acquire)
+                            {
+                                downgrade_schedule_events_for_legacy(&mut events);
+                            }
                             let (s_rev, p_key, p_pending) =
                                 compute_events_revisions(&session, &composer_prediction);
                             let changed = !events.is_empty()
@@ -1286,6 +1399,7 @@ fn bridge_writer_adapter(
 async fn execute_decoded_request(
     service: &Service,
     ready: &std::sync::atomic::AtomicBool,
+    schedule_events_supported: &std::sync::atomic::AtomicBool,
     hello_anchor_slot: &HelloAnchorSlot,
     conn_timeout_policy: &Mutex<continue_protocol::TimeoutPolicy>,
     claims: &Mutex<upgrade::ConnectionClaims>,
@@ -1339,9 +1453,17 @@ async fn execute_decoded_request(
             Ok(Request::Hello {
                 version,
                 timeout_profile,
+                timezone,
+                schedule_events,
             }) => {
                 if version == VERSION {
                     ready.store(true, std::sync::atomic::Ordering::SeqCst);
+                    if schedule_events == Some(true) {
+                        schedule_events_supported.store(true, std::sync::atomic::Ordering::Release);
+                    }
+                    if let Some(tz) = timezone.as_deref() {
+                        service.scheduler.record_client_timezone(tz);
+                    }
                     if let Ok(mut anchor) = hello_anchor_slot.lock() {
                         *anchor = Some((tokio::time::Instant::now(), std::time::SystemTime::now()));
                     }
@@ -1373,6 +1495,8 @@ async fn execute_decoded_request(
                         multiplexed_rpc: true,
                         long_poll: true,
                         event_stream: true,
+                        managed_workspaces: true,
+                        scheduled_tasks: true,
                     }
                 } else {
                     tracing::error!(
@@ -1392,6 +1516,7 @@ async fn execute_decoded_request(
                 server_id,
                 after_state_seq,
                 after_runtime_seq,
+                subscribe_schedules,
             }) if ready.load(std::sync::atomic::Ordering::SeqCst) => {
                 let after_rt = after_runtime_seq.unwrap_or(0);
                 let effective_after = if server_id == service.server_id {
@@ -1400,6 +1525,10 @@ async fn execute_decoded_request(
                     0
                 };
                 let srv_id = service.server_id.clone();
+                if subscribe_schedules == Some(true) {
+                    schedule_events_supported.store(true, std::sync::atomic::Ordering::Release);
+                }
+                let schedules_seq = service.state_hub.schedules_seq();
                 let result = async {
                     let mut resp = service
                         .read_pool
@@ -1420,6 +1549,8 @@ async fn execute_decoded_request(
                             post_action = Some(PostSendSubAction::ActivateHost {
                                 state_seq: *state_seq,
                                 runtime_seq: *runtime_seq,
+                                subscribe_schedules: subscribe_schedules.unwrap_or(false),
+                                schedules_seq,
                             });
                         }
                         resp
@@ -1528,6 +1659,9 @@ async fn execute_decoded_request(
         }
     };
     drop(draining_guard);
+    if !schedule_events_supported.load(std::sync::atomic::Ordering::Acquire) {
+        sanitize_response_for_legacy(&mut response);
+    }
     if use_base64 {
         response.encode_binary_base64();
     }
@@ -1583,6 +1717,7 @@ async fn connection_tracked(
     let (reader, mut writer) = stream.into_split();
     let mut lines = FramedRead::new(reader, LinesCodec::new_with_max_length(MAX_FRAME));
     let ready = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let schedule_events_supported = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let hello_anchor: Arc<HelloAnchorSlot> = Arc::new(Mutex::new(None));
     let conn_timeout_policy = Arc::new(Mutex::new(timeouts::host_base_policy()));
     let claims = Arc::new(Mutex::new(upgrade::ConnectionClaims::default()));
@@ -1637,6 +1772,7 @@ async fn connection_tracked(
     // the socket reader loop to continuously consume reverse `peer::WireReply` frames.
     let seq_service = service.clone();
     let seq_ready = Arc::clone(&ready);
+    let seq_schedule_events = Arc::clone(&schedule_events_supported);
     let seq_anchor = Arc::clone(&hello_anchor);
     let seq_timeout_policy = Arc::clone(&conn_timeout_policy);
     let seq_claims = Arc::clone(&claims);
@@ -1695,6 +1831,7 @@ async fn connection_tracked(
             let (mut bytes, _) = execute_decoded_request(
                 &seq_service,
                 &seq_ready,
+                &seq_schedule_events,
                 &seq_anchor,
                 &seq_timeout_policy,
                 &seq_claims,
@@ -1731,6 +1868,7 @@ async fn connection_tracked(
         Arc::clone(&subs),
         Arc::clone(&sub_wake),
         out_tx.clone(),
+        Arc::clone(&schedule_events_supported),
     );
 
     const MAX_PREBUFFERED_FRAMES: usize = 256;
@@ -1905,6 +2043,7 @@ async fn connection_tracked(
                     let raw_len = inner_raw.len();
                     let svc = service.clone();
                     let ready_ref = Arc::clone(&ready);
+                    let sched_events_ref = Arc::clone(&schedule_events_supported);
                     let anchor_ref = Arc::clone(&hello_anchor);
                     let timeout_ref = Arc::clone(&conn_timeout_policy);
                     let claims_ref = Arc::clone(&claims);
@@ -1918,6 +2057,7 @@ async fn connection_tracked(
                         if let Ok((payload_bytes, post_action)) = execute_decoded_request(
                             &svc,
                             &ready_ref,
+                            &sched_events_ref,
                             &anchor_ref,
                             &timeout_ref,
                             &claims_ref,
@@ -1958,7 +2098,7 @@ async fn connection_tracked(
                                         // Activate subscriptions strictly AFTER the RPC response is
                                         // enqueued in FIFO `out_tx` so pushed deltas can never overtake
                                         // `SubscribeHost`'s baseline or `SetFocusSession`'s `Ok`.
-                                        action.apply(&sub_ref);
+                                        action.apply(&sub_ref, &svc.state_hub);
                                     }
                                     let _ = ack_rx.await;
                                 }
@@ -2029,6 +2169,11 @@ async fn connection_tracked(
     }
     push_task.abort();
     let _ = push_task.await;
+    if let Ok(mut guard) = subs.lock()
+        && let Some(prev) = guard.focus.take()
+    {
+        service.state_hub.release_focus(&prev.session_id);
+    }
     let seq_res = seq_dispatch_task.await?;
     while mux_tasks.join_next().await.is_some() {}
     drop(out_tx);
@@ -2217,6 +2362,15 @@ fn request_telemetry(request: &Request) -> (&'static str, Option<String>, Option
         Request::ModelsForProvider { .. } => ("models_for_provider", None, None),
         Request::AgentPermissions { .. } => ("agent_permissions", None, None),
         Request::AgentCommands { .. } => ("agent_commands", None, None),
+        Request::ListScheduledTasks { .. } => ("list_scheduled_tasks", None, None),
+        Request::GetScheduledTask { .. } => ("get_scheduled_task", None, None),
+        Request::CreateScheduledTask { .. } => ("create_scheduled_task", None, None),
+        Request::UpdateScheduledTask { .. } => ("update_scheduled_task", None, None),
+        Request::SetScheduledTaskEnabled { .. } => ("set_scheduled_task_enabled", None, None),
+        Request::DeleteScheduledTask { .. } => ("delete_scheduled_task", None, None),
+        Request::RunScheduledTaskNow { .. } => ("run_scheduled_task_now", None, None),
+        Request::ListScheduledRuns { .. } => ("list_scheduled_runs", None, None),
+        Request::PreviewSchedule { .. } => ("preview_schedule", None, None),
         Request::Subagents { session_id, .. } => ("subagents", Some(session_id.clone()), None),
         Request::SubagentTranscript { session_id, .. } => {
             ("subagent_transcript", Some(session_id.clone()), None)
@@ -2824,7 +2978,12 @@ async fn dispatch_admitted(
             provider,
         } => {
             let binary = s.agent_binary(&agent).await?;
-            let project = s.read_pool.read(move |d| d.project(&project_id)).await?;
+            let probe_path = match project_id {
+                Some(pid) => s.read_pool.read(move |d| d.project(&pid)).await?.path,
+                None => workspaces::probe_dir(&s.state_dir)?
+                    .to_string_lossy()
+                    .into_owned(),
+            };
             let _permit = s
                 .command_probes
                 .try_acquire()
@@ -2855,12 +3014,12 @@ async fn dispatch_admitted(
                 store.turn_config(&agent, None, effective_provider)?
             };
             let (commands, skill_paths) =
-                runtime::commands(&binary, &agent, &project.path, &config).await?;
+                runtime::commands(&binary, &agent, &probe_path, &config).await?;
             if let Some(paths) = skill_paths {
                 agents::cache_command_skill_paths(
                     &s.command_skill_paths,
                     &agent,
-                    &project.path,
+                    &probe_path,
                     &config.environment,
                     paths,
                 )
@@ -3273,6 +3432,7 @@ async fn dispatch_admitted(
         }
         Request::RemoveProject { project_id } => {
             db(&s.database, |d| d.remove_project(&project_id))?;
+            s.scheduler.notify();
             Response::Projects {
                 projects: db(&s.database, |d| d.projects())?,
             }
@@ -3563,6 +3723,7 @@ async fn dispatch_admitted(
             server_id,
             after_state_seq,
             after_runtime_seq,
+            subscribe_schedules: _,
         } => {
             let after_rt = after_runtime_seq.unwrap_or(0);
             let effective_after = if server_id == s.server_id {
@@ -3698,14 +3859,21 @@ async fn dispatch_admitted(
             provider_name,
         } => {
             s.agent_binary(&agent).await?;
+            let state_dir = s.state_dir.clone();
             Response::Session {
-                session: runtime::db_async(&s.database, move |d| {
-                    d.create_session_with_provider(
-                        project_id,
+                session: runtime::db_async(&s.database, move |d| match project_id {
+                    Some(pid) if !pid.trim().is_empty() => d.create_session_with_provider(
+                        pid,
                         agent,
                         provider_selection,
                         provider_name,
-                    )
+                    ),
+                    _ => d.create_general_session(
+                        &state_dir,
+                        agent,
+                        provider_selection,
+                        provider_name,
+                    ),
                 })
                 .await?,
             }
@@ -4656,7 +4824,13 @@ async fn dispatch_admitted(
             // behind slow disk scanning before Control::Interrupt is processed.
             snapshot_cancel.store(true, std::sync::atomic::Ordering::Release);
             let (reply, receive) = oneshot::channel();
-            control.send(Control::Interrupt { reply }).await?;
+            control
+                .send(Control::Interrupt {
+                    reply,
+                    expected_request_id: None,
+                    outcome: None,
+                })
+                .await?;
             tokio::time::timeout(timeouts::current().server_control, receive)
                 .await??
                 .map_err(anyhow::Error::msg)?;
@@ -5317,6 +5491,140 @@ async fn dispatch_admitted(
             let (text, truncated) = files::diff(Path::new(&p.path)).await?;
             Response::Content { text, truncated }
         }
+        Request::ListScheduledTasks {
+            project_id,
+            session_id,
+            include_disabled,
+        } => {
+            let tasks = s
+                .read_pool
+                .read(move |d| {
+                    d.list_scheduled_tasks(
+                        project_id.as_deref(),
+                        session_id.as_deref(),
+                        include_disabled,
+                    )
+                })
+                .await?;
+            Response::ScheduledTasks { tasks }
+        }
+        Request::GetScheduledTask {
+            task_id,
+            runs_limit,
+        } => {
+            let limit = usize::try_from(runs_limit.unwrap_or(50)).unwrap_or(50);
+            let (task, runs) = s
+                .read_pool
+                .read(move |d| {
+                    let task = d.get_scheduled_task(&task_id)?;
+                    let (runs, _) = d.list_scheduled_runs(&task_id, limit, None)?;
+                    Ok((task, runs))
+                })
+                .await?;
+            Response::ScheduledTaskDetail {
+                task: Box::new(task),
+                runs,
+            }
+        }
+        Request::CreateScheduledTask { input } => {
+            let binary = s.agent_binary(&input.agent).await?;
+            if let Some(mode) = input
+                .permission_mode
+                .as_deref()
+                .map(str::trim)
+                .filter(|m| !m.is_empty())
+            {
+                let modes = s
+                    .cached_permission_modes(&input.agent, &binary, true)
+                    .await?;
+                if !modes.iter().any(|item| item.id == mode) {
+                    anyhow::bail!("此 Agent 不支持所选权限模式：{mode}");
+                }
+            }
+            let state_dir = s.state_dir.clone();
+            let task = runtime::db_async(&s.database, move |d| {
+                d.create_scheduled_task(&state_dir, input, None)
+            })
+            .await?;
+            s.scheduler.notify();
+            Response::ScheduledTask {
+                task: Box::new(task),
+            }
+        }
+        Request::UpdateScheduledTask { task_id, input } => {
+            let binary = s.agent_binary(&input.agent).await?;
+            if let Some(mode) = input
+                .permission_mode
+                .as_deref()
+                .map(str::trim)
+                .filter(|m| !m.is_empty())
+            {
+                let modes = s
+                    .cached_permission_modes(&input.agent, &binary, true)
+                    .await?;
+                if !modes.iter().any(|item| item.id == mode) {
+                    anyhow::bail!("此 Agent 不支持所选权限模式：{mode}");
+                }
+            }
+            let state_dir = s.state_dir.clone();
+            let task = runtime::db_async(&s.database, move |d| {
+                d.update_scheduled_task(&state_dir, &task_id, input)
+            })
+            .await?;
+            s.scheduler.notify();
+            Response::ScheduledTask {
+                task: Box::new(task),
+            }
+        }
+        Request::SetScheduledTaskEnabled { task_id, enabled } => {
+            let task = runtime::db_async(&s.database, move |d| {
+                d.set_scheduled_task_enabled(&task_id, enabled)
+            })
+            .await?;
+            s.scheduler.notify();
+            Response::ScheduledTask {
+                task: Box::new(task),
+            }
+        }
+        Request::DeleteScheduledTask { task_id } => {
+            let task =
+                runtime::db_async(&s.database, move |d| d.delete_scheduled_task(&task_id)).await?;
+            s.scheduler.notify();
+            Response::ScheduledTask {
+                task: Box::new(task),
+            }
+        }
+        Request::RunScheduledTaskNow { task_id } => {
+            let claimed = runtime::db_async(&s.database, move |d| {
+                d.prepare_manual_run(&task_id, cron::now_secs())
+            })
+            .await?;
+            let run = tokio::spawn(scheduler::execute_claimed_trigger(s.clone(), claimed))
+                .await
+                .map_err(|e| anyhow::anyhow!("定时任务执行异常：{e}"))??;
+            Response::ScheduledRunStarted { run: Box::new(run) }
+        }
+        Request::ListScheduledRuns {
+            task_id,
+            limit,
+            before_id,
+        } => {
+            let limit = usize::try_from(limit.unwrap_or(50)).unwrap_or(50);
+            let (runs, has_more) = s
+                .read_pool
+                .read(move |d| d.list_scheduled_runs(&task_id, limit, before_id.as_deref()))
+                .await?;
+            Response::ScheduledRuns { runs, has_more }
+        }
+        Request::PreviewSchedule {
+            spec,
+            timezone,
+            count,
+        } => {
+            let count = usize::try_from(count.unwrap_or(3)).unwrap_or(3);
+            let preview = cron::preview_schedule(&spec, &timezone, cron::now_secs(), count);
+            Response::SchedulePreview { preview }
+        }
     };
     if let Some(resource) = closed_resource {
         let mut guard = claims
@@ -5405,8 +5713,10 @@ mod send_admission_tests {
                 },
             )])),
             server_id: "fixture".into(),
+            state_dir: dir.to_path_buf(),
             providers: Arc::new(Mutex::new(providers::ProviderStore::open(dir).unwrap())),
             peer_hub: peer_sessions::PeerHub::default(),
+            scheduler: scheduler::SchedulerHandle::new(),
         }
     }
 
@@ -5436,7 +5746,9 @@ mod send_admission_tests {
                     "{}\n",
                     serde_json::to_string(&Request::Hello {
                         version: VERSION,
-                        timeout_profile: None
+                        timeout_profile: None,
+                        timezone: None,
+                        schedule_events: None,
                     })
                     .unwrap()
                 )
@@ -6060,8 +6372,10 @@ mod skill_admission_tests {
                 },
             )])),
             server_id: "fixture".into(),
+            state_dir: dir.to_path_buf(),
             providers: Arc::new(Mutex::new(providers::ProviderStore::open(dir).unwrap())),
             peer_hub: peer_sessions::PeerHub::default(),
+            scheduler: scheduler::SchedulerHandle::new(),
         };
         let mut config = service
             .providers
@@ -6132,8 +6446,10 @@ mod skill_admission_tests {
                 },
             )])),
             server_id: "fixture".into(),
+            state_dir: dir.to_path_buf(),
             providers: Arc::new(Mutex::new(providers::ProviderStore::open(dir).unwrap())),
             peer_hub: peer_sessions::PeerHub::default(),
+            scheduler: scheduler::SchedulerHandle::new(),
         };
         let (started, start) = tokio::sync::oneshot::channel();
         let (release, wait) = tokio::sync::oneshot::channel();
@@ -6221,8 +6537,10 @@ mod skill_admission_tests {
             file_admission: Arc::new(tokio::sync::RwLock::new(())),
             agents,
             server_id: "fixture".into(),
+            state_dir: dir.to_path_buf(),
             providers: Arc::new(Mutex::new(providers::ProviderStore::open(dir).unwrap())),
             peer_hub: peer_sessions::PeerHub::default(),
+            scheduler: scheduler::SchedulerHandle::new(),
         }
     }
 
@@ -6266,6 +6584,8 @@ mod skill_admission_tests {
         let hello = serde_json::to_vec(&Request::Hello {
             version: VERSION,
             timeout_profile: None,
+            timezone: None,
+            schedule_events: None,
         })
         .unwrap();
         client_a.write_all(&hello).await.unwrap();
@@ -6619,6 +6939,8 @@ mod skill_admission_tests {
         let mut hello = serde_json::to_vec(&Request::Hello {
             version: VERSION,
             timeout_profile: None,
+            timezone: None,
+            schedule_events: None,
         })
         .unwrap();
         hello.push(b'\n');
@@ -6993,6 +7315,7 @@ mod skill_admission_tests {
             &service,
             upgrade::Request::PrepareUpgrade {
                 server_id: service.server_id.clone(),
+                preserve_scheduled: false,
             },
             &upgrade_claims,
         )
@@ -7296,6 +7619,7 @@ mod skill_admission_tests {
             &service,
             upgrade::Request::PrepareUpgrade {
                 server_id: service.server_id.clone(),
+                preserve_scheduled: false,
             },
             &upgrade_claims,
         )
@@ -7366,18 +7690,22 @@ mod skill_admission_tests {
 
         // Connection 1 negotiates HighLatency.
         let ready_1 = std::sync::atomic::AtomicBool::new(false);
+        let sched_1 = std::sync::atomic::AtomicBool::new(false);
         let anchor_1 = Mutex::new(None);
         let policy_1 = Mutex::new(timeouts::host_base_policy());
         let claims_1 = Mutex::new(upgrade::ConnectionClaims::default());
         execute_decoded_request(
             &service,
             &ready_1,
+            &sched_1,
             &anchor_1,
             &policy_1,
             &claims_1,
             Ok(Request::Hello {
                 version: VERSION,
                 timeout_profile: Some(continue_protocol::TimeoutProfile::HighLatency),
+                timezone: None,
+                schedule_events: None,
             }),
             None,
             Ok(None),
@@ -7394,18 +7722,22 @@ mod skill_admission_tests {
 
         // Connection 2 connects as Standard (omitting timeout_profile) and must get host_base_policy.
         let ready_2 = std::sync::atomic::AtomicBool::new(false);
+        let sched_2 = std::sync::atomic::AtomicBool::new(false);
         let anchor_2 = Mutex::new(None);
         let policy_2 = Mutex::new(timeouts::host_base_policy());
         let claims_2 = Mutex::new(upgrade::ConnectionClaims::default());
         execute_decoded_request(
             &service,
             &ready_2,
+            &sched_2,
             &anchor_2,
             &policy_2,
             &claims_2,
             Ok(Request::Hello {
                 version: VERSION,
                 timeout_profile: None,
+                timezone: None,
+                schedule_events: None,
             }),
             None,
             Ok(None),
@@ -7422,12 +7754,15 @@ mod skill_admission_tests {
         execute_decoded_request(
             &service,
             &ready_1,
+            &sched_1,
             &anchor_1,
             &policy_1,
             &claims_1,
             Ok(Request::Hello {
                 version: VERSION,
                 timeout_profile: None,
+                timezone: None,
+                schedule_events: None,
             }),
             None,
             Ok(None),

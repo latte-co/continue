@@ -5,13 +5,13 @@ import { TaskOverview } from "./TaskOverview";
 import { useAppLifecycle } from "./appLifecycle";
 import { StatusCenter } from "./StatusCenter";
 import { useStatusNotices, type StatusNotice } from "./statusNotices";
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   DraftStore,
   patchScopedCanvasTask,
   readScopedCanvasTask,
 } from "./drafts";
-import { Folder, PanelRight, SquarePen } from "lucide-react";
+import { Clock, Folder, PanelRight, SquarePen } from "lucide-react";
 import { request, message } from "./api";
 import { closeSideChat, SideChat, sideDraftKey } from "./SideChat";
 import { Conversation } from "./Conversation";
@@ -23,6 +23,18 @@ import { Sidebar } from "./Sidebar";
 import { findVisibleSidebarButton, SidebarToggle } from "./SidebarToggle";
 import { SessionMenuButton } from "./SessionMenuButton";
 import { SkillsPage } from "./SkillsPage";
+import { SchedulesPage, type SchedulePageNavigation } from "./SchedulesPage";
+import { ScheduleEditorDialog } from "./ScheduleEditorDialog";
+import {
+  createInitialFormState,
+  type ScheduleFormState,
+} from "./scheduleFormHelpers";
+import { useSchedules } from "./useSchedules";
+import {
+  isManagedWorkspaceProjectId,
+  type HostedSession,
+} from "./sessionNavigation";
+import type { Effort } from "./protocol";
 import { SettingsPage } from "./SettingsPage";
 import { HostDialogs } from "./HostDialogs";
 import { SideChatRecoveryDialog } from "./SideChatRecoveryDialog";
@@ -59,7 +71,24 @@ export default function App() {
   useAppLifecycle();
   const workbench = useWorkbench();
   const skillsOpen = workbench.modal === "skills";
+  const schedulesOpen = workbench.modal === "schedules";
+  const stageOverlayOpen = skillsOpen || schedulesOpen;
   const [skillsBusy, setSkillsBusy] = useState(false);
+  const [scheduleNav, setScheduleNav] = useState<SchedulePageNavigation>({
+    view: "list",
+  });
+  const [scheduleDialog, setScheduleDialog] = useState<{
+    open: boolean;
+    initialState: ScheduleFormState;
+    editingTaskId?: string | null;
+    focusScheduleTime?: boolean;
+  } | null>(null);
+  const schedules = useSchedules({
+    hosts: workbench.hosts,
+    isHostConnected: workbench.isHostConnected,
+    hostSupportsSchedules: workbench.hostSupportsSchedules,
+    hostConnectionVersions: workbench.hostConnectionVersions,
+  });
   const [mainComposerFocus, setMainComposerFocus] = useState(0);
   const openProjectFile = useCallback(
     (path: string) =>
@@ -152,11 +181,13 @@ export default function App() {
     rightWidth,
     host,
     project,
+    workspaceProject: rawWorkspaceProject,
     session,
     send,
     resize,
     setRetry,
   } = workbench;
+  const workspaceProject = rawWorkspaceProject ?? project;
   const openProjectHtmlPreview = useCallback(
     (target: HtmlPreviewRequest) => {
       try {
@@ -170,7 +201,7 @@ export default function App() {
           focusOpenDesignCanvasFile(workbench.workspaceId, {
             path: target.path,
             hostId,
-            projectId: project?.id,
+            projectId: workspaceProject?.id,
           })
         ) {
           return;
@@ -182,7 +213,7 @@ export default function App() {
             source: target.source,
             hostId,
             hostName: host?.name,
-            project: target.source === "project" ? project : undefined,
+            project: target.source === "project" ? workspaceProject : undefined,
           },
           target.newTab ?? true,
         );
@@ -190,11 +221,13 @@ export default function App() {
         setError(message(cause));
       }
     },
-    [workbench.workspaceId, hostId, host?.name, project, setError],
+    [workbench.workspaceId, hostId, host?.name, workspaceProject, setError],
   );
   const dialogOpen =
-    !!workbench.passwordPrompt || !!workbench.standaloneSideChat;
-  const merged = panel && workbench.workspace.expanded && !skillsOpen;
+    !!workbench.passwordPrompt ||
+    !!workbench.standaloneSideChat ||
+    !!scheduleDialog?.open;
+  const merged = panel && workbench.workspace.expanded && !stageOverlayOpen;
   const conversationHidden = merged && !workbench.workspace.conversationActive;
   const conversationVisible =
     !conversationHidden && !workbench.modal && !dialogOpen;
@@ -308,7 +341,7 @@ export default function App() {
     });
   useStatusNotices(statusNotices);
   const statusCenter =
-    (!workbench.modal || skillsOpen) && !dialogOpen ? (
+    (!workbench.modal || stageOverlayOpen) && !dialogOpen ? (
       <StatusCenter />
     ) : (
       <span className="titlebar-control-slot" aria-hidden="true" />
@@ -316,17 +349,120 @@ export default function App() {
   useEffect(() => {
     workbench.setPredictionVisible(
       !conversationHidden &&
-        !skillsOpen &&
+        !stageOverlayOpen &&
         workbench.modal !== "settings" &&
         !workbench.standaloneSideChat,
     );
   }, [
     conversationHidden,
-    skillsOpen,
+    stageOverlayOpen,
     workbench.modal,
     workbench.standaloneSideChat,
     workbench.setPredictionVisible,
   ]);
+  const activeHostTasks = useMemo(
+    () => schedules.tasksByHost[hostId] ?? [],
+    [schedules.tasksByHost, hostId],
+  );
+  const scheduledTasksById = useMemo(
+    () => new Map(activeHostTasks.map((t) => [t.id, t])),
+    [activeHostTasks],
+  );
+  const linkedScheduleTask = useMemo(() => {
+    if (!session) return undefined;
+    if (session.scheduled_task_id) {
+      return scheduledTasksById.get(session.scheduled_task_id);
+    }
+    return activeHostTasks.find(
+      (t) => t.status === "enabled" && t.target_session_id === session.id,
+    );
+  }, [session, scheduledTasksById, activeHostTasks]);
+  const openScheduleDetail = useCallback(
+    (targetHostId: string, taskId: string) => {
+      setScheduleNav({ view: "detail", hostId: targetHostId, taskId });
+      workbench.setModal("schedules");
+    },
+    [workbench.setModal],
+  );
+  const openQuickScheduleDialog = useCallback(
+    (defaults?: {
+      hostId?: string;
+      projectId?: string;
+      agent?: string;
+      model?: string;
+      effort?: Effort;
+      permissionMode?: string;
+      providerSelection?: import("./protocol").ProviderSelection | null;
+      providerName?: string;
+      prompt?: string;
+      name?: string;
+      targetSessionId?: string;
+    }) => {
+      const targetHostId = defaults?.hostId ?? hostId;
+      const boundProjectId =
+        defaults?.projectId !== undefined
+          ? defaults.projectId
+          : project && !isManagedWorkspaceProjectId(project.id)
+            ? project.id
+            : "";
+      const inheritedProviderSelection =
+        defaults?.providerSelection !== undefined
+          ? defaults.providerSelection
+          : (session?.provider_selection ?? null);
+      const inheritedProviderName =
+        defaults?.providerName !== undefined
+          ? defaults.providerName
+          : (session?.provider_name ?? "");
+      setScheduleDialog({
+        open: true,
+        initialState: createInitialFormState({
+          hostId: targetHostId,
+          projectId: boundProjectId,
+          agent: defaults?.agent ?? session?.agent ?? agent?.id ?? "claude",
+          model: defaults?.model ?? session?.model ?? "",
+          effort: defaults?.effort ?? session?.effort ?? "",
+          permissionMode:
+            defaults?.permissionMode ?? session?.permission_mode ?? "",
+          providerSelection: inheritedProviderSelection,
+          providerName: inheritedProviderName,
+          prompt: defaults?.prompt ?? "",
+          name: defaults?.name ?? "",
+          sessionMode: defaults?.targetSessionId
+            ? "target_session"
+            : "new_session",
+          targetSessionId: defaults?.targetSessionId ?? "",
+        }),
+      });
+    },
+    [hostId, project, session, agent],
+  );
+  const openScheduleForSession = useCallback(
+    (targetSession: HostedSession) => {
+      const lastUserPrompt =
+        targetSession.id === session?.id
+          ? [...events].reverse().find((ev) => ev.event.kind === "user")?.event
+          : undefined;
+      openQuickScheduleDialog({
+        hostId: targetSession.hostId,
+        projectId: isManagedWorkspaceProjectId(targetSession.project_id)
+          ? ""
+          : targetSession.project_id,
+        agent: targetSession.agent,
+        model: targetSession.model ?? "",
+        effort: targetSession.effort ?? undefined,
+        permissionMode: targetSession.permission_mode ?? "",
+        providerSelection: targetSession.provider_selection ?? null,
+        providerName: targetSession.provider_name ?? "",
+        name: targetSession.title,
+        prompt:
+          lastUserPrompt && lastUserPrompt.kind === "user"
+            ? lastUserPrompt.text
+            : "",
+        targetSessionId: targetSession.id,
+      });
+    },
+    [session?.id, events, openQuickScheduleDialog],
+  );
   const supportsSide =
     !!session &&
     workbench.supportsSideChat &&
@@ -484,7 +620,10 @@ export default function App() {
       : undefined;
   const conversationActions =
     !workbench.modal && !dialogOpen ? (
-      <SessionMenuButton state={workbench} />
+      <SessionMenuButton
+        state={workbench}
+        onCreateSchedule={openScheduleForSession}
+      />
     ) : null;
   const overview = (
     <TaskOverview
@@ -513,7 +652,7 @@ export default function App() {
     <SessionMentionsProvider workbench={workbench}>
       <LinkHandling workspaceId={workbench.workspaceId}>
         <div
-          className={`app ${sidebarOpen ? "" : "sidebar-collapsed"}${panel && !skillsOpen ? " workspace-visible" : ""}${merged ? " workspace-merged" : ""}`}
+          className={`app ${sidebarOpen ? "" : "sidebar-collapsed"}${panel && !stageOverlayOpen ? " workspace-visible" : ""}${merged ? " workspace-merged" : ""}`}
           style={
             {
               "--sidebar-width": `${leftWidth}px`,
@@ -525,8 +664,14 @@ export default function App() {
           <Sidebar
             state={workbench}
             subagents={subagents}
+            schedules={schedules}
             historyPending={historyPending}
             statusCenter={sidebarOpen ? statusCenter : null}
+            onOpenSchedules={() => {
+              setScheduleNav({ view: "list" });
+              workbench.setModal("schedules");
+            }}
+            onCreateSchedule={openScheduleForSession}
           />
           <SplitHandle
             label="调整侧栏宽度"
@@ -537,14 +682,14 @@ export default function App() {
           <StageIsland>
             <main
               id="conversation-panel"
-              hidden={skillsOpen}
+              hidden={stageOverlayOpen}
               className={`main${conversationHidden ? " conversation-hidden" : ""}`}
               role={merged ? "tabpanel" : undefined}
               aria-labelledby={
                 merged ? "conversation-workspace-tab" : undefined
               }
-              aria-hidden={conversationHidden || skillsOpen || undefined}
-              inert={conversationHidden || skillsOpen}
+              aria-hidden={conversationHidden || stageOverlayOpen || undefined}
+              inert={conversationHidden || stageOverlayOpen}
             >
               <Topbar
                 className="topbar"
@@ -575,13 +720,32 @@ export default function App() {
                     <span className="titlebar-divider" aria-hidden="true" />
                   )}
                   <div className="topbar-title">
-                    <Folder size={15.5} />
-                    <strong>{project?.name ?? "工作台"}</strong>
-                    <span className="topbar-slash">/</span>
-                    <span>{session?.title ?? "新任务"}</span>
+                    {project ? (
+                      <>
+                        <Folder size={15.5} />
+                        <strong>{project.name}</strong>
+                        <span className="topbar-slash">/</span>
+                        <span>{session?.title ?? "新任务"}</span>
+                      </>
+                    ) : (
+                      <span>{session?.title ?? "新任务"}</span>
+                    )}
                   </div>
                 </div>
                 <div className="topbar-actions">
+                  {linkedScheduleTask && (
+                    <button
+                      type="button"
+                      className="topbar-schedule-pill"
+                      title={`查看定时任务「${linkedScheduleTask.name}」`}
+                      onClick={() =>
+                        openScheduleDetail(hostId, linkedScheduleTask.id)
+                      }
+                    >
+                      <Clock size={12.5} />
+                      <span>{linkedScheduleTask.schedule_summary}</span>
+                    </button>
+                  )}
                   {!merged && conversationActions}
                   {overview}
                   {!panel && (
@@ -669,7 +833,7 @@ export default function App() {
                 }
                 settingsOpen={
                   workbench.modal === "settings" ||
-                  skillsOpen ||
+                  stageOverlayOpen ||
                   conversationHidden
                 }
                 events={events}
@@ -688,10 +852,15 @@ export default function App() {
                 reconnect={() => setRetry((v) => v + 1)}
                 available={agent?.available ?? false}
                 projectName={project?.name}
-                projectId={project?.id}
+                projectId={
+                  project?.id ?? (session ? session.project_id : undefined)
+                }
                 project={project}
                 projects={workbench.projects}
                 hosts={workbench.hosts}
+                hostConnectionStatus={workbench.hostConnectionStatus}
+                supportsManagedWorkspaces={workbench.supportsManagedWorkspaces}
+                supportsScheduledTasks={workbench.supportsScheduledTasks}
                 selectTaskProject={(target) => {
                   try {
                     workbench.selectTaskProject(target);
@@ -699,7 +868,39 @@ export default function App() {
                     setError(message(cause));
                   }
                 }}
+                selectTaskHost={(targetHostId) => {
+                  try {
+                    workbench.selectTaskHost(targetHostId);
+                  } catch (cause) {
+                    setError(message(cause));
+                  }
+                }}
+                clearTaskProject={() => workbench.clearTaskProject()}
                 openProject={workbench.openProject}
+                scheduledTasksById={scheduledTasksById}
+                onOpenScheduleDialog={(defaults) =>
+                  openQuickScheduleDialog(defaults)
+                }
+                onInspectSchedule={(taskId) =>
+                  openScheduleDetail(hostId, taskId)
+                }
+                onRunScheduleNow={async (taskId) => {
+                  try {
+                    const run = await schedules.runNow(hostId, taskId);
+                    if (run.session_id) {
+                      await workbench.openSessionById(hostId, run.session_id);
+                    }
+                  } catch (cause) {
+                    setError(message(cause));
+                  }
+                }}
+                onToggleScheduleEnabled={async (taskId, nextEnabled) => {
+                  try {
+                    await schedules.setEnabled(hostId, taskId, nextEnabled);
+                  } catch (cause) {
+                    setError(message(cause));
+                  }
+                }}
                 send={send}
                 cancel={async () => {
                   if (!session) return false;
@@ -748,7 +949,7 @@ export default function App() {
             <SplitHandle
               label="调整工作区宽度"
               className="resize-handle workspace-resize"
-              hidden={!panel || merged || skillsOpen}
+              hidden={!panel || merged || stageOverlayOpen}
               onPointerDown={(e) => resize(e, "right")}
             />
             <Workspace
@@ -783,7 +984,7 @@ export default function App() {
                         isDraft={tab.draft}
                         hostId={hostId}
                         serverId={workbench.serverId}
-                        projectPath={project?.path}
+                        projectPath={workspaceProject?.path}
                         openFile={openProjectFile}
                         openHtmlPreview={openProjectHtmlPreview}
                         drafts={drafts}
@@ -821,7 +1022,7 @@ export default function App() {
                       workbench.workspace.conversationActive
                     ) &&
                     workbench.modal !== "settings" &&
-                    !skillsOpen &&
+                    !stageOverlayOpen &&
                     !dialogOpen
                   }
                   running={
@@ -829,7 +1030,7 @@ export default function App() {
                     session?.status === "waiting"
                   }
                   hostId={hostId}
-                  project={project}
+                  project={workspaceProject}
                   sessionId={session?.id}
                   connected={connected}
                   events={events}
@@ -849,8 +1050,10 @@ export default function App() {
               toggleSidebar={toggleSidebar}
               hostId={hostId}
               hostName={host.name}
-              project={project}
-              visible={panel && workbench.modal !== "settings" && !skillsOpen}
+              project={workspaceProject}
+              visible={
+                panel && workbench.modal !== "settings" && !stageOverlayOpen
+              }
               connected={connected}
               close={() => {
                 if (merged) {
@@ -914,8 +1117,61 @@ export default function App() {
                 ) : null
               }
             />
+            <SchedulesPage
+              state={workbench}
+              schedules={schedules}
+              active={schedulesOpen}
+              nav={scheduleNav}
+              onNavChange={setScheduleNav}
+              onOpenSession={(targetHostId, targetSessionId) => {
+                void workbench
+                  .openSessionById(targetHostId, targetSessionId)
+                  .catch((cause) => setError(message(cause)));
+              }}
+              onClose={() => {
+                workbench.setModal(null);
+                requestAnimationFrame(() => {
+                  (sidebarOpen
+                    ? document.getElementById("sidebar-schedules")
+                    : findVisibleSidebarButton("[data-sidebar-trigger]")
+                  )?.focus();
+                });
+              }}
+              controls={
+                schedulesOpen && !sidebarOpen ? (
+                  <>
+                    <span className="topbar-controls">
+                      {statusCenter}
+                      <SidebarToggle toggle={toggleSidebar} />
+                    </span>
+                    <span className="titlebar-divider" aria-hidden="true" />
+                  </>
+                ) : null
+              }
+            />
           </StageIsland>
           <HostDialogs state={workbench} />
+          {scheduleDialog?.open && (
+            <ScheduleEditorDialog
+              open
+              editingTaskId={scheduleDialog.editingTaskId}
+              initialState={scheduleDialog.initialState}
+              focusScheduleTime={scheduleDialog.focusScheduleTime}
+              hosts={workbench.hosts}
+              projects={workbench.projects}
+              hostAgents={workbench.hostAgents}
+              hostSupportsSchedules={workbench.hostSupportsSchedules}
+              schedules={schedules}
+              onClose={() => setScheduleDialog(null)}
+              onSaved={(targetHostId, saved) => {
+                setScheduleNav({
+                  view: "detail",
+                  hostId: targetHostId,
+                  taskId: saved.id,
+                });
+              }}
+            />
+          )}
         </div>
         <SettingsPage
           state={workbench}

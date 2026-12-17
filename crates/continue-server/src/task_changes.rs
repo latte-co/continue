@@ -27,6 +27,28 @@ use tokio::{
 // Only the wire preview is capped; captured files and statistics are complete.
 const DIFF_PREVIEW_LIMIT: usize = 512 * 1024;
 
+fn is_managed_workspace_in_state(state_dir: &Path, canonical_root: &Path) -> bool {
+    let Ok(canonical_state) = state_dir.canonicalize() else {
+        return false;
+    };
+    let workspaces = canonical_state.join("workspaces");
+    for subdir in ["sessions", "schedules"] {
+        let base = workspaces.join(subdir);
+        if let Ok(rel) = canonical_root.strip_prefix(&base)
+            && rel.components().next().is_some()
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_forbidden_state_dir(excluded: Option<&Path>, canonical_root: &Path) -> bool {
+    excluded.is_some_and(|state| {
+        canonical_root.starts_with(state) && !is_managed_workspace_in_state(state, canonical_root)
+    })
+}
+
 async fn read_chunks(mut input: impl AsyncRead + Unpin) -> Result<Vec<u8>> {
     let mut bytes = Vec::new();
     let mut chunk = vec![0; 64 * 1024];
@@ -2072,12 +2094,14 @@ impl Snapshot {
             let excluded = storage.and_then(Path::parent);
             let canonical_root = root.canonicalize()?;
             anyhow::ensure!(
-                !excluded.is_some_and(|state| canonical_root.starts_with(state)),
+                !is_forbidden_state_dir(excluded, &canonical_root),
                 "项目目录位于 Server 状态目录内，无法安全采集文件快照"
             );
+            let effective_excluded =
+                excluded.filter(|state| !is_managed_workspace_in_state(state, &canonical_root));
             let (raw_paths, inventory_truncated) = inventory_cancelable(
                 root,
-                excluded,
+                effective_excluded,
                 policy.snapshot_inventory.min(total_cap),
                 external_cancel.as_ref(),
             )
@@ -2307,9 +2331,11 @@ impl Snapshot {
         let excluded = self.storage.as_deref().and_then(Path::parent);
         let canonical_root = root.canonicalize()?;
         anyhow::ensure!(
-            !excluded.is_some_and(|state| canonical_root.starts_with(state)),
+            !is_forbidden_state_dir(excluded, &canonical_root),
             "项目目录位于 Server 状态目录内，无法安全采集文件快照"
         );
+        let effective_excluded =
+            excluded.filter(|state| !is_managed_workspace_in_state(state, &canonical_root));
         let root_meta = std::fs::metadata(root)?;
         if before.root_identity.is_some()
             && before.root_identity != Some((root_meta.dev(), root_meta.ino()))
@@ -2322,7 +2348,7 @@ impl Snapshot {
         let outcome: Result<ChangeSummary> = async {
             let (current_list, mut current_truncated) = inventory_cancelable(
                 root,
-                excluded,
+                effective_excluded,
                 policy.snapshot_inventory.min(sync_cap),
                 None,
             )
@@ -2697,7 +2723,7 @@ impl Snapshot {
         let excluded = self.storage.as_deref().and_then(Path::parent);
         let canonical_root = root.canonicalize()?;
         anyhow::ensure!(
-            !excluded.is_some_and(|state| canonical_root.starts_with(state)),
+            !is_forbidden_state_dir(excluded, &canonical_root),
             "项目目录位于 Server 状态目录内，无法安全采集文件快照"
         );
         let root_meta = std::fs::metadata(root)?;

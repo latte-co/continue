@@ -144,7 +144,7 @@ pub async fn session(c: &mut Client, path: &Path) -> String {
     match ask(
         c,
         Request::CreateSession {
-            project_id: p,
+            project_id: Some(p),
             agent: "claude".into(),
             provider_selection: None,
             provider_name: None,

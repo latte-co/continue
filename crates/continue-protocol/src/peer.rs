@@ -1,9 +1,9 @@
 //! Native-only bidirectional peer session federation frames over an existing host bridge.
 //! Excluded from the WebView protocol surface; routed exclusively by native clients.
 use crate::{
-    CachedSessionSnapshot, PeerHostInfo, PeerSessionCaller, PeerWatchMode, SessionLiveStatus,
-    SessionOverview, SessionSearchHit, SessionSendOutcome, SessionSummaryItem, SessionTurnDetail,
-    SessionWatchOutcome,
+    CachedSessionSnapshot, PeerHostInfo, PeerSessionCaller, PeerWatchMode, ProviderSelection,
+    SessionLiveStatus, SessionOverview, SessionSearchHit, SessionSendOutcome, SessionSummaryItem,
+    SessionTurnDetail, SessionWatchOutcome, TurnProvider,
 };
 use serde::{Deserialize, Serialize};
 
@@ -95,6 +95,18 @@ pub enum Query {
         #[serde(default)]
         note: Option<String>,
     },
+    /// Resolve a fresh App Provider turn snapshot from the desktop hub for a scheduled run.
+    ResolveLaunchConfig {
+        host_id: String,
+        agent: String,
+        provider_selection: ProviderSelection,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        session_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        provider_name: Option<String>,
+        #[serde(default)]
+        is_new_session: bool,
+    },
 }
 
 /// Read-only response returned from the native peer hub back to the requesting host daemon.
@@ -131,6 +143,9 @@ pub enum QueryResult {
     },
     Watched {
         outcome: Box<SessionWatchOutcome>,
+    },
+    LaunchConfig {
+        provider: TurnProvider,
     },
     Error {
         code: String,

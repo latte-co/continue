@@ -16,7 +16,7 @@ async fn create(client: &mut Client, root: &Path, agent: &str) -> String {
     let Response::Session { session } = ask(
         client,
         Request::CreateSession {
-            project_id: project.id,
+            project_id: Some(project.id),
             agent: agent.into(),
             provider_selection: None,
             provider_name: None,
@@ -301,7 +301,9 @@ async fn codex_composer_predictions_are_isolated_source_bound_read_only_and_not_
             &mut client,
             Request::Hello {
                 version: VERSION,
-                timeout_profile: None
+                timeout_profile: None,
+                timezone: None,
+                schedule_events: None,
             }
         )
         .await,

@@ -17,6 +17,7 @@ DEFAULT_TARGETS = (
     "e2e_skills_env",
     "e2e_lifecycle",
     "e2e_peer",
+    "e2e_schedule",
 )
 
 

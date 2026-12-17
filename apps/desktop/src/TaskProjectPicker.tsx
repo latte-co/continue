@@ -1,5 +1,5 @@
 import { useEffect, useId, useRef, useState } from "react";
-import { Check, ChevronDown, Folder, Plus } from "lucide-react";
+import { Check, ChevronDown, Folder, Plus, X } from "lucide-react";
 import type { Host } from "./api";
 import type { HostedProject } from "./projectCatalog";
 
@@ -7,15 +7,21 @@ export function TaskProjectPicker({
   project,
   projects,
   hosts,
+  hostId,
+  allowProjectless = false,
   disabled,
   onSelect,
+  onClearProject,
   onAddProject,
 }: {
   project?: HostedProject;
   projects: HostedProject[];
   hosts: Host[];
+  hostId?: string;
+  allowProjectless?: boolean;
   disabled: boolean;
   onSelect: (project: HostedProject) => void;
+  onClearProject?: () => void;
   onAddProject: () => void;
 }) {
   const [open, setOpen] = useState(false);
@@ -25,13 +31,16 @@ export function TaskProjectPicker({
   const trigger = useRef<HTMLButtonElement>(null);
   const search = useRef<HTMLInputElement>(null);
   const id = useId();
-  const hostName = (hostId: string) =>
-    hosts.find((host) => host.id === hostId)?.name ?? hostId;
-  const hostLabel = (hostId: string) =>
-    hostId === "local" ? "本机" : `SSH · ${hostName(hostId)}`;
+  const hostName = (targetHostId: string) =>
+    hosts.find((host) => host.id === targetHostId)?.name ?? targetHostId;
+  const hostLabel = (targetHostId: string) =>
+    targetHostId === "local" ? "本机" : `SSH · ${hostName(targetHostId)}`;
   const projectDescription = (value: HostedProject) =>
     `${hostLabel(value.hostId)} · ${value.path}`;
-  const filtered = projects.filter((candidate) => {
+  const scopedProjects = hostId
+    ? projects.filter((candidate) => candidate.hostId === hostId)
+    : projects;
+  const filtered = scopedProjects.filter((candidate) => {
     const term = query.trim().toLocaleLowerCase();
     return (
       !term ||
@@ -62,10 +71,14 @@ export function TaskProjectPicker({
       <button
         ref={trigger}
         type="button"
-        className="task-project-trigger"
+        className={`task-project-trigger${project ? "" : " task-project-trigger-empty"}`}
         aria-label="选择任务项目"
         aria-description={project ? projectDescription(project) : undefined}
-        title={project ? projectDescription(project) : undefined}
+        title={
+          project
+            ? projectDescription(project)
+            : "选择项目（不选可直接开始对话）"
+        }
         aria-haspopup="listbox"
         aria-expanded={open}
         aria-controls={open ? id : undefined}
@@ -76,7 +89,7 @@ export function TaskProjectPicker({
           setActive(
             Math.max(
               0,
-              projects.findIndex(
+              scopedProjects.findIndex(
                 (candidate) =>
                   candidate.hostId === project?.hostId &&
                   candidate.id === project?.id,
@@ -87,7 +100,7 @@ export function TaskProjectPicker({
       >
         <Folder size={15} />
         <strong>{project?.name ?? "选择项目"}</strong>
-        {project && project.hostId !== "local" && (
+        {!hostId && project && project.hostId !== "local" && (
           <span className="task-project-host">
             <span>SSH ·</span>
             <span className="task-project-host-name">
@@ -147,7 +160,7 @@ export function TaskProjectPicker({
               >
                 <Folder size={15} />
                 <span className="task-project-name">{candidate.name}</span>
-                <small>{hostLabel(candidate.hostId)}</small>
+                {!hostId && <small>{hostLabel(candidate.hostId)}</small>}
                 {candidate.hostId === project?.hostId &&
                   candidate.id === project?.id && <Check size={14} />}
               </button>
@@ -167,6 +180,22 @@ export function TaskProjectPicker({
           >
             <Plus size={15} /> 新建项目
           </button>
+          {allowProjectless && onClearProject && (
+            <button
+              type="button"
+              className={`task-project-none${!project ? " selected" : ""}`}
+              onClick={() => {
+                onClearProject();
+                setOpen(false);
+                setQuery("");
+                trigger.current?.focus();
+              }}
+            >
+              <X size={15} />
+              <span className="task-project-name">不在项目中工作</span>
+              {!project && <Check size={14} />}
+            </button>
+          )}
         </div>
       )}
     </div>

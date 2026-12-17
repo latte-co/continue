@@ -1,7 +1,9 @@
 //! Versioned, agent-independent desktop/host wire contract.
 pub mod lifecycle;
 pub mod peer;
+pub mod schedule;
 pub mod timeout;
+pub use schedule::*;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 pub use timeout::{RpcTier, TimeoutPolicy, TimeoutProfile, rpc_tier, rpc_tier_for_method};
@@ -123,6 +125,24 @@ pub struct Session {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub idle_ms: Option<f64>,
+    /// Owning workspace classification (`project` for normal user projects, `general` for
+    /// project-less conversations, `schedule` for project-less scheduled tasks).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub workspace_kind: Option<WorkspaceKind>,
+    /// Absolute directory path for host-managed workspaces (`general` / `schedule`) so the
+    /// desktop Workspace panel can open Files and Terminal without listing them as user projects.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub workspace_path: Option<String>,
+    /// Owning scheduled task ID when this conversation was created by or dedicated to a schedule.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub scheduled_task_id: Option<String>,
+    /// Scheduled run ID when this conversation was spawned for a specific schedule execution.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub scheduled_run_id: Option<String>,
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "snake_case")]
@@ -527,6 +547,14 @@ pub enum EventKind {
         text: String,
         request_id: String,
     },
+    /// Metadata marking the immediately following `User` turn as triggered by a scheduled task.
+    ScheduledTrigger {
+        request_id: String,
+        task_id: String,
+        task_name: String,
+        run_id: String,
+        trigger: ScheduledRunTrigger,
+    },
     /// Persisted native-input handoff; does not claim execution has started.
     QueuedMessageSent {
         text: String,
@@ -572,6 +600,31 @@ pub enum EventKind {
     },
     Notice {
         text: String,
+    },
+    /// Structured scheduled-task mutation emitted inline so users can inspect and act on it.
+    ScheduleAction {
+        action: ScheduleActionKind,
+        task_id: String,
+        task_name: String,
+        schedule_summary: String,
+        timezone: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        next_run_at: Option<f64>,
+        session_mode: ScheduleSessionMode,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        project_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        project_name: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        agent: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        permission_mode: Option<String>,
+        status: ScheduledTaskStatus,
     },
 }
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
@@ -846,6 +899,16 @@ pub enum Request {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[ts(optional)]
         timeout_profile: Option<TimeoutProfile>,
+        /// Client's local IANA timezone used as the default timezone for schedule operations.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        timezone: Option<String>,
+        /// Advertises that the client understands schedule-related `EventKind` variants
+        /// (`scheduled_trigger`, `schedule_action`). Older clients omit this field and receive
+        /// downgraded `notice` events with preserved sequence numbers.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        schedule_events: Option<bool>,
     },
     /// Read an existing memory-only prediction; never starts inference.
     ComposerPrediction {
@@ -906,7 +969,9 @@ pub enum Request {
     },
     AgentCommands {
         agent: String,
-        project_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        project_id: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[ts(optional)]
         provider_selection: Option<ProviderSelection>,
@@ -1115,6 +1180,11 @@ pub enum Request {
         #[ts(optional)]
         #[ts(type = "number")]
         after_runtime_seq: Option<u64>,
+        /// Opt in to receive pushed `ServerEvent::SchedulesUpdated` notifications on this stream.
+        /// Older clients omit this field so servers never emit unknown event kinds.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        subscribe_schedules: Option<bool>,
     },
     /// Select or clear the single foreground conversation that receives pushed
     /// `ServerEvent::SessionEvents` on this multiplexed connection. Unfocused conversations
@@ -1157,7 +1227,11 @@ pub enum Request {
         archived: bool,
     },
     CreateSession {
-        project_id: String,
+        /// Optional user project ID. `None` creates a project-less conversation in an isolated
+        /// host-managed workspace.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        project_id: Option<String>,
         agent: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[ts(optional)]
@@ -1529,6 +1603,55 @@ pub enum Request {
         project_id: String,
         path: String,
         section: ChangeSection,
+    },
+    ListScheduledTasks {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        project_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        session_id: Option<String>,
+        #[serde(default)]
+        include_disabled: bool,
+    },
+    GetScheduledTask {
+        task_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        runs_limit: Option<u32>,
+    },
+    CreateScheduledTask {
+        input: ScheduledTaskInput,
+    },
+    UpdateScheduledTask {
+        task_id: String,
+        input: ScheduledTaskInput,
+    },
+    SetScheduledTaskEnabled {
+        task_id: String,
+        enabled: bool,
+    },
+    DeleteScheduledTask {
+        task_id: String,
+    },
+    RunScheduledTaskNow {
+        task_id: String,
+    },
+    ListScheduledRuns {
+        task_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        limit: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        before_id: Option<String>,
+    },
+    PreviewSchedule {
+        spec: ScheduleSpec,
+        timezone: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        count: Option<u32>,
     },
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
@@ -2003,6 +2126,10 @@ pub enum Response {
         long_poll: bool,
         #[serde(default)]
         event_stream: bool,
+        #[serde(default)]
+        managed_workspaces: bool,
+        #[serde(default)]
+        scheduled_tasks: bool,
     },
     Projects {
         projects: Vec<Project>,
@@ -2094,6 +2221,26 @@ pub enum Response {
     Content {
         text: String,
         truncated: bool,
+    },
+    ScheduledTasks {
+        tasks: Vec<ScheduledTask>,
+    },
+    ScheduledTaskDetail {
+        task: Box<ScheduledTask>,
+        runs: Vec<ScheduledRun>,
+    },
+    ScheduledTask {
+        task: Box<ScheduledTask>,
+    },
+    ScheduledRuns {
+        runs: Vec<ScheduledRun>,
+        has_more: bool,
+    },
+    ScheduledRunStarted {
+        run: Box<ScheduledRun>,
+    },
+    SchedulePreview {
+        preview: SchedulePreview,
     },
     SideChatClosed,
     Ok,
@@ -2187,6 +2334,8 @@ pub enum ServerEvent {
     /// Backpressure or lag signal asking the client to run a bounded watermark catch-up.
     /// An empty `session_id` requests a host-wide `SyncSessionStates` reconciliation.
     SessionResyncRequired { session_id: String },
+    /// Lightweight notification that scheduled tasks or runs changed on this host.
+    SchedulesUpdated { server_id: String },
 }
 
 #[cfg(test)]
@@ -2333,25 +2482,67 @@ mod tests {
             request,
             Request::Hello {
                 version: 1,
-                timeout_profile: None
+                timeout_profile: None,
+                timezone: None,
+                schedule_events: None,
             }
         ));
         assert_eq!(
             serde_json::to_string(&Request::Hello {
                 version: 1,
                 timeout_profile: None,
+                timezone: None,
+                schedule_events: None,
             })
             .unwrap(),
             r#"{"method":"hello","version":1}"#
         );
         let scaled_hello: Request =
-            serde_json::from_str(r#"{"method":"hello","version":1,"timeout_profile":"slow_disk"}"#)
+            serde_json::from_str(r#"{"method":"hello","version":1,"timeout_profile":"slow_disk","timezone":"Asia/Shanghai","schedule_events":true}"#)
                 .unwrap();
         assert!(matches!(
             scaled_hello,
             Request::Hello {
                 version: 1,
-                timeout_profile: Some(TimeoutProfile::SlowDisk)
+                timeout_profile: Some(TimeoutProfile::SlowDisk),
+                timezone: Some(tz),
+                schedule_events: Some(true),
+            } if tz == "Asia/Shanghai"
+        ));
+        let create_general: Request =
+            serde_json::from_str(r#"{"method":"create_session","agent":"claude"}"#).unwrap();
+        assert!(matches!(
+            create_general,
+            Request::CreateSession {
+                project_id: None,
+                agent,
+                ..
+            } if agent == "claude"
+        ));
+        let create_project: Request = serde_json::from_str(
+            r#"{"method":"create_session","project_id":"p1","agent":"claude"}"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            create_project,
+            Request::CreateSession {
+                project_id: Some(pid),
+                ..
+            } if pid == "p1"
+        ));
+        let legacy_hello: Response = serde_json::from_value(serde_json::json!({
+            "kind": "hello",
+            "version": 1,
+            "server_id": "legacy",
+            "agents": []
+        }))
+        .unwrap();
+        assert!(matches!(
+            legacy_hello,
+            Response::Hello {
+                managed_workspaces: false,
+                scheduled_tasks: false,
+                ..
             }
         ));
         assert!(serde_json::from_str::<Request>(r#"{"method":"shell","command":"rm"}"#).is_err());
@@ -2497,16 +2688,33 @@ mod session_projection_compatibility {
             server_id: "srv-1".into(),
             after_state_seq: 42,
             after_runtime_seq: Some(7),
+            subscribe_schedules: None,
         };
-        let sub_parsed: Request =
-            serde_json::from_value(serde_json::to_value(&sub_req).unwrap()).unwrap();
+        let sub_val = serde_json::to_value(&sub_req).unwrap();
+        assert!(sub_val.get("subscribe_schedules").is_none());
+        let sub_parsed: Request = serde_json::from_value(sub_val).unwrap();
         assert!(matches!(
             sub_parsed,
             Request::SubscribeHost {
                 server_id,
                 after_state_seq: 42,
                 after_runtime_seq: Some(7),
+                subscribe_schedules: None,
             } if server_id == "srv-1"
+        ));
+        let sub_sched: Request = serde_json::from_value(serde_json::json!({
+            "method": "subscribe_host",
+            "server_id": "srv-1",
+            "after_state_seq": 42,
+            "subscribe_schedules": true,
+        }))
+        .unwrap();
+        assert!(matches!(
+            sub_sched,
+            Request::SubscribeHost {
+                subscribe_schedules: Some(true),
+                ..
+            }
         ));
 
         let focus_req = Request::SetFocusSession {

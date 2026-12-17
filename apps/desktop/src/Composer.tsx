@@ -16,6 +16,7 @@ import {
   ArrowLeft,
   Box,
   ChevronRight,
+  Clock,
   CornerDownRight,
   Cpu,
   FileText,
@@ -43,6 +44,7 @@ import {
   commandTitle,
   composerTrigger,
   appCommandAction,
+  extractScheduleCommandPrompt,
   type AppCommandAction,
   hasCommandArguments,
   isAlwaysNativeCommand,
@@ -189,6 +191,7 @@ interface Props {
   placeholder: string;
   onSubmit: (prompt: string) => Promise<boolean>;
   onOpenSideChat?: (draft?: string) => boolean | Promise<boolean>;
+  onOpenScheduleDialog?: (draft?: string) => void;
   onOpenSubagents?: () => void;
   onOpenModelSettings?: ModelPickerHandle["openMenu"];
   toolbar: (
@@ -756,12 +759,14 @@ function ComposerInner(props: Props, handle: ForwardedRef<ComposerHandle>) {
     }
     setError("");
     setLoading(true);
-    if (!connected || !projectId) {
+    if (!connected || (mode === "files" && !projectId)) {
       if (mode === "commands") {
         setCommands([]);
         setCommandsLoadedScope("");
       }
-      setError("请先连接项目所在主机");
+      setError(
+        !connected ? "请先连接当前主机" : "当前未绑定项目，暂无法浏览项目文件",
+      );
       setLoading(false);
       return;
     }
@@ -772,13 +777,13 @@ function ComposerInner(props: Props, handle: ForwardedRef<ComposerHandle>) {
         mode === "commands"
           ? {
               method: "agent_commands",
-              project_id: projectId,
+              ...(projectId ? { project_id: projectId } : {}),
               agent,
               ...(activeProviderSelection
                 ? { provider_selection: activeProviderSelection }
                 : {}),
             }
-          : { method: "files", project_id: projectId, path },
+          : { method: "files", project_id: projectId!, path },
       )
         .then((response) => {
           if (disposed) return;
@@ -1088,7 +1093,12 @@ function ComposerInner(props: Props, handle: ForwardedRef<ComposerHandle>) {
   const nativeCommands = sideChat
     ? commands.filter((command) => command.kind === "skill")
     : commands;
-  const action = appCommandAction(value, nativeCommands, sideAgent);
+  const action = appCommandAction(
+    value,
+    nativeCommands,
+    sideAgent,
+    !!props.onOpenScheduleDialog,
+  );
   const localNavigation =
     sideChat && action !== "model" && action !== "effort" ? null : action;
   const groupedReferenceMenu =
@@ -1133,6 +1143,7 @@ function ComposerInner(props: Props, handle: ForwardedRef<ComposerHandle>) {
           nativeCommands,
           sideAgent,
           !!props.onOpenSideChat,
+          !!props.onOpenScheduleDialog && !sideChat,
         )
           .filter(
             (item) =>
@@ -1552,7 +1563,7 @@ function ComposerInner(props: Props, handle: ForwardedRef<ComposerHandle>) {
           const response = await request(hostId, {
             method: "agent_commands",
             agent,
-            project_id: projectId!,
+            ...(projectId ? { project_id: projectId } : {}),
             ...(activeProviderSelection
               ? { provider_selection: activeProviderSelection }
               : {}),
@@ -1602,7 +1613,12 @@ function ComposerInner(props: Props, handle: ForwardedRef<ComposerHandle>) {
         )
           return;
       }
-      const uiAction = appCommandAction(value, catalog, sideAgent);
+      const uiAction = appCommandAction(
+        value,
+        catalog,
+        sideAgent,
+        !!props.onOpenScheduleDialog,
+      );
       if (
         uiAction &&
         (!sideChat || uiAction === "model" || uiAction === "effort")
@@ -1700,6 +1716,17 @@ function ComposerInner(props: Props, handle: ForwardedRef<ComposerHandle>) {
   }
   async function openAppCommand(action: AppCommandAction) {
     close();
+    if (action === "schedule") {
+      if (!props.onOpenScheduleDialog) {
+        setNotice("当前主机的 Server 暂不支持定时任务。");
+        return;
+      }
+      const prompt = extractScheduleCommandPrompt(value);
+      props.onOpenScheduleDialog(prompt);
+      onChange("");
+      setNotice("");
+      return;
+    }
     if (action === "side") {
       if (!props.onOpenSideChat) {
         setNotice(
@@ -2146,7 +2173,9 @@ function ComposerInner(props: Props, handle: ForwardedRef<ComposerHandle>) {
                                 ? GitFork
                                 : option.uiAction === "side"
                                   ? CornerDownRight
-                                  : Terminal;
+                                  : option.uiAction === "schedule"
+                                    ? Clock
+                                    : Terminal;
               const folderEntry =
                 option.icon === "folder" && option.id.startsWith("entry:")
                   ? entries.find((item) => `entry:${item.path}` === option.id)

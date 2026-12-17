@@ -485,7 +485,7 @@ async fn skill_metadata_is_host_local_read_only_and_preview_requires_explicit_re
     let Response::Session { session } = ask(
         &mut client,
         Request::CreateSession {
-            project_id: project.id.clone(),
+            project_id: Some(project.id.clone()),
             agent: "claude".into(),
             provider_selection: None,
             provider_name: None,
@@ -653,13 +653,13 @@ async fn skill_management_is_host_local_reversible_and_prompt_free() {
     };
     assert!(warnings.is_empty());
     assert!(!truncated);
-    assert_eq!(skills.len(), 4);
+    assert_eq!(skills.len(), 5);
     assert_eq!(
         skills
             .iter()
             .filter(|s| s.scope == SkillScope::Platform)
             .count(),
-        3
+        4
     );
     let system_id = skills
         .iter()
@@ -823,7 +823,9 @@ async fn skill_import_copies_full_packages_and_rejects_unsafe_content_without_pr
             &mut client,
             Request::Hello {
                 version: VERSION,
-                timeout_profile: None
+                timeout_profile: None,
+                timezone: None,
+                schedule_events: None,
             }
         )
         .await,
@@ -932,7 +934,7 @@ async fn damaged_skill_preferences_do_not_block_agent_sessions_or_command_discov
                 ask(
                     &mut client,
                     Request::AgentCommands {
-                        project_id: current.project_id.clone(),
+                        project_id: Some(current.project_id.clone()),
                         agent: agent.into(),
                         provider: None,
                         provider_selection: None,
@@ -947,7 +949,7 @@ async fn damaged_skill_preferences_do_not_block_agent_sessions_or_command_discov
                 let Response::Session { session } = ask(
                     &mut client,
                     Request::CreateSession {
-                        project_id: current.project_id.clone(),
+                        project_id: Some(current.project_id.clone()),
                         agent: agent.into(),
                         provider_selection: None,
                         provider_name: None,
@@ -981,7 +983,9 @@ async fn skill_file_upload_installs_globally_and_rejects_foreign_attachment_path
             &mut client,
             Request::Hello {
                 version: VERSION,
-                timeout_profile: None
+                timeout_profile: None,
+                timezone: None,
+                schedule_events: None,
             }
         )
         .await,

@@ -42,7 +42,7 @@ async fn session(client: &mut Client, root: &Path) -> String {
     let Response::Session { session } = ask(
         client,
         Request::CreateSession {
-            project_id: project.id,
+            project_id: Some(project.id),
             agent: "traex".into(),
             provider_selection: None,
             provider_name: None,
@@ -605,6 +605,8 @@ async fn traex_discovery_open_stream_reconnect_resume_and_queue_use_the_selected
         Request::Hello {
             version: VERSION,
             timeout_profile: None,
+            timezone: None,
+            schedule_events: None,
         },
     )
     .await
@@ -1181,6 +1183,8 @@ async fn traex_queue_metadata_survives_restart_without_an_installed_cli() {
         Request::Hello {
             version: VERSION,
             timeout_profile: None,
+            timezone: None,
+            schedule_events: None,
         },
     )
     .await
@@ -1615,6 +1619,7 @@ async fn traex_platform_instructions_preserve_native_text_on_start_resume_and_di
         "platform:continue-context",
         "platform:latte-continue-sessions",
         "platform:continue-design-canvas",
+        "platform:latte-continue-schedules",
     ] {
         assert!(matches!(
             ask(

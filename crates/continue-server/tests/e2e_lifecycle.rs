@@ -661,7 +661,7 @@ async fn rejected_send_at_64_session_cap_preserves_unconfirmed_close_record() {
         let Response::Session { session: s } = ask(
             &mut client,
             Request::CreateSession {
-                project_id: proj.id.clone(),
+                project_id: Some(proj.id.clone()),
                 agent: "claude".into(),
                 provider_selection: None,
                 provider_name: None,
@@ -689,7 +689,7 @@ async fn rejected_send_at_64_session_cap_preserves_unconfirmed_close_record() {
     let Response::Session { session: target } = ask(
         &mut client,
         Request::CreateSession {
-            project_id: proj.id,
+            project_id: Some(proj.id),
             agent: "claude".into(),
             provider_selection: None,
             provider_name: None,
@@ -839,7 +839,7 @@ async fn sibling_session_turn_overlapping_unconfirmed_exit_stays_undo_fenced_aft
     let Response::Session { session: session_a } = ask(
         &mut client,
         Request::CreateSession {
-            project_id: proj.id.clone(),
+            project_id: Some(proj.id.clone()),
             agent: "claude".into(),
             provider_selection: None,
             provider_name: None,
@@ -852,7 +852,7 @@ async fn sibling_session_turn_overlapping_unconfirmed_exit_stays_undo_fenced_aft
     let Response::Session { session: session_b } = ask(
         &mut client,
         Request::CreateSession {
-            project_id: proj.id,
+            project_id: Some(proj.id),
             agent: "claude".into(),
             provider_selection: None,
             provider_name: None,

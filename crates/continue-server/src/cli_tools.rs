@@ -1,9 +1,13 @@
 //! Built-in `latte-continue` CLI runtime, authenticated socket server, and watcher dispatcher.
-use crate::{peer_sessions, runtime::db};
+use crate::{cron, peer_sessions, runtime::db, store};
 use anyhow::{Context, Result, bail};
+use chrono::{DateTime, Utc};
 use continue_protocol::{
-    MAX_FRAME, PeerHostInfo, PeerWatchMode, SessionLiveStatus, SessionOverview, SessionSearchHit,
-    SessionSendOutcome, SessionSummaryItem, SessionTurnDetail, SessionWatchOutcome,
+    EventKind, MAX_FRAME, PeerHostInfo, PeerWatchMode, ScheduleActionKind, ScheduleMisfirePolicy,
+    ScheduleNotifyPolicy, ScheduleOverlapPolicy, SchedulePreview, ScheduleSessionMode,
+    ScheduleSpec, ScheduledRun, ScheduledTask, ScheduledTaskInput, SessionLiveStatus,
+    SessionOverview, SessionSearchHit, SessionSendOutcome, SessionSummaryItem, SessionTurnDetail,
+    SessionWatchOutcome, WorkspaceKind,
     peer::{Query, QueryResult},
 };
 use futures_util::StreamExt;
@@ -117,18 +121,101 @@ enum CliCommand {
         mode: PeerWatchMode,
         note: Option<String>,
     },
+    ScheduleList {
+        scope: String,
+        status: String,
+    },
+    ScheduleShow {
+        task_id: String,
+        runs: u32,
+    },
+    ScheduleRuns {
+        task_id: String,
+        limit: u32,
+    },
+    SchedulePreview {
+        cron: Option<String>,
+        every: Option<String>,
+        at: Option<String>,
+        tz: Option<String>,
+        count: u32,
+    },
+    ScheduleCreate {
+        name: Option<String>,
+        prompt: String,
+        cron: Option<String>,
+        every: Option<String>,
+        at: Option<String>,
+        tz: Option<String>,
+        project: String,
+        session_mode: ScheduleSessionMode,
+        overlap: ScheduleOverlapPolicy,
+        misfire: ScheduleMisfirePolicy,
+        timeout_secs: Option<u64>,
+        max_runs: Option<u32>,
+        paused: bool,
+    },
+    ScheduleUpdate {
+        task_id: String,
+        name: Option<String>,
+        prompt: Option<String>,
+        cron: Option<String>,
+        every: Option<String>,
+        at: Option<String>,
+        tz: Option<String>,
+        project: Option<String>,
+        session_mode: Option<ScheduleSessionMode>,
+        overlap: Option<ScheduleOverlapPolicy>,
+        misfire: Option<ScheduleMisfirePolicy>,
+        timeout_secs: Option<u64>,
+        max_runs: Option<u32>,
+    },
+    SchedulePause {
+        task_id: String,
+    },
+    ScheduleResume {
+        task_id: String,
+    },
+    ScheduleRun {
+        task_id: String,
+    },
+    ScheduleDelete {
+        task_id: String,
+    },
 }
 
 impl CliCommand {
+    fn is_schedule_command(&self) -> bool {
+        matches!(
+            self,
+            Self::ScheduleList { .. }
+                | Self::ScheduleShow { .. }
+                | Self::ScheduleRuns { .. }
+                | Self::SchedulePreview { .. }
+                | Self::ScheduleCreate { .. }
+                | Self::ScheduleUpdate { .. }
+                | Self::SchedulePause { .. }
+                | Self::ScheduleResume { .. }
+                | Self::ScheduleRun { .. }
+                | Self::ScheduleDelete { .. }
+        )
+    }
+
     fn client_timeout_secs(&self) -> u64 {
         let policy = crate::timeouts::current();
         match self {
             Self::Wait { timeout_secs, .. } => (*timeout_secs)
                 .clamp(1, 300)
                 .saturating_add(policy.client_control.as_secs()),
-            Self::Send { .. } | Self::Event { .. } | Self::Watch { .. } => {
-                policy.cli_mutation_timeout.as_secs()
-            }
+            Self::Send { .. }
+            | Self::Event { .. }
+            | Self::Watch { .. }
+            | Self::ScheduleCreate { .. }
+            | Self::ScheduleUpdate { .. }
+            | Self::SchedulePause { .. }
+            | Self::ScheduleResume { .. }
+            | Self::ScheduleRun { .. }
+            | Self::ScheduleDelete { .. } => policy.cli_mutation_timeout.as_secs(),
             _ => policy.cli_read_timeout.as_secs(),
         }
     }
@@ -179,6 +266,29 @@ enum CliWireResponse {
     },
     Watched {
         outcome: Box<SessionWatchOutcome>,
+    },
+    Schedules {
+        tasks: Vec<ScheduledTask>,
+    },
+    ScheduleDetail {
+        task: Box<ScheduledTask>,
+        runs: Vec<ScheduledRun>,
+    },
+    ScheduleRuns {
+        task_id: String,
+        runs: Vec<ScheduledRun>,
+        has_more: bool,
+    },
+    SchedulePreview {
+        preview: SchedulePreview,
+    },
+    ScheduleMutated {
+        action: ScheduleActionKind,
+        task: Box<ScheduledTask>,
+    },
+    ScheduleRunStarted {
+        task: Box<ScheduledTask>,
+        run: Box<ScheduledRun>,
     },
     Error {
         message: String,
@@ -257,34 +367,62 @@ pub fn is_sessions_tool_active(settings_dir: &Path) -> bool {
         )
 }
 
+/// Returns true when both `serve()` CLI tools are provisioned AND the built-in
+/// `Continue Schedules` platform skill is enabled on this host.
+pub fn is_schedules_tool_active(settings_dir: &Path) -> bool {
+    is_provisioned(settings_dir)
+        && crate::skills::is_platform_skill_enabled(
+            settings_dir,
+            crate::skills::BUILTIN_SCHEDULES_ID,
+        )
+}
+
 /// Pre-allowed `latte-continue` subcommands for Claude private launch settings.
-/// Actual session access remains strictly gated by per-session HMAC tokens and `@` grants.
-pub fn claude_allowed_tools() -> Vec<String> {
-    vec![
-        "Bash(latte-continue hosts*)".into(),
-        "Bash(latte-continue list*)".into(),
-        "Bash(latte-continue ls*)".into(),
-        "Bash(latte-continue search*)".into(),
-        "Bash(latte-continue show*)".into(),
-        "Bash(latte-continue overview*)".into(),
-        "Bash(latte-continue turn*)".into(),
-        "Bash(latte-continue status*)".into(),
-        "Bash(latte-continue wait*)".into(),
-        "Bash(latte-continue send*)".into(),
-        "Bash(latte-continue event*)".into(),
-        "Bash(latte-continue notify*)".into(),
-        "Bash(latte-continue watch*)".into(),
-    ]
+/// Session access remains gated by per-session HMAC tokens and `@` grants.
+/// Schedule write mutations are intentionally excluded so they require native approval.
+pub fn claude_allowed_tools(settings_dir: &Path) -> Vec<String> {
+    let mut tools = Vec::new();
+    if is_sessions_tool_active(settings_dir) {
+        tools.extend([
+            "Bash(latte-continue hosts*)".into(),
+            "Bash(latte-continue list*)".into(),
+            "Bash(latte-continue ls*)".into(),
+            "Bash(latte-continue search*)".into(),
+            "Bash(latte-continue show*)".into(),
+            "Bash(latte-continue overview*)".into(),
+            "Bash(latte-continue turn*)".into(),
+            "Bash(latte-continue status*)".into(),
+            "Bash(latte-continue wait*)".into(),
+            "Bash(latte-continue send*)".into(),
+            "Bash(latte-continue event*)".into(),
+            "Bash(latte-continue notify*)".into(),
+            "Bash(latte-continue watch*)".into(),
+        ]);
+    }
+    if is_schedules_tool_active(settings_dir) {
+        tools.extend([
+            "Bash(latte-continue schedule list*)".into(),
+            "Bash(latte-continue schedule ls*)".into(),
+            "Bash(latte-continue schedule show*)".into(),
+            "Bash(latte-continue schedule runs*)".into(),
+            "Bash(latte-continue schedule preview*)".into(),
+            "Bash(latte-continue cron list*)".into(),
+            "Bash(latte-continue cron show*)".into(),
+            "Bash(latte-continue cron runs*)".into(),
+            "Bash(latte-continue cron preview*)".into(),
+        ]);
+    }
+    tools
 }
 
 /// Inject `PATH` (`state_dir/bin` prepended), `LATTE_CONTINUE_SOCKET`, and a session-scoped
-/// `LATTE_CONTINUE_TOKEN` into a supervised Agent child process when `Continue Sessions` is enabled.
+/// `LATTE_CONTINUE_TOKEN` into a supervised Agent child process when any Continue CLI skill is enabled.
 pub fn configure_agent_command(
     command: &mut tokio::process::Command,
     settings_dir: &Path,
     session_id: &str,
 ) {
-    if !is_sessions_tool_active(settings_dir) {
+    if !is_sessions_tool_active(settings_dir) && !is_schedules_tool_active(settings_dir) {
         return;
     }
     let Ok(canonical) = settings_dir.canonicalize() else {
@@ -347,35 +485,50 @@ pub(crate) async fn handle_cli_connection(
         return Ok(());
     };
     let line = line?;
-    let response = if !crate::skills::is_platform_skill_enabled(
-        &state_dir,
-        crate::skills::BUILTIN_SESSIONS_ID,
-    ) {
-        CliWireResponse::Error {
-            message:
-                "当前主机已在「技能 → 平台内置」中禁用 Continue Sessions，请重新启用后再调用对话工具"
-                    .into(),
-        }
-    } else {
-        match serde_json::from_str::<CliWireRequest>(&line) {
-            Ok(req) => match verify_caller_token(&secret, &req.token) {
-                Some(caller_session_id) => {
-                    dispatch_cli_command(
-                        req.command,
-                        caller_session_id.as_deref(),
-                        &service,
-                        &caller_liveness,
-                    )
-                    .await
+    let response = match serde_json::from_str::<CliWireRequest>(&line) {
+        Ok(req) => {
+            let skill_enabled = if req.command.is_schedule_command() {
+                crate::skills::is_platform_skill_enabled(
+                    &state_dir,
+                    crate::skills::BUILTIN_SCHEDULES_ID,
+                )
+            } else {
+                crate::skills::is_platform_skill_enabled(
+                    &state_dir,
+                    crate::skills::BUILTIN_SESSIONS_ID,
+                )
+            };
+            if !skill_enabled {
+                let name = if req.command.is_schedule_command() {
+                    "Continue Schedules"
+                } else {
+                    "Continue Sessions"
+                };
+                CliWireResponse::Error {
+                    message: format!(
+                        "当前主机已在「技能 → 平台内置」中禁用 {name}，请重新启用后再调用此工具"
+                    ),
                 }
-                None => CliWireResponse::Error {
-                    message: "latte-continue 会话令牌无效或已过期".into(),
-                },
-            },
-            Err(error) => CliWireResponse::Error {
-                message: format!("latte-continue 请求格式无效：{error}"),
-            },
+            } else {
+                match verify_caller_token(&secret, &req.token) {
+                    Some(caller_session_id) => {
+                        dispatch_cli_command(
+                            req.command,
+                            caller_session_id.as_deref(),
+                            &service,
+                            &caller_liveness,
+                        )
+                        .await
+                    }
+                    None => CliWireResponse::Error {
+                        message: "latte-continue 会话令牌无效或已过期".into(),
+                    },
+                }
+            }
         }
+        Err(error) => CliWireResponse::Error {
+            message: format!("latte-continue 请求格式无效：{error}"),
+        },
     };
     let mut bytes = serde_json::to_vec(&response)?;
     if bytes.len() > MAX_FRAME {
@@ -713,7 +866,574 @@ async fn dispatch_cli_command(
                 },
             }
         }
+        CliCommand::ScheduleList { scope, status } => {
+            let include_disabled = status != "enabled";
+            let res = db(&service.database, |d| {
+                let (project_filter, session_filter) = match (scope.as_str(), caller_session_id) {
+                    ("session", Some(sid)) => (None, Some(sid.to_owned())),
+                    ("project", Some(sid)) => {
+                        let sess = d.session(sid)?;
+                        let kind = d.project_kind(&sess.project_id)?;
+                        if kind == WorkspaceKind::Project {
+                            (Some(sess.project_id), None)
+                        } else {
+                            (None, Some(sid.to_owned()))
+                        }
+                    }
+                    _ => (None, None),
+                };
+                let mut tasks = d.list_scheduled_tasks(
+                    project_filter.as_deref(),
+                    session_filter.as_deref(),
+                    include_disabled,
+                )?;
+                if status == "paused" {
+                    tasks.retain(|t| t.status != continue_protocol::ScheduledTaskStatus::Enabled);
+                }
+                Ok(tasks)
+            });
+            match res {
+                Ok(tasks) => CliWireResponse::Schedules { tasks },
+                Err(error) => CliWireResponse::Error {
+                    message: format!("{error:#}"),
+                },
+            }
+        }
+        CliCommand::ScheduleShow { task_id, runs } => {
+            let limit = usize::try_from(runs).unwrap_or(10).clamp(1, 50);
+            match db(&service.database, |d| {
+                let task = d.get_scheduled_task(&task_id)?;
+                let (history, _) = d.list_scheduled_runs(&task_id, limit, None)?;
+                Ok((task, history))
+            }) {
+                Ok((task, runs)) => CliWireResponse::ScheduleDetail {
+                    task: Box::new(task),
+                    runs,
+                },
+                Err(error) => CliWireResponse::Error {
+                    message: format!("{error:#}"),
+                },
+            }
+        }
+        CliCommand::ScheduleRuns { task_id, limit } => {
+            let limit = usize::try_from(limit).unwrap_or(20).clamp(1, 100);
+            match db(&service.database, |d| {
+                d.list_scheduled_runs(&task_id, limit, None)
+            }) {
+                Ok((runs, has_more)) => CliWireResponse::ScheduleRuns {
+                    task_id,
+                    runs,
+                    has_more,
+                },
+                Err(error) => CliWireResponse::Error {
+                    message: format!("{error:#}"),
+                },
+            }
+        }
+        CliCommand::SchedulePreview {
+            cron: cron_expr,
+            every,
+            at,
+            tz,
+            count,
+        } => {
+            let timezone = tz.unwrap_or_else(|| service.scheduler.default_timezone());
+            match build_schedule_spec(
+                cron_expr.as_deref(),
+                every.as_deref(),
+                at.as_deref(),
+                &timezone,
+            ) {
+                Ok(spec) => {
+                    let preview = cron::preview_schedule(
+                        &spec,
+                        &timezone,
+                        cron::now_secs(),
+                        usize::try_from(count).unwrap_or(3),
+                    );
+                    CliWireResponse::SchedulePreview { preview }
+                }
+                Err(error) => CliWireResponse::Error {
+                    message: format!("{error:#}"),
+                },
+            }
+        }
+        CliCommand::ScheduleCreate {
+            name,
+            prompt,
+            cron: cron_expr,
+            every,
+            at,
+            tz,
+            project,
+            session_mode,
+            overlap,
+            misfire,
+            timeout_secs,
+            max_runs,
+            paused,
+        } => {
+            let timezone = tz.unwrap_or_else(|| service.scheduler.default_timezone());
+            let spec = match build_schedule_spec(
+                cron_expr.as_deref(),
+                every.as_deref(),
+                at.as_deref(),
+                &timezone,
+            ) {
+                Ok(s) => s,
+                Err(error) => {
+                    return CliWireResponse::Error {
+                        message: format!("{error:#}"),
+                    };
+                }
+            };
+            let created = db(&service.database, |d| {
+                let caller = ensure_schedule_write_allowed(d, caller_session_id, true)?;
+                let project_id = resolve_cli_project_scope(d, caller.as_ref(), &project)?;
+                let target_session_id = match session_mode {
+                    ScheduleSessionMode::TargetSession => caller.as_ref().map(|s| s.id.clone()),
+                    _ => None,
+                };
+                let (agent, model, effort, permission_mode, provider_selection, provider_name) =
+                    if let Some(sess) = &caller {
+                        (
+                            sess.agent.clone(),
+                            sess.model.clone(),
+                            sess.effort,
+                            sess.permission_mode.clone(),
+                            sess.provider_selection.clone(),
+                            sess.provider_name.clone(),
+                        )
+                    } else {
+                        ("claude".to_owned(), None, None, None, None, None)
+                    };
+                let input = ScheduledTaskInput {
+                    project_id,
+                    name: name.unwrap_or_default(),
+                    prompt,
+                    spec,
+                    timezone,
+                    agent,
+                    model,
+                    effort,
+                    permission_mode,
+                    provider_selection,
+                    provider_name,
+                    session_mode,
+                    target_session_id,
+                    overlap_policy: overlap,
+                    misfire_policy: misfire,
+                    timeout_secs,
+                    max_runs,
+                    expires_at: None,
+                    max_consecutive_failures: None,
+                    notify_policy: ScheduleNotifyPolicy::ErrorsAndWaiting,
+                    enabled: Some(!paused),
+                };
+                let task = d.create_scheduled_task(
+                    &service.state_dir,
+                    input,
+                    caller.as_ref().map(|s| s.id.clone()),
+                )?;
+                if let Some(sess) = &caller {
+                    emit_schedule_action_event(d, &sess.id, ScheduleActionKind::Created, &task)?;
+                }
+                Ok(task)
+            });
+            match created {
+                Ok(task) => {
+                    service.scheduler.notify();
+                    CliWireResponse::ScheduleMutated {
+                        action: ScheduleActionKind::Created,
+                        task: Box::new(task),
+                    }
+                }
+                Err(error) => CliWireResponse::Error {
+                    message: format!("{error:#}"),
+                },
+            }
+        }
+        CliCommand::ScheduleUpdate {
+            task_id,
+            name,
+            prompt,
+            cron: cron_expr,
+            every,
+            at,
+            tz,
+            project,
+            session_mode,
+            overlap,
+            misfire,
+            timeout_secs,
+            max_runs,
+        } => {
+            let updated = db(&service.database, |d| {
+                let caller = ensure_schedule_write_allowed(d, caller_session_id, true)?;
+                let existing = d.get_scheduled_task(&task_id)?;
+                if let Some(sess) = caller.as_ref() {
+                    ensure_schedule_task_authorized(d, sess, &existing, true)?;
+                }
+                let timezone = tz.unwrap_or_else(|| existing.timezone.clone());
+                let spec = if cron_expr.is_some() || every.is_some() || at.is_some() {
+                    build_schedule_spec(
+                        cron_expr.as_deref(),
+                        every.as_deref(),
+                        at.as_deref(),
+                        &timezone,
+                    )?
+                } else {
+                    existing.spec.clone()
+                };
+                let project_id = match project.as_deref() {
+                    Some(scope) => resolve_cli_project_scope(d, caller.as_ref(), scope)?,
+                    None => existing.project_id.clone(),
+                };
+                let new_mode = session_mode.unwrap_or(existing.session_mode);
+                let target_session_id = match new_mode {
+                    ScheduleSessionMode::TargetSession => {
+                        if let Some(sess) = caller.as_ref() {
+                            if existing.session_mode == ScheduleSessionMode::TargetSession
+                                && existing.target_session_id.as_deref() == Some(sess.id.as_str())
+                            {
+                                existing.target_session_id.clone()
+                            } else {
+                                Some(sess.id.clone())
+                            }
+                        } else {
+                            existing.target_session_id.clone()
+                        }
+                    }
+                    ScheduleSessionMode::DedicatedSession => None,
+                    ScheduleSessionMode::NewSession => None,
+                };
+                let input = ScheduledTaskInput {
+                    project_id,
+                    name: name.unwrap_or_else(|| existing.name.clone()),
+                    prompt: prompt.unwrap_or_else(|| existing.prompt.clone()),
+                    spec,
+                    timezone,
+                    agent: existing.agent.clone(),
+                    model: existing.model.clone(),
+                    effort: existing.effort,
+                    permission_mode: existing.permission_mode.clone(),
+                    provider_selection: existing.provider_selection.clone(),
+                    provider_name: existing.provider_name.clone(),
+                    session_mode: new_mode,
+                    target_session_id,
+                    overlap_policy: overlap.unwrap_or(existing.overlap_policy),
+                    misfire_policy: misfire.unwrap_or(existing.misfire_policy.clone()),
+                    timeout_secs: timeout_secs.or(Some(existing.timeout_secs)),
+                    max_runs: max_runs.or(existing.max_runs),
+                    expires_at: existing.expires_at,
+                    max_consecutive_failures: Some(existing.max_consecutive_failures),
+                    notify_policy: existing.notify_policy,
+                    enabled: Some(
+                        existing.status == continue_protocol::ScheduledTaskStatus::Enabled,
+                    ),
+                };
+                let task = d.update_scheduled_task(&service.state_dir, &task_id, input)?;
+                if let Some(sess) = &caller {
+                    emit_schedule_action_event(d, &sess.id, ScheduleActionKind::Updated, &task)?;
+                }
+                Ok(task)
+            });
+            match updated {
+                Ok(task) => {
+                    service.scheduler.notify();
+                    CliWireResponse::ScheduleMutated {
+                        action: ScheduleActionKind::Updated,
+                        task: Box::new(task),
+                    }
+                }
+                Err(error) => CliWireResponse::Error {
+                    message: format!("{error:#}"),
+                },
+            }
+        }
+        CliCommand::SchedulePause { task_id } => {
+            let res = db(&service.database, |d| {
+                let caller = ensure_schedule_write_allowed(d, caller_session_id, false)?;
+                let existing = d.get_scheduled_task(&task_id)?;
+                if let Some(sess) = caller.as_ref() {
+                    ensure_schedule_task_authorized(d, sess, &existing, false)?;
+                }
+                let task = d.set_scheduled_task_enabled(&task_id, false)?;
+                if let Some(sess) = &caller {
+                    emit_schedule_action_event(d, &sess.id, ScheduleActionKind::Paused, &task)?;
+                }
+                Ok(task)
+            });
+            match res {
+                Ok(task) => {
+                    service.scheduler.notify();
+                    CliWireResponse::ScheduleMutated {
+                        action: ScheduleActionKind::Paused,
+                        task: Box::new(task),
+                    }
+                }
+                Err(error) => CliWireResponse::Error {
+                    message: format!("{error:#}"),
+                },
+            }
+        }
+        CliCommand::ScheduleResume { task_id } => {
+            let res = db(&service.database, |d| {
+                let caller = ensure_schedule_write_allowed(d, caller_session_id, true)?;
+                let existing = d.get_scheduled_task(&task_id)?;
+                if let Some(sess) = caller.as_ref() {
+                    ensure_schedule_task_authorized(d, sess, &existing, true)?;
+                }
+                let task = d.set_scheduled_task_enabled(&task_id, true)?;
+                if let Some(sess) = &caller {
+                    emit_schedule_action_event(d, &sess.id, ScheduleActionKind::Resumed, &task)?;
+                }
+                Ok(task)
+            });
+            match res {
+                Ok(task) => {
+                    service.scheduler.notify();
+                    CliWireResponse::ScheduleMutated {
+                        action: ScheduleActionKind::Resumed,
+                        task: Box::new(task),
+                    }
+                }
+                Err(error) => CliWireResponse::Error {
+                    message: format!("{error:#}"),
+                },
+            }
+        }
+        CliCommand::ScheduleRun { task_id } => {
+            let prep = db(&service.database, |d| {
+                let caller = ensure_schedule_write_allowed(d, caller_session_id, true)?;
+                let existing = d.get_scheduled_task(&task_id)?;
+                if let Some(sess) = caller.as_ref() {
+                    ensure_schedule_task_authorized(d, sess, &existing, true)?;
+                }
+                let claimed = d.prepare_manual_run(&task_id, cron::now_secs())?;
+                Ok((caller, claimed))
+            });
+            match prep {
+                Ok((caller, claimed)) => {
+                    let task_snapshot = claimed.task.clone();
+                    match crate::scheduler::execute_claimed_trigger(service.clone(), claimed).await
+                    {
+                        Ok(run) => {
+                            if let Some(sess) = &caller {
+                                let _ = db(&service.database, |d| {
+                                    emit_schedule_action_event(
+                                        d,
+                                        &sess.id,
+                                        ScheduleActionKind::Triggered,
+                                        &task_snapshot,
+                                    )
+                                });
+                            }
+                            CliWireResponse::ScheduleRunStarted {
+                                task: Box::new(task_snapshot),
+                                run: Box::new(run),
+                            }
+                        }
+                        Err(error) => CliWireResponse::Error {
+                            message: format!("{error:#}"),
+                        },
+                    }
+                }
+                Err(error) => CliWireResponse::Error {
+                    message: format!("{error:#}"),
+                },
+            }
+        }
+        CliCommand::ScheduleDelete { task_id } => {
+            let res = db(&service.database, |d| {
+                let caller = ensure_schedule_write_allowed(d, caller_session_id, true)?;
+                let existing = d.get_scheduled_task(&task_id)?;
+                if let Some(sess) = caller.as_ref() {
+                    ensure_schedule_task_authorized(d, sess, &existing, false)?;
+                }
+                let task = d.delete_scheduled_task(&task_id)?;
+                if let Some(sess) = &caller {
+                    emit_schedule_action_event(d, &sess.id, ScheduleActionKind::Deleted, &task)?;
+                }
+                Ok(task)
+            });
+            match res {
+                Ok(task) => {
+                    service.scheduler.notify();
+                    CliWireResponse::ScheduleMutated {
+                        action: ScheduleActionKind::Deleted,
+                        task: Box::new(task),
+                    }
+                }
+                Err(error) => CliWireResponse::Error {
+                    message: format!("{error:#}"),
+                },
+            }
+        }
     }
+}
+
+fn ensure_schedule_write_allowed(
+    d: &store::Store,
+    caller_session_id: Option<&str>,
+    block_inside_scheduled_run: bool,
+) -> Result<Option<continue_protocol::Session>> {
+    let Some(sid) = caller_session_id else {
+        return Ok(None);
+    };
+    if d.side_parent(sid)?.is_some() {
+        bail!("侧边聊天不支持创建或修改定时任务，请在主对话中操作");
+    }
+    if block_inside_scheduled_run && d.is_scheduled_run_session(sid)? {
+        bail!("定时任务执行期间禁止递归创建、修改、启用或触发定时任务");
+    }
+    Ok(Some(d.session(sid)?))
+}
+
+/// Conservative monotonic privilege rank for known permission modes across all agents.
+/// Unknown non-empty modes return `None` so both caller and target fail closed.
+fn known_permission_privilege_rank(mode: Option<&str>) -> Option<u8> {
+    match mode.map(str::trim).filter(|s| !s.is_empty()) {
+        Some("plan" | "read-only" | "readOnly" | "ask") => Some(0),
+        None | Some("default" | "manual" | "on-request" | "untrusted") => Some(1),
+        Some("acceptEdits" | "accept_edits" | "workspace-write" | "autoEdit" | "auto-edit") => {
+            Some(2)
+        }
+        Some("dontAsk" | "dont_ask" | "auto") => Some(3),
+        Some(
+            "bypassPermissions" | "bypass_permissions" | "danger-full-access" | "full-access"
+            | "yolo" | "allow-all" | "force",
+        ) => Some(4),
+        Some(_) => None,
+    }
+}
+
+fn ensure_schedule_task_authorized(
+    d: &store::Store,
+    caller: &continue_protocol::Session,
+    target: &continue_protocol::ScheduledTask,
+    check_execution_identity: bool,
+) -> Result<()> {
+    let Some(caller_rank) = known_permission_privilege_rank(caller.permission_mode.as_deref())
+    else {
+        bail!("权限不足：当前对话权限模式未识别，禁止通过 CLI 操作定时任务");
+    };
+    let Some(target_rank) = known_permission_privilege_rank(target.permission_mode.as_deref())
+    else {
+        bail!("权限不足：目标定时任务权限模式未识别，请在桌面端定时任务页面操作");
+    };
+    if target_rank > caller_rank {
+        bail!("权限不足：目标定时任务的执行权限高于当前对话，请在桌面端定时任务页面操作");
+    }
+    if let Some(task_pid) = target.project_id.as_deref() {
+        let caller_is_same_project = caller.project_id == task_pid
+            && d.project_kind(&caller.project_id)? == WorkspaceKind::Project;
+        if !caller_is_same_project {
+            bail!("权限不足：当前对话无权操作绑定到其他项目的定时任务");
+        }
+    }
+    if target.session_mode == ScheduleSessionMode::TargetSession {
+        let owns_target = target.target_session_id.as_deref() == Some(caller.id.as_str())
+            || target.created_by_session_id.as_deref() == Some(caller.id.as_str());
+        if !owns_target {
+            bail!("权限不足：不能从其他对话操作绑定到指定对话的定时任务");
+        }
+    }
+    if check_execution_identity {
+        if target.agent != caller.agent {
+            bail!(
+                "权限不足：不能从当前对话修改、启用或触发使用其他 Agent（{}）的定时任务",
+                target.agent
+            );
+        }
+        if !crate::schedule_store::providers_equivalent(
+            target.provider_selection.as_ref(),
+            caller.provider_selection.as_ref(),
+        ) {
+            bail!("权限不足：目标定时任务的 Provider 与当前对话不一致，禁止借用其他 Provider 凭据");
+        }
+    }
+    Ok(())
+}
+
+fn resolve_cli_project_scope(
+    d: &store::Store,
+    caller: Option<&continue_protocol::Session>,
+    scope: &str,
+) -> Result<Option<String>> {
+    match scope.trim().to_ascii_lowercase().as_str() {
+        "" | "none" => Ok(None),
+        "current" => {
+            let Some(sess) = caller else {
+                return Ok(None);
+            };
+            if d.project_kind(&sess.project_id)? == WorkspaceKind::Project {
+                Ok(Some(sess.project_id.clone()))
+            } else {
+                Ok(None)
+            }
+        }
+        other => bail!(
+            "`--project` 仅支持 `none`（默认，不绑定项目）或 `current`（当前对话所属项目），不支持 `{other}`"
+        ),
+    }
+}
+
+fn build_schedule_spec(
+    cron_expr: Option<&str>,
+    every: Option<&str>,
+    at: Option<&str>,
+    tz: &str,
+) -> Result<ScheduleSpec> {
+    let provided =
+        usize::from(cron_expr.is_some()) + usize::from(every.is_some()) + usize::from(at.is_some());
+    if provided == 0 {
+        bail!("请指定一种触发方式：`--cron <5段表达式>`、`--every <间隔如 30m>` 或 `--at <时间>`");
+    }
+    if provided > 1 {
+        bail!("`--cron`、`--every` 和 `--at` 只能同时指定一个");
+    }
+    if let Some(expr) = cron_expr {
+        Ok(ScheduleSpec::Cron {
+            expression: expr.trim().to_owned(),
+        })
+    } else if let Some(dur) = every {
+        Ok(ScheduleSpec::Interval {
+            every_secs: cron::parse_duration_secs(dur)?,
+        })
+    } else if let Some(raw_at) = at {
+        Ok(ScheduleSpec::Once {
+            run_at: cron::parse_once_timestamp(raw_at, tz)?,
+        })
+    } else {
+        unreachable!()
+    }
+}
+
+fn emit_schedule_action_event(
+    d: &store::Store,
+    session_id: &str,
+    action: ScheduleActionKind,
+    task: &ScheduledTask,
+) -> Result<()> {
+    d.event(
+        session_id,
+        EventKind::ScheduleAction {
+            action,
+            task_id: task.id.clone(),
+            task_name: task.name.clone(),
+            schedule_summary: task.schedule_summary.clone(),
+            timezone: task.timezone.clone(),
+            next_run_at: task.next_run_at,
+            session_mode: task.session_mode,
+            project_id: task.project_id.clone(),
+            project_name: task.project_name.clone(),
+            agent: Some(task.agent.clone()),
+            permission_mode: task.permission_mode.clone(),
+            status: task.status,
+        },
+    )?;
+    Ok(())
 }
 
 /// Background dispatcher that settles one-shot `peer_session_watchers` when target turns complete.
@@ -862,6 +1582,14 @@ fn print_usage() {
          send <REF> <message>                               Send a message (wakes idle or queues if running)\n  \
          event <REF> <notice>                               Append a Notice event & mark unread without waking\n  \
          watch <REF> [--mode notice|wake] [--note <text>]   Notify or wake this session when <REF> completes\n\n\
+         Continue scheduled tasks (`latte-continue schedule <subcommand>`):\n  \
+         schedule list [--scope all|session|project] [--status enabled|paused|all]\n  \
+         schedule show <task_id> [--runs N]\n  \
+         schedule runs <task_id> [--limit N]\n  \
+         schedule preview (--cron <expr> | --every <dur> | --at <time>) [--tz <iana>] [--count N]\n  \
+         schedule create --prompt <text> (--cron | --every | --at) [--name <title>] [--tz <iana>] [--project none|current] [--session-mode new|dedicated|current]\n  \
+         schedule update <task_id> [--name ...] [--prompt ...] [--cron | --every | --at] [--tz ...]\n  \
+         schedule pause|resume|run|delete <task_id>\n\n\
          <REF> accepts `session://<host>/<session_id>`, `<host>/<session_id>`, or `<session_id>`.\n\
          Pass `--json` to emit machine-readable JSON."
     );
@@ -1190,7 +1918,401 @@ fn parse_cli_args(args: &[String]) -> Result<(Option<CliCommand>, bool)> {
                 json_out,
             ))
         }
+        "schedule" | "cron" | "sched" => {
+            parse_schedule_cli_args(&filtered[1..]).map(|cmd| (cmd, json_out))
+        }
         other => bail!("未知子命令 `{other}`；运行 `latte-continue --help` 查看用法"),
+    }
+}
+
+fn parse_session_mode_flag(raw: &str) -> Result<ScheduleSessionMode> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "new" | "new_session" => Ok(ScheduleSessionMode::NewSession),
+        "dedicated" | "dedicated_session" => Ok(ScheduleSessionMode::DedicatedSession),
+        "current" | "target" | "target_session" => Ok(ScheduleSessionMode::TargetSession),
+        other => bail!("`--session-mode` 仅支持 `new`、`dedicated` 或 `current`（收到 `{other}`）"),
+    }
+}
+
+fn parse_overlap_flag(raw: &str) -> Result<ScheduleOverlapPolicy> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "skip" => Ok(ScheduleOverlapPolicy::Skip),
+        "queue" => Ok(ScheduleOverlapPolicy::Queue),
+        "allow" => Ok(ScheduleOverlapPolicy::Allow),
+        other => bail!("`--overlap` 仅支持 `skip`、`queue` 或 `allow`（收到 `{other}`）"),
+    }
+}
+
+fn parse_misfire_flag(raw: &str) -> Result<ScheduleMisfirePolicy> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "skip" => Ok(ScheduleMisfirePolicy::Skip),
+        "run_once" | "catchup" => Ok(ScheduleMisfirePolicy::RunOnce { grace_secs: None }),
+        other => bail!("`--misfire` 仅支持 `skip` 或 `run_once`（收到 `{other}`）"),
+    }
+}
+
+fn parse_schedule_cli_args(args: &[String]) -> Result<Option<CliCommand>> {
+    if args.is_empty() || matches!(args[0].as_str(), "-h" | "--help" | "help") {
+        return Ok(None);
+    }
+    match args[0].as_str() {
+        "list" | "ls" => {
+            let mut scope = "all".to_owned();
+            let mut status = "all".to_owned();
+            let mut i = 1;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--scope" => {
+                        i += 1;
+                        scope = args
+                            .get(i)
+                            .context("--scope 缺少参数")?
+                            .to_ascii_lowercase();
+                    }
+                    "--status" => {
+                        i += 1;
+                        status = args
+                            .get(i)
+                            .context("--status 缺少参数")?
+                            .to_ascii_lowercase();
+                    }
+                    other => bail!("未知参数 `{other}`"),
+                }
+                i += 1;
+            }
+            Ok(Some(CliCommand::ScheduleList { scope, status }))
+        }
+        "show" | "get" => {
+            let mut task_id = None;
+            let mut runs = 10u32;
+            let mut i = 1;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--runs" | "-n" => {
+                        i += 1;
+                        runs = args
+                            .get(i)
+                            .context("--runs 缺少参数")?
+                            .parse()
+                            .context("--runs 需为正整数")?;
+                    }
+                    other if other.starts_with('-') => bail!("未知参数 `{other}`"),
+                    val if task_id.is_none() => task_id = Some(val.to_owned()),
+                    other => bail!("多余的参数 `{other}`"),
+                }
+                i += 1;
+            }
+            let task_id = task_id.context("用法：latte-continue schedule show <task_id>")?;
+            Ok(Some(CliCommand::ScheduleShow { task_id, runs }))
+        }
+        "runs" | "history" => {
+            let mut task_id = None;
+            let mut limit = 20u32;
+            let mut i = 1;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--limit" | "-n" => {
+                        i += 1;
+                        limit = args
+                            .get(i)
+                            .context("--limit 缺少参数")?
+                            .parse()
+                            .context("--limit 需为正整数")?;
+                    }
+                    other if other.starts_with('-') => bail!("未知参数 `{other}`"),
+                    val if task_id.is_none() => task_id = Some(val.to_owned()),
+                    other => bail!("多余的参数 `{other}`"),
+                }
+                i += 1;
+            }
+            let task_id = task_id.context("用法：latte-continue schedule runs <task_id>")?;
+            Ok(Some(CliCommand::ScheduleRuns { task_id, limit }))
+        }
+        "preview" => {
+            let mut cron_expr = None;
+            let mut every = None;
+            let mut at = None;
+            let mut tz = None;
+            let mut count = 3u32;
+            let mut i = 1;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--cron" => {
+                        i += 1;
+                        cron_expr = Some(args.get(i).context("--cron 缺少参数")?.clone());
+                    }
+                    "--every" => {
+                        i += 1;
+                        every = Some(args.get(i).context("--every 缺少参数")?.clone());
+                    }
+                    "--at" => {
+                        i += 1;
+                        at = Some(args.get(i).context("--at 缺少参数")?.clone());
+                    }
+                    "--tz" | "--timezone" => {
+                        i += 1;
+                        tz = Some(args.get(i).context("--tz 缺少参数")?.clone());
+                    }
+                    "--count" | "-n" => {
+                        i += 1;
+                        count = args
+                            .get(i)
+                            .context("--count 缺少参数")?
+                            .parse()
+                            .context("--count 需为正整数")?;
+                    }
+                    other => bail!("未知参数 `{other}`"),
+                }
+                i += 1;
+            }
+            Ok(Some(CliCommand::SchedulePreview {
+                cron: cron_expr,
+                every,
+                at,
+                tz,
+                count,
+            }))
+        }
+        "create" | "add" => {
+            let mut name = None;
+            let mut prompt = None;
+            let mut cron_expr = None;
+            let mut every = None;
+            let mut at = None;
+            let mut tz = None;
+            let mut project = "none".to_owned();
+            let mut session_mode = ScheduleSessionMode::NewSession;
+            let mut overlap = ScheduleOverlapPolicy::Skip;
+            let mut misfire = ScheduleMisfirePolicy::Skip;
+            let mut timeout_secs = None;
+            let mut max_runs = None;
+            let mut paused = false;
+            let mut i = 1;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--name" => {
+                        i += 1;
+                        name = Some(args.get(i).context("--name 缺少参数")?.clone());
+                    }
+                    "--prompt" | "-p" | "-m" => {
+                        i += 1;
+                        prompt = Some(args.get(i).context("--prompt 缺少参数")?.clone());
+                    }
+                    "--cron" => {
+                        i += 1;
+                        cron_expr = Some(args.get(i).context("--cron 缺少参数")?.clone());
+                    }
+                    "--every" => {
+                        i += 1;
+                        every = Some(args.get(i).context("--every 缺少参数")?.clone());
+                    }
+                    "--at" => {
+                        i += 1;
+                        at = Some(args.get(i).context("--at 缺少参数")?.clone());
+                    }
+                    "--tz" | "--timezone" => {
+                        i += 1;
+                        tz = Some(args.get(i).context("--tz 缺少参数")?.clone());
+                    }
+                    "--project" => {
+                        i += 1;
+                        project = args.get(i).context("--project 缺少参数")?.clone();
+                    }
+                    "--session-mode" => {
+                        i += 1;
+                        session_mode = parse_session_mode_flag(
+                            args.get(i).context("--session-mode 缺少参数")?,
+                        )?;
+                    }
+                    "--overlap" => {
+                        i += 1;
+                        overlap = parse_overlap_flag(args.get(i).context("--overlap 缺少参数")?)?;
+                    }
+                    "--misfire" => {
+                        i += 1;
+                        misfire = parse_misfire_flag(args.get(i).context("--misfire 缺少参数")?)?;
+                    }
+                    "--timeout" => {
+                        i += 1;
+                        let v: u64 = args
+                            .get(i)
+                            .context("--timeout 缺少参数")?
+                            .trim_end_matches('s')
+                            .parse()
+                            .context("--timeout 需为正整数秒")?;
+                        timeout_secs = Some(v);
+                    }
+                    "--max-runs" => {
+                        i += 1;
+                        let v: u32 = args
+                            .get(i)
+                            .context("--max-runs 缺少参数")?
+                            .parse()
+                            .context("--max-runs 需为正整数")?;
+                        max_runs = Some(v);
+                    }
+                    "--paused" => paused = true,
+                    other => bail!("未知参数 `{other}`"),
+                }
+                i += 1;
+            }
+            let prompt =
+                prompt.context("`latte-continue schedule create` 需要 `--prompt <指令>`")?;
+            Ok(Some(CliCommand::ScheduleCreate {
+                name,
+                prompt,
+                cron: cron_expr,
+                every,
+                at,
+                tz,
+                project,
+                session_mode,
+                overlap,
+                misfire,
+                timeout_secs,
+                max_runs,
+                paused,
+            }))
+        }
+        "update" | "edit" => {
+            let mut task_id = None;
+            let mut name = None;
+            let mut prompt = None;
+            let mut cron_expr = None;
+            let mut every = None;
+            let mut at = None;
+            let mut tz = None;
+            let mut project = None;
+            let mut session_mode = None;
+            let mut overlap = None;
+            let mut misfire = None;
+            let mut timeout_secs = None;
+            let mut max_runs = None;
+            let mut i = 1;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--name" => {
+                        i += 1;
+                        name = Some(args.get(i).context("--name 缺少参数")?.clone());
+                    }
+                    "--prompt" | "-p" | "-m" => {
+                        i += 1;
+                        prompt = Some(args.get(i).context("--prompt 缺少参数")?.clone());
+                    }
+                    "--cron" => {
+                        i += 1;
+                        cron_expr = Some(args.get(i).context("--cron 缺少参数")?.clone());
+                    }
+                    "--every" => {
+                        i += 1;
+                        every = Some(args.get(i).context("--every 缺少参数")?.clone());
+                    }
+                    "--at" => {
+                        i += 1;
+                        at = Some(args.get(i).context("--at 缺少参数")?.clone());
+                    }
+                    "--tz" | "--timezone" => {
+                        i += 1;
+                        tz = Some(args.get(i).context("--tz 缺少参数")?.clone());
+                    }
+                    "--project" => {
+                        i += 1;
+                        project = Some(args.get(i).context("--project 缺少参数")?.clone());
+                    }
+                    "--session-mode" => {
+                        i += 1;
+                        session_mode = Some(parse_session_mode_flag(
+                            args.get(i).context("--session-mode 缺少参数")?,
+                        )?);
+                    }
+                    "--overlap" => {
+                        i += 1;
+                        overlap = Some(parse_overlap_flag(
+                            args.get(i).context("--overlap 缺少参数")?,
+                        )?);
+                    }
+                    "--misfire" => {
+                        i += 1;
+                        misfire = Some(parse_misfire_flag(
+                            args.get(i).context("--misfire 缺少参数")?,
+                        )?);
+                    }
+                    "--timeout" => {
+                        i += 1;
+                        let v: u64 = args
+                            .get(i)
+                            .context("--timeout 缺少参数")?
+                            .trim_end_matches('s')
+                            .parse()
+                            .context("--timeout 需为正整数秒")?;
+                        timeout_secs = Some(v);
+                    }
+                    "--max-runs" => {
+                        i += 1;
+                        let v: u32 = args
+                            .get(i)
+                            .context("--max-runs 缺少参数")?
+                            .parse()
+                            .context("--max-runs 需为正整数")?;
+                        max_runs = Some(v);
+                    }
+                    other if other.starts_with('-') => bail!("未知参数 `{other}`"),
+                    val if task_id.is_none() => task_id = Some(val.to_owned()),
+                    other => bail!("多余的参数 `{other}`"),
+                }
+                i += 1;
+            }
+            let task_id =
+                task_id.context("用法：latte-continue schedule update <task_id> [options]")?;
+            Ok(Some(CliCommand::ScheduleUpdate {
+                task_id,
+                name,
+                prompt,
+                cron: cron_expr,
+                every,
+                at,
+                tz,
+                project,
+                session_mode,
+                overlap,
+                misfire,
+                timeout_secs,
+                max_runs,
+            }))
+        }
+        "pause" | "disable" => {
+            let task_id = args
+                .get(1)
+                .filter(|v| !v.starts_with('-'))
+                .cloned()
+                .context("用法：latte-continue schedule pause <task_id>")?;
+            Ok(Some(CliCommand::SchedulePause { task_id }))
+        }
+        "resume" | "enable" => {
+            let task_id = args
+                .get(1)
+                .filter(|v| !v.starts_with('-'))
+                .cloned()
+                .context("用法：latte-continue schedule resume <task_id>")?;
+            Ok(Some(CliCommand::ScheduleResume { task_id }))
+        }
+        "run" | "trigger" => {
+            let task_id = args
+                .get(1)
+                .filter(|v| !v.starts_with('-'))
+                .cloned()
+                .context("用法：latte-continue schedule run <task_id>")?;
+            Ok(Some(CliCommand::ScheduleRun { task_id }))
+        }
+        "delete" | "rm" | "remove" => {
+            let task_id = args
+                .get(1)
+                .filter(|v| !v.starts_with('-'))
+                .cloned()
+                .context("用法：latte-continue schedule delete <task_id>")?;
+            Ok(Some(CliCommand::ScheduleDelete { task_id }))
+        }
+        other => bail!("未知 schedule 子命令 `{other}`；运行 `latte-continue --help` 查看用法"),
     }
 }
 
@@ -1570,7 +2692,120 @@ fn render_human(resp: CliWireResponse) {
                 );
             }
         }
+        CliWireResponse::Schedules { tasks } => {
+            if tasks.is_empty() {
+                println!("No scheduled tasks found.");
+                return;
+            }
+            for task in tasks {
+                let next = task
+                    .next_run_at
+                    .map(|ts| format_ts_in_tz(ts, &task.timezone))
+                    .unwrap_or_else(|| "—".to_owned());
+                println!(
+                    "- {} | {} | {:?} | {} ({}) | next: {}",
+                    task.id, task.name, task.status, task.schedule_summary, task.timezone, next
+                );
+            }
+        }
+        CliWireResponse::ScheduleDetail { task, runs } => {
+            println!("Task: {} ({})", task.name, task.id);
+            println!("Status: {:?}", task.status);
+            println!("Schedule: {} ({})", task.schedule_summary, task.timezone);
+            if let Some(next) = task.next_run_at {
+                println!("Next run: {}", format_ts_in_tz(next, &task.timezone));
+            }
+            println!(
+                "Agent: {} | Session mode: {:?} | Project: {}",
+                task.agent,
+                task.session_mode,
+                task.project_name.as_deref().unwrap_or("(none)")
+            );
+            println!("Prompt: {}", task.prompt);
+            if !runs.is_empty() {
+                println!("\nRecent runs ({}):", runs.len());
+                for run in runs {
+                    println!(
+                        "- {} | {:?} | {:?} | {}",
+                        run.id,
+                        run.trigger,
+                        run.status,
+                        run.summary.as_deref().unwrap_or("")
+                    );
+                }
+            }
+        }
+        CliWireResponse::ScheduleRuns {
+            task_id,
+            runs,
+            has_more,
+        } => {
+            println!(
+                "Runs for {} ({}{}):",
+                task_id,
+                runs.len(),
+                if has_more { "+" } else { "" }
+            );
+            for run in runs {
+                println!(
+                    "- {} | {:?} | {:?} | session={} | {}",
+                    run.id,
+                    run.trigger,
+                    run.status,
+                    run.session_id.as_deref().unwrap_or("—"),
+                    run.summary.as_deref().unwrap_or("")
+                );
+            }
+        }
+        CliWireResponse::SchedulePreview { preview } => {
+            if !preview.valid {
+                println!(
+                    "Invalid schedule: {}",
+                    preview.error.as_deref().unwrap_or("unknown error")
+                );
+                return;
+            }
+            println!("Summary: {} ({})", preview.summary, preview.timezone);
+            if let Some(expr) = &preview.normalized_expr {
+                println!("Expression: {expr}");
+            }
+            println!("Upcoming runs:");
+            for ts in &preview.next_runs {
+                println!("- {}", format_ts_in_tz(*ts, &preview.timezone));
+            }
+        }
+        CliWireResponse::ScheduleMutated { action, task } => {
+            let next = task
+                .next_run_at
+                .map(|ts| format_ts_in_tz(ts, &task.timezone))
+                .unwrap_or_else(|| "—".to_owned());
+            println!(
+                "{:?} scheduled task '{}' ({}) | {} ({}) | next: {}",
+                action, task.name, task.id, task.schedule_summary, task.timezone, next
+            );
+        }
+        CliWireResponse::ScheduleRunStarted { task, run } => {
+            println!(
+                "Triggered scheduled task '{}' ({}): run={} status={:?} session={}",
+                task.name,
+                task.id,
+                run.id,
+                run.status,
+                run.session_id.as_deref().unwrap_or("—")
+            );
+        }
         CliWireResponse::Error { .. } => unreachable!(),
+    }
+}
+
+fn format_ts_in_tz(epoch_secs: f64, tz_raw: &str) -> String {
+    let dt = DateTime::<Utc>::from_timestamp(epoch_secs.floor() as i64, 0).unwrap_or_else(Utc::now);
+    match cron::parse_timezone(tz_raw) {
+        Ok(tz) => dt
+            .with_timezone(&tz)
+            .format("%Y-%m-%d %H:%M %Z")
+            .to_string(),
+        Err(_) => dt.format("%Y-%m-%d %H:%M UTC").to_string(),
     }
 }
 
@@ -1633,5 +2868,196 @@ mod tests {
         );
         let forged = format!("sess-beta:{}", tok_a.rsplit_once(':').unwrap().1);
         assert_eq!(verify_caller_token(secret, &forged), None);
+    }
+
+    #[test]
+    fn schedule_cli_parser_supports_all_subcommands_and_flags() {
+        let create_args: Vec<String> = [
+            "schedule",
+            "create",
+            "--name",
+            "Daily PR Check",
+            "--cron",
+            "0 9 * * 1-5",
+            "--tz",
+            "Asia/Shanghai",
+            "--project",
+            "current",
+            "--session-mode",
+            "dedicated",
+            "--overlap",
+            "queue",
+            "--misfire",
+            "run_once",
+            "--prompt",
+            "Summarize recent PRs",
+            "--json",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+        let (cmd, json_out) = parse_cli_args(&create_args).unwrap();
+        assert!(json_out);
+        assert!(matches!(
+            cmd,
+            Some(CliCommand::ScheduleCreate {
+                name: Some(name),
+                prompt,
+                cron: Some(expr),
+                tz: Some(tz),
+                project,
+                session_mode: ScheduleSessionMode::DedicatedSession,
+                overlap: ScheduleOverlapPolicy::Queue,
+                misfire: ScheduleMisfirePolicy::RunOnce { .. },
+                ..
+            }) if name == "Daily PR Check"
+                && prompt == "Summarize recent PRs"
+                && expr == "0 9 * * 1-5"
+                && tz == "Asia/Shanghai"
+                && project == "current"
+        ));
+
+        let interval_args: Vec<String> = ["cron", "preview", "--every", "30m", "--tz", "UTC"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+        let (preview_cmd, _) = parse_cli_args(&interval_args).unwrap();
+        assert!(matches!(
+            preview_cmd,
+            Some(CliCommand::SchedulePreview {
+                every: Some(ev),
+                tz: Some(tz),
+                ..
+            }) if ev == "30m" && tz == "UTC"
+        ));
+
+        for (sub, check) in [
+            (vec!["schedule", "list"], true),
+            (vec!["schedule", "show", "sched_1"], true),
+            (vec!["schedule", "runs", "sched_1", "--limit", "5"], true),
+            (vec!["schedule", "pause", "sched_1"], true),
+            (vec!["schedule", "resume", "sched_1"], true),
+            (vec!["schedule", "run", "sched_1"], true),
+            (vec!["schedule", "delete", "sched_1"], true),
+            (vec!["schedule", "create", "--every", "5m"], false),
+        ] {
+            let args: Vec<String> = sub.into_iter().map(String::from).collect();
+            assert_eq!(parse_cli_args(&args).is_ok(), check, "sub={args:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn claude_allowed_tools_grants_readonly_schedule_commands_only() {
+        let dir = tempfile::Builder::new()
+            .prefix("ct-cli-")
+            .tempdir_in("/tmp")
+            .unwrap();
+        let (_listener, _sock) = provision_and_bind(dir.path()).unwrap();
+        let allowed = claude_allowed_tools(dir.path());
+        cleanup_socket(dir.path());
+        assert!(allowed.iter().any(|r| r.contains("schedule list")));
+        assert!(allowed.iter().any(|r| r.contains("schedule show")));
+        assert!(allowed.iter().any(|r| r.contains("schedule runs")));
+        assert!(allowed.iter().any(|r| r.contains("schedule preview")));
+        assert!(!allowed.iter().any(|r| r.contains("schedule create")));
+        assert!(!allowed.iter().any(|r| r.contains("schedule delete")));
+        assert!(!allowed.iter().any(|r| r.contains("schedule pause")));
+        assert!(!allowed.iter().any(|r| r.contains("schedule run ")));
+    }
+
+    #[test]
+    fn manual_and_unknown_permission_modes_fail_closed() {
+        assert_eq!(known_permission_privilege_rank(Some("manual")), Some(1));
+        assert_eq!(known_permission_privilege_rank(Some("default")), Some(1));
+        assert_eq!(
+            known_permission_privilege_rank(Some("bypassPermissions")),
+            Some(4)
+        );
+        assert_eq!(
+            known_permission_privilege_rank(Some("futureCustomMode")),
+            None
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = store::Store::open(&dir.path().join("state.sqlite3")).unwrap();
+        let mut caller = store
+            .create_general_session(dir.path(), "claude".into(), None, None)
+            .unwrap();
+        caller.permission_mode = Some("manual".into());
+        store.save(&caller).unwrap();
+
+        let high_task = store
+            .create_scheduled_task(
+                dir.path(),
+                ScheduledTaskInput {
+                    name: "High Priv".into(),
+                    prompt: "check".into(),
+                    spec: ScheduleSpec::Interval { every_secs: 300 },
+                    timezone: "UTC".into(),
+                    project_id: None,
+                    agent: "claude".into(),
+                    model: None,
+                    effort: None,
+                    permission_mode: Some("bypassPermissions".into()),
+                    provider_selection: None,
+                    provider_name: None,
+                    session_mode: ScheduleSessionMode::NewSession,
+                    target_session_id: None,
+                    overlap_policy: ScheduleOverlapPolicy::Skip,
+                    misfire_policy: ScheduleMisfirePolicy::Skip,
+                    timeout_secs: Some(600),
+                    max_runs: None,
+                    expires_at: None,
+                    max_consecutive_failures: Some(3),
+                    notify_policy: ScheduleNotifyPolicy::ErrorsAndWaiting,
+                    enabled: Some(true),
+                },
+                None,
+            )
+            .unwrap();
+
+        // Modern Claude `manual` caller MUST be blocked from mutating/running a `bypassPermissions` task.
+        let err = ensure_schedule_task_authorized(&store, &caller, &high_task, true).unwrap_err();
+        assert!(
+            err.to_string().contains("权限不足"),
+            "expected privilege denial for manual caller, got: {err}"
+        );
+
+        // Unrecognized caller permission mode MUST fail closed even against a default-permission task.
+        let default_task = store
+            .create_scheduled_task(
+                dir.path(),
+                ScheduledTaskInput {
+                    name: "Normal".into(),
+                    prompt: "check".into(),
+                    spec: ScheduleSpec::Interval { every_secs: 300 },
+                    timezone: "UTC".into(),
+                    project_id: None,
+                    agent: "claude".into(),
+                    model: None,
+                    effort: None,
+                    permission_mode: Some("manual".into()),
+                    provider_selection: None,
+                    provider_name: None,
+                    session_mode: ScheduleSessionMode::NewSession,
+                    target_session_id: None,
+                    overlap_policy: ScheduleOverlapPolicy::Skip,
+                    misfire_policy: ScheduleMisfirePolicy::Skip,
+                    timeout_secs: Some(600),
+                    max_runs: None,
+                    expires_at: None,
+                    max_consecutive_failures: Some(3),
+                    notify_policy: ScheduleNotifyPolicy::ErrorsAndWaiting,
+                    enabled: Some(true),
+                },
+                None,
+            )
+            .unwrap();
+        // `manual` caller CAN operate on a `manual` task.
+        assert!(ensure_schedule_task_authorized(&store, &caller, &default_task, true).is_ok());
+
+        caller.permission_mode = Some("unrecognized_future_mode".into());
+        assert!(ensure_schedule_task_authorized(&store, &caller, &default_task, true).is_err());
+        assert!(ensure_schedule_task_authorized(&store, &caller, &high_task, true).is_err());
     }
 }

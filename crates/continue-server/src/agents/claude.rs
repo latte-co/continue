@@ -643,10 +643,13 @@ impl AgentAdapter for Claude {
             .current_dir(cwd)
             .env_remove("CLAUDECODE")
             .env("CLAUDE_CODE_SDK_READS_SESSION_STATE", "1");
-        if self.side_parent.is_some() {
-            // Side chats fork the parent transcript and must not rehydrate or
-            // run inherited scheduled/cron tasks (`CronCreate`, `/loop`,
-            // `ScheduleWakeup`, or `.claude/scheduled_tasks.json`).
+        let disable_native_cron = self.side_parent.is_some()
+            || (!matches!(self.phase, Phase::Discovering)
+                && crate::cli_tools::is_schedules_tool_active(&config.settings_dir));
+        if disable_native_cron {
+            // Side chats must never run inherited cron tasks, and when Continue's
+            // durable Schedules platform skill is active, disable Claude's ephemeral
+            // in-process cron so scheduled tasks converge onto `latte-continue schedule`.
             command.env("CLAUDE_CODE_DISABLE_CRON", "1");
         }
         if let Some(mode) = config
@@ -668,17 +671,18 @@ impl AgentAdapter for Claude {
         if let Some(level) = config.effort {
             settings["env"]["CLAUDE_CODE_EFFORT_LEVEL"] = json!(level.as_str());
         }
-        if self.side_parent.is_some() {
+        if disable_native_cron {
             // Mirror in `--settings` so user/project Claude settings cannot
-            // re-enable cron in a side chat.
+            // re-enable ephemeral cron when disabled by Continue.
             settings["env"]["CLAUDE_CODE_DISABLE_CRON"] = json!("1");
         }
         if self.side_read_only {
             settings["disableAllHooks"] = json!(true);
-        } else if !matches!(self.phase, Phase::Discovering)
-            && crate::cli_tools::is_sessions_tool_active(&config.settings_dir)
-        {
-            settings["permissions"]["allow"] = json!(crate::cli_tools::claude_allowed_tools());
+        } else if !matches!(self.phase, Phase::Discovering) {
+            let allowed = crate::cli_tools::claude_allowed_tools(&config.settings_dir);
+            if !allowed.is_empty() {
+                settings["permissions"]["allow"] = json!(allowed);
+            }
         }
         // An absent override leaves native environment/settings resolution intact.
         // Settings env overrides inherited env. Keep turn-specific effort and

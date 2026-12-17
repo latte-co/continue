@@ -11,6 +11,8 @@ path = "src/main.rs"
 [dependencies]
 aho-corasick.workspace = true
 base64.workspace = true
+chrono.workspace = true
+chrono-tz.workspace = true
 continue-config.workspace = true
 continue-log.workspace = true
 continue-protocol.workspace = true

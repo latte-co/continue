@@ -6,6 +6,7 @@ import {
   Check,
   ArrowLeft,
   ChevronRight,
+  Clock,
   Copy,
   Eye,
   Pencil,
@@ -46,6 +47,7 @@ export function SessionActions({
   trigger,
   close,
   state,
+  onCreateSchedule,
 }: {
   session: HostedSession;
   agentState: AgentSessionState;
@@ -54,6 +56,7 @@ export function SessionActions({
   trigger?: HTMLElement | null;
   close: () => void;
   state: Workbench;
+  onCreateSchedule?: (session: HostedSession) => void;
 }) {
   const [view, setView] = useState<
     "menu" | "rename" | "copy" | "transcript" | "confirm-close"
@@ -254,6 +257,21 @@ export function SessionActions({
             >
               {session.unread ? "标记为已读" : "标记为未读"}
             </MenuRow>
+            {onCreateSchedule &&
+              !session.archived &&
+              state.hostSupportsSchedules?.(session.hostId) && (
+                <MenuRow
+                  role="menuitem"
+                  disabled={busy}
+                  leading={<Clock size={15} />}
+                  onClick={() => {
+                    close();
+                    onCreateSchedule(session);
+                  }}
+                >
+                  设为定时任务…
+                </MenuRow>
+              )}
             <MenuSeparator />
             <MenuRow
               role="menuitem"

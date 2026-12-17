@@ -8,6 +8,7 @@ import { projectOrderKey } from "./projectOrder";
 import {
   Plus,
   Boxes,
+  Clock,
   Folder,
   FolderOpen,
   ChevronDown,
@@ -51,6 +52,7 @@ import { message, request } from "./api";
 import { statusNames } from "./Conversation";
 import type { Session } from "./protocol";
 import type { SubagentsState } from "./useSubagents";
+import type { SchedulesState } from "./useSchedules";
 import type { Workbench } from "./useWorkbench";
 const PROJECT_SESSION_LIMIT = 5;
 const PROJECT_EXPANSION_KEY = "continue.project-expansion.v1";
@@ -75,13 +77,19 @@ function readProjectExpansion(): Record<string, boolean> {
 export function Sidebar({
   state,
   subagents,
+  schedules,
   historyPending = state.historyLoading,
   statusCenter,
+  onOpenSchedules,
+  onCreateSchedule,
 }: {
   state: Workbench;
   subagents?: SubagentsState;
+  schedules?: SchedulesState;
   historyPending?: boolean;
   statusCenter?: React.ReactNode;
+  onOpenSchedules?: () => void;
+  onCreateSchedule?: (session: HostedSession) => void;
 }) {
   const visible = state.sidebarOpen;
   const navRef = useRef<HTMLDivElement>(null);
@@ -128,6 +136,7 @@ export function Sidebar({
   const [showAllProjects, setShowAllProjects] = useState<
     Record<string, boolean>
   >({});
+  const [showScheduledHistory, setShowScheduledHistory] = useState(false);
   const [sessionCache, setSessionCache] = useState<Record<string, Session[]>>(
     {},
   );
@@ -711,6 +720,12 @@ export function Sidebar({
               <StatusSignal status="unknown" />
             ) : s.unread ? (
               <StatusSignal status="unread" />
+            ) : s.scheduled_task_id ? (
+              <Clock
+                size={13}
+                className="row-schedule-icon"
+                aria-label="定时任务对话"
+              />
             ) : null}
           </span>
         </button>
@@ -842,6 +857,32 @@ export function Sidebar({
         <Boxes size={16} />
         技能
       </button>
+      <button
+        id="sidebar-schedules"
+        className="new-task sidebar-schedules"
+        aria-current={state.modal === "schedules" ? "page" : undefined}
+        onClick={() => {
+          state.setSettingsReturnToProject(false);
+          if (onOpenSchedules) onOpenSchedules();
+          else setModal("schedules");
+        }}
+      >
+        <Clock size={16} />
+        定时任务
+        <span className="sidebar-schedules-trailing">
+          {schedules?.waitingCount ? (
+            <StatusSignal status="waiting" title="有定时任务等待审批" />
+          ) : schedules?.runningCount ? (
+            <StatusSignal status="running" title="有定时任务正在执行" />
+          ) : schedules?.attentionCount ? (
+            <StatusSignal status="failed" title="有定时任务异常或已自动暂停" />
+          ) : schedules?.enabledCount ? (
+            <span className="sidebar-schedules-count">
+              {schedules.enabledCount}
+            </span>
+          ) : null}
+        </span>
+      </button>
       <div
         className="sidebar-navigation"
         ref={navRef}
@@ -867,18 +908,35 @@ export function Sidebar({
         )}
         <div className="section-heading">
           {sectionToggle("projects", "项目")}
-          <IconButton
-            size="sm"
-            className="section-heading-action"
-            label="添加项目"
-            title="添加项目"
-            onClick={(event) => {
-              event.currentTarget.focus();
-              openProject();
-            }}
-          >
-            <Plus size={15} />
-          </IconButton>
+          <div className="section-heading-actions">
+            {!!schedules?.allTasks.length && (
+              <button
+                type="button"
+                className={`sidebar-history-toggle${showScheduledHistory ? " active" : ""}`}
+                aria-pressed={showScheduledHistory}
+                title={
+                  showScheduledHistory
+                    ? "隐藏已读的静默定时运行"
+                    : "显示项目下的全部定时运行历史"
+                }
+                onClick={() => setShowScheduledHistory((v) => !v)}
+              >
+                {showScheduledHistory ? "隐藏定时历史" : "显示定时历史"}
+              </button>
+            )}
+            <IconButton
+              size="sm"
+              className="section-heading-action"
+              label="添加项目"
+              title="添加项目"
+              onClick={(event) => {
+                event.currentTarget.focus();
+                openProject();
+              }}
+            >
+              <Plus size={15} />
+            </IconButton>
+          </div>
         </div>
         <div
           id="sidebar-projects"
@@ -896,14 +954,26 @@ export function Sidebar({
             const projectSessions = selected
               ? sessions
               : (sessionCache[key] ?? []);
-            const listedSessions = projectSessions.filter(
-              (s) =>
-                !s.archived &&
-                s.pinned_at === null &&
-                !state.pinned.some(
+            const listedSessions = projectSessions.filter((s) => {
+              if (
+                s.archived ||
+                s.pinned_at !== null ||
+                state.pinned.some(
                   (pinned) => pinned.hostId === p.hostId && pinned.id === s.id,
-                ),
-            );
+                )
+              ) {
+                return false;
+              }
+              if (s.scheduled_task_id && !showScheduledHistory) {
+                const isSelected = p.hostId === hostId && s.id === sessionId;
+                const isActive =
+                  s.status === "running" ||
+                  s.status === "waiting" ||
+                  s.status === "unknown";
+                if (!isSelected && !isActive && !s.unread) return false;
+              }
+              return true;
+            });
             const showAll = showAllProjects[key] ?? false;
             const additionalSessionsId = `additional-sessions-${key}`;
             const allSessions = Array.from(
@@ -1316,6 +1386,7 @@ export function Sidebar({
             },
           }}
           close={() => setSessionContext(null)}
+          onCreateSchedule={onCreateSchedule}
         />
       )}
       {context && (

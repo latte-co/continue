@@ -156,7 +156,12 @@ pub fn rpc_tier(request: &Request) -> RpcTier {
         | Request::BindHostAgentProvider { .. }
         | Request::ForgetHostProviders { .. }
         | Request::ExportHostAgentProvider { .. }
-        | Request::SyncAgentProvider { .. } => RpcTier::Control,
+        | Request::SyncAgentProvider { .. }
+        | Request::CreateScheduledTask { .. }
+        | Request::UpdateScheduledTask { .. }
+        | Request::SetScheduledTaskEnabled { .. }
+        | Request::DeleteScheduledTask { .. }
+        | Request::RunScheduledTaskNow { .. } => RpcTier::Control,
         Request::ComposerPrediction { .. }
         | Request::Projects
         | Request::Terminals { .. }
@@ -201,7 +206,11 @@ pub fn rpc_tier(request: &Request) -> RpcTier {
         | Request::LocalSessionSearch { .. }
         | Request::LocalSessionSnapshot { .. }
         | Request::LocalSessionLiveStatus { .. }
-        | Request::StagePeerSessionSnapshots { .. } => RpcTier::Fast,
+        | Request::StagePeerSessionSnapshots { .. }
+        | Request::ListScheduledTasks { .. }
+        | Request::GetScheduledTask { .. }
+        | Request::ListScheduledRuns { .. }
+        | Request::PreviewSchedule { .. } => RpcTier::Fast,
     }
 }
 
@@ -283,7 +292,12 @@ pub fn rpc_tier_for_method(method: &str, wait_ms: Option<u64>) -> RpcTier {
         | "bind_host_agent_provider"
         | "forget_host_providers"
         | "export_host_agent_provider"
-        | "sync_agent_provider" => RpcTier::Control,
+        | "sync_agent_provider"
+        | "create_scheduled_task"
+        | "update_scheduled_task"
+        | "set_scheduled_task_enabled"
+        | "delete_scheduled_task"
+        | "run_scheduled_task_now" => RpcTier::Control,
         "server_status"
         | "register_peer_bridge"
         | "enable_multiplexing"
@@ -331,7 +345,11 @@ pub fn rpc_tier_for_method(method: &str, wait_ms: Option<u64>) -> RpcTier {
         | "local_session_search"
         | "local_session_snapshot"
         | "local_session_live_status"
-        | "stage_peer_session_snapshots" => RpcTier::Fast,
+        | "stage_peer_session_snapshots"
+        | "list_scheduled_tasks"
+        | "get_scheduled_task"
+        | "list_scheduled_runs"
+        | "preview_schedule" => RpcTier::Fast,
         // Unknown future methods default safely to Control rather than Fast.
         _ => RpcTier::Control,
     }
@@ -885,6 +903,8 @@ mod tests {
             rpc_tier(&Request::Hello {
                 version: 1,
                 timeout_profile: None,
+                timezone: None,
+                schedule_events: None,
             }),
             RpcTier::Control
         );
