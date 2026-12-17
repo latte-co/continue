@@ -1,9 +1,14 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { useSyncExternalStore } from "react";
+import type { Host } from "./api";
 import type { CanvasTaskPayload } from "./designSystemDoc";
 import type { Draft } from "./drafts";
-import type { Project, Session } from "./protocol";
+import type { Effort, Project, Request, Session } from "./protocol";
+import {
+  DETACHED_WINDOW_LABEL_PATTERN,
+  currentWebviewEventTarget,
+} from "./tauriEventTarget";
 import type { WorkspaceTab } from "./workspaceState";
 
 export function hasTauriRuntime(): boolean {
@@ -30,22 +35,33 @@ export function subscribeTauriEvent<T>(
   if (!hasTauriRuntime()) return () => {};
   let disposed = false;
   let unlistenFn: (() => void) | null = null;
-  void listen<T>(event, (ev) => {
-    if (!disposed) handler(ev.payload);
-  })
+  void listen<T>(
+    event,
+    (ev) => {
+      if (!disposed) handler(ev.payload);
+    },
+    { target: currentWebviewEventTarget() },
+  )
     .then((unlisten) => {
-      if (disposed) unlisten();
+      if (disposed) void Promise.resolve(unlisten()).catch(() => undefined);
       else unlistenFn = unlisten;
     })
     .catch(() => undefined);
   return () => {
     disposed = true;
-    unlistenFn?.();
+    if (unlistenFn) {
+      void Promise.resolve(unlistenFn()).catch(() => undefined);
+    }
   };
 }
 
 export const DETACHED_WINDOWS_CHANGED_EVENT =
   "continue:detached-windows-changed";
+export const DETACHED_HANDOFF_ACKED_EVENT = "continue:detached-handoff-acked";
+export const DETACHED_WORKSPACE_REBOUND_EVENT =
+  "continue:detached-workspace-rebound";
+export const DETACHED_WORKSPACE_CONTEXT_UPDATED_EVENT =
+  "continue:detached-workspace-context-updated";
 export const DETACHED_TAB_UPDATED_EVENT = "continue:detached-tab-updated";
 export const DETACHED_TAB_CLOSE_REQUESTED_EVENT =
   "continue:detached-tab-close-requested";
@@ -53,13 +69,10 @@ export const DOCK_TASK_EVENT = "continue:dock-task";
 export const DOCK_TAB_EVENT = "continue:dock-tab";
 export const PARENT_ACTION_EVENT = "continue:detached-parent-action";
 
-const DETACHED_LABEL_PATTERN =
-  /^detached-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-
 export function isDetachedWindowLabel(
   value: string | null | undefined,
 ): value is string {
-  return typeof value === "string" && DETACHED_LABEL_PATTERN.test(value);
+  return typeof value === "string" && DETACHED_WINDOW_LABEL_PATTERN.test(value);
 }
 
 export function readDetachedWindowLabelFromLocation(
@@ -75,23 +88,42 @@ export function readDetachedWindowLabelFromLocation(
 
 export type DetachedKind = "task" | "tab";
 
+export interface PendingSendSnapshot {
+  id: string;
+  text: string;
+  model: string | null;
+  effort: Effort | null;
+  permission_mode: string | null;
+}
+
+export type SideAdmissionSnapshot = Extract<Request, { method: "send" }>;
+
 export interface DetachedTaskInitPayload {
   kind: "task";
+  handoffId?: string | null;
   hostId: string;
   hostName: string;
+  host?: Host;
   projectId: string;
   project?: Project;
   sessionId: string;
+  session?: Session;
   title: string;
   initialDraft?: Draft;
   sideDrafts?: Record<string, Draft>;
+  pendingSend?: PendingSendSnapshot;
+  sideAdmissions?: Record<string, SideAdmissionSnapshot>;
 }
 
 export interface DetachedTabInitPayload {
   kind: "tab";
+  handoffId?: string | null;
   workspaceId: string;
   hostId: string;
   hostName: string;
+  host?: Host;
+  tabHost?: Host;
+  parentProjectId?: string;
   project?: Project;
   sessionId?: string;
   session?: Session;
@@ -100,6 +132,7 @@ export interface DetachedTabInitPayload {
   tabTitle: string;
   tab: WorkspaceTab;
   initialSideDraft?: Draft;
+  initialSideAdmission?: SideAdmissionSnapshot;
 }
 
 export type DetachedWindowPayload =
@@ -127,7 +160,36 @@ export interface DetachedWindowBoundsHint {
 export interface OpenDetachedWindowResult {
   label: string;
   reused: boolean;
+  handoffId?: string | null;
   windows: DetachedWindowSummary[];
+}
+
+export interface DetachedHandoffAckPayload {
+  handoffId: string;
+  label: string;
+}
+
+export interface DetachedWorkspaceReboundPayload {
+  oldWorkspaceId: string;
+  workspaceId: string;
+  hostId: string;
+  parentProjectId?: string;
+  project?: Project;
+  sessionId: string;
+  session: Session;
+}
+
+export interface DetachedWorkspaceContextPayload {
+  workspaceId: string;
+  hostId: string;
+  hostName: string;
+  host?: Host;
+  parentProjectId?: string;
+  project?: Project;
+}
+
+export interface DetachedCloseRequestPayload {
+  seq: number;
 }
 
 export type DockBackRequest =
@@ -138,6 +200,8 @@ export type DockBackRequest =
       sessionId: string;
       draft?: Draft;
       sideDrafts?: Record<string, Draft>;
+      pendingSend?: PendingSendSnapshot;
+      sideAdmissions?: Record<string, SideAdmissionSnapshot>;
     }
   | {
       kind: "tab";
@@ -147,7 +211,13 @@ export type DockBackRequest =
       sessionId?: string;
       tab: WorkspaceTab;
       sideDraft?: Draft;
+      sideAdmission?: SideAdmissionSnapshot;
     };
+
+export interface DockEventEnvelope {
+  dockId: string;
+  request: DockBackRequest;
+}
 
 export type DetachedParentActionKind =
   | { type: "quoteToMain"; quote: string }
@@ -166,6 +236,23 @@ export type DetachedParentActionKind =
       type: "openHtmlPreview";
       path: string;
       source: "project" | "local";
+    }
+  | {
+      type: "openSession";
+      hostId: string;
+      projectId?: string;
+      sessionId: string;
+    }
+  | {
+      type: "openSideChat";
+      sideId: string;
+      title?: string;
+      customTitle?: boolean;
+    }
+  | {
+      type: "openScheduleDetail";
+      hostId: string;
+      taskId: string;
     };
 
 export interface DetachedParentActionPayload {
@@ -173,6 +260,8 @@ export interface DetachedParentActionPayload {
   hostId: string;
   projectId?: string;
   sessionId?: string;
+  tabHostId?: string;
+  tabProjectId?: string;
   action: DetachedParentActionKind;
   focusParent?: boolean;
 }
@@ -193,6 +282,7 @@ function publishDetachedWindows(next: DetachedWindowSummary[]) {
         item.label === next[idx].label &&
         item.kind === next[idx].kind &&
         item.hostId === next[idx].hostId &&
+        item.projectId === next[idx].projectId &&
         item.sessionId === next[idx].sessionId &&
         item.workspaceId === next[idx].workspaceId &&
         item.tabId === next[idx].tabId &&
@@ -310,6 +400,15 @@ export async function fetchDetachedWindowInit(
   return pending;
 }
 
+export async function ackDetachedWindowInit(
+  handoffId?: string | null,
+): Promise<void> {
+  if (!hasTauriRuntime()) return;
+  await invoke("ack_detached_window_init", {
+    handoffId: handoffId ?? null,
+  });
+}
+
 export async function focusDetachedWindow(label: string): Promise<boolean> {
   if (!hasTauriRuntime()) return false;
   return invoke<boolean>("focus_detached_window", { label });
@@ -324,6 +423,20 @@ export async function updateDetachedWindowMeta(options: {
   await invoke("update_detached_window_meta", options);
 }
 
+export async function rebindDetachedWorkspace(
+  payload: DetachedWorkspaceReboundPayload,
+): Promise<void> {
+  if (!hasTauriRuntime()) return;
+  await invoke("rebind_detached_workspace", { payload });
+}
+
+export async function updateDetachedWorkspaceContext(
+  payload: DetachedWorkspaceContextPayload,
+): Promise<void> {
+  if (!hasTauriRuntime()) return;
+  await invoke("update_detached_workspace_context", { payload });
+}
+
 export async function dockDetachedWindow(
   request: DockBackRequest,
 ): Promise<void> {
@@ -331,11 +444,32 @@ export async function dockDetachedWindow(
   await invoke("dock_detached_window", { request });
 }
 
+export async function ackDockDetachedWindow(
+  dockId: string,
+  error?: string | null,
+): Promise<void> {
+  if (!hasTauriRuntime()) return;
+  await invoke("ack_dock_detached_window", {
+    dockId,
+    error: error ?? null,
+  });
+}
+
 export async function dispatchDetachedParentAction(
   payload: DetachedParentActionPayload,
 ): Promise<void> {
   if (!hasTauriRuntime()) return;
   await invoke("dispatch_detached_parent_action", { payload });
+}
+
+export async function ackDetachedCloseHandling(seq: number): Promise<void> {
+  if (!hasTauriRuntime()) return;
+  await invoke("ack_detached_close_handling", { seq });
+}
+
+export async function cancelDetachedWindowClose(): Promise<void> {
+  if (!hasTauriRuntime()) return;
+  await invoke("cancel_detached_window_close");
 }
 
 export async function confirmDetachedWindowClose(): Promise<void> {

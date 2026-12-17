@@ -22,7 +22,7 @@ use std::{
         atomic::{AtomicBool, Ordering},
     },
 };
-use tauri::{Emitter, Manager, State};
+use tauri::{Manager, State};
 use tauri_plugin_dialog::DialogExt;
 use tokio::{
     io::AsyncWriteExt,
@@ -2829,7 +2829,7 @@ pub fn run() {
                 app.exit(0);
             } else if let Some(action) = event.id().as_ref().strip_prefix("browser-") {
                 let target = windows::focused_workbench_webview_label(app);
-                let _ = app.emit_to(target.as_str(), "browser-shortcut", action);
+                windows::emit_to_workbench_webview(app, &target, "browser-shortcut", action);
             }
         })
         .on_page_load(|webview, payload| {
@@ -2837,7 +2837,7 @@ pub fn run() {
                 if webview.label() == "main" {
                     // Reclaim any child browser WKWebViews owned by main on reload.
                     browser::close_for_owner(webview.app_handle(), "main");
-                    if webview.app_handle().webview_windows().len() <= 1 {
+                    if windows::active_workbench_window_labels(webview.app_handle()).len() <= 1 {
                         webview
                             .app_handle()
                             .state::<prototype_sandbox::PrototypeSandboxStore>()
@@ -2906,11 +2906,17 @@ pub fn run() {
             read_local_text,
             windows::open_detached_window,
             windows::detached_window_init,
+            windows::ack_detached_window_init,
             windows::list_detached_windows,
             windows::focus_detached_window,
             windows::update_detached_window_meta,
+            windows::rebind_detached_workspace,
+            windows::update_detached_workspace_context,
             windows::dock_detached_window,
+            windows::ack_dock_detached_window,
             windows::dispatch_detached_parent_action,
+            windows::ack_detached_close_handling,
+            windows::cancel_detached_window_close,
             windows::confirm_detached_window_close
         ])
         .build(tauri::generate_context!())

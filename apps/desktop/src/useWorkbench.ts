@@ -2,6 +2,12 @@ import {
   HOST_DISCONNECTED_EVENT,
   HostConnectionError,
 } from "./connectionErrors";
+import {
+  dispatchDetachedParentAction,
+  rebindDetachedWorkspace,
+  updateDetachedWorkspaceContext,
+  type PendingSendSnapshot,
+} from "./detachedWindows";
 import { readStorageItem } from "./storageMigration";
 import {
   clampWorkspaceWidth,
@@ -315,15 +321,24 @@ function readSidebarPreference(): { open: boolean; width: number } {
 export interface WorkbenchOptions {
   detachedTask?: {
     hostId: string;
+    hostName?: string;
+    host?: Host;
     projectId: string;
     sessionId: string;
+    initialSession?: Session;
   };
 }
 
 /** Coordinates host transport and durable projections; UI components render this state. */
 export function useWorkbench(options?: WorkbenchOptions) {
-  const isSecondaryWindow = Boolean(options?.detachedTask);
-  const [hosts, setHosts] = useState<Host[]>([localHost]);
+  const pinnedDetachedTask = options?.detachedTask;
+  const isSecondaryWindow = Boolean(pinnedDetachedTask);
+  const [hosts, setHosts] = useState<Host[]>(() =>
+    pinnedDetachedTask?.host && pinnedDetachedTask.host.id !== localHost.id
+      ? [localHost, pinnedDetachedTask.host]
+      : [localHost],
+  );
+  const [hostsLoaded, setHostsLoaded] = useState(!native);
   const [passwordPrompt, setPasswordPrompt] = useState<Host | null>(null);
   const passwordPromptRef = useRef(passwordPrompt);
   passwordPromptRef.current = passwordPrompt;
@@ -455,7 +470,11 @@ export function useWorkbench(options?: WorkbenchOptions) {
   const [projectId, setProjectId] = useState(
     () => options?.detachedTask?.projectId ?? "",
   );
-  const [sessions, setSessions] = useState<Session[]>([]);
+  const [sessions, setSessions] = useState<Session[]>(() =>
+    options?.detachedTask?.initialSession
+      ? [options.detachedTask.initialSession]
+      : [],
+  );
   const sessionsRef = useRef(sessions);
   sessionsRef.current = sessions;
   const pinCacheRef = useRef<Record<string, Session[]>>({});
@@ -1917,13 +1936,20 @@ export function useWorkbench(options?: WorkbenchOptions) {
       }
     >(MAX_EVIDENCE_ENTRIES),
   );
+  const inFlightSendKeys = useRef(new Set<string>());
   const sendReceipts = useRef(
     new BoundedMap<string, SendReceipt>(MAX_EVIDENCE_ENTRIES),
   );
   const sendError = useRef<{ id: string; detail: string } | null>(null);
+  const adoptedReceiptScope = (targetHost: string, targetSession: string) =>
+    JSON.stringify(["adopted", targetHost, targetSession]);
   const confirmSend = useCallback((scope: string, id: string) => {
     const receipt = sendReceipts.current.get(id);
-    if (!receipt || receipt.scope !== scope) return;
+    if (
+      !receipt ||
+      (receipt.scope !== scope && !receipt.scope.startsWith('["adopted",'))
+    )
+      return;
     sendReceipts.current.delete(id);
     receipt.confirmed = true;
     if (pendingSends.current.get(receipt.sessionKey)?.id === id)
@@ -1935,6 +1961,62 @@ export function useWorkbench(options?: WorkbenchOptions) {
     }
     receipt.onLateAdmission?.(receipt.sessionId);
   }, []);
+  const isSendInFlight = useCallback(
+    (targetHostId: string, targetSessionId?: string): boolean => {
+      if (!targetSessionId) {
+        return sending.current && selection.current.hostId === targetHostId;
+      }
+      return inFlightSendKeys.current.has(
+        agentSessionKey(targetHostId, targetSessionId),
+      );
+    },
+    [],
+  );
+  const exportPendingSend = useCallback(
+    (
+      targetHostId: string,
+      targetSessionId: string,
+    ): PendingSendSnapshot | undefined => {
+      const entry = pendingSends.current.get(
+        agentSessionKey(targetHostId, targetSessionId),
+      );
+      return entry ? { ...entry } : undefined;
+    },
+    [],
+  );
+  const adoptPendingSend = useCallback(
+    (
+      targetHostId: string,
+      targetSessionId: string,
+      snapshot: PendingSendSnapshot,
+      onLateAdmission?: () => void,
+    ) => {
+      const sessionKey = agentSessionKey(targetHostId, targetSessionId);
+      pendingSends.current.set(sessionKey, { ...snapshot });
+      sendReceipts.current.set(snapshot.id, {
+        scope: adoptedReceiptScope(targetHostId, targetSessionId),
+        id: snapshot.id,
+        sessionKey,
+        sessionId: targetSessionId,
+        confirmed: false,
+        onLateAdmission,
+      });
+    },
+    [],
+  );
+  const clearPendingSendIfId = useCallback(
+    (targetHostId: string, targetSessionId: string, requestId: string) => {
+      const sessionKey = agentSessionKey(targetHostId, targetSessionId);
+      if (pendingSends.current.get(sessionKey)?.id === requestId) {
+        pendingSends.current.delete(sessionKey);
+      }
+      const receipt = sendReceipts.current.get(requestId);
+      if (receipt?.sessionKey === sessionKey) {
+        sendReceipts.current.delete(requestId);
+      }
+    },
+    [],
+  );
   function harvestSendEvents(
     scope: string,
     incoming: Event[],
@@ -2817,7 +2899,17 @@ export function useWorkbench(options?: WorkbenchOptions) {
       ),
     });
   }
-  const host = hosts.find((h) => h.id === hostId) ?? localHost;
+  const resolvedHost = hosts.find((h) => h.id === hostId);
+  const host: Host =
+    resolvedHost ??
+    (hostId === localHost.id
+      ? localHost
+      : {
+          id: hostId,
+          name: pinnedDetachedTask?.hostName || hostId,
+          ssh: null,
+          server_path: null,
+        });
   const project = projects.find(
     (p) => p.id === projectId && p.hostId === hostId,
   );
@@ -2915,8 +3007,14 @@ export function useWorkbench(options?: WorkbenchOptions) {
   useEffect(() => {
     if (native)
       void loadHosts()
-        .then(setHosts)
-        .catch((e) => setError(message(e)));
+        .then((loaded) => {
+          setHosts(loaded);
+          setHostsLoaded(true);
+        })
+        .catch((e) => {
+          setError(message(e));
+          setHostsLoaded(true);
+        });
   }, []);
   useEffect(() => writeCatalog(catalog), [catalog]);
   function updateProjects(id: string, values: Project[]) {
@@ -2944,6 +3042,9 @@ export function useWorkbench(options?: WorkbenchOptions) {
     seenServers.current.set(targetId, nextServerId);
   }
   function initializeHost(target: Host, force = false, password?: string) {
+    const key = JSON.stringify(target);
+    const pending = initializingHosts.current.get(key);
+    if (pending && !force) return pending;
     const hello = !force && cachedHello(target);
     if (hello)
       return Promise.resolve({
@@ -2951,9 +3052,6 @@ export function useWorkbench(options?: WorkbenchOptions) {
         projects: catalog[target.id] ?? [],
         reused: true,
       });
-    const key = JSON.stringify(target);
-    const pending = initializingHosts.current.get(key);
-    if (pending && !force) return pending;
     // Fence the old transport immediately, before its pending requests reject.
     // Publish the generation only after the replacement is initialized.
     currentHostConnectionVersions.current = Object.fromEntries(
@@ -3050,29 +3148,45 @@ export function useWorkbench(options?: WorkbenchOptions) {
       disposed = true;
     };
   }, [hosts]);
+  const resolvedHostKey = resolvedHost ? JSON.stringify(resolvedHost) : "";
+  const unresolvedMissingHost = !resolvedHost && hostsLoaded;
   useEffect(() => {
     if (!native) {
       setError("请通过 make dev 启动桌面应用。浏览器预览不连接主机。");
       return;
     }
+    if (!resolvedHost) {
+      if (!unresolvedMissingHost) {
+        setConnecting(true);
+        setConnected(false);
+        return;
+      }
+      const missingMsg = "未找到目标远程主机配置，可能已在设置中移除";
+      setConnecting(false);
+      setConnected(false);
+      setHostErrors((old) => ({ ...old, [hostId]: missingMsg }));
+      setError(missingMsg);
+      return;
+    }
+    const activeTarget = resolvedHost;
     let disposed = false;
     const force =
       lastConnectionRetry.current !== retry &&
       !refreshedHosts.current.delete(hostId);
     lastConnectionRetry.current = retry;
-    const reuseConnection = !force && !!cachedHello(host);
+    const reuseConnection = !force && !!cachedHello(activeTarget);
     setConnecting(!reuseConnection);
     setConnected(reuseConnection);
-    void initializeHost(host, force)
+    void initializeHost(activeTarget, force)
       .then(({ hello: r, projects: hostProjects, reused }) => {
         if (disposed) return;
-        reconcileConnectedHost(host.id, r.server_id);
+        reconcileConnectedHost(activeTarget.id, r.server_id);
         setServerId(r.server_id);
         setAgents(r.agents);
         let missingProject = false;
-        if (!reused) updateProjects(host.id, hostProjects);
+        if (!reused) updateProjects(activeTarget.id, hostProjects);
         missingProject =
-          selection.current.hostId === host.id &&
+          selection.current.hostId === activeTarget.id &&
           !!selection.current.projectId &&
           !isManagedWorkspaceProjectId(selection.current.projectId) &&
           !hostProjects.some((p) => p.id === selection.current.projectId);
@@ -3082,22 +3196,22 @@ export function useWorkbench(options?: WorkbenchOptions) {
               isManagedWorkspaceProjectId(id)
               ? id
               : ""
-            : projectlessDraft.current
+            : isSecondaryWindow || projectlessDraft.current
               ? ""
               : (hostProjects[0]?.id ?? ""),
         );
-        connectedHosts.current.add(host.id);
-        liveHosts.current.add(host.id);
+        connectedHosts.current.add(activeTarget.id);
+        liveHosts.current.add(activeTarget.id);
         setConnected(true);
-        setHostErrors((old) => ({ ...old, [host.id]: "" }));
+        setHostErrors((old) => ({ ...old, [activeTarget.id]: "" }));
         setError(
           missingProject ? "所选项目已不在该主机上，请重新选择项目" : "",
         );
       })
       .catch((e) => {
         if (!disposed) {
-          liveHosts.current.delete(host.id);
-          setHostErrors((old) => ({ ...old, [host.id]: message(e) }));
+          liveHosts.current.delete(activeTarget.id);
+          setHostErrors((old) => ({ ...old, [activeTarget.id]: message(e) }));
           setError(message(e));
         }
       })
@@ -3107,8 +3221,8 @@ export function useWorkbench(options?: WorkbenchOptions) {
     return () => {
       disposed = true;
     };
-    // Host changes are keyed by immutable id; retry reconnects without dropping history.
-  }, [hostId, retry]);
+    // Host changes are keyed by immutable id and resolved config; retry reconnects without dropping history.
+  }, [hostId, resolvedHostKey, unresolvedMissingHost, retry]);
   useEffect(() => {
     if (!native) return;
     let disposed = false;
@@ -4601,6 +4715,7 @@ export function useWorkbench(options?: WorkbenchOptions) {
         (closedVersions.current.get(key) ?? 0) + 1,
       );
       if (
+        !isSecondaryWindow &&
         selection.current.hostId === targetHostId &&
         selectedSessionId.current === action.session_id
       ) {
@@ -4909,6 +5024,26 @@ export function useWorkbench(options?: WorkbenchOptions) {
     target: HostedSession,
     options?: { preserveWorkspaceFocus?: boolean },
   ) {
+    if (
+      pinnedDetachedTask &&
+      (target.hostId !== pinnedDetachedTask.hostId ||
+        target.id !== pinnedDetachedTask.sessionId)
+    ) {
+      void dispatchDetachedParentAction({
+        workspaceId: workspaceKey(pinnedDetachedTask.sessionId),
+        hostId: pinnedDetachedTask.hostId,
+        projectId: pinnedDetachedTask.projectId || undefined,
+        sessionId: pinnedDetachedTask.sessionId,
+        focusParent: true,
+        action: {
+          type: "openSession",
+          hostId: target.hostId,
+          projectId: target.project_id || undefined,
+          sessionId: target.id,
+        },
+      }).catch((cause) => setError(message(cause)));
+      return;
+    }
     if (modal === "skills" || modal === "schedules") setModal(null);
     setStandaloneSideChat(null);
     const targetWorkspaceKey = workspaceKey(target.id);
@@ -5202,6 +5337,7 @@ export function useWorkbench(options?: WorkbenchOptions) {
     target?: HostedProject,
     draftHostId?: string,
   ): Promise<void> {
+    if (pinnedDetachedTask) return;
     const targetHostId = target?.hostId ?? draftHostId ?? hostId;
     if (!hosts.some((h) => h.id === targetHostId))
       throw new Error("项目所在主机已移除");
@@ -5233,6 +5369,7 @@ export function useWorkbench(options?: WorkbenchOptions) {
     setConversationFocusRequest((v) => v + 1);
   }
   function selectTaskProject(target: HostedProject) {
+    if (pinnedDetachedTask) return;
     const targetHostId = target.hostId;
     const id = target.id;
     if (!hosts.some((h) => h.id === targetHostId))
@@ -5255,6 +5392,7 @@ export function useWorkbench(options?: WorkbenchOptions) {
     setProjectId(id);
   }
   function selectTaskHost(targetHostId: string) {
+    if (pinnedDetachedTask) return;
     if (!hosts.some((h) => h.id === targetHostId))
       throw new Error("所选主机已移除");
     projectlessDraft.current = true;
@@ -5275,6 +5413,7 @@ export function useWorkbench(options?: WorkbenchOptions) {
     setProjectId("");
   }
   function clearTaskProject() {
+    if (pinnedDetachedTask) return;
     projectlessDraft.current = true;
     if (!projectId && !sessionId) return;
     invalidatePrediction();
@@ -5333,8 +5472,33 @@ export function useWorkbench(options?: WorkbenchOptions) {
           ...old.filter((s) => s.id !== r.session.id),
         ]);
         if (navigationRevision.current === revision) {
-          copyWorkspace(workspaceId, workspaceKey(r.session.id));
-          if (workspaceId.startsWith("draft:")) removeWorkspace(workspaceId);
+          const previousWorkspaceId = workspaceId;
+          const nextWorkspaceId = workspaceKey(r.session.id);
+          copyWorkspace(previousWorkspaceId, nextWorkspaceId);
+          if (previousWorkspaceId.startsWith("draft:")) {
+            const persistedProject =
+              project ??
+              (isManagedWorkspaceSession(r.session)
+                ? {
+                    id: r.session.project_id,
+                    name:
+                      r.session.workspace_kind === "schedule"
+                        ? "定时任务工作区"
+                        : "临时工作区",
+                    path: r.session.workspace_path ?? "",
+                  }
+                : undefined);
+            void rebindDetachedWorkspace({
+              oldWorkspaceId: previousWorkspaceId,
+              workspaceId: nextWorkspaceId,
+              hostId,
+              parentProjectId: project?.id ?? "",
+              project: persistedProject,
+              sessionId: r.session.id,
+              session: r.session,
+            }).catch(() => undefined);
+            removeWorkspace(previousWorkspaceId);
+          }
           setDraftWorkspaceId(crypto.randomUUID());
           draft.current = false;
           selectedSessionId.current = r.session.id;
@@ -5419,6 +5583,13 @@ export function useWorkbench(options?: WorkbenchOptions) {
     }
     if (!connected || !text.trim() || sending.current) return false;
     sending.current = true;
+    const initialInFlightKey = session
+      ? agentSessionKey(hostId, session.id)
+      : null;
+    if (initialInFlightKey) {
+      inFlightSendKeys.current.add(initialInFlightKey);
+    }
+    let resolvedInFlightKey: string | null = null;
     sendError.current = null;
     invalidatePrediction();
     let retireUnadmitted = () => {};
@@ -5436,6 +5607,8 @@ export function useWorkbench(options?: WorkbenchOptions) {
       if (!target) return false;
       // Retry identity belongs to the persisted session, even across reconnects.
       const sessionKey = agentSessionKey(hostId, target.id);
+      resolvedInFlightKey = sessionKey;
+      inFlightSendKeys.current.add(sessionKey);
       const old = pendingSends.current.get(sessionKey);
       const id =
         old?.text === text &&
@@ -5558,6 +5731,12 @@ export function useWorkbench(options?: WorkbenchOptions) {
       return false;
     } finally {
       sending.current = false;
+      if (initialInFlightKey) {
+        inFlightSendKeys.current.delete(initialInFlightKey);
+      }
+      if (resolvedInFlightKey) {
+        inFlightSendKeys.current.delete(resolvedInFlightKey);
+      }
       if (wakeTargetId) wakeSessionPoll(hostId, wakeTargetId);
     }
   }
@@ -5699,6 +5878,7 @@ export function useWorkbench(options?: WorkbenchOptions) {
     setHostId(id);
   }
   function selectProject(targetHostId: string, id: string) {
+    if (pinnedDetachedTask) return;
     if (modal === "skills" || modal === "schedules") setModal(null);
     projectlessDraft.current = false;
     pendingSession.current = null;
@@ -6143,6 +6323,10 @@ export function useWorkbench(options?: WorkbenchOptions) {
       hostHellos.current.get(id)?.incremental_sync === true,
     supportsEventStream: (id: string) =>
       hostHellos.current.get(id)?.event_stream === true,
+    isSendInFlight,
+    exportPendingSend,
+    adoptPendingSend,
+    clearPendingSendIfId,
   };
 }
 export type Workbench = ReturnType<typeof useWorkbench>;

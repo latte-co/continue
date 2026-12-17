@@ -9,7 +9,7 @@ use std::{
     sync::{Arc, atomic::Ordering},
     time::Duration,
 };
-use tauri::{Emitter, Manager, State};
+use tauri::{Manager, State};
 
 pub(crate) struct PendingCloseAck {
     pub id: String,
@@ -280,11 +280,8 @@ async fn finish_close_for_label(
     }
 }
 async fn close_tabs(app: &tauri::AppHandle, state: &Connections) -> Result<(), String> {
-    let targets: HashSet<String> = app
-        .webviews()
-        .keys()
-        .filter(|label| crate::windows::is_workbench_webview_label(label))
-        .cloned()
+    let targets: HashSet<String> = crate::windows::active_workbench_window_labels(app)
+        .into_iter()
         .collect();
     if targets.is_empty() {
         return Ok(());
@@ -297,13 +294,11 @@ async fn close_tabs(app: &tauri::AppHandle, state: &Connections) -> Result<(), S
     let (reply, result) = tokio::sync::oneshot::channel();
     *state.close_ack.lock().await = Some(PendingCloseAck {
         id: id.clone(),
-        remaining: targets.clone(),
+        remaining: targets,
         errors: Vec::new(),
         reply,
     });
-    for label in targets {
-        let _ = app.emit_to(label.as_str(), "app-close-requested", &id);
-    }
+    crate::windows::emit_to_workbench_webviews(app, "app-close-requested", &id);
     result
         .await
         .map_err(|_| "Tab 清理确认通道已关闭".to_string())?

@@ -5,6 +5,7 @@ import {
 } from "./connectionErrors";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
+import { currentWebviewEventTarget } from "./tauriEventTarget";
 import {
   bumpAgentModelConfigVersion,
   bumpHostModelConfigVersion,
@@ -68,9 +69,14 @@ export function subscribeHostEvents(
   };
   window.addEventListener(HOST_STREAM_EVENT, onWindowEvent as EventListener);
   if ("__TAURI_INTERNALS__" in window) {
-    void listen<HostStreamEvent>(HOST_STREAM_EVENT, (ev) => {
-      if (!disposed) onEvent(ev.payload);
-    }).then((unlisten) => {
+    const target = currentWebviewEventTarget();
+    void listen<HostStreamEvent>(
+      HOST_STREAM_EVENT,
+      (ev) => {
+        if (!disposed) onEvent(ev.payload);
+      },
+      { target },
+    ).then((unlisten) => {
       if (disposed) unlisten();
       else unlisteners.push(unlisten);
     });
@@ -88,6 +94,7 @@ export function subscribeHostEvents(
           }),
         );
       },
+      { target },
     ).then((unlisten) => {
       if (disposed) unlisten();
       else unlisteners.push(unlisten);

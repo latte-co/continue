@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import { flushSync } from "react-dom";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
+import { currentWebviewEventTarget } from "./tauriEventTarget";
 import { ArrowLeft, ArrowRight, ExternalLink, RotateCw } from "lucide-react";
 import { native, message } from "./api";
 import { useAppClose } from "./appLifecycle";
@@ -259,6 +260,7 @@ export function BrowserPane({
     const launchUrl = latestUrl.current;
     let metadataUrl = launchUrl;
     setReady(false);
+    const target = currentWebviewEventTarget();
     const listeners = [
       listen<{ id: string; url: string; title?: string; record?: boolean }>(
         "browser-location",
@@ -332,45 +334,58 @@ export function BrowserPane({
             ),
           }));
         },
+        { target },
       ),
-      listen<{ id: string; url: string }>("browser-new-tab", ({ payload }) => {
-        if (!disposed && payload.id === nativeId)
-          try {
-            openBrowser(workspaceId, payload.url, true);
-          } catch (e) {
-            setError(message(e));
-          }
-      }),
-      listen<ExternalAppPrompt>("browser-external-app", ({ payload }) => {
-        if (disposed || payload.id !== nativeId) return;
-        if (!activeRef.current || quitting.current || externalBusyRef.current) {
+      listen<{ id: string; url: string }>(
+        "browser-new-tab",
+        ({ payload }) => {
+          if (!disposed && payload.id === nativeId)
+            try {
+              openBrowser(workspaceId, payload.url, true);
+            } catch (e) {
+              setError(message(e));
+            }
+        },
+        { target },
+      ),
+      listen<ExternalAppPrompt>(
+        "browser-external-app",
+        ({ payload }) => {
+          if (disposed || payload.id !== nativeId) return;
           if (
-            !externalBusyRef.current ||
-            externalPromptRef.current?.token !== payload.token
+            !activeRef.current ||
+            quitting.current ||
+            externalBusyRef.current
           ) {
+            if (
+              !externalBusyRef.current ||
+              externalPromptRef.current?.token !== payload.token
+            ) {
+              void invoke("browser_dismiss_external_app", {
+                id: nativeId,
+                token: payload.token,
+              }).catch(() => undefined);
+            }
+            return;
+          }
+          const previous = externalPromptRef.current;
+          if (previous && previous.token !== payload.token) {
             void invoke("browser_dismiss_external_app", {
               id: nativeId,
-              token: payload.token,
+              token: previous.token,
             }).catch(() => undefined);
           }
-          return;
-        }
-        const previous = externalPromptRef.current;
-        if (previous && previous.token !== payload.token) {
-          void invoke("browser_dismiss_external_app", {
-            id: nativeId,
-            token: previous.token,
-          }).catch(() => undefined);
-        }
-        const nextPrompt: ActiveExternalPrompt = {
-          ...payload,
-          committedScope: promptScope(metadataUrl) ?? "about:blank",
-        };
-        externalBusyRef.current = false;
-        setExternalBusy(false);
-        externalPromptRef.current = nextPrompt;
-        setExternalPrompt(nextPrompt);
-      }),
+          const nextPrompt: ActiveExternalPrompt = {
+            ...payload,
+            committedScope: promptScope(metadataUrl) ?? "about:blank",
+          };
+          externalBusyRef.current = false;
+          setExternalBusy(false);
+          externalPromptRef.current = nextPrompt;
+          setExternalPrompt(nextPrompt);
+        },
+        { target },
+      ),
       listen<{ id: string }>(
         "browser-external-app-invalidated",
         ({ payload }) => {
@@ -384,6 +399,7 @@ export function BrowserPane({
             setExternalPrompt(null);
           }
         },
+        { target },
       ),
     ];
     void enqueue(async () => {

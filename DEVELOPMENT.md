@@ -192,23 +192,47 @@ notice if a legacy host ignores `create_terminal.cwd`.
 `browser-*` child WebViews remain completely excluded from Tauri IPC, and
 `BrowserManager` (`apps/desktop/src-tauri/src/browser.rs`) binds each child WebView to
 its owning workbench window so navigation, download, and external-app events route only
-to that owner and `close_for_owner` tears down only that window's browser tabs.
+to that owner and `close_for_owner` tears down only that window's browser tabs. Because
+mounting a `browser-*` child WebView makes Tauri 2.11 `Window::is_webview_window()`
+return `false` (`app.get_webview_window` and `app.webview_windows()` omit the window),
+window liveness and focus always check `app.get_window(label)` paired with
+`app.get_webview(label)` directly (`windows::is_workbench_window_alive`).
+
+Because Tauri 2.11's `match_any_or_filter` delivers targeted `emit_to` events to every
+untargeted `EventTarget::Any` JS listener across all open windows, every frontend
+`listen(...)` call binds `{ target: currentWebviewEventTarget() }`
+(`{ kind: "Webview", label }`, `apps/desktop/src/tauriEventTarget.ts`), targeted Rust
+events emit to `EventTarget::webview(label)`, and cross-window broadcasts use single-pass
+`app.emit_filter` (`windows::emit_to_workbench_webviews`).
 
 `DetachedWindowStore` deduplicates detached tasks by `(hostId, sessionId)` and detached
 side tabs by `(workspaceId, tabId)` (focusing existing windows instead of spawning
-duplicates) and strips transient unsent drafts from Rust memory after the window's
-initial `detached_window_init` read (deduplicated per page load on the frontend across
-React `<StrictMode>` double-effects). Secondary windows pass `reuse: true` to
+duplicates) and keeps window identity strictly pinned: cross-session navigation from a
+detached task routes to `"main"` (or the target session's existing detached window), and
+sibling task-branch switching from a detached branch tab routes to its owning window
+without overwriting the single-tab window in place. Drafts and unconfirmed send request
+identities (`pendingSend` / `sideAdmissions`, preserving server `request_id`
+idempotency) transfer via two-phase handoff (`detached_window_init` +
+`ack_detached_window_init` on detach, `dock_detached_window` awaiting receiver
+`ack_dock_detached_window` before destroying the window on dock-back) while active
+in-flight send RPCs block migration. Detaching a tab from an unsaved `draft:*` New Task
+rebinds it via `rebind_detached_workspace` when the first prompt persists a durable
+session, and Design Canvas tabs enforce `(hostId, projectId)` scope isolation across
+both detached and parent windows.
+
+Secondary windows wait for `load_hosts` resolution before connecting to non-local SSH
+hosts (never falling back to `localHost` or raw host UUIDs) and pass `reuse: true` to
 `connect_host` so they share existing healthy `Connections` in Rust without resetting
 `"main"`'s transport or hijacking its single-slot `SetFocusSession` stream, receiving
 live updates through broadcast `continue:host-event` notifications,
 `sync_session_states`, and `poll_sync`. Detached Side Tab Windows isolate live pane
-mutations inside ephemeral in-memory `detached-tab:<label>` workspaces (never written
-to `localStorage`), intercept native `CloseRequested` via
-`continue:detached-tab-close-requested` with a `3s` Rust safety fallback (including
-direct `CloseTerminal` cleanup when needed), and participate alongside `"main"` in
-`PendingCloseAck` (`apps/desktop/src-tauri/src/lifecycle.rs`) during explicit App Quit
-(`⌘Q`).
+mutations inside symmetric in-memory `detached-tab:<label>` workspaces (resilient across
+React `<StrictMode>` effect replay and never written to `localStorage`), intercept
+native `CloseRequested` via `continue:detached-tab-close-requested` (requiring confirmed
+`close_terminal` / `closeSideChat` completion before releasing ownership or destroying
+the window, with a `3s` crashed-WebView Rust fallback that retains ownership records on
+remote close failure), and participate alongside `"main"` in `PendingCloseAck`
+(`apps/desktop/src-tauri/src/lifecycle.rs`) during explicit App Quit (`⌘Q`).
 
 ## Agent adapter development
 

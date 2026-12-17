@@ -172,6 +172,48 @@ const admissions = new WeakMap<
   Map<string, { draft: Draft; request: Send }>
 >();
 const operations = new WeakMap<DraftStore, Map<string, Promise<unknown>>>();
+
+export function isSideOperationInFlight(
+  drafts: DraftStore,
+  key: string,
+): boolean {
+  return Boolean(operations.get(drafts)?.has(key));
+}
+
+export function exportSideAdmission(
+  drafts: DraftStore,
+  key: string,
+  expectedDraft: Draft,
+): Send | undefined {
+  const entry = admissions.get(drafts)?.get(key);
+  if (!entry || !drafts.isCurrent(key, expectedDraft)) return undefined;
+  return entry.request;
+}
+
+export function adoptSideAdmission(
+  drafts: DraftStore,
+  key: string,
+  adoptedDraft: Draft,
+  sendRequest: Send,
+): void {
+  let requests = admissions.get(drafts);
+  if (!requests) {
+    requests = new Map();
+    admissions.set(drafts, requests);
+  }
+  requests.set(key, { draft: adoptedDraft, request: sendRequest });
+}
+
+export function clearSideAdmissionIfRequest(
+  drafts: DraftStore,
+  key: string,
+  requestId: string,
+): void {
+  const requests = admissions.get(drafts);
+  if (requests?.get(key)?.request.request_id === requestId) {
+    requests.delete(key);
+  }
+}
 type Selection = {
   model: string | null;
   effort: Effort | null;

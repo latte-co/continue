@@ -1,13 +1,16 @@
 // @vitest-environment jsdom
+import { StrictMode } from "react";
 import {
   act,
   cleanup,
   fireEvent,
   screen,
+  waitFor,
   within,
 } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { renderWithStatus as render } from "./test/renderWithStatus";
+import { DetachedTabWindow } from "./DetachedTabWindow";
 import {
   fetchDetachedWindowInit,
   findDetachedTabWindow,
@@ -15,6 +18,7 @@ import {
   isDetachedWindowLabel,
   readDetachedWindowLabelFromLocation,
   resetDetachedWindowsStoreForTests,
+  subscribeTauriEvent,
   type DetachedWindowSummary,
 } from "./detachedWindows";
 import {
@@ -69,20 +73,40 @@ const sampleSession = (): Session => ({
   archived: false,
 });
 
-function installMockTauriInternals() {
+function installMockTauriInternals(label = "main") {
   Object.defineProperty(window, "__TAURI_INTERNALS__", {
     configurable: true,
     writable: true,
     value: {
       invoke: mocks.invoke,
       transformCallback: () => 1,
+      metadata: {
+        currentWindow: { label },
+        currentWebview: { windowLabel: label, label },
+      },
+    },
+  });
+  Object.defineProperty(window, "__TAURI_EVENT_PLUGIN_INTERNALS__", {
+    configurable: true,
+    writable: true,
+    value: {
+      unregisterListener: () => {},
     },
   });
 }
 
 function clearMockTauriInternals() {
-  delete (window as unknown as { __TAURI_INTERNALS__?: unknown })
-    .__TAURI_INTERNALS__;
+  delete (
+    window as unknown as {
+      __TAURI_INTERNALS__?: unknown;
+      __TAURI_EVENT_PLUGIN_INTERNALS__?: unknown;
+    }
+  ).__TAURI_INTERNALS__;
+  delete (
+    window as unknown as {
+      __TAURI_EVENT_PLUGIN_INTERNALS__?: unknown;
+    }
+  ).__TAURI_EVENT_PLUGIN_INTERNALS__;
 }
 
 beforeEach(() => {
@@ -109,8 +133,10 @@ beforeEach(() => {
   resetDetachedWindowsStoreForTests([]);
 });
 
-afterEach(() => {
+afterEach(async () => {
   cleanup();
+  await Promise.resolve();
+  await Promise.resolve();
   clearMockTauriInternals();
   resetDetachedWindowsStoreForTests([]);
 });
@@ -211,6 +237,25 @@ describe("detachedWindows label validation and lookup", () => {
     expect(second?.kind === "task" && second.initialDraft?.text).toBe(
       "保留草稿",
     );
+  });
+
+  it("binds subscribeTauriEvent listeners to EventTarget::Webview of the current window", async () => {
+    const label = "detached-11111111-2222-4333-8444-555555555555";
+    installMockTauriInternals(label);
+    mocks.invoke.mockResolvedValue(42);
+
+    const dispose = subscribeTauriEvent("continue:dock-tab", () => {});
+    await waitFor(() => {
+      expect(mocks.invoke).toHaveBeenCalledWith(
+        "plugin:event|listen",
+        expect.objectContaining({
+          event: "continue:dock-tab",
+          target: { kind: "Webview", label },
+        }),
+        undefined,
+      );
+    });
+    dispose();
   });
 });
 
@@ -461,5 +506,114 @@ describe("Sidebar and SessionActions routing for detached tasks", () => {
     const dockItem = screen.getByRole("menuitem", { name: "移回主窗口" });
     fireEvent.click(dockItem);
     expect(onDockTaskBack).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("DetachedTabWindow StrictMode resilience and Design Canvas scope isolation", () => {
+  it("preserves ephemeral workspace tabs across React StrictMode effect replay and cleans up on unmount", async () => {
+    const label = "detached-33333333-4444-4555-8666-777777777777";
+    installMockTauriInternals(label);
+    const ephemeralKey = detachedTabWorkspaceKey(label);
+
+    const view = render(
+      <StrictMode>
+        <DetachedTabWindow
+          windowLabel={label}
+          payload={{
+            kind: "tab",
+            handoffId: "handoff-strict-1",
+            workspaceId: "sess-1",
+            hostId: "local",
+            hostName: "本机",
+            parentProjectId: "proj-1",
+            project: { id: "proj-1", name: "continue", path: "/repo" },
+            sessionId: "sess-1",
+            session: sampleSession(),
+            tabId: "files",
+            tabKind: "files",
+            tabTitle: "文件",
+            tab: {
+              id: "files",
+              kind: "files",
+              path: "",
+              file: "README.md",
+            },
+          }}
+        />
+      </StrictMode>,
+    );
+
+    await waitFor(() => {
+      expect(readWorkspace(ephemeralKey).tabs).toHaveLength(1);
+      expect(mocks.invoke).toHaveBeenCalledWith(
+        "ack_detached_window_init",
+        { handoffId: "handoff-strict-1" },
+        undefined,
+      );
+    });
+
+    // Mutating tab state after StrictMode replay updates the preserved ephemeral workspace entry.
+    act(() => {
+      updateWorkspace(ephemeralKey, (state) => ({
+        tabs: state.tabs.map((item) =>
+          item.id === "files" && item.kind === "files"
+            ? { ...item, path: "src", file: "src/App.tsx" }
+            : item,
+        ),
+      }));
+    });
+    expect(readWorkspace(ephemeralKey).tabs[0]).toEqual(
+      expect.objectContaining({
+        id: "files",
+        kind: "files",
+        path: "src",
+        file: "src/App.tsx",
+      }),
+    );
+
+    view.unmount();
+    expect(readWorkspace(ephemeralKey).tabs).toHaveLength(0);
+  });
+
+  it("enforces DesignCanvasPane contextMismatch when detached canvas project differs from parent conversation project", async () => {
+    const label = "detached-44444444-5555-4666-8777-888888888888";
+    installMockTauriInternals(label);
+
+    render(
+      <DetachedTabWindow
+        windowLabel={label}
+        payload={{
+          kind: "tab",
+          workspaceId: "draft:new-task-b",
+          hostId: "local",
+          hostName: "本机",
+          parentProjectId: "proj-b",
+          project: { id: "proj-b", name: "project-b", path: "/repo-b" },
+          tabId: "canvas:inline-a",
+          tabKind: "canvas",
+          tabTitle: "Project A Design",
+          tab: {
+            id: "canvas:inline-a",
+            kind: "canvas",
+            title: "Project A Design",
+            source: {
+              type: "inline",
+              format: "html",
+              code: "<!doctype html><html><body><main>Project A</main></body></html>",
+            },
+            hostId: "local",
+            project: { id: "proj-a", name: "project-a", path: "/repo-a" },
+          },
+        }}
+      />,
+    );
+
+    await waitFor(() => {
+      expect(
+        screen.getByText(
+          "此画布属于其他主机或项目，已禁止向当前对话发送任务或打开文件。",
+        ),
+      ).toBeTruthy();
+    });
   });
 });

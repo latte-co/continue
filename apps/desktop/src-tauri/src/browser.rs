@@ -1,6 +1,6 @@
 //! App-owned browser surfaces. Remote pages never receive main-WebView capabilities.
 use serde::{Deserialize, Serialize};
-use tauri::{Emitter, Manager, Webview, WebviewUrl, webview::WebviewBuilder};
+use tauri::{Manager, Webview, WebviewUrl, webview::WebviewBuilder};
 
 fn caller(view: &Webview) -> Result<(), String> {
     if !crate::windows::is_workbench_webview_label(view.label()) {
@@ -141,8 +141,9 @@ struct BrowserEvent {
 }
 fn notify(view: &Webview, id: String, url: String, title: Option<String>, record: bool) {
     let target = owner_webview(view.app_handle(), view.label());
-    let _ = view.app_handle().emit_to(
-        target.as_str(),
+    crate::windows::emit_to_workbench_webview(
+        view.app_handle(),
+        &target,
         "browser-location",
         BrowserEvent {
             id,
@@ -246,8 +247,9 @@ pub async fn browser_create(
                 .unwrap_or(false);
             if invalidated {
                 let target = owner_webview(view.app_handle(), view.label());
-                let _ = view.app_handle().emit_to(
-                    target.as_str(),
+                crate::windows::emit_to_workbench_webview(
+                    view.app_handle(),
+                    &target,
                     "browser-external-app-invalidated",
                     serde_json::json!({ "id": id }),
                 );
@@ -283,8 +285,9 @@ pub async fn browser_create(
         .on_new_window(move |url, _| {
             if allowed(&url, popup_dev.as_ref()) {
                 let target = owner_webview(&popup_app, &popup_name);
-                let _ = popup_app.emit_to(
-                    target.as_str(),
+                crate::windows::emit_to_workbench_webview(
+                    &popup_app,
+                    &target,
                     "browser-new-tab",
                     BrowserEvent {
                         id: popup_id.clone(),
@@ -455,8 +458,9 @@ pub async fn browser_action(
             .unwrap_or(false)
     {
         let target = owner_webview(view.app_handle(), &name);
-        let _ = view.app_handle().emit_to(
-            target.as_str(),
+        crate::windows::emit_to_workbench_webview(
+            view.app_handle(),
+            &target,
             "browser-external-app-invalidated",
             serde_json::json!({ "id": id }),
         );
@@ -933,7 +937,7 @@ fn request_external_app(
             {
                 let _ = owner_view.set_focus();
             }
-            let _ = app.emit_to(target.as_str(), "browser-external-app", event);
+            crate::windows::emit_to_workbench_webview(&app, &target, "browser-external-app", event);
         }
     });
 }

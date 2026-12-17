@@ -13,14 +13,29 @@ import {
   SquareArrowDownLeft,
   TerminalSquare,
 } from "lucide-react";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import {
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import { BrowserPane } from "./BrowserPane";
 import { ChangesView } from "./ChangesView";
 import { DesignCanvasPane } from "./DesignCanvasPane";
 import { isMarkdownFile } from "./FileTextView";
 import { HtmlPreviewPane } from "./HtmlPreviewPane";
 import { LinkHandling } from "./LinkHandling";
-import { closeSideChat, SideChat, sideDraftKey } from "./SideChat";
+import { isManagedWorkspaceProjectId } from "./sessionNavigation";
+import {
+  adoptSideAdmission,
+  closeSideChat,
+  exportSideAdmission,
+  isSideOperationInFlight,
+  SideChat,
+  sideDraftKey,
+} from "./SideChat";
 import { SideChatPaneShell } from "./SideChatPaneShell";
 import { SideChatRenameDialog } from "./SideChatRenameDialog";
 import { SiteIcon } from "./SiteIcon";
@@ -53,16 +68,31 @@ import type { CanvasTaskPayload } from "./designSystemDoc";
 import {
   DETACHED_TAB_CLOSE_REQUESTED_EVENT,
   DETACHED_TAB_UPDATED_EVENT,
+  DETACHED_WORKSPACE_CONTEXT_UPDATED_EVENT,
+  DETACHED_WORKSPACE_REBOUND_EVENT,
+  ackDetachedCloseHandling,
+  ackDetachedWindowInit,
+  cancelDetachedWindowClose,
   confirmDetachedWindowClose,
   dispatchDetachedParentAction,
   dockDetachedWindow,
   subscribeTauriEvent,
   updateDetachedWindowMeta,
+  type DetachedCloseRequestPayload,
   type DetachedTabInitPayload,
+  type DetachedWorkspaceContextPayload,
+  type DetachedWorkspaceReboundPayload,
+  type SideAdmissionSnapshot,
 } from "./detachedWindows";
 import { DraftStore, type Draft } from "./drafts";
 import type { HtmlPreviewRequest } from "./messageActions";
-import type { Event, Response, Session, TerminalInfo } from "./protocol";
+import type {
+  Event,
+  Project,
+  Response,
+  Session,
+  TerminalInfo,
+} from "./protocol";
 import {
   formatDesignTitleFromPath,
   isPrototypeHtmlFile,
@@ -70,8 +100,8 @@ import {
 import { publishSideChatSession } from "./sideChatSessionSync";
 import { useStatusNotices, type StatusNotice } from "./statusNotices";
 import {
-  recordTerminalDirectory,
   normalizeTerminalPath,
+  recordTerminalDirectory,
 } from "./terminalDirectoryHistory";
 import { appendEvents, latestTurnChanges } from "./transcript";
 import { Button, IconButton, StageIsland, Topbar } from "./ui";
@@ -80,7 +110,6 @@ import { useSubagents } from "./useSubagents";
 import {
   detachedTabWorkspaceKey,
   openArtifact,
-  openSideChatTab,
   readWorkspace,
   removeWorkspace,
   setDesignCanvasTitle,
@@ -159,6 +188,15 @@ function isDraftNonEmpty(draft: Draft): boolean {
   );
 }
 
+interface ParentWorkspaceBinding {
+  workspaceId: string;
+  hostId: string;
+  hostName: string;
+  parentProjectId: string;
+  project?: Project;
+  sessionId?: string;
+}
+
 export function DetachedTabWindow({
   windowLabel,
   payload,
@@ -172,6 +210,7 @@ export function DetachedTabWindow({
     [windowLabel],
   );
   const drafts = useRef(new DraftStore()).current;
+  const latestTabRef = useRef<WorkspaceTab>(payload.tab);
   const seededRef = useRef(false);
   if (!seededRef.current) {
     seededRef.current = true;
@@ -189,37 +228,95 @@ export function DetachedTabWindow({
     ) {
       const sid = sideChatId(payload.tab.id);
       if (sid) {
-        drafts.adopt(
-          sideDraftKey(payload.hostId, payload.sessionId, sid),
-          payload.initialSideDraft,
-        );
+        const sKey = sideDraftKey(payload.hostId, payload.sessionId, sid);
+        drafts.adopt(sKey, payload.initialSideDraft);
+        if (payload.initialSideAdmission) {
+          adoptSideAdmission(
+            drafts,
+            sKey,
+            drafts.get(sKey),
+            payload.initialSideAdmission,
+          );
+        }
       }
     }
   }
-  useEffect(() => () => removeWorkspace(localWorkspaceId), [localWorkspaceId]);
+
+  // Keep initialization and unmount cleanup symmetric under React StrictMode double-replay.
+  useLayoutEffect(() => {
+    if (readWorkspace(localWorkspaceId).tabs.length === 0) {
+      updateWorkspace(localWorkspaceId, {
+        tabs: [latestTabRef.current],
+        current: latestTabRef.current.id,
+        visible: true,
+        expanded: false,
+        conversationActive: false,
+      });
+    }
+    return () => {
+      const current = readWorkspace(localWorkspaceId).tabs[0];
+      if (current) {
+        latestTabRef.current = current;
+      }
+      removeWorkspace(localWorkspaceId);
+    };
+  }, [localWorkspaceId]);
+
+  useEffect(() => {
+    void ackDetachedWindowInit(payload.handoffId).catch(() => undefined);
+  }, [payload.handoffId]);
+
+  const [parentBinding, setParentBinding] = useState<ParentWorkspaceBinding>(
+    () => ({
+      workspaceId: payload.workspaceId,
+      hostId: payload.hostId,
+      hostName: payload.hostName,
+      parentProjectId:
+        payload.parentProjectId ??
+        (payload.project && !isManagedWorkspaceProjectId(payload.project.id)
+          ? payload.project.id
+          : ""),
+      project: payload.project,
+      sessionId: payload.sessionId,
+    }),
+  );
 
   const [workspaceState, updateLocalWorkspace] =
     useWorkspaceState(localWorkspaceId);
   const activeTab =
     workspaceState.tabs.find((t) => t.id === workspaceState.current) ??
     workspaceState.tabs[0] ??
-    payload.tab;
+    latestTabRef.current;
+  latestTabRef.current = activeTab;
 
-  const hostId = activeTab.hostId ?? payload.hostId;
-  const [hosts, setHosts] = useState<Host[]>([localHost]);
-  const host = useMemo(
-    () =>
-      hosts.find((item) => item.id === hostId) ?? {
-        id: hostId,
-        name: payload.hostName || "主机",
-        ssh: hostId === "local" ? null : hostId,
-        server_path: null,
-      },
-    [hosts, hostId, payload.hostName],
+  const parentHostId = parentBinding.hostId;
+  const tabHostId = activeTab.hostId ?? parentHostId;
+  const tabProject = activeTab.project ?? parentBinding.project;
+  const tabProjectId =
+    tabProject && !isManagedWorkspaceProjectId(tabProject.id)
+      ? tabProject.id
+      : "";
+  const ownerProjectId = parentBinding.parentProjectId;
+  const tabMatchesConversation =
+    tabHostId === parentHostId && tabProjectId === ownerProjectId;
+  const sessionId = parentBinding.sessionId;
+
+  const [hosts, setHosts] = useState<Host[]>(() => {
+    const initial = new Map<string, Host>([[localHost.id, localHost]]);
+    if (payload.host) initial.set(payload.host.id, payload.host);
+    if (payload.tabHost) initial.set(payload.tabHost.id, payload.tabHost);
+    return Array.from(initial.values());
+  });
+  const [hostsLoaded, setHostsLoaded] = useState(!native);
+
+  const resolvedTabHost = useMemo(
+    () => hosts.find((item) => item.id === tabHostId),
+    [hosts, tabHostId],
   );
-  const hostName = activeTab.hostName ?? host.name ?? payload.hostName;
-  const project = activeTab.project ?? payload.project;
-  const sessionId = payload.sessionId;
+  const tabHostName =
+    activeTab.hostName ??
+    resolvedTabHost?.name ??
+    (tabHostId === parentHostId ? parentBinding.hostName : tabHostId);
 
   const [hello, setHello] = useState<Extract<
     Response,
@@ -256,14 +353,20 @@ export function DetachedTabWindow({
   useEffect(() => {
     if (!native) return;
     void loadHosts()
-      .then(setHosts)
-      .catch(() => undefined);
+      .then((loaded) => {
+        setHosts(loaded);
+        setHostsLoaded(true);
+      })
+      .catch((cause) => {
+        setHostError(message(cause));
+        setHostsLoaded(true);
+      });
   }, []);
 
   useEffect(() => {
     const onDisconnect = (ev: globalThis.Event) => {
       const failure = (ev as CustomEvent<HostConnectionError>).detail;
-      if (failure?.hostId === hostId) {
+      if (failure?.hostId === tabHostId) {
         setConnected(false);
         setHostError(failure.message);
       }
@@ -277,13 +380,29 @@ export function DetachedTabWindow({
         HOST_DISCONNECTED_EVENT,
         onDisconnect as EventListener,
       );
-  }, [hostId]);
+  }, [tabHostId]);
+
+  const resolvedTabHostKey = resolvedTabHost
+    ? JSON.stringify(resolvedTabHost)
+    : "";
 
   useEffect(() => {
     if (!native) {
       setConnecting(false);
       return;
     }
+    if (!resolvedTabHost) {
+      if (!hostsLoaded) {
+        setConnecting(true);
+        setConnected(false);
+        return;
+      }
+      setConnecting(false);
+      setConnected(false);
+      setHostError("未找到目标远程主机配置，可能已在设置中移除");
+      return;
+    }
+    const targetHost = resolvedTabHost;
     let disposed = false;
     setConnecting(true);
     setHostError("");
@@ -292,13 +411,16 @@ export function DetachedTabWindow({
       try {
         let res: Response;
         try {
-          res = await connect(host, undefined, !force);
+          res = await connect(targetHost, undefined, !force);
         } catch (cause) {
           const raw = cause instanceof Error ? cause.message : String(cause);
-          if (host.auth === "password" && raw === "SSH_PASSWORD_REQUIRED") {
+          if (
+            targetHost.auth === "password" &&
+            raw === "SSH_PASSWORD_REQUIRED"
+          ) {
             res = await new Promise<Response>((resolve, reject) => {
               passwordResolverRef.current = { resolve, reject };
-              setPasswordHost(host);
+              setPasswordHost(targetHost);
             });
           } else {
             throw cause;
@@ -324,15 +446,16 @@ export function DetachedTabWindow({
     return () => {
       disposed = true;
     };
-  }, [host, retrySeq]);
+  }, [tabHostId, resolvedTabHostKey, hostsLoaded, retrySeq]);
 
   const needsParentEvents =
     Boolean(sessionId) &&
+    tabHostId === parentHostId &&
     (activeTab.kind === "sideChat" ||
       activeTab.kind === "taskInfo" ||
       activeTab.kind === "subagents" ||
       activeTab.kind === "diff" ||
-      activeTab.kind === "canvas");
+      (activeTab.kind === "canvas" && tabMatchesConversation));
 
   useEffect(() => {
     if (!connected || !sessionId || !needsParentEvents) return;
@@ -344,7 +467,7 @@ export function DetachedTabWindow({
       setHistoryLoading(true);
       try {
         if (hello?.history_window === true) {
-          const res = await request(hostId, {
+          const res = await request(parentHostId, {
             method: "history",
             session_id: sessionId,
             before: null,
@@ -358,7 +481,7 @@ export function DetachedTabWindow({
             cursor = res.events.at(-1)?.seq ?? 0;
           }
         } else {
-          const res = await request(hostId, {
+          const res = await request(parentHostId, {
             method: "poll",
             session_id: sessionId,
             after: 0,
@@ -383,7 +506,7 @@ export function DetachedTabWindow({
       if (disposed || inFlight) return;
       inFlight = true;
       try {
-        const res = await request(hostId, {
+        const res = await request(parentHostId, {
           method: hello?.incremental_sync === true ? "poll_sync" : "poll",
           session_id: sessionId,
           after: cursor,
@@ -413,7 +536,7 @@ export function DetachedTabWindow({
       }
     };
     const unsub = subscribeHostEvents((ev) => {
-      if (disposed || ev.host_id !== hostId) return;
+      if (disposed || ev.host_id !== parentHostId) return;
       if (ev.event.kind === "session_states") {
         const hit =
           ev.event.patches.some((p) => p.id === sessionId) ||
@@ -436,8 +559,8 @@ export function DetachedTabWindow({
     connected,
     hello?.history_window,
     hello?.incremental_sync,
-    hostId,
     needsParentEvents,
+    parentHostId,
     sessionId,
   ]);
 
@@ -445,6 +568,7 @@ export function DetachedTabWindow({
     if (
       !connected ||
       !sessionId ||
+      tabHostId !== parentHostId ||
       !hasEarlierHistory ||
       earlierCursorRef.current === null ||
       earlierHistoryLoading
@@ -453,7 +577,7 @@ export function DetachedTabWindow({
     }
     setEarlierHistoryLoading(true);
     try {
-      const res = await request(hostId, {
+      const res = await request(parentHostId, {
         method: "history",
         session_id: sessionId,
         before: earlierCursorRef.current,
@@ -468,12 +592,20 @@ export function DetachedTabWindow({
     } finally {
       setEarlierHistoryLoading(false);
     }
-  }, [connected, earlierHistoryLoading, hasEarlierHistory, hostId, sessionId]);
+  }, [
+    connected,
+    earlierHistoryLoading,
+    hasEarlierHistory,
+    parentHostId,
+    sessionId,
+    tabHostId,
+  ]);
 
   const needsSubagents =
-    activeTab.kind === "subagents" || activeTab.kind === "taskInfo";
+    tabHostId === parentHostId &&
+    (activeTab.kind === "subagents" || activeTab.kind === "taskInfo");
   const subagents = useSubagents(
-    hostId,
+    parentHostId,
     sessionId,
     connected,
     parentEvents,
@@ -497,7 +629,11 @@ export function DetachedTabWindow({
       ])
     : undefined;
 
-  const tabTitle = computeDetachedTabTitle(activeTab, hostName, project?.path);
+  const tabTitle = computeDetachedTabTitle(
+    activeTab,
+    tabHostName,
+    tabProject?.path,
+  );
 
   useEffect(() => {
     void updateDetachedWindowMeta({
@@ -507,31 +643,34 @@ export function DetachedTabWindow({
     }).catch(() => undefined);
   }, [tabTitle, activeTab]);
 
-  // Listen for singleton tab updates and red-X close requests from Rust.
+  // Confirm server-side resource cleanup before allowing the native window to destroy.
   const closeDetachedTabAndWindow = useCallback(async () => {
     if (closingRef.current) return;
     closingRef.current = true;
     const latestTab = readWorkspace(localWorkspaceId).tabs[0] ?? activeTab;
     try {
-      if (latestTab.kind === "terminal" && !latestTab.terminal.exited) {
-        await request(latestTab.hostId ?? hostId, {
+      if (latestTab.kind === "terminal") {
+        await request(latestTab.hostId ?? tabHostId, {
           method: "close_terminal",
           terminal_id: latestTab.id,
-        }).catch(() => undefined);
+        });
       } else if (latestTab.kind === "sideChat" && sessionId) {
         await closeSideChat(
           drafts,
-          hostId,
+          parentHostId,
           sessionId,
           localWorkspaceId,
           latestTab.id,
-        ).catch(() => undefined);
+        );
       }
-    } finally {
       removeWorkspace(localWorkspaceId);
-      await confirmDetachedWindowClose().catch(() => undefined);
+      await confirmDetachedWindowClose();
+    } catch (cause) {
+      await cancelDetachedWindowClose().catch(() => undefined);
+      closingRef.current = false;
+      setOpError(message(cause));
     }
-  }, [activeTab, drafts, hostId, localWorkspaceId, sessionId]);
+  }, [activeTab, drafts, localWorkspaceId, parentHostId, sessionId, tabHostId]);
 
   useEffect(() => {
     let disposed = false;
@@ -539,7 +678,8 @@ export function DetachedTabWindow({
       subscribeTauriEvent<WorkspaceTab>(
         DETACHED_TAB_UPDATED_EVENT,
         (nextTab) => {
-          if (disposed || !nextTab?.id) return;
+          if (disposed || !nextTab?.id || nextTab.id !== payload.tabId) return;
+          latestTabRef.current = nextTab;
           updateLocalWorkspace({
             tabs: [nextTab],
             current: nextTab.id,
@@ -547,11 +687,64 @@ export function DetachedTabWindow({
           });
         },
       ),
-      subscribeTauriEvent(DETACHED_TAB_CLOSE_REQUESTED_EVENT, () => {
-        if (!disposed) {
+      subscribeTauriEvent<DetachedWorkspaceReboundPayload>(
+        DETACHED_WORKSPACE_REBOUND_EVENT,
+        (rebound) => {
+          if (disposed || !rebound?.workspaceId) return;
+          setParentBinding((prev) => {
+            if (
+              prev.workspaceId !== rebound.oldWorkspaceId ||
+              prev.hostId !== rebound.hostId
+            ) {
+              return prev;
+            }
+            return {
+              ...prev,
+              workspaceId: rebound.workspaceId,
+              parentProjectId: rebound.parentProjectId ?? prev.parentProjectId,
+              project: rebound.project ?? prev.project,
+              sessionId: rebound.sessionId,
+            };
+          });
+          setParentSession(rebound.session);
+        },
+      ),
+      subscribeTauriEvent<DetachedWorkspaceContextPayload>(
+        DETACHED_WORKSPACE_CONTEXT_UPDATED_EVENT,
+        (ctx) => {
+          if (disposed || !ctx?.workspaceId) return;
+          if (ctx.host) {
+            const incomingHost = ctx.host;
+            setHosts((prev) =>
+              prev.some((h) => h.id === incomingHost.id)
+                ? prev.map((h) => (h.id === incomingHost.id ? incomingHost : h))
+                : [...prev, incomingHost],
+            );
+          }
+          setParentBinding((prev) => {
+            if (prev.workspaceId !== ctx.workspaceId || prev.sessionId) {
+              return prev;
+            }
+            return {
+              ...prev,
+              hostId: ctx.hostId,
+              hostName: ctx.hostName,
+              parentProjectId: ctx.parentProjectId ?? "",
+              project: ctx.project,
+            };
+          });
+        },
+      ),
+      subscribeTauriEvent<DetachedCloseRequestPayload | null>(
+        DETACHED_TAB_CLOSE_REQUESTED_EVENT,
+        (closeReq) => {
+          if (disposed) return;
+          if (typeof closeReq?.seq === "number") {
+            void ackDetachedCloseHandling(closeReq.seq).catch(() => undefined);
+          }
           void closeDetachedTabAndWindow();
-        }
-      }),
+        },
+      ),
     ];
     return () => {
       disposed = true;
@@ -559,32 +752,42 @@ export function DetachedTabWindow({
         unlisten();
       }
     };
-  }, [closeDetachedTabAndWindow, updateLocalWorkspace]);
+  }, [closeDetachedTabAndWindow, payload.tabId, updateLocalWorkspace]);
 
   const handleDockBack = useCallback(async () => {
     if (docking || closingRef.current) return;
+    const latestTab = readWorkspace(localWorkspaceId).tabs[0] ?? activeTab;
+    let sideDraft: Draft | undefined;
+    let sideAdmission: SideAdmissionSnapshot | undefined;
+    if (latestTab.kind === "sideChat" && sessionId) {
+      const sid = sideChatId(latestTab.id);
+      if (sid) {
+        const sKey = sideDraftKey(parentHostId, sessionId, sid);
+        if (isSideOperationInFlight(drafts, sKey)) {
+          setOpError(
+            "当前任务分支消息正在等待发送确认，请待结果返回后再移回主窗口",
+          );
+          return;
+        }
+        const draft = drafts.get(sKey);
+        if (isDraftNonEmpty(draft)) {
+          sideDraft = draft;
+          sideAdmission = exportSideAdmission(drafts, sKey, draft);
+        }
+      }
+    }
     setDocking(true);
     closingRef.current = true;
     try {
-      const latestTab = readWorkspace(localWorkspaceId).tabs[0] ?? activeTab;
-      let sideDraft: Draft | undefined;
-      if (latestTab.kind === "sideChat" && sessionId) {
-        const sid = sideChatId(latestTab.id);
-        if (sid) {
-          const draft = drafts.get(sideDraftKey(hostId, sessionId, sid));
-          if (isDraftNonEmpty(draft)) {
-            sideDraft = draft;
-          }
-        }
-      }
       await dockDetachedWindow({
         kind: "tab",
-        workspaceId: payload.workspaceId,
-        hostId,
-        projectId: project?.id,
+        workspaceId: parentBinding.workspaceId,
+        hostId: parentHostId,
+        projectId: ownerProjectId || undefined,
         sessionId,
         tab: latestTab,
         ...(sideDraft ? { sideDraft } : {}),
+        ...(sideAdmission ? { sideAdmission } : {}),
       });
     } catch (cause) {
       closingRef.current = false;
@@ -595,10 +798,10 @@ export function DetachedTabWindow({
     activeTab,
     docking,
     drafts,
-    hostId,
     localWorkspaceId,
-    payload.workspaceId,
-    project?.id,
+    ownerProjectId,
+    parentBinding.workspaceId,
+    parentHostId,
     sessionId,
   ]);
 
@@ -623,20 +826,24 @@ export function DetachedTabWindow({
         return;
       }
       void dispatchDetachedParentAction({
-        workspaceId: payload.workspaceId,
-        hostId,
-        projectId: project?.id,
+        workspaceId: parentBinding.workspaceId,
+        hostId: parentHostId,
+        projectId: ownerProjectId || undefined,
         sessionId,
+        tabHostId,
+        tabProjectId,
         focusParent: true,
         action: { type: "openProjectFile", path },
       }).catch((cause) => setOpError(message(cause)));
     },
     [
       activeTab.kind,
-      hostId,
-      payload.workspaceId,
-      project?.id,
+      ownerProjectId,
+      parentBinding.workspaceId,
+      parentHostId,
       sessionId,
+      tabHostId,
+      tabProjectId,
       updateLocalWorkspace,
     ],
   );
@@ -644,10 +851,12 @@ export function DetachedTabWindow({
   const forwardHtmlPreview = useCallback(
     (target: HtmlPreviewRequest) => {
       void dispatchDetachedParentAction({
-        workspaceId: payload.workspaceId,
-        hostId,
-        projectId: project?.id,
+        workspaceId: parentBinding.workspaceId,
+        hostId: parentHostId,
+        projectId: ownerProjectId || undefined,
         sessionId,
+        tabHostId,
+        tabProjectId,
         focusParent: true,
         action: {
           type: "openHtmlPreview",
@@ -656,15 +865,22 @@ export function DetachedTabWindow({
         },
       }).catch((cause) => setOpError(message(cause)));
     },
-    [hostId, payload.workspaceId, project?.id, sessionId],
+    [
+      ownerProjectId,
+      parentBinding.workspaceId,
+      parentHostId,
+      sessionId,
+      tabHostId,
+      tabProjectId,
+    ],
   );
 
   const statusNotices: StatusNotice[] = [];
   if (hostError) {
     statusNotices.push({
-      id: `connection:${hostId}`,
+      id: `connection:${tabHostId}`,
       level: "error",
-      title: `${hostName} 暂时无法连接`,
+      title: `${tabHostName} 暂时无法连接`,
       detail: hostError,
       action: {
         label: "重新连接",
@@ -673,9 +889,9 @@ export function DetachedTabWindow({
     });
   } else if (connecting) {
     statusNotices.push({
-      id: `connection:${hostId}`,
+      id: `connection:${tabHostId}`,
       level: "info",
-      title: `${hostName} 正在连接`,
+      title: `${tabHostName} 正在连接`,
       detail: "连接完成后会自动加载此标签内容。",
     });
   }
@@ -705,12 +921,17 @@ export function DetachedTabWindow({
     if (activeTab.kind !== "canvas" || activeTab.source.type !== "file")
       return null;
     if (!isPrototypeHtmlFile(activeTab.source.path)) return null;
-    if (hostId !== "local" || !project?.path) return null;
-    return `${project.path.replace(/\/$/, "")}/${activeTab.source.path.replace(/^\.\//, "").replace(/^\//, "")}`;
+    if (tabHostId !== "local" || !tabProject?.path) return null;
+    return `${tabProject.path.replace(/\/$/, "")}/${activeTab.source.path.replace(/^\.\//, "").replace(/^\//, "")}`;
   })();
 
   const Icon = TAB_ICONS[activeTab.kind];
-  const contextSubtitle = [project?.name, parentSession?.title]
+  const contextSubtitle = [
+    tabProject && !isManagedWorkspaceProjectId(tabProject.id)
+      ? tabProject.name
+      : undefined,
+    parentSession?.title,
+  ]
     .filter(Boolean)
     .join(" / ");
 
@@ -826,7 +1047,7 @@ export function DetachedTabWindow({
                     );
                     return;
                   }
-                  const response = await request(hostId, {
+                  const response = await request(parentHostId, {
                     method: "rename_session",
                     session_id: targetSideId,
                     title: nextTitle,
@@ -844,7 +1065,11 @@ export function DetachedTabWindow({
                     true,
                   );
                   if (sessionId) {
-                    publishSideChatSession(hostId, sessionId, response.session);
+                    publishSideChatSession(
+                      parentHostId,
+                      sessionId,
+                      response.session,
+                    );
                   }
                 }}
               />
@@ -852,13 +1077,13 @@ export function DetachedTabWindow({
 
             <section className="workspace-pane detached-tab-pane">
               {["files", "diff", "turnChanges"].includes(activeTab.kind) &&
-              !project ? (
+              !tabProject ? (
                 <div className="workspace-empty">
                   未关联项目，无法显示此标签。
                 </div>
               ) : activeTab.kind === "sideChat" ? (
                 <SideChatPaneShell
-                  hostId={hostId}
+                  hostId={parentHostId}
                   parentId={sessionId}
                   currentId={sideChatId(activeTab.id)}
                   title={tabTitle}
@@ -869,31 +1094,30 @@ export function DetachedTabWindow({
                   connected={connected}
                   onRename={() => setRenamingSide(true)}
                   onOpenHistory={(id, nextTitle, customTitle) => {
-                    updateLocalWorkspace({
-                      tabs: [
-                        {
-                          id: `sideChat:${id}`,
-                          kind: "sideChat",
-                          draft: false,
-                          ...(nextTitle ? { title: nextTitle } : {}),
-                          ...(customTitle ? { customTitle: true } : {}),
-                        },
-                      ],
-                      current: `sideChat:${id}`,
-                    });
-                    openSideChatTab(
-                      localWorkspaceId,
-                      id,
-                      false,
-                      nextTitle,
-                      customTitle,
-                    );
+                    // Keep this window bound to its fixed tab identity; route sibling
+                    // branches to their existing detached window or the parent task workspace.
+                    if (id === sideChatId(activeTab.id)) return;
+                    void dispatchDetachedParentAction({
+                      workspaceId: parentBinding.workspaceId,
+                      hostId: parentHostId,
+                      projectId: ownerProjectId || undefined,
+                      sessionId,
+                      tabHostId,
+                      tabProjectId,
+                      focusParent: true,
+                      action: {
+                        type: "openSideChat",
+                        sideId: id,
+                        title: nextTitle,
+                        customTitle,
+                      },
+                    }).catch((cause) => setOpError(message(cause)));
                   }}
                 >
                   {parentSession && sideChatId(activeTab.id) ? (
                     <SideChat
                       key={JSON.stringify([
-                        hostId,
+                        parentHostId,
                         parentSession.id,
                         activeTab.id,
                       ])}
@@ -902,9 +1126,9 @@ export function DetachedTabWindow({
                       sideId={sideChatId(activeTab.id)!}
                       workspaceId={localWorkspaceId}
                       isDraft={activeTab.draft}
-                      hostId={hostId}
+                      hostId={parentHostId}
                       serverId={hello?.server_id}
-                      projectPath={project?.path}
+                      projectPath={tabProject?.path}
                       openFile={forwardOpenFile}
                       openHtmlPreview={forwardHtmlPreview}
                       drafts={drafts}
@@ -918,10 +1142,12 @@ export function DetachedTabWindow({
                         !parentSession.archived
                           ? (quote) => {
                               void dispatchDetachedParentAction({
-                                workspaceId: payload.workspaceId,
-                                hostId,
-                                projectId: project?.id,
+                                workspaceId: parentBinding.workspaceId,
+                                hostId: parentHostId,
+                                projectId: ownerProjectId || undefined,
                                 sessionId: parentSession.id,
+                                tabHostId,
+                                tabProjectId,
                                 focusParent: true,
                                 action: { type: "quoteToMain", quote },
                               }).catch((cause) => setOpError(message(cause)));
@@ -935,14 +1161,14 @@ export function DetachedTabWindow({
                 </SideChatPaneShell>
               ) : activeTab.kind === "taskInfo" ? (
                 <TaskInfo
-                  workspaceId={payload.workspaceId}
+                  workspaceId={parentBinding.workspaceId}
                   active={!passwordHost}
                   running={
                     parentSession?.status === "running" ||
                     parentSession?.status === "waiting"
                   }
-                  hostId={hostId}
-                  project={project}
+                  hostId={parentHostId}
+                  project={tabProject}
                   sessionId={sessionId}
                   connected={connected}
                   events={parentEvents}
@@ -960,20 +1186,22 @@ export function DetachedTabWindow({
                 />
               ) : activeTab.kind === "htmlPreview" ? (
                 <HtmlPreviewPane
-                  hostId={hostId}
-                  project={project}
+                  hostId={tabHostId}
+                  project={tabProject}
                   tab={activeTab}
                   active={
                     !passwordHost && (activeTab.source === "local" || connected)
                   }
                   onOpenInCanvas={
-                    activeTab.source === "project" && project
+                    activeTab.source === "project" && tabProject
                       ? () => {
                           void dispatchDetachedParentAction({
-                            workspaceId: payload.workspaceId,
-                            hostId,
-                            projectId: project.id,
+                            workspaceId: parentBinding.workspaceId,
+                            hostId: parentHostId,
+                            projectId: ownerProjectId || undefined,
                             sessionId,
+                            tabHostId,
+                            tabProjectId,
                             focusParent: true,
                             action: {
                               type: "openDesignCanvas",
@@ -987,14 +1215,16 @@ export function DetachedTabWindow({
                 />
               ) : activeTab.kind === "canvas" ? (
                 <DesignCanvasPane
-                  hostId={hostId}
-                  project={project}
+                  hostId={tabHostId}
+                  project={tabProject}
                   tab={activeTab}
                   active={!passwordHost}
                   connected={connected}
-                  events={parentEvents}
-                  lastTurnVersion={lastTurnVersion}
-                  contextMismatch={false}
+                  events={tabMatchesConversation ? parentEvents : undefined}
+                  lastTurnVersion={
+                    tabMatchesConversation ? lastTurnVersion : undefined
+                  }
+                  contextMismatch={!tabMatchesConversation}
                   viewMode={canvasViewMode}
                   reloadTrigger={canvasReloadSeq}
                   onTitleResolved={(resolved) =>
@@ -1004,15 +1234,19 @@ export function DetachedTabWindow({
                       resolved,
                     )
                   }
-                  onOpenFile={forwardOpenFile}
+                  onOpenFile={
+                    tabMatchesConversation ? forwardOpenFile : undefined
+                  }
                   onDispatchTask={
-                    !parentSession?.archived
+                    tabMatchesConversation && !parentSession?.archived
                       ? (task: string | CanvasTaskPayload) => {
                           void dispatchDetachedParentAction({
-                            workspaceId: payload.workspaceId,
-                            hostId,
-                            projectId: project?.id,
+                            workspaceId: parentBinding.workspaceId,
+                            hostId: parentHostId,
+                            projectId: ownerProjectId || undefined,
                             sessionId,
+                            tabHostId,
+                            tabProjectId,
                             focusParent: true,
                             action: { type: "stageCanvasTask", task },
                           }).catch((cause) => setOpError(message(cause)));
@@ -1022,7 +1256,7 @@ export function DetachedTabWindow({
                 />
               ) : activeTab.kind === "terminal" ? (
                 <TerminalPane
-                  hostId={hostId}
+                  hostId={tabHostId}
                   terminal={activeTab.terminal}
                   active={!passwordHost && !docking}
                   connected={connected}
@@ -1031,7 +1265,7 @@ export function DetachedTabWindow({
                     const cleanNext = normalizeTerminalPath(nextTerminal.cwd);
                     if (cleanNext) {
                       recordTerminalDirectory(
-                        hostId,
+                        tabHostId,
                         nextTerminal.project_id,
                         cleanNext,
                       );
@@ -1046,11 +1280,11 @@ export function DetachedTabWindow({
                   }}
                 />
               ) : activeTab.kind === "artifact" ? (
-                project ? (
+                tabProject ? (
                   <SourcePreview
-                    hostId={hostId}
-                    projectId={project.id}
-                    projectPath={project.path}
+                    hostId={tabHostId}
+                    projectId={tabProject.id}
+                    projectPath={tabProject.path}
                     sessionId={activeTab.sessionId ?? sessionId}
                     source={{
                       path: activeTab.path,
@@ -1060,8 +1294,8 @@ export function DetachedTabWindow({
                     active={!passwordHost && connected}
                     open={(file) =>
                       openArtifact(localWorkspaceId, file, {
-                        hostId,
-                        project,
+                        hostId: tabHostId,
+                        project: tabProject,
                         sessionId: activeTab.sessionId ?? sessionId,
                       })
                     }
@@ -1073,8 +1307,8 @@ export function DetachedTabWindow({
                 )
               ) : activeTab.kind === "turnChanges" ? (
                 <TaskChangesView
-                  hostId={hostId}
-                  project={project!}
+                  hostId={tabHostId}
+                  project={tabProject!}
                   sessionId={activeTab.sessionId}
                   requestId={activeTab.requestId}
                   initialPath={activeTab.file}
@@ -1088,17 +1322,17 @@ export function DetachedTabWindow({
                   initialPath={activeTab.file}
                   sessionId={activeTab.snapshotSessionId ?? sessionId}
                   lastTurnVersion={lastTurnVersion}
-                  hostId={hostId}
-                  project={project!}
+                  hostId={tabHostId}
+                  project={tabProject!}
                   active={!passwordHost && connected}
                 />
               ) : activeTab.kind === "subagents" ? (
                 <SubagentsPanel
                   taskId={activeTab.taskId}
-                  hostId={hostId}
+                  hostId={parentHostId}
                   sessionId={sessionId}
-                  projectId={project?.id}
-                  projectPath={project?.path}
+                  projectId={tabProject?.id}
+                  projectPath={tabProject?.path}
                   parentEvents={parentEvents}
                   openFile={forwardOpenFile}
                   openHtmlPreview={forwardHtmlPreview}
@@ -1117,8 +1351,8 @@ export function DetachedTabWindow({
                 />
               ) : (
                 <WorkspaceFiles
-                  hostId={hostId}
-                  project={project!}
+                  hostId={tabHostId}
+                  project={tabProject!}
                   tab={activeTab.kind}
                   reference={activeTab.reference}
                   sessionId={activeTab.sessionId ?? sessionId}
@@ -1126,10 +1360,12 @@ export function DetachedTabWindow({
                   file={activeTab.file ?? ""}
                   openInDesignCanvas={(filePath) => {
                     void dispatchDetachedParentAction({
-                      workspaceId: payload.workspaceId,
-                      hostId,
-                      projectId: project?.id,
+                      workspaceId: parentBinding.workspaceId,
+                      hostId: parentHostId,
+                      projectId: ownerProjectId || undefined,
                       sessionId,
+                      tabHostId,
+                      tabProjectId,
                       focusParent: true,
                       action: {
                         type: "openDesignCanvas",

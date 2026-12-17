@@ -1,10 +1,28 @@
-import { Folder, PanelRight, SquareArrowDownLeft } from "lucide-react";
-import { useCallback, useEffect, useRef, useState } from "react";
+import { Clock, Folder, PanelRight, SquareArrowDownLeft } from "lucide-react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { LinkHandling } from "./LinkHandling";
+import { ScheduleEditorDialog } from "./ScheduleEditorDialog";
+import {
+  createInitialFormState,
+  type ScheduleFormState,
+} from "./scheduleFormHelpers";
 import { SessionMentionsProvider } from "./SessionMentions";
 import { SessionMenuButton } from "./SessionMenuButton";
+import {
+  isManagedWorkspaceProjectId,
+  isManagedWorkspaceSession,
+  type HostedSession,
+} from "./sessionNavigation";
 import { SettingsPage } from "./SettingsPage";
-import { closeSideChat, SideChat, sideDraftKey } from "./SideChat";
+import {
+  adoptSideAdmission,
+  clearSideAdmissionIfRequest,
+  closeSideChat,
+  exportSideAdmission,
+  isSideOperationInFlight,
+  SideChat,
+  sideDraftKey,
+} from "./SideChat";
 import { SideChatRecoveryDialog } from "./SideChatRecoveryDialog";
 import { SshPasswordDialog } from "./SshPasswordDialog";
 import { StatusCenter } from "./StatusCenter";
@@ -23,18 +41,24 @@ import {
   type CanvasTaskPayload,
 } from "./designSystemDoc";
 import {
+  DETACHED_HANDOFF_ACKED_EVENT,
   DOCK_TAB_EVENT,
   PARENT_ACTION_EVENT,
+  ackDetachedWindowInit,
+  ackDockDetachedWindow,
+  dispatchDetachedParentAction,
   dockDetachedWindow,
   findDetachedTabWindow,
   openDetachedWindow,
   subscribeTauriEvent,
   updateDetachedWindowMeta,
   useDetachedWindows,
+  type DetachedHandoffAckPayload,
   type DetachedParentActionPayload,
   type DetachedTaskInitPayload,
   type DetachedWindowBoundsHint,
-  type DockBackRequest,
+  type DockEventEnvelope,
+  type SideAdmissionSnapshot,
 } from "./detachedWindows";
 import {
   DraftStore,
@@ -44,11 +68,13 @@ import {
 } from "./drafts";
 import { isMarkdownFile } from "./FileTextView";
 import type { HtmlPreviewRequest } from "./messageActions";
+import type { Effort } from "./protocol";
 import { formatDesignTitleFromPath } from "./prototypeSandbox";
 import { wakeSessionPoll } from "./sessionEquality";
 import { useStatusNotices, type StatusNotice } from "./statusNotices";
 import { latestTurnChanges } from "./transcript";
 import { Button, IconButton, SplitHandle, StageIsland, Topbar } from "./ui";
+import { useSchedules } from "./useSchedules";
 import { useSubagents } from "./useSubagents";
 import { useWorkbench } from "./useWorkbench";
 import {
@@ -90,29 +116,82 @@ export function DetachedTaskWindow({
   const workbench = useWorkbench({
     detachedTask: {
       hostId: payload.hostId,
+      hostName: payload.hostName,
+      host: payload.host,
       projectId: payload.projectId,
       sessionId: payload.sessionId,
+      initialSession: payload.session,
     },
   });
   const detachedWindows = useDetachedWindows();
   const [mainComposerFocus, setMainComposerFocus] = useState(0);
   const [docking, setDocking] = useState(false);
+  const [scheduleDialog, setScheduleDialog] = useState<{
+    open: boolean;
+    initialState: ScheduleFormState;
+    editingTaskId?: string | null;
+    focusScheduleTime?: boolean;
+  } | null>(null);
+  const schedules = useSchedules({
+    hosts: workbench.hosts,
+    isHostConnected: workbench.isHostConnected,
+    hostSupportsSchedules: workbench.hostSupportsSchedules,
+    hostConnectionVersions: workbench.hostConnectionVersions,
+  });
+
   const drafts = useRef(new DraftStore()).current;
   const adoptedRef = useRef(false);
   if (!adoptedRef.current) {
     adoptedRef.current = true;
+    const mainKey = JSON.stringify([payload.hostId, payload.sessionId]);
     if (payload.initialDraft) {
-      drafts.adopt(
-        JSON.stringify([payload.hostId, payload.sessionId]),
-        payload.initialDraft,
+      drafts.adopt(mainKey, payload.initialDraft);
+      const adoptedMain = drafts.get(mainKey);
+      if (payload.pendingSend) {
+        workbench.adoptPendingSend(
+          payload.hostId,
+          payload.sessionId,
+          payload.pendingSend,
+          () => drafts.clear(mainKey, adoptedMain),
+        );
+      }
+    } else if (payload.pendingSend) {
+      workbench.adoptPendingSend(
+        payload.hostId,
+        payload.sessionId,
+        payload.pendingSend,
       );
     }
     if (payload.sideDrafts) {
       for (const [key, draft] of Object.entries(payload.sideDrafts)) {
-        if (draft) drafts.adopt(key, draft);
+        if (!draft) continue;
+        drafts.adopt(key, draft);
+        const sideAdm = payload.sideAdmissions?.[key];
+        if (sideAdm) {
+          adoptSideAdmission(drafts, key, drafts.get(key), sideAdm);
+        }
       }
     }
   }
+
+  // Acknowledge transient draft adoption so the source window releases its copy only after mount.
+  useEffect(() => {
+    void ackDetachedWindowInit(payload.handoffId).catch(() => undefined);
+  }, [payload.handoffId]);
+
+  const pendingHandoffsRef = useRef(new Map<string, () => void>());
+  const registerPendingHandoff = useCallback(
+    (handoffId: string | null | undefined, onAck: () => void) => {
+      if (!handoffId) return;
+      const map = pendingHandoffsRef.current;
+      if (map.size >= 64) {
+        const oldest = map.keys().next().value;
+        if (oldest) map.delete(oldest);
+      }
+      map.set(handoffId, onAck);
+    },
+    [],
+  );
 
   const {
     hostId,
@@ -127,6 +206,7 @@ export function DetachedTaskWindow({
     rightWidth,
     host,
     project: resolvedProject,
+    workspaceProject: rawWorkspaceProject,
     session,
     send,
     resize,
@@ -134,9 +214,26 @@ export function DetachedTaskWindow({
   } = workbench;
   const project =
     resolvedProject ??
-    (payload.project ? { ...payload.project, hostId } : undefined);
+    (payload.project && !isManagedWorkspaceProjectId(payload.project.id)
+      ? { ...payload.project, hostId }
+      : undefined);
+  const workspaceProject =
+    rawWorkspaceProject ??
+    project ??
+    (session && isManagedWorkspaceSession(session)
+      ? {
+          id: session.project_id,
+          hostId,
+          name:
+            session.workspace_kind === "schedule"
+              ? "定时任务工作区"
+              : "临时工作区",
+          path: session.workspace_path ?? "",
+        }
+      : payload.project
+        ? { ...payload.project, hostId }
+        : undefined);
 
-  // Keep OS window title synchronized when the task title settles or is renamed.
   const displayTitle = session?.title ?? payload.title;
   useEffect(() => {
     if (!displayTitle.trim()) return;
@@ -167,10 +264,13 @@ export function DetachedTaskWindow({
       void openDetachedWindow({
         kind: "tab",
         workspaceId: workbench.workspaceId,
-        hostId,
+        hostId: payload.hostId,
         hostName: host.name,
-        project,
-        sessionId: session?.id ?? payload.sessionId,
+        host,
+        tabHost: host,
+        parentProjectId: project?.id ?? "",
+        project: workspaceProject,
+        sessionId: payload.sessionId,
         session,
         tabId: updatedTab.id,
         tabKind: updatedTab.kind,
@@ -181,11 +281,12 @@ export function DetachedTaskWindow({
     [
       detachedWindows,
       workbench.workspaceId,
-      hostId,
-      host.name,
-      project,
-      session,
+      payload.hostId,
       payload.sessionId,
+      host,
+      project?.id,
+      workspaceProject,
+      session,
       setError,
     ],
   );
@@ -263,7 +364,7 @@ export function DetachedTaskWindow({
           focusOpenDesignCanvasFile(workbench.workspaceId, {
             path: target.path,
             hostId,
-            projectId: project?.id,
+            projectId: workspaceProject?.id,
           })
         ) {
           return;
@@ -275,7 +376,7 @@ export function DetachedTaskWindow({
             source: target.source,
             hostId,
             hostName: host?.name,
-            project: target.source === "project" ? project : undefined,
+            project: target.source === "project" ? workspaceProject : undefined,
           },
           target.newTab ?? true,
         );
@@ -283,11 +384,13 @@ export function DetachedTaskWindow({
         setError(message(cause));
       }
     },
-    [workbench.workspaceId, hostId, host?.name, project, setError],
+    [workbench.workspaceId, hostId, host?.name, workspaceProject, setError],
   );
 
   const dialogOpen =
-    !!workbench.passwordPrompt || !!workbench.standaloneSideChat;
+    !!workbench.passwordPrompt ||
+    !!workbench.standaloneSideChat ||
+    !!scheduleDialog?.open;
   const merged = panel && workbench.workspace.expanded;
   const conversationHidden = merged && !workbench.workspace.conversationActive;
   const conversationVisible =
@@ -309,7 +412,7 @@ export function DetachedTaskWindow({
       !!session.agent_session_busy);
   const subagents = useSubagents(
     hostId,
-    session?.id ?? payload.sessionId,
+    payload.sessionId,
     connected,
     events,
     workbench.hostConnectionVersions?.[hostId] ?? 0,
@@ -318,6 +421,7 @@ export function DetachedTaskWindow({
     conversationVisible,
     session,
   );
+
   const lastTurn = latestTurnChanges(events);
   const lastTurnVersion = lastTurn
     ? JSON.stringify([
@@ -385,7 +489,7 @@ export function DetachedTaskWindow({
   }
   if (connected && subagents.error) {
     statusNotices.push({
-      id: `subagents:${hostId}:${session?.id}`,
+      id: `subagents:${hostId}:${payload.sessionId}`,
       level: "warning",
       title: "子智能体记录暂不可用",
       detail: subagents.error,
@@ -396,7 +500,7 @@ export function DetachedTaskWindow({
   }
   if (workbench.admissionNotice) {
     statusNotices.push({
-      id: `admission:${hostId}:${session?.id}`,
+      id: `admission:${hostId}:${payload.sessionId}`,
       level: "info",
       title: "消息此前已接收",
       detail: workbench.admissionNotice,
@@ -417,6 +521,128 @@ export function DetachedTaskWindow({
     workbench.standaloneSideChat,
     workbench.setPredictionVisible,
   ]);
+
+  const activeHostTasks = useMemo(
+    () => schedules.tasksByHost[hostId] ?? [],
+    [schedules.tasksByHost, hostId],
+  );
+  const scheduledTasksById = useMemo(
+    () => new Map(activeHostTasks.map((t) => [t.id, t])),
+    [activeHostTasks],
+  );
+  const linkedScheduleTask = useMemo(() => {
+    if (!session) return undefined;
+    if (session.scheduled_task_id) {
+      return scheduledTasksById.get(session.scheduled_task_id);
+    }
+    return activeHostTasks.find(
+      (t) => t.status === "enabled" && t.target_session_id === session.id,
+    );
+  }, [session, scheduledTasksById, activeHostTasks]);
+
+  const openScheduleDetailInMain = useCallback(
+    (targetHostId: string, taskId: string) => {
+      void dispatchDetachedParentAction({
+        workspaceId: workbench.workspaceId,
+        hostId: payload.hostId,
+        projectId: project?.id,
+        sessionId: payload.sessionId,
+        focusParent: true,
+        action: {
+          type: "openScheduleDetail",
+          hostId: targetHostId,
+          taskId,
+        },
+      }).catch((cause) => setError(message(cause)));
+    },
+    [
+      payload.hostId,
+      payload.sessionId,
+      project?.id,
+      setError,
+      workbench.workspaceId,
+    ],
+  );
+
+  const openQuickScheduleDialog = useCallback(
+    (defaults?: {
+      hostId?: string;
+      projectId?: string;
+      agent?: string;
+      model?: string;
+      effort?: Effort;
+      permissionMode?: string;
+      providerSelection?: import("./protocol").ProviderSelection | null;
+      providerName?: string;
+      prompt?: string;
+      name?: string;
+      targetSessionId?: string;
+    }) => {
+      const targetHostId = defaults?.hostId ?? hostId;
+      const boundProjectId =
+        defaults?.projectId !== undefined
+          ? defaults.projectId
+          : project && !isManagedWorkspaceProjectId(project.id)
+            ? project.id
+            : "";
+      const inheritedProviderSelection =
+        defaults?.providerSelection !== undefined
+          ? defaults.providerSelection
+          : (session?.provider_selection ?? null);
+      const inheritedProviderName =
+        defaults?.providerName !== undefined
+          ? defaults.providerName
+          : (session?.provider_name ?? "");
+      setScheduleDialog({
+        open: true,
+        initialState: createInitialFormState({
+          hostId: targetHostId,
+          projectId: boundProjectId,
+          agent: defaults?.agent ?? session?.agent ?? agent?.id ?? "claude",
+          model: defaults?.model ?? session?.model ?? "",
+          effort: defaults?.effort ?? session?.effort ?? "",
+          permissionMode:
+            defaults?.permissionMode ?? session?.permission_mode ?? "",
+          providerSelection: inheritedProviderSelection,
+          providerName: inheritedProviderName,
+          prompt: defaults?.prompt ?? "",
+          name: defaults?.name ?? "",
+          sessionMode: defaults?.targetSessionId
+            ? "target_session"
+            : "new_session",
+          targetSessionId: defaults?.targetSessionId ?? "",
+        }),
+      });
+    },
+    [hostId, project, session, agent],
+  );
+
+  const openScheduleForSession = useCallback(
+    (targetSession: HostedSession) => {
+      const lastUserPrompt = [...events]
+        .reverse()
+        .find((ev) => ev.event.kind === "user")?.event;
+      openQuickScheduleDialog({
+        hostId: targetSession.hostId,
+        projectId: isManagedWorkspaceProjectId(targetSession.project_id)
+          ? ""
+          : targetSession.project_id,
+        agent: targetSession.agent,
+        model: targetSession.model ?? "",
+        effort: targetSession.effort ?? undefined,
+        permissionMode: targetSession.permission_mode ?? "",
+        providerSelection: targetSession.provider_selection ?? null,
+        providerName: targetSession.provider_name ?? "",
+        name: targetSession.title,
+        prompt:
+          lastUserPrompt && lastUserPrompt.kind === "user"
+            ? lastUserPrompt.text
+            : "",
+        targetSessionId: targetSession.id,
+      });
+    },
+    [events, openQuickScheduleDialog],
+  );
 
   const supportsSide =
     !!session &&
@@ -457,8 +683,8 @@ export function DetachedTaskWindow({
 
   const stageDesignTaskCb = useCallback(
     (task: string | CanvasTaskPayload): string | void => {
-      const targetSid = session?.id ?? payload.sessionId;
-      const key = JSON.stringify([hostId, targetSid]);
+      const targetSid = payload.sessionId;
+      const key = JSON.stringify([payload.hostId, targetSid]);
       const current = drafts.get(key);
       if (typeof task === "string") {
         const trimmed = task.trim();
@@ -469,17 +695,17 @@ export function DetachedTaskWindow({
       } else {
         const scopedTask: CanvasTaskPayload = {
           ...task,
-          hostId: task.hostId ?? hostId,
+          hostId: task.hostId ?? payload.hostId,
           projectId: task.projectId ?? project?.id ?? "",
         };
-        if (!canvasTaskMatchesScope(scopedTask, hostId, project?.id)) {
+        if (!canvasTaskMatchesScope(scopedTask, payload.hostId, project?.id)) {
           return "当前画布属于其他主机或项目，无法添加到此对话。";
         }
         const taskErr = canvasTaskError(scopedTask);
         if (taskErr) return taskErr;
         const existingInScope = readScopedCanvasTask(
           current,
-          hostId,
+          payload.hostId,
           project?.id,
         );
         const mergedTask = mergeCanvasTasks(existingInScope, scopedTask);
@@ -490,7 +716,7 @@ export function DetachedTaskWindow({
           key,
           patchScopedCanvasTask(
             current,
-            hostId,
+            payload.hostId,
             project?.id,
             mergedTask.task,
             false,
@@ -509,10 +735,9 @@ export function DetachedTaskWindow({
     },
     [
       drafts,
-      hostId,
+      payload.hostId,
       payload.sessionId,
       project?.id,
-      session?.id,
       workbench.workspace.conversationActive,
       workbench.workspace.expanded,
       workbench.workspaceId,
@@ -538,10 +763,10 @@ export function DetachedTaskWindow({
       } else {
         const scopedTask: CanvasTaskPayload = {
           ...task,
-          hostId: task.hostId ?? hostId,
+          hostId: task.hostId ?? payload.hostId,
           projectId: task.projectId ?? project?.id ?? "",
         };
-        if (!canvasTaskMatchesScope(scopedTask, hostId, project?.id)) {
+        if (!canvasTaskMatchesScope(scopedTask, payload.hostId, project?.id)) {
           return false;
         }
         if (canvasTaskError(scopedTask)) {
@@ -554,15 +779,14 @@ export function DetachedTaskWindow({
       if (!submitFn) return false;
       return submitFn(wireText);
     },
-    [hostId, project?.id],
+    [payload.hostId, project?.id],
   );
   const sendDesignTask = canSendDesignTask ? sendDesignTaskCb : undefined;
 
   const addToMainChat = useCallback(
     (quote: string) => {
-      const targetSid = session?.id ?? payload.sessionId;
       if (session?.archived) return;
-      const key = JSON.stringify([hostId, targetSid]);
+      const key = JSON.stringify([payload.hostId, payload.sessionId]);
       const current = drafts.get(key);
       drafts.update(key, {
         quotes: [...(current.quotes ?? []), quote],
@@ -579,45 +803,100 @@ export function DetachedTaskWindow({
     },
     [
       drafts,
-      hostId,
+      payload.hostId,
       payload.sessionId,
       session?.archived,
-      session?.id,
       workbench.workspace.conversationActive,
       workbench.workspace.expanded,
       workbench.workspaceId,
     ],
   );
 
-  // Listen for tabs docking back into this detached Task Window or parent actions from detached tabs.
+  // Listen for handoff ACKs, tabs docking back into this detached Task Window, or parent actions.
   useEffect(() => {
     let disposed = false;
     const unlisteners = [
-      subscribeTauriEvent<DockBackRequest>(DOCK_TAB_EVENT, (dockReq) => {
-        if (disposed || dockReq.kind !== "tab") return;
-        const targetSid = session?.id ?? payload.sessionId;
-        if (dockReq.sideDraft && dockReq.tab.kind === "sideChat" && targetSid) {
-          const sid = sideChatId(dockReq.tab.id);
-          if (sid) {
-            drafts.update(
-              sideDraftKey(dockReq.hostId, targetSid, sid),
-              dockReq.sideDraft,
-            );
+      subscribeTauriEvent<DetachedHandoffAckPayload>(
+        DETACHED_HANDOFF_ACKED_EVENT,
+        (ack) => {
+          if (disposed || !ack?.handoffId) return;
+          const finalize = pendingHandoffsRef.current.get(ack.handoffId);
+          if (finalize) {
+            pendingHandoffsRef.current.delete(ack.handoffId);
+            finalize();
           }
+        },
+      ),
+      subscribeTauriEvent<DockEventEnvelope>(DOCK_TAB_EVENT, (envelope) => {
+        if (disposed || !envelope?.dockId) return;
+        const dockReq = envelope.request;
+        if (dockReq?.kind !== "tab") return;
+        try {
+          if (dockReq.sideDraft && dockReq.tab.kind === "sideChat") {
+            const sid = sideChatId(dockReq.tab.id);
+            if (sid) {
+              const sKey = sideDraftKey(payload.hostId, payload.sessionId, sid);
+              drafts.adopt(sKey, dockReq.sideDraft);
+              if (dockReq.sideAdmission) {
+                adoptSideAdmission(
+                  drafts,
+                  sKey,
+                  drafts.get(sKey),
+                  dockReq.sideAdmission,
+                );
+              }
+            }
+          }
+          restoreDockedTab(workbench.workspaceId, dockReq.tab);
+          void ackDockDetachedWindow(envelope.dockId).catch(() => undefined);
+        } catch (cause) {
+          void ackDockDetachedWindow(envelope.dockId, message(cause)).catch(
+            () => undefined,
+          );
         }
-        restoreDockedTab(dockReq.workspaceId, dockReq.tab);
       }),
       subscribeTauriEvent<DetachedParentActionPayload>(
         PARENT_ACTION_EVENT,
         (actionReq) => {
           if (disposed) return;
           const act = actionReq.action;
+          if (act.type === "openSideChat") {
+            openSideChatTab(
+              workbench.workspaceId,
+              act.sideId,
+              false,
+              act.title,
+              act.customTitle,
+            );
+            return;
+          }
           if (act.type === "quoteToMain") {
             addToMainChat(act.quote);
           } else if (act.type === "stageCanvasTask") {
+            const sourceHostId = actionReq.tabHostId ?? actionReq.hostId;
+            const sourceProjectId =
+              actionReq.tabProjectId ?? actionReq.projectId ?? "";
+            const ownerProjectId = project?.id ?? "";
+            if (
+              sourceHostId !== payload.hostId ||
+              sourceProjectId !== ownerProjectId
+            ) {
+              setError("当前画布属于其他主机或项目，无法添加到此对话。");
+              return;
+            }
             const err = stageDesignTaskCb(act.task);
             if (typeof err === "string" && err) setError(err);
           } else if (act.type === "openProjectFile") {
+            const sourceHostId = actionReq.tabHostId ?? actionReq.hostId;
+            const sourceProjectId =
+              actionReq.tabProjectId ?? actionReq.projectId ?? "";
+            if (
+              sourceHostId !== payload.hostId ||
+              sourceProjectId !== (project?.id ?? "")
+            ) {
+              setError("该标签所属项目与当前任务不一致，无法在此对话中打开。");
+              return;
+            }
             openProjectFile(act.path);
           } else if (act.type === "openWorkspaceResource") {
             routeOrOpenSingletonTab(act.kind, () =>
@@ -662,9 +941,10 @@ export function DetachedTaskWindow({
     openCanvasFile,
     openProjectFile,
     openProjectHtmlPreview,
+    payload.hostId,
     payload.sessionId,
+    project?.id,
     routeOrOpenSingletonTab,
-    session?.id,
     setError,
     showSubagents,
     stageDesignTaskCb,
@@ -674,28 +954,55 @@ export function DetachedTaskWindow({
 
   const handleDockTaskBack = useCallback(async () => {
     if (docking) return;
+    if (workbench.isSendInFlight(payload.hostId, payload.sessionId)) {
+      setError("当前消息正在等待发送确认，请待发送结果返回后再移回主窗口");
+      return;
+    }
+    for (const tab of workbench.workspace.tabs) {
+      if (tab.kind !== "sideChat") continue;
+      const sid = sideChatId(tab.id);
+      if (!sid) continue;
+      const sKey = sideDraftKey(payload.hostId, payload.sessionId, sid);
+      if (isSideOperationInFlight(drafts, sKey)) {
+        setError(
+          "当前任务分支消息正在等待发送确认，请待结果返回后再移回主窗口",
+        );
+        return;
+      }
+    }
     setDocking(true);
     try {
-      const targetSid = session?.id ?? payload.sessionId;
-      const mainDraft = drafts.get(JSON.stringify([hostId, targetSid]));
+      const mainKey = JSON.stringify([payload.hostId, payload.sessionId]);
+      const mainDraft = drafts.get(mainKey);
+      const hasMainDraft = isDraftNonEmpty(mainDraft);
+      const pendingSend = hasMainDraft
+        ? workbench.exportPendingSend(payload.hostId, payload.sessionId)
+        : undefined;
       const sideDrafts: Record<string, Draft> = {};
+      const sideAdmissions: Record<string, SideAdmissionSnapshot> = {};
       for (const tab of workbench.workspace.tabs) {
         if (tab.kind !== "sideChat") continue;
         const sid = sideChatId(tab.id);
         if (!sid) continue;
-        const key = sideDraftKey(hostId, targetSid, sid);
+        const key = sideDraftKey(payload.hostId, payload.sessionId, sid);
         const sideDraft = drafts.get(key);
         if (isDraftNonEmpty(sideDraft)) {
           sideDrafts[key] = sideDraft;
+          const sideAdm = exportSideAdmission(drafts, key, sideDraft);
+          if (sideAdm) {
+            sideAdmissions[key] = sideAdm;
+          }
         }
       }
       await dockDetachedWindow({
         kind: "task",
-        hostId,
-        projectId: project?.id ?? payload.projectId,
-        sessionId: targetSid,
-        ...(isDraftNonEmpty(mainDraft) ? { draft: mainDraft } : {}),
+        hostId: payload.hostId,
+        projectId: session?.project_id ?? payload.projectId,
+        sessionId: payload.sessionId,
+        ...(hasMainDraft ? { draft: mainDraft } : {}),
         ...(Object.keys(sideDrafts).length > 0 ? { sideDrafts } : {}),
+        ...(pendingSend ? { pendingSend } : {}),
+        ...(Object.keys(sideAdmissions).length > 0 ? { sideAdmissions } : {}),
       });
     } catch (cause) {
       setDocking(false);
@@ -704,13 +1011,12 @@ export function DetachedTaskWindow({
   }, [
     docking,
     drafts,
-    hostId,
+    payload.hostId,
     payload.projectId,
     payload.sessionId,
-    project?.id,
-    session?.id,
+    session?.project_id,
     setError,
-    workbench.workspace.tabs,
+    workbench,
   ]);
 
   const handleDetachTab = useCallback(
@@ -719,54 +1025,89 @@ export function DetachedTaskWindow({
       tabTitle: string,
       bounds?: DetachedWindowBoundsHint,
     ) => {
-      const targetSid = session?.id ?? payload.sessionId;
-      let initialSideDraft: Draft | undefined;
-      if (tab.kind === "sideChat" && targetSid) {
+      let capturedSideKey: string | undefined;
+      let capturedSideDraft: Draft | undefined;
+      let initialSideAdmission: SideAdmissionSnapshot | undefined;
+      if (tab.kind === "sideChat") {
         const sid = sideChatId(tab.id);
         if (sid) {
-          const key = sideDraftKey(hostId, targetSid, sid);
+          const key = sideDraftKey(payload.hostId, payload.sessionId, sid);
+          if (isSideOperationInFlight(drafts, key)) {
+            throw new Error(
+              "当前任务分支消息正在等待发送确认，请待结果返回后再拆分",
+            );
+          }
           const draft = drafts.get(key);
           if (isDraftNonEmpty(draft)) {
-            initialSideDraft = draft;
+            capturedSideKey = key;
+            capturedSideDraft = draft;
+            initialSideAdmission = exportSideAdmission(drafts, key, draft);
           }
         }
       }
-      await openDetachedWindow(
+      const tabHostId = tab.hostId ?? payload.hostId;
+      const resolvedTabHost =
+        workbench.hosts.find((h) => h.id === tabHostId) ??
+        (tabHostId === hostId ? host : undefined);
+      const tabProject = tab.project ?? workspaceProject;
+      const stampedTab: WorkspaceTab = {
+        ...tab,
+        hostId: tabHostId,
+        hostName: tab.hostName ?? resolvedTabHost?.name ?? host.name,
+        ...(tabProject ? { project: tabProject } : {}),
+      };
+
+      const opened = await openDetachedWindow(
         {
           kind: "tab",
           workspaceId: workbench.workspaceId,
-          hostId: tab.hostId ?? hostId,
-          hostName: tab.hostName ?? host.name,
-          project: tab.project ?? project,
-          sessionId: targetSid,
+          hostId: payload.hostId,
+          hostName: host.name,
+          host,
+          ...(resolvedTabHost ? { tabHost: resolvedTabHost } : {}),
+          parentProjectId: project?.id ?? "",
+          project: workspaceProject,
+          sessionId: payload.sessionId,
           session,
-          tabId: tab.id,
-          tabKind: tab.kind,
+          tabId: stampedTab.id,
+          tabKind: stampedTab.kind,
           tabTitle,
-          tab,
-          ...(initialSideDraft ? { initialSideDraft } : {}),
+          tab: stampedTab,
+          ...(capturedSideDraft ? { initialSideDraft: capturedSideDraft } : {}),
+          ...(initialSideAdmission ? { initialSideAdmission } : {}),
         },
         bounds,
       );
-      if (tab.kind === "sideChat" && targetSid) {
-        const sid = sideChatId(tab.id);
-        if (sid) {
-          const key = sideDraftKey(hostId, targetSid, sid);
-          drafts.clear(key, drafts.get(key));
+
+      registerPendingHandoff(opened.handoffId, () => {
+        if (capturedSideKey && capturedSideDraft) {
+          drafts.clear(capturedSideKey, capturedSideDraft);
+          if (initialSideAdmission) {
+            clearSideAdmissionIfRequest(
+              drafts,
+              capturedSideKey,
+              initialSideAdmission.request_id,
+            );
+          }
         }
-      }
+      });
+
       updateWorkspace(workbench.workspaceId, (state) => ({
         tabs: state.tabs.filter((item) => item.id !== tab.id),
       }));
     },
     [
       drafts,
-      host.name,
+      host,
       hostId,
+      payload.hostId,
       payload.sessionId,
-      project,
+      project?.id,
+      registerPendingHandoff,
       session,
+      workbench.hosts,
       workbench.workspaceId,
+      workspaceProject,
     ],
   );
 
@@ -783,6 +1124,7 @@ export function DetachedTaskWindow({
         state={workbench}
         isDetachedTaskWindow
         onDockTaskBack={() => void handleDockTaskBack()}
+        onCreateSchedule={openScheduleForSession}
       />
     ) : null;
 
@@ -867,13 +1209,32 @@ export function DetachedTaskWindow({
                   </div>
                   <span className="titlebar-divider" aria-hidden="true" />
                   <div className="topbar-title">
-                    <Folder size={15.5} />
-                    <strong>{project?.name ?? "工作台"}</strong>
-                    <span className="topbar-slash">/</span>
-                    <span>{displayTitle}</span>
+                    {project ? (
+                      <>
+                        <Folder size={15.5} />
+                        <strong>{project.name}</strong>
+                        <span className="topbar-slash">/</span>
+                        <span>{displayTitle}</span>
+                      </>
+                    ) : (
+                      <span>{displayTitle}</span>
+                    )}
                   </div>
                 </div>
                 <div className="topbar-actions">
+                  {linkedScheduleTask && (
+                    <button
+                      type="button"
+                      className="topbar-schedule-pill"
+                      title={`查看定时任务「${linkedScheduleTask.name}」`}
+                      onClick={() =>
+                        openScheduleDetailInMain(hostId, linkedScheduleTask.id)
+                      }
+                    >
+                      <Clock size={12.5} />
+                      <span>{linkedScheduleTask.schedule_summary}</span>
+                    </button>
+                  )}
                   {!merged && dockButton}
                   {!merged && conversationActions}
                   {overview}
@@ -920,11 +1281,10 @@ export function DetachedTaskWindow({
                   mainComposerFocus + (workbench.conversationFocusRequest ?? 0)
                 }
                 openTurnChanges={(changes, path) => {
-                  const targetSid = session?.id ?? payload.sessionId;
                   routeOrOpenSingletonTab("diff", () =>
                     openTurnChanges(
                       workbench.workspaceId,
-                      targetSid,
+                      payload.sessionId,
                       changes.request_id,
                       changes.summary.baseline_at,
                       path,
@@ -982,21 +1342,50 @@ export function DetachedTaskWindow({
                 reconnect={() => setRetry((v) => v + 1)}
                 available={agent?.available ?? false}
                 projectName={project?.name}
-                projectId={project?.id}
+                projectId={
+                  project?.id ??
+                  (session ? session.project_id : payload.projectId)
+                }
                 project={project}
                 projects={workbench.projects}
                 hosts={workbench.hosts}
+                hostConnectionStatus={workbench.hostConnectionStatus}
+                supportsManagedWorkspaces={workbench.supportsManagedWorkspaces}
+                supportsScheduledTasks={workbench.supportsScheduledTasks}
                 selectTaskProject={() => undefined}
                 openProject={workbench.openProject}
+                scheduledTasksById={scheduledTasksById}
+                onOpenScheduleDialog={(defaults) =>
+                  openQuickScheduleDialog(defaults)
+                }
+                onInspectSchedule={(taskId) =>
+                  openScheduleDetailInMain(hostId, taskId)
+                }
+                onRunScheduleNow={async (taskId) => {
+                  try {
+                    const run = await schedules.runNow(hostId, taskId);
+                    if (run.session_id) {
+                      await workbench.openSessionById(hostId, run.session_id);
+                    }
+                  } catch (cause) {
+                    setError(message(cause));
+                  }
+                }}
+                onToggleScheduleEnabled={async (taskId, nextEnabled) => {
+                  try {
+                    await schedules.setEnabled(hostId, taskId, nextEnabled);
+                  } catch (cause) {
+                    setError(message(cause));
+                  }
+                }}
                 send={send}
                 cancel={async () => {
-                  const targetSid = session?.id ?? payload.sessionId;
                   try {
                     await request(hostId, {
                       method: "cancel",
-                      session_id: targetSid,
+                      session_id: payload.sessionId,
                     });
-                    wakeSessionPoll(hostId, targetSid);
+                    wakeSessionPoll(hostId, payload.sessionId);
                     return true;
                   } catch (e) {
                     setError(message(e));
@@ -1004,29 +1393,27 @@ export function DetachedTaskWindow({
                   }
                 }}
                 answerQuestion={async (id, answers) => {
-                  const targetSid = session?.id ?? payload.sessionId;
                   try {
                     await request(hostId, {
                       method: "answer_question",
-                      session_id: targetSid,
+                      session_id: payload.sessionId,
                       request_id: id,
                       answers,
                     });
-                    wakeSessionPoll(hostId, targetSid);
+                    wakeSessionPoll(hostId, payload.sessionId);
                   } catch (e) {
                     setError(message(e));
                   }
                 }}
                 approve={async (id, allow) => {
-                  const targetSid = session?.id ?? payload.sessionId;
                   try {
                     await request(hostId, {
                       method: "approve",
-                      session_id: targetSid,
+                      session_id: payload.sessionId,
                       request_id: id,
                       allow,
                     });
-                    wakeSessionPoll(hostId, targetSid);
+                    wakeSessionPoll(hostId, payload.sessionId);
                   } catch (e) {
                     setError(message(e));
                   }
@@ -1040,7 +1427,7 @@ export function DetachedTaskWindow({
               onPointerDown={(e) => resize(e, "right")}
             />
             <Workspace
-              sessionId={session?.id ?? payload.sessionId}
+              sessionId={payload.sessionId}
               parentEvents={events}
               openFile={openProjectFile}
               openHtmlPreview={openProjectHtmlPreview}
@@ -1073,7 +1460,7 @@ export function DetachedTaskWindow({
                         isDraft={tab.draft}
                         hostId={hostId}
                         serverId={workbench.serverId}
-                        projectPath={project?.path}
+                        projectPath={workspaceProject?.path}
                         openFile={openProjectFile}
                         openHtmlPreview={openProjectHtmlPreview}
                         drafts={drafts}
@@ -1118,8 +1505,8 @@ export function DetachedTaskWindow({
                     session?.status === "waiting"
                   }
                   hostId={hostId}
-                  project={project}
-                  sessionId={session?.id ?? payload.sessionId}
+                  project={workspaceProject}
+                  sessionId={payload.sessionId}
                   connected={connected}
                   events={events}
                   subagents={subagents}
@@ -1137,7 +1524,7 @@ export function DetachedTaskWindow({
               sidebarOpen={false}
               hostId={hostId}
               hostName={host.name}
-              project={project}
+              project={workspaceProject}
               visible={panel && workbench.modal !== "settings"}
               connected={connected}
               close={() => {
@@ -1159,6 +1546,23 @@ export function DetachedTaskWindow({
               }}
             />
           </StageIsland>
+          {scheduleDialog?.open && (
+            <ScheduleEditorDialog
+              open
+              editingTaskId={scheduleDialog.editingTaskId}
+              initialState={scheduleDialog.initialState}
+              focusScheduleTime={scheduleDialog.focusScheduleTime}
+              hosts={workbench.hosts}
+              projects={workbench.projects}
+              hostAgents={workbench.hostAgents}
+              hostSupportsSchedules={workbench.hostSupportsSchedules}
+              schedules={schedules}
+              onClose={() => setScheduleDialog(null)}
+              onSaved={(targetHostId, saved) => {
+                openScheduleDetailInMain(targetHostId, saved.id);
+              }}
+            />
+          )}
         </div>
         <SettingsPage
           state={workbench}
