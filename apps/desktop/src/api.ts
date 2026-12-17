@@ -114,7 +114,11 @@ const connections = new Map<
   string,
   { signature: string; promise: Promise<Response> }
 >();
-export function connect(host: Host, password?: string): Promise<Response> {
+export function connect(
+  host: Host,
+  password?: string,
+  reuse = false,
+): Promise<Response> {
   const signature = JSON.stringify(host);
   const pending = connections.get(host.id);
   if (pending?.signature === signature && password === undefined)
@@ -126,18 +130,20 @@ export function connect(host: Host, password?: string): Promise<Response> {
     );
     const generation = connectionGenerations.get(host.id);
     clearHostCapabilities(host.id);
-    return invoke<Response>("connect_host", { host, password }).then(
-      (response) => {
-        if (
-          generation === connectionGenerations.get(host.id) &&
-          response.kind === "hello"
-        ) {
-          changePreviewSupport.set(host.id, response.change_preview === true);
-          recordHostHelloCapabilities(host.id, response);
-        }
-        return response;
-      },
-    );
+    return invoke<Response>("connect_host", {
+      host,
+      password,
+      ...(reuse ? { reuse: true } : {}),
+    }).then((response) => {
+      if (
+        generation === connectionGenerations.get(host.id) &&
+        response.kind === "hello"
+      ) {
+        changePreviewSupport.set(host.id, response.change_preview === true);
+        recordHostHelloCapabilities(host.id, response);
+      }
+      return response;
+    });
   };
   const promise = (
     pending

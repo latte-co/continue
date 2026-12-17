@@ -1,7 +1,7 @@
 //! Native downloads retain the original WebKit request (including cookies/POST).
 use serde::{Deserialize, Serialize};
 use std::{path::PathBuf, sync::Mutex};
-use tauri::{AppHandle, Emitter, Manager, Webview, webview::DownloadEvent};
+use tauri::{AppHandle, Manager, Webview, webview::DownloadEvent};
 use tauri_plugin_dialog::DialogExt;
 
 const LIMIT: usize = 100;
@@ -87,7 +87,7 @@ fn change<T>(
         .map_err(|e| e.to_string())?;
     std::fs::rename(temp, path).map_err(|e| e.to_string())?;
     *items = next;
-    let _ = app.emit_to("main", "browser-downloads", &*items);
+    crate::windows::emit_to_workbench_webviews(app, "browser-downloads", &*items);
     Ok(result)
 }
 pub fn safe_name(value: &str) -> String {
@@ -103,7 +103,7 @@ pub fn safe_name(value: &str) -> String {
     }
 }
 fn fail(app: &AppHandle, error: String) {
-    let _ = app.emit_to("main", "browser-download-error", error);
+    crate::windows::emit_to_workbench_webviews(app, "browser-download-error", error);
 }
 pub fn handle(view: Webview, event: DownloadEvent<'_>) -> bool {
     let app = view.app_handle().clone();

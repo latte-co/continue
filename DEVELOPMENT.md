@@ -20,7 +20,7 @@ finish with project-owned ad-hoc signing and strict bundle verification. The CLI
 `make test-e2e-server` across domain-split
 `e2e_{core,claude,codex,traex,opencode,cursor,queue,workspace,skills_env,lifecycle,peer}` targets,
 `make test-e2e-terminal` running `e2e_terminal` with `latte-term-test` VT100/TrueColor/mode-ledger assertions against real server PTYs,
-`make test-e2e-web` domain-split Playwright browser tests (`workbench`, `terminal-ui`, `composer-queue`, `workspace-diff`, `settings-appearance`) against a typed Mock Tauri IPC harness,
+`make test-e2e-web` domain-split Playwright browser tests (`workbench`, `terminal-ui`, `composer-queue`, `workspace-diff`, `settings-appearance`, `detached-windows`) against a typed Mock Tauri IPC harness,
 `make test-e2e-fullstack` bridging the real React Workbench and `@xterm/xterm` directly to a real compiled `latte-continue-server` binary with deterministic CLI fixtures (both browser suites require `make setup-web-e2e` / `npx playwright install chromium` once per machine), and
 `make test-e2e-app` on macOS using `prepare-stub` without building `continue-server`; when running inside an OpenCode ACP session whose
 inherited `OPENCODE_CONFIG_CONTENT` points at a live socket plugin, isolate the gate
@@ -182,6 +182,33 @@ fresh terminal tab via `create_terminal` (`cwd`) whenever a foreground job owns
 the PTY or idle ownership cannot be confirmed (including when user shell startup
 overrides prompt hooks), and surfaces an explicit error
 notice if a legacy host ignores `create_terminal.cwd`.
+
+## Multi-window detached Tasks and Side Tabs
+
+`apps/desktop/src-tauri/src/windows.rs` owns secondary native windows labeled
+`detached-<uuid>` (`MAX_DETACHED_WINDOWS = 32`, bounded payload validation), while
+`apps/desktop/src-tauri/capabilities/default.json` grants Tauri IPC permissions only to
+`["main", "detached-*"]` (`windows::is_workbench_webview_label`). Untrusted remote
+`browser-*` child WebViews remain completely excluded from Tauri IPC, and
+`BrowserManager` (`apps/desktop/src-tauri/src/browser.rs`) binds each child WebView to
+its owning workbench window so navigation, download, and external-app events route only
+to that owner and `close_for_owner` tears down only that window's browser tabs.
+
+`DetachedWindowStore` deduplicates detached tasks by `(hostId, sessionId)` and detached
+side tabs by `(workspaceId, tabId)` (focusing existing windows instead of spawning
+duplicates) and strips transient unsent drafts from Rust memory after the window's
+initial `detached_window_init` read (deduplicated per page load on the frontend across
+React `<StrictMode>` double-effects). Secondary windows pass `reuse: true` to
+`connect_host` so they share existing healthy `Connections` in Rust without resetting
+`"main"`'s transport or hijacking its single-slot `SetFocusSession` stream, receiving
+live updates through broadcast `continue:host-event` notifications,
+`sync_session_states`, and `poll_sync`. Detached Side Tab Windows isolate live pane
+mutations inside ephemeral in-memory `detached-tab:<label>` workspaces (never written
+to `localStorage`), intercept native `CloseRequested` via
+`continue:detached-tab-close-requested` with a `3s` Rust safety fallback (including
+direct `CloseTerminal` cleanup when needed), and participate alongside `"main"` in
+`PendingCloseAck` (`apps/desktop/src-tauri/src/lifecycle.rs`) during explicit App Quit
+(`⌘Q`).
 
 ## Agent adapter development
 

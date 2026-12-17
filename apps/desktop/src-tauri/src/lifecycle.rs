@@ -11,7 +11,12 @@ use std::{
 };
 use tauri::{Emitter, Manager, State};
 
-pub(crate) type CloseAck = (String, tokio::sync::oneshot::Sender<Result<(), String>>);
+pub(crate) struct PendingCloseAck {
+    pub id: String,
+    pub remaining: HashSet<String>,
+    pub errors: Vec<String>,
+    pub reply: tokio::sync::oneshot::Sender<Result<(), String>>,
+}
 
 // Close is idempotent: a transport failure may lose its acknowledgement, so only
 // this close request can be retried on a fresh bridge. Never replay a Send/Open.
@@ -230,31 +235,75 @@ async fn finish_cleanup(state: &Connections) {
 }
 #[tauri::command]
 pub async fn app_close_ready(
+    view: tauri::Webview,
     state: State<'_, Connections>,
     request_id: String,
     error: Option<String>,
 ) -> Result<(), String> {
-    finish_close(&state, &request_id, error).await;
+    if !crate::windows::is_workbench_webview_label(view.label()) {
+        return Err("仅工作台界面可确认关闭清理".into());
+    }
+    finish_close_for_label(&state, &request_id, view.label(), error).await;
     Ok(())
 }
+#[cfg(test)]
 async fn finish_close(state: &Connections, request_id: &str, error: Option<String>) {
+    finish_close_for_label(state, request_id, "main", error).await;
+}
+async fn finish_close_for_label(
+    state: &Connections,
+    request_id: &str,
+    label: &str,
+    error: Option<String>,
+) {
     let mut pending = state.close_ack.lock().await;
-    if pending.as_ref().is_some_and(|(id, _)| id == request_id)
-        && let Some((_, reply)) = pending.take()
+    let ready = if let Some(ack) = pending.as_mut()
+        && ack.id == request_id
     {
-        let _ = reply.send(error.map_or(Ok(()), Err));
+        ack.remaining.remove(label);
+        if let Some(err) = error
+            && !err.is_empty()
+        {
+            ack.errors.push(err);
+        }
+        ack.remaining.is_empty()
+    } else {
+        false
+    };
+    if ready && let Some(ack) = pending.take() {
+        let outcome = if ack.errors.is_empty() {
+            Ok(())
+        } else {
+            Err(ack.errors.join("\n"))
+        };
+        let _ = ack.reply.send(outcome);
     }
 }
 async fn close_tabs(app: &tauri::AppHandle, state: &Connections) -> Result<(), String> {
+    let targets: HashSet<String> = app
+        .webviews()
+        .keys()
+        .filter(|label| crate::windows::is_workbench_webview_label(label))
+        .cloned()
+        .collect();
+    if targets.is_empty() {
+        return Ok(());
+    }
     let id = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_err(|e| e.to_string())?
         .as_nanos()
         .to_string();
     let (reply, result) = tokio::sync::oneshot::channel();
-    *state.close_ack.lock().await = Some((id.clone(), reply));
-    app.emit_to("main", "app-close-requested", &id)
-        .map_err(|e| e.to_string())?;
+    *state.close_ack.lock().await = Some(PendingCloseAck {
+        id: id.clone(),
+        remaining: targets.clone(),
+        errors: Vec::new(),
+        reply,
+    });
+    for label in targets {
+        let _ = app.emit_to(label.as_str(), "app-close-requested", &id);
+    }
     result
         .await
         .map_err(|_| "Tab 清理确认通道已关闭".to_string())?
@@ -626,13 +675,23 @@ for line in sys.stdin:
     async fn only_current_tab_cleanup_ack_can_finish_exit() {
         let state = Connections::default();
         let (tx, mut rx) = tokio::sync::oneshot::channel();
-        *state.close_ack.lock().await = Some(("current".into(), tx));
+        *state.close_ack.lock().await = Some(PendingCloseAck {
+            id: "current".into(),
+            remaining: HashSet::from(["main".to_owned(), "detached-1".to_owned()]),
+            errors: Vec::new(),
+            reply: tx,
+        });
         finish_close(&state, "old", None).await;
         assert!(matches!(
             rx.try_recv(),
             Err(tokio::sync::oneshot::error::TryRecvError::Empty)
         ));
-        finish_close(&state, "current", Some("terminal offline".into())).await;
+        finish_close_for_label(&state, "current", "main", Some("terminal offline".into())).await;
+        assert!(matches!(
+            rx.try_recv(),
+            Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+        ));
+        finish_close_for_label(&state, "current", "detached-1", None).await;
         assert_eq!(rx.await.unwrap(), Err("terminal offline".into()));
     }
     #[tokio::test]

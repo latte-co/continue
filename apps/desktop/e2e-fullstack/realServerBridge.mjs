@@ -387,6 +387,7 @@ export class RealServerBridge {
 
   async handleInvoke(cmd, args) {
     if (cmd === "load_hosts") return [];
+    if (cmd === "list_detached_windows") return [];
     if (cmd === "save_hosts") return [];
     if (cmd === "disconnect_host") return null;
     if (cmd === "choose_project_folder") return this.projectDir;

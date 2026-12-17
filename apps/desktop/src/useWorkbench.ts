@@ -312,8 +312,17 @@ function readSidebarPreference(): { open: boolean; width: number } {
   }
 }
 
+export interface WorkbenchOptions {
+  detachedTask?: {
+    hostId: string;
+    projectId: string;
+    sessionId: string;
+  };
+}
+
 /** Coordinates host transport and durable projections; UI components render this state. */
-export function useWorkbench() {
+export function useWorkbench(options?: WorkbenchOptions) {
+  const isSecondaryWindow = Boolean(options?.detachedTask);
   const [hosts, setHosts] = useState<Host[]>([localHost]);
   const [passwordPrompt, setPasswordPrompt] = useState<Host | null>(null);
   const passwordPromptRef = useRef(passwordPrompt);
@@ -368,7 +377,7 @@ export function useWorkbench() {
     if (existing) return existing;
     let result: Response;
     try {
-      result = await connect(target, password);
+      result = await connect(target, password, isSecondaryWindow && reuse);
     } catch (error) {
       const raw = error instanceof Error ? error.message : String(error);
       if (target.auth === "password" && raw === "SSH_PASSWORD_REQUIRED")
@@ -381,7 +390,9 @@ export function useWorkbench() {
     }
     return result;
   }
-  const [hostId, setHostId] = useState("local");
+  const [hostId, setHostId] = useState(
+    () => options?.detachedTask?.hostId ?? "local",
+  );
   const [standaloneSideChat, setStandaloneSideChat] =
     useState<StandaloneSideChatTarget | null>(null);
   const standaloneSideChatRef = useRef(standaloneSideChat);
@@ -441,12 +452,16 @@ export function useWorkbench() {
       moveProjectOrder(old, projects, source, target, after),
     );
   }
-  const [projectId, setProjectId] = useState("");
+  const [projectId, setProjectId] = useState(
+    () => options?.detachedTask?.projectId ?? "",
+  );
   const [sessions, setSessions] = useState<Session[]>([]);
   const sessionsRef = useRef(sessions);
   sessionsRef.current = sessions;
   const pinCacheRef = useRef<Record<string, Session[]>>({});
-  const [sessionId, setSessionId] = useState("");
+  const [sessionId, setSessionId] = useState(
+    () => options?.detachedTask?.sessionId ?? "",
+  );
   const [draftWorkspaceId, setDraftWorkspaceId] = useState(() =>
     crypto.randomUUID(),
   );
@@ -455,11 +470,13 @@ export function useWorkbench() {
   const workspaceRef = useRef(workspace);
   workspaceRef.current = workspace;
   useEffect(() => {
-    pruneDraftWorkspaces(workspaceId);
+    if (!isSecondaryWindow) {
+      pruneDraftWorkspaces(workspaceId);
+    }
     // Clean up orphaned draft:* workspace keys from prior app runs once on mount.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
-  const draft = useRef(true);
+  const draft = useRef(!options?.detachedTask?.sessionId);
   const navigationRevision = useRef(0);
   const [viewRevision, setViewRevision] = useState(0);
   const sending = useRef(false);
@@ -1447,7 +1464,10 @@ export function useWorkbench() {
         matchedUpsert?.session.status === "waiting" ||
         matchedPatch?.agent_session_busy === true ||
         matchedUpsert?.session.agent_session_busy === true;
-      if (hostHellos.current.get(targetHostId)?.event_stream === true) {
+      if (
+        !isSecondaryWindow &&
+        hostHellos.current.get(targetHostId)?.event_stream === true
+      ) {
         if (remoteSeq > knownSeq || remoteActive) {
           focusedStreamHandlers.current
             .get(scope)
@@ -1534,7 +1554,15 @@ export function useWorkbench() {
     hostId: string;
     projectId: string;
     id: string;
-  } | null>(null);
+  } | null>(
+    options?.detachedTask
+      ? {
+          hostId: options.detachedTask.hostId,
+          projectId: options.detachedTask.projectId,
+          id: options.detachedTask.sessionId,
+        }
+      : null,
+  );
   const [pinnedOrder, setPinnedOrder] = useState(readPinnedOrder);
   useEffect(() => writePinnedOrder(pinnedOrder), [pinnedOrder]);
   const pinned = orderPinnedSessions(
@@ -1703,13 +1731,25 @@ export function useWorkbench() {
           inFlightAfter = after;
           clearTimeout(timers.get(target.id));
           try {
-            const result = await request(target.id, {
-              method: "subscribe_host",
-              server_id: sameServer ? wm.serverId : hello.server_id,
-              after_state_seq: after.stateSeq,
-              after_runtime_seq: after.runtimeSeq,
-              ...(hello.scheduled_tasks ? { subscribe_schedules: true } : {}),
-            });
+            const result = await request(
+              target.id,
+              isSecondaryWindow
+                ? {
+                    method: "sync_session_states",
+                    server_id: sameServer ? wm.serverId : hello.server_id,
+                    after_state_seq: after.stateSeq,
+                    after_runtime_seq: after.runtimeSeq,
+                  }
+                : {
+                    method: "subscribe_host",
+                    server_id: sameServer ? wm.serverId : hello.server_id,
+                    after_state_seq: after.stateSeq,
+                    after_runtime_seq: after.runtimeSeq,
+                    ...(hello.scheduled_tasks
+                      ? { subscribe_schedules: true }
+                      : {}),
+                  },
+            );
             if (!disposed && result.kind === "session_states") {
               subscribed = true;
               applyHostStateFrameRef.current(target.id, result);
@@ -2734,13 +2774,14 @@ export function useWorkbench() {
     setWorkspace((state) => ({
       visible: typeof value === "function" ? value(state.visible) : value,
     }));
-  const [sidebarOpen, setSidebarOpen] = useState(
-    () => readSidebarPreference().open,
+  const [sidebarOpen, setSidebarOpen] = useState(() =>
+    isSecondaryWindow ? false : readSidebarPreference().open,
   );
   const [leftWidth, setLeftWidth] = useState(
     () => readSidebarPreference().width,
   );
   useEffect(() => {
+    if (isSecondaryWindow) return;
     try {
       localStorage.setItem(
         "continue.sidebar.v1",
@@ -2749,7 +2790,7 @@ export function useWorkbench() {
     } catch {
       /* Nonessential layout preference. */
     }
-  }, [sidebarOpen, leftWidth]);
+  }, [isSecondaryWindow, sidebarOpen, leftWidth]);
   function toggleSidebar() {
     setSidebarOpen((open) => !open);
   }
@@ -2988,6 +3029,7 @@ export function useWorkbench() {
     if (!native) return;
     let disposed = false;
     for (const target of hosts) {
+      if (isSecondaryWindow && target.id !== hostId) continue;
       if (cachedHello(target)) continue;
       void initializeHost(target)
         .then((result) => {
@@ -3073,6 +3115,7 @@ export function useWorkbench() {
     const timers = new Map<string, ReturnType<typeof setTimeout>>();
     const backoffs = new Map<string, number>();
     for (const target of hosts) {
+      if (isSecondaryWindow && target.id !== hostId) continue;
       const schedule = (delayMs: number) => {
         if (disposed) return;
         clearTimeout(timers.get(target.id));
@@ -3242,7 +3285,8 @@ export function useWorkbench() {
     setEarlierHistoryLoading(false);
     const activeHostHello = cachedHello(host) ?? hostHellos.current.get(hostId);
     const windowed = activeHostHello?.history_window === true;
-    const useEventStream = activeHostHello?.event_stream === true;
+    const useEventStream =
+      !isSecondaryWindow && activeHostHello?.event_stream === true;
     let initialWindow = replaying && windowed;
     let before: number | null = null;
     let idlePolls = 0;
@@ -5322,6 +5366,7 @@ export function useWorkbench() {
         return;
       }
       if (
+        !isSecondaryWindow &&
         (event.metaKey || event.ctrlKey) &&
         event.key.toLowerCase() === "n" &&
         (!modal || modal === "skills") &&

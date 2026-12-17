@@ -36,6 +36,8 @@ import {
   useRef,
   useState,
 } from "react";
+import { createPortal } from "react-dom";
+import type { DetachedWindowBoundsHint } from "./detachedWindows";
 import {
   Bot,
   ChevronDown,
@@ -58,9 +60,10 @@ import {
   X,
   PanelRight,
   Maximize2,
+  SquareArrowOutUpRight,
 } from "lucide-react";
 import type { Event, Project, TerminalInfo } from "./protocol";
-import { request, message } from "./api";
+import { request, message, native } from "./api";
 import { WorkspaceFiles } from "./WorkspaceFiles";
 import { SubagentsPanel } from "./SubagentsPanel";
 import type { SubagentsState } from "./useSubagents";
@@ -85,7 +88,14 @@ import { useStatusIssues } from "./statusNotices";
 import { SideChatPaneShell } from "./SideChatPaneShell";
 import { SideChatRenameDialog } from "./SideChatRenameDialog";
 import { publishSideChatSession } from "./sideChatSessionSync";
-import { CardList, IconButton, MenuRow, NavRow, Popover } from "./ui";
+import {
+  CardList,
+  IconButton,
+  MenuRow,
+  MenuSeparator,
+  NavRow,
+  Popover,
+} from "./ui";
 
 export function terminalDirectoryBadge(
   projectPath: string | undefined,
@@ -261,6 +271,8 @@ export function Workspace({
   renderSideChat,
   canOpenSideChat,
   closeSideChat,
+  onDetachTab,
+  headerLeadingActions,
   conversationActions,
   statusCenter,
   sessionId,
@@ -287,6 +299,12 @@ export function Workspace({
   renderSideChat?: (tab: SideTab, active: boolean) => React.ReactNode;
   canOpenSideChat?: boolean;
   closeSideChat?: (id: string) => Promise<void>;
+  onDetachTab?: (
+    tab: Tab,
+    tabTitle: string,
+    bounds?: DetachedWindowBoundsHint,
+  ) => Promise<void> | void;
+  headerLeadingActions?: React.ReactNode;
   conversationActions?: React.ReactNode;
   statusCenter?: React.ReactNode;
   sessionId?: string;
@@ -366,6 +384,8 @@ export function Workspace({
             renderSideChat={selected ? renderSideChat : undefined}
             canOpenSideChat={selected && canOpenSideChat}
             closeSideChat={selected ? closeSideChat : undefined}
+            onDetachTab={selected ? onDetachTab : undefined}
+            headerLeadingActions={selected ? headerLeadingActions : undefined}
             conversationActions={selected ? conversationActions : undefined}
             statusCenter={selected ? statusCenter : undefined}
             sessionId={selected ? sessionId : page.sessionId}
@@ -403,6 +423,8 @@ const WorkspacePage = memo(function WorkspacePage({
   renderSideChat,
   canOpenSideChat,
   closeSideChat,
+  onDetachTab,
+  headerLeadingActions,
   conversationActions,
   statusCenter,
   sessionId,
@@ -435,6 +457,12 @@ const WorkspacePage = memo(function WorkspacePage({
   renderSideChat?: (tab: SideTab, active: boolean) => React.ReactNode;
   canOpenSideChat?: boolean;
   closeSideChat?: (id: string) => Promise<void>;
+  onDetachTab?: (
+    tab: Tab,
+    tabTitle: string,
+    bounds?: DetachedWindowBoundsHint,
+  ) => Promise<void> | void;
+  headerLeadingActions?: React.ReactNode;
   conversationActions?: React.ReactNode;
   statusCenter?: React.ReactNode;
   sessionId?: string;
@@ -516,6 +544,21 @@ const WorkspacePage = memo(function WorkspacePage({
     Record<string, number>
   >({});
   const [renamingSideTab, setRenamingSideTab] = useState<SideTab | null>(null);
+  const [tabContextMenu, setTabContextMenu] = useState<{
+    tab: Tab;
+    point: { x: number; y: number };
+  } | null>(null);
+  const [tabDrag, setTabDrag] = useState<{
+    tab: Tab;
+    title: string;
+    x: number;
+    y: number;
+    outside: boolean;
+  } | null>(null);
+  const headerRef = useRef<HTMLElement>(null);
+  const dragCleanupRef = useRef<(() => void) | null>(null);
+  const suppressTabClickRef = useRef(false);
+  useEffect(() => () => dragCleanupRef.current?.(), []);
   const dirMenuTrigger = useRef<HTMLButtonElement>(null);
   const terminalHandles = useRef(new Map<string, TerminalPaneHandle>());
   const previousCwds = useRef(new Map<string, string>());
@@ -629,6 +672,8 @@ const WorkspacePage = memo(function WorkspacePage({
     if (!active) {
       setMenu(false);
       setDirMenuOpen(false);
+      setTabContextMenu(null);
+      dragCleanupRef.current?.();
     }
   }, [active]);
   useEffect(() => {
@@ -821,6 +866,9 @@ const WorkspacePage = memo(function WorkspacePage({
     }
   }
   const sideTabs = tabs.filter((tab) => tab.kind === "sideChat");
+  const activeCurrentTab = !conversationActive
+    ? tabs.find((tab) => tab.id === current)
+    : undefined;
   const activeSideTab = !conversationActive
     ? tabs.find(
         (tab): tab is SideTab => tab.kind === "sideChat" && tab.id === current,
@@ -1168,12 +1216,123 @@ const WorkspacePage = memo(function WorkspacePage({
               tab.kind === "canvas"
             ? tab.title
             : labels[tab.kind];
+
+  async function detachTab(tab: Tab, bounds?: DetachedWindowBoundsHint) {
+    if (!onDetachTab || busy) return;
+    setTabContextMenu(null);
+    setError("");
+    setErrorToken((v) => v + 1);
+    try {
+      await onDetachTab(tab, title(tab), bounds);
+    } catch (e) {
+      setError(message(e));
+    }
+  }
+
+  function startTabDrag(
+    event: React.PointerEvent<HTMLButtonElement>,
+    tab: Tab,
+  ) {
+    if (!onDetachTab || !native || busy || event.button !== 0) return;
+    dragCleanupRef.current?.();
+    const startX = event.clientX;
+    const startY = event.clientY;
+    const tabLabel = title(tab);
+    let dragging = false;
+
+    const isOutsideHeader = (cx: number, cy: number) => {
+      const rect = headerRef.current?.getBoundingClientRect();
+      if (!rect) return false;
+      return (
+        cy < rect.top - 22 ||
+        cy > rect.bottom + 26 ||
+        cx < rect.left - 36 ||
+        cx > rect.right + 36
+      );
+    };
+
+    const cleanup = () => {
+      window.removeEventListener("pointermove", onMove);
+      window.removeEventListener("pointerup", onUp);
+      window.removeEventListener("pointercancel", onCancel);
+      window.removeEventListener("blur", onCancel);
+      window.removeEventListener("keydown", onKeyDown, true);
+      setTabDrag(null);
+      dragCleanupRef.current = null;
+    };
+
+    const onMove = (ev: PointerEvent) => {
+      const dist = Math.hypot(ev.clientX - startX, ev.clientY - startY);
+      if (!dragging && dist < 8) return;
+      dragging = true;
+      setTabContextMenu(null);
+      setTabDrag({
+        tab,
+        title: tabLabel,
+        x: ev.clientX,
+        y: ev.clientY,
+        outside: isOutsideHeader(ev.clientX, ev.clientY),
+      });
+    };
+
+    const onCancel = () => {
+      if (dragging) {
+        suppressTabClickRef.current = true;
+        requestAnimationFrame(() => {
+          suppressTabClickRef.current = false;
+        });
+      }
+      cleanup();
+    };
+
+    const onKeyDown = (ev: KeyboardEvent) => {
+      if (ev.key === "Escape" && dragging) {
+        ev.preventDefault();
+        ev.stopPropagation();
+        onCancel();
+      }
+    };
+
+    const onUp = (ev: PointerEvent) => {
+      const wasDragging = dragging;
+      const shouldDetach =
+        wasDragging && isOutsideHeader(ev.clientX, ev.clientY);
+      cleanup();
+      if (wasDragging) {
+        suppressTabClickRef.current = true;
+        requestAnimationFrame(() => {
+          suppressTabClickRef.current = false;
+        });
+      }
+      if (shouldDetach) {
+        const hasScreenPos =
+          Number.isFinite(ev.screenX) &&
+          Number.isFinite(ev.screenY) &&
+          (ev.screenX !== 0 || ev.screenY !== 0);
+        const bounds: DetachedWindowBoundsHint | undefined = hasScreenPos
+          ? {
+              x: Math.round(ev.screenX - 140),
+              y: Math.round(ev.screenY - 22),
+            }
+          : undefined;
+        void detachTab(tab, bounds);
+      }
+    };
+
+    window.addEventListener("pointermove", onMove);
+    window.addEventListener("pointerup", onUp);
+    window.addEventListener("pointercancel", onCancel);
+    window.addEventListener("blur", onCancel);
+    window.addEventListener("keydown", onKeyDown, true);
+    dragCleanupRef.current = cleanup;
+  }
+
   return (
     <div
       className={`workspace-page${tabs.length ? "" : " empty"}`}
       hidden={!selected}
     >
-      <header data-tauri-drag-region="deep">
+      <header ref={headerRef} data-tauri-drag-region="deep">
         {expanded && statusCenter}
         {expanded && !sidebarOpen && toggleSidebar && (
           <>
@@ -1201,6 +1360,7 @@ const WorkspacePage = memo(function WorkspacePage({
               <div
                 key={tab.id}
                 className={`workspace-tab${!conversationActive && current === tab.id ? " active" : ""}`}
+                data-dragging={tabDrag?.tab.id === tab.id ? "true" : undefined}
               >
                 <button
                   data-task-info={tab.kind === "taskInfo" ? "true" : undefined}
@@ -1214,7 +1374,20 @@ const WorkspacePage = memo(function WorkspacePage({
                       ? `${title(tab)}\n${tab.terminal.cwd}`
                       : title(tab)
                   }
+                  onPointerDown={(event) => startTabDrag(event, tab)}
+                  onContextMenu={(event) => {
+                    event.preventDefault();
+                    event.currentTarget.focus();
+                    setTabContextMenu({
+                      tab,
+                      point: { x: event.clientX, y: event.clientY },
+                    });
+                  }}
                   onClick={(event) => {
+                    if (suppressTabClickRef.current) {
+                      event.preventDefault();
+                      return;
+                    }
                     select(tab.id);
                     if (tab.kind === "sideChat" && event.detail > 0) {
                       const targetSideId = sideChatId(tab.id);
@@ -1223,7 +1396,21 @@ const WorkspacePage = memo(function WorkspacePage({
                       }
                     }
                   }}
-                  onKeyDown={navigateTabs}
+                  onKeyDown={(event) => {
+                    if (
+                      event.key === "ContextMenu" ||
+                      (event.shiftKey && event.key === "F10")
+                    ) {
+                      event.preventDefault();
+                      const rect = event.currentTarget.getBoundingClientRect();
+                      setTabContextMenu({
+                        tab,
+                        point: { x: rect.left, y: rect.bottom + 4 },
+                      });
+                      return;
+                    }
+                    navigateTabs(event);
+                  }}
                 >
                   {tab.kind === "browser" ? (
                     <SiteIcon url={tab.url} />
@@ -1360,9 +1547,21 @@ const WorkspacePage = memo(function WorkspacePage({
             </IconButton>
           </>
         )}
+        {expanded && !activeSideTab && headerLeadingActions}
         {expanded && !activeSideTab && conversationActions}
         {expanded && overview}
         {expanded && <span className="titlebar-divider" aria-hidden="true" />}
+        {onDetachTab && activeCurrentTab && (
+          <IconButton
+            size="sm"
+            label={`将${title(activeCurrentTab)}拆分为独立窗口`}
+            title="拆分为独立窗口"
+            disabled={busy || !native}
+            onClick={() => void detachTab(activeCurrentTab)}
+          >
+            <SquareArrowOutUpRight size={14.5} />
+          </IconButton>
+        )}
         {!expanded && (
           <IconButton
             size="sm"
@@ -1393,6 +1592,79 @@ const WorkspacePage = memo(function WorkspacePage({
           choose={(kind) => void add(kind)}
         />
       )}
+      {tabContextMenu && (
+        <Popover
+          open
+          anchorPoint={tabContextMenu.point}
+          minWidth={184}
+          role="menu"
+          label={`${title(tabContextMenu.tab)} 标签操作`}
+          className="workspace-tab-context-menu"
+          onContextMenu={(event) => event.preventDefault()}
+          onClose={() => setTabContextMenu(null)}
+        >
+          {onDetachTab && (
+            <>
+              <MenuRow
+                role="menuitem"
+                disabled={busy || !native}
+                leading={<SquareArrowOutUpRight size={15} />}
+                onClick={() => {
+                  const target = tabContextMenu.tab;
+                  setTabContextMenu(null);
+                  void detachTab(target);
+                }}
+              >
+                拆分为独立窗口
+              </MenuRow>
+              <MenuSeparator />
+            </>
+          )}
+          <MenuRow
+            role="menuitem"
+            disabled={
+              busy || (tabContextMenu.tab.kind === "terminal" && !connected)
+            }
+            leading={<X size={15} />}
+            onClick={() => {
+              const target = tabContextMenu.tab;
+              setTabContextMenu(null);
+              void remove(target);
+            }}
+          >
+            关闭标签
+          </MenuRow>
+        </Popover>
+      )}
+      {tabDrag &&
+        createPortal(
+          <div
+            className="workspace-tab-drag-preview"
+            data-detach-ready={tabDrag.outside ? "true" : undefined}
+            aria-hidden="true"
+            style={{
+              left: tabDrag.x + 12,
+              top: tabDrag.y + 12,
+            }}
+          >
+            {tabDrag.tab.kind === "browser" ? (
+              <SiteIcon url={tabDrag.tab.url} />
+            ) : (
+              (() => {
+                const DragIcon = icons[tabDrag.tab.kind];
+                return <DragIcon size={15} />;
+              })()
+            )}
+            <span>{tabDrag.title}</span>
+            {tabDrag.outside && (
+              <span className="workspace-tab-drag-hint">
+                <SquareArrowOutUpRight size={12.5} />
+                松开拆分为独立窗口
+              </span>
+            )}
+          </div>,
+          document.body,
+        )}
       {dirMenuOpen && activeTerminalTab && activeTerminalProject && (
         <Popover
           open

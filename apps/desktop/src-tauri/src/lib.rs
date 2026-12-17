@@ -8,6 +8,7 @@ pub mod prototype_sandbox;
 mod providers;
 pub mod request_channels;
 mod source_preview;
+pub mod windows;
 use continue_client::{Client, SshAuthentication};
 use continue_protocol::{Request, Response};
 use serde::{Deserialize, Serialize};
@@ -47,7 +48,7 @@ pub struct Connections {
     agent_admission: Mutex<HashMap<String, Arc<Mutex<()>>>>,
     quitting: AtomicBool,
     exit_ready: AtomicBool,
-    close_ack: Mutex<Option<lifecycle::CloseAck>>,
+    close_ack: Mutex<Option<lifecycle::PendingCloseAck>>,
 }
 impl Connections {
     pub fn owner_id(&self) -> &str {
@@ -151,10 +152,21 @@ async fn connect_host(
     state: State<'_, Connections>,
     host: Host,
     password: Option<String>,
+    reuse: Option<bool>,
 ) -> Result<Response, String> {
     let _admission = state.admission.read().await;
     if state.quitting.load(Ordering::SeqCst) {
         return Err("正在停止任务并退出，请稍候".into());
+    }
+    if reuse == Some(true)
+        && password.is_none()
+        && state.host_targets.lock().await.get(&host.id) == Some(&host)
+        && let Some(existing) = state.clients.lock().await.get(&host.id).cloned()
+    {
+        let client = existing.lock().await;
+        if !client.is_broken() {
+            return Ok(client.hello_response().clone());
+        }
     }
     let client = open_host_client(&app, &state, &host, password.as_deref())
         .await
@@ -905,8 +917,8 @@ async fn spawn_host_event_bridge(
                 Ok(continue_client::TransportEvent::Server(event)) => {
                     let state = emit_app.state::<Connections>();
                     remember_server_event_agents(&state, &task_host_id, &event).await;
-                    let _ = emit_app.emit_to(
-                        "main",
+                    windows::emit_to_workbench_webviews(
+                        &emit_app,
                         "continue:host-event",
                         HostStreamEventPayload {
                             host_id: task_host_id.clone(),
@@ -925,8 +937,8 @@ async fn spawn_host_event_bridge(
                         skipped = skipped,
                         "host push event receiver lagged; requesting frontend resync"
                     );
-                    let _ = emit_app.emit_to(
-                        "main",
+                    windows::emit_to_workbench_webviews(
+                        &emit_app,
                         "continue:host-event",
                         HostStreamEventPayload {
                             host_id: task_host_id.clone(),
@@ -957,8 +969,8 @@ async fn spawn_host_event_bridge(
                 reason = %disconnect_reason,
                 "host transport disconnected"
             );
-            let _ = emit_app.emit_to(
-                "main",
+            windows::emit_to_workbench_webviews(
+                &emit_app,
                 "continue:host-disconnected",
                 HostDisconnectedEventPayload {
                     host_id: task_host_id,
@@ -1971,8 +1983,8 @@ fn log_frontend_error(
     message: String,
     stack: Option<String>,
 ) -> Result<(), String> {
-    if view.label() != "main" {
-        return Err("日志仅接受主工作台界面上报".into());
+    if !windows::is_workbench_webview_label(view.label()) {
+        return Err("日志仅接受工作台界面上报".into());
     }
     if !limiter.allow() {
         return Ok(());
@@ -2602,19 +2614,22 @@ fn handle_web_content_process_terminated(webview: &tauri::Webview) {
     let label = webview.label().to_owned();
     let app = webview.app_handle().clone();
     if label != "main" {
+        if windows::is_detached_window_label(&label) {
+            browser::close_for_owner(&app, &label);
+        }
         tracing::warn!(
             target: "continue_desktop::webview",
             label = %label,
-            "child WebContent process terminated; deferring reload until revisited"
+            "child or detached WebContent process terminated; deferring reload until revisited"
         );
         return;
     }
     if app.state::<Connections>().quitting.load(Ordering::SeqCst) {
         return;
     }
-    // Reclaim child browser WKWebViews immediately to shed WebKit memory before
-    // reloading the main workbench surface.
-    browser::close_all(&app);
+    // Reclaim child browser WKWebViews owned by the main window immediately to shed WebKit memory
+    // before reloading the main workbench surface.
+    browser::close_for_owner(&app, "main");
     let guard = app.state::<WebContentRecoveryGuard>();
     let epoch_before = guard.main_load_epoch();
     let fallback_url = guard.fallback_url(webview.url().ok());
@@ -2746,6 +2761,7 @@ pub fn run() {
         .manage(browser::Tools::default())
         .manage(browser_downloads::Downloads::default())
         .manage(prototype_sandbox::PrototypeSandboxStore::default())
+        .manage(windows::DetachedWindowStore::default())
         .register_uri_scheme_protocol(prototype_sandbox::SANDBOX_SCHEME, |ctx, req| {
             let store = ctx
                 .app_handle()
@@ -2812,38 +2828,32 @@ pub fn run() {
             if event.id().as_ref() == "latte-quit" {
                 app.exit(0);
             } else if let Some(action) = event.id().as_ref().strip_prefix("browser-") {
-                let _ = app.emit_to("main", "browser-shortcut", action);
+                let target = windows::focused_workbench_webview_label(app);
+                let _ = app.emit_to(target.as_str(), "browser-shortcut", action);
             }
         })
         .on_page_load(|webview, payload| {
-            if webview.label() == "main"
-                && matches!(payload.event(), tauri::webview::PageLoadEvent::Started)
-            {
-                // Reclaim any child browser WKWebViews and ephemeral sandbox docs orphaned by a main reload.
-                browser::close_all(webview.app_handle());
-                webview
-                    .app_handle()
-                    .state::<prototype_sandbox::PrototypeSandboxStore>()
-                    .clear();
-                #[cfg(target_os = "macos")]
-                webview
-                    .app_handle()
-                    .state::<WebContentRecoveryGuard>()
-                    .note_main_page_load_started(payload.url());
-            }
-        })
-        .on_window_event(|window, event| {
-            #[cfg(target_os = "macos")]
-            if let tauri::WindowEvent::CloseRequested { api, .. } = event {
-                // Closing the window must preserve its WebView and in-memory drafts.
-                // Explicit application Quit is deliberately not intercepted.
-                if window.hide().is_ok() {
-                    api.prevent_close();
+            if matches!(payload.event(), tauri::webview::PageLoadEvent::Started) {
+                if webview.label() == "main" {
+                    // Reclaim any child browser WKWebViews owned by main on reload.
+                    browser::close_for_owner(webview.app_handle(), "main");
+                    if webview.app_handle().webview_windows().len() <= 1 {
+                        webview
+                            .app_handle()
+                            .state::<prototype_sandbox::PrototypeSandboxStore>()
+                            .clear();
+                    }
+                    #[cfg(target_os = "macos")]
+                    webview
+                        .app_handle()
+                        .state::<WebContentRecoveryGuard>()
+                        .note_main_page_load_started(payload.url());
+                } else if windows::is_detached_window_label(webview.label()) {
+                    browser::close_for_owner(webview.app_handle(), webview.label());
                 }
             }
-            #[cfg(not(target_os = "macos"))]
-            let _ = (window, event);
         })
+        .on_window_event(windows::handle_window_event)
         .invoke_handler(tauri::generate_handler![
             lifecycle::app_close_ready,
             browser::browser_create,
@@ -2893,7 +2903,15 @@ pub fn run() {
             open_in_vscode,
             save_local_file_as,
             save_file_as,
-            read_local_text
+            read_local_text,
+            windows::open_detached_window,
+            windows::detached_window_init,
+            windows::list_detached_windows,
+            windows::focus_detached_window,
+            windows::update_detached_window_meta,
+            windows::dock_detached_window,
+            windows::dispatch_detached_parent_action,
+            windows::confirm_detached_window_close
         ])
         .build(tauri::generate_context!())
         .expect("failed to build Continue desktop")
