@@ -191,15 +191,17 @@ export function activityTranscript(
           tool.status =
             value.kind === "question"
               ? item.resolved
-                ? item.answers === null
-                  ? "denied"
-                  : item.answers === undefined
-                    ? "expired"
-                    : "pending"
+                ? item.cancelled
+                  ? "expired"
+                  : item.answers === null
+                    ? "denied"
+                    : item.answers === undefined
+                      ? "expired"
+                      : "pending"
                 : "waiting"
               : item.decision === "denied"
                 ? "denied"
-                : item.decision === "expired"
+                : item.decision === "expired" || item.decision === "cancelled"
                   ? "expired"
                   : item.decision === "allowed"
                     ? "pending"

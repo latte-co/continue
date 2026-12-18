@@ -1730,6 +1730,210 @@ async fn permission_discovery_launch_resume_reset_and_approval_stay_native() {
     assert!(!project.path().join("approved.txt").exists());
 }
 
+#[tokio::test]
+async fn approval_reason_blocked_path_and_control_cancel_request_end_to_end() {
+    let host = Host::start().await;
+    let mut client = host.client().await;
+    let project = tempfile::tempdir().unwrap();
+    let id = session(&mut client, project.path()).await;
+
+    // 1. Approval carries Claude's decision_reason and blocked_path through protocol & storage.
+    assert!(matches!(
+        ask(
+            &mut client,
+            Request::Send {
+                provider: None,
+                session_id: id.clone(),
+                request_id: "reason-turn".into(),
+                text: "approve-with-reason".into(),
+                model: None,
+                effort: None,
+                permission_mode: Some("bypassPermissions".into()),
+            }
+        )
+        .await,
+        Response::Accepted { duplicate: false }
+    ));
+    let events = wait(&mut client, &id, Status::Waiting).await;
+    assert!(events.iter().any(|e| matches!(
+        &e.event,
+        EventKind::Approval {
+            tool,
+            reason: Some(reason),
+            blocked_path: Some(path),
+            ..
+        } if tool == "Bash"
+            && reason.contains("Dangerous removal requires confirmation")
+            && path == "/outside/path"
+    )));
+    ask(
+        &mut client,
+        Request::Approve {
+            session_id: id.clone(),
+            request_id: permission(&events),
+            allow: false,
+        },
+    )
+    .await;
+    wait(&mut client, &id, Status::Completed).await;
+
+    // 2. control_cancel_request clears pending approval and lets the turn continue & complete.
+    assert!(matches!(
+        ask(
+            &mut client,
+            Request::Send {
+                provider: None,
+                session_id: id.clone(),
+                request_id: "cancel-approval-turn".into(),
+                text: "approve-cancel".into(),
+                model: None,
+                effort: None,
+                permission_mode: Some("bypassPermissions".into()),
+            }
+        )
+        .await,
+        Response::Accepted { duplicate: false }
+    ));
+    let waiting_events = wait(&mut client, &id, Status::Waiting).await;
+    let cancelled_id = waiting_events
+        .iter()
+        .rev()
+        .find_map(|e| match &e.event {
+            EventKind::Approval { request_id, .. } => Some(request_id.clone()),
+            _ => None,
+        })
+        .expect("pending approval request_id");
+    std::fs::write(project.path().join("cancel-approval.trigger"), "go").unwrap();
+    let completed = wait(&mut client, &id, Status::Completed).await;
+    assert!(completed.iter().any(|e| matches!(
+        &e.event,
+        EventKind::ApprovalResolved {
+            request_id,
+            allow: false,
+            cancelled: Some(true),
+        } if request_id == &cancelled_id
+    )));
+    assert!(completed.iter().any(|e| matches!(
+        &e.event,
+        EventKind::Text { text } if text.contains("APPROVAL_CANCELLED_CONTINUED")
+    )));
+    assert!(matches!(
+        ask(
+            &mut client,
+            Request::Approve {
+                session_id: id.clone(),
+                request_id: cancelled_id,
+                allow: true,
+            }
+        )
+        .await,
+        Response::Error { .. }
+    ));
+
+    // 3. control_cancel_request clears pending AskUserQuestion and lets the turn complete.
+    assert!(matches!(
+        ask(
+            &mut client,
+            Request::Send {
+                provider: None,
+                session_id: id.clone(),
+                request_id: "cancel-question-turn".into(),
+                text: "question-cancel".into(),
+                model: None,
+                effort: None,
+                permission_mode: Some("bypassPermissions".into()),
+            }
+        )
+        .await,
+        Response::Accepted { duplicate: false }
+    ));
+    let waiting_q = wait(&mut client, &id, Status::Waiting).await;
+    let cancelled_qid = waiting_q
+        .iter()
+        .rev()
+        .find_map(|e| match &e.event {
+            EventKind::Question { request_id, .. } => Some(request_id.clone()),
+            _ => None,
+        })
+        .expect("pending question request_id");
+    std::fs::write(project.path().join("cancel-question.trigger"), "go").unwrap();
+    let completed_q = wait(&mut client, &id, Status::Completed).await;
+    assert!(completed_q.iter().any(|e| matches!(
+        &e.event,
+        EventKind::QuestionResolved {
+            request_id,
+            answers: None,
+            cancelled: Some(true),
+        } if request_id == &cancelled_qid
+    )));
+    assert!(completed_q.iter().any(|e| matches!(
+        &e.event,
+        EventKind::Text { text } if text.contains("QUESTION_CANCELLED_CONTINUED")
+    )));
+}
+
+#[tokio::test]
+async fn permission_mode_downgrade_notice_and_restrictive_mode_fail_closed() {
+    let host = Host::start_with_environment(&[(
+        "LATTE_FIXTURE_EFFECTIVE_PERMISSION_MODE",
+        std::ffi::OsStr::new("default"),
+    )])
+    .await;
+    let mut client = host.client().await;
+    let project = tempfile::tempdir().unwrap();
+
+    // 1. bypassPermissions silently downgraded to default surfaces an explicit notice.
+    let bypass_sid = session(&mut client, project.path()).await;
+    assert!(matches!(
+        ask(
+            &mut client,
+            Request::Send {
+                provider: None,
+                session_id: bypass_sid.clone(),
+                request_id: "downgrade-bypass".into(),
+                text: "hello".into(),
+                model: None,
+                effort: None,
+                permission_mode: Some("bypassPermissions".into()),
+            }
+        )
+        .await,
+        Response::Accepted { duplicate: false }
+    ));
+    let events = wait(&mut client, &bypass_sid, Status::Completed).await;
+    assert!(events.iter().any(|e| matches!(
+        &e.event,
+        EventKind::Notice { text } if text.contains("完全访问权限") && text.contains("请求批准")
+    )));
+
+    // 2. Restrictive mode (plan) fails closed when Claude reports a looser effective mode.
+    let plan_sid = session(&mut client, project.path()).await;
+    assert!(matches!(
+        ask(
+            &mut client,
+            Request::Send {
+                provider: None,
+                session_id: plan_sid.clone(),
+                request_id: "downgrade-plan".into(),
+                text: "hello".into(),
+                model: None,
+                effort: None,
+                permission_mode: Some("plan".into()),
+            }
+        )
+        .await,
+        Response::Accepted { duplicate: false }
+    ));
+    let failed = wait(&mut client, &plan_sid, Status::Failed).await;
+    assert!(failed.iter().any(|e| matches!(
+        &e.event,
+        EventKind::State {
+            status: Status::Failed,
+            message: Some(message),
+        } if message.contains("未确认所选权限模式")
+    )));
+}
+
 /// The App owns the catalog. No local Server/client is constructed in this flow.
 #[tokio::test]
 async fn app_providers_and_native_defaults_only_contact_the_selected_host() {

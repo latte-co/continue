@@ -1576,6 +1576,11 @@ export function Conversation({
                                     ? item.answers
                                     : undefined
                                 }
+                                cancelled={
+                                  item.type === "event"
+                                    ? item.cancelled
+                                    : undefined
+                                }
                                 record
                                 onAnswer={() => {}}
                               />

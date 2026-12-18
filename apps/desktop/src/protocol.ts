@@ -373,6 +373,7 @@ export type EventKind =
       kind: "question_resolved";
       request_id: string;
       answers: Array<QuestionAnswer> | null;
+      cancelled?: boolean;
     }
   | {
       kind: "approval";
@@ -380,8 +381,15 @@ export type EventKind =
       tool_use_id?: string;
       tool: string;
       input: JsonValue;
+      reason?: string;
+      blocked_path?: string;
     }
-  | { kind: "approval_resolved"; request_id: string; allow: boolean }
+  | {
+      kind: "approval_resolved";
+      request_id: string;
+      allow: boolean;
+      cancelled?: boolean;
+    }
   | { kind: "state"; status: Status; message: string | null }
   | { kind: "notice"; text: string }
   | {

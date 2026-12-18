@@ -1228,6 +1228,7 @@ function SideChatPane({
                         request={v}
                         resolved={item.resolved}
                         answers={item.answers}
+                        cancelled={item.cancelled}
                         disabled={disabled || !running}
                         onAnswer={(answers) =>
                           void perform({

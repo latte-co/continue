@@ -1339,6 +1339,7 @@ impl TurnState {
                 Action::SpawnTurn(_) => bail!("未处理的Agent进程启动"),
                 Action::TitleRenamed(_) => bail!("未处理的原生标题确认"),
                 Action::ApprovalReply { .. } => bail!("未处理的原生审批确认"),
+                Action::InteractionCancelled { .. } => bail!("未处理的原生交互取消"),
                 Action::GenerateTitle { .. } => bail!("未处理的标题生成请求"),
                 Action::SourceUsed { id, name } => {
                     let sid = session_id.to_owned();
@@ -1563,6 +1564,8 @@ impl TurnState {
                     tool_use_id,
                     tool,
                     input: original,
+                    reason,
+                    blocked_path,
                 } => {
                     self.flush_text(database, session_id, "").await?;
                     self.flush_main_events(database, session_id).await?;
@@ -1577,6 +1580,8 @@ impl TurnState {
                         tool_use_id,
                         tool,
                         input: original,
+                        reason,
+                        blocked_path,
                     })?;
                     let sid = session_id.to_owned();
                     db_async(database, move |s| {
@@ -2191,6 +2196,26 @@ impl Process {
                         }
                     }
                 }
+            } else if let Action::InteractionCancelled { id: native } = action {
+                if let Some(reply) = self
+                    .approval_replies
+                    .remove(&native)
+                    .and_then(|pending| pending.reply)
+                {
+                    let _ = reply.send(Err("原生 Agent 已取消此审批请求".into()));
+                }
+                if let Some((request_id, is_question)) =
+                    self.state
+                        .pending
+                        .iter()
+                        .find_map(|(request_id, (pending, _, questions))| {
+                            (pending == &native).then(|| (request_id.clone(), questions.is_some()))
+                        })
+                {
+                    self.state.flush_text(database, id, "").await?;
+                    self.state.flush_main_events(database, id).await?;
+                    self.cancel_interaction(database, id, request_id, is_question)?;
+                }
             } else {
                 if matches!(&action, Action::NativeName(_)) {
                     self.cancel_title().await;
@@ -2419,7 +2444,41 @@ impl Process {
     ) -> Result<()> {
         self.state.pending.remove(&request_id);
         db(database, |s| {
-            s.event(id, EventKind::ApprovalResolved { request_id, allow })?;
+            s.event(
+                id,
+                EventKind::ApprovalResolved {
+                    request_id,
+                    allow,
+                    cancelled: None,
+                },
+            )?;
+            Ok(())
+        })?;
+        self.state_after_interaction(database, id)
+    }
+    fn cancel_interaction(
+        &mut self,
+        database: &Database,
+        id: &str,
+        request_id: String,
+        is_question: bool,
+    ) -> Result<()> {
+        self.state.pending.remove(&request_id);
+        let event = if is_question {
+            EventKind::QuestionResolved {
+                request_id,
+                answers: None,
+                cancelled: Some(true),
+            }
+        } else {
+            EventKind::ApprovalResolved {
+                request_id,
+                allow: false,
+                cancelled: Some(true),
+            }
+        };
+        db(database, |s| {
+            s.event(id, event)?;
             Ok(())
         })?;
         self.state_after_interaction(database, id)
@@ -3983,7 +4042,7 @@ async fn actor(
                             let actions = p.adapter.advance(Input::QuestionAnswer { id: &native_id, input: original, questions: questions.context("此交互不是问题")?, answers: answers.clone() })?;
                             p.apply(actions, &database, &session.id).await?;
                             db(&database, |s| {
-                                s.event(&session.id, p.config.redact_event(EventKind::QuestionResolved { request_id: id, answers })?)?;
+                                s.event(&session.id, p.config.redact_event(EventKind::QuestionResolved { request_id: id, answers, cancelled: None })?)?;
                                 Ok(())
                             })?;
                             p.state_after_interaction(&database, &session.id)

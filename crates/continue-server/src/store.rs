@@ -7543,6 +7543,8 @@ mod tests {
                     tool_use_id: None,
                     tool: "Write".into(),
                     input: serde_json::json!({}),
+                    reason: None,
+                    blocked_path: None,
                 },
             )
             .unwrap();
@@ -7563,6 +7565,7 @@ mod tests {
                 super::EventKind::ApprovalResolved {
                     request_id: "a".into(),
                     allow: true,
+                    cancelled: None,
                 },
             )
             .unwrap();
@@ -7575,6 +7578,8 @@ mod tests {
                     tool_use_id: None,
                     tool: "Read".into(),
                     input: serde_json::json!({}),
+                    reason: None,
+                    blocked_path: None,
                 },
             )
             .unwrap();

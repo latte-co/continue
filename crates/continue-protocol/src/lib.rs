@@ -581,6 +581,9 @@ pub enum EventKind {
     QuestionResolved {
         request_id: String,
         answers: Option<Vec<QuestionAnswer>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        cancelled: Option<bool>,
     },
     Approval {
         request_id: String,
@@ -589,10 +592,19 @@ pub enum EventKind {
         tool_use_id: Option<String>,
         tool: String,
         input: Value,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        reason: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        blocked_path: Option<String>,
     },
     ApprovalResolved {
         request_id: String,
         allow: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        cancelled: Option<bool>,
     },
     State {
         status: Status,

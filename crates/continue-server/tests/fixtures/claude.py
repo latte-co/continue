@@ -88,6 +88,23 @@ if '--fork-session' in sys.argv or (resume_id and side_process):
             rewritten.append(json.dumps(entry))
         store.write_text('\n'.join(rewritten)+('\n' if rewritten else ''))
 readonly='--safe-mode' in sys.argv
+def resolve_effective_permission_mode():
+    override = os.environ.get('LATTE_FIXTURE_EFFECTIVE_PERMISSION_MODE')
+    if override:
+        return override
+    if readonly:
+        return 'plan'
+    cli_mode = next((a.split('=',1)[1] for a in sys.argv if a.startswith('--permission-mode=')), None)
+    if cli_mode:
+        return cli_mode
+    settings_path = os.path.join(os.getcwd(), '.claude/settings.json')
+    if os.path.isfile(settings_path):
+        with open(settings_path) as f:
+            mode = json.load(f).get('permissions', {}).get('defaultMode')
+            if mode:
+                return mode
+    return 'default'
+effective_permission_mode = resolve_effective_permission_mode()
 if side_process:
     assert os.environ.get('CLAUDE_CODE_DISABLE_CRON') == '1'
     assert json.loads(pathlib.Path(sys.argv[sys.argv.index('--settings')+1]).read_text())['env'].get('CLAUDE_CODE_DISABLE_CRON') == '1'
@@ -252,7 +269,7 @@ for line in sys.stdin:
                 for child in sorted(skills_dir.iterdir()):
                     if (child/'SKILL.md').is_file() and all(c['name']!=child.name for c in discovered_commands):
                         discovered_commands.append({'name':child.name,'description':f'Configured skill {child.name}','argumentHint':'[task]'})
-        emit({'type':'control_response','response':{'subtype':'success','request_id':value['request_id'],'response':{'current_permission_mode':'plan' if readonly else 'default','commands':discovered_commands}}})
+        emit({'type':'control_response','response':{'subtype':'success','request_id':value['request_id'],'response':{'current_permission_mode':effective_permission_mode,'commands':discovered_commands}}})
     elif value['type']=='user':
         text=value['message']['content']
         managed_user_prompt(text)
@@ -261,7 +278,7 @@ for line in sys.stdin:
         metadata({'type':'user','message':{'content':text},'sessionId':native_id})
         if persisted_ai_title: metadata({'type':'ai-title','aiTitle':persisted_ai_title,'sessionId':native_id})
         if name: metadata({'type':'custom-title','customTitle':name,'sessionId':native_id})
-        emit({'type':'system','subtype':'init','session_id':native_id,'tools':['Read','Glob','Grep','Skill'] if readonly else [],'mcp_servers':[]})
+        emit({'type':'system','subtype':'init','session_id':native_id,'permissionMode':effective_permission_mode,'tools':['Read','Glob','Grep','Skill'] if readonly else [],'mcp_servers':[]})
         if text=='model-skill-call':
             assert '--disable-slash-commands' not in sys.argv
             emit({'type':'assistant','message':{'content':[{'type':'tool_use','id':'skill-call-1','name':'Skill','input':{'skill':'review-code-changes'}}]}})
@@ -688,6 +705,32 @@ for line in sys.stdin:
         elif text=='approve':
             emit({'type':'assistant','message':{'content':[{'type':'tool_use','id':'tool-1','name':'Write','input':{'file_path':'approved.txt','content':'approved'}}]}})
             emit({'type':'control_request','request_id':'permission-1','request':{'subtype':'can_use_tool','tool_use_id':'tool-1','tool_name':'Write','input':{'file_path':'approved.txt','content':'approved'}}})
+        elif text=='approve-with-reason':
+            emit({'type':'assistant','message':{'content':[{'type':'tool_use','id':'tool-reason','name':'Bash','input':{'command':'rm -rf /outside/path'}}]}})
+            emit({'type':'control_request','request_id':'permission-reason','request':{'subtype':'can_use_tool','tool_use_id':'tool-reason','tool_name':'Bash','input':{'command':'rm -rf /outside/path'},'decision_reason':'Dangerous removal requires confirmation even in bypassPermissions mode.','blocked_path':'/outside/path'}})
+        elif text=='approve-cancel':
+            emit({'type':'assistant','message':{'content':[{'type':'tool_use','id':'tool-cancel','name':'Bash','input':{'command':'echo cancelled'}}]}})
+            emit({'type':'control_request','request_id':'permission-cancel','request':{'subtype':'can_use_tool','tool_use_id':'tool-cancel','tool_name':'Bash','input':{'command':'echo cancelled'}}})
+            def cancel_later():
+                deadline = time.time() + 10
+                while time.time() < deadline and not os.path.exists('cancel-approval.trigger'):
+                    time.sleep(0.02)
+                emit({'type':'control_cancel_request','request_id':'permission-cancel'})
+                emit({'type':'assistant','message':{'content':[{'type':'text','text':'APPROVAL_CANCELLED_CONTINUED'}]}})
+                emit({'type':'result','subtype':'success','is_error':False})
+            threading.Thread(target=cancel_later,daemon=True).start()
+        elif text=='question-cancel':
+            question_input={'questions':[{'question':'Proceed?','header':'Confirm','multiSelect':False,'options':[{'label':'Yes','description':'Continue'},{'label':'No','description':'Stop'}]}]}
+            emit({'type':'assistant','message':{'content':[{'type':'tool_use','id':'question-cancel-tool','name':'AskUserQuestion','input':question_input}]}})
+            emit({'type':'control_request','request_id':'question-cancel','request':{'subtype':'can_use_tool','tool_use_id':'question-cancel-tool','tool_name':'AskUserQuestion','input':question_input}})
+            def cancel_question_later():
+                deadline = time.time() + 10
+                while time.time() < deadline and not os.path.exists('cancel-question.trigger'):
+                    time.sleep(0.02)
+                emit({'type':'control_cancel_request','request_id':'question-cancel'})
+                emit({'type':'assistant','message':{'content':[{'type':'text','text':'QUESTION_CANCELLED_CONTINUED'}]}})
+                emit({'type':'result','subtype':'success','is_error':False})
+            threading.Thread(target=cancel_question_later,daemon=True).start()
         elif text in ('receipt-background-unconfirmed', 'receipt-background-xml-close', 'receipt-background-tool-log-spoof'):
             background_mode=text
             emit({'type':'assistant','parent_tool_use_id':None,'message':{'content':[{'type':'tool_use','id':'bash-receipt','name':'Bash','input':{'command':'sleep 60','description':'Receipt sleep','run_in_background':True}}]}})
@@ -712,6 +755,10 @@ for line in sys.stdin:
                 with open('question-answers.json','w') as f:json.dump(updated['answers'],f)
             emit({'type':'user','message':{'content':[{'type':'tool_result','tool_use_id':'question-tool','content':'answered' if allowed else 'skipped','is_error':not allowed}]}})
             emit({'type':'assistant','message':{'content':[{'type':'text','text':'QUESTION_ANSWERED' if allowed else 'QUESTION_SKIPPED'}]}})
+            emit({'type':'result','subtype':'success','is_error':False})
+            continue
+        if value['response']['request_id']=='permission-reason':
+            emit({'type':'user','message':{'content':[{'type':'tool_result','tool_use_id':'tool-reason','content':'allowed' if allowed else 'denied','is_error':not allowed}]}})
             emit({'type':'result','subtype':'success','is_error':False})
             continue
         if allowed:

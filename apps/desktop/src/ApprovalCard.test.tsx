@@ -261,3 +261,42 @@ it("keeps the approval card non-scrolling and pins decision buttons while scroll
     style.remove();
   }
 });
+
+it("renders approval reason and blocked path in both active requests and collapsed records, and shows cancelled status", () => {
+  const withReason = {
+    kind: "approval" as const,
+    request_id: "r-reason",
+    tool: "Bash",
+    input: { command: "rm -rf /outside/path" },
+    reason:
+      "Dangerous removal requires confirmation even in bypassPermissions mode.",
+    blocked_path: "/outside/path",
+  };
+  const { container, rerender } = render(
+    <ApprovalCard request={withReason} onDecision={vi.fn()} />,
+  );
+  expect(
+    screen.getByText(
+      "Dangerous removal requires confirmation even in bypassPermissions mode.",
+    ),
+  ).toBeTruthy();
+  expect(screen.getByText("/outside/path")).toBeTruthy();
+  expect(container.querySelector(".approval-reason")).not.toBeNull();
+
+  rerender(
+    <ApprovalCard
+      request={withReason}
+      resolved
+      decision="cancelled"
+      presentation="record"
+      onDecision={vi.fn()}
+    />,
+  );
+  expect(screen.getByText("已取消").closest("details")?.open).toBe(false);
+  expect(
+    screen.getByText(
+      "Dangerous removal requires confirmation even in bypassPermissions mode.",
+    ),
+  ).toBeTruthy();
+  expect(screen.getByText("/outside/path")).toBeTruthy();
+});

@@ -946,6 +946,8 @@ impl OpenCode {
                 tool.into()
             },
             input: Value::Object(input),
+            reason: None,
+            blocked_path: None,
         }])
     }
 
@@ -1767,6 +1769,8 @@ impl OpenCode {
             tool_use_id,
             tool: tool_label(tool, None),
             input: Value::Object(input),
+            reason: None,
+            blocked_path: None,
         }])
     }
 

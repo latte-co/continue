@@ -934,11 +934,18 @@ impl AppServer {
                         fields.remove(key);
                     }
                 }
+                let reason = params["reason"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(|s| s.chars().take(1024).collect());
                 Ok(vec![Action::Approval {
                     id,
                     tool_use_id,
                     tool: tool.into(),
                     input,
+                    reason,
+                    blocked_path: None,
                 }])
             }
             "item/tool/requestUserInput" => {

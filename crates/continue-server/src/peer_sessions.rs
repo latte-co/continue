@@ -6240,6 +6240,8 @@ mod tests {
                         tool_use_id: None,
                         tool: "Bash".into(),
                         input: serde_json::json!({"command": "echo hi"}),
+                        reason: None,
+                        blocked_path: None,
                     })
                     .unwrap()
                 ],
@@ -6380,6 +6382,7 @@ mod tests {
                 EventKind::ApprovalResolved {
                     request_id: "apr-after-33k".into(),
                     allow: true,
+                    cancelled: None,
                 },
             )
             .unwrap();
@@ -6415,6 +6418,8 @@ mod tests {
                     tool_use_id: None,
                     tool: "Bash".into(),
                     input: serde_json::json!({"command": "pwd"}),
+                    reason: None,
+                    blocked_path: None,
                 },
             )
             .unwrap();
