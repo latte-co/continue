@@ -11,6 +11,12 @@ import {
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { renderWithStatus as render } from "./test/renderWithStatus";
 import { DetachedTabWindow } from "./DetachedTabWindow";
+import { DraftStore } from "./drafts";
+import {
+  adoptSideAdmission,
+  exportSideAdmission,
+  sideDraftKey,
+} from "./SideChat";
 import {
   fetchDetachedWindowInit,
   findDetachedTabWindow,
@@ -50,7 +56,9 @@ vi.mock("./api", () => ({
     server_id: "srv-test",
     agents: [],
   })),
-  loadHosts: vi.fn(async () => []),
+  loadHosts: vi.fn(async () => [
+    { id: "local", name: "本机", ssh: null, server_path: null },
+  ]),
   localHost: { id: "local", name: "本机", ssh: null, server_path: null },
   subscribeHostEvents: vi.fn(() => () => {}),
 }));
@@ -615,5 +623,215 @@ describe("DetachedTabWindow StrictMode resilience and Design Canvas scope isolat
         ),
       ).toBeTruthy();
     });
+  });
+
+  it("binds SideChat admission exports strictly to the submitted draft version and rejects post-timeout edits", () => {
+    const sourceDrafts = new DraftStore();
+    const key = sideDraftKey("local", "sess-parent", "side-1");
+    sourceDrafts.update(key, { text: "初稿消息 A" });
+    const submittedA = sourceDrafts.get(key);
+
+    adoptSideAdmission(sourceDrafts, key, submittedA, {
+      method: "send",
+      session_id: "side-1",
+      request_id: "req-side-a",
+      text: "初稿消息 A",
+      model: "claude-sonnet-4-5",
+      effort: null,
+      permission_mode: null,
+    });
+
+    // Unedited draft exports the original request_id for idempotent retry across windows.
+    expect(exportSideAdmission(sourceDrafts, key)?.request_id).toBe(
+      "req-side-a",
+    );
+
+    // Editing the draft after a send timeout invalidates the old admission export so B never sends A.
+    sourceDrafts.update(key, { text: "修改后的新草稿 B" });
+    expect(exportSideAdmission(sourceDrafts, key)).toBeUndefined();
+
+    // Post-migration edit inside destination window must also survive a late receipt for R1.
+    const destDrafts = new DraftStore();
+    const received = destDrafts.receiveHandoff(key, submittedA);
+    expect(received.ok).toBe(true);
+    if (!received.ok) return;
+    destDrafts.update(key, { text: "迁移后修改为 B" });
+    destDrafts.clear(key, received.draft);
+    expect(destDrafts.get(key).text).toBe("迁移后修改为 B");
+  });
+
+  it("overwrites empty leftover draft records on handoff while rejecting conflicting non-empty drafts", () => {
+    const drafts = new DraftStore();
+    const key = JSON.stringify(["local", "sess-1"]);
+
+    // User typed and deleted text in "main" (or Composer synced empty reference scope), leaving an empty record.
+    drafts.update(key, { text: "临时输入" });
+    drafts.update(key, { text: "" });
+    expect(drafts.get(key).text).toBe("");
+
+    const accepted = drafts.receiveHandoff(key, {
+      text: "独立窗口新未发送草稿",
+      references: { scope: "", entries: [] },
+    });
+    expect(accepted.ok).toBe(true);
+    expect(drafts.get(key).text).toBe("独立窗口新未发送草稿");
+
+    // Non-empty conflicting draft in target window refuses silent overwrite so neither draft is lost.
+    const conflict = drafts.receiveHandoff(key, {
+      text: "另一份不同内容的草稿",
+      references: { scope: "", entries: [] },
+    });
+    expect(conflict.ok).toBe(false);
+    expect(drafts.get(key).text).toBe("独立窗口新未发送草稿");
+  });
+
+  it("routes internal Markdown web links from a detached SideChat to the parent workspace without mutating single-tab identity", async () => {
+    const label = "detached-55555555-6666-4777-8888-999999999999";
+    installMockTauriInternals(label);
+    const ephemeralKey = detachedTabWorkspaceKey(label);
+    const parentSess = sampleSession();
+    const sideId = "side-branch-1";
+
+    mocks.request.mockImplementation(async (_hostId, req) => {
+      if (req.method === "hello" || req.method === "history") {
+        return {
+          kind: "history",
+          session: parentSess,
+          events: [],
+          has_more: false,
+          needs_earlier: false,
+          before: null,
+        };
+      }
+      if (req.method === "poll" && req.session_id === sideId) {
+        return {
+          kind: "events",
+          session: {
+            ...parentSess,
+            id: sideId,
+            parent_session_id: parentSess.id,
+            title: "文档分支",
+            status: "completed",
+          },
+          events: [
+            {
+              seq: 1,
+              session_id: sideId,
+              at: 101,
+              event: {
+                kind: "user",
+                request_id: "r-side-1",
+                text: "给出参考链接",
+              },
+            },
+            {
+              seq: 2,
+              session_id: sideId,
+              at: 102,
+              event: {
+                kind: "text",
+                text: "请阅读 [架构指南](https://example.com/arch) 了解详情。",
+              },
+            },
+          ],
+          has_more: false,
+        };
+      }
+      if (req.method === "models" || req.method === "models_for_provider") {
+        return {
+          kind: "models",
+          models: ["claude-sonnet-4-5"],
+          provider: null,
+          default_model: "claude-sonnet-4-5",
+          effort_levels: ["medium"],
+          model_labels: {},
+        };
+      }
+      if (req.method === "agent_permissions") {
+        return { kind: "agent_permissions", modes: [] };
+      }
+      if (req.method === "agent_commands") {
+        return { kind: "agent_commands", commands: [] };
+      }
+      if (req.method === "side_chat_history") {
+        return { kind: "side_chat_history", sessions: [], next: null };
+      }
+      return { kind: "ok" };
+    });
+
+    const { connect } = await import("./api");
+    vi.mocked(connect).mockResolvedValue({
+      kind: "hello",
+      version: 1,
+      server_id: "srv-test",
+      agents: [
+        {
+          id: "claude",
+          name: "Claude Code",
+          available: true,
+          provider_protocols: [],
+          detail: "test",
+        },
+      ],
+      side_chat_controls: true,
+      claude_side_chat: true,
+    } as never);
+
+    render(
+      <DetachedTabWindow
+        windowLabel={label}
+        payload={{
+          kind: "tab",
+          workspaceId: parentSess.id,
+          hostId: "local",
+          hostName: "本机",
+          parentProjectId: "proj-1",
+          project: { id: "proj-1", name: "continue", path: "/repo" },
+          sessionId: parentSess.id,
+          session: parentSess,
+          tabId: `sideChat:${sideId}`,
+          tabKind: "sideChat",
+          tabTitle: "文档分支",
+          tab: {
+            id: `sideChat:${sideId}`,
+            kind: "sideChat",
+            draft: false,
+            title: "文档分支",
+          },
+        }}
+      />,
+    );
+
+    const link = await screen.findByRole("link", { name: "架构指南" });
+    fireEvent.click(link);
+
+    await waitFor(() => {
+      expect(mocks.invoke).toHaveBeenCalledWith(
+        "dispatch_detached_parent_action",
+        {
+          payload: expect.objectContaining({
+            workspaceId: parentSess.id,
+            sessionId: parentSess.id,
+            focusParent: true,
+            action: {
+              type: "openBrowser",
+              url: "https://example.com/arch",
+            },
+          }),
+        },
+        undefined,
+      );
+    });
+
+    // Detached tab window MUST remain strictly single-tabbed on its SideChat identity.
+    const ws = readWorkspace(ephemeralKey);
+    expect(ws.tabs).toHaveLength(1);
+    expect(ws.tabs[0]?.id).toBe(`sideChat:${sideId}`);
+    expect(ws.current).toBe(`sideChat:${sideId}`);
+    expect(
+      mocks.request.mock.calls.some(
+        ([, req]) => req.method === "close_agent_session",
+      ),
+    ).toBe(false);
   });
 });

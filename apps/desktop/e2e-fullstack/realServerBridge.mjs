@@ -665,6 +665,7 @@ export class RealServerBridge {
           },
         });
       });
+      ackPromise.catch(() => undefined);
       await this.emitToWindow("main", eventName, { dockId, request: req });
       await ackPromise;
       this.detachedRecords.delete(callerLabel);

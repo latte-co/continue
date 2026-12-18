@@ -210,15 +210,20 @@ side tabs by `(workspaceId, tabId)` (focusing existing windows instead of spawni
 duplicates) and keeps window identity strictly pinned: cross-session navigation from a
 detached task routes to `"main"` (or the target session's existing detached window), and
 sibling task-branch switching from a detached branch tab routes to its owning window
-without overwriting the single-tab window in place. Drafts and unconfirmed send request
-identities (`pendingSend` / `sideAdmissions`, preserving server `request_id`
-idempotency) transfer via two-phase handoff (`detached_window_init` +
+without overwriting the single-tab window in place (and internal web links or browser
+pop-up requests inside a detached single-tab window route `openBrowser` to the owning
+task workspace instead of appending a second tab locally). Drafts and unconfirmed send
+request identities (`pendingSend` / `sideAdmissions`, bound strictly to the exact
+submitted `Draft` version so post-timeout edits never reuse stale requests or get wiped
+by late receipts) transfer via two-phase handoff (`detached_window_init` +
 `ack_detached_window_init` on detach, `dock_detached_window` awaiting receiver
-`ack_dock_detached_window` before destroying the window on dock-back) while active
-in-flight send RPCs block migration. Detaching a tab from an unsaved `draft:*` New Task
-rebinds it via `rebind_detached_workspace` when the first prompt persists a durable
-session, and Design Canvas tabs enforce `(hostId, projectId)` scope isolation across
-both detached and parent windows.
+`ack_dock_detached_window` after `DraftStore.receiveHandoff` verifies non-conflicting
+storage before destroying the window on dock-back) while active in-flight send RPCs block
+migration. Detaching a tab from an unsaved `draft:*` New Task unconditionally rebinds it
+via `rebind_detached_workspace` when `create_session` completes (even if the user
+switched views while `create_session` was in flight, while rejecting dock-back into truly
+abandoned unsaved `draft:*` workspaces), and Design Canvas tabs enforce
+`(hostId, projectId)` scope isolation across both detached and parent windows.
 
 Secondary windows wait for `load_hosts` resolution before connecting to non-local SSH
 hosts (never falling back to `localHost` or raw host UUIDs) and pass `reuse: true` to

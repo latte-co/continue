@@ -2,6 +2,7 @@ import {
   HOST_DISCONNECTED_EVENT,
   HostConnectionError,
 } from "./connectionErrors";
+import type { Draft, DraftStore } from "./drafts";
 import {
   dispatchDetachedParentAction,
   rebindDetachedWorkspace,
@@ -150,6 +151,8 @@ type HostInitialization = {
 export type SendCallbacks = {
   onSessionCreated?: (sessionId: string) => void;
   onLateAdmission?: (sessionId: string) => void;
+  readSubmittedDraft?: () => Draft | undefined;
+  isDraftCurrent?: (candidate: Draft) => boolean;
 };
 
 type SendReceipt = {
@@ -1933,9 +1936,19 @@ export function useWorkbench(options?: WorkbenchOptions) {
         model: string | null;
         effort: Effort | null;
         permission_mode: string | null;
+        submittedDraft?: Draft;
       }
     >(MAX_EVIDENCE_ENTRIES),
   );
+  const reboundDraftWorkspaces = useRef(
+    new BoundedMap<
+      string,
+      { workspaceId: string; hostId: string; sessionId: string }
+    >(MAX_EVIDENCE_ENTRIES),
+  );
+  const resolveReboundDraftWorkspace = useCallback((oldWorkspaceId: string) => {
+    return reboundDraftWorkspaces.current.get(oldWorkspaceId);
+  }, []);
   const inFlightSendKeys = useRef(new Set<string>());
   const sendReceipts = useRef(
     new BoundedMap<string, SendReceipt>(MAX_EVIDENCE_ENTRIES),
@@ -1976,11 +1989,21 @@ export function useWorkbench(options?: WorkbenchOptions) {
     (
       targetHostId: string,
       targetSessionId: string,
+      drafts: DraftStore,
+      draftKey: string,
     ): PendingSendSnapshot | undefined => {
       const entry = pendingSends.current.get(
         agentSessionKey(targetHostId, targetSessionId),
       );
-      return entry ? { ...entry } : undefined;
+      if (
+        !entry ||
+        !entry.submittedDraft ||
+        !drafts.isCurrent(draftKey, entry.submittedDraft)
+      ) {
+        return undefined;
+      }
+      const { submittedDraft: _omit, ...snapshot } = entry;
+      return snapshot;
     },
     [],
   );
@@ -1989,10 +2012,14 @@ export function useWorkbench(options?: WorkbenchOptions) {
       targetHostId: string,
       targetSessionId: string,
       snapshot: PendingSendSnapshot,
+      adoptedDraft: Draft,
       onLateAdmission?: () => void,
     ) => {
       const sessionKey = agentSessionKey(targetHostId, targetSessionId);
-      pendingSends.current.set(sessionKey, { ...snapshot });
+      pendingSends.current.set(sessionKey, {
+        ...snapshot,
+        submittedDraft: adoptedDraft,
+      });
       sendReceipts.current.set(snapshot.id, {
         scope: adoptedReceiptScope(targetHostId, targetSessionId),
         id: snapshot.id,
@@ -5447,24 +5474,72 @@ export function useWorkbench(options?: WorkbenchOptions) {
     providerName?: string | null,
     onSessionCreated?: (sessionId: string) => void,
   ): Promise<Session | undefined> {
-    const canRunProjectless = cachedHello(host)?.managed_workspaces === true;
-    if ((!project && !canRunProjectless) || !agent?.available) return;
-    const expectedProjectId = project?.id ?? "";
-    const r = await request(hostId, {
+    const originHostId = hostId;
+    const originHost = host;
+    const originProject = project;
+    const originWorkspaceId = workspaceId;
+    const canRunProjectless =
+      cachedHello(originHost)?.managed_workspaces === true;
+    if ((!originProject && !canRunProjectless) || !agent?.available) return;
+    const expectedProjectId = originProject?.id ?? "";
+    const r = await request(originHostId, {
       method: "create_session",
-      ...(project ? { project_id: project.id } : {}),
+      ...(originProject ? { project_id: originProject.id } : {}),
       agent: agent.id,
       ...(providerSelection ? { provider_selection: providerSelection } : {}),
       ...(providerName ? { provider_name: providerName } : {}),
     });
     if (r.kind === "session") {
       onSessionCreated?.(r.session.id);
+      const nextWorkspaceId = workspaceKey(r.session.id);
+      // Resource and detached-window ownership must always migrate from the originating
+      // `draft:*` workspace to the created session, even if the user switched tasks while
+      // `create_session` was in flight; `navigationRevision` only gates UI view switching.
+      if (originWorkspaceId.startsWith("draft:")) {
+        copyWorkspace(originWorkspaceId, nextWorkspaceId);
+        reboundDraftWorkspaces.current.set(originWorkspaceId, {
+          workspaceId: nextWorkspaceId,
+          hostId: originHostId,
+          sessionId: r.session.id,
+        });
+        const persistedProject =
+          originProject ??
+          (isManagedWorkspaceSession(r.session)
+            ? {
+                id: r.session.project_id,
+                name:
+                  r.session.workspace_kind === "schedule"
+                    ? "定时任务工作区"
+                    : "临时工作区",
+                path: r.session.workspace_path ?? "",
+              }
+            : undefined);
+        void rebindDetachedWorkspace({
+          oldWorkspaceId: originWorkspaceId,
+          workspaceId: nextWorkspaceId,
+          hostId: originHostId,
+          parentProjectId: expectedProjectId,
+          project: persistedProject,
+          sessionId: r.session.id,
+          session: r.session,
+        }).catch(() => undefined);
+        removeWorkspace(originWorkspaceId);
+      } else {
+        copyWorkspace(originWorkspaceId, nextWorkspaceId);
+      }
       if (
-        selection.current.hostId === hostId &&
+        selection.current.hostId === originHostId &&
         selection.current.projectId === expectedProjectId
       ) {
-        if (!project && r.session.project_id) {
-          selection.current = { hostId, projectId: r.session.project_id };
+        if (
+          !originProject &&
+          r.session.project_id &&
+          navigationRevision.current === revision
+        ) {
+          selection.current = {
+            hostId: originHostId,
+            projectId: r.session.project_id,
+          };
           setProjectId(r.session.project_id);
         }
         setSessions((old) => [
@@ -5472,38 +5547,13 @@ export function useWorkbench(options?: WorkbenchOptions) {
           ...old.filter((s) => s.id !== r.session.id),
         ]);
         if (navigationRevision.current === revision) {
-          const previousWorkspaceId = workspaceId;
-          const nextWorkspaceId = workspaceKey(r.session.id);
-          copyWorkspace(previousWorkspaceId, nextWorkspaceId);
-          if (previousWorkspaceId.startsWith("draft:")) {
-            const persistedProject =
-              project ??
-              (isManagedWorkspaceSession(r.session)
-                ? {
-                    id: r.session.project_id,
-                    name:
-                      r.session.workspace_kind === "schedule"
-                        ? "定时任务工作区"
-                        : "临时工作区",
-                    path: r.session.workspace_path ?? "",
-                  }
-                : undefined);
-            void rebindDetachedWorkspace({
-              oldWorkspaceId: previousWorkspaceId,
-              workspaceId: nextWorkspaceId,
-              hostId,
-              parentProjectId: project?.id ?? "",
-              project: persistedProject,
-              sessionId: r.session.id,
-              session: r.session,
-            }).catch(() => undefined);
-            removeWorkspace(previousWorkspaceId);
+          if (workspaceId === originWorkspaceId) {
+            setDraftWorkspaceId(crypto.randomUUID());
           }
-          setDraftWorkspaceId(crypto.randomUUID());
           draft.current = false;
           selectedSessionId.current = r.session.id;
           activeEventsRef.current = {
-            scope: JSON.stringify([hostId, r.session.id]),
+            scope: JSON.stringify([originHostId, r.session.id]),
             events: [],
           };
           activeEarlierRef.current = null;
@@ -5610,8 +5660,15 @@ export function useWorkbench(options?: WorkbenchOptions) {
       resolvedInFlightKey = sessionKey;
       inFlightSendKeys.current.add(sessionKey);
       const old = pendingSends.current.get(sessionKey);
+      const oldDraftStillCurrent =
+        !old?.submittedDraft ||
+        (callbacks?.isDraftCurrent
+          ? callbacks.isDraftCurrent(old.submittedDraft)
+          : true);
       const id =
-        old?.text === text &&
+        old &&
+        oldDraftStillCurrent &&
+        old.text === text &&
         old.model === model &&
         old.effort === effort &&
         old.permission_mode === permission_mode
@@ -5638,6 +5695,7 @@ export function useWorkbench(options?: WorkbenchOptions) {
         model,
         effort,
         permission_mode,
+        submittedDraft: callbacks?.readSubmittedDraft?.(),
       });
       // Register before IPC. The event stream can beat even a failed RPC.
       receipt = {
@@ -6327,6 +6385,7 @@ export function useWorkbench(options?: WorkbenchOptions) {
     exportPendingSend,
     adoptPendingSend,
     clearPendingSendIfId,
+    resolveReboundDraftWorkspace,
   };
 }
 export type Workbench = ReturnType<typeof useWorkbench>;

@@ -107,6 +107,7 @@ export class MockWorkbenchHost {
   disconnectedHosts = new Set<string>();
   nextTurnMode: "complete" | "approval" | "running" = "complete";
   delayAdmission = false;
+  createSessionDelayMs = 0;
   failNextSendConnectionLost = false;
   failNextCloseTerminal = false;
   dropDockEvents = false;
@@ -206,6 +207,11 @@ export class MockWorkbenchHost {
 
   async install(page: Page, windowLabel = "main"): Promise<void> {
     this.attachedPages.set(windowLabel, page);
+    page.on("close", () => {
+      if (this.attachedPages.get(windowLabel) === page) {
+        this.attachedPages.delete(windowLabel);
+      }
+    });
     await page.exposeBinding(
       "__continueMockInvoke",
       async (_source, cmd: string, args: Record<string, unknown> = {}) => {
@@ -392,6 +398,12 @@ export class MockWorkbenchHost {
     }, windowLabel);
   }
 
+  private scheduleEmit(work: () => Promise<void>): void {
+    setTimeout(() => {
+      void work();
+    }, 0);
+  }
+
   /**
    * Simulates Tauri 2.11.6 `app.emit_to(EventTarget::webview(label), event, payload)` by
    * evaluating the event filter across EVERY open window/page (catching any untargeted
@@ -472,13 +484,14 @@ export class MockWorkbenchHost {
   }
 
   async closeDetachedTaskWindow(label: string): Promise<void> {
+    this.attachedPages.delete(label);
     this.browserChildWebviews.delete(label);
     this.detachedRecords.delete(label);
-    this.closedDetachedLabels.push(label);
     await this.emitToAllWindows(
       "continue:detached-windows-changed",
       this.getDetachedSummaries(),
     );
+    this.closedDetachedLabels.push(label);
   }
 
   getDetachedSummaries(): DetachedWindowSummary[] {
@@ -573,9 +586,8 @@ export class MockWorkbenchHost {
         ) {
           this.focusedWindowLabels.push(existingLabel);
           const windows = this.getDetachedSummaries();
-          await this.emitToAllWindows(
-            "continue:detached-windows-changed",
-            windows,
+          this.scheduleEmit(() =>
+            this.emitToAllWindows("continue:detached-windows-changed", windows),
           );
           return {
             label: existingLabel,
@@ -596,16 +608,18 @@ export class MockWorkbenchHost {
             tabTitle: payload.tabTitle || rec.payload.tabTitle,
           };
           this.focusedWindowLabels.push(existingLabel);
-          await this.emitToWindow(
-            existingLabel,
-            "continue:detached-tab-updated",
-            payload.tab,
-          );
           const windows = this.getDetachedSummaries();
-          await this.emitToAllWindows(
-            "continue:detached-windows-changed",
-            windows,
-          );
+          this.scheduleEmit(async () => {
+            await this.emitToWindow(
+              existingLabel,
+              "continue:detached-tab-updated",
+              payload.tab,
+            );
+            await this.emitToAllWindows(
+              "continue:detached-windows-changed",
+              windows,
+            );
+          });
           return {
             label: existingLabel,
             reused: true,
@@ -628,7 +642,9 @@ export class MockWorkbenchHost {
         closeJsHandledSeq: 0,
       });
       const windows = this.getDetachedSummaries();
-      await this.emitToAllWindows("continue:detached-windows-changed", windows);
+      this.scheduleEmit(() =>
+        this.emitToAllWindows("continue:detached-windows-changed", windows),
+      );
       return { label, reused: false, handoffId, windows };
     }
     if (cmd === "detached_window_init") {
@@ -668,10 +684,13 @@ export class MockWorkbenchHost {
           handoffId: hid,
           label: callerLabel,
         };
-        await this.emitToWindow(
-          rec.sourceLabel,
-          "continue:detached-handoff-acked",
-          ackPayload,
+        const sourceLabel = rec.sourceLabel;
+        this.scheduleEmit(() =>
+          this.emitToWindow(
+            sourceLabel,
+            "continue:detached-handoff-acked",
+            ackPayload,
+          ),
         );
       }
       return null;
@@ -682,9 +701,9 @@ export class MockWorkbenchHost {
       if (exists) {
         this.focusedWindowLabels.push(label);
       } else if (label !== "main") {
-        await this.emitToAllWindows(
-          "continue:detached-windows-changed",
-          this.getDetachedSummaries(),
+        const summaries = this.getDetachedSummaries();
+        this.scheduleEmit(() =>
+          this.emitToAllWindows("continue:detached-windows-changed", summaries),
         );
       }
       return exists;
@@ -716,9 +735,9 @@ export class MockWorkbenchHost {
               : never;
           }
         }
-        await this.emitToAllWindows(
-          "continue:detached-windows-changed",
-          this.getDetachedSummaries(),
+        const summaries = this.getDetachedSummaries();
+        this.scheduleEmit(() =>
+          this.emitToAllWindows("continue:detached-windows-changed", summaries),
         );
       }
       return null;
@@ -743,17 +762,20 @@ export class MockWorkbenchHost {
         }
       }
       if (affected.length > 0) {
-        for (const targetLabel of affected) {
-          await this.emitToWindow(
-            targetLabel,
-            "continue:detached-workspace-rebound",
-            rebound,
+        const summaries = this.getDetachedSummaries();
+        this.scheduleEmit(async () => {
+          for (const targetLabel of affected) {
+            await this.emitToWindow(
+              targetLabel,
+              "continue:detached-workspace-rebound",
+              rebound,
+            );
+          }
+          await this.emitToAllWindows(
+            "continue:detached-windows-changed",
+            summaries,
           );
-        }
-        await this.emitToAllWindows(
-          "continue:detached-windows-changed",
-          this.getDetachedSummaries(),
-        );
+        });
       }
       return null;
     }
@@ -775,17 +797,20 @@ export class MockWorkbenchHost {
         }
       }
       if (affected.length > 0) {
-        for (const targetLabel of affected) {
-          await this.emitToWindow(
-            targetLabel,
-            "continue:detached-workspace-context-updated",
-            ctx,
+        const summaries = this.getDetachedSummaries();
+        this.scheduleEmit(async () => {
+          for (const targetLabel of affected) {
+            await this.emitToWindow(
+              targetLabel,
+              "continue:detached-workspace-context-updated",
+              ctx,
+            );
+          }
+          await this.emitToAllWindows(
+            "continue:detached-windows-changed",
+            summaries,
           );
-        }
-        await this.emitToAllWindows(
-          "continue:detached-windows-changed",
-          this.getDetachedSummaries(),
-        );
+        });
       }
       return null;
     }
@@ -832,21 +857,25 @@ export class MockWorkbenchHost {
           },
         });
       });
+      void ackPromise.catch(() => undefined);
 
       const envelope: DockEventEnvelope = { dockId, request: req };
       if (!this.dropDockEvents) {
-        await this.emitToWindow(targetLabel, eventName, envelope);
+        this.scheduleEmit(() =>
+          this.emitToWindow(targetLabel, eventName, envelope),
+        );
       }
       await ackPromise;
 
+      this.attachedPages.delete(callerLabel);
       this.browserChildWebviews.delete(callerLabel);
       this.detachedRecords.delete(callerLabel);
-      this.closedDetachedLabels.push(callerLabel);
       this.focusedWindowLabels.push(targetLabel);
-      await this.emitToAllWindows(
-        "continue:detached-windows-changed",
-        this.getDetachedSummaries(),
+      const summaries = this.getDetachedSummaries();
+      this.scheduleEmit(() =>
+        this.emitToAllWindows("continue:detached-windows-changed", summaries),
       );
+      this.closedDetachedLabels.push(callerLabel);
       return null;
     }
     if (cmd === "ack_dock_detached_window") {
@@ -887,19 +916,15 @@ export class MockWorkbenchHost {
             }
           }
         }
-        await this.emitToWindow(
-          "main",
-          "continue:detached-parent-action",
-          payload,
+        this.scheduleEmit(() =>
+          this.emitToWindow("main", "continue:detached-parent-action", payload),
         );
         this.focusedWindowLabels.push("main");
         return null;
       }
       if (actionType === "openScheduleDetail") {
-        await this.emitToWindow(
-          "main",
-          "continue:detached-parent-action",
-          payload,
+        this.scheduleEmit(() =>
+          this.emitToWindow("main", "continue:detached-parent-action", payload),
         );
         this.focusedWindowLabels.push("main");
         return null;
@@ -941,10 +966,12 @@ export class MockWorkbenchHost {
           }
         }
       }
-      await this.emitToWindow(
-        targetLabel,
-        "continue:detached-parent-action",
-        payload,
+      this.scheduleEmit(() =>
+        this.emitToWindow(
+          targetLabel,
+          "continue:detached-parent-action",
+          payload,
+        ),
       );
       if (payload.focusParent) this.focusedWindowLabels.push(targetLabel);
       return null;
@@ -965,13 +992,14 @@ export class MockWorkbenchHost {
       return null;
     }
     if (cmd === "confirm_detached_window_close") {
+      this.attachedPages.delete(callerLabel);
       this.browserChildWebviews.delete(callerLabel);
       this.detachedRecords.delete(callerLabel);
-      this.closedDetachedLabels.push(callerLabel);
-      await this.emitToAllWindows(
-        "continue:detached-windows-changed",
-        this.getDetachedSummaries(),
+      const summaries = this.getDetachedSummaries();
+      this.scheduleEmit(() =>
+        this.emitToAllWindows("continue:detached-windows-changed", summaries),
       );
+      this.closedDetachedLabels.push(callerLabel);
       return null;
     }
     if (cmd === "load_hosts") {
@@ -1048,6 +1076,9 @@ export class MockWorkbenchHost {
       ) {
         this.failNextSendConnectionLost = false;
         throw new Error("HOST_CONNECTION_LOST:发送确认响应中断");
+      }
+      if (this.createSessionDelayMs > 0 && req.method === "create_session") {
+        await new Promise((r) => setTimeout(r, this.createSessionDelayMs));
       }
       if (this.disconnectedHosts.has(hostId)) {
         throw new Error("HOST_CONNECTION_LOST:与主机的连接已断开");
@@ -1128,6 +1159,58 @@ export class MockWorkbenchHost {
         return found && ownerHost === hostId
           ? { kind: "session", session: found }
           : { kind: "error", code: "not_found", message: "会话不存在" };
+      }
+      case "open_side_chat": {
+        const parent = this.sessions.get(req.session_id);
+        if (
+          !parent ||
+          (this.sessionHosts.get(req.session_id) ?? "local") !== hostId
+        ) {
+          return { kind: "error", code: "not_found", message: "父会话不存在" };
+        }
+        const sideId = req.side_id ?? `side-${this.sessions.size + 1}`;
+        const existing = this.sessions.get(sideId);
+        if (existing) {
+          return { kind: "session", session: { ...existing } };
+        }
+        const side = this.seedSession(
+          {
+            id: sideId,
+            project_id: parent.project_id,
+            parent_session_id: parent.id,
+            title: "任务分支",
+            agent: parent.agent,
+            model: parent.model,
+            status: "ready",
+          },
+          hostId,
+        );
+        return { kind: "session", session: { ...side } };
+      }
+      case "side_chat_history": {
+        const list = [...this.sessions.values()].filter(
+          (s) =>
+            (this.sessionHosts.get(s.id) ?? "local") === hostId &&
+            s.parent_session_id === req.session_id,
+        );
+        return { kind: "side_chat_history", sessions: list, next: null };
+      }
+      case "side_chats": {
+        const list = [...this.sessions.values()].filter(
+          (s) =>
+            (this.sessionHosts.get(s.id) ?? "local") === hostId &&
+            s.parent_session_id === req.session_id,
+        );
+        return { kind: "sessions", sessions: list };
+      }
+      case "rename_session": {
+        const target = this.sessions.get(req.session_id);
+        if (!target) {
+          return { kind: "error", code: "not_found", message: "会话不存在" };
+        }
+        target.title = req.title;
+        target.custom_title = true;
+        return { kind: "session", session: { ...target } };
       }
       case "open_agent_session":
       case "close_agent_session":

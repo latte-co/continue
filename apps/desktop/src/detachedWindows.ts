@@ -237,6 +237,7 @@ export type DetachedParentActionKind =
       path: string;
       source: "project" | "local";
     }
+  | { type: "openBrowser"; url: string }
   | {
       type: "openSession";
       hostId: string;

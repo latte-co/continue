@@ -62,6 +62,7 @@ import {
 } from "./detachedWindows";
 import {
   DraftStore,
+  isDraftNonEmpty,
   patchScopedCanvasTask,
   readScopedCanvasTask,
   type Draft,
@@ -80,6 +81,7 @@ import { useWorkbench } from "./useWorkbench";
 import {
   CONVERSATION_MIN_WIDTH,
   focusOpenDesignCanvasFile,
+  openBrowser,
   openDesignCanvas,
   openHtmlPreview,
   openSideChatTab,
@@ -94,18 +96,6 @@ import {
   updateWorkspace,
   type WorkspaceTab,
 } from "./workspaceState";
-
-function isDraftNonEmpty(draft: Draft): boolean {
-  return Boolean(
-    draft.text.trim() ||
-    draft.skillCreator ||
-    (draft.quotes && draft.quotes.length > 0) ||
-    (draft.annotations && draft.annotations.length > 0) ||
-    draft.canvasTask ||
-    draft.canvasTasksByScope ||
-    draft.references.entries.length > 0,
-  );
-}
 
 export function DetachedTaskWindow({
   payload,
@@ -145,30 +135,26 @@ export function DetachedTaskWindow({
     adoptedRef.current = true;
     const mainKey = JSON.stringify([payload.hostId, payload.sessionId]);
     if (payload.initialDraft) {
-      drafts.adopt(mainKey, payload.initialDraft);
-      const adoptedMain = drafts.get(mainKey);
+      const res = drafts.receiveHandoff(mainKey, payload.initialDraft);
+      const adoptedMain = res.ok ? res.draft : drafts.get(mainKey);
       if (payload.pendingSend) {
         workbench.adoptPendingSend(
           payload.hostId,
           payload.sessionId,
           payload.pendingSend,
+          adoptedMain,
           () => drafts.clear(mainKey, adoptedMain),
         );
       }
-    } else if (payload.pendingSend) {
-      workbench.adoptPendingSend(
-        payload.hostId,
-        payload.sessionId,
-        payload.pendingSend,
-      );
     }
     if (payload.sideDrafts) {
       for (const [key, draft] of Object.entries(payload.sideDrafts)) {
         if (!draft) continue;
-        drafts.adopt(key, draft);
+        const res = drafts.receiveHandoff(key, draft);
+        const adoptedSide = res.ok ? res.draft : drafts.get(key);
         const sideAdm = payload.sideAdmissions?.[key];
         if (sideAdm) {
-          adoptSideAdmission(drafts, key, drafts.get(key), sideAdm);
+          adoptSideAdmission(drafts, key, adoptedSide, sideAdm);
         }
       }
     }
@@ -836,12 +822,13 @@ export function DetachedTaskWindow({
             const sid = sideChatId(dockReq.tab.id);
             if (sid) {
               const sKey = sideDraftKey(payload.hostId, payload.sessionId, sid);
-              drafts.adopt(sKey, dockReq.sideDraft);
+              const res = drafts.receiveHandoff(sKey, dockReq.sideDraft);
+              if (!res.ok) throw new Error(res.reason);
               if (dockReq.sideAdmission) {
                 adoptSideAdmission(
                   drafts,
                   sKey,
-                  drafts.get(sKey),
+                  res.draft,
                   dockReq.sideAdmission,
                 );
               }
@@ -850,7 +837,9 @@ export function DetachedTaskWindow({
           restoreDockedTab(workbench.workspaceId, dockReq.tab);
           void ackDockDetachedWindow(envelope.dockId).catch(() => undefined);
         } catch (cause) {
-          void ackDockDetachedWindow(envelope.dockId, message(cause)).catch(
+          const errMsg = message(cause);
+          setError(errMsg);
+          void ackDockDetachedWindow(envelope.dockId, errMsg).catch(
             () => undefined,
           );
         }
@@ -868,6 +857,10 @@ export function DetachedTaskWindow({
               act.title,
               act.customTitle,
             );
+            return;
+          }
+          if (act.type === "openBrowser") {
+            openBrowser(workbench.workspaceId, act.url, true);
             return;
           }
           if (act.type === "quoteToMain") {
@@ -976,7 +969,12 @@ export function DetachedTaskWindow({
       const mainDraft = drafts.get(mainKey);
       const hasMainDraft = isDraftNonEmpty(mainDraft);
       const pendingSend = hasMainDraft
-        ? workbench.exportPendingSend(payload.hostId, payload.sessionId)
+        ? workbench.exportPendingSend(
+            payload.hostId,
+            payload.sessionId,
+            drafts,
+            mainKey,
+          )
         : undefined;
       const sideDrafts: Record<string, Draft> = {};
       const sideAdmissions: Record<string, SideAdmissionSnapshot> = {};
@@ -988,7 +986,7 @@ export function DetachedTaskWindow({
         const sideDraft = drafts.get(key);
         if (isDraftNonEmpty(sideDraft)) {
           sideDrafts[key] = sideDraft;
-          const sideAdm = exportSideAdmission(drafts, key, sideDraft);
+          const sideAdm = exportSideAdmission(drafts, key);
           if (sideAdm) {
             sideAdmissions[key] = sideAdm;
           }
@@ -1038,10 +1036,10 @@ export function DetachedTaskWindow({
             );
           }
           const draft = drafts.get(key);
+          capturedSideKey = key;
+          capturedSideDraft = draft;
           if (isDraftNonEmpty(draft)) {
-            capturedSideKey = key;
-            capturedSideDraft = draft;
-            initialSideAdmission = exportSideAdmission(drafts, key, draft);
+            initialSideAdmission = exportSideAdmission(drafts, key);
           }
         }
       }
@@ -1073,7 +1071,9 @@ export function DetachedTaskWindow({
           tabKind: stampedTab.kind,
           tabTitle,
           tab: stampedTab,
-          ...(capturedSideDraft ? { initialSideDraft: capturedSideDraft } : {}),
+          ...(capturedSideDraft && isDraftNonEmpty(capturedSideDraft)
+            ? { initialSideDraft: capturedSideDraft }
+            : {}),
           ...(initialSideAdmission ? { initialSideAdmission } : {}),
         },
         bounds,

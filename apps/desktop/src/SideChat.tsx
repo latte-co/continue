@@ -183,10 +183,9 @@ export function isSideOperationInFlight(
 export function exportSideAdmission(
   drafts: DraftStore,
   key: string,
-  expectedDraft: Draft,
 ): Send | undefined {
   const entry = admissions.get(drafts)?.get(key);
-  if (!entry || !drafts.isCurrent(key, expectedDraft)) return undefined;
+  if (!entry || !drafts.isCurrent(key, entry.draft)) return undefined;
   return entry.request;
 }
 

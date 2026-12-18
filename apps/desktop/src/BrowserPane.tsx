@@ -64,11 +64,15 @@ export function BrowserPane({
   workspaceId,
   tab,
   active,
+  onOpenNewTab,
 }: {
   workspaceId: string;
   tab: BrowserTab;
   active: boolean;
+  onOpenNewTab?: (url: string) => void;
 }) {
+  const onOpenNewTabRef = useRef(onOpenNewTab);
+  onOpenNewTabRef.current = onOpenNewTab;
   const nativeId = useRef(crypto.randomUUID()).current;
   const [visited, setVisited] = useState(active);
   useEffect(() => {
@@ -341,7 +345,11 @@ export function BrowserPane({
         ({ payload }) => {
           if (!disposed && payload.id === nativeId)
             try {
-              openBrowser(workspaceId, payload.url, true);
+              if (onOpenNewTabRef.current) {
+                onOpenNewTabRef.current(payload.url);
+              } else {
+                openBrowser(workspaceId, payload.url, true);
+              }
             } catch (e) {
               setError(message(e));
             }

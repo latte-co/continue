@@ -246,6 +246,7 @@ test.describe("Continue multi-window detached Tasks and Side Tabs", () => {
     await expect(termTab1).toBeVisible();
     await termTab1.click({ button: "right" });
     await page.getByRole("menuitem", { name: "拆分为独立窗口" }).click();
+    await expect(termTab1).toHaveCount(0);
     await expect.poll(() => host.getDetachedSummaries().length).toBe(1);
     const labelA = host.getDetachedSummaries()[0]!.label;
 
@@ -733,5 +734,460 @@ test.describe("Continue multi-window detached Tasks and Side Tabs", () => {
     await expect(canvasPage.getByText(mismatchBannerText)).toHaveCount(0);
 
     await canvasPage.close();
+  });
+
+  test("does not bind stale send request_id to post-timeout edited drafts in main or SideChat, and ignores late receipts for superseded drafts", async ({
+    page,
+    context,
+  }) => {
+    const host = new MockWorkbenchHost();
+    host.seedSession({
+      id: "sess-edited-after-timeout",
+      project_id: "proj-continue",
+      title: "超时后编辑草稿再拆分",
+      native_id: "nat-timeout-parent",
+      status: "completed",
+    });
+    host.appendEvent("sess-edited-after-timeout", {
+      kind: "user",
+      request_id: "req-init-edit",
+      text: "准备测试发送超时后编辑",
+    });
+    host.appendEvent("sess-edited-after-timeout", {
+      kind: "text",
+      text: "主任务准备完毕。",
+    });
+    host.seedSession({
+      id: "side-edit-1",
+      project_id: "proj-continue",
+      parent_session_id: "sess-edited-after-timeout",
+      title: "分支超时编辑验证",
+      status: "completed",
+    });
+    host.appendEvent("side-edit-1", {
+      kind: "user",
+      request_id: "req-side-seed",
+      text: "初始化分支",
+    });
+    host.appendEvent("side-edit-1", {
+      kind: "text",
+      text: "分支已就绪。",
+    });
+
+    await host.install(page, "main");
+    await page.goto("/");
+    await page.getByText("超时后编辑草稿再拆分").first().click();
+    await expect(page.getByText("主任务准备完毕。")).toBeVisible();
+
+    // 1. Main conversation: send "主任务旧消息 A" (timeout), edit to "主任务新消息 B", then detach task.
+    const mainComposer = page.getByLabel("任务输入");
+    await mainComposer.click();
+    await mainComposer.fill("主任务旧消息 A");
+    host.failNextSendConnectionLost = true;
+    await page.keyboard.press("Enter");
+
+    await expect
+      .poll(
+        () =>
+          host.recordedRequests.filter(
+            (r) =>
+              (r.request.method === "send" ||
+                r.request.method === "send_queued") &&
+              r.request.session_id === "sess-edited-after-timeout",
+          ).length,
+      )
+      .toBe(1);
+    const mainR1 = (
+      host.recordedRequests.find(
+        (r) =>
+          (r.request.method === "send" || r.request.method === "send_queued") &&
+          r.request.session_id === "sess-edited-after-timeout",
+      )!.request as { request_id: string }
+    ).request_id;
+
+    // User edits composer from A to B BEFORE detaching!
+    await mainComposer.fill("主任务新消息 B");
+    await page.getByRole("button", { name: "拆分为独立窗口" }).click();
+    await expect.poll(() => host.getDetachedSummaries().length).toBe(1);
+    const taskLabel = host.getDetachedSummaries()[0]!.label;
+
+    // Late server event for R1 arrives before/during mount of the detached window: must NOT wipe B!
+    host.appendEvent("sess-edited-after-timeout", {
+      kind: "user",
+      request_id: mainR1,
+      text: "主任务旧消息 A",
+    });
+
+    const taskPage = await context.newPage();
+    await host.install(taskPage, taskLabel);
+    await taskPage.goto(`/?detached=${encodeURIComponent(taskLabel)}`);
+    await expect.poll(() => host.isWindowInitAcked(taskLabel)).toBe(true);
+
+    const detachedMainComposer = taskPage.getByLabel("任务输入");
+    await expect(detachedMainComposer).toHaveValue("主任务新消息 B");
+
+    // Sending B in detached task window must send "主任务新消息 B" with a fresh request_id !== mainR1.
+    await detachedMainComposer.click();
+    await taskPage.keyboard.press("Enter");
+    await expect(
+      taskPage.getByText("已收到并完成处理：主任务新消息 B"),
+    ).toBeVisible();
+
+    const mainSends = host.recordedRequests
+      .filter(
+        (r) =>
+          (r.request.method === "send" || r.request.method === "send_queued") &&
+          r.request.session_id === "sess-edited-after-timeout",
+      )
+      .map(
+        (r) =>
+          r.request as {
+            request_id: string;
+            text: string;
+          },
+      );
+    expect(mainSends).toHaveLength(2);
+    expect(mainSends[1]!.text).toBe("主任务新消息 B");
+    expect(mainSends[1]!.request_id).not.toBe(mainR1);
+
+    // 2. SideChat (Task Branch): open existing branch inside `taskPage`, send "分支旧消息 A" (admission_unknown),
+    // edit to "分支新消息 B", detach branch tab into its own window, verify B is sent with fresh request_id!
+    await taskPage.getByRole("button", { name: "展开工作区" }).click();
+    await taskPage
+      .getByRole("button", { name: "任务分支", exact: true })
+      .click();
+    await taskPage.getByRole("button", { name: /历史/ }).click();
+    await taskPage.getByText("分支超时编辑验证").first().click();
+    await expect(taskPage.getByText("分支已就绪。")).toBeVisible();
+
+    const sideComposerInTask = taskPage.getByRole("textbox", {
+      name: "任务分支输入",
+    });
+    await sideComposerInTask.click();
+    await sideComposerInTask.fill("分支旧消息 A");
+    host.delayAdmission = true;
+    await taskPage.keyboard.press("Enter");
+
+    await expect
+      .poll(
+        () =>
+          host.recordedRequests.filter(
+            (r) =>
+              r.request.method === "send" &&
+              r.request.session_id === "side-edit-1",
+          ).length,
+      )
+      .toBe(1);
+    const sideR1 = (
+      host.recordedRequests.find(
+        (r) =>
+          r.request.method === "send" && r.request.session_id === "side-edit-1",
+      )!.request as { request_id: string }
+    ).request_id;
+    host.delayAdmission = false;
+
+    // Edit SideChat draft from A to B BEFORE detaching the SideChat tab!
+    await sideComposerInTask.fill("分支新消息 B");
+    await taskPage.getByRole("button", { name: /将.*拆分为独立窗口/ }).click();
+    await expect.poll(() => host.getDetachedSummaries().length).toBe(2);
+    const sideLabel = host
+      .getDetachedSummaries()
+      .find((s) => s.kind === "tab")!.label;
+
+    // Late server event for sideR1 arrives: must NOT wipe "分支新消息 B"!
+    host.appendEvent("side-edit-1", {
+      kind: "user",
+      request_id: sideR1,
+      text: "分支旧消息 A",
+    });
+
+    const sidePage = await context.newPage();
+    await host.install(sidePage, sideLabel);
+    await sidePage.goto(`/?detached=${encodeURIComponent(sideLabel)}`);
+    await expect.poll(() => host.isWindowInitAcked(sideLabel)).toBe(true);
+
+    const detachedSideComposer = sidePage.getByLabel("任务分支输入");
+    await expect(detachedSideComposer).toHaveValue("分支新消息 B");
+
+    await detachedSideComposer.click();
+    await sidePage.keyboard.press("Enter");
+    await expect(
+      sidePage.getByText("已收到并完成处理：分支新消息 B"),
+    ).toBeVisible();
+
+    const sideSends = host.recordedRequests
+      .filter(
+        (r) =>
+          r.request.method === "send" && r.request.session_id === "side-edit-1",
+      )
+      .map((r) => r.request as { request_id: string; text: string });
+    expect(sideSends).toHaveLength(2);
+    expect(sideSends[1]!.text).toBe("分支新消息 B");
+    expect(sideSends[1]!.request_id).not.toBe(sideR1);
+
+    await sidePage.close();
+    await taskPage.close();
+  });
+
+  test("preserves docked draft when main had an empty leftover record and NACKs dock-back when main holds a conflicting draft", async ({
+    page,
+    context,
+  }) => {
+    const host = new MockWorkbenchHost();
+    host.seedSession({
+      id: "sess-empty-adopt",
+      project_id: "proj-continue",
+      title: "空草稿残留与冲突归位校验",
+      status: "completed",
+    });
+    host.appendEvent("sess-empty-adopt", {
+      kind: "user",
+      request_id: "req-ea-1",
+      text: "测试草稿归位保存确认",
+    });
+    host.appendEvent("sess-empty-adopt", {
+      kind: "text",
+      text: "会话已打开。",
+    });
+
+    await host.install(page, "main");
+    await page.goto("/");
+    await page.getByText("空草稿残留与冲突归位校验").first().click();
+    await expect(page.getByText("会话已打开。")).toBeVisible();
+
+    // Reviewer repro: type and delete all text in "main" (leaving an empty Draft record), then detach.
+    const mainComposer = page.getByLabel("任务输入");
+    await mainComposer.click();
+    await mainComposer.fill("临时输入随后删空");
+    await mainComposer.fill("");
+    await expect(mainComposer).toHaveValue("");
+
+    await page.getByRole("button", { name: "拆分为独立窗口" }).click();
+    await expect.poll(() => host.getDetachedSummaries().length).toBe(1);
+    const taskLabel1 = host.getDetachedSummaries()[0]!.label;
+
+    const taskPage1 = await context.newPage();
+    await host.install(taskPage1, taskLabel1);
+    await taskPage1.goto(`/?detached=${encodeURIComponent(taskLabel1)}`);
+    await expect.poll(() => host.isWindowInitAcked(taskLabel1)).toBe(true);
+
+    const detachedComposer1 = taskPage1.getByLabel("任务输入");
+    await detachedComposer1.click();
+    await detachedComposer1.fill("独立窗口新写的未发送草稿");
+    await taskPage1.getByRole("button", { name: "移回主窗口" }).click();
+    await expect.poll(() => host.getDetachedSummaries().length).toBe(0);
+    await taskPage1.close();
+
+    // Main window MUST actually save and display the docked draft!
+    await expect(mainComposer).toHaveValue("独立窗口新写的未发送草稿");
+
+    // Now test conflict NACK: clear main, detach into taskPage2, then create a non-empty draft in BOTH windows.
+    await mainComposer.fill("");
+    await page.getByRole("button", { name: "拆分为独立窗口" }).click();
+    await expect.poll(() => host.getDetachedSummaries().length).toBe(1);
+    const taskLabel2 = host.getDetachedSummaries()[0]!.label;
+
+    const taskPage2 = await context.newPage();
+    await host.install(taskPage2, taskLabel2);
+    await taskPage2.goto(`/?detached=${encodeURIComponent(taskLabel2)}`);
+    await expect.poll(() => host.isWindowInitAcked(taskLabel2)).toBe(true);
+
+    // Stage a non-empty quote into main's copy of `sess-empty-adopt` while taskPage2 types a conflicting draft.
+    await host.emitToWindow("main", "continue:detached-parent-action", {
+      workspaceId: "sess-empty-adopt",
+      hostId: "local",
+      projectId: "proj-continue",
+      sessionId: "sess-empty-adopt",
+      action: { type: "quoteToMain", quote: "主窗口保留的引用内容" },
+    });
+
+    const detachedComposer2 = taskPage2.getByLabel("任务输入");
+    await detachedComposer2.fill("独立窗口冲突草稿不丢失");
+    await taskPage2.getByRole("button", { name: "移回主窗口" }).click();
+
+    // Main must NACK the conflicting dock so taskPage2 is NOT destroyed and keeps its draft!
+    await expect(
+      taskPage2.getByRole("button", { name: /状态提示/ }),
+    ).toBeVisible();
+    expect(host.getDetachedSummaries()).toHaveLength(1);
+    expect(host.closedDetachedLabels.includes(taskLabel2)).toBe(false);
+    await expect(detachedComposer2).toHaveValue("独立窗口冲突草稿不丢失");
+
+    await taskPage2.close();
+  });
+
+  test("rebinds detached terminal even if user switches tasks during slow create_session, and rejects docking into an abandoned draft workspace", async ({
+    page,
+    context,
+  }) => {
+    const host = new MockWorkbenchHost();
+    await host.install(page, "main");
+    await page.goto("/");
+
+    // 1. On blank New Task (`draft:d1`), detach Terminal 1 into `termPage1`.
+    await page.getByRole("button", { name: "展开工作区" }).click();
+    await page.getByRole("button", { name: "终端", exact: true }).click();
+    await expect.poll(() => host.terminals.size).toBe(1);
+    const termTab1 = page.getByRole("tab", { name: /终端 1/ });
+    await termTab1.click({ button: "right" });
+    await page.getByRole("menuitem", { name: "拆分为独立窗口" }).click();
+    await expect(termTab1).toHaveCount(0);
+    await expect.poll(() => host.getDetachedSummaries().length).toBe(1);
+    const termLabel1 = host.getDetachedSummaries()[0]!.label;
+
+    const termPage1 = await context.newPage();
+    await host.install(termPage1, termLabel1);
+    await termPage1.goto(`/?detached=${encodeURIComponent(termLabel1)}`);
+    await expect(termPage1.getByLabel("交互式终端")).toBeVisible();
+    await expect.poll(() => host.isWindowInitAcked(termLabel1)).toBe(true);
+
+    // Slow down `create_session`, submit first message, and immediately click "新任务" BEFORE `create_session` returns!
+    host.createSessionDelayMs = 280;
+    const mainComposer = page.getByLabel("任务输入");
+    await mainComposer.click();
+    await mainComposer.fill("慢速创建会话期间立刻切走视图");
+    await page.keyboard.press("Enter");
+
+    await page
+      .getByRole("button", { name: /新任务/ })
+      .first()
+      .click();
+
+    // Even though `navigationRevision` advanced before `create_session` resolved, `termLabel1` MUST rebind to `sess-1`!
+    await expect
+      .poll(() => host.getDetachedSummaries()[0]?.sessionId ?? null)
+      .toBe("sess-1");
+    host.createSessionDelayMs = 0;
+
+    // Docking `termPage1` back restores `终端 1` into `sess-1` and opens `sess-1` in "main"!
+    await termPage1.getByRole("button", { name: "移回主窗口" }).click();
+    await expect.poll(() => host.getDetachedSummaries().length).toBe(0);
+    await termPage1.close();
+
+    await expect(page.getByRole("tab", { name: /终端 1/ })).toBeVisible();
+    await expect(
+      page.getByText("已收到并完成处理：慢速创建会话期间立刻切走视图"),
+    ).toBeVisible();
+
+    // 2. Truly abandoned `draft:*` workspace: start a New Task (`draft:d2`, never sent), detach Terminal 2,
+    // click "新任务" again (rotating to `draft:d3`), then try to dock Terminal 2 -> must reject instead of orphaning PTY!
+    await page
+      .getByRole("button", { name: /新任务/ })
+      .first()
+      .click();
+    await page.getByRole("button", { name: "展开工作区" }).click();
+    await page.getByRole("button", { name: "终端", exact: true }).click();
+    await expect.poll(() => host.terminals.size).toBe(2);
+    const termTab2 = page.getByRole("tab", { name: /终端 2/ });
+    await termTab2.click({ button: "right" });
+    await page.getByRole("menuitem", { name: "拆分为独立窗口" }).click();
+    await expect.poll(() => host.getDetachedSummaries().length).toBe(1);
+    const termLabel2 = host.getDetachedSummaries()[0]!.label;
+
+    const termPage2 = await context.newPage();
+    await host.install(termPage2, termLabel2);
+    await termPage2.goto(`/?detached=${encodeURIComponent(termLabel2)}`);
+    await expect(termPage2.getByLabel("交互式终端")).toBeVisible();
+    await expect.poll(() => host.isWindowInitAcked(termLabel2)).toBe(true);
+
+    // Abandon `draft:d2` by opening the persisted `sess-1` task in "main".
+    await page.getByText("新对话").first().click();
+
+    await termPage2.getByRole("button", { name: "移回主窗口" }).click();
+    await expect(
+      termPage2.getByRole("button", { name: /状态提示/ }),
+    ).toBeVisible();
+    expect(host.getDetachedSummaries()).toHaveLength(1);
+    expect(host.closedDetachedLabels.includes(termLabel2)).toBe(false);
+    expect(host.terminals.size).toBe(2);
+
+    await termPage2.close();
+  });
+
+  test("keeps detached SideChat window strictly single-tabbed when clicking internal Markdown web links", async ({
+    page,
+    context,
+  }) => {
+    const host = new MockWorkbenchHost();
+    host.seedSession({
+      id: "sess-link-parent",
+      project_id: "proj-continue",
+      title: "分支网页链接单标签隔离",
+      native_id: "nat-link-parent",
+      status: "completed",
+    });
+    host.appendEvent("sess-link-parent", {
+      kind: "user",
+      request_id: "req-lp-1",
+      text: "开启任务分支查看链接",
+    });
+    host.appendEvent("sess-link-parent", {
+      kind: "text",
+      text: "主对话已就绪。",
+    });
+    host.seedSession({
+      id: "side-link-1",
+      project_id: "proj-continue",
+      parent_session_id: "sess-link-parent",
+      title: "网页引用分支",
+      status: "running",
+      agent_session_busy: true,
+    });
+    host.appendEvent("side-link-1", {
+      kind: "user",
+      request_id: "req-sl-1",
+      text: "发我在线文档地址",
+    });
+    host.appendEvent("side-link-1", {
+      kind: "text",
+      text: "请点击 [在线规范文档](https://example.com/spec) 查看完整说明。",
+    });
+
+    await host.install(page, "main");
+    await page.goto("/");
+    await page.getByText("分支网页链接单标签隔离").first().click();
+    await expect(page.getByText("主对话已就绪。")).toBeVisible();
+
+    await page.getByRole("button", { name: "展开工作区" }).click();
+    await page.getByRole("button", { name: "任务分支", exact: true }).click();
+    await page.getByRole("button", { name: /历史/ }).click();
+    await page.getByText("网页引用分支").first().click();
+    await expect(
+      page.getByRole("link", { name: "在线规范文档" }),
+    ).toBeVisible();
+
+    await page.getByRole("button", { name: /将.*拆分为独立窗口/ }).click();
+    await expect.poll(() => host.getDetachedSummaries().length).toBe(1);
+    const sideLabel = host.getDetachedSummaries()[0]!.label;
+
+    const sidePage = await context.newPage();
+    await host.install(sidePage, sideLabel);
+    await sidePage.goto(`/?detached=${encodeURIComponent(sideLabel)}`);
+    await expect.poll(() => host.isWindowInitAcked(sideLabel)).toBe(true);
+
+    const sideComposer = sidePage.getByLabel("任务分支输入");
+    await sideComposer.fill("分支中尚未发送的重要草稿");
+
+    // Click the Markdown link (default link target is "internal" embedded browser):
+    // must open in "main"'s workspace while keeping `sidePage` pinned to its SideChat!
+    await sidePage.getByRole("link", { name: "在线规范文档" }).click();
+
+    await expect(
+      page.getByRole("tab", { name: /example\.com|浏览器/ }),
+    ).toBeVisible();
+    await expect(
+      sidePage.getByRole("link", { name: "在线规范文档" }),
+    ).toBeVisible();
+    await expect(sideComposer).toHaveValue("分支中尚未发送的重要草稿");
+    expect(host.getDetachedSummaries()[0]?.tabKind).toBe("sideChat");
+    expect(
+      host.recordedRequests.some(
+        (r) =>
+          r.request.method === "close_agent_session" &&
+          r.request.session_id === "side-link-1",
+      ),
+    ).toBe(false);
+
+    await sidePage.close();
   });
 });
