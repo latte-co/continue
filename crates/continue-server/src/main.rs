@@ -3488,7 +3488,15 @@ async fn dispatch_admitted(
                     }
                     closed_terminal_ids.push(terminal_id);
                 }
+                let old_path_fingerprint = db(&s.database, |d| {
+                    Ok(context_store::canonical_path_fingerprint(
+                        &d.project(&project_id)?.path,
+                    ))
+                })?;
                 let project = db(&s.database, |d| d.commit_project_update(&prepared))?;
+                let _ = s
+                    .context_store
+                    .quarantine_project_on_path_change(&project.id, &old_path_fingerprint);
                 Response::ProjectUpdated {
                     project,
                     closed_session_ids,
@@ -4285,22 +4293,6 @@ async fn dispatch_admitted(
                     .map_err(|error| {
                         runtime::reject_send(&admission, &request_id, error.to_string())
                     })?,
-            }
-            {
-                let redactor = peer_sessions::host_redactor_with_extra(
-                    &s.providers,
-                    launch_config.secret_values(),
-                );
-                context_docs::observe_live_event_for_tcb(
-                    &s.context_store,
-                    &redactor,
-                    &session.id,
-                    &session.project_id,
-                    &continue_protocol::EventKind::User {
-                        text: text.clone(),
-                        request_id: request_id.clone(),
-                    },
-                );
             }
             runtime::submit_reserved(
                 s.database.clone(),
@@ -5756,6 +5748,7 @@ async fn dispatch_admitted(
             session_id,
             section,
             offset,
+            full_body,
             peer_caller,
         } => {
             let detail = s
@@ -5765,6 +5758,7 @@ async fn dispatch_admitted(
                     session_id.as_deref(),
                     section.as_deref(),
                     offset,
+                    full_body.unwrap_or(false),
                     peer_caller.as_ref(),
                 )
                 .await?;
@@ -5796,9 +5790,10 @@ async fn dispatch_admitted(
             scope,
             project_id,
             note_id,
+            existing_uri,
             title,
             body,
-        } => s.handle_context_upsert_note(scope, project_id, note_id, title, body)?,
+        } => s.handle_context_upsert_note(scope, project_id, note_id, existing_uri, title, body)?,
         Request::ContextDeleteItem { uri, project_id } => {
             s.handle_context_delete_item(uri, project_id)?
         }

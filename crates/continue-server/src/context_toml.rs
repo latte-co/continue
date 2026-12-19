@@ -6,7 +6,7 @@
 use anyhow::{Result, bail};
 use continue_protocol::ContextTrustTier;
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     path::{Component, Path},
 };
 
@@ -893,6 +893,7 @@ pub fn match_url_and_expand(
 pub fn is_safe_capture_value(val: &str) -> bool {
     !val.is_empty()
         && val.len() <= 256
+        && !val.starts_with('-')
         && !val.contains("..")
         && val
             .bytes()
@@ -915,16 +916,548 @@ pub fn substitute_template(template: &str, vars: &BTreeMap<String, String>) -> O
     Some(out)
 }
 
+/// Validate a connector `[[match_urls]]` pattern at manifest load time so invalid or unsupported
+/// regular-expression constructs fail explicitly instead of silently ignoring constraints.
+pub fn validate_url_pattern(pattern: &str) -> Result<(), String> {
+    if pattern.trim().is_empty() {
+        return Err("empty `match_urls.pattern`".to_owned());
+    }
+    compile_url_pattern(pattern)
+        .map(|_| ())
+        .ok_or_else(|| format!("unsupported or invalid `match_urls.pattern`: {pattern}"))
+}
+
+/// Recover `{var}` template captures from an already-materialized `ctx://global/<id>/...` URI
+/// against a connector's `[[match_urls]]` `target_uri` template (for example recovering
+/// `job_id = "j_88214"` from `ctx://global/merlin/job/j_88214` against `ctx://global/merlin/job/{job_id}`),
+/// enforcing both `[A-Za-z0-9._:-]+` safety and any declared `(?P<var>...)` regex constraint.
+pub fn extract_template_captures(
+    pattern: Option<&str>,
+    target_uri_template: &str,
+    actual_uri: &str,
+) -> Option<BTreeMap<String, String>> {
+    let tmpl = target_uri_template.trim();
+    let actual = actual_uri.trim();
+    if !tmpl.starts_with("ctx://") || !actual.starts_with("ctx://") {
+        return None;
+    }
+    let mut parts: Vec<TemplatePart<'_>> = Vec::new();
+    let mut rest = tmpl;
+    while let Some(open) = rest.find('{') {
+        if open > 0 {
+            parts.push(TemplatePart::Literal(&rest[..open]));
+        }
+        let after = &rest[open + 1..];
+        let close = after.find('}')?;
+        let name = after[..close].trim();
+        if name.is_empty() || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+            return None;
+        }
+        parts.push(TemplatePart::Var(name));
+        rest = &after[close + 1..];
+    }
+    if !rest.is_empty() {
+        parts.push(TemplatePart::Literal(rest));
+    }
+
+    let mut captures = BTreeMap::new();
+    if !match_template_parts(&parts, actual, &mut captures) {
+        return None;
+    }
+    if let Some(pat) = pattern {
+        let tokens = compile_url_pattern(pat)?;
+        for tok in &tokens {
+            if let UrlToken::Capture {
+                name,
+                constraint: Some(expr),
+            } = tok
+                && let Some(val) = captures.get(name)
+                && !expr.matches_exact(val)
+            {
+                return None;
+            }
+        }
+    }
+    Some(captures)
+}
+
+enum TemplatePart<'a> {
+    Literal(&'a str),
+    Var(&'a str),
+}
+
+fn match_template_parts(
+    parts: &[TemplatePart<'_>],
+    text: &str,
+    captures: &mut BTreeMap<String, String>,
+) -> bool {
+    let Some((first, rest)) = parts.split_first() else {
+        return text.is_empty();
+    };
+    match first {
+        TemplatePart::Literal(lit) => text
+            .strip_prefix(lit)
+            .is_some_and(|rem| match_template_parts(rest, rem, captures)),
+        TemplatePart::Var(name) => {
+            let max_end = text.find(['/', '?', '#']).unwrap_or(text.len());
+            if max_end == 0 {
+                return false;
+            }
+            for split in (1..=max_end).rev() {
+                if !text.is_char_boundary(split) {
+                    continue;
+                }
+                let candidate = &text[..split];
+                if !is_safe_capture_value(candidate) {
+                    continue;
+                }
+                if let Some(existing) = captures.get(*name)
+                    && existing != candidate
+                {
+                    continue;
+                }
+                let prev = captures.insert((*name).to_owned(), candidate.to_owned());
+                if match_template_parts(rest, &text[split..], captures) {
+                    return true;
+                }
+                match prev {
+                    Some(old) => {
+                        captures.insert((*name).to_owned(), old);
+                    }
+                    None => {
+                        captures.remove(*name);
+                    }
+                }
+            }
+            false
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 enum UrlToken {
     Literal(char),
-    AnyUntilSlash,   // `[^/]+` or `*`
-    AnyChars,        // `.*` or `.+`
-    Capture(String), // `{name}` or `(?P<name>...)`
+    OptionalLiteral(char),
+    AnyUntilSlash {
+        min_one: bool,
+    },
+    AnyChars {
+        min_one: bool,
+    },
+    RegexPiece(RegexPiece),
+    Capture {
+        name: String,
+        constraint: Option<RegexExpr>,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ShorthandClass {
+    Digit,
+    NonDigit,
+    Word,
+    NonWord,
+    Space,
+    NonSpace,
+}
+
+impl ShorthandClass {
+    fn matches(self, ch: char) -> bool {
+        match self {
+            Self::Digit => ch.is_ascii_digit(),
+            Self::NonDigit => !ch.is_ascii_digit(),
+            Self::Word => ch.is_ascii_alphanumeric() || ch == '_',
+            Self::NonWord => !(ch.is_ascii_alphanumeric() || ch == '_'),
+            Self::Space => ch.is_ascii_whitespace(),
+            Self::NonSpace => !ch.is_ascii_whitespace(),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+enum RegexAtom {
+    Literal(char),
+    AnyNonNewline,
+    Shorthand(ShorthandClass),
+    CharClass {
+        negated: bool,
+        ranges: Vec<(char, char)>,
+        shorthands: Vec<ShorthandClass>,
+    },
+    Group(Box<RegexExpr>),
+}
+
+impl RegexAtom {
+    fn matches_char(&self, ch: char) -> bool {
+        match self {
+            Self::Literal(expected) => ch == *expected,
+            Self::AnyNonNewline => ch != '\n' && ch != '\r',
+            Self::Shorthand(sc) => sc.matches(ch),
+            Self::CharClass {
+                negated,
+                ranges,
+                shorthands,
+            } => {
+                let hit = ranges.iter().any(|(lo, hi)| (*lo..=*hi).contains(&ch))
+                    || shorthands.iter().any(|sc| sc.matches(ch));
+                if *negated { !hit } else { hit }
+            }
+            Self::Group(_) => false,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct RegexPiece {
+    atom: RegexAtom,
+    min: usize,
+    max: Option<usize>,
+}
+
+#[derive(Debug, Clone)]
+struct RegexExpr {
+    branches: Vec<Vec<RegexPiece>>,
+}
+
+impl RegexExpr {
+    fn matches_exact(&self, input: &str) -> bool {
+        let mut budget = 4096usize;
+        self.match_prefixes(input, &mut budget)
+            .contains(&input.len())
+    }
+
+    fn match_prefixes(&self, input: &str, budget: &mut usize) -> BTreeSet<usize> {
+        let mut results = BTreeSet::new();
+        for branch in &self.branches {
+            let mut positions = BTreeSet::new();
+            positions.insert(0usize);
+            for piece in branch {
+                positions = match_piece_from_positions(piece, input, &positions, budget);
+                if positions.is_empty() || *budget == 0 {
+                    break;
+                }
+            }
+            results.extend(positions);
+        }
+        results
+    }
+}
+
+fn match_piece_from_positions(
+    piece: &RegexPiece,
+    input: &str,
+    starts: &BTreeSet<usize>,
+    budget: &mut usize,
+) -> BTreeSet<usize> {
+    let mut out = BTreeSet::new();
+    let max_reps = piece.max.unwrap_or(256).min(256);
+    for &start in starts {
+        let mut current = BTreeSet::new();
+        current.insert(start);
+        if piece.min == 0 {
+            out.insert(start);
+        }
+        for rep in 1..=max_reps {
+            if *budget == 0 || current.is_empty() {
+                break;
+            }
+            let mut next = BTreeSet::new();
+            for &pos in &current {
+                *budget = budget.saturating_sub(1);
+                if *budget == 0 {
+                    break;
+                }
+                if pos >= input.len() {
+                    continue;
+                }
+                match &piece.atom {
+                    RegexAtom::Group(sub) => {
+                        for rel_end in sub.match_prefixes(&input[pos..], budget) {
+                            // Prevent infinite empty-group repetition loops on `*` / `+`.
+                            if rel_end > 0 || rep <= piece.min {
+                                next.insert(pos + rel_end);
+                            }
+                        }
+                    }
+                    other => {
+                        if let Some(ch) = input[pos..].chars().next()
+                            && other.matches_char(ch)
+                        {
+                            next.insert(pos + ch.len_utf8());
+                        }
+                    }
+                }
+            }
+            if rep >= piece.min {
+                out.extend(&next);
+            }
+            current = next;
+        }
+    }
+    out
+}
+
+fn parse_shorthand_escape(ch: char) -> Result<Option<ShorthandClass>, ()> {
+    match ch {
+        'd' => Ok(Some(ShorthandClass::Digit)),
+        'D' => Ok(Some(ShorthandClass::NonDigit)),
+        'w' => Ok(Some(ShorthandClass::Word)),
+        'W' => Ok(Some(ShorthandClass::NonWord)),
+        's' => Ok(Some(ShorthandClass::Space)),
+        'S' => Ok(Some(ShorthandClass::NonSpace)),
+        // Reject unsupported ASCII alphabetic/backref regex escapes (`\b`, `\A`, `\p`, `\1`, etc.).
+        c if c.is_ascii_alphanumeric() && !matches!(c, 'n' | 'r' | 't') => Err(()),
+        _ => Ok(None),
+    }
+}
+
+fn unescape_literal_char(ch: char) -> char {
+    match ch {
+        'n' => '\n',
+        'r' => '\r',
+        't' => '\t',
+        other => other,
+    }
+}
+
+fn parse_char_class(src: &str) -> Option<(RegexAtom, usize)> {
+    let after_open = src.strip_prefix('[')?;
+    let (negated, mut cursor) = if after_open.starts_with('^') {
+        (true, 2usize)
+    } else {
+        (false, 1usize)
+    };
+    let mut ranges: Vec<(char, char)> = Vec::new();
+    let mut shorthands: Vec<ShorthandClass> = Vec::new();
+    let mut first = true;
+    let mut prev_single: Option<char> = None;
+    let mut pending_range = false;
+
+    while cursor < src.len() {
+        let ch = src[cursor..].chars().next()?;
+        cursor += ch.len_utf8();
+        if ch == ']' && !first {
+            if pending_range {
+                ranges.push(('-', '-'));
+            }
+            if let Some(last) = prev_single {
+                ranges.push((last, last));
+            }
+            if ranges.is_empty() && shorthands.is_empty() {
+                return None;
+            }
+            return Some((
+                RegexAtom::CharClass {
+                    negated,
+                    ranges,
+                    shorthands,
+                },
+                cursor,
+            ));
+        }
+        first = false;
+
+        if ch == '-' && prev_single.is_some() && !pending_range && !src[cursor..].starts_with(']') {
+            pending_range = true;
+            continue;
+        }
+
+        let parsed_char = if ch == '\\' {
+            let esc = src.get(cursor..)?.chars().next()?;
+            cursor += esc.len_utf8();
+            match parse_shorthand_escape(esc).ok()? {
+                Some(sc) => {
+                    if pending_range {
+                        return None;
+                    }
+                    if let Some(prev) = prev_single.take() {
+                        ranges.push((prev, prev));
+                    }
+                    shorthands.push(sc);
+                    continue;
+                }
+                None => unescape_literal_char(esc),
+            }
+        } else {
+            ch
+        };
+
+        if pending_range {
+            let lo = prev_single.take()?;
+            if lo > parsed_char {
+                return None;
+            }
+            ranges.push((lo, parsed_char));
+            pending_range = false;
+        } else {
+            if let Some(prev) = prev_single.replace(parsed_char) {
+                ranges.push((prev, prev));
+            }
+        }
+    }
+    None
+}
+
+fn parse_quantifier(src: &str) -> Result<(usize, Option<usize>, usize), ()> {
+    let Some(first) = src.chars().next() else {
+        return Ok((1, Some(1), 0));
+    };
+    let (min, max, consumed) = match first {
+        '?' => (0, Some(1), 1),
+        '+' => (1, None, 1),
+        '*' => (0, None, 1),
+        '{' => {
+            let close = src.find('}').ok_or(())?;
+            let spec = &src[1..close];
+            if spec.is_empty() {
+                return Err(());
+            }
+            if let Some((lo_s, hi_s)) = spec.split_once(',') {
+                let lo: usize = lo_s.parse().map_err(|_| ())?;
+                if lo > 256 {
+                    return Err(());
+                }
+                let hi = if hi_s.is_empty() {
+                    None
+                } else {
+                    let h: usize = hi_s.parse().map_err(|_| ())?;
+                    if h < lo || h > 256 {
+                        return Err(());
+                    }
+                    Some(h)
+                };
+                (lo, hi, close + 1)
+            } else {
+                let exact: usize = spec.parse().map_err(|_| ())?;
+                if exact == 0 || exact > 256 {
+                    return Err(());
+                }
+                (exact, Some(exact), close + 1)
+            }
+        }
+        _ => return Ok((1, Some(1), 0)),
+    };
+    // Reject unsupported lazy/possessive quantifier modifiers (`+?`, `*?`, `++`, `*+`, `??`).
+    if matches!(src[consumed..].chars().next(), Some('?' | '+' | '*')) {
+        return Err(());
+    }
+    Ok((min, max, consumed))
+}
+
+fn find_matching_paren(src: &str, open_idx: usize) -> Option<usize> {
+    let mut depth = 0usize;
+    let mut in_class = false;
+    let mut class_first = false;
+    let mut cursor = open_idx;
+    while cursor < src.len() {
+        let ch = src[cursor..].chars().next()?;
+        cursor += ch.len_utf8();
+        if ch == '\\' {
+            let esc = src.get(cursor..)?.chars().next()?;
+            cursor += esc.len_utf8();
+            if in_class {
+                class_first = false;
+            }
+            continue;
+        }
+        if in_class {
+            if ch == ']' && !class_first {
+                in_class = false;
+            } else {
+                class_first = false;
+            }
+            continue;
+        }
+        match ch {
+            '[' => {
+                in_class = true;
+                class_first = true;
+                if src[cursor..].starts_with('^') {
+                    cursor += 1;
+                }
+            }
+            '(' => depth += 1,
+            ')' => {
+                depth = depth.checked_sub(1)?;
+                if depth == 0 {
+                    return Some(cursor);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+fn compile_regex_expr(src: &str) -> Option<RegexExpr> {
+    if src.is_empty() {
+        return None;
+    }
+    let mut branches: Vec<Vec<RegexPiece>> = Vec::new();
+    let mut current: Vec<RegexPiece> = Vec::new();
+    let mut idx = 0usize;
+
+    while idx < src.len() {
+        let rest = &src[idx..];
+        let first = rest.chars().next()?;
+        if first == '|' {
+            if current.is_empty() {
+                return None;
+            }
+            branches.push(std::mem::take(&mut current));
+            idx += 1;
+            if idx == src.len() {
+                return None;
+            }
+            continue;
+        }
+        if matches!(first, '^' | '$' | ')' | ']' | '+' | '*' | '?' | '{' | '}') {
+            return None;
+        }
+        let (atom, atom_len) = if first == '[' {
+            parse_char_class(rest)?
+        } else if first == '(' {
+            let end_rel = find_matching_paren(rest, 0)?;
+            let inner = if let Some(after_nc) = rest[..end_rel - 1].strip_prefix("(?:") {
+                after_nc
+            } else if rest.starts_with("(?") {
+                // Reject lookarounds `(?=...)`, `(?!...)`, `(?<=...)`, flags `(?i)`, or nested named captures.
+                return None;
+            } else {
+                &rest[1..end_rel - 1]
+            };
+            let sub = compile_regex_expr(inner)?;
+            (RegexAtom::Group(Box::new(sub)), end_rel)
+        } else if first == '.' {
+            (RegexAtom::AnyNonNewline, 1)
+        } else if first == '\\' {
+            let esc = rest.get(1..)?.chars().next()?;
+            let atom = match parse_shorthand_escape(esc).ok()? {
+                Some(sc) => RegexAtom::Shorthand(sc),
+                None => RegexAtom::Literal(unescape_literal_char(esc)),
+            };
+            (atom, 1 + esc.len_utf8())
+        } else {
+            (RegexAtom::Literal(first), first.len_utf8())
+        };
+
+        let (min, max, q_len) = parse_quantifier(&rest[atom_len..]).ok()?;
+        current.push(RegexPiece { atom, min, max });
+        idx += atom_len + q_len;
+    }
+
+    if current.is_empty() {
+        return None;
+    }
+    branches.push(current);
+    Some(RegexExpr { branches })
 }
 
 fn compile_url_pattern(pattern: &str) -> Option<Vec<UrlToken>> {
     let mut p = pattern.trim();
+    if p.is_empty() {
+        return None;
+    }
     if let Some(stripped) = p.strip_prefix('^') {
         p = stripped;
     }
@@ -939,27 +1472,17 @@ fn compile_url_pattern(pattern: &str) -> Option<Vec<UrlToken>> {
             let name_offset = if rest.starts_with("(?P<") { 4 } else { 3 };
             let name_end = rest[name_offset..].find('>')? + name_offset;
             let name = rest[name_offset..name_end].to_owned();
-            let mut depth = 1usize;
-            let mut cursor = name_end + 1;
-            while cursor < rest.len() && depth > 0 {
-                let ch = rest[cursor..].chars().next()?;
-                cursor += ch.len_utf8();
-                if ch == '\\' && cursor < rest.len() {
-                    let esc = rest[cursor..].chars().next()?;
-                    cursor += esc.len_utf8();
-                    continue;
-                }
-                if ch == '(' {
-                    depth += 1;
-                } else if ch == ')' {
-                    depth -= 1;
-                }
-            }
-            if depth != 0 {
+            if name.is_empty() || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
                 return None;
             }
-            tokens.push(UrlToken::Capture(name));
-            idx += cursor;
+            let group_end = find_matching_paren(rest, 0)?;
+            let inner = &rest[name_end + 1..group_end - 1];
+            let constraint = compile_regex_expr(inner)?;
+            tokens.push(UrlToken::Capture {
+                name,
+                constraint: Some(constraint),
+            });
+            idx += group_end;
             continue;
         }
         if rest.starts_with('{')
@@ -967,35 +1490,99 @@ fn compile_url_pattern(pattern: &str) -> Option<Vec<UrlToken>> {
         {
             let name = rest[1..close].trim();
             if !name.is_empty() && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
-                tokens.push(UrlToken::Capture(name.to_owned()));
+                tokens.push(UrlToken::Capture {
+                    name: name.to_owned(),
+                    constraint: None,
+                });
                 idx += close + 1;
                 continue;
             }
+            return None;
         }
-        if rest.starts_with("[^/]+") || rest.starts_with("[^/]*") {
-            tokens.push(UrlToken::AnyUntilSlash);
+        if rest.starts_with("[^/]+") && !rest[5..].starts_with(['?', '+', '*']) {
+            tokens.push(UrlToken::AnyUntilSlash { min_one: true });
             idx += 5;
             continue;
         }
-        if rest.starts_with(".*") || rest.starts_with(".+") {
-            tokens.push(UrlToken::AnyChars);
+        if rest.starts_with("[^/]*") && !rest[5..].starts_with(['?', '+', '*']) {
+            tokens.push(UrlToken::AnyUntilSlash { min_one: false });
+            idx += 5;
+            continue;
+        }
+        if rest.starts_with(".*") && !rest[2..].starts_with(['?', '+', '*']) {
+            tokens.push(UrlToken::AnyChars { min_one: false });
             idx += 2;
             continue;
         }
-        if rest.starts_with('*') {
-            tokens.push(UrlToken::AnyUntilSlash);
+        if rest.starts_with(".+") && !rest[2..].starts_with(['?', '+', '*']) {
+            tokens.push(UrlToken::AnyChars { min_one: true });
+            idx += 2;
+            continue;
+        }
+        if let Some(after_star) = rest.strip_prefix('*') {
+            if after_star.starts_with(['?', '+', '*']) {
+                return None;
+            }
+            tokens.push(UrlToken::AnyUntilSlash { min_one: false });
             idx += 1;
             continue;
         }
+        if rest.starts_with('[') {
+            let (atom, atom_len) = parse_char_class(rest)?;
+            let (min, max, q_len) = parse_quantifier(&rest[atom_len..]).ok()?;
+            tokens.push(UrlToken::RegexPiece(RegexPiece { atom, min, max }));
+            idx += atom_len + q_len;
+            continue;
+        }
+        if rest.starts_with('(') {
+            let end_rel = find_matching_paren(rest, 0)?;
+            let after_nc = rest[..end_rel - 1].strip_prefix("(?:")?;
+            let sub = compile_regex_expr(after_nc)?;
+            let (min, max, q_len) = parse_quantifier(&rest[end_rel..]).ok()?;
+            tokens.push(UrlToken::RegexPiece(RegexPiece {
+                atom: RegexAtom::Group(Box::new(sub)),
+                min,
+                max,
+            }));
+            idx += end_rel + q_len;
+            continue;
+        }
+        if rest.starts_with([')', ']', '|', '+', '?', '^', '$']) {
+            return None;
+        }
         if let Some(after_slash) = rest.strip_prefix('\\') {
             let ch = after_slash.chars().next()?;
-            tokens.push(UrlToken::Literal(ch));
-            idx += 1 + ch.len_utf8();
+            let esc_len = 1 + ch.len_utf8();
+            if let Some(sc) = parse_shorthand_escape(ch).ok()? {
+                let (min, max, q_len) = parse_quantifier(&rest[esc_len..]).ok()?;
+                tokens.push(UrlToken::RegexPiece(RegexPiece {
+                    atom: RegexAtom::Shorthand(sc),
+                    min,
+                    max,
+                }));
+                idx += esc_len + q_len;
+                continue;
+            }
+            let lit = unescape_literal_char(ch);
+            if rest[esc_len..].starts_with('?') && !rest[esc_len + 1..].starts_with(['?', '+', '*'])
+            {
+                tokens.push(UrlToken::OptionalLiteral(lit));
+                idx += esc_len + 1;
+            } else {
+                tokens.push(UrlToken::Literal(lit));
+                idx += esc_len;
+            }
             continue;
         }
         let ch = rest.chars().next()?;
-        tokens.push(UrlToken::Literal(ch));
-        idx += ch.len_utf8();
+        let ch_len = ch.len_utf8();
+        if rest[ch_len..].starts_with('?') && !rest[ch_len + 1..].starts_with(['?', '+', '*']) {
+            tokens.push(UrlToken::OptionalLiteral(ch));
+            idx += ch_len + 1;
+        } else {
+            tokens.push(UrlToken::Literal(ch));
+            idx += ch_len;
+        }
     }
     Some(tokens)
 }
@@ -1027,9 +1614,22 @@ fn match_tokens_inner(
             }
             match_tokens_inner(rest_tokens, &text[actual.len_utf8()..], captures)
         }
-        UrlToken::AnyUntilSlash => {
+        UrlToken::OptionalLiteral(expected) => {
+            if let Some(actual) = text.chars().next()
+                && actual == *expected
+                && match_tokens_inner(rest_tokens, &text[actual.len_utf8()..], captures)
+            {
+                return true;
+            }
+            match_tokens_inner(rest_tokens, text, captures)
+        }
+        UrlToken::AnyUntilSlash { min_one } => {
             let max_end = text.find(['/', '?', '#']).unwrap_or(text.len());
-            for split in (1..=max_end).rev() {
+            let min_start = usize::from(*min_one);
+            if max_end < min_start {
+                return false;
+            }
+            for split in (min_start..=max_end).rev() {
                 if text.is_char_boundary(split)
                     && match_tokens_inner(rest_tokens, &text[split..], captures)
                 {
@@ -1038,9 +1638,13 @@ fn match_tokens_inner(
             }
             false
         }
-        UrlToken::AnyChars => {
+        UrlToken::AnyChars { min_one } => {
             let max_end = text.find(['?', '#']).unwrap_or(text.len());
-            for split in (0..=max_end).rev() {
+            let min_start = usize::from(*min_one);
+            if max_end < min_start {
+                return false;
+            }
+            for split in (min_start..=max_end).rev() {
                 if text.is_char_boundary(split)
                     && match_tokens_inner(rest_tokens, &text[split..], captures)
                 {
@@ -1049,7 +1653,21 @@ fn match_tokens_inner(
             }
             false
         }
-        UrlToken::Capture(name) => {
+        UrlToken::RegexPiece(piece) => {
+            let mut starts = BTreeSet::new();
+            starts.insert(0usize);
+            let mut budget = 4096usize;
+            let ends = match_piece_from_positions(piece, text, &starts, &mut budget);
+            for split in ends.into_iter().rev() {
+                if text.is_char_boundary(split)
+                    && match_tokens_inner(rest_tokens, &text[split..], captures)
+                {
+                    return true;
+                }
+            }
+            false
+        }
+        UrlToken::Capture { name, constraint } => {
             let max_end = text.find(['/', '?', '#']).unwrap_or(text.len());
             if max_end == 0 {
                 return false;
@@ -1060,6 +1678,11 @@ fn match_tokens_inner(
                 }
                 let candidate = &text[..split];
                 if !is_safe_capture_value(candidate) {
+                    continue;
+                }
+                if let Some(expr) = constraint
+                    && !expr.matches_exact(candidate)
+                {
                     continue;
                 }
                 let prev = captures.insert(name.clone(), candidate.to_owned());
@@ -1285,5 +1908,81 @@ argv = ["bytedcli", "--json", "merlin", "job", "get", "--id", "{job_id}"]
         assert!(env.contains("current_target=\"devbox-01:/home/work/service\""));
         assert!(env.contains("&lt;/continue-context>"));
         assert_eq!(env.matches("</continue-context>").count(), 1);
+    }
+
+    #[test]
+    fn url_pattern_enforces_capture_regex_constraints_rejects_unsupported_and_recovers_template_vars()
+     {
+        let numeric_pat = r"^https://tracker\.example\.test/issues/(?P<id>[0-9]+)$";
+        validate_url_pattern(numeric_pat).expect("valid numeric capture pattern");
+
+        let (uri, caps) = match_url_and_expand(
+            numeric_pat,
+            "ctx://global/tracker/issue/{id}",
+            "https://tracker.example.test/issues/42019",
+        )
+        .expect("digits must match [0-9]+");
+        assert_eq!(uri, "ctx://global/tracker/issue/42019");
+        assert_eq!(caps.get("id").map(String::as_str), Some("42019"));
+
+        assert!(
+            match_url_and_expand(
+                numeric_pat,
+                "ctx://global/tracker/issue/{id}",
+                "https://tracker.example.test/issues/notanumber",
+            )
+            .is_none(),
+            "alphabetic characters must be rejected by (?P<id>[0-9]+)"
+        );
+        assert!(
+            match_url_and_expand(
+                numeric_pat,
+                "ctx://global/tracker/issue/{id}",
+                "https://tracker.example.test/issues/42abc",
+            )
+            .is_none(),
+            "mixed alphanumeric tail must be rejected by (?P<id>[0-9]+)"
+        );
+
+        // Unsupported lookahead and backreference syntax must be rejected explicitly.
+        assert!(
+            validate_url_pattern(r"^https://example\.test/(?P<id>(?=foo)[a-z]+)$").is_err(),
+            "lookahead must fail validation"
+        );
+        assert!(
+            validate_url_pattern(r"^https://example\.test/(?P<id>[a-z]+\1)$").is_err(),
+            "backreference must fail validation"
+        );
+
+        // Reverse template capture extraction recovers `{job_id}` and enforces pattern constraint.
+        let recovered = extract_template_captures(
+            Some(r"^https://merlin\.example\.test/jobs/(?P<job_id>j_[0-9]+)$"),
+            "ctx://global/merlin/job/{job_id}",
+            "ctx://global/merlin/job/j_88214",
+        )
+        .expect("must recover job_id");
+        assert_eq!(recovered.get("job_id").map(String::as_str), Some("j_88214"));
+        assert!(
+            extract_template_captures(
+                Some(r"^https://merlin\.example\.test/jobs/(?P<job_id>j_[0-9]+)$"),
+                "ctx://global/merlin/job/{job_id}",
+                "ctx://global/merlin/job/invalid_alpha",
+            )
+            .is_none(),
+            "reverse capture extraction must also enforce pattern regex constraint"
+        );
+        assert!(
+            !is_safe_capture_value("--evil-flag") && !is_safe_capture_value("-v"),
+            "leading-dash values must be rejected to prevent CLI option injection"
+        );
+        assert!(
+            match_url_and_expand(
+                "https://example.test/items/{id}",
+                "ctx://global/example/item/{id}",
+                "https://example.test/items/--evil-flag",
+            )
+            .is_none(),
+            "unconstrained {{id}} capture must still reject leading-dash CLI flags"
+        );
     }
 }

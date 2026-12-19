@@ -1844,6 +1844,7 @@ export class MockWorkbenchHost {
                 inherit_env_defaults: true,
                 enabled_global_connectors: [],
                 disabled_global_connectors: [],
+                path_changed_reauth_required: false,
                 peers: [],
               }
             : undefined,

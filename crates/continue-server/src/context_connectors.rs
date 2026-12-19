@@ -4,16 +4,17 @@
 use crate::{
     context_docs::{
         build_project_context_config, make_project_doc_uri, parse_project_doc_uri,
-        reconcile_project_docs, resolve_effective_doc_rules, resolve_unique_project_by_selector,
+        project_matches_uri_selector, reconcile_project_docs, resolve_effective_doc_rules,
+        resolve_unique_project_by_selector,
     },
     context_store::{
         BUILTIN_DOCS_ID, BUILTIN_NOTES_ID, BUILTIN_PEERS_ID, BUILTIN_TURNS_ID, ContextStore,
-        UpsertContextRecord, canonical_path_fingerprint, derive_repo_key_and_common_git_dir,
-        now_epoch_secs, sha256_hex, slugify_segment,
+        MAX_STORED_BODY_BYTES, UpsertContextRecord, canonical_path_fingerprint,
+        derive_repo_key_and_common_git_dir, now_epoch_secs, sha256_hex, slugify_segment,
     },
     context_toml::{
-        MAX_RESOLVE_URL_BYTES, is_safe_capture_value, match_url_and_expand, parse_toml,
-        substitute_template,
+        MAX_RESOLVE_URL_BYTES, extract_template_captures, is_safe_capture_value,
+        match_url_and_expand, parse_toml, substitute_template, validate_url_pattern,
     },
     redaction::Redactor,
 };
@@ -69,6 +70,7 @@ pub struct LoadedPluginConnector {
     pub mcp_argv: Option<Vec<String>>,
     pub mcp_resolve_tool: Option<String>,
     pub mcp_search_tool: Option<String>,
+    pub mcp_sync_tool: Option<String>,
 }
 
 #[derive(Debug)]
@@ -323,6 +325,7 @@ fn parse_plugin_manifest(
                     t.get("target_uri").and_then(|v| v.as_str()),
                 )
             {
+                validate_url_pattern(pat).map_err(anyhow::Error::msg)?;
                 match_urls.push(ConnectorUrlRule {
                     pattern: pat.to_owned(),
                     target_uri: target.to_owned(),
@@ -359,9 +362,37 @@ fn parse_plugin_manifest(
         .and_then(|t| t.get("search_tool"))
         .and_then(|v| v.as_str())
         .map(str::to_owned);
+    let mcp_sync_tool = mcp_table
+        .and_then(|t| t.get("sync_tool"))
+        .and_then(|v| v.as_str())
+        .map(str::to_owned);
 
     validate_mcp_readonly_tool(mcp_resolve_tool.as_deref())?;
     validate_mcp_readonly_tool(mcp_search_tool.as_deref())?;
+    validate_mcp_readonly_tool(mcp_sync_tool.as_deref())?;
+
+    let health_argv = cmd_argv("health");
+    let resolve_argv = cmd_argv("resolve");
+    let search_argv = cmd_argv("search");
+    let sync_argv = cmd_argv("sync");
+
+    if runtime == ConnectorRuntimeKind::Command {
+        if capabilities.iter().any(|c| c == "search") && search_argv.is_none() {
+            bail!(
+                "command connector `{id}` declares `search` capability without `[commands.search].argv`"
+            );
+        }
+        if capabilities.iter().any(|c| c == "sync") && sync_argv.is_none() {
+            bail!(
+                "command connector `{id}` declares `sync` capability without `[commands.sync].argv`"
+            );
+        }
+    } else if runtime == ConnectorRuntimeKind::Mcp
+        && capabilities.iter().any(|c| c == "search")
+        && mcp_search_tool.is_none()
+    {
+        bail!("MCP connector `{id}` declares `search` capability without `mcp.search_tool`");
+    }
 
     Ok(LoadedPluginConnector {
         id,
@@ -382,14 +413,15 @@ fn parse_plugin_manifest(
         max_output_bytes,
         max_concurrency,
         match_urls,
-        health_argv: cmd_argv("health"),
-        resolve_argv: cmd_argv("resolve"),
-        search_argv: cmd_argv("search"),
-        sync_argv: cmd_argv("sync"),
+        health_argv,
+        resolve_argv,
+        search_argv,
+        sync_argv,
         stdio_argv,
         mcp_argv,
         mcp_resolve_tool,
         mcp_search_tool,
+        mcp_sync_tool,
     })
 }
 
@@ -544,10 +576,38 @@ async fn run_command_runtime(
     vars: &BTreeMap<String, String>,
 ) -> Result<PluginOutcome> {
     let _permit = acquire_connector_permit(plugin).await?;
+    for (k, v) in vars {
+        if v.bytes().any(|b| b == 0 || b == b'\r' || b == b'\n') {
+            bail!("invalid_connector_argument: 连接器模板参数 `{k}` 包含非法控制字符");
+        }
+    }
+    let Some((prog_slot, arg_slots)) = argv_template.split_first() else {
+        bail!("empty connector argv");
+    };
+    if prog_slot.contains('{') || prog_slot.contains('}') {
+        bail!("connector executable slot `argv[0]` must be a literal path, not a template");
+    }
     let mut argv = Vec::with_capacity(argv_template.len());
-    for slot in argv_template {
+    argv.push(prog_slot.clone());
+    let mut saw_end_of_options = false;
+    for slot in arg_slots {
+        if slot == "--" {
+            saw_end_of_options = true;
+            argv.push(slot.clone());
+            continue;
+        }
+        let has_placeholder = slot.contains('{');
         let substituted = substitute_template(slot, vars)
             .with_context(|| format!("missing template variable in argv slot `{slot}`"))?;
+        if has_placeholder
+            && !slot.starts_with('-')
+            && !saw_end_of_options
+            && substituted.starts_with('-')
+        {
+            bail!(
+                "invalid_connector_argument: 位置参数 `{slot}` 拒绝以 `-` 开头的值以防止命令行选项注入（请在 `argv` 模板中前置 `\"--\"`）"
+            );
+        }
         argv.push(substituted);
     }
     let mut cmd = build_sandboxed_command(plugin, &argv, false)?;
@@ -737,6 +797,23 @@ async fn run_mcp_runtime(
                     "method": "tools/call",
                     "params": { "name": tool, "arguments": params }
                 })
+            }
+            "sync" => {
+                if let Some(tool) = &plugin.mcp_sync_tool {
+                    serde_json::json!({
+                        "jsonrpc": "2.0",
+                        "id": 2,
+                        "method": "tools/call",
+                        "params": { "name": tool, "arguments": params }
+                    })
+                } else {
+                    serde_json::json!({
+                        "jsonrpc": "2.0",
+                        "id": 2,
+                        "method": "resources/list",
+                        "params": {}
+                    })
+                }
             }
             _ => bail!("unsupported MCP op `{op}`"),
         };
@@ -1076,6 +1153,9 @@ pub fn effective_project_global_connectors(
     env_cfg: &EnvironmentContextConfig,
     project_cfg: &ProjectContextConfig,
 ) -> BTreeSet<String> {
+    if project_cfg.path_changed_reauth_required {
+        return BTreeSet::new();
+    }
     let locally_disabled: BTreeSet<&str> = connectors
         .iter()
         .filter(|c| !c.enabled)
@@ -1109,6 +1189,7 @@ pub struct UpsertUserNoteParams<'a> {
     pub scope: ContextScopeKind,
     pub project: Option<&'a Project>,
     pub note_id: Option<&'a str>,
+    pub existing_uri: Option<&'a str>,
     pub title: &'a str,
     pub body: &'a str,
 }
@@ -1125,6 +1206,7 @@ pub fn upsert_user_note(
         scope,
         project,
         note_id,
+        existing_uri,
         title,
         body,
     } = params;
@@ -1132,21 +1214,45 @@ pub fn upsert_user_note(
     if clean_title.is_empty() {
         bail!("笔记标题不能为空");
     }
+    if body.len() > MAX_STORED_BODY_BYTES {
+        bail!(
+            "note_too_large: 笔记正文超过 256 KiB 上限（当前 {} 字节），请精简或拆分后保存",
+            body.len()
+        );
+    }
     let clean_body = crate::peer_sessions::redact_outbound_text(redactor, body);
-    let slug_id = note_id
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(slugify_segment)
-        .unwrap_or_else(|| {
-            let base = slugify_segment(&clean_title);
-            let short = &sha256_hex(format!("{clean_title}:{}", now_epoch_secs()).as_bytes())[..6];
-            format!("{base}-{short}")
-        });
+    if clean_body.len() > MAX_STORED_BODY_BYTES {
+        bail!(
+            "note_too_large: 笔记脱敏后正文超过 256 KiB 上限（当前 {} 字节），请精简或拆分后保存",
+            clean_body.len()
+        );
+    }
 
-    let (uri, scope_kind, scope_id, proj_id, proj_name, proj_path) =
-        if scope == ContextScopeKind::Global {
+    let trimmed_existing = existing_uri.map(str::trim).filter(|s| !s.is_empty());
+    let fallback_slug = || {
+        note_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(slugify_segment)
+            .unwrap_or_else(|| {
+                let base = slugify_segment(&clean_title);
+                let short =
+                    &sha256_hex(format!("{clean_title}:{}", now_epoch_secs()).as_bytes())[..6];
+                format!("{base}-{short}")
+            })
+    };
+
+    let (uri, slug_id, scope_kind, scope_id, proj_id, proj_name, proj_path) = if scope
+        == ContextScopeKind::Global
+    {
+        if let Some(ex) = trimmed_existing {
+            let Some(raw_tail) = ex.strip_prefix("ctx://global/note/") else {
+                bail!("invalid_note_scope: 不能将非全局笔记 `{ex}` 保存到全局作用域");
+            };
+            let tail_slug = slugify_segment(raw_tail);
             (
-                format!("ctx://global/note/{slug_id}"),
+                format!("ctx://global/note/{tail_slug}"),
+                tail_slug,
                 ContextScopeKind::Global,
                 "global".to_owned(),
                 None,
@@ -1154,21 +1260,67 @@ pub fn upsert_user_note(
                 None,
             )
         } else {
-            let proj = project.context("创建项目笔记需要指定目标项目")?;
-            let pslug = format!(
-                "{}-{}",
-                slugify_segment(&proj.name),
-                &proj.id[..proj.id.len().min(8)]
-            );
+            let s = fallback_slug();
             (
-                format!("ctx://{host_id}/{pslug}/note/{slug_id}"),
+                format!("ctx://global/note/{s}"),
+                s,
+                ContextScopeKind::Global,
+                "global".to_owned(),
+                None,
+                None,
+                None,
+            )
+        }
+    } else {
+        let proj = project.context("创建或编辑项目笔记需要指定目标项目")?;
+        let pslug = format!(
+            "{}-{}",
+            slugify_segment(&proj.name),
+            &proj.id[..proj.id.len().min(8)]
+        );
+        if let Some(ex) = trimmed_existing {
+            let expected_prefix = format!("ctx://{host_id}/");
+            let Some(after_host) = ex.strip_prefix(&expected_prefix) else {
+                bail!(
+                    "invalid_note_host: 原笔记 `{ex}` 不属于当前主机 `{host_id}`，已拒绝跨主机覆盖"
+                );
+            };
+            let Some((ex_proj_sel, ex_tail)) = after_host.split_once("/note/") else {
+                bail!("invalid_note_scope: 原条目 `{ex}` 不是项目级自定义笔记");
+            };
+            if !project_matches_uri_selector(proj, ex_proj_sel) {
+                bail!(
+                    "invalid_note_project: 原笔记 `{ex}` 不属于目标项目 `{}`，已拒绝跨项目覆盖",
+                    proj.name
+                );
+            }
+            let tail_slug = slugify_segment(ex_tail);
+            let canonical_uri = format!("ctx://{host_id}/{pslug}/note/{tail_slug}");
+            if ex != canonical_uri {
+                let _ = store.delete_item(ex);
+            }
+            (
+                canonical_uri,
+                tail_slug,
                 ContextScopeKind::Project,
                 proj.id.clone(),
                 Some(proj.id.clone()),
                 Some(proj.name.clone()),
                 Some(proj.path.clone()),
             )
-        };
+        } else {
+            let s = fallback_slug();
+            (
+                format!("ctx://{host_id}/{pslug}/note/{s}"),
+                s,
+                ContextScopeKind::Project,
+                proj.id.clone(),
+                Some(proj.id.clone()),
+                Some(proj.name.clone()),
+                Some(proj.path.clone()),
+            )
+        }
+    };
 
     let summary_line = clean_body
         .lines()
@@ -1212,7 +1364,7 @@ pub fn upsert_user_note(
     })?;
 
     store
-        .read_item_detail(&uri, None, None, host_id, None)?
+        .read_item_detail_ext(&uri, None, None, true, host_id, None)?
         .context("failed reading newly saved note")
 }
 
@@ -1232,8 +1384,12 @@ pub async fn resolve_external_url(
     }
 
     let (plugins, _) = discover_plugin_connectors(store.state_dir());
-    let mut matched_plugin: Option<(&LoadedPluginConnector, String, BTreeMap<String, String>)> =
-        None;
+    let mut matched_plugin: Option<(
+        &LoadedPluginConnector,
+        String,
+        String,
+        BTreeMap<String, String>,
+    )> = None;
 
     for plugin in &plugins {
         if let Some(explicit) = explicit_connector_id.filter(|s| !s.is_empty())
@@ -1256,14 +1412,52 @@ pub async fn resolve_external_url(
 
         if trimmed.starts_with(&format!("ctx://global/{}/", plugin.id)) {
             let mut vars = BTreeMap::new();
+            let mut source_url = trimmed.to_owned();
+            let stored_sym_opt = store.read_item_symbols_and_paths(trimmed).ok().flatten();
+            let mut matched_rule = false;
+            // 1. Recover original external URL and all regex capture groups stored at first resolve.
+            if let Some(ref stored_sym) = stored_sym_opt {
+                'outer: for token in stored_sym.split_whitespace() {
+                    if token.starts_with("ctx://") {
+                        continue;
+                    }
+                    for rule in &plugin.match_urls {
+                        if let Some((expanded, caps)) =
+                            match_url_and_expand(&rule.pattern, &rule.target_uri, token)
+                            && expanded == trimmed
+                        {
+                            source_url = token.to_owned();
+                            vars.extend(caps);
+                            matched_rule = true;
+                            break 'outer;
+                        }
+                    }
+                }
+            }
+            // 2. Also reverse-match `target_uri` templates strictly enforcing `rule.pattern` regex constraints!
+            for rule in &plugin.match_urls {
+                if let Some(caps) =
+                    extract_template_captures(Some(&rule.pattern), &rule.target_uri, trimmed)
+                {
+                    for (k, v) in caps {
+                        vars.entry(k).or_insert(v);
+                    }
+                    matched_rule = true;
+                    break;
+                }
+            }
+            if !plugin.match_urls.is_empty() && !matched_rule && stored_sym_opt.is_none() {
+                continue;
+            }
             vars.insert("uri".to_owned(), trimmed.to_owned());
-            vars.insert("url".to_owned(), trimmed.to_owned());
-            if let Some(tail) = trimmed.rsplit('/').next()
+            vars.insert("url".to_owned(), source_url.clone());
+            if !vars.contains_key("id")
+                && let Some(tail) = trimmed.rsplit('/').next()
                 && is_safe_capture_value(tail)
             {
                 vars.insert("id".to_owned(), tail.to_owned());
             }
-            matched_plugin = Some((plugin, trimmed.to_owned(), vars));
+            matched_plugin = Some((plugin, trimmed.to_owned(), source_url, vars));
             break;
         }
 
@@ -1273,7 +1467,7 @@ pub async fn resolve_external_url(
             {
                 vars.insert("url".to_owned(), trimmed.to_owned());
                 vars.insert("uri".to_owned(), target_uri.clone());
-                matched_plugin = Some((plugin, target_uri, vars));
+                matched_plugin = Some((plugin, target_uri, trimmed.to_owned(), vars));
                 break;
             }
         }
@@ -1282,20 +1476,20 @@ pub async fn resolve_external_url(
         }
     }
 
-    let Some((plugin, target_uri, vars)) = matched_plugin else {
+    let Some((plugin, target_uri, effective_source_url, vars)) = matched_plugin else {
         bail!(
             "没有已启用且授权的连接器匹配该链接（仅支持匹配已启用连接器 `[[match_urls]]` 规则的外部资源）"
         );
     };
 
-    let outcome = execute_plugin_resolve(plugin, trimmed, &target_uri, &vars).await;
+    let outcome = execute_plugin_resolve(plugin, &effective_source_url, &target_uri, &vars).await;
     match outcome {
         Ok(PluginOutcome::OkJson(json)) => {
             store.save_connector_status(&plugin.id, ConnectorStatusKind::Connected, None, None)?;
             let record = normalize_plugin_resolved_json(
                 plugin,
                 &target_uri,
-                trimmed,
+                &effective_source_url,
                 &json,
                 redactor,
                 current_host_id,
@@ -1562,6 +1756,296 @@ pub async fn test_connector(
     }
 }
 
+/// Execute `sync` across enabled out-of-tree plugins that declare `"sync"`, redacting and
+/// upserting returned items into `global_context.db`.
+pub async fn sync_global_plugins(
+    store: &ContextStore,
+    redactor: &Redactor,
+    current_host_id: &str,
+    filter_connector_id: Option<&str>,
+) -> Result<Vec<String>> {
+    let (plugins, mut warnings) = discover_plugin_connectors(store.state_dir());
+    for plugin in &plugins {
+        if let Some(target_cid) = filter_connector_id.filter(|s| !s.is_empty())
+            && plugin.id != target_cid
+        {
+            continue;
+        }
+        let pref = store.get_connector_pref(&plugin.id)?;
+        let enabled = pref
+            .and_then(|p| p.enabled)
+            .unwrap_or(plugin.default_enabled);
+        if !enabled || !plugin.capabilities.iter().any(|c| c == "sync") {
+            continue;
+        }
+        let outcome = match plugin.runtime {
+            ConnectorRuntimeKind::Command => {
+                let Some(argv) = plugin.sync_argv.as_deref() else {
+                    continue;
+                };
+                run_command_runtime(plugin, argv, &BTreeMap::new()).await
+            }
+            ConnectorRuntimeKind::Stdio => {
+                run_stdio_runtime(plugin, &serde_json::json!({ "op": "sync" })).await
+            }
+            ConnectorRuntimeKind::Mcp => {
+                run_mcp_runtime(plugin, "sync", &serde_json::json!({})).await
+            }
+            ConnectorRuntimeKind::Builtin => continue,
+        };
+        match outcome {
+            Ok(PluginOutcome::OkJson(json)) => {
+                store.save_connector_status(
+                    &plugin.id,
+                    ConnectorStatusKind::Connected,
+                    None,
+                    None,
+                )?;
+                let _ = ingest_plugin_batch_json(store, plugin, &json, redactor, current_host_id)?;
+            }
+            Ok(PluginOutcome::SplitFlowAuth {
+                status,
+                message,
+                action,
+            }) => {
+                let msg = crate::peer_sessions::redact_outbound_text(redactor, &message);
+                store.save_connector_status(&plugin.id, status, Some(&msg), Some(&action))?;
+                if filter_connector_id.is_some() {
+                    bail!("[{}] {msg}", plugin.name);
+                }
+                warnings.push(format!("[{}] {msg}", plugin.name));
+            }
+            Err(err) => {
+                let msg = crate::peer_sessions::redact_outbound_text(redactor, &format!("{err:#}"));
+                store.save_connector_status(
+                    &plugin.id,
+                    ConnectorStatusKind::Error,
+                    Some(&msg),
+                    None,
+                )?;
+                if filter_connector_id.is_some() {
+                    bail!("[{}] {msg}", plugin.name);
+                }
+                warnings.push(format!("[{}] {msg}", plugin.name));
+            }
+        }
+    }
+    Ok(warnings)
+}
+
+/// Execute live `search` on enabled, authorized out-of-tree plugins that declare `"search"`,
+/// ingesting sanitized results into `global_context.db` and returning their summaries.
+pub async fn search_global_plugins(
+    store: &ContextStore,
+    redactor: &Redactor,
+    current_host_id: &str,
+    query: &str,
+    limit: usize,
+    allowed_connectors: &BTreeSet<String>,
+    connector_filter: Option<&str>,
+) -> (Vec<ContextItemSummary>, Vec<String>) {
+    let clean_query = query.trim();
+    if clean_query.is_empty()
+        || clean_query.len() > 512
+        || clean_query.starts_with("ctx://")
+        || clean_query
+            .bytes()
+            .any(|b| b == 0 || b == b'\r' || b == b'\n')
+        || allowed_connectors.is_empty()
+    {
+        return (Vec::new(), Vec::new());
+    }
+    let (plugins, _) = discover_plugin_connectors(store.state_dir());
+    let mut ingested = Vec::new();
+    let mut warnings = Vec::new();
+    let bounded_limit = limit.clamp(1, 32);
+
+    for plugin in &plugins {
+        if !allowed_connectors.contains(&plugin.id) {
+            continue;
+        }
+        if let Some(cf) = connector_filter.filter(|s| !s.is_empty())
+            && plugin.id != cf
+        {
+            continue;
+        }
+        let Ok(pref) = store.get_connector_pref(&plugin.id) else {
+            continue;
+        };
+        let enabled = pref
+            .and_then(|p| p.enabled)
+            .unwrap_or(plugin.default_enabled);
+        if !enabled || !plugin.capabilities.iter().any(|c| c == "search") {
+            continue;
+        }
+        let outcome = match plugin.runtime {
+            ConnectorRuntimeKind::Command => {
+                let Some(argv) = plugin.search_argv.as_deref() else {
+                    continue;
+                };
+                let mut vars = BTreeMap::new();
+                vars.insert("query".to_owned(), clean_query.to_owned());
+                vars.insert("limit".to_owned(), bounded_limit.to_string());
+                run_command_runtime(plugin, argv, &vars).await
+            }
+            ConnectorRuntimeKind::Stdio => {
+                run_stdio_runtime(
+                    plugin,
+                    &serde_json::json!({
+                        "op": "search",
+                        "query": clean_query,
+                        "limit": bounded_limit,
+                    }),
+                )
+                .await
+            }
+            ConnectorRuntimeKind::Mcp => {
+                run_mcp_runtime(
+                    plugin,
+                    "search",
+                    &serde_json::json!({
+                        "query": clean_query,
+                        "limit": bounded_limit,
+                    }),
+                )
+                .await
+            }
+            ConnectorRuntimeKind::Builtin => continue,
+        };
+        match outcome {
+            Ok(PluginOutcome::OkJson(json)) => {
+                let _ = store.save_connector_status(
+                    &plugin.id,
+                    ConnectorStatusKind::Connected,
+                    None,
+                    None,
+                );
+                if let Ok(uris) =
+                    ingest_plugin_batch_json(store, plugin, &json, redactor, current_host_id)
+                {
+                    for uri in uris {
+                        if let Ok(Some(mut detail)) =
+                            store.read_item_detail(&uri, None, None, current_host_id, None)
+                        {
+                            redact_item_summary(redactor, &mut detail.item);
+                            ingested.push(detail.item);
+                        }
+                    }
+                }
+            }
+            Ok(PluginOutcome::SplitFlowAuth {
+                status,
+                message,
+                action,
+            }) => {
+                let msg = crate::peer_sessions::redact_outbound_text(redactor, &message);
+                let _ = store.save_connector_status(&plugin.id, status, Some(&msg), Some(&action));
+                warnings.push(format!("[{}] {msg}", plugin.name));
+            }
+            Err(err) => {
+                let raw_err = format!("{err:#}");
+                let msg = crate::peer_sessions::redact_outbound_text(redactor, &raw_err);
+                if !raw_err.contains("invalid_connector_argument") {
+                    let _ = store.save_connector_status(
+                        &plugin.id,
+                        ConnectorStatusKind::Error,
+                        Some(&msg),
+                        None,
+                    );
+                }
+                warnings.push(format!("[{}] {msg}", plugin.name));
+            }
+        }
+    }
+    (ingested, warnings)
+}
+
+fn ingest_plugin_batch_json(
+    store: &ContextStore,
+    plugin: &LoadedPluginConnector,
+    json: &serde_json::Value,
+    redactor: &Redactor,
+    current_host_id: &str,
+) -> Result<Vec<String>> {
+    let entries: Vec<&serde_json::Value> = if let Some(arr) = json.as_array() {
+        arr.iter().take(64).collect()
+    } else if let Some(arr) = json
+        .get("items")
+        .or_else(|| json.get("resources"))
+        .and_then(|v| v.as_array())
+    {
+        arr.iter().take(64).collect()
+    } else if json.get("item").is_some()
+        || json.get("uri").is_some()
+        || json.get("title").is_some()
+        || json
+            .get("body")
+            .and_then(|v| v.as_str())
+            .is_some_and(|s| !s.trim().is_empty())
+    {
+        vec![json]
+    } else {
+        Vec::new()
+    };
+
+    let mut uris = Vec::with_capacity(entries.len());
+    for (idx, entry) in entries.into_iter().enumerate() {
+        let obj = entry.get("item").unwrap_or(entry);
+        let raw_url = obj
+            .get("url")
+            .or_else(|| obj.get("source_url"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        let mut fallback_uri = None;
+        if !raw_url.is_empty() {
+            for rule in &plugin.match_urls {
+                if let Some((expanded, _)) =
+                    match_url_and_expand(&rule.pattern, &rule.target_uri, raw_url)
+                {
+                    fallback_uri = Some(expanded);
+                    break;
+                }
+            }
+        }
+        let target_uri = fallback_uri.unwrap_or_else(|| {
+            let id_seed = obj
+                .get("id")
+                .and_then(|v| v.as_str())
+                .filter(|s| is_safe_capture_value(s))
+                .map(str::to_owned)
+                .unwrap_or_else(|| {
+                    let default_seed = format!("item-{idx}");
+                    let seed = obj
+                        .get("title")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or(&default_seed);
+                    format!(
+                        "{}-{}",
+                        slugify_segment(seed),
+                        &sha256_hex(format!("{seed}:{idx}").as_bytes())[..6]
+                    )
+                });
+            format!("ctx://global/{}/item/{id_seed}", plugin.id)
+        });
+        let source_url = if raw_url.is_empty() {
+            target_uri.as_str()
+        } else {
+            raw_url
+        };
+        let record = normalize_plugin_resolved_json(
+            plugin,
+            &target_uri,
+            source_url,
+            obj,
+            redactor,
+            current_host_id,
+        );
+        store.upsert_item(&record)?;
+        uris.push(record.uri);
+    }
+    Ok(uris)
+}
+
 fn normalize_plugin_resolved_json(
     plugin: &LoadedPluginConnector,
     target_uri: &str,
@@ -1779,6 +2263,13 @@ pub fn verify_target_peer_caller(
     if caller.origin_host_id.trim().is_empty() || caller.origin_project_id.trim().is_empty() {
         bail!("authorization_denied: 跨主机上下文访问缺少源项目身份");
     }
+    if caller.authorized_target_project_id.as_deref() != Some(target_project.id.as_str()) {
+        bail!(
+            "authorization_denied: 桌面端未授权访问目标项目 `{}` ({})",
+            target_project.name,
+            target_project.id
+        );
+    }
     let Some(grant) = store.get_inbound_peer_grant(
         &target_project.id,
         &caller.origin_host_id,
@@ -1850,6 +2341,7 @@ pub struct ReadLocalContextParams<'a> {
     pub raw_uri: &'a str,
     pub explicit_section: Option<&'a str>,
     pub offset: Option<u32>,
+    pub full_body: bool,
     pub current_target_label: Option<&'a str>,
     pub peer_caller: Option<&'a ContextPeerGrantCaller>,
     /// `None` = unrestricted Desktop UI read; `Some(None)` = projectless Agent session;
@@ -1922,11 +2414,13 @@ pub fn read_local_context_uri(
         raw_uri,
         explicit_section,
         offset,
+        full_body,
         current_target_label,
         peer_caller,
         session_bound_project,
         global_read_filter,
     } = params;
+    let allow_unsliced_full_body = full_body;
     let trimmed = raw_uri.trim();
     let (base_uri, uri_section) = match trimmed.split_once('#') {
         Some((b, s)) if !trimmed.contains("/session/") => (b, (!s.is_empty()).then_some(s)),
@@ -1948,10 +2442,11 @@ pub fn read_local_context_uri(
                 "authorization_denied: 当前项目未启用或已隔离全局连接器 `{cid}`，无法读取 `{base_uri}`"
             );
         }
-        let mut detail = store.read_item_detail(
+        let mut detail = store.read_item_detail_ext(
             base_uri,
             effective_section,
             offset,
+            allow_unsliced_full_body,
             peer_caller
                 .map(|c| c.origin_host_id.as_str())
                 .unwrap_or(self_host_id),
@@ -2001,10 +2496,11 @@ pub fn read_local_context_uri(
         let viewer_host = peer_caller
             .map(|c| c.origin_host_id.as_str())
             .unwrap_or(self_host_id);
-        let mut detail = store.read_item_detail(
+        let mut detail = store.read_item_detail_ext(
             &canonical_doc_uri,
             sec,
             offset,
+            allow_unsliced_full_body,
             viewer_host,
             current_target_label,
         )?;
@@ -2060,10 +2556,11 @@ pub fn read_local_context_uri(
     let viewer_host = peer_caller
         .map(|c| c.origin_host_id.as_str())
         .unwrap_or(self_host_id);
-    let mut detail = store.read_item_detail(
+    let mut detail = store.read_item_detail_ext(
         lookup_uri,
         effective_section,
         offset,
+        allow_unsliced_full_body,
         viewer_host,
         current_target_label,
     )?;
@@ -2192,6 +2689,7 @@ pub fn build_peer_grant_caller(
         origin_project_path: project.path.clone(),
         origin_path_fingerprint: canonical_path_fingerprint(&project.path),
         expected_target_path_fingerprint: expected_target_fp,
+        authorized_target_project_id: None,
         allowed_global_connectors: allowed.into_iter().collect(),
     })
 }

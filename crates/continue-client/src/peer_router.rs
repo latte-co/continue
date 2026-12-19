@@ -6,6 +6,7 @@ use continue_protocol::{
     peer::{Query, QueryResult},
 };
 use futures_util::future::{BoxFuture, join_all};
+use sha2::{Digest, Sha256};
 use std::{sync::Arc, time::Duration};
 use tokio::sync::Mutex;
 
@@ -143,6 +144,105 @@ fn bound_reverse_context_detail(
     detail
 }
 
+fn slugify_project_segment(raw: &str) -> String {
+    let mut slug = String::new();
+    let mut prev_dash = false;
+    for ch in raw.chars() {
+        if ch.is_ascii_alphanumeric() {
+            slug.push(ch.to_ascii_lowercase());
+            prev_dash = false;
+        } else if (ch == '_' || ch == '-' || ch == '.' || ch.is_whitespace())
+            && !slug.is_empty()
+            && !prev_dash
+        {
+            slug.push('-');
+            prev_dash = true;
+        }
+    }
+    let trimmed = slug.trim_matches('-');
+    if trimmed.is_empty() {
+        let mut hasher = Sha256::new();
+        hasher.update(raw.as_bytes());
+        let digest = hasher.finalize();
+        format!(
+            "p-{:02x}{:02x}{:02x}{:02x}",
+            digest[0], digest[1], digest[2], digest[3]
+        )
+    } else {
+        trimmed.chars().take(48).collect()
+    }
+}
+
+fn project_matches_selector(p: &continue_protocol::Project, selector: &str) -> bool {
+    if p.id == selector {
+        return true;
+    }
+    let slug = slugify_project_segment(&p.name);
+    let short_id = &p.id[..p.id.len().min(8)];
+    let canonical = format!("{slug}-{short_id}");
+    selector.eq_ignore_ascii_case(&canonical)
+        || (!slug.is_empty() && selector.eq_ignore_ascii_case(&slug))
+}
+
+async fn resolve_target_project_id_from_uri(
+    client: &Arc<Mutex<Client>>,
+    uri: &str,
+) -> std::result::Result<String, QueryResult> {
+    let Some(proj_sel) = uri
+        .trim()
+        .strip_prefix("ctx://")
+        .and_then(|rest| rest.split('/').nth(1))
+        .filter(|s| !s.is_empty())
+    else {
+        return Err(QueryResult::Error {
+            code: "authorization_denied".into(),
+            message: "authorization_denied: 跨主机上下文 URI 缺少目标项目标识".into(),
+        });
+    };
+    let projects = match host_rpc(client, Request::Projects).await {
+        Ok(Response::Projects { projects }) => projects,
+        Ok(Response::Error { code, message }) => return Err(QueryResult::Error { code, message }),
+        Ok(_) => {
+            return Err(QueryResult::Error {
+                code: "protocol_mismatch".into(),
+                message: "目标主机返回了不兼容的项目列表响应".into(),
+            });
+        }
+        Err(message) => {
+            return Err(QueryResult::Error {
+                code: "host_offline".into(),
+                message,
+            });
+        }
+    };
+    if let Some(exact) = projects.iter().find(|p| {
+        p.id == proj_sel || {
+            let slug = slugify_project_segment(&p.name);
+            let short_id = &p.id[..p.id.len().min(8)];
+            proj_sel.eq_ignore_ascii_case(&format!("{slug}-{short_id}"))
+        }
+    }) {
+        return Ok(exact.id.clone());
+    }
+    let bare: Vec<_> = projects
+        .iter()
+        .filter(|p| project_matches_selector(p, proj_sel))
+        .collect();
+    match bare.as_slice() {
+        [single] => Ok(single.id.clone()),
+        [] => Err(QueryResult::Error {
+            code: "authorization_denied".into(),
+            message: format!("authorization_denied: 目标主机不存在可见项目 `{proj_sel}`"),
+        }),
+        _ => Err(QueryResult::Error {
+            code: "ambiguous_project".into(),
+            message: format!(
+                "ambiguous_project: 目标项目标识 `{proj_sel}` 匹配多个项目，请使用 `<slug>-<id8>`"
+            ),
+        }),
+    }
+}
+
 async fn hub_verify_context_caller(
     hosts: &[PeerHostDescriptor],
     origin_host_id: &str,
@@ -154,6 +254,7 @@ async fn hub_verify_context_caller(
     caller.origin_host_id = origin_host_id.to_owned();
     caller.allowed_global_connectors.clear();
     caller.expected_target_path_fingerprint = None;
+    caller.authorized_target_project_id = None;
 
     let local_desc = resolve_target(hosts, origin_host_id, "local")?;
     let Some(local_client) = &local_desc.client else {
@@ -241,6 +342,7 @@ async fn hub_verify_context_caller(
             }
             caller.allowed_global_connectors = allowed_global_connectors;
             caller.expected_target_path_fingerprint = expected_target_path_fingerprint;
+            caller.authorized_target_project_id = target_project_id;
             Ok(())
         }
         Ok(Response::Error { code, message }) => Err(QueryResult::Error { code, message }),
@@ -1259,6 +1361,7 @@ pub async fn execute_query_with_deadline(
         }
         Query::ContextRead {
             target_host_id,
+            target_project_id,
             uri,
             section,
             offset,
@@ -1277,12 +1380,41 @@ pub async fn execute_query_with_deadline(
                 Ok(d) => d,
                 Err(err) => return err,
             };
+            let resolved_target_project_id = if is_global_uri {
+                None
+            } else if let Some(client) = &desc.client {
+                let uri_tp = match resolve_target_project_id_from_uri(client, &uri).await {
+                    Ok(tp) => tp,
+                    Err(err) => return err,
+                };
+                if let Some(claimed_tp) = target_project_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    && claimed_tp != uri_tp
+                {
+                    return QueryResult::Error {
+                        code: "authorization_denied".into(),
+                        message: format!(
+                            "authorization_denied: 请求目标项目 `{claimed_tp}` 与 URI 实际归属项目 `{uri_tp}` 不一致"
+                        ),
+                    };
+                }
+                Some(uri_tp)
+            } else if let Some(tp) = target_project_id.filter(|s| !s.trim().is_empty()) {
+                Some(tp)
+            } else {
+                return QueryResult::Error {
+                    code: "host_offline".into(),
+                    message: format!("主机 `{}` ({}) 当前未连接", desc.host_name, desc.host_id),
+                };
+            };
             if let Err(err) = hub_verify_context_caller(
                 &hosts,
                 origin_host_id,
                 &mut caller,
                 (!is_global_uri).then(|| desc.host_id.clone()),
-                None,
+                resolved_target_project_id.clone(),
                 !is_global_uri,
             )
             .await
@@ -1299,10 +1431,11 @@ pub async fn execute_query_with_deadline(
                 client,
                 Request::ContextRead {
                     uri,
-                    project_id: None,
+                    project_id: resolved_target_project_id,
                     session_id: None,
                     section,
                     offset,
+                    full_body: None,
                     peer_caller: Some(caller),
                 },
             )

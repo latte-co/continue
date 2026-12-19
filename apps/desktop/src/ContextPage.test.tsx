@@ -10,6 +10,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { useState } from "react";
 import { ContextPage } from "./ContextPage";
 import { Composer } from "./Composer";
+import type { ComposerReference } from "./pasteAttachments";
 import { sanitizeSplitFlowAuthUrl } from "./ContextDialogs";
 import type { Workbench } from "./useWorkbench";
 import type { Request, Response } from "./protocol";
@@ -129,6 +130,7 @@ describe("ContextPage", () => {
             inherit_env_defaults: true,
             enabled_global_connectors: [],
             disabled_global_connectors: [],
+            path_changed_reauth_required: false,
             peers: [],
           },
           pending_auth_count: 0,
@@ -349,6 +351,7 @@ describe("ContextPage", () => {
             inherit_env_defaults: true,
             enabled_global_connectors: [],
             disabled_global_connectors: [],
+            path_changed_reauth_required: false,
             peers: [],
           },
           pending_auth_count: 0,
@@ -403,7 +406,14 @@ describe("ContextPage", () => {
 
   it("filters Composer @ global suggestions on SSH projects according to inherit_env_defaults isolation", async () => {
     let inheritDefaults = false;
+    const localContextCalls: Request[] = [];
     mockRequest.mockImplementation(async (hostId, req): Promise<Response> => {
+      if (
+        hostId === "local" &&
+        (req.method === "context_search" || req.method === "context_catalog")
+      ) {
+        localContextCalls.push(req);
+      }
       if (req.method === "files") {
         return { kind: "files", entries: [] };
       }
@@ -419,6 +429,58 @@ describe("ContextPage", () => {
           allowed_global_connectors: inheritDefaults ? ["merlin"] : [],
           authorized_target_project_ids: [],
           project_policy_registered: true,
+        };
+      }
+      if (req.method === "context_search") {
+        if (hostId === "local") {
+          return {
+            kind: "context_search_results",
+            items: [
+              {
+                uri: "ctx://global/merlin/job/j_88214",
+                scope_kind: "global",
+                scope_id: "global",
+                connector_id: "merlin",
+                connector_name: "Merlin Jobs",
+                kind: "external_slice",
+                title: "Merlin j_88214 CUDA OOM",
+                breadcrumb: "Merlin Jobs · j_88214",
+                summary: "Peak 78.4 GiB",
+                trust_tier: "external_verified",
+                token_estimate: 60,
+                source_updated_at: 1000,
+                ingested_at: 1000,
+                editable: false,
+                deletable: true,
+                cached_fallback: false,
+              },
+            ],
+            warnings: [],
+          };
+        }
+        return {
+          kind: "context_search_results",
+          items: [
+            {
+              uri: "ctx://ssh-devbox/inference-srv/doc/docs/sla.md",
+              scope_kind: "project",
+              scope_id: "p-ssh",
+              connector_id: "builtin:project-docs",
+              connector_name: "项目文档",
+              kind: "project_doc",
+              title: "docs/sla.md",
+              breadcrumb: "inference-srv · docs/sla.md",
+              summary: "SLA Spec",
+              trust_tier: "project_derived",
+              token_estimate: 20,
+              source_updated_at: 1000,
+              ingested_at: 1000,
+              editable: false,
+              deletable: false,
+              cached_fallback: false,
+            },
+          ],
+          warnings: [],
         };
       }
       if (req.method === "context_catalog") {
@@ -493,6 +555,7 @@ describe("ContextPage", () => {
             inherit_env_defaults: true,
             enabled_global_connectors: ["merlin"],
             disabled_global_connectors: [],
+            path_changed_reauth_required: false,
             peers: [],
           },
           pending_auth_count: 0,
@@ -503,30 +566,39 @@ describe("ContextPage", () => {
       return { kind: "ok" };
     });
 
-    function typeMentionTrigger() {
+    function typeMentionTrigger(token = "@") {
       const input = screen.getByRole("textbox", { name: "任务输入" });
       if (input instanceof HTMLTextAreaElement) {
         fireEvent.change(input, {
-          target: { value: "@", selectionStart: 1, selectionEnd: 1 },
+          target: {
+            value: token,
+            selectionStart: token.length,
+            selectionEnd: token.length,
+          },
         });
         return;
       }
-      const first = input.appendChild(document.createTextNode("@"));
+      input.textContent = "";
+      const first = input.appendChild(document.createTextNode(token));
       const range = document.createRange();
-      range.setStart(first, 1);
+      range.setStart(first, token.length);
       range.collapse(true);
       window.getSelection()?.removeAllRanges();
       window.getSelection()?.addRange(range);
       fireEvent.input(input);
     }
 
-    function SshComposerHarness() {
+    function SshComposerHarness({
+      projectId = "p-ssh",
+    }: {
+      projectId?: string;
+    }) {
       const [val, setVal] = useState("");
       return (
         <Composer
           agent="claude"
           hostId="ssh-devbox"
-          projectId="p-ssh"
+          projectId={projectId}
           connected
           disabled={false}
           sending={false}
@@ -543,19 +615,468 @@ describe("ContextPage", () => {
       );
     }
 
-    // 1. Isolated SSH project (`inherit_env_defaults = false`): MUST NOT leak Desktop `merlin` item!
+    // 1. Isolated SSH project (`inherit_env_defaults = false`): MUST NOT leak Desktop `merlin` item
+    // AND MUST NOT dispatch any `context_search` or `context_catalog` RPC to `"local"`!
     const first = render(<SshComposerHarness />);
-    typeMentionTrigger();
+    typeMentionTrigger("@sla");
     await waitFor(() => expect(screen.getByText("docs/sla.md")).toBeTruthy());
     expect(screen.queryByText("Merlin j_88214 CUDA OOM")).toBeNull();
+    expect(localContextCalls).toHaveLength(0);
     first.unmount();
 
-    // 2. Default SSH project (`inherit_env_defaults = true`): MUST surface Desktop `merlin` item!
+    // 2. Projectless draft (`projectId = undefined`): MUST NOT query `"local"` global search either!
+    const projectless = render(<SshComposerHarness projectId={undefined} />);
+    typeMentionTrigger("@merlin");
+    expect(localContextCalls).toHaveLength(0);
+    projectless.unmount();
+
+    // 3. Default SSH project (`inherit_env_defaults = true`): MUST surface Desktop `merlin` item with scoped `peer_caller`!
     inheritDefaults = true;
     render(<SshComposerHarness />);
-    typeMentionTrigger();
+    typeMentionTrigger("@merlin");
     await waitFor(() =>
       expect(screen.getByText("Merlin j_88214 CUDA OOM")).toBeTruthy(),
     );
+    expect(
+      localContextCalls.some(
+        (r) =>
+          r.method === "context_search" &&
+          r.peer_caller?.allowed_global_connectors.includes("merlin"),
+      ),
+    ).toBe(true);
+  });
+
+  it("blocks unauthorized cross-host snapshot staging after project switch or grant revocation and stages under real session ID when authorized", async () => {
+    let hubGrantActive = false;
+    const readCalls: Array<{ hostId: string; uri: string }> = [];
+    const stagedCalls: Array<{ hostId: string; sessionId: string }> = [];
+    const submitCalls: string[] = [];
+
+    mockRequest.mockImplementation(async (hostId, req): Promise<Response> => {
+      if (req.method === "files") return { kind: "files", entries: [] };
+      if (req.method === "agent_commands") {
+        return { kind: "agent_commands", commands: [] };
+      }
+      if (req.method === "skills") {
+        return { kind: "skills", skills: [], warnings: [], truncated: false };
+      }
+      if (req.method === "context_hub_sync_project_policy") {
+        return { kind: "ok" };
+      }
+      if (req.method === "context_catalog") {
+        return {
+          kind: "context_catalog",
+          connectors: [],
+          items: [],
+          env_config: { default_global_connectors: [] },
+          project_config: {
+            project_id: req.project_id ?? "p-unauth",
+            project_name:
+              req.project_id === "p-auth" ? "authorized-ssh" : "unauth-ssh",
+            project_path: "/home/work/svc",
+            path_fingerprint: "fp-target-ssh",
+            watched_dirs: ["docs"],
+            include_globs: ["*.md"],
+            exclude_globs: [],
+            respect_gitignore: true,
+            has_repo_toml: false,
+            has_host_override: false,
+            filter_digest: "fd",
+            indexed_doc_count: 0,
+            indexed_turn_count: 0,
+            inherit_env_defaults: false,
+            enabled_global_connectors: [],
+            disabled_global_connectors: [],
+            path_changed_reauth_required: false,
+            peers:
+              req.project_id === "p-auth"
+                ? [
+                    {
+                      peer_host_id: "local",
+                      peer_host_name: "本机",
+                      peer_project_id: "proj-internal",
+                      peer_project_name: "推理服务",
+                      peer_project_path: "/Users/dev/inference-cn",
+                      path_fingerprint: "fp-target-ssh",
+                      peer_path_fingerprint: "fp-local-internal",
+                      valid: true,
+                      created_at: 1000,
+                    },
+                  ]
+                : [],
+          },
+          pending_auth_count: 0,
+          invalid_peer_count: 0,
+          warnings: [],
+        };
+      }
+      if (req.method === "context_hub_verify_access") {
+        if (!hubGrantActive || req.origin_project_id !== "p-auth") {
+          throw new Error(
+            "authorization_denied: 桌面端未授权访问 local/proj-internal",
+          );
+        }
+        return {
+          kind: "context_hub_access",
+          allowed_global_connectors: [],
+          expected_target_path_fingerprint: "fp-local-internal",
+          authorized_target_project_ids: ["proj-internal"],
+          project_policy_registered: true,
+        };
+      }
+      if (req.method === "context_read") {
+        readCalls.push({ hostId, uri: req.uri });
+        return {
+          kind: "context_item",
+          detail: {
+            item: {
+              uri: req.uri,
+              scope_kind: "project",
+              scope_id: "proj-internal",
+              connector_id: "builtin:project-docs",
+              connector_name: "项目文档",
+              kind: "project_doc",
+              title: "Confidential Design",
+              breadcrumb: "docs/secret.md",
+              summary: "Confidential",
+              trust_tier: "cross_project_reference",
+              token_estimate: 40,
+              source_updated_at: 1000,
+              ingested_at: 1000,
+              origin_host_id: "local",
+              origin_project_id: "proj-internal",
+              origin_project_name: "internal-repo",
+              origin_project_path: "/Users/dev/internal-repo",
+              editable: false,
+              deletable: false,
+              cached_fallback: false,
+            },
+            body: "TOP_CONFIDENTIAL_BODY",
+            envelope:
+              "<continue-context>TOP_CONFIDENTIAL_BODY</continue-context>",
+            sections: [],
+            related_uris: [],
+            truncated: false,
+          },
+        };
+      }
+      if (req.method === "stage_context_snapshots") {
+        stagedCalls.push({ hostId, sessionId: req.session_id });
+        return { kind: "ok" };
+      }
+      return { kind: "ok" };
+    });
+
+    const cnDigest = new Uint8Array(
+      await globalThis.crypto.subtle.digest(
+        "SHA-256",
+        new TextEncoder().encode("推理服务"),
+      ),
+    );
+    const cnSlug = `p-${Array.from(cnDigest.slice(0, 4), (b) =>
+      b.toString(16).padStart(2, "0"),
+    ).join("")}-proj-int`;
+    const cnDocUri = `ctx://local/${cnSlug}/doc/docs/secret.md`;
+
+    const staleRef: ComposerReference = {
+      path: cnDocUri,
+      name: "Confidential Design",
+      directory: false,
+      contextRef: {
+        uri: cnDocUri,
+        connectorId: "builtin:project-docs",
+        connectorName: "项目文档",
+      },
+    };
+
+    function CrossHostSendHarness({ projectId }: { projectId: string }) {
+      const [val, setVal] = useState("请结合内部文档排查");
+      const [refs, setRefs] = useState<{
+        scope: string;
+        entries: ComposerReference[];
+      }>({
+        scope: `ssh-devbox:${projectId}:draft`,
+        entries: [staleRef],
+      });
+      return (
+        <Composer
+          agent="claude"
+          hostId="ssh-devbox"
+          projectId={projectId}
+          connected
+          disabled={false}
+          sending={false}
+          sideChat={false}
+          hidden={false}
+          enableContextMentions
+          value={val}
+          onChange={setVal}
+          referenceState={refs}
+          onReferencesChange={setRefs}
+          onSubmit={async (prompt, options) => {
+            if (options?.beforeSend) {
+              await options.beforeSend("created-session-777");
+            }
+            submitCalls.push(prompt);
+            return true;
+          }}
+          onOpenSubagents={() => {}}
+          placeholder="任务"
+          toolbar={(submit) => <button onClick={submit}>发送消息</button>}
+        />
+      );
+    }
+
+    // 1. Switched to unauthorized SSH project `p-unauth`: zero `context_read`, zero `stage_context_snapshots`, zero `onSubmit`!
+    const view = render(<CrossHostSendHarness projectId="p-unauth" />);
+    fireEvent.click(screen.getByText("发送消息"));
+    await waitFor(() =>
+      expect(screen.getByText(/未关联来源项目/)).toBeTruthy(),
+    );
+    expect(readCalls).toHaveLength(0);
+    expect(stagedCalls).toHaveLength(0);
+    expect(submitCalls).toHaveLength(0);
+
+    // 2. Switched to `p-auth` whose peer link exists locally on `ssh-devbox`, but grant was revoked on Desktop Hub (`hubGrantActive = false`): still blocked before `context_read`!
+    view.rerender(<CrossHostSendHarness projectId="p-auth" />);
+    fireEvent.click(screen.getByText("发送消息"));
+    await waitFor(() =>
+      expect(screen.getByText(/authorization_denied/)).toBeTruthy(),
+    );
+    expect(readCalls).toHaveLength(0);
+    expect(stagedCalls).toHaveLength(0);
+    expect(submitCalls).toHaveLength(0);
+
+    // 3. Grant restored on Desktop Hub (`hubGrantActive = true`): reads full body and stages under concrete `"created-session-777"` (never `"*"`)!
+    hubGrantActive = true;
+    fireEvent.click(screen.getByText("发送消息"));
+    await waitFor(() => expect(submitCalls).toHaveLength(1));
+    expect(readCalls).toEqual([
+      {
+        hostId: "local",
+        uri: cnDocUri,
+      },
+    ]);
+    expect(stagedCalls).toEqual([
+      {
+        hostId: "ssh-devbox",
+        sessionId: "created-session-777",
+      },
+    ]);
+  });
+
+  it("loads full 20 KiB body before editing and saves inherited global notes back to local global scope from an SSH project tab", async () => {
+    const full20KiBBody = `${"A".repeat(20 * 1024)}\nPRESERVED_TAIL_20K`;
+    const preview16KiBBody = full20KiBBody.slice(0, 16 * 1024);
+    const readRequests: Array<{ hostId: string; fullBody?: boolean }> = [];
+    const upsertCalls: Array<{
+      hostId: string;
+      scope: string;
+      projectId?: string;
+      existingUri?: string;
+      title: string;
+      bodyLen: number;
+      hasTail: boolean;
+    }> = [];
+
+    const sshWorkbench = {
+      hostId: "ssh-devbox",
+      projectId: "p-ssh",
+      hosts: [
+        { id: "local", name: "本机", ssh: null, server_path: null },
+        {
+          id: "ssh-devbox",
+          name: "Devbox",
+          ssh: "ssh-devbox",
+          server_path: null,
+        },
+      ],
+      projects: [
+        {
+          id: "p-ssh",
+          hostId: "ssh-devbox",
+          name: "inference-srv",
+          path: "/home/work/inference-srv",
+        },
+      ],
+      isHostConnected: () => true,
+    } as unknown as Workbench;
+
+    const globalNoteSummary = {
+      uri: "ctx://global/note/long-spec",
+      scope_kind: "global" as const,
+      scope_id: "global",
+      connector_id: "builtin:notes",
+      connector_name: "自定义笔记",
+      kind: "note",
+      title: "20 KiB Global Engineering Spec",
+      breadcrumb: "全局自定义笔记",
+      summary: "Long spec",
+      trust_tier: "user_authored" as const,
+      token_estimate: 5200,
+      source_updated_at: 1000,
+      ingested_at: 1000,
+      origin_host_id: "local",
+      editable: true,
+      deletable: true,
+      cached_fallback: false,
+    };
+
+    mockRequest.mockImplementation(async (hostId, req): Promise<Response> => {
+      if (req.method === "context_hub_sync_project_policy") {
+        return { kind: "ok" };
+      }
+      if (req.method === "context_hub_verify_access") {
+        return {
+          kind: "context_hub_access",
+          allowed_global_connectors: ["builtin:notes"],
+          authorized_target_project_ids: [],
+          project_policy_registered: true,
+        };
+      }
+      if (req.method === "context_catalog") {
+        if (hostId === "local" && req.scope === "global") {
+          return {
+            kind: "context_catalog",
+            connectors: [
+              {
+                id: "builtin:notes",
+                name: "自定义笔记",
+                description: "笔记",
+                origin: "builtin",
+                runtime: "builtin",
+                scope: "global",
+                capabilities: ["read", "write"],
+                enabled: true,
+                status: "connected",
+                item_count: 1,
+                match_urls: [],
+              },
+            ],
+            items: [globalNoteSummary],
+            env_config: { default_global_connectors: ["builtin:notes"] },
+            pending_auth_count: 0,
+            invalid_peer_count: 0,
+            warnings: [],
+          };
+        }
+        return {
+          kind: "context_catalog",
+          connectors: [],
+          items: [],
+          env_config: { default_global_connectors: ["builtin:notes"] },
+          project_config: {
+            project_id: "p-ssh",
+            project_name: "inference-srv",
+            project_path: "/home/work/inference-srv",
+            path_fingerprint: "fp-ssh-1",
+            watched_dirs: ["docs"],
+            include_globs: ["*.md"],
+            exclude_globs: [],
+            respect_gitignore: true,
+            has_repo_toml: false,
+            has_host_override: false,
+            filter_digest: "fd-ssh",
+            indexed_doc_count: 0,
+            indexed_turn_count: 0,
+            inherit_env_defaults: true,
+            enabled_global_connectors: [],
+            disabled_global_connectors: [],
+            path_changed_reauth_required: false,
+            peers: [],
+          },
+          pending_auth_count: 0,
+          invalid_peer_count: 0,
+          warnings: [],
+        };
+      }
+      if (req.method === "context_read") {
+        readRequests.push({ hostId, fullBody: req.full_body });
+        const body = req.full_body ? full20KiBBody : preview16KiBBody;
+        return {
+          kind: "context_item",
+          detail: {
+            item: globalNoteSummary,
+            body,
+            envelope: `<continue-context>${body}</continue-context>`,
+            sections: [],
+            related_uris: [],
+            truncated: !req.full_body,
+          },
+        };
+      }
+      if (req.method === "context_upsert_note") {
+        upsertCalls.push({
+          hostId,
+          scope: req.scope,
+          projectId: req.project_id,
+          existingUri: req.existing_uri,
+          title: req.title,
+          bodyLen: req.body.length,
+          hasTail: req.body.endsWith("PRESERVED_TAIL_20K"),
+        });
+        return {
+          kind: "context_item",
+          detail: {
+            item: { ...globalNoteSummary, title: req.title },
+            body: req.body,
+            envelope: `<continue-context>${req.body}</continue-context>`,
+            sections: [],
+            related_uris: [],
+            truncated: false,
+          },
+        };
+      }
+      return { kind: "ok" };
+    });
+
+    render(<ContextPage state={sshWorkbench} active onClose={() => {}} />);
+
+    // Wait for the inherited global note preview (16 KiB truncated slice) to load while on the SSH Project tab.
+    await waitFor(() =>
+      expect(
+        screen.getAllByText("20 KiB Global Engineering Spec").length,
+      ).toBeGreaterThan(0),
+    );
+    await waitFor(() =>
+      expect(screen.getByRole("button", { name: "编辑" })).toBeTruthy(),
+    );
+
+    // Click Edit: must fetch `full_body: true` from `"local"`!
+    fireEvent.click(screen.getByRole("button", { name: "编辑" }));
+    await waitFor(() => expect(screen.getByLabelText("标题")).toBeTruthy());
+    expect(
+      readRequests.some((r) => r.hostId === "local" && r.fullBody === true),
+    ).toBe(true);
+
+    // Entering > 256 KiB must disable Save and render the explicit 256 KiB limit banner!
+    fireEvent.change(screen.getByLabelText("Markdown 内容"), {
+      target: { value: "X".repeat(263 * 1024) },
+    });
+    expect(screen.getByText(/笔记正文超过 256 KiB 上限/)).toBeTruthy();
+    expect(
+      (screen.getByRole("button", { name: "保存笔记" }) as HTMLButtonElement)
+        .disabled,
+    ).toBe(true);
+
+    // Restore full 20 KiB body, change only the title, and click Save: must save back to `"local"` with `scope: "global"`, `existing_uri`, and all 20 KiB intact!
+    fireEvent.change(screen.getByLabelText("Markdown 内容"), {
+      target: { value: full20KiBBody },
+    });
+    fireEvent.change(screen.getByLabelText("标题"), {
+      target: { value: "20 KiB Global Engineering Spec v2" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "保存笔记" }));
+
+    await waitFor(() => expect(upsertCalls).toHaveLength(1));
+    expect(upsertCalls[0]).toEqual({
+      hostId: "local",
+      scope: "global",
+      projectId: undefined,
+      existingUri: "ctx://global/note/long-spec",
+      title: "20 KiB Global Engineering Spec v2",
+      bodyLen: full20KiBBody.length,
+      hasTail: true,
+    });
   });
 });

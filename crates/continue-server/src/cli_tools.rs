@@ -1537,6 +1537,7 @@ async fn dispatch_cli_command(
                     caller_session_id,
                     section.as_deref(),
                     offset,
+                    false,
                     None,
                 )
                 .await

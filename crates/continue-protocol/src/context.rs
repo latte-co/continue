@@ -304,6 +304,8 @@ pub struct ProjectContextConfig {
     pub inherit_env_defaults: bool,
     pub enabled_global_connectors: Vec<String>,
     pub disabled_global_connectors: Vec<String>,
+    #[serde(default)]
+    pub path_changed_reauth_required: bool,
     pub peers: Vec<ContextPeerLink>,
 }
 
@@ -403,6 +405,9 @@ pub struct ContextPeerGrantCaller {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub expected_target_path_fingerprint: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub authorized_target_project_id: Option<String>,
     #[serde(default)]
     pub allowed_global_connectors: Vec<String>,
 }

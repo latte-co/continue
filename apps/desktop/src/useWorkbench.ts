@@ -149,6 +149,7 @@ type HostInitialization = {
 };
 
 export type SendCallbacks = {
+  beforeSend?: (sessionId: string) => Promise<void>;
   onSessionCreated?: (sessionId: string) => void;
   onLateAdmission?: (sessionId: string) => void;
   readSubmittedDraft?: () => Draft | undefined;
@@ -5661,6 +5662,9 @@ export function useWorkbench(options?: WorkbenchOptions) {
           callbacks?.onSessionCreated,
         ));
       if (!target) return false;
+      if (callbacks?.beforeSend) {
+        await callbacks.beforeSend(target.id);
+      }
       // Retry identity belongs to the persisted session, even across reconnects.
       const sessionKey = agentSessionKey(hostId, target.id);
       resolvedInFlightKey = sessionKey;
