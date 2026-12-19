@@ -110,6 +110,7 @@ const agentNames: Record<string, string> = {
   traex: "Traex",
   opencode: "OpenCode",
   cursor: "Cursor Agent",
+  agy: "Antigravity CLI",
 };
 
 export function agentDisplayName(agent: string): string {
@@ -237,6 +238,7 @@ const verifiedSlashAgents = new Set([
   "traex",
   "opencode",
   "cursor",
+  "agy",
 ]);
 export function commandTitle(
   command: Omit<AgentSlashCommand, "ui_action">,
@@ -322,7 +324,7 @@ export function recognizedComposerCommands(
       argumentHint: "[问题]",
     });
   }
-  if (agent !== "opencode") {
+  if (agent !== "opencode" && agent !== "agy") {
     for (const name of alwaysCommandNames) {
       map.set(name, {
         name,

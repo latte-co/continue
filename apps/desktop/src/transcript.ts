@@ -174,7 +174,16 @@ export function transcript(
   const resolved = new Map(
     events.flatMap((e) =>
       e.event.kind === "approval_resolved"
-        ? [[e.event.request_id, e.event.allow] as const]
+        ? [
+            [
+              e.event.request_id,
+              e.event.expired
+                ? "expired"
+                : e.event.allow
+                  ? "allowed"
+                  : "denied",
+            ] as const,
+          ]
         : [],
     ),
   );
@@ -276,13 +285,8 @@ export function transcript(
         type: "event",
         value: event,
         resolved: inactive || resolved.has(event.request_id),
-        decision: resolved.has(event.request_id)
-          ? resolved.get(event.request_id)
-            ? "allowed"
-            : "denied"
-          : inactive
-            ? "expired"
-            : undefined,
+        decision:
+          resolved.get(event.request_id) ?? (inactive ? "expired" : undefined),
       });
     } else if (
       event.kind === "state"

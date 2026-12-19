@@ -7563,6 +7563,7 @@ mod tests {
                 super::EventKind::ApprovalResolved {
                     request_id: "a".into(),
                     allow: true,
+                    expired: None,
                 },
             )
             .unwrap();

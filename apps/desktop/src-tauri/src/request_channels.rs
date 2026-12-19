@@ -59,6 +59,7 @@ pub fn lane(request: &Request) -> Lane {
         | Request::ImportSkillFiles { .. }
         | Request::SkillInfo { .. }
         | Request::AgentCommands { .. }
+        | Request::ProjectAgentPermissions { .. }
         | Request::AgentPermissions { .. }
         | Request::Models { .. }
         | Request::ModelsForProvider { .. }
