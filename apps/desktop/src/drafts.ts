@@ -79,6 +79,20 @@ export function patchScopedCanvasTask(
   };
 }
 const empty: Draft = { text: "", references: { scope: "", entries: [] } };
+
+export function isDraftNonEmpty(draft: Draft): boolean {
+  return Boolean(
+    draft.text.trim() ||
+    draft.skillCreator ||
+    (draft.quotes && draft.quotes.length > 0) ||
+    (draft.annotations && draft.annotations.length > 0) ||
+    draft.canvasTask ||
+    (draft.canvasTasksByScope &&
+      Object.keys(draft.canvasTasksByScope).length > 0) ||
+    draft.references.entries.length > 0,
+  );
+}
+
 /** App-lifetime memory only. Never write prompts, attachment paths or secrets to storage. */
 export class DraftStore {
   private drafts = new Map<string, Draft>();
@@ -121,6 +135,44 @@ export class DraftStore {
     if (this.drafts.has(key)) return;
     this.drafts.set(key, draft);
     this.listeners.forEach((listener) => listener());
+  }
+  canReceiveHandoff(
+    key: string,
+    incoming: Draft,
+  ): { ok: true } | { ok: false; reason: string } {
+    const existing = this.drafts.get(key);
+    if (!existing || !isDraftNonEmpty(existing)) {
+      return { ok: true };
+    }
+    if (
+      existing === incoming ||
+      JSON.stringify(existing) === JSON.stringify(incoming)
+    ) {
+      return { ok: true };
+    }
+    return {
+      ok: false,
+      reason:
+        "目标窗口中该对话已存在另一份未发送草稿，为避免覆盖已取消归位；请先处理目标窗口草稿后再试",
+    };
+  }
+  receiveHandoff(
+    key: string,
+    incoming: Draft,
+  ): { ok: true; draft: Draft } | { ok: false; reason: string } {
+    const check = this.canReceiveHandoff(key, incoming);
+    if (!check.ok) return check;
+    const adopted: Draft = {
+      ...incoming,
+      references: incoming.references ?? { scope: "", entries: [] },
+    };
+    this.versions.set(adopted, adopted);
+    this.drafts.set(key, adopted);
+    this.listeners.forEach((listener) => listener());
+    if (this.drafts.get(key) !== adopted) {
+      return { ok: false, reason: "目标窗口保存草稿失败，请稍后重试" };
+    }
+    return { ok: true, draft: adopted };
   }
   isCurrent(key: string, submitted: Draft) {
     const current = this.get(key);
