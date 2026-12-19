@@ -1079,4 +1079,220 @@ describe("ContextPage", () => {
       hasTail: true,
     });
   });
+
+  it("strips duplicate envelopes, batches five 220 KiB cross-host snapshots well below the 2 MiB RPC frame limit, and fails explicitly on >256 KiB bodies", async () => {
+    const TWO_MIB_FRAME_LIMIT = 2 * 1024 * 1024;
+    const body220KiB = "D".repeat(220 * 1024);
+    let returnOversizedBody = false;
+
+    const stagedBatches: Array<{
+      hostId: string;
+      sessionId: string;
+      frameBytes: number;
+      itemCount: number;
+      uris: string[];
+      envelopesEmpty: boolean;
+      bodyLengths: number[];
+    }> = [];
+    const submittedPrompts: string[] = [];
+
+    mockRequest.mockImplementation(async (hostId, req): Promise<Response> => {
+      if (req.method === "files") return { kind: "files", entries: [] };
+      if (req.method === "agent_commands") {
+        return { kind: "agent_commands", commands: [] };
+      }
+      if (req.method === "skills") {
+        return { kind: "skills", skills: [], warnings: [], truncated: false };
+      }
+      if (req.method === "context_hub_sync_project_policy") {
+        return { kind: "ok" };
+      }
+      if (req.method === "context_hub_verify_access") {
+        return {
+          kind: "context_hub_access",
+          allowed_global_connectors: ["builtin:notes"],
+          expected_target_path_fingerprint: "fp-local-core",
+          authorized_target_project_ids: ["proj-core"],
+          project_policy_registered: true,
+        };
+      }
+      if (req.method === "context_catalog") {
+        return {
+          kind: "context_catalog",
+          connectors: [],
+          items: [],
+          env_config: { default_global_connectors: ["builtin:notes"] },
+          project_config: {
+            project_id: "p-ssh-batch",
+            project_name: "batch-ssh",
+            project_path: "/home/work/batch-ssh",
+            path_fingerprint: "fp-ssh-batch",
+            watched_dirs: ["docs"],
+            include_globs: ["*.md"],
+            exclude_globs: [],
+            respect_gitignore: true,
+            has_repo_toml: false,
+            has_host_override: false,
+            filter_digest: "fd",
+            indexed_doc_count: 0,
+            indexed_turn_count: 0,
+            inherit_env_defaults: true,
+            enabled_global_connectors: [],
+            disabled_global_connectors: [],
+            path_changed_reauth_required: false,
+            peers: [
+              {
+                peer_host_id: "local",
+                peer_host_name: "本机",
+                peer_project_id: "proj-core",
+                peer_project_name: "core",
+                peer_project_path: "/Users/dev/core",
+                path_fingerprint: "fp-ssh-batch",
+                peer_path_fingerprint: "fp-local-core",
+                valid: true,
+                created_at: 1000,
+              },
+            ],
+          },
+          pending_auth_count: 0,
+          invalid_peer_count: 0,
+          warnings: [],
+        };
+      }
+      if (req.method === "context_read") {
+        const body = returnOversizedBody
+          ? "X".repeat(260 * 1024)
+          : `${body220KiB}_${req.uri}`;
+        return {
+          kind: "context_item",
+          detail: {
+            item: {
+              uri: req.uri,
+              scope_kind: "project",
+              scope_id: "proj-core",
+              connector_id: "builtin:project-docs",
+              connector_name: "项目文档",
+              kind: "project_doc",
+              title: `Doc ${req.uri}`,
+              breadcrumb: "docs/spec.md",
+              summary: "220 KiB cross-host spec",
+              trust_tier: "cross_project_reference",
+              token_estimate: 56000,
+              source_updated_at: 1000,
+              ingested_at: 1000,
+              origin_host_id: "local",
+              origin_project_id: "proj-core",
+              origin_project_name: "core",
+              origin_project_path: "/Users/dev/core",
+              editable: false,
+              deletable: false,
+              cached_fallback: false,
+            },
+            body,
+            envelope: `<continue-context uri="${req.uri}">\n${body}\n</continue-context>`,
+            sections: [],
+            related_uris: [],
+            truncated: false,
+          },
+        };
+      }
+      if (req.method === "stage_context_snapshots") {
+        const frameBytes = new TextEncoder().encode(
+          JSON.stringify({ id: 1, request: req }),
+        ).length;
+        if (frameBytes > TWO_MIB_FRAME_LIMIT) {
+          throw new Error("请求过大");
+        }
+        stagedBatches.push({
+          hostId,
+          sessionId: req.session_id,
+          frameBytes,
+          itemCount: req.items.length,
+          uris: req.items.map((i) => i.item.uri),
+          envelopesEmpty: req.items.every((i) => i.envelope === ""),
+          bodyLengths: req.items.map((i) => i.body.length),
+        });
+        return { kind: "ok" };
+      }
+      return { kind: "ok" };
+    });
+
+    const fiveRefs: ComposerReference[] = [1, 2, 3, 4, 5].map((n) => {
+      const uri = `ctx://local/core-proj-cor/doc/docs/spec-${n}.md`;
+      return {
+        path: uri,
+        name: `Spec ${n}`,
+        directory: false,
+        contextRef: {
+          uri,
+          connectorId: "builtin:project-docs",
+          connectorName: "项目文档",
+        },
+      };
+    });
+
+    function FiveLargeDocsHarness() {
+      const [val, setVal] = useState("汇总 5 篇大型架构文档");
+      const [refs, setRefs] = useState<{
+        scope: string;
+        entries: ComposerReference[];
+      }>({
+        scope: "ssh-devbox:p-ssh-batch:draft",
+        entries: fiveRefs,
+      });
+      return (
+        <Composer
+          agent="claude"
+          hostId="ssh-devbox"
+          projectId="p-ssh-batch"
+          connected
+          disabled={false}
+          sending={false}
+          sideChat={false}
+          hidden={false}
+          enableContextMentions
+          value={val}
+          onChange={setVal}
+          referenceState={refs}
+          onReferencesChange={setRefs}
+          onSubmit={async (prompt, options) => {
+            if (options?.beforeSend) {
+              await options.beforeSend("created-session-batch-5");
+            }
+            submittedPrompts.push(prompt);
+            return true;
+          }}
+          onOpenSubagents={() => {}}
+          placeholder="任务"
+          toolbar={(submit) => <button onClick={submit}>发送批量引用</button>}
+        />
+      );
+    }
+
+    render(<FiveLargeDocsHarness />);
+    fireEvent.click(screen.getByText("发送批量引用"));
+
+    await waitFor(() => expect(submittedPrompts).toHaveLength(1));
+    expect(stagedBatches.length).toBeGreaterThanOrEqual(2);
+    for (const batch of stagedBatches) {
+      expect(batch.hostId).toBe("ssh-devbox");
+      expect(batch.sessionId).toBe("created-session-batch-5");
+      expect(batch.envelopesEmpty).toBe(true);
+      expect(batch.frameBytes).toBeLessThanOrEqual(1150 * 1024);
+    }
+    expect(stagedBatches.flatMap((b) => b.uris)).toEqual(
+      fiveRefs.map((r) => r.path),
+    );
+
+    // Now test explicit failure when a snapshot body exceeds 256 KiB:
+    stagedBatches.length = 0;
+    submittedPrompts.length = 0;
+    returnOversizedBody = true;
+    fireEvent.click(screen.getByText("发送批量引用"));
+    await waitFor(() =>
+      expect(screen.getByText(/超过离线快照 256 KiB 上限/)).toBeTruthy(),
+    );
+    expect(stagedBatches).toHaveLength(0);
+    expect(submittedPrompts).toHaveLength(0);
+  });
 });

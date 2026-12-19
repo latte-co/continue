@@ -252,7 +252,12 @@ pub fn reconcile_project_docs(
     host_name: &str,
     project: &Project,
 ) -> Result<ProjectContextConfig> {
-    let stored = store.get_project_settings(&project.id)?;
+    let live_fp = canonical_path_fingerprint(&project.path);
+    let mut stored = store.get_project_settings(&project.id)?;
+    if !stored.path_fingerprint.is_empty() && stored.path_fingerprint != live_fp {
+        store.quarantine_project_on_path_change(host_id, &project.id, &live_fp)?;
+        stored = store.get_project_settings(&project.id)?;
+    }
     let project_path = Path::new(&project.path);
     let canonical_root = std::fs::canonicalize(project_path).ok();
     let (repo_key, common_git_dir) = canonical_root
@@ -785,7 +790,12 @@ pub fn build_project_context_config(
     filter_digest: String,
     same_host_project_path: impl FnMut(&str) -> Option<String>,
 ) -> Result<ProjectContextConfig> {
-    let stored = store.get_project_settings(&project.id)?;
+    let mut stored = store.get_project_settings(&project.id)?;
+    let live_fp = canonical_path_fingerprint(&project.path);
+    if !stored.path_fingerprint.is_empty() && stored.path_fingerprint != live_fp {
+        store.quarantine_project_on_path_change(self_host_id, &project.id, &live_fp)?;
+        stored = store.get_project_settings(&project.id)?;
+    }
     let mut scope_ids = vec![project.id.clone()];
     if let Some(rk) = &repo_key {
         scope_ids.push(rk.clone());
@@ -800,9 +810,7 @@ pub fn build_project_context_config(
         same_host_project_path,
     )?;
 
-    let live_fp = canonical_path_fingerprint(&project.path);
-    let path_changed_reauth_required =
-        !stored.path_fingerprint.is_empty() && stored.path_fingerprint != live_fp;
+    let path_changed_reauth_required = stored.reauth_required;
     let (inherit_env_defaults, enabled_global_connectors) = if path_changed_reauth_required {
         (false, Vec::new())
     } else {
@@ -846,15 +854,16 @@ pub fn save_project_context_config(
 ) -> Result<ProjectContextConfig> {
     let mut current = store.get_project_settings(&project.id)?;
     let live_fp = canonical_path_fingerprint(&project.path);
-    let was_quarantined =
-        !current.path_fingerprint.is_empty() && current.path_fingerprint != live_fp;
+    let was_quarantined = current.reauth_required
+        || (!current.path_fingerprint.is_empty() && current.path_fingerprint != live_fp);
     let touches_global_auth = input.inherit_env_defaults.is_some()
         || input.enabled_global_connectors.is_some()
         || input.disabled_global_connectors.is_some();
-    if was_quarantined && touches_global_auth {
+    if was_quarantined {
         current.inherit_env_defaults = false;
         current.enabled_global_connectors.clear();
         current.path_fingerprint = live_fp;
+        current.reauth_required = !touches_global_auth;
     } else if current.path_fingerprint.is_empty() {
         current.path_fingerprint = live_fp;
     }

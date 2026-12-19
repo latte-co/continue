@@ -334,11 +334,13 @@ export default function App() {
           method: "context_hub_sync_project_policy",
           host_id: hostId,
           project_id: cfg.project_id,
-          path_fingerprint: cfg.path_fingerprint,
-          inherit_env_defaults: true,
+          path_fingerprint: cfg.path_changed_reauth_required
+            ? "invalidated:reauth_required"
+            : cfg.path_fingerprint,
+          inherit_env_defaults: !cfg.path_changed_reauth_required,
           enabled_global_connectors: [],
           disabled_global_connectors: [],
-          bootstrap_only: true,
+          bootstrap_only: !cfg.path_changed_reauth_required,
         });
       })
       .catch(() => {});

@@ -15,8 +15,8 @@ use crate::{
     },
     context_store::{
         BUILTIN_NOTES_ID, BUILTIN_PEERS_ID, BindPeerLinkParams, ContextItemQuery, ContextStore,
-        HubPeerGrant, HubProjectPolicy, InboundPeerGrant, canonical_path_fingerprint,
-        derive_repo_key_and_common_git_dir, now_epoch_secs,
+        HubPeerGrant, HubProjectPolicy, InboundPeerGrant, MAX_STORED_BODY_BYTES,
+        canonical_path_fingerprint, derive_repo_key_and_common_git_dir, now_epoch_secs,
     },
     peer_sessions::{self, PeerHub},
     providers::ProviderStore,
@@ -1691,6 +1691,7 @@ impl Service {
                     host_id: "local".to_owned(),
                     project_id: project.id.clone(),
                     path_fingerprint: cfg.path_fingerprint.clone(),
+                    reauth_required: cfg.path_changed_reauth_required,
                     inherit_env_defaults: cfg.inherit_env_defaults,
                     enabled_global_connectors: cfg.enabled_global_connectors.clone(),
                     disabled_global_connectors: cfg.disabled_global_connectors.clone(),
@@ -1965,10 +1966,16 @@ impl Service {
         )?;
 
         let redactor = peer_sessions::host_redactor(&self.providers);
-        let current_target_label = format!("{self_host_id}:{}", project.path);
         let mut authorized_items = Vec::with_capacity(items.len());
 
         for mut item in items {
+            if item.body.len() > MAX_STORED_BODY_BYTES {
+                bail!(
+                    "snapshot_too_large: 快照 `{}` 正文超过 256 KiB 上限（当前 {} 字节）",
+                    item.item.uri,
+                    item.body.len()
+                );
+            }
             let trimmed_uri = item.item.uri.trim();
             if trimmed_uri.starts_with("ctx://global/") {
                 let cid = crate::context_docs::infer_connector_id_from_uri(trimmed_uri);
@@ -2019,12 +2026,16 @@ impl Service {
                     }
                 }
             }
-            redact_item_detail(
-                &redactor,
-                &mut item,
-                &self_host_id,
-                Some(&current_target_label),
-            );
+            redact_item_summary(&redactor, &mut item.item);
+            item.body = peer_sessions::redact_outbound_text(&redactor, &item.body);
+            if item.body.len() > MAX_STORED_BODY_BYTES {
+                bail!(
+                    "snapshot_too_large: 快照 `{}` 脱敏后正文超过 256 KiB 上限（当前 {} 字节）",
+                    item.item.uri,
+                    item.body.len()
+                );
+            }
+            item.envelope.clear();
             authorized_items.push(item);
         }
 
@@ -2119,6 +2130,11 @@ impl Service {
         {
             bail!("项目全局连接器策略同步缺少主机、项目或路径指纹");
         }
+        if !bootstrap_only && path_fingerprint.starts_with("invalidated:") {
+            self.context_store
+                .quarantine_hub_project_policy(&host_id, &project_id)?;
+            return Ok(Response::Ok);
+        }
         if bootstrap_only {
             self.context_store.bootstrap_hub_project_policy(
                 &host_id,
@@ -2131,6 +2147,7 @@ impl Service {
                     host_id,
                     project_id,
                     path_fingerprint,
+                    reauth_required: false,
                     inherit_env_defaults,
                     enabled_global_connectors,
                     disabled_global_connectors,
@@ -2177,32 +2194,40 @@ impl Service {
             .context_store
             .get_hub_project_policy(&origin_host_id, &origin_project_id)?
         {
-            if origin_path_fingerprint.trim().is_empty()
-                || policy.path_fingerprint != origin_path_fingerprint
+            if !policy.path_fingerprint.is_empty()
+                && (origin_path_fingerprint.trim().is_empty()
+                    || policy.path_fingerprint != origin_path_fingerprint)
             {
+                let _ = self
+                    .context_store
+                    .quarantine_hub_project_policy(&origin_host_id, &origin_project_id);
                 bail!(
                     "authorization_invalidated_path_changed: 远端项目目录已变更，桌面端全局连接器授权已失效"
                 );
             }
-            let mut set: BTreeSet<String> = if policy.inherit_env_defaults {
-                env_cfg
-                    .default_global_connectors
-                    .iter()
-                    .filter(|id| enabled_global.contains(*id))
-                    .cloned()
-                    .collect()
+            if policy.reauth_required {
+                Vec::new()
             } else {
-                BTreeSet::new()
-            };
-            for add in &policy.enabled_global_connectors {
-                if enabled_global.contains(add) {
-                    set.insert(add.clone());
+                let mut set: BTreeSet<String> = if policy.inherit_env_defaults {
+                    env_cfg
+                        .default_global_connectors
+                        .iter()
+                        .filter(|id| enabled_global.contains(*id))
+                        .cloned()
+                        .collect()
+                } else {
+                    BTreeSet::new()
+                };
+                for add in &policy.enabled_global_connectors {
+                    if enabled_global.contains(add) {
+                        set.insert(add.clone());
+                    }
                 }
+                for rem in &policy.disabled_global_connectors {
+                    set.remove(rem);
+                }
+                set.into_iter().collect()
             }
-            for rem in &policy.disabled_global_connectors {
-                set.remove(rem);
-            }
-            set.into_iter().collect()
         } else {
             project_policy_registered = false;
             Vec::new()

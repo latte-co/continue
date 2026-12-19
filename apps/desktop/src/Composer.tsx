@@ -942,7 +942,21 @@ function ComposerInner(props: Props, handle: ForwardedRef<ComposerHandle>) {
           let globalCatRes: import("./protocol").Response | null = null;
 
           if (isRemoteProject) {
-            if (remoteProjCfg && !remoteProjCfg.path_changed_reauth_required) {
+            if (remoteProjCfg && remoteProjCfg.path_changed_reauth_required) {
+              await request("local", {
+                method: "context_hub_sync_project_policy",
+                host_id: hostId,
+                project_id: remoteProjCfg.project_id,
+                path_fingerprint: "invalidated:reauth_required",
+                inherit_env_defaults: false,
+                enabled_global_connectors: [],
+                disabled_global_connectors: [],
+                bootstrap_only: false,
+              }).catch(() => {});
+            } else if (
+              remoteProjCfg &&
+              !remoteProjCfg.path_changed_reauth_required
+            ) {
               await request("local", {
                 method: "context_hub_sync_project_policy",
                 host_id: hostId,
@@ -2003,16 +2017,22 @@ function ComposerInner(props: Props, handle: ForwardedRef<ComposerHandle>) {
               : cid;
           };
 
-          if (hostId !== "local" && !projCfg.path_changed_reauth_required) {
+          if (hostId !== "local") {
             await request("local", {
               method: "context_hub_sync_project_policy",
               host_id: hostId,
               project_id: projCfg.project_id,
-              path_fingerprint: projCfg.path_fingerprint,
-              inherit_env_defaults: projCfg.inherit_env_defaults,
-              enabled_global_connectors: projCfg.enabled_global_connectors,
+              path_fingerprint: projCfg.path_changed_reauth_required
+                ? "invalidated:reauth_required"
+                : projCfg.path_fingerprint,
+              inherit_env_defaults: projCfg.path_changed_reauth_required
+                ? false
+                : projCfg.inherit_env_defaults,
+              enabled_global_connectors: projCfg.path_changed_reauth_required
+                ? []
+                : projCfg.enabled_global_connectors,
               disabled_global_connectors: projCfg.disabled_global_connectors,
-              bootstrap_only: true,
+              bootstrap_only: !projCfg.path_changed_reauth_required,
             }).catch(() => undefined);
           }
 
@@ -2191,12 +2211,65 @@ function ComposerInner(props: Props, handle: ForwardedRef<ComposerHandle>) {
           }
 
           if (validDetails.length > 0) {
+            const utf8Encoder = new TextEncoder();
+            const MAX_SNAPSHOT_BODY_BYTES = 256 * 1024;
+            const MAX_STAGE_SNAPSHOT_RPC_BYTES = 1024 * 1024; // 1 MiB target batch (< 2 MiB MAX_FRAME)
+            const HARD_SINGLE_SNAPSHOT_RPC_BYTES = 1800 * 1024;
+            const MAX_STAGE_BATCH_ITEMS = 32;
+
+            const batches: import("./protocol").ContextItemDetail[][] = [];
+            let currentBatch: import("./protocol").ContextItemDetail[] = [];
+            let currentBatchBytes = 2; // "[]"
+
+            for (const detail of validDetails) {
+              const bodyBytes = utf8Encoder.encode(detail.body).length;
+              if (bodyBytes > MAX_SNAPSHOT_BODY_BYTES) {
+                throw new Error(
+                  `引用「${detail.item.title || detail.item.uri}」正文（${bodyBytes} B）超过离线快照 256 KiB 上限，请按章节引用或精简后再发送。`,
+                );
+              }
+              // Strip duplicate `envelope` before transport & SQLite staging; the execution host
+              // reconstructs `<continue-context>` envelopes dynamically on read.
+              const compact: import("./protocol").ContextItemDetail = {
+                ...detail,
+                envelope: "",
+              };
+              const itemJsonBytes = utf8Encoder.encode(
+                JSON.stringify(compact),
+              ).length;
+              if (itemJsonBytes > HARD_SINGLE_SNAPSHOT_RPC_BYTES) {
+                throw new Error(
+                  `引用「${detail.item.title || detail.item.uri}」序列化快照（${itemJsonBytes} B）超过单帧传输上限，无法暂存。`,
+                );
+              }
+              const addedBytes =
+                (currentBatch.length > 0 ? 1 : 0) + itemJsonBytes;
+              if (
+                currentBatch.length > 0 &&
+                (currentBatchBytes + addedBytes >
+                  MAX_STAGE_SNAPSHOT_RPC_BYTES ||
+                  currentBatch.length >= MAX_STAGE_BATCH_ITEMS)
+              ) {
+                batches.push(currentBatch);
+                currentBatch = [compact];
+                currentBatchBytes = 2 + itemJsonBytes;
+              } else {
+                currentBatch.push(compact);
+                currentBatchBytes += addedBytes;
+              }
+            }
+            if (currentBatch.length > 0) {
+              batches.push(currentBatch);
+            }
+
             pendingSnapshotStaging = async (targetSessionId: string) => {
-              await request(hostId, {
-                method: "stage_context_snapshots",
-                session_id: targetSessionId,
-                items: validDetails,
-              });
+              for (const batch of batches) {
+                await request(hostId, {
+                  method: "stage_context_snapshots",
+                  session_id: targetSessionId,
+                  items: batch,
+                });
+              }
             };
           }
         }

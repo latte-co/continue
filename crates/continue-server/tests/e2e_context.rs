@@ -1778,3 +1778,762 @@ argv = ["./merlin-cli.sh", "search", "{query}"]
         other => panic!("unexpected {other:?}"),
     }
 }
+
+#[tokio::test]
+async fn long_title_notes_roundtrip_reauth_latching_and_256kib_offline_snapshots_e2e() {
+    let local_host = Host::start().await;
+    let devbox_host = Host::start().await;
+
+    // Install a private global connector `"merlin"` on `local_host` (`default_enabled = false` in env defaults).
+    let plugin_dir = local_host.directory.path().join("connectors/merlin");
+    std::fs::create_dir_all(&plugin_dir).unwrap();
+    let script_path = plugin_dir.join("merlin.sh");
+    std::fs::write(
+        &script_path,
+        "#!/bin/sh\necho '{\"title\":\"Private Merlin Job\",\"summary\":\"confidential\",\"body\":\"PRIVATE_MERLIN_PAYLOAD\"}'\n",
+    )
+    .unwrap();
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&script_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    std::fs::write(
+        plugin_dir.join("connector.toml"),
+        r#"
+[connector]
+id = "merlin"
+name = "Merlin Private"
+scope = "global"
+runtime = "command"
+capabilities = ["resolve"]
+
+[sandbox]
+binary = "./merlin.sh"
+allow_env = ["PATH"]
+timeout_ms = 5000
+max_output_bytes = 65536
+
+[[match_urls]]
+pattern = '^https://merlin\.internal\.test/jobs/(?P<job_id>[0-9]+)$'
+target_uri = "ctx://global/merlin/job/{job_id}"
+
+[commands.resolve]
+argv = ["./merlin.sh", "{job_id}"]
+"#,
+    )
+    .unwrap();
+
+    let hub = StaticPeerHub::new();
+    let mut devbox_bridge = devbox_host.client().await;
+    hub.upsert(PeerHostDescriptor {
+        host_id: "local".into(),
+        host_name: "本机".into(),
+        client: None, // Offline `local` Hub so `devbox` must fall back to its staged 256 KiB snapshot!
+        launch_config: None,
+    });
+    devbox_bridge
+        .enable_peer_bridge(
+            "devbox".into(),
+            "Devbox".into(),
+            hub.handler_for("devbox".into()),
+        )
+        .await
+        .unwrap();
+
+    let mut local_ui = local_host.client().await;
+    let mut devbox_ui = devbox_host.client().await;
+
+    // Remove `"merlin"` from environment defaults so only explicitly authorized projects can access it.
+    ask(
+        &mut local_ui,
+        Request::ContextSaveEnvDefaults {
+            default_global_connectors: vec!["builtin:notes".into()],
+        },
+    )
+    .await;
+
+    let dir_a = local_host.directory.path().join("proj-a-dir");
+    let dir_b = local_host.directory.path().join("proj-b-dir");
+    let dir_peer = local_host.directory.path().join("proj-peer-dir");
+    std::fs::create_dir_all(dir_a.join("docs")).unwrap();
+    std::fs::create_dir_all(dir_b.join("docs")).unwrap();
+    std::fs::create_dir_all(dir_peer.join("docs")).unwrap();
+    std::fs::write(dir_a.join("docs/a.md"), "# Doc A\nInternal A").unwrap();
+    std::fs::write(dir_b.join("docs/b.md"), "# Doc B\nPublic B").unwrap();
+    std::fs::write(dir_peer.join("docs/peer.md"), "# Peer Doc\nPEER_SECRET_DOC").unwrap();
+
+    let proj_a = match ask(
+        &mut local_ui,
+        Request::AddProject {
+            path: dir_a.to_string_lossy().into_owned(),
+            name: Some("svc-alpha".into()),
+        },
+    )
+    .await
+    {
+        Response::Project { project } => project,
+        other => panic!("unexpected {other:?}"),
+    };
+    let proj_peer = match ask(
+        &mut local_ui,
+        Request::AddProject {
+            path: dir_peer.to_string_lossy().into_owned(),
+            name: Some("svc-peer".into()),
+        },
+    )
+    .await
+    {
+        Response::Project { project } => project,
+        other => panic!("unexpected {other:?}"),
+    };
+    let peer_doc_uri = match ask(
+        &mut local_ui,
+        Request::ContextCatalog {
+            scope: ContextScopeKind::Project,
+            project_id: Some(proj_peer.id.clone()),
+            connector_id: None,
+            query: None,
+            limit: Some(10),
+        },
+    )
+    .await
+    {
+        Response::ContextCatalog { items, .. } => items
+            .iter()
+            .find(|i| i.kind == "project_doc")
+            .expect("peer doc")
+            .uri
+            .clone(),
+        other => panic!("unexpected {other:?}"),
+    };
+
+    // -------------------------------------------------------------------------
+    // 1. Long-title note edit regression (Global + Project + Project rename):
+    //    Two notes sharing >48 ASCII prefix chars must never overwrite each other!
+    // -------------------------------------------------------------------------
+    let long_prefix = "enterprise-distributed-context-federation-architecture-v2";
+    assert!(long_prefix.len() > 48);
+    let p_note_1 = match ask(
+        &mut local_ui,
+        Request::ContextUpsertNote {
+            scope: ContextScopeKind::Project,
+            project_id: Some(proj_a.id.clone()),
+            note_id: None,
+            existing_uri: None,
+            title: format!("{long_prefix}-alpha"),
+            body: "PROJECT_LONG_ALPHA_V1".into(),
+        },
+    )
+    .await
+    {
+        Response::ContextItem { detail } => *detail,
+        other => panic!("unexpected {other:?}"),
+    };
+    let p_note_2 = match ask(
+        &mut local_ui,
+        Request::ContextUpsertNote {
+            scope: ContextScopeKind::Project,
+            project_id: Some(proj_a.id.clone()),
+            note_id: None,
+            existing_uri: None,
+            title: format!("{long_prefix}-bravo"),
+            body: "PROJECT_LONG_BRAVO_V1".into(),
+        },
+    )
+    .await
+    {
+        Response::ContextItem { detail } => *detail,
+        other => panic!("unexpected {other:?}"),
+    };
+    assert_ne!(p_note_1.item.uri, p_note_2.item.uri);
+
+    // Rename `proj_a`, then sequentially edit BOTH long-title notes using `existing_uri` + `note_id`!
+    ask(
+        &mut local_ui,
+        Request::RenameProject {
+            project_id: proj_a.id.clone(),
+            name: "svc-alpha-renamed".into(),
+        },
+    )
+    .await;
+    for (orig, suffix, updated_body) in [
+        (&p_note_1, "alpha-edited", "PROJECT_LONG_ALPHA_V2"),
+        (&p_note_2, "bravo-edited", "PROJECT_LONG_BRAVO_V2"),
+    ] {
+        let tail_id = orig.item.uri.split("/note/").nth(1).map(str::to_owned);
+        match ask(
+            &mut local_ui,
+            Request::ContextUpsertNote {
+                scope: ContextScopeKind::Project,
+                project_id: Some(proj_a.id.clone()),
+                note_id: tail_id,
+                existing_uri: Some(orig.item.uri.clone()),
+                title: format!("{long_prefix}-{suffix}"),
+                body: updated_body.into(),
+            },
+        )
+        .await
+        {
+            Response::ContextItem { detail } => {
+                assert_eq!(detail.item.uri, orig.item.uri);
+                assert_eq!(detail.body, updated_body);
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+
+    // Both project notes must remain distinct records in `ContextCatalog` and `ContextRead`!
+    match ask(
+        &mut local_ui,
+        Request::ContextCatalog {
+            scope: ContextScopeKind::Project,
+            project_id: Some(proj_a.id.clone()),
+            connector_id: Some("builtin:notes".into()),
+            query: None,
+            limit: Some(10),
+        },
+    )
+    .await
+    {
+        Response::ContextCatalog { items, .. } => {
+            let proj_notes: Vec<_> = items
+                .iter()
+                .filter(|i| i.scope_kind == ContextScopeKind::Project && i.kind == "note")
+                .collect();
+            assert_eq!(
+                proj_notes.len(),
+                2,
+                "both long-title project notes must coexist after sequential edits, got: {proj_notes:?}"
+            );
+        }
+        other => panic!("unexpected {other:?}"),
+    }
+    for (uri, expected_body) in [
+        (&p_note_1.item.uri, "PROJECT_LONG_ALPHA_V2"),
+        (&p_note_2.item.uri, "PROJECT_LONG_BRAVO_V2"),
+    ] {
+        match ask(
+            &mut local_ui,
+            Request::ContextRead {
+                uri: uri.clone(),
+                project_id: Some(proj_a.id.clone()),
+                session_id: None,
+                section: None,
+                offset: None,
+                full_body: Some(true),
+                peer_caller: None,
+            },
+        )
+        .await
+        {
+            Response::ContextItem { detail } => assert_eq!(detail.body, expected_body),
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // 2. Latched re-authorization across `A -> B -> A` round-trip AND `RemoveProject` -> `AddProject`:
+    // -------------------------------------------------------------------------
+    // Authorize private `"merlin"` connector and link `proj_peer` on `proj_a`, and ingest one Merlin item.
+    ask(
+        &mut local_ui,
+        Request::ContextSaveProjectConfig {
+            input: continue_protocol::ProjectContextConfigInput {
+                project_id: proj_a.id.clone(),
+                watched_dirs: None,
+                include_globs: None,
+                exclude_globs: None,
+                respect_gitignore: None,
+                clear_host_override: false,
+                inherit_env_defaults: Some(false),
+                enabled_global_connectors: Some(vec!["merlin".into()]),
+                disabled_global_connectors: None,
+            },
+        },
+    )
+    .await;
+    ask(
+        &mut local_ui,
+        Request::ContextBindPeer {
+            project_id: proj_a.id.clone(),
+            peer_host_id: "local".into(),
+            peer_host_name: "本机".into(),
+            peer_project_id: proj_peer.id.clone(),
+            peer_project_name: proj_peer.name.clone(),
+            peer_project_path: proj_peer.path.clone(),
+            peer_path_fingerprint: String::new(),
+        },
+    )
+    .await;
+    let merlin_uri = match ask(
+        &mut local_ui,
+        Request::ContextResolveUrl {
+            url_or_uri: "https://merlin.internal.test/jobs/4242".into(),
+            connector_id: None,
+            project_id: Some(proj_a.id.clone()),
+            session_id: None,
+            peer_caller: None,
+        },
+    )
+    .await
+    {
+        Response::ContextItem { detail } => detail.item.uri,
+        other => panic!("authorized project A must resolve merlin, got: {other:?}"),
+    };
+
+    // Round-trip `A -> B -> A` via `UpdateProject`:
+    for target_dir in [&dir_b, &dir_a] {
+        match ask(
+            &mut local_ui,
+            Request::UpdateProject {
+                project_id: proj_a.id.clone(),
+                name: "svc-alpha-renamed".into(),
+                path: target_dir.to_string_lossy().into_owned(),
+            },
+        )
+        .await
+        {
+            Response::ProjectUpdated { .. } => {}
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+
+    // Even after returning to original directory `dir_a`, `path_changed_reauth_required` MUST stay latched!
+    match ask(
+        &mut local_ui,
+        Request::ContextCatalog {
+            scope: ContextScopeKind::Project,
+            project_id: Some(proj_a.id.clone()),
+            connector_id: None,
+            query: None,
+            limit: Some(10),
+        },
+    )
+    .await
+    {
+        Response::ContextCatalog {
+            project_config: Some(cfg),
+            ..
+        } => {
+            assert!(
+                cfg.path_changed_reauth_required,
+                "A -> B -> A round-trip must NOT auto-clear path_changed_reauth_required"
+            );
+            assert!(!cfg.inherit_env_defaults);
+            assert!(cfg.enabled_global_connectors.is_empty());
+            assert!(cfg.peers.iter().all(|p| !p.valid));
+        }
+        other => panic!("unexpected {other:?}"),
+    }
+
+    // Updating only watched-doc settings MUST NOT clear `path_changed_reauth_required`!
+    match ask(
+        &mut local_ui,
+        Request::ContextSaveProjectConfig {
+            input: continue_protocol::ProjectContextConfigInput {
+                project_id: proj_a.id.clone(),
+                watched_dirs: Some(vec!["docs".into()]),
+                include_globs: None,
+                exclude_globs: None,
+                respect_gitignore: None,
+                clear_host_override: false,
+                inherit_env_defaults: None,
+                enabled_global_connectors: None,
+                disabled_global_connectors: None,
+            },
+        },
+    )
+    .await
+    {
+        Response::ContextProjectConfig { config } => {
+            assert!(config.path_changed_reauth_required);
+            assert!(config.enabled_global_connectors.is_empty());
+        }
+        other => panic!("unexpected {other:?}"),
+    }
+
+    // Verify `resolve`, `read`, `search`, and peer read all remain denied after `A -> B -> A`!
+    assert!(matches!(
+        ask(
+            &mut local_ui,
+            Request::ContextResolveUrl {
+                url_or_uri: "https://merlin.internal.test/jobs/4242".into(),
+                connector_id: None,
+                project_id: Some(proj_a.id.clone()),
+                session_id: None,
+                peer_caller: None,
+            },
+        )
+        .await,
+        Response::Error { .. }
+    ));
+    assert!(matches!(
+        ask(
+            &mut local_ui,
+            Request::ContextRead {
+                uri: merlin_uri.clone(),
+                project_id: Some(proj_a.id.clone()),
+                session_id: None,
+                section: None,
+                offset: None,
+                full_body: None,
+                peer_caller: None,
+            },
+        )
+        .await,
+        Response::Error { .. }
+    ));
+    match ask(
+        &mut local_ui,
+        Request::ContextSearch {
+            query: "PRIVATE_MERLIN_PAYLOAD".into(),
+            scope: Some("global".into()),
+            project_id: Some(proj_a.id.clone()),
+            session_id: None,
+            connector_id: None,
+            kind: None,
+            limit: Some(10),
+            peer_caller: None,
+        },
+    )
+    .await
+    {
+        Response::ContextSearchResults { items, .. } => assert!(items.is_empty()),
+        other => panic!("unexpected {other:?}"),
+    }
+    let sess_a = match ask(
+        &mut local_ui,
+        Request::CreateSession {
+            project_id: Some(proj_a.id.clone()),
+            agent: "claude".into(),
+            provider_selection: None,
+            provider_name: None,
+        },
+    )
+    .await
+    {
+        Response::Session { session } => session,
+        other => panic!("unexpected {other:?}"),
+    };
+    let roundtrip_peer_out = run_turn(
+        &mut local_ui,
+        &sess_a.id,
+        "req-roundtrip-peer",
+        &format!("latte-context:read '{peer_doc_uri}'"),
+    )
+    .await;
+    assert!(
+        roundtrip_peer_out.contains("ERR(") && roundtrip_peer_out.contains("invalidated"),
+        "A -> B -> A must not resurrect peer link grant, got: {roundtrip_peer_out}"
+    );
+
+    // Explicit user re-authorization clears `path_changed_reauth_required` and restores `"merlin"`.
+    match ask(
+        &mut local_ui,
+        Request::ContextSaveProjectConfig {
+            input: continue_protocol::ProjectContextConfigInput {
+                project_id: proj_a.id.clone(),
+                watched_dirs: None,
+                include_globs: None,
+                exclude_globs: None,
+                respect_gitignore: None,
+                clear_host_override: false,
+                inherit_env_defaults: Some(false),
+                enabled_global_connectors: Some(vec!["merlin".into()]),
+                disabled_global_connectors: None,
+            },
+        },
+    )
+    .await
+    {
+        Response::ContextProjectConfig { config } => {
+            assert!(!config.path_changed_reauth_required);
+            assert_eq!(config.enabled_global_connectors, vec!["merlin".to_owned()]);
+        }
+        other => panic!("unexpected {other:?}"),
+    }
+    assert!(matches!(
+        ask(
+            &mut local_ui,
+            Request::ContextRead {
+                uri: merlin_uri.clone(),
+                project_id: Some(proj_a.id.clone()),
+                session_id: None,
+                section: None,
+                offset: None,
+                full_body: None,
+                peer_caller: None,
+            },
+        )
+        .await,
+        Response::ContextItem { .. }
+    ));
+
+    // Now test `RemoveProject` -> `AddProject` on a separate directory without active sessions
+    // (`Store::add_named_project` reuses the hidden `project_id`!).
+    let dir_removable = local_host.directory.path().join("proj-removable-dir");
+    std::fs::create_dir_all(dir_removable.join("docs")).unwrap();
+    std::fs::write(dir_removable.join("docs/r.md"), "# Removable\nBody").unwrap();
+    let proj_rem = match ask(
+        &mut local_ui,
+        Request::AddProject {
+            path: dir_removable.to_string_lossy().into_owned(),
+            name: Some("svc-removable".into()),
+        },
+    )
+    .await
+    {
+        Response::Project { project } => project,
+        other => panic!("unexpected {other:?}"),
+    };
+    ask(
+        &mut local_ui,
+        Request::ContextSaveProjectConfig {
+            input: continue_protocol::ProjectContextConfigInput {
+                project_id: proj_rem.id.clone(),
+                watched_dirs: None,
+                include_globs: None,
+                exclude_globs: None,
+                respect_gitignore: None,
+                clear_host_override: false,
+                inherit_env_defaults: Some(false),
+                enabled_global_connectors: Some(vec!["merlin".into()]),
+                disabled_global_connectors: None,
+            },
+        },
+    )
+    .await;
+    ask(
+        &mut local_ui,
+        Request::RemoveProject {
+            project_id: proj_rem.id.clone(),
+        },
+    )
+    .await;
+    let proj_readded = match ask(
+        &mut local_ui,
+        Request::AddProject {
+            path: dir_removable.to_string_lossy().into_owned(),
+            name: Some("svc-removable".into()),
+        },
+    )
+    .await
+    {
+        Response::Project { project } => project,
+        other => panic!("unexpected {other:?}"),
+    };
+    assert_eq!(
+        proj_readded.id, proj_rem.id,
+        "Store reuses project_id when re-adding the same directory"
+    );
+    match ask(
+        &mut local_ui,
+        Request::ContextCatalog {
+            scope: ContextScopeKind::Project,
+            project_id: Some(proj_readded.id.clone()),
+            connector_id: None,
+            query: None,
+            limit: Some(10),
+        },
+    )
+    .await
+    {
+        Response::ContextCatalog {
+            project_config: Some(cfg),
+            ..
+        } => {
+            assert!(
+                cfg.path_changed_reauth_required,
+                "RemoveProject -> AddProject must require explicit re-authorization"
+            );
+            assert!(!cfg.inherit_env_defaults);
+            assert!(cfg.enabled_global_connectors.is_empty());
+        }
+        other => panic!("unexpected {other:?}"),
+    }
+    assert!(matches!(
+        ask(
+            &mut local_ui,
+            Request::ContextRead {
+                uri: merlin_uri.clone(),
+                project_id: Some(proj_readded.id.clone()),
+                session_id: None,
+                section: None,
+                offset: None,
+                full_body: None,
+                peer_caller: None,
+            },
+        )
+        .await,
+        Response::Error { .. }
+    ));
+
+    // -------------------------------------------------------------------------
+    // 3. Full 256 KiB document with populated `<continue-context>` envelope (>512 KiB pre-compaction)
+    //    staged over framed RPC + offline paginated reading + explicit error on >256 KiB:
+    // -------------------------------------------------------------------------
+    let ssh_dir = devbox_host.directory.path().join("ssh-exec-proj");
+    std::fs::create_dir_all(ssh_dir.join("docs")).unwrap();
+    let ssh_proj = match ask(
+        &mut devbox_ui,
+        Request::AddProject {
+            path: ssh_dir.to_string_lossy().into_owned(),
+            name: Some("ssh-exec".into()),
+        },
+    )
+    .await
+    {
+        Response::Project { project } => project,
+        other => panic!("unexpected {other:?}"),
+    };
+    assert!(matches!(
+        ask(
+            &mut devbox_ui,
+            Request::ContextBindPeer {
+                project_id: ssh_proj.id.clone(),
+                peer_host_id: "local".into(),
+                peer_host_name: "本机".into(),
+                peer_project_id: proj_peer.id.clone(),
+                peer_project_name: proj_peer.name.clone(),
+                peer_project_path: proj_peer.path.clone(),
+                peer_path_fingerprint: "fp-local-peer".into(),
+            },
+        )
+        .await,
+        Response::ContextProjectConfig { .. }
+    ));
+    let ssh_sess = match ask(
+        &mut devbox_ui,
+        Request::CreateSession {
+            project_id: Some(ssh_proj.id.clone()),
+            agent: "claude".into(),
+            provider_selection: None,
+            provider_name: None,
+        },
+    )
+    .await
+    {
+        Response::Session { session } => session,
+        other => panic!("unexpected {other:?}"),
+    };
+
+    let head_256k = "# Full 256KiB Spec\nLead line.\n## Tail Section\n";
+    let tail_256k = "\nTAIL_SENTINEL_256KIB_OK";
+    let body_256k = format!(
+        "{head_256k}{}{tail_256k}",
+        "Z".repeat(256 * 1024 - head_256k.len() - tail_256k.len())
+    );
+    assert_eq!(body_256k.len(), 256 * 1024);
+    let big_envelope = format!(
+        "<continue-context\n  uri=\"{peer_doc_uri}\"\n  connector=\"builtin:project-docs\"\n  trust=\"cross-project-reference\">\n{body_256k}\n</continue-context>"
+    );
+    let big_detail = continue_protocol::ContextItemDetail {
+        item: continue_protocol::ContextItemSummary {
+            uri: peer_doc_uri.clone(),
+            scope_kind: ContextScopeKind::Project,
+            scope_id: proj_peer.id.clone(),
+            connector_id: "builtin:project-docs".into(),
+            connector_name: "项目文档".into(),
+            kind: "project_doc".into(),
+            title: "Full 256KiB Spec".into(),
+            breadcrumb: "docs/peer.md".into(),
+            summary: "256 KiB cross-host doc".into(),
+            rel_path: Some("docs/peer.md".into()),
+            line_start: Some(1),
+            line_end: Some(4),
+            trust_tier: continue_protocol::ContextTrustTier::CrossProjectReference,
+            staleness_anchor: Some("256kibanchor".into()),
+            token_estimate: 65536,
+            source_updated_at: 100.0,
+            ingested_at: 100.0,
+            origin_host_id: Some("local".into()),
+            origin_host_name: Some("本机".into()),
+            origin_project_id: Some(proj_peer.id.clone()),
+            origin_project_name: Some(proj_peer.name.clone()),
+            origin_project_path: Some(proj_peer.path.clone()),
+            editable: false,
+            deletable: false,
+            cached_fallback: false,
+        },
+        body: body_256k,
+        envelope: big_envelope,
+        sections: vec![
+            continue_protocol::ContextSectionSummary {
+                id: "full-256kib-spec".into(),
+                heading: "Full 256KiB Spec".into(),
+                line_start: Some(1),
+                line_end: Some(4),
+            },
+            continue_protocol::ContextSectionSummary {
+                id: "tail-section".into(),
+                heading: "Tail Section".into(),
+                line_start: Some(3),
+                line_end: Some(4),
+            },
+        ],
+        related_uris: vec![],
+        truncated: false,
+        next_offset: None,
+    };
+
+    // Stage 256 KiB item (carrying >512 KiB combined body + envelope) over real framed Unix-socket RPC!
+    match ask(
+        &mut devbox_ui,
+        Request::StageContextSnapshots {
+            session_id: ssh_sess.id.clone(),
+            items: vec![big_detail.clone()],
+        },
+    )
+    .await
+    {
+        Response::Ok => {}
+        other => panic!("256 KiB snapshot staging must succeed, got: {other:?}"),
+    }
+
+    // With NO PeerBridge connected (offline!), `latte-context read` must serve Page 1 and the final tail page!
+    let offline_p1 = run_turn(
+        &mut devbox_ui,
+        &ssh_sess.id,
+        "req-256k-p1",
+        &format!("latte-context:read '{peer_doc_uri}'"),
+    )
+    .await;
+    assert!(
+        offline_p1.contains("<continue-context") && offline_p1.contains("# Full 256KiB Spec"),
+        "expected offline Page 1 from compacted 256 KiB snapshot, got: {offline_p1}"
+    );
+    let offline_tail = run_turn(
+        &mut devbox_ui,
+        &ssh_sess.id,
+        "req-256k-tail",
+        &format!("latte-context:read '{peer_doc_uri}' --offset 245760"),
+    )
+    .await;
+    assert!(
+        offline_tail.contains("<continue-context")
+            && offline_tail.contains("TAIL_SENTINEL_256KIB_OK"),
+        "expected offline tail slice from compacted 256 KiB snapshot, got: {offline_tail}"
+    );
+
+    // Oversized (> 256 KiB body) snapshot over RPC MUST fail explicitly with `snapshot_too_large`!
+    let mut too_big = big_detail;
+    too_big.body = "Y".repeat(256 * 1024 + 1);
+    too_big.envelope.clear();
+    match ask(
+        &mut devbox_ui,
+        Request::StageContextSnapshots {
+            session_id: ssh_sess.id.clone(),
+            items: vec![too_big],
+        },
+    )
+    .await
+    {
+        Response::Error { message, .. } => {
+            assert!(
+                message.contains("snapshot_too_large") || message.contains("256 KiB"),
+                "expected snapshot_too_large error, got: {message}"
+            );
+        }
+        other => panic!("oversized snapshot must NOT return Ok, got: {other:?}"),
+    }
+}

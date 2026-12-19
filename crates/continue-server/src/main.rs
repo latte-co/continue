@@ -3488,15 +3488,19 @@ async fn dispatch_admitted(
                     }
                     closed_terminal_ids.push(terminal_id);
                 }
-                let old_path_fingerprint = db(&s.database, |d| {
-                    Ok(context_store::canonical_path_fingerprint(
-                        &d.project(&project_id)?.path,
-                    ))
-                })?;
+                let (self_host_id, _) = s.peer_hub.self_identity();
+                if let Some(reclaim_id) = prepared.reclaim_hidden_project_id.as_deref() {
+                    let _ = s
+                        .context_store
+                        .revoke_project_grants(&self_host_id, reclaim_id);
+                }
                 let project = db(&s.database, |d| d.commit_project_update(&prepared))?;
-                let _ = s
-                    .context_store
-                    .quarantine_project_on_path_change(&project.id, &old_path_fingerprint);
+                let new_path_fingerprint = context_store::canonical_path_fingerprint(&project.path);
+                let _ = s.context_store.quarantine_project_on_path_change(
+                    &self_host_id,
+                    &project.id,
+                    &new_path_fingerprint,
+                );
                 Response::ProjectUpdated {
                     project,
                     closed_session_ids,

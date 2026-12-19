@@ -363,7 +363,18 @@ export function ContextPage({
               .map((c) => c.id),
           );
           let allowedGlobal = new Set<string>();
-          if (projCfg && !projCfg.path_changed_reauth_required) {
+          if (projCfg && projCfg.path_changed_reauth_required) {
+            await request("local", {
+              method: "context_hub_sync_project_policy",
+              host_id: effectiveRpcHostId,
+              project_id: projCfg.project_id,
+              path_fingerprint: "invalidated:reauth_required",
+              inherit_env_defaults: false,
+              enabled_global_connectors: [],
+              disabled_global_connectors: [],
+              bootstrap_only: false,
+            }).catch(() => undefined);
+          } else if (projCfg && !projCfg.path_changed_reauth_required) {
             // Bootstrap-register SSH project on Desktop `"local"` Hub without trusting remote
             // `enabled_global_connectors` or overwriting any existing Desktop Hub policy, then
             // read the Hub-authoritative allowlist via `context_hub_verify_access`.
@@ -831,6 +842,27 @@ export function ContextPage({
           </NoticeBanner>
         </div>
       )}
+
+      {scope === "project" &&
+        subview === "browse" &&
+        projectConfig?.path_changed_reauth_required && (
+          <div style={{ padding: "10px 16px 0" }}>
+            <NoticeBanner
+              tone="warning"
+              action={
+                <Button
+                  variant="subtle"
+                  size="sm"
+                  onClick={() => setGlobalSourcesOpen(true)}
+                >
+                  重新确认授权
+                </Button>
+              }
+            >
+              该项目目录曾发生变更或被移除后重新添加，原有全局连接器与跨项目授权已暂停，请重新确认授权后再启用。
+            </NoticeBanner>
+          </div>
+        )}
 
       {subview === "connectors" ? (
         <ContextConnectorsView

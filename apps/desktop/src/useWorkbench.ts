@@ -6025,6 +6025,18 @@ export function useWorkbench(options?: WorkbenchOptions) {
       ),
     }));
     const pathChanged = !current || current.path !== result.project.path;
+    if (pathChanged && targetHostId !== "local") {
+      void request("local", {
+        method: "context_hub_sync_project_policy",
+        host_id: targetHostId,
+        project_id: id,
+        path_fingerprint: "invalidated:path_changed",
+        inherit_env_defaults: false,
+        enabled_global_connectors: [],
+        disabled_global_connectors: [],
+        bootstrap_only: false,
+      }).catch(() => undefined);
+    }
     const closedSessionIds = result.closed_session_ids ?? [];
     const ownedWorkspaceKeys = new Set<string>(
       closedSessionIds.map((sid) => workspaceKey(sid)),
@@ -6104,6 +6116,18 @@ export function useWorkbench(options?: WorkbenchOptions) {
       project_id: id,
     });
     if (result.kind !== "projects") throw new Error("项目移除失败");
+    if (targetHostId !== "local") {
+      void request("local", {
+        method: "context_hub_sync_project_policy",
+        host_id: targetHostId,
+        project_id: id,
+        path_fingerprint: "invalidated:project_removed",
+        inherit_env_defaults: false,
+        enabled_global_connectors: [],
+        disabled_global_connectors: [],
+        bootstrap_only: false,
+      }).catch(() => undefined);
+    }
     updateProjects(targetHostId, result.projects);
     if (
       selection.current.hostId === targetHostId &&

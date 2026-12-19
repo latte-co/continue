@@ -306,6 +306,7 @@ async fn hub_verify_context_caller(
         .await
         && cfg.project_id == caller.origin_project_id
         && cfg.path_fingerprint == caller.origin_path_fingerprint
+        && !cfg.path_changed_reauth_required
         && matches!(
             host_rpc(
                 local_client,

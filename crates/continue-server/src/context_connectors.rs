@@ -1194,6 +1194,41 @@ pub struct UpsertUserNoteParams<'a> {
     pub body: &'a str,
 }
 
+fn is_valid_note_id(raw: &str) -> bool {
+    !raw.is_empty()
+        && raw.len() <= 128
+        && !raw.starts_with('-')
+        && !raw.ends_with('-')
+        && raw
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+fn generate_fresh_note_slug(
+    store: &ContextStore,
+    clean_title: &str,
+    make_uri: impl Fn(&str) -> String,
+) -> Result<(String, String)> {
+    let base = slugify_segment(clean_title);
+    for attempt in 0..8u8 {
+        let short = &sha256_hex(
+            format!(
+                "{clean_title}:{}:{}:{attempt}",
+                now_epoch_secs(),
+                uuid::Uuid::new_v4()
+            )
+            .as_bytes(),
+        )[..8];
+        let candidate_id = format!("{base}-{short}");
+        let candidate_uri = make_uri(&candidate_id);
+        if store.get_item_ownership(&candidate_uri)?.is_none() {
+            return Ok((candidate_uri, candidate_id));
+        }
+    }
+    let fallback_id = format!("{base}-{}", uuid::Uuid::new_v4().simple());
+    Ok((make_uri(&fallback_id), fallback_id))
+}
+
 /// Create or update a user-authored Markdown note in `global_context.db` or `context.db`.
 pub fn upsert_user_note(
     store: &ContextStore,
@@ -1229,17 +1264,14 @@ pub fn upsert_user_note(
     }
 
     let trimmed_existing = existing_uri.map(str::trim).filter(|s| !s.is_empty());
-    let fallback_slug = || {
-        note_id
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(slugify_segment)
-            .unwrap_or_else(|| {
-                let base = slugify_segment(&clean_title);
-                let short =
-                    &sha256_hex(format!("{clean_title}:{}", now_epoch_secs()).as_bytes())[..6];
-                format!("{base}-{short}")
-            })
+    let resolve_explicit_note_id = || -> Option<String> {
+        note_id.map(str::trim).filter(|s| !s.is_empty()).map(|raw| {
+            if is_valid_note_id(raw) {
+                raw.to_ascii_lowercase()
+            } else {
+                slugify_segment(raw)
+            }
+        })
     };
 
     let (uri, slug_id, scope_kind, scope_id, proj_id, proj_name, proj_path) = if scope
@@ -1249,10 +1281,22 @@ pub fn upsert_user_note(
             let Some(raw_tail) = ex.strip_prefix("ctx://global/note/") else {
                 bail!("invalid_note_scope: 不能将非全局笔记 `{ex}` 保存到全局作用域");
             };
-            let tail_slug = slugify_segment(raw_tail);
+            if !is_valid_note_id(raw_tail) {
+                bail!("invalid_note_uri: 非法的全局笔记 URI `{ex}`");
+            }
+            let Some(owned) = store.get_item_ownership(ex)? else {
+                bail!("note_not_found: 未找到待编辑的全局笔记 `{ex}`");
+            };
+            if owned.scope_kind != ContextScopeKind::Global
+                || owned.connector_id != BUILTIN_NOTES_ID
+                || owned.kind != "note"
+                || !owned.editable
+            {
+                bail!("invalid_note_scope: 条目 `{ex}` 不是可编辑的全局自定义笔记");
+            }
             (
-                format!("ctx://global/note/{tail_slug}"),
-                tail_slug,
+                ex.to_owned(),
+                raw_tail.to_owned(),
                 ContextScopeKind::Global,
                 "global".to_owned(),
                 None,
@@ -1260,10 +1304,25 @@ pub fn upsert_user_note(
                 None,
             )
         } else {
-            let s = fallback_slug();
+            let (target_uri, target_id) = if let Some(explicit_id) = resolve_explicit_note_id() {
+                let candidate_uri = format!("ctx://global/note/{explicit_id}");
+                if let Some(owned) = store.get_item_ownership(&candidate_uri)?
+                    && (owned.scope_kind != ContextScopeKind::Global
+                        || owned.connector_id != BUILTIN_NOTES_ID
+                        || owned.kind != "note"
+                        || !owned.editable)
+                {
+                    bail!("invalid_note_scope: 条目 `{candidate_uri}` 不是可编辑的全局自定义笔记");
+                }
+                (candidate_uri, explicit_id)
+            } else {
+                generate_fresh_note_slug(store, &clean_title, |id| {
+                    format!("ctx://global/note/{id}")
+                })?
+            };
             (
-                format!("ctx://global/note/{s}"),
-                s,
+                target_uri,
+                target_id,
                 ContextScopeKind::Global,
                 "global".to_owned(),
                 None,
@@ -1288,20 +1347,32 @@ pub fn upsert_user_note(
             let Some((ex_proj_sel, ex_tail)) = after_host.split_once("/note/") else {
                 bail!("invalid_note_scope: 原条目 `{ex}` 不是项目级自定义笔记");
             };
-            if !project_matches_uri_selector(proj, ex_proj_sel) {
+            if !is_valid_note_id(ex_tail) {
+                bail!("invalid_note_uri: 非法的项目笔记 URI `{ex}`");
+            }
+            let Some(owned) = store.get_item_ownership(ex)? else {
+                if !project_matches_uri_selector(proj, ex_proj_sel) {
+                    bail!(
+                        "invalid_note_project: 原笔记 `{ex}` 不属于目标项目 `{}`，已拒绝跨项目覆盖",
+                        proj.name
+                    );
+                }
+                bail!("note_not_found: 未找到待编辑的项目笔记 `{ex}`");
+            };
+            if owned.scope_kind != ContextScopeKind::Project
+                || owned.scope_id != proj.id
+                || owned.connector_id != BUILTIN_NOTES_ID
+                || owned.kind != "note"
+                || !owned.editable
+            {
                 bail!(
                     "invalid_note_project: 原笔记 `{ex}` 不属于目标项目 `{}`，已拒绝跨项目覆盖",
                     proj.name
                 );
             }
-            let tail_slug = slugify_segment(ex_tail);
-            let canonical_uri = format!("ctx://{host_id}/{pslug}/note/{tail_slug}");
-            if ex != canonical_uri {
-                let _ = store.delete_item(ex);
-            }
             (
-                canonical_uri,
-                tail_slug,
+                ex.to_owned(),
+                ex_tail.to_owned(),
                 ContextScopeKind::Project,
                 proj.id.clone(),
                 Some(proj.id.clone()),
@@ -1309,10 +1380,29 @@ pub fn upsert_user_note(
                 Some(proj.path.clone()),
             )
         } else {
-            let s = fallback_slug();
+            let (target_uri, target_id) = if let Some(explicit_id) = resolve_explicit_note_id() {
+                let candidate_uri = format!("ctx://{host_id}/{pslug}/note/{explicit_id}");
+                if let Some(owned) = store.get_item_ownership(&candidate_uri)?
+                    && (owned.scope_kind != ContextScopeKind::Project
+                        || owned.scope_id != proj.id
+                        || owned.connector_id != BUILTIN_NOTES_ID
+                        || owned.kind != "note"
+                        || !owned.editable)
+                {
+                    bail!(
+                        "invalid_note_project: 条目 `{candidate_uri}` 不属于目标项目 `{}` 的可编辑笔记",
+                        proj.name
+                    );
+                }
+                (candidate_uri, explicit_id)
+            } else {
+                generate_fresh_note_slug(store, &clean_title, |id| {
+                    format!("ctx://{host_id}/{pslug}/note/{id}")
+                })?
+            };
             (
-                format!("ctx://{host_id}/{pslug}/note/{s}"),
-                s,
+                target_uri,
+                target_id,
                 ContextScopeKind::Project,
                 proj.id.clone(),
                 Some(proj.id.clone()),
@@ -2527,15 +2617,27 @@ pub fn read_local_context_uri(
     }
 
     let is_session_turn = trimmed.contains("/session/");
+    let lookup_uri = if is_session_turn { trimmed } else { base_uri };
+    let resolve_non_doc_project = || -> Result<Option<&Project>> {
+        if let Some(p) = resolve_unique_project_by_selector(projects, proj_sel)? {
+            return Ok(Some(p));
+        }
+        if let Some(owned) = store.get_item_ownership(lookup_uri)?
+            && owned.scope_kind == ContextScopeKind::Project
+        {
+            return Ok(projects.iter().find(|p| p.id == owned.scope_id));
+        }
+        Ok(None)
+    };
     let mut cross_project = false;
     if let Some(caller) = peer_caller {
-        let Some(project) = resolve_unique_project_by_selector(projects, proj_sel)? else {
+        let Some(project) = resolve_non_doc_project()? else {
             bail!("authorization_denied: 未找到目标项目 `{proj_sel}`");
         };
         verify_target_peer_caller(store, project, caller)?;
         cross_project = true;
     } else if let Some(caller_opt) = session_bound_project {
-        let Some(project) = resolve_unique_project_by_selector(projects, proj_sel)? else {
+        let Some(project) = resolve_non_doc_project()? else {
             bail!("authorization_denied: 未找到目标可见项目 `{proj_sel}`");
         };
         cross_project = verify_same_host_session_project_access(
@@ -2546,13 +2648,9 @@ pub fn read_local_context_uri(
             project,
             is_session_turn,
         )?;
-    } else if !proj_sel.is_empty()
-        && resolve_unique_project_by_selector(projects, proj_sel)?.is_none()
-    {
+    } else if !proj_sel.is_empty() && resolve_non_doc_project()?.is_none() {
         return Ok(None);
     }
-
-    let lookup_uri = if is_session_turn { trimmed } else { base_uri };
     let viewer_host = peer_caller
         .map(|c| c.origin_host_id.as_str())
         .unwrap_or(self_host_id);
@@ -2833,5 +2931,239 @@ argv = ["./mock-merlin.sh", "{job_id}"]
         assert!(detail.body.contains("[redacted]"));
         assert!(detail.envelope.contains("&lt;/continue-context>"));
         assert_eq!(detail.envelope.matches("</continue-context>").count(), 1);
+    }
+
+    #[test]
+    fn editing_two_long_title_notes_sharing_48_char_prefix_preserves_distinct_records_and_uris() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ContextStore::open(dir.path()).unwrap();
+        let redactor = Redactor::new(Vec::<String>::new());
+
+        // First 51 ASCII chars are identical (> 48-char `slugify_segment` cap).
+        let title_a = "distributed-context-architecture-specification-v1-alpha-edition";
+        let title_b = "distributed-context-architecture-specification-v1-bravo-edition";
+        assert_eq!(&title_a[..50], &title_b[..50]);
+
+        // 1. Global scope: create 2 notes, then edit both sequentially via `existing_uri` + `note_id`.
+        let g_a = upsert_user_note(
+            &store,
+            &redactor,
+            UpsertUserNoteParams {
+                host_id: "local",
+                host_name: "本机",
+                scope: ContextScopeKind::Global,
+                project: None,
+                note_id: None,
+                existing_uri: None,
+                title: title_a,
+                body: "GLOBAL_ALPHA_INITIAL",
+            },
+        )
+        .unwrap();
+        let g_b = upsert_user_note(
+            &store,
+            &redactor,
+            UpsertUserNoteParams {
+                host_id: "local",
+                host_name: "本机",
+                scope: ContextScopeKind::Global,
+                project: None,
+                note_id: None,
+                existing_uri: None,
+                title: title_b,
+                body: "GLOBAL_BRAVO_INITIAL",
+            },
+        )
+        .unwrap();
+        assert_ne!(g_a.item.uri, g_b.item.uri);
+
+        let g_a_tail = g_a.item.uri.strip_prefix("ctx://global/note/").unwrap();
+        let g_b_tail = g_b.item.uri.strip_prefix("ctx://global/note/").unwrap();
+        assert!(g_a_tail.len() > 48 && g_b_tail.len() > 48);
+
+        let g_a_edited = upsert_user_note(
+            &store,
+            &redactor,
+            UpsertUserNoteParams {
+                host_id: "local",
+                host_name: "本机",
+                scope: ContextScopeKind::Global,
+                project: None,
+                note_id: Some(g_a_tail),
+                existing_uri: Some(&g_a.item.uri),
+                title: "distributed-context-architecture-specification-v1-alpha-v2",
+                body: "GLOBAL_ALPHA_UPDATED",
+            },
+        )
+        .unwrap();
+        let g_b_edited = upsert_user_note(
+            &store,
+            &redactor,
+            UpsertUserNoteParams {
+                host_id: "local",
+                host_name: "本机",
+                scope: ContextScopeKind::Global,
+                project: None,
+                note_id: Some(g_b_tail),
+                existing_uri: Some(&g_b.item.uri),
+                title: "distributed-context-architecture-specification-v1-bravo-v2",
+                body: "GLOBAL_BRAVO_UPDATED",
+            },
+        )
+        .unwrap();
+        assert_eq!(g_a_edited.item.uri, g_a.item.uri);
+        assert_eq!(g_b_edited.item.uri, g_b.item.uri);
+
+        let global_notes = store
+            .query_items(crate::context_store::ContextItemQuery {
+                is_global_db: true,
+                connector_filter: Some(BUILTIN_NOTES_ID),
+                limit: 10,
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(global_notes.len(), 2);
+        assert_eq!(
+            store
+                .read_item_detail(&g_a.item.uri, None, None, "local", None)
+                .unwrap()
+                .unwrap()
+                .body,
+            "GLOBAL_ALPHA_UPDATED"
+        );
+        assert_eq!(
+            store
+                .read_item_detail(&g_b.item.uri, None, None, "local", None)
+                .unwrap()
+                .unwrap()
+                .body,
+            "GLOBAL_BRAVO_UPDATED"
+        );
+
+        // 2. Project scope: create 2 long-title notes, edit both, and also verify cross-project edit rejection.
+        let proj_1 = Project {
+            id: "11111111-2222-3333-4444-555555555555".into(),
+            name: "service-one".into(),
+            path: dir.path().to_string_lossy().into_owned(),
+        };
+        let proj_2 = Project {
+            id: "99999999-8888-7777-6666-555555555555".into(),
+            name: "service-two".into(),
+            path: dir.path().to_string_lossy().into_owned(),
+        };
+
+        let p_a = upsert_user_note(
+            &store,
+            &redactor,
+            UpsertUserNoteParams {
+                host_id: "local",
+                host_name: "本机",
+                scope: ContextScopeKind::Project,
+                project: Some(&proj_1),
+                note_id: None,
+                existing_uri: None,
+                title: title_a,
+                body: "PROJ_ALPHA_INITIAL",
+            },
+        )
+        .unwrap();
+        let p_b = upsert_user_note(
+            &store,
+            &redactor,
+            UpsertUserNoteParams {
+                host_id: "local",
+                host_name: "本机",
+                scope: ContextScopeKind::Project,
+                project: Some(&proj_1),
+                note_id: None,
+                existing_uri: None,
+                title: title_b,
+                body: "PROJ_BRAVO_INITIAL",
+            },
+        )
+        .unwrap();
+        assert_ne!(p_a.item.uri, p_b.item.uri);
+
+        let p_a_tail = p_a.item.uri.split("/note/").nth(1).unwrap();
+        let p_b_tail = p_b.item.uri.split("/note/").nth(1).unwrap();
+
+        let p_a_edited = upsert_user_note(
+            &store,
+            &redactor,
+            UpsertUserNoteParams {
+                host_id: "local",
+                host_name: "本机",
+                scope: ContextScopeKind::Project,
+                project: Some(&proj_1),
+                note_id: Some(p_a_tail),
+                existing_uri: Some(&p_a.item.uri),
+                title: "distributed-context-architecture-specification-v1-alpha-proj-v2",
+                body: "PROJ_ALPHA_UPDATED",
+            },
+        )
+        .unwrap();
+        let p_b_edited = upsert_user_note(
+            &store,
+            &redactor,
+            UpsertUserNoteParams {
+                host_id: "local",
+                host_name: "本机",
+                scope: ContextScopeKind::Project,
+                project: Some(&proj_1),
+                note_id: Some(p_b_tail),
+                existing_uri: Some(&p_b.item.uri),
+                title: "distributed-context-architecture-specification-v1-bravo-proj-v2",
+                body: "PROJ_BRAVO_UPDATED",
+            },
+        )
+        .unwrap();
+        assert_eq!(p_a_edited.item.uri, p_a.item.uri);
+        assert_eq!(p_b_edited.item.uri, p_b.item.uri);
+
+        let proj_scopes = vec![(ContextScopeKind::Project, proj_1.id.clone())];
+        let proj_notes = store
+            .query_items(crate::context_store::ContextItemQuery {
+                is_global_db: false,
+                allowed_scopes: Some(&proj_scopes),
+                connector_filter: Some(BUILTIN_NOTES_ID),
+                limit: 10,
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(proj_notes.len(), 2);
+        assert_eq!(
+            store
+                .read_item_detail(&p_a.item.uri, None, None, "local", None)
+                .unwrap()
+                .unwrap()
+                .body,
+            "PROJ_ALPHA_UPDATED"
+        );
+        assert_eq!(
+            store
+                .read_item_detail(&p_b.item.uri, None, None, "local", None)
+                .unwrap()
+                .unwrap()
+                .body,
+            "PROJ_BRAVO_UPDATED"
+        );
+
+        // Cross-project overwrite attempt must fail closed!
+        let cross_err = upsert_user_note(
+            &store,
+            &redactor,
+            UpsertUserNoteParams {
+                host_id: "local",
+                host_name: "本机",
+                scope: ContextScopeKind::Project,
+                project: Some(&proj_2),
+                note_id: Some(p_a_tail),
+                existing_uri: Some(&p_a.item.uri),
+                title: "Hijack",
+                body: "HIJACKED",
+            },
+        )
+        .expect_err("cross-project note edit must be rejected");
+        assert!(format!("{cross_err:#}").contains("invalid_note_project"));
     }
 }

@@ -23,6 +23,10 @@ use std::{
 pub const MAX_READ_SLICE_BYTES: usize = 16 * 1024;
 /// Maximum stored body bytes per context unit (`256 KiB`).
 pub const MAX_STORED_BODY_BYTES: usize = 256 * 1024;
+/// Maximum items accepted in a single `stage_context_snapshots` batch.
+pub const MAX_SNAPSHOTS_PER_BATCH: usize = 32;
+/// Maximum serialized JSON bytes for a single compacted snapshot row (single `body` + metadata/escaping headroom).
+pub const MAX_SNAPSHOT_ROW_JSON_BYTES: usize = MAX_STORED_BODY_BYTES * 3;
 
 pub const BUILTIN_NOTES_ID: &str = "builtin:notes";
 pub const BUILTIN_DOCS_ID: &str = "builtin:project-docs";
@@ -336,6 +340,8 @@ pub struct StoredProjectSettings {
     pub filter_digest: String,
     #[serde(default)]
     pub path_fingerprint: String,
+    #[serde(default)]
+    pub reauth_required: bool,
     pub has_host_override: bool,
     pub watched_dirs: Vec<String>,
     pub include_globs: Vec<String>,
@@ -353,6 +359,15 @@ pub struct StoredConnectorPref {
     pub last_status: Option<ConnectorStatusKind>,
     pub last_message: Option<String>,
     pub auth_action: Option<ConnectorAuthAction>,
+}
+
+#[derive(Debug, Clone)]
+pub struct StoredItemOwnership {
+    pub scope_kind: ContextScopeKind,
+    pub scope_id: String,
+    pub connector_id: String,
+    pub kind: String,
+    pub editable: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -550,6 +565,7 @@ pub struct HubProjectPolicy {
     pub host_id: String,
     pub project_id: String,
     pub path_fingerprint: String,
+    pub reauth_required: bool,
     pub inherit_env_defaults: bool,
     pub enabled_global_connectors: Vec<String>,
     pub disabled_global_connectors: Vec<String>,
@@ -855,6 +871,33 @@ impl ContextStore {
         Ok(found.is_some())
     }
 
+    pub fn get_item_ownership(&self, uri: &str) -> Result<Option<StoredItemOwnership>> {
+        let is_global = uri.starts_with("ctx://global/");
+        let conn = if is_global {
+            self.lock_global()?
+        } else {
+            self.lock_host()?
+        };
+        conn.query_row(
+            "SELECT scope_kind, scope_id, connector_id, kind, editable
+             FROM context_items
+             WHERE uri = ?1",
+            params![uri],
+            |r| {
+                let scope_raw: String = r.get(0)?;
+                Ok(StoredItemOwnership {
+                    scope_kind: parse_scope_kind(&scope_raw),
+                    scope_id: r.get(1)?,
+                    connector_id: r.get(2)?,
+                    kind: r.get(3)?,
+                    editable: r.get::<_, i64>(4)? != 0,
+                })
+            },
+        )
+        .optional()
+        .map_err(Into::into)
+    }
+
     pub fn list_doc_manifests(&self, project_id: &str) -> Result<Vec<DocManifestEntry>> {
         let conn = self.lock_host()?;
         let mut stmt = conn.prepare(
@@ -979,48 +1022,87 @@ impl ContextStore {
         Ok(())
     }
 
-    /// Quarantine a project's global-connector grants and evict old watched docs when `UpdateProject`
-    /// changes its directory path (`projects.path`), requiring explicit re-confirmation for the new directory.
+    /// Latch `reauth_required = 1`, wipe global-connector grants, invalidate peer links, and evict
+    /// old watched docs when `UpdateProject` (or live path drift) changes a project's directory,
+    /// ensuring round-trip edits (`A -> B -> A`) never silently resurrect prior grants.
     pub fn quarantine_project_on_path_change(
         &self,
+        self_host_id: &str,
         project_id: &str,
-        old_path_fingerprint: &str,
+        new_path_fingerprint: &str,
     ) -> Result<()> {
-        let mut conn = self.lock_host()?;
-        let tx = conn.transaction()?;
-        tx.execute(
-            "DELETE FROM project_doc_manifests WHERE project_id = ?1",
-            params![project_id],
-        )?;
-        let doc_uris: Vec<String> = {
-            let mut stmt = tx.prepare(
-                "SELECT uri FROM context_items
-                 WHERE scope_kind = 'project' AND scope_id = ?1 AND connector_id = ?2",
+        let now = now_epoch_secs();
+        {
+            let mut conn = self.lock_host()?;
+            let tx = conn.transaction()?;
+            tx.execute(
+                "DELETE FROM project_doc_manifests WHERE project_id = ?1",
+                params![project_id],
             )?;
-            let collected = stmt
-                .query_map(params![project_id, BUILTIN_DOCS_ID], |r| r.get(0))?
-                .collect::<rusqlite::Result<Vec<_>>>();
-            collected?
-        };
-        for uri in doc_uris {
-            delete_item_in_tx(&tx, &uri)?;
+            let doc_uris: Vec<String> = {
+                let mut stmt = tx.prepare(
+                    "SELECT uri FROM context_items
+                     WHERE scope_kind = 'project' AND scope_id = ?1 AND connector_id = ?2",
+                )?;
+                let collected = stmt
+                    .query_map(params![project_id, BUILTIN_DOCS_ID], |r| r.get(0))?
+                    .collect::<rusqlite::Result<Vec<_>>>();
+                collected?
+            };
+            for uri in doc_uris {
+                delete_item_in_tx(&tx, &uri)?;
+            }
+            tx.execute(
+                "UPDATE project_links
+                 SET path_fingerprint = 'invalidated:path_changed'
+                 WHERE project_id = ?1",
+                params![project_id],
+            )?;
+            tx.execute(
+                "UPDATE project_links
+                 SET peer_path_fingerprint = 'invalidated:path_changed'
+                 WHERE peer_host_id = ?2 AND peer_project_id = ?1",
+                params![project_id, self_host_id],
+            )?;
+            tx.execute(
+                "UPDATE inbound_peer_grants
+                 SET target_path_fingerprint = 'invalidated:path_changed'
+                 WHERE target_project_id = ?1",
+                params![project_id],
+            )?;
+            tx.execute(
+                "UPDATE inbound_peer_grants
+                 SET origin_path_fingerprint = 'invalidated:path_changed'
+                 WHERE origin_host_id = ?2 AND origin_project_id = ?1",
+                params![project_id, self_host_id],
+            )?;
+            tx.execute(
+                "INSERT INTO project_context_settings(
+                    project_id, filter_digest, path_fingerprint, reauth_required, has_host_override,
+                    watched_dirs_json, include_globs_json, exclude_globs_json, respect_gitignore,
+                    inherit_env_defaults, enabled_global_json, disabled_global_json, repo_key, updated_at
+                 ) VALUES (?1, '', ?2, 1, 0, '[]', '[]', '[]', 1, 0, '[]', '[]', NULL, ?3)
+                 ON CONFLICT(project_id) DO UPDATE SET
+                    filter_digest = '',
+                    path_fingerprint = excluded.path_fingerprint,
+                    reauth_required = 1,
+                    inherit_env_defaults = 0,
+                    enabled_global_json = '[]',
+                    disabled_global_json = '[]',
+                    repo_key = NULL,
+                    updated_at = excluded.updated_at",
+                params![project_id, new_path_fingerprint, now],
+            )?;
+            tx.commit()?;
         }
-        tx.execute(
-            "INSERT INTO project_context_settings(
-                project_id, filter_digest, path_fingerprint, has_host_override, watched_dirs_json,
-                include_globs_json, exclude_globs_json, respect_gitignore,
-                inherit_env_defaults, enabled_global_json, disabled_global_json, repo_key, updated_at
-             ) VALUES (?1, '', ?2, 0, '[]', '[]', '[]', 1, 1, '[]', '[]', NULL, ?3)
-             ON CONFLICT(project_id) DO UPDATE SET
-                filter_digest = '',
-                path_fingerprint = CASE
-                    WHEN project_context_settings.path_fingerprint = '' THEN excluded.path_fingerprint
-                    ELSE project_context_settings.path_fingerprint
-                END,
-                updated_at = excluded.updated_at",
-            params![project_id, old_path_fingerprint, now_epoch_secs()],
-        )?;
-        tx.commit()?;
+        if self_host_id == "local" {
+            self.quarantine_hub_project_policy_inner(
+                self_host_id,
+                project_id,
+                new_path_fingerprint,
+                false,
+            )?;
+        }
         Ok(())
     }
 
@@ -1031,7 +1113,7 @@ impl ContextStore {
                 "SELECT
                     filter_digest, path_fingerprint, has_host_override, watched_dirs_json,
                     include_globs_json, exclude_globs_json, respect_gitignore, inherit_env_defaults,
-                    enabled_global_json, disabled_global_json, repo_key
+                    enabled_global_json, disabled_global_json, repo_key, reauth_required
                  FROM project_context_settings
                  WHERE project_id = ?1",
                 params![project_id],
@@ -1053,6 +1135,7 @@ impl ContextStore {
                         disabled_global_connectors: serde_json::from_str(&r.get::<_, String>(9)?)
                             .unwrap_or_default(),
                         repo_key: r.get(10)?,
+                        reauth_required: r.get::<_, i64>(11)? != 0,
                     })
                 },
             )
@@ -1072,13 +1155,14 @@ impl ContextStore {
         let conn = self.lock_host()?;
         conn.execute(
             "INSERT INTO project_context_settings(
-                project_id, filter_digest, path_fingerprint, has_host_override, watched_dirs_json,
-                include_globs_json, exclude_globs_json, respect_gitignore,
+                project_id, filter_digest, path_fingerprint, reauth_required, has_host_override,
+                watched_dirs_json, include_globs_json, exclude_globs_json, respect_gitignore,
                 inherit_env_defaults, enabled_global_json, disabled_global_json, repo_key, updated_at
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
              ON CONFLICT(project_id) DO UPDATE SET
                 filter_digest = excluded.filter_digest,
                 path_fingerprint = excluded.path_fingerprint,
+                reauth_required = excluded.reauth_required,
                 has_host_override = excluded.has_host_override,
                 watched_dirs_json = excluded.watched_dirs_json,
                 include_globs_json = excluded.include_globs_json,
@@ -1093,6 +1177,7 @@ impl ContextStore {
                 project_id,
                 settings.filter_digest,
                 settings.path_fingerprint,
+                i64::from(settings.reauth_required),
                 i64::from(settings.has_host_override),
                 serde_json::to_string(&settings.watched_dirs)?,
                 serde_json::to_string(&settings.include_globs)?,
@@ -1490,15 +1575,29 @@ impl ContextStore {
 
     /// Stage redacted snapshots of cross-host or global `ctx://` mounts on the execution host
     /// bound strictly to a concrete `session_id` (never `"*"`).
+    /// Stores only a single copy of `body` (clearing `detail.envelope` before serialization and
+    /// rebuilding it on read) and fails explicitly whenever an item exceeds size bounds.
     pub fn stage_snapshots(&self, session_id: &str, items: &[ContextItemDetail]) -> Result<()> {
         let sid = session_id.trim();
         if sid.is_empty() || sid == "*" {
-            bail!("暂存离线上下文快照必须绑定具体会话 ID");
+            bail!("invalid_session: 暂存离线上下文快照必须绑定具体会话 ID");
         }
-        let mut conn = self.lock_host()?;
-        let tx = conn.transaction()?;
-        let now = now_epoch_secs();
-        for detail in items.iter().take(32) {
+        if items.len() > MAX_SNAPSHOTS_PER_BATCH {
+            bail!(
+                "snapshot_batch_too_large: 单次暂存快照数量（{}）超过 {} 条上限",
+                items.len(),
+                MAX_SNAPSHOTS_PER_BATCH
+            );
+        }
+        let mut prepared = Vec::with_capacity(items.len());
+        for detail in items {
+            if detail.body.len() > MAX_STORED_BODY_BYTES {
+                bail!(
+                    "snapshot_too_large: 快照 `{}` 正文超过 256 KiB 上限（当前 {} 字节）",
+                    detail.item.uri,
+                    detail.body.len()
+                );
+            }
             let (base_uri, uri_sec) = split_snapshot_uri(&detail.item.uri);
             let is_full_body = uri_sec.is_none() && !detail.truncated;
             let key_uri = if is_full_body {
@@ -1506,28 +1605,43 @@ impl ContextStore {
             } else {
                 snapshot_slice_key(base_uri, uri_sec, Some(0))
             };
+            let mut compact = detail.clone();
+            compact.envelope.clear();
             let wrapper = StoredStagedSnapshot {
-                detail: detail.clone(),
+                detail: compact,
                 is_full_body,
             };
             let json = serde_json::to_string(&wrapper)?;
-            if json.len() <= MAX_STORED_BODY_BYTES * 2 {
-                tx.execute(
-                    "INSERT INTO staged_context_snapshots(session_id, uri, detail_json, staged_at)
-                     VALUES (?1, ?2, ?3, ?4)
-                     ON CONFLICT(session_id, uri) DO UPDATE SET
-                        detail_json = excluded.detail_json,
-                        staged_at = excluded.staged_at",
-                    params![sid, key_uri, json, now],
-                )?;
+            if json.len() > MAX_SNAPSHOT_ROW_JSON_BYTES {
+                bail!(
+                    "snapshot_too_large: 快照 `{}` 序列化体积（{} 字节）超过存储上限（{} 字节）",
+                    detail.item.uri,
+                    json.len(),
+                    MAX_SNAPSHOT_ROW_JSON_BYTES
+                );
             }
+            prepared.push((key_uri, json));
+        }
+        let mut conn = self.lock_host()?;
+        let tx = conn.transaction()?;
+        let now = now_epoch_secs();
+        for (key_uri, json) in prepared {
+            tx.execute(
+                "INSERT INTO staged_context_snapshots(session_id, uri, detail_json, staged_at)
+                 VALUES (?1, ?2, ?3, ?4)
+                 ON CONFLICT(session_id, uri) DO UPDATE SET
+                    detail_json = excluded.detail_json,
+                    staged_at = excluded.staged_at",
+                params![sid, key_uri, json, now],
+            )?;
         }
         tx.commit()?;
         Ok(())
     }
 
     /// Cache an online read-through slice under its exact `(session_id, uri, section, offset)` key
-    /// (or as a full-body snapshot only when `!detail.truncated && section.is_none() && offset == 0`).
+    /// (or as a full-body snapshot only when `!detail.truncated && section.is_none() && offset == 0`),
+    /// stripping `envelope` so only one copy of `body` is persisted.
     pub fn stage_read_through_snapshot(
         &self,
         session_id: &str,
@@ -1539,6 +1653,13 @@ impl ContextStore {
         let sid = session_id.trim();
         if sid.is_empty() || sid == "*" {
             return Ok(());
+        }
+        if detail.body.len() > MAX_STORED_BODY_BYTES {
+            bail!(
+                "snapshot_too_large: 快照 `{}` 正文超过 256 KiB 上限（当前 {} 字节）",
+                detail.item.uri,
+                detail.body.len()
+            );
         }
         let (base_uri, uri_sec) = split_snapshot_uri(raw_uri);
         let eff_sec = explicit_section
@@ -1552,22 +1673,30 @@ impl ContextStore {
         } else {
             snapshot_slice_key(base_uri, eff_sec, Some(off))
         };
+        let mut compact = detail.clone();
+        compact.envelope.clear();
         let wrapper = StoredStagedSnapshot {
-            detail: detail.clone(),
+            detail: compact,
             is_full_body,
         };
         let json = serde_json::to_string(&wrapper)?;
-        if json.len() <= MAX_STORED_BODY_BYTES * 2 {
-            let conn = self.lock_host()?;
-            conn.execute(
-                "INSERT INTO staged_context_snapshots(session_id, uri, detail_json, staged_at)
-                 VALUES (?1, ?2, ?3, ?4)
-                 ON CONFLICT(session_id, uri) DO UPDATE SET
-                    detail_json = excluded.detail_json,
-                    staged_at = excluded.staged_at",
-                params![sid, key_uri, json, now_epoch_secs()],
-            )?;
+        if json.len() > MAX_SNAPSHOT_ROW_JSON_BYTES {
+            bail!(
+                "snapshot_too_large: 快照 `{}` 序列化体积（{} 字节）超过存储上限（{} 字节）",
+                detail.item.uri,
+                json.len(),
+                MAX_SNAPSHOT_ROW_JSON_BYTES
+            );
         }
+        let conn = self.lock_host()?;
+        conn.execute(
+            "INSERT INTO staged_context_snapshots(session_id, uri, detail_json, staged_at)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(session_id, uri) DO UPDATE SET
+                detail_json = excluded.detail_json,
+                staged_at = excluded.staged_at",
+            params![sid, key_uri, json, now_epoch_secs()],
+        )?;
         Ok(())
     }
 
@@ -1660,7 +1789,7 @@ impl ContextStore {
             }));
         }
 
-        // 2. Otherwise check for an exact `(sid, base_uri, section, offset)` slice match.
+        // 2. Otherwise check for an exact `(sid, base_uri, section, offset)` slice match and rebuild `envelope`.
         let slice_key = snapshot_slice_key(base_uri, eff_sec, Some(off));
         let slice_raw: Option<String> = conn
             .query_row(
@@ -1672,7 +1801,25 @@ impl ContextStore {
         Ok(slice_raw
             .and_then(|json| parse_stored_staged_snapshot(&json))
             .map(|mut stored| {
+                let display_uri = match eff_sec {
+                    Some(sec) => format!("{base_uri}#{sec}"),
+                    None => base_uri.to_owned(),
+                };
                 stored.detail.item.cached_fallback = true;
+                stored.detail.envelope = format_context_envelope(
+                    &EnvelopeProvenance {
+                        uri: &display_uri,
+                        connector_id: &stored.detail.item.connector_id,
+                        trust: stored.detail.item.trust_tier,
+                        origin_host_id: stored.detail.item.origin_host_id.as_deref(),
+                        origin_host_name: stored.detail.item.origin_host_name.as_deref(),
+                        origin_project_name: stored.detail.item.origin_project_name.as_deref(),
+                        origin_project_path: stored.detail.item.origin_project_path.as_deref(),
+                        current_host_id,
+                        current_target_label,
+                    },
+                    &stored.detail.body,
+                );
                 stored.detail
             }))
     }
@@ -1870,9 +2017,9 @@ impl ContextStore {
         let conn = self.lock_global()?;
         conn.execute(
             "INSERT INTO hub_project_policies(
-                host_id, project_id, path_fingerprint, inherit_env_defaults,
+                host_id, project_id, path_fingerprint, reauth_required, inherit_env_defaults,
                 enabled_global_json, disabled_global_json, updated_at
-             ) VALUES (?1, ?2, ?3, 1, '[]', '[]', ?4)
+             ) VALUES (?1, ?2, ?3, 0, 1, '[]', '[]', ?4)
              ON CONFLICT(host_id, project_id) DO NOTHING",
             params![host_id, project_id, path_fingerprint, now_epoch_secs()],
         )?;
@@ -1883,11 +2030,12 @@ impl ContextStore {
         let conn = self.lock_global()?;
         conn.execute(
             "INSERT INTO hub_project_policies(
-                host_id, project_id, path_fingerprint, inherit_env_defaults,
+                host_id, project_id, path_fingerprint, reauth_required, inherit_env_defaults,
                 enabled_global_json, disabled_global_json, updated_at
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
              ON CONFLICT(host_id, project_id) DO UPDATE SET
                 path_fingerprint = excluded.path_fingerprint,
+                reauth_required = excluded.reauth_required,
                 inherit_env_defaults = excluded.inherit_env_defaults,
                 enabled_global_json = excluded.enabled_global_json,
                 disabled_global_json = excluded.disabled_global_json,
@@ -1896,11 +2044,62 @@ impl ContextStore {
                 policy.host_id,
                 policy.project_id,
                 policy.path_fingerprint,
+                i32::from(policy.reauth_required),
                 i32::from(policy.inherit_env_defaults),
                 serde_json::to_string(&policy.enabled_global_connectors)?,
                 serde_json::to_string(&policy.disabled_global_connectors)?,
                 now_epoch_secs(),
             ],
+        )?;
+        Ok(())
+    }
+
+    pub fn quarantine_hub_project_policy(&self, host_id: &str, project_id: &str) -> Result<()> {
+        self.quarantine_hub_project_policy_inner(host_id, project_id, "", false)
+    }
+
+    fn quarantine_hub_project_policy_inner(
+        &self,
+        host_id: &str,
+        project_id: &str,
+        path_fingerprint: &str,
+        delete_peer_grants: bool,
+    ) -> Result<()> {
+        let gconn = self.lock_global()?;
+        if delete_peer_grants {
+            gconn.execute(
+                "DELETE FROM hub_peer_grants
+                 WHERE (origin_host_id = ?1 AND origin_project_id = ?2)
+                    OR (target_host_id = ?1 AND target_project_id = ?2)",
+                params![host_id, project_id],
+            )?;
+        } else {
+            gconn.execute(
+                "UPDATE hub_peer_grants
+                 SET origin_path_fingerprint = 'invalidated:path_changed'
+                 WHERE origin_host_id = ?1 AND origin_project_id = ?2",
+                params![host_id, project_id],
+            )?;
+            gconn.execute(
+                "UPDATE hub_peer_grants
+                 SET target_path_fingerprint = 'invalidated:path_changed'
+                 WHERE target_host_id = ?1 AND target_project_id = ?2",
+                params![host_id, project_id],
+            )?;
+        }
+        gconn.execute(
+            "INSERT INTO hub_project_policies(
+                host_id, project_id, path_fingerprint, reauth_required, inherit_env_defaults,
+                enabled_global_json, disabled_global_json, updated_at
+             ) VALUES (?1, ?2, ?3, 1, 0, '[]', '[]', ?4)
+             ON CONFLICT(host_id, project_id) DO UPDATE SET
+                path_fingerprint = excluded.path_fingerprint,
+                reauth_required = 1,
+                inherit_env_defaults = 0,
+                enabled_global_json = '[]',
+                disabled_global_json = '[]',
+                updated_at = excluded.updated_at",
+            params![host_id, project_id, path_fingerprint, now_epoch_secs()],
         )?;
         Ok(())
     }
@@ -1913,7 +2112,7 @@ impl ContextStore {
         let conn = self.lock_global()?;
         conn.query_row(
             "SELECT host_id, project_id, path_fingerprint, inherit_env_defaults,
-                    enabled_global_json, disabled_global_json
+                    enabled_global_json, disabled_global_json, reauth_required
              FROM hub_project_policies
              WHERE host_id = ?1 AND project_id = ?2",
             params![host_id, project_id],
@@ -1927,6 +2126,7 @@ impl ContextStore {
                         .unwrap_or_default(),
                     disabled_global_connectors: serde_json::from_str(&r.get::<_, String>(5)?)
                         .unwrap_or_default(),
+                    reauth_required: r.get::<_, i32>(6)? != 0,
                 })
             },
         )
@@ -1935,30 +2135,62 @@ impl ContextStore {
     }
 
     pub fn revoke_project_grants(&self, self_host_id: &str, project_id: &str) -> Result<()> {
+        let now = now_epoch_secs();
         {
-            let conn = self.lock_host()?;
-            conn.execute(
+            let mut conn = self.lock_host()?;
+            let tx = conn.transaction()?;
+            tx.execute(
                 "DELETE FROM project_links WHERE project_id = ?1 OR (peer_host_id = ?2 AND peer_project_id = ?1)",
                 params![project_id, self_host_id],
             )?;
-            conn.execute(
+            tx.execute(
                 "DELETE FROM inbound_peer_grants WHERE target_project_id = ?1 OR (origin_host_id = ?2 AND origin_project_id = ?1)",
                 params![project_id, self_host_id],
             )?;
-        }
-        {
-            let gconn = self.lock_global()?;
-            gconn.execute(
-                "DELETE FROM hub_peer_grants
-                 WHERE (origin_host_id = ?1 AND origin_project_id = ?2)
-                    OR (target_host_id = ?1 AND target_project_id = ?2)",
-                params![self_host_id, project_id],
+            tx.execute(
+                "DELETE FROM project_doc_manifests WHERE project_id = ?1",
+                params![project_id],
             )?;
-            gconn.execute(
-                "DELETE FROM hub_project_policies WHERE host_id = ?1 AND project_id = ?2",
-                params![self_host_id, project_id],
+            let doc_uris: Vec<String> = {
+                let mut stmt = tx.prepare(
+                    "SELECT uri FROM context_items
+                     WHERE scope_kind = 'project' AND scope_id = ?1 AND connector_id = ?2",
+                )?;
+                let collected = stmt
+                    .query_map(params![project_id, BUILTIN_DOCS_ID], |r| r.get(0))?
+                    .collect::<rusqlite::Result<Vec<_>>>();
+                collected?
+            };
+            for uri in doc_uris {
+                delete_item_in_tx(&tx, &uri)?;
+            }
+            // Persist `reauth_required = 1` and wipe global connector grants because `Store::add_named_project`
+            // reuses hidden `project_id` rows when the same directory is later re-added!
+            tx.execute(
+                "INSERT INTO project_context_settings(
+                    project_id, filter_digest, path_fingerprint, reauth_required, has_host_override,
+                    watched_dirs_json, include_globs_json, exclude_globs_json, respect_gitignore,
+                    inherit_env_defaults, enabled_global_json, disabled_global_json, repo_key, updated_at
+                 ) VALUES (?1, '', '', 1, 0, '[]', '[]', '[]', 1, 0, '[]', '[]', NULL, ?2)
+                 ON CONFLICT(project_id) DO UPDATE SET
+                    filter_digest = '',
+                    path_fingerprint = '',
+                    reauth_required = 1,
+                    has_host_override = 0,
+                    watched_dirs_json = '[]',
+                    include_globs_json = '[]',
+                    exclude_globs_json = '[]',
+                    respect_gitignore = 1,
+                    inherit_env_defaults = 0,
+                    enabled_global_json = '[]',
+                    disabled_global_json = '[]',
+                    repo_key = NULL,
+                    updated_at = excluded.updated_at",
+                params![project_id, now],
             )?;
+            tx.commit()?;
         }
+        self.quarantine_hub_project_policy_inner(self_host_id, project_id, "", true)?;
         Ok(())
     }
 }
@@ -2082,6 +2314,7 @@ fn init_host_specific_schema(conn: &Connection) -> Result<()> {
             project_id TEXT PRIMARY KEY,
             filter_digest TEXT NOT NULL DEFAULT '',
             path_fingerprint TEXT NOT NULL DEFAULT '',
+            reauth_required INTEGER NOT NULL DEFAULT 0,
             has_host_override INTEGER NOT NULL DEFAULT 0,
             watched_dirs_json TEXT NOT NULL DEFAULT '[]',
             include_globs_json TEXT NOT NULL DEFAULT '[]',
@@ -2142,6 +2375,10 @@ fn init_host_specific_schema(conn: &Connection) -> Result<()> {
         [],
     );
     let _ = conn.execute(
+        "ALTER TABLE project_context_settings ADD COLUMN reauth_required INTEGER NOT NULL DEFAULT 0",
+        [],
+    );
+    let _ = conn.execute(
         "DELETE FROM staged_context_snapshots WHERE session_id = '*'",
         [],
     );
@@ -2180,6 +2417,7 @@ fn init_global_specific_schema(conn: &Connection) -> Result<()> {
             host_id TEXT NOT NULL,
             project_id TEXT NOT NULL,
             path_fingerprint TEXT NOT NULL,
+            reauth_required INTEGER NOT NULL DEFAULT 0,
             inherit_env_defaults INTEGER NOT NULL DEFAULT 1,
             enabled_global_json TEXT NOT NULL DEFAULT '[]',
             disabled_global_json TEXT NOT NULL DEFAULT '[]',
@@ -2187,6 +2425,10 @@ fn init_global_specific_schema(conn: &Connection) -> Result<()> {
             PRIMARY KEY (host_id, project_id)
          );",
     )?;
+    let _ = conn.execute(
+        "ALTER TABLE hub_project_policies ADD COLUMN reauth_required INTEGER NOT NULL DEFAULT 0",
+        [],
+    );
     Ok(())
 }
 
@@ -2956,6 +3198,174 @@ mod tests {
                 )
                 .unwrap()
                 .is_none()
+        );
+    }
+
+    #[test]
+    fn stage_snapshots_compacts_256kib_item_with_envelope_rebuilds_slices_and_rejects_oversized() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ContextStore::open(dir.path()).unwrap();
+
+        let header = "# Large Spec\nIntro paragraph.\n## Final Chapter\n";
+        let tail_marker = "\nEND_OF_256KIB_DOCUMENT";
+        let filler_len = MAX_STORED_BODY_BYTES - header.len() - tail_marker.len();
+        let body_256k = format!("{header}{}{tail_marker}", "M".repeat(filler_len));
+        assert_eq!(body_256k.len(), MAX_STORED_BODY_BYTES);
+        let line_count = body_256k.lines().count() as u32;
+
+        let uri = "ctx://local/core-12345678/doc/docs/max-spec.md";
+        let item = ContextItemSummary {
+            uri: uri.into(),
+            scope_kind: ContextScopeKind::Project,
+            scope_id: "12345678-0000-0000-0000-000000000000".into(),
+            connector_id: BUILTIN_DOCS_ID.into(),
+            connector_name: "项目文档".into(),
+            kind: "project_doc".into(),
+            title: "Large Spec".into(),
+            breadcrumb: "docs/max-spec.md".into(),
+            summary: "256 KiB boundary specification".into(),
+            rel_path: Some("docs/max-spec.md".into()),
+            line_start: Some(1),
+            line_end: Some(line_count),
+            trust_tier: ContextTrustTier::CrossProjectReference,
+            staleness_anchor: Some("deadbeefcafe".into()),
+            token_estimate: 65536,
+            source_updated_at: 100.0,
+            ingested_at: 100.0,
+            origin_host_id: Some("local".into()),
+            origin_host_name: Some("本机".into()),
+            origin_project_id: Some("12345678-0000-0000-0000-000000000000".into()),
+            origin_project_name: Some("core".into()),
+            origin_project_path: Some("/Users/dev/core".into()),
+            editable: false,
+            deletable: false,
+            cached_fallback: false,
+        };
+        let full_envelope = format_context_envelope(
+            &EnvelopeProvenance {
+                uri,
+                connector_id: &item.connector_id,
+                trust: item.trust_tier,
+                origin_host_id: item.origin_host_id.as_deref(),
+                origin_host_name: item.origin_host_name.as_deref(),
+                origin_project_name: item.origin_project_name.as_deref(),
+                origin_project_path: item.origin_project_path.as_deref(),
+                current_host_id: "local",
+                current_target_label: Some("local:/Users/dev/core"),
+            },
+            &body_256k,
+        );
+        let detail_256k = ContextItemDetail {
+            item: item.clone(),
+            body: body_256k,
+            envelope: full_envelope,
+            sections: vec![
+                ContextSectionSummary {
+                    id: "large-spec".into(),
+                    heading: "Large Spec".into(),
+                    line_start: Some(1),
+                    line_end: Some(line_count),
+                },
+                ContextSectionSummary {
+                    id: "final-chapter".into(),
+                    heading: "Final Chapter".into(),
+                    line_start: Some(3),
+                    line_end: Some(line_count),
+                },
+            ],
+            related_uris: vec![],
+            truncated: false,
+            next_offset: None,
+        };
+        // Pre-compaction wire struct carries both `body` and `envelope`, exceeding 512 KiB!
+        assert!(serde_json::to_string(&detail_256k).unwrap().len() > MAX_STORED_BODY_BYTES * 2);
+
+        store
+            .stage_snapshots("sess-256k", std::slice::from_ref(&detail_256k))
+            .expect("256 KiB item with populated envelope must compact and stage cleanly");
+
+        // Verify Page 1 and final tail page both reconstruct valid `<continue-context>` envelopes offline!
+        let p1 = store
+            .get_staged_snapshot(
+                Some("sess-256k"),
+                uri,
+                None,
+                None,
+                "devbox",
+                Some("devbox:/srv/app"),
+            )
+            .unwrap()
+            .expect("Page 1 must be readable from compacted 256 KiB snapshot");
+        assert!(p1.item.cached_fallback);
+        assert!(p1.truncated);
+        assert_eq!(p1.body.len(), MAX_READ_SLICE_BYTES);
+        assert!(p1.envelope.contains("<continue-context"));
+        assert!(p1.envelope.contains("current_target=\"devbox:/srv/app\""));
+        assert!(p1.envelope.contains("# Large Spec"));
+
+        let tail_off = (MAX_STORED_BODY_BYTES - MAX_READ_SLICE_BYTES) as u32;
+        let tail = store
+            .get_staged_snapshot(
+                Some("sess-256k"),
+                uri,
+                None,
+                Some(tail_off),
+                "devbox",
+                Some("devbox:/srv/app"),
+            )
+            .unwrap()
+            .expect("Final 16 KiB slice must be readable from compacted 256 KiB snapshot");
+        assert!(!tail.truncated);
+        assert!(tail.body.ends_with("END_OF_256KIB_DOCUMENT"));
+        assert!(tail.envelope.contains("END_OF_256KIB_DOCUMENT"));
+
+        // Verify partial read-through slice ALSO rebuilds `envelope` after compaction!
+        let partial = ContextItemDetail {
+            body: "PARTIAL_SLICE_CONTENT".into(),
+            envelope: "<continue-context>PARTIAL_SLICE_CONTENT</continue-context>".into(),
+            truncated: true,
+            next_offset: Some(32768),
+            ..detail_256k.clone()
+        };
+        store
+            .stage_read_through_snapshot(
+                "sess-rt",
+                uri,
+                Some("final-chapter"),
+                Some(16384),
+                &partial,
+            )
+            .unwrap();
+        let rt_hit = store
+            .get_staged_snapshot(
+                Some("sess-rt"),
+                uri,
+                Some("final-chapter"),
+                Some(16384),
+                "devbox",
+                Some("devbox:/srv/app"),
+            )
+            .unwrap()
+            .expect("partial read-through slice must hit");
+        assert_eq!(rt_hit.body, "PARTIAL_SLICE_CONTENT");
+        assert!(
+            rt_hit
+                .envelope
+                .contains(&format!("uri=\"{uri}#final-chapter\""))
+        );
+        assert!(rt_hit.envelope.contains("PARTIAL_SLICE_CONTENT"));
+
+        // Oversized (> 256 KiB body) snapshot MUST return an explicit error instead of silently skipping!
+        let oversized = ContextItemDetail {
+            body: "X".repeat(MAX_STORED_BODY_BYTES + 1),
+            ..detail_256k
+        };
+        let err = store
+            .stage_snapshots("sess-oversized", &[oversized])
+            .expect_err("oversized >256 KiB snapshot must fail explicitly");
+        assert!(
+            format!("{err:#}").contains("snapshot_too_large"),
+            "unexpected error: {err:#}"
         );
     }
 }
