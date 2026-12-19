@@ -446,6 +446,14 @@ for line in sys.stdin:
             emit({'type':'assistant','message':{'content':[{'type':'text','text':output}]}})
             emit({'type':'result','subtype':'success','is_error':False})
             continue
+        if stripped_prompt.startswith('latte-context:'):
+            import shlex
+            args=['latte-context']+shlex.split(stripped_prompt[len('latte-context:'):])
+            completed=subprocess.run(args,capture_output=True,text=True)
+            output=completed.stdout if completed.returncode==0 else f'ERR({completed.returncode}):{completed.stderr}'
+            emit({'type':'assistant','message':{'content':[{'type':'text','text':output}]}})
+            emit({'type':'result','subtype':'success','is_error':False})
+            continue
         if text in ('usage','usage-alias','usage-unknown'):
             alias=text!='usage'
             response_model='model_api/experimental_0812' if alias else 'fixture-model'

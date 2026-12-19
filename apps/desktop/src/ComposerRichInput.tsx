@@ -450,12 +450,18 @@ const ReferenceChip = TiptapNode.create({
         };
         chip.dataset.referencePath = path;
 
-        if (entry.sessionRef) {
-          chip.className =
-            "composer-inline-reference composer-inline-reference--session";
-          chip.dataset.sessionReferencePath = path;
+        if (entry.sessionRef || entry.contextRef || path.startsWith("ctx://")) {
+          chip.className = entry.sessionRef
+            ? "composer-inline-reference composer-inline-reference--session"
+            : "composer-inline-reference composer-inline-reference--context";
+          if (entry.sessionRef) {
+            chip.dataset.sessionReferencePath = path;
+          } else {
+            delete chip.dataset.sessionReferencePath;
+            chip.title = entry.contextRef?.uri ?? path;
+          }
           delete chip.dataset.quoteReferencePath;
-          chip.removeAttribute("title");
+          if (entry.sessionRef) chip.removeAttribute("title");
           const atEl = document.createElement("span");
           atEl.className = "composer-inline-reference-at";
           atEl.setAttribute("aria-hidden", "true");
@@ -1116,6 +1122,7 @@ function signature(
       entry.directory,
       entry.mimeType,
       entry.sessionRef?.hostName ?? "",
+      entry.contextRef?.uri ?? "",
       entry.quoteRef?.text ?? "",
       Math.max(0, Math.min(text.length, entry.inlineOffset ?? text.length)),
     ]),

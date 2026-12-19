@@ -256,9 +256,13 @@ function submissionCallbacks(
   drafts: DraftStore,
   hostId: string,
   submitted: Submission,
+  beforeSend?: (sessionId: string) => Promise<void>,
 ): SendCallbacks | undefined {
-  if (submitted.preserveDraft) return undefined;
+  if (submitted.preserveDraft) {
+    return beforeSend ? { beforeSend } : undefined;
+  }
   return {
+    beforeSend,
     onSessionCreated(sessionId) {
       if (submitted.key !== "new-task") return;
       const scopedSubmittedCanvas = readScopedCanvasTask(
@@ -981,7 +985,10 @@ export function Conversation({
   ]);
   async function submit(
     prompt: string,
-    options?: { preserveDraft?: boolean },
+    options?: {
+      preserveDraft?: boolean;
+      beforeSend?: (sessionId: string) => Promise<void>;
+    },
   ): Promise<boolean> {
     if (
       !prompt.trim() ||
@@ -1019,7 +1026,7 @@ export function Conversation({
         permissionMode,
         effectiveSelection ?? undefined,
         effectiveSelection ? effectiveName : undefined,
-        submissionCallbacks(drafts, hostId, submitted),
+        submissionCallbacks(drafts, hostId, submitted, options?.beforeSend),
       );
       if (accepted) {
         if (!submitted.preserveDraft) {

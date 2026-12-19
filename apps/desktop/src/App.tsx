@@ -58,6 +58,7 @@ import { Sidebar } from "./Sidebar";
 import { findVisibleSidebarButton, SidebarToggle } from "./SidebarToggle";
 import { SessionMenuButton } from "./SessionMenuButton";
 import { SkillsPage } from "./SkillsPage";
+import { ContextPage, type ContextFocusRequest } from "./ContextPage";
 import { SchedulesPage, type SchedulePageNavigation } from "./SchedulesPage";
 import { ScheduleEditorDialog } from "./ScheduleEditorDialog";
 import {
@@ -113,8 +114,12 @@ export default function App() {
   const detachedWindows = useDetachedWindows();
   const skillsOpen = workbench.modal === "skills";
   const schedulesOpen = workbench.modal === "schedules";
-  const stageOverlayOpen = skillsOpen || schedulesOpen;
+  const contextOpen = workbench.modal === "context";
+  const stageOverlayOpen = skillsOpen || schedulesOpen || contextOpen;
   const [skillsBusy, setSkillsBusy] = useState(false);
+  const [contextFocusReq, setContextFocusReq] =
+    useState<ContextFocusRequest | null>(null);
+  const [contextAlertCount, setContextAlertCount] = useState(0);
   const [scheduleNav, setScheduleNav] = useState<SchedulePageNavigation>({
     view: "list",
   });
@@ -169,6 +174,35 @@ export default function App() {
     },
     [detachedWindows, workbench],
   );
+  useEffect(() => {
+    const onOpenUri = (event: Event) => {
+      const detail = (
+        event as CustomEvent<{
+          uri?: string;
+          hostId?: string;
+          projectId?: string;
+        }>
+      ).detail;
+      if (!detail?.uri) return;
+      setContextFocusReq({
+        uri: detail.uri,
+        hostId: detail.hostId,
+        projectId: detail.projectId,
+      });
+      workbench.setSettingsReturnToProject(false);
+      workbench.setModal("context");
+    };
+    const onOpenPage = () => {
+      workbench.setSettingsReturnToProject(false);
+      workbench.setModal("context");
+    };
+    window.addEventListener("continue:open-context-uri", onOpenUri);
+    window.addEventListener("continue:open-context-page", onOpenPage);
+    return () => {
+      window.removeEventListener("continue:open-context-uri", onOpenUri);
+      window.removeEventListener("continue:open-context-page", onOpenPage);
+    };
+  }, [workbench]);
   const openProjectFile = useCallback(
     (path: string) =>
       routeOrOpenSingletonTab("files", () => {
@@ -271,6 +305,47 @@ export default function App() {
     setRetry,
   } = workbench;
   const workspaceProject = rawWorkspaceProject ?? project;
+  useEffect(() => {
+    if (
+      !connected ||
+      hostId === "local" ||
+      !workspaceProject ||
+      isManagedWorkspaceProjectId(workspaceProject.id)
+    ) {
+      return;
+    }
+    let cancelled = false;
+    void request(hostId, {
+      method: "context_catalog",
+      scope: "project",
+      project_id: workspaceProject.id,
+      limit: 0,
+    })
+      .then((res) => {
+        if (
+          cancelled ||
+          res.kind !== "context_catalog" ||
+          !res.project_config
+        ) {
+          return;
+        }
+        const cfg = res.project_config;
+        return request("local", {
+          method: "context_hub_sync_project_policy",
+          host_id: hostId,
+          project_id: cfg.project_id,
+          path_fingerprint: cfg.path_fingerprint,
+          inherit_env_defaults: true,
+          enabled_global_connectors: [],
+          disabled_global_connectors: [],
+          bootstrap_only: true,
+        });
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [connected, hostId, workspaceProject?.id, workspaceProject?.path]);
   const openProjectHtmlPreview = useCallback(
     (target: HtmlPreviewRequest) => {
       try {
@@ -1498,6 +1573,7 @@ export default function App() {
             state={workbench}
             subagents={subagents}
             schedules={schedules}
+            contextAlertCount={contextAlertCount}
             historyPending={historyPending}
             statusCenter={sidebarOpen ? statusCenter : null}
             onOpenSchedules={() => {
@@ -1984,6 +2060,85 @@ export default function App() {
               }}
               controls={
                 schedulesOpen && !sidebarOpen ? (
+                  <>
+                    <span className="topbar-controls">
+                      {statusCenter}
+                      <SidebarToggle toggle={toggleSidebar} />
+                    </span>
+                    <span className="titlebar-divider" aria-hidden="true" />
+                  </>
+                ) : null
+              }
+            />
+            <ContextPage
+              state={workbench}
+              active={contextOpen}
+              focusRequest={contextFocusReq}
+              onClearFocusRequest={() => setContextFocusReq(null)}
+              onSummaryCounts={({ pendingAuth, invalidPeers }) =>
+                setContextAlertCount(pendingAuth + invalidPeers)
+              }
+              onReferenceToChat={
+                !session?.archived
+                  ? (item) => {
+                      const key = session
+                        ? JSON.stringify([hostId, session.id])
+                        : "new-task";
+                      const current = drafts.get(key);
+                      if (
+                        !current.references.entries.some(
+                          (e) => e.path === item.uri,
+                        )
+                      ) {
+                        const prefix =
+                          current.text && !/\s$/.test(current.text) ? " " : "";
+                        const nextText = `${current.text}${prefix}`;
+                        drafts.update(key, {
+                          text: `${nextText} `,
+                          references: {
+                            scope: current.references.scope,
+                            entries: [
+                              ...current.references.entries,
+                              {
+                                path: item.uri,
+                                name: item.title || item.uri,
+                                directory: false,
+                                inlineOffset: nextText.length,
+                                contextRef: {
+                                  uri: item.uri,
+                                  connectorId: item.connector_id,
+                                  connectorName: item.connector_name,
+                                  hostId: item.origin_host_id,
+                                  projectId: item.origin_project_id,
+                                },
+                              },
+                            ],
+                          },
+                        });
+                      }
+                      if (
+                        workbench.workspace.expanded &&
+                        !workbench.workspace.conversationActive
+                      ) {
+                        updateWorkspace(workbench.workspaceId, {
+                          conversationActive: true,
+                        });
+                      }
+                      setMainComposerFocus((v) => v + 1);
+                    }
+                  : undefined
+              }
+              onClose={() => {
+                workbench.setModal(null);
+                requestAnimationFrame(() => {
+                  (sidebarOpen
+                    ? document.getElementById("sidebar-context")
+                    : findVisibleSidebarButton("[data-sidebar-trigger]")
+                  )?.focus();
+                });
+              }}
+              controls={
+                contextOpen && !sidebarOpen ? (
                   <>
                     <span className="topbar-controls">
                       {statusCenter}

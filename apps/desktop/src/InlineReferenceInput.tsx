@@ -302,13 +302,19 @@ function render(
     const chip = document.createElement("span");
     chip.className = entry.sessionRef
       ? "composer-inline-reference composer-inline-reference--session"
-      : entry.quoteRef
-        ? "composer-inline-reference composer-inline-reference--quote"
-        : "composer-inline-reference";
+      : entry.contextRef
+        ? "composer-inline-reference composer-inline-reference--context"
+        : entry.quoteRef
+          ? "composer-inline-reference composer-inline-reference--quote"
+          : "composer-inline-reference";
     chip.contentEditable = "false";
     chip.dataset.referencePath = entry.path;
-    if (entry.sessionRef) {
-      chip.dataset.sessionReferencePath = entry.path;
+    if (entry.sessionRef || entry.contextRef) {
+      if (entry.sessionRef) {
+        chip.dataset.sessionReferencePath = entry.path;
+      } else {
+        chip.title = entry.contextRef?.uri ?? entry.path;
+      }
       const atEl = document.createElement("span");
       atEl.className = "composer-inline-reference-at";
       atEl.setAttribute("aria-hidden", "true");

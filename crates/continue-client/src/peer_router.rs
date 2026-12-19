@@ -1,10 +1,12 @@
 //! Hub-side 1-hop router for cross-host session federation and authorized session coordination.
 use crate::Client;
 use continue_protocol::{
-    PeerHostInfo, Request, Response, SessionSearchHit, SessionSummaryItem, TurnProvider,
+    ContextItemDetail, ContextPeerGrantCaller, ContextScopeKind, PeerHostInfo, Request, Response,
+    SessionSearchHit, SessionSummaryItem, TurnProvider,
     peer::{Query, QueryResult},
 };
 use futures_util::future::{BoxFuture, join_all};
+use sha2::{Digest, Sha256};
 use std::{sync::Arc, time::Duration};
 use tokio::sync::Mutex;
 
@@ -71,6 +73,289 @@ fn resolve_target<'a>(
     }
 }
 
+const MAX_REVERSE_CONTEXT_FRAME_BYTES: usize = 256 * 1024;
+const INITIAL_REVERSE_BODY_CAP_BYTES: usize = 108 * 1024;
+
+fn classify_context_rpc_error(message: &str, fallback_code: &str) -> String {
+    if message.contains("authorization_invalidated_path_changed") {
+        "authorization_invalidated_path_changed".into()
+    } else if message.contains("authorization_denied") {
+        "authorization_denied".into()
+    } else if message.contains("ambiguous_project") {
+        "ambiguous_project".into()
+    } else {
+        fallback_code.into()
+    }
+}
+
+fn rebuild_envelope_with_body(existing_envelope: &str, body: &str) -> String {
+    let safe_body = body
+        .replace("</continue-context", "&lt;/continue-context")
+        .replace("<continue-context", "&lt;continue-context");
+    if let Some(header_end) = existing_envelope.find('>')
+        && existing_envelope.starts_with("<continue-context")
+    {
+        let header = &existing_envelope[..=header_end];
+        format!("{header}\n{safe_body}\n</continue-context>")
+    } else {
+        format!("<continue-context>\n{safe_body}\n</continue-context>")
+    }
+}
+
+fn truncate_utf8_at(text: &mut String, max_bytes: usize) -> bool {
+    if text.len() <= max_bytes {
+        return false;
+    }
+    let mut cut = max_bytes;
+    while cut > 0 && !text.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    text.truncate(cut);
+    true
+}
+
+fn bound_reverse_context_detail(
+    mut detail: Box<ContextItemDetail>,
+    base_offset: Option<u32>,
+) -> Box<ContextItemDetail> {
+    let mut did_truncate = truncate_utf8_at(&mut detail.body, INITIAL_REVERSE_BODY_CAP_BYTES);
+    if did_truncate || detail.envelope.len() > INITIAL_REVERSE_BODY_CAP_BYTES + 4096 {
+        detail.envelope = rebuild_envelope_with_body(&detail.envelope, &detail.body);
+    }
+    while serde_json::to_vec(&QueryResult::ContextItem {
+        detail: detail.clone(),
+    })
+    .map(|b| b.len() > MAX_REVERSE_CONTEXT_FRAME_BYTES)
+    .unwrap_or(false)
+        && detail.body.len() > 512
+    {
+        let next_cap = (detail.body.len() * 3) / 4;
+        did_truncate |= truncate_utf8_at(&mut detail.body, next_cap);
+        detail.envelope = rebuild_envelope_with_body(&detail.envelope, &detail.body);
+    }
+    if did_truncate {
+        detail.truncated = true;
+        detail.next_offset = Some(
+            base_offset
+                .unwrap_or(0)
+                .saturating_add(detail.body.len() as u32),
+        );
+    }
+    detail
+}
+
+fn slugify_project_segment(raw: &str) -> String {
+    let mut slug = String::new();
+    let mut prev_dash = false;
+    for ch in raw.chars() {
+        if ch.is_ascii_alphanumeric() {
+            slug.push(ch.to_ascii_lowercase());
+            prev_dash = false;
+        } else if (ch == '_' || ch == '-' || ch == '.' || ch.is_whitespace())
+            && !slug.is_empty()
+            && !prev_dash
+        {
+            slug.push('-');
+            prev_dash = true;
+        }
+    }
+    let trimmed = slug.trim_matches('-');
+    if trimmed.is_empty() {
+        let mut hasher = Sha256::new();
+        hasher.update(raw.as_bytes());
+        let digest = hasher.finalize();
+        format!(
+            "p-{:02x}{:02x}{:02x}{:02x}",
+            digest[0], digest[1], digest[2], digest[3]
+        )
+    } else {
+        trimmed.chars().take(48).collect()
+    }
+}
+
+fn project_matches_selector(p: &continue_protocol::Project, selector: &str) -> bool {
+    if p.id == selector {
+        return true;
+    }
+    let slug = slugify_project_segment(&p.name);
+    let short_id = &p.id[..p.id.len().min(8)];
+    let canonical = format!("{slug}-{short_id}");
+    selector.eq_ignore_ascii_case(&canonical)
+        || (!slug.is_empty() && selector.eq_ignore_ascii_case(&slug))
+}
+
+async fn resolve_target_project_id_from_uri(
+    client: &Arc<Mutex<Client>>,
+    uri: &str,
+) -> std::result::Result<String, QueryResult> {
+    let Some(proj_sel) = uri
+        .trim()
+        .strip_prefix("ctx://")
+        .and_then(|rest| rest.split('/').nth(1))
+        .filter(|s| !s.is_empty())
+    else {
+        return Err(QueryResult::Error {
+            code: "authorization_denied".into(),
+            message: "authorization_denied: 跨主机上下文 URI 缺少目标项目标识".into(),
+        });
+    };
+    let projects = match host_rpc(client, Request::Projects).await {
+        Ok(Response::Projects { projects }) => projects,
+        Ok(Response::Error { code, message }) => return Err(QueryResult::Error { code, message }),
+        Ok(_) => {
+            return Err(QueryResult::Error {
+                code: "protocol_mismatch".into(),
+                message: "目标主机返回了不兼容的项目列表响应".into(),
+            });
+        }
+        Err(message) => {
+            return Err(QueryResult::Error {
+                code: "host_offline".into(),
+                message,
+            });
+        }
+    };
+    if let Some(exact) = projects.iter().find(|p| {
+        p.id == proj_sel || {
+            let slug = slugify_project_segment(&p.name);
+            let short_id = &p.id[..p.id.len().min(8)];
+            proj_sel.eq_ignore_ascii_case(&format!("{slug}-{short_id}"))
+        }
+    }) {
+        return Ok(exact.id.clone());
+    }
+    let bare: Vec<_> = projects
+        .iter()
+        .filter(|p| project_matches_selector(p, proj_sel))
+        .collect();
+    match bare.as_slice() {
+        [single] => Ok(single.id.clone()),
+        [] => Err(QueryResult::Error {
+            code: "authorization_denied".into(),
+            message: format!("authorization_denied: 目标主机不存在可见项目 `{proj_sel}`"),
+        }),
+        _ => Err(QueryResult::Error {
+            code: "ambiguous_project".into(),
+            message: format!(
+                "ambiguous_project: 目标项目标识 `{proj_sel}` 匹配多个项目，请使用 `<slug>-<id8>`"
+            ),
+        }),
+    }
+}
+
+async fn hub_verify_context_caller(
+    hosts: &[PeerHostDescriptor],
+    origin_host_id: &str,
+    caller: &mut ContextPeerGrantCaller,
+    target_host_id: Option<String>,
+    target_project_id: Option<String>,
+    require_target_host_grant: bool,
+) -> std::result::Result<(), QueryResult> {
+    caller.origin_host_id = origin_host_id.to_owned();
+    caller.allowed_global_connectors.clear();
+    caller.expected_target_path_fingerprint = None;
+    caller.authorized_target_project_id = None;
+
+    let local_desc = resolve_target(hosts, origin_host_id, "local")?;
+    let Some(local_client) = &local_desc.client else {
+        return Err(QueryResult::Error {
+            code: "host_offline".into(),
+            message: "桌面端控制中心当前离线，无法校验跨主机上下文授权".into(),
+        });
+    };
+
+    let verify_req = || Request::ContextHubVerifyAccess {
+        origin_host_id: origin_host_id.to_owned(),
+        origin_project_id: caller.origin_project_id.clone(),
+        origin_path_fingerprint: caller.origin_path_fingerprint.clone(),
+        target_host_id: target_host_id.clone(),
+        target_project_id: target_project_id.clone(),
+    };
+
+    let mut verify_resp = host_rpc(local_client, verify_req()).await;
+
+    // First-use bootstrap: if a brand-new SSH project has not yet been visited in `ContextPage`
+    // (`project_policy_registered == false`), fetch its verified live `ProjectContextConfig` once
+    // from `origin_host_id` and register it on Desktop `"local"` Hub. Once registered, `"local"`
+    // owns the authoritative policy (never overwritten by remote claims).
+    if origin_host_id != "local"
+        && !caller.origin_project_id.trim().is_empty()
+        && !caller.origin_path_fingerprint.trim().is_empty()
+        && matches!(
+            verify_resp,
+            Ok(Response::ContextHubAccess {
+                project_policy_registered: false,
+                ..
+            })
+        )
+        && let Ok(origin_desc) = resolve_target(hosts, origin_host_id, origin_host_id)
+        && let Some(origin_client) = &origin_desc.client
+        && let Ok(Response::ContextCatalog {
+            project_config: Some(cfg),
+            ..
+        }) = host_rpc(
+            origin_client,
+            Request::ContextCatalog {
+                scope: ContextScopeKind::Project,
+                project_id: Some(caller.origin_project_id.clone()),
+                connector_id: None,
+                query: None,
+                limit: Some(0),
+            },
+        )
+        .await
+        && cfg.project_id == caller.origin_project_id
+        && cfg.path_fingerprint == caller.origin_path_fingerprint
+        && matches!(
+            host_rpc(
+                local_client,
+                Request::ContextHubSyncProjectPolicy {
+                    host_id: origin_host_id.to_owned(),
+                    project_id: cfg.project_id,
+                    path_fingerprint: cfg.path_fingerprint,
+                    inherit_env_defaults: true,
+                    enabled_global_connectors: Vec::new(),
+                    disabled_global_connectors: Vec::new(),
+                    bootstrap_only: true,
+                },
+            )
+            .await,
+            Ok(Response::Ok)
+        )
+    {
+        verify_resp = host_rpc(local_client, verify_req()).await;
+    }
+
+    match verify_resp {
+        Ok(Response::ContextHubAccess {
+            allowed_global_connectors,
+            expected_target_path_fingerprint,
+            authorized_target_project_ids,
+            ..
+        }) => {
+            if require_target_host_grant && authorized_target_project_ids.is_empty() {
+                return Err(QueryResult::Error {
+                    code: "authorization_denied".into(),
+                    message: "authorization_denied: 桌面端未授权当前项目访问目标主机上的任何项目"
+                        .into(),
+                });
+            }
+            caller.allowed_global_connectors = allowed_global_connectors;
+            caller.expected_target_path_fingerprint = expected_target_path_fingerprint;
+            caller.authorized_target_project_id = target_project_id;
+            Ok(())
+        }
+        Ok(Response::Error { code, message }) => Err(QueryResult::Error { code, message }),
+        Ok(_) => Err(QueryResult::Error {
+            code: "protocol_mismatch".into(),
+            message: "桌面端返回了不兼容的授权校验响应".into(),
+        }),
+        Err(message) => Err(QueryResult::Error {
+            code: classify_context_rpc_error(&message, "authorization_denied"),
+            message,
+        }),
+    }
+}
 /// Bound only mutex contention before entering `Client::request`; cancelling an
 /// in-flight framed exchange would leave an unread response frame and permanently
 /// mark a shared `Client` transport broken.
@@ -820,6 +1105,410 @@ pub async fn execute_query_with_deadline(
                 Ok(provider) => QueryResult::LaunchConfig { provider },
                 Err(message) => QueryResult::Error {
                     code: "provider_unavailable".into(),
+                    message,
+                },
+            }
+        }
+        Query::ContextPeers { mut caller, peers } => {
+            let _ =
+                hub_verify_context_caller(&hosts, origin_host_id, &mut caller, None, None, false)
+                    .await;
+            let host_infos: Vec<PeerHostInfo> = hosts
+                .iter()
+                .map(|item| PeerHostInfo {
+                    connected: item.client.is_some(),
+                    is_self: item.host_id == origin_host_id,
+                    host_id: item.host_id.clone(),
+                    host_name: item.host_name.clone(),
+                })
+                .collect();
+
+            let mut global_connectors = Vec::new();
+            if !caller.allowed_global_connectors.is_empty()
+                && let Ok(local_desc) = resolve_target(&hosts, origin_host_id, "local")
+                && let Some(client) = &local_desc.client
+                && let Ok(Response::ContextCatalog { connectors, .. }) = host_rpc(
+                    client,
+                    Request::ContextCatalog {
+                        scope: ContextScopeKind::Global,
+                        project_id: None,
+                        connector_id: None,
+                        query: None,
+                        limit: Some(0),
+                    },
+                )
+                .await
+            {
+                global_connectors = connectors
+                    .into_iter()
+                    .filter(|c| c.enabled && caller.allowed_global_connectors.contains(&c.id))
+                    .collect();
+            }
+
+            let local_hub_client = resolve_target(&hosts, origin_host_id, "local")
+                .ok()
+                .and_then(|d| d.client.clone());
+            let origin_id = origin_host_id.to_owned();
+            let origin_pid = caller.origin_project_id.clone();
+            let origin_fp = caller.origin_path_fingerprint.clone();
+            let hosts_ref = &hosts;
+
+            let checked_peers = join_all(peers.into_iter().map(|mut link| {
+                let hub_client = local_hub_client.clone();
+                let oid = origin_id.clone();
+                let opid = origin_pid.clone();
+                let ofp = origin_fp.clone();
+                async move {
+                    if !link.valid {
+                        return link;
+                    }
+                    // Verify Hub grant is active and origin path fingerprint matches.
+                    if link.peer_host_id != oid
+                        && let Some(hc) = &hub_client
+                    {
+                        match host_rpc(
+                            hc,
+                            Request::ContextHubVerifyAccess {
+                                origin_host_id: oid.clone(),
+                                origin_project_id: opid,
+                                origin_path_fingerprint: ofp,
+                                target_host_id: Some(link.peer_host_id.clone()),
+                                target_project_id: Some(link.peer_project_id.clone()),
+                            },
+                        )
+                        .await
+                        {
+                            Ok(Response::ContextHubAccess {
+                                expected_target_path_fingerprint: Some(hub_fp),
+                                ..
+                            }) => {
+                                if hub_fp != link.peer_path_fingerprint {
+                                    link.valid = false;
+                                    link.invalidation_reason = Some(
+                                        "authorization_invalidated_path_changed: 关联项目路径指纹与桌面端授权记录不一致，请重新确认关联"
+                                            .into(),
+                                    );
+                                    return link;
+                                }
+                            }
+                            Ok(Response::Error { message, .. }) | Err(message) => {
+                                link.valid = false;
+                                link.invalidation_reason = Some(message);
+                                return link;
+                            }
+                            _ => {
+                                link.valid = false;
+                                link.invalidation_reason = Some(
+                                    "authorization_denied: 桌面端未记录此跨主机关联授权".into(),
+                                );
+                                return link;
+                            }
+                        }
+                    }
+
+                    let Ok(desc) = resolve_target(hosts_ref, &oid, &link.peer_host_id) else {
+                        return link;
+                    };
+                    let Some(client) = &desc.client else {
+                        return link;
+                    };
+                    match host_rpc(
+                        client,
+                        Request::ContextCatalog {
+                            scope: ContextScopeKind::Project,
+                            project_id: Some(link.peer_project_id.clone()),
+                            connector_id: None,
+                            query: None,
+                            limit: Some(0),
+                        },
+                    )
+                    .await
+                    {
+                        Ok(Response::ContextCatalog {
+                            project_config: Some(cfg),
+                            ..
+                        }) if cfg.path_fingerprint != link.peer_path_fingerprint => {
+                            link.valid = false;
+                            link.invalidation_reason = Some(
+                                "authorization_invalidated_path_changed: 目标主机项目目录已变更，请重新确认关联授权"
+                                    .into(),
+                            );
+                        }
+                        Ok(Response::ContextCatalog {
+                            project_config: None,
+                            ..
+                        }) => {
+                            link.valid = false;
+                            link.invalidation_reason = Some(
+                                "authorization_denied: 目标主机项目不存在或已被移除".into(),
+                            );
+                        }
+                        Ok(Response::Error { message, .. }) | Err(message)
+                            if message.contains("project_not_found")
+                                || message.contains("未找到可见项目") =>
+                        {
+                            link.valid = false;
+                            link.invalidation_reason = Some(
+                                "authorization_denied: 目标主机项目已被移除或隐藏".into(),
+                            );
+                        }
+                        _ => {}
+                    }
+                    link
+                }
+            }))
+            .await;
+
+            QueryResult::ContextPeers {
+                hosts: host_infos,
+                global_connectors,
+                peers: checked_peers,
+            }
+        }
+        Query::ContextSearch {
+            target_host_id,
+            target_project_id,
+            include_global,
+            query,
+            kind,
+            limit,
+            mut caller,
+        } => {
+            let cap = limit.clamp(1, 100);
+            let selector = if include_global && target_host_id.is_none() {
+                "local"
+            } else {
+                target_host_id.as_deref().unwrap_or("local")
+            };
+            let desc = match resolve_target(&hosts, origin_host_id, selector) {
+                Ok(d) => d,
+                Err(err) => return err,
+            };
+            let (verify_th, verify_tp) = if include_global && target_project_id.is_none() {
+                (None, None)
+            } else {
+                let Some(tpid) = target_project_id.clone().filter(|s| !s.is_empty()) else {
+                    return QueryResult::Error {
+                        code: "authorization_denied".into(),
+                        message: "authorization_denied: 跨主机检索必须指定已授权的目标项目".into(),
+                    };
+                };
+                (Some(desc.host_id.clone()), Some(tpid))
+            };
+            if let Err(err) = hub_verify_context_caller(
+                &hosts,
+                origin_host_id,
+                &mut caller,
+                verify_th,
+                verify_tp,
+                false,
+            )
+            .await
+            {
+                return err;
+            }
+            if include_global && caller.allowed_global_connectors.is_empty() {
+                return QueryResult::ContextSearch {
+                    items: Vec::new(),
+                    warnings: Vec::new(),
+                };
+            }
+            let Some(client) = &desc.client else {
+                return QueryResult::Error {
+                    code: "host_offline".into(),
+                    message: format!("主机 `{}` ({}) 当前未连接", desc.host_name, desc.host_id),
+                };
+            };
+            match host_rpc(
+                client,
+                Request::ContextSearch {
+                    query,
+                    scope: include_global.then(|| "global".into()),
+                    project_id: target_project_id,
+                    session_id: None,
+                    connector_id: None,
+                    kind,
+                    limit: Some(cap),
+                    peer_caller: Some(caller),
+                },
+            )
+            .await
+            {
+                Ok(Response::ContextSearchResults {
+                    mut items,
+                    warnings,
+                }) => {
+                    // Enforce 256 KiB reverse response cap per RFC §6.2.
+                    while items.len() > 1
+                        && serde_json::to_vec(&items)
+                            .map(|b| b.len() > MAX_REVERSE_CONTEXT_FRAME_BYTES)
+                            .unwrap_or(false)
+                    {
+                        items.pop();
+                    }
+                    QueryResult::ContextSearch { items, warnings }
+                }
+                Ok(Response::Error { code, message }) => QueryResult::Error { code, message },
+                Ok(_) => QueryResult::Error {
+                    code: "protocol_mismatch".into(),
+                    message: "目标主机返回了不兼容的上下文检索响应".into(),
+                },
+                Err(message) => QueryResult::Error {
+                    code: classify_context_rpc_error(&message, "host_offline"),
+                    message,
+                },
+            }
+        }
+        Query::ContextRead {
+            target_host_id,
+            target_project_id,
+            uri,
+            section,
+            offset,
+            mut caller,
+        } => {
+            let is_global_uri = uri.trim().starts_with("ctx://global/");
+            let inferred_host = uri
+                .strip_prefix("ctx://")
+                .and_then(|rest| rest.split('/').next())
+                .map(|h| if h == "global" { "local" } else { h });
+            let selector = target_host_id
+                .as_deref()
+                .or(inferred_host)
+                .unwrap_or("local");
+            let desc = match resolve_target(&hosts, origin_host_id, selector) {
+                Ok(d) => d,
+                Err(err) => return err,
+            };
+            let resolved_target_project_id = if is_global_uri {
+                None
+            } else if let Some(client) = &desc.client {
+                let uri_tp = match resolve_target_project_id_from_uri(client, &uri).await {
+                    Ok(tp) => tp,
+                    Err(err) => return err,
+                };
+                if let Some(claimed_tp) = target_project_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    && claimed_tp != uri_tp
+                {
+                    return QueryResult::Error {
+                        code: "authorization_denied".into(),
+                        message: format!(
+                            "authorization_denied: 请求目标项目 `{claimed_tp}` 与 URI 实际归属项目 `{uri_tp}` 不一致"
+                        ),
+                    };
+                }
+                Some(uri_tp)
+            } else if let Some(tp) = target_project_id.filter(|s| !s.trim().is_empty()) {
+                Some(tp)
+            } else {
+                return QueryResult::Error {
+                    code: "host_offline".into(),
+                    message: format!("主机 `{}` ({}) 当前未连接", desc.host_name, desc.host_id),
+                };
+            };
+            if let Err(err) = hub_verify_context_caller(
+                &hosts,
+                origin_host_id,
+                &mut caller,
+                (!is_global_uri).then(|| desc.host_id.clone()),
+                resolved_target_project_id.clone(),
+                !is_global_uri,
+            )
+            .await
+            {
+                return err;
+            }
+            let Some(client) = &desc.client else {
+                return QueryResult::Error {
+                    code: "host_offline".into(),
+                    message: format!("主机 `{}` ({}) 当前未连接", desc.host_name, desc.host_id),
+                };
+            };
+            match host_rpc(
+                client,
+                Request::ContextRead {
+                    uri,
+                    project_id: resolved_target_project_id,
+                    session_id: None,
+                    section,
+                    offset,
+                    full_body: None,
+                    peer_caller: Some(caller),
+                },
+            )
+            .await
+            {
+                Ok(Response::ContextItem { detail }) => QueryResult::ContextItem {
+                    detail: bound_reverse_context_detail(detail, offset),
+                },
+                Ok(Response::Error { code, message }) => QueryResult::Error { code, message },
+                Ok(_) => QueryResult::Error {
+                    code: "protocol_mismatch".into(),
+                    message: "目标主机返回了不兼容的上下文读取响应".into(),
+                },
+                Err(message) => QueryResult::Error {
+                    code: classify_context_rpc_error(&message, "context_read_failed"),
+                    message,
+                },
+            }
+        }
+        Query::ContextResolve {
+            url_or_uri,
+            mut caller,
+        } => {
+            if url_or_uri.trim().is_empty() || url_or_uri.len() > 2048 {
+                return QueryResult::Error {
+                    code: "invalid_url".into(),
+                    message: "待解析链接为空或超过 2 KiB 上限".into(),
+                };
+            }
+            if let Err(err) =
+                hub_verify_context_caller(&hosts, origin_host_id, &mut caller, None, None, false)
+                    .await
+            {
+                return err;
+            }
+            if caller.allowed_global_connectors.is_empty() {
+                return QueryResult::Error {
+                    code: "authorization_denied".into(),
+                    message: "authorization_denied: 当前项目未接入任何桌面端全局连接器".into(),
+                };
+            }
+            let desc = match resolve_target(&hosts, origin_host_id, "local") {
+                Ok(d) => d,
+                Err(err) => return err,
+            };
+            let Some(client) = &desc.client else {
+                return QueryResult::Error {
+                    code: "host_offline".into(),
+                    message: "本机全局连接器当前离线".into(),
+                };
+            };
+            match host_rpc(
+                client,
+                Request::ContextResolveUrl {
+                    url_or_uri,
+                    project_id: None,
+                    session_id: None,
+                    connector_id: None,
+                    peer_caller: Some(caller),
+                },
+            )
+            .await
+            {
+                Ok(Response::ContextItem { detail }) => QueryResult::ContextItem {
+                    detail: bound_reverse_context_detail(detail, None),
+                },
+                Ok(Response::Error { code, message }) => QueryResult::Error { code, message },
+                Ok(_) => QueryResult::Error {
+                    code: "protocol_mismatch".into(),
+                    message: "本机连接器返回了不兼容的解析响应".into(),
+                },
+                Err(message) => QueryResult::Error {
+                    code: classify_context_rpc_error(&message, "resolve_failed"),
                     message,
                 },
             }

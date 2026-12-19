@@ -5,6 +5,11 @@ mod agent_workdir;
 mod agents;
 mod attachments;
 mod cli_tools;
+mod context_connectors;
+mod context_docs;
+mod context_service;
+mod context_store;
+mod context_toml;
 mod cron;
 mod files;
 mod git_review;
@@ -107,6 +112,7 @@ pub(crate) struct Service {
     pub(crate) providers: Arc<Mutex<providers::ProviderStore>>,
     pub(crate) peer_hub: peer_sessions::PeerHub,
     pub(crate) scheduler: scheduler::SchedulerHandle,
+    pub(crate) context_store: Arc<context_store::ContextStore>,
 }
 impl Service {
     async fn agents_list(&self) -> &[(String, AgentInfo)] {
@@ -255,6 +261,7 @@ fn main() {
     };
     let args: Vec<_> = std::env::args().skip(1).collect();
     let is_bridge = bin_name != "latte-continue"
+        && bin_name != "latte-context"
         && matches!(
             args.first().map(String::as_str),
             Some("connect" | "connect-local")
@@ -288,8 +295,35 @@ async fn entry(bin_name: &str, args: &[String]) -> Result<()> {
     if bin_name == "latte-continue" {
         return cli_tools::run_cli(args.to_vec()).await;
     }
+    if bin_name == "latte-context" {
+        return cli_tools::run_context_cli(args.to_vec()).await;
+    }
     if args.first().map(String::as_str) == Some("internal-cli") {
         return cli_tools::run_cli(args.iter().skip(1).cloned().collect()).await;
+    }
+    if args.first().map(String::as_str) == Some("internal-context-cli") {
+        return cli_tools::run_context_cli(args.iter().skip(1).cloned().collect()).await;
+    }
+    if args.first().map(String::as_str) == Some("connector") {
+        let mut state_dir_override: Option<PathBuf> = None;
+        let mut sub_args = Vec::new();
+        let mut idx = 1;
+        while idx < args.len() {
+            if args[idx] == "--state-dir" {
+                idx += 1;
+                state_dir_override = Some(PathBuf::from(
+                    args.get(idx).context("--state-dir 缺少路径参数")?,
+                ));
+            } else {
+                sub_args.push(args[idx].clone());
+            }
+            idx += 1;
+        }
+        let dir = match state_dir_override {
+            Some(p) => prepare_dir(&p)?,
+            None => prepare_dir(&default_state_dir(std::env::var_os("HOME"))?)?,
+        };
+        return context_connectors::run_connector_cli(&dir, &sub_args).await;
     }
     if args.is_empty() || args[0] == "--help" {
         println!(
@@ -514,7 +548,14 @@ async fn serve(dir: &Path) -> Result<()> {
         state_dir: dir.to_path_buf(),
         peer_hub: peer_sessions::PeerHub::default(),
         scheduler: scheduler::SchedulerHandle::new(),
+        context_store: context_service::open_service_context_store(dir)?,
     };
+    context_service::register_runtime_context_bridge(
+        dir,
+        &service.context_store,
+        &service.providers,
+        &service.peer_hub,
+    );
     let (cli_listener, cli_socket) = cli_tools::provision_and_bind(dir)?;
     let bound_cli_socket = socket_identity(&cli_socket);
     let canonical_dir = dir.canonicalize()?;
@@ -1497,6 +1538,7 @@ async fn execute_decoded_request(
                         event_stream: true,
                         managed_workspaces: true,
                         scheduled_tasks: true,
+                        duplex_context: true,
                     }
                 } else {
                     tracing::error!(
@@ -2371,6 +2413,37 @@ fn request_telemetry(request: &Request) -> (&'static str, Option<String>, Option
         Request::RunScheduledTaskNow { .. } => ("run_scheduled_task_now", None, None),
         Request::ListScheduledRuns { .. } => ("list_scheduled_runs", None, None),
         Request::PreviewSchedule { .. } => ("preview_schedule", None, None),
+        Request::ContextCatalog { .. } => ("context_catalog", None, None),
+        Request::ContextSearch { session_id, .. } => ("context_search", session_id.clone(), None),
+        Request::ContextRead { session_id, .. } => ("context_read", session_id.clone(), None),
+        Request::ContextResolveUrl { session_id, .. } => {
+            ("context_resolve_url", session_id.clone(), None)
+        }
+        Request::ContextUpsertNote { .. } => ("context_upsert_note", None, None),
+        Request::ContextDeleteItem { .. } => ("context_delete_item", None, None),
+        Request::ContextRefresh { .. } => ("context_refresh", None, None),
+        Request::ContextSaveProjectConfig { .. } => ("context_save_project_config", None, None),
+        Request::ContextSaveEnvDefaults { .. } => ("context_save_env_defaults", None, None),
+        Request::ContextBindPeer { .. } => ("context_bind_peer", None, None),
+        Request::ContextUnbindPeer { .. } => ("context_unbind_peer", None, None),
+        Request::ContextSetConnectorEnabled { .. } => ("context_set_connector_enabled", None, None),
+        Request::ContextTestConnector { .. } => ("context_test_connector", None, None),
+        Request::ContextGetTaskState { session_id } => {
+            ("context_get_task_state", Some(session_id.clone()), None)
+        }
+        Request::ContextUpdateTaskState { patch } => (
+            "context_update_task_state",
+            Some(patch.session_id.clone()),
+            None,
+        ),
+        Request::StageContextSnapshots { session_id, .. } => {
+            ("stage_context_snapshots", Some(session_id.clone()), None)
+        }
+        Request::ContextHubSyncGrant { .. } => ("context_hub_sync_grant", None, None),
+        Request::ContextHubSyncProjectPolicy { .. } => {
+            ("context_hub_sync_project_policy", None, None)
+        }
+        Request::ContextHubVerifyAccess { .. } => ("context_hub_verify_access", None, None),
         Request::Subagents { session_id, .. } => ("subagents", Some(session_id.clone()), None),
         Request::SubagentTranscript { session_id, .. } => {
             ("subagent_transcript", Some(session_id.clone()), None)
@@ -3415,7 +3488,15 @@ async fn dispatch_admitted(
                     }
                     closed_terminal_ids.push(terminal_id);
                 }
+                let old_path_fingerprint = db(&s.database, |d| {
+                    Ok(context_store::canonical_path_fingerprint(
+                        &d.project(&project_id)?.path,
+                    ))
+                })?;
                 let project = db(&s.database, |d| d.commit_project_update(&prepared))?;
+                let _ = s
+                    .context_store
+                    .quarantine_project_on_path_change(&project.id, &old_path_fingerprint);
                 Response::ProjectUpdated {
                     project,
                     closed_session_ids,
@@ -3432,6 +3513,10 @@ async fn dispatch_admitted(
         }
         Request::RemoveProject { project_id } => {
             db(&s.database, |d| d.remove_project(&project_id))?;
+            let (self_host_id, _) = s.peer_hub.self_identity();
+            let _ = s
+                .context_store
+                .revoke_project_grants(&self_host_id, &project_id);
             s.scheduler.notify();
             Response::Projects {
                 projects: db(&s.database, |d| d.projects())?,
@@ -5625,6 +5710,191 @@ async fn dispatch_admitted(
             let preview = cron::preview_schedule(&spec, &timezone, cron::now_secs(), count);
             Response::SchedulePreview { preview }
         }
+        Request::ContextCatalog {
+            scope,
+            project_id,
+            connector_id,
+            query,
+            limit,
+        } => {
+            s.handle_context_catalog(scope, project_id, connector_id, query, limit)
+                .await?
+        }
+        Request::ContextSearch {
+            query,
+            scope,
+            project_id,
+            session_id,
+            connector_id,
+            kind,
+            limit,
+            peer_caller,
+        } => {
+            s.handle_context_search(
+                query,
+                scope,
+                project_id,
+                session_id,
+                connector_id,
+                kind,
+                limit,
+                peer_caller,
+            )
+            .await?
+        }
+        Request::ContextRead {
+            uri,
+            project_id,
+            session_id,
+            section,
+            offset,
+            full_body,
+            peer_caller,
+        } => {
+            let detail = s
+                .federated_context_read(
+                    &uri,
+                    project_id.as_deref(),
+                    session_id.as_deref(),
+                    section.as_deref(),
+                    offset,
+                    full_body.unwrap_or(false),
+                    peer_caller.as_ref(),
+                )
+                .await?;
+            Response::ContextItem {
+                detail: Box::new(detail),
+            }
+        }
+        Request::ContextResolveUrl {
+            url_or_uri,
+            project_id,
+            session_id,
+            connector_id,
+            peer_caller,
+        } => {
+            let detail = s
+                .federated_context_resolve(
+                    &url_or_uri,
+                    project_id.as_deref(),
+                    session_id.as_deref(),
+                    connector_id.as_deref(),
+                    peer_caller.as_ref(),
+                )
+                .await?;
+            Response::ContextItem {
+                detail: Box::new(detail),
+            }
+        }
+        Request::ContextUpsertNote {
+            scope,
+            project_id,
+            note_id,
+            existing_uri,
+            title,
+            body,
+        } => s.handle_context_upsert_note(scope, project_id, note_id, existing_uri, title, body)?,
+        Request::ContextDeleteItem { uri, project_id } => {
+            s.handle_context_delete_item(uri, project_id)?
+        }
+        Request::ContextRefresh {
+            scope,
+            project_id,
+            uri,
+        } => s.handle_context_refresh(scope, project_id, uri).await?,
+        Request::ContextSaveProjectConfig { input } => {
+            s.handle_context_save_project_config(input)?
+        }
+        Request::ContextSaveEnvDefaults {
+            default_global_connectors,
+        } => s.handle_context_save_env_defaults(default_global_connectors)?,
+        Request::ContextBindPeer {
+            project_id,
+            peer_host_id,
+            peer_host_name,
+            peer_project_id,
+            peer_project_name,
+            peer_project_path,
+            peer_path_fingerprint,
+        } => s.handle_context_bind_peer(
+            project_id,
+            peer_host_id,
+            peer_host_name,
+            peer_project_id,
+            peer_project_name,
+            peer_project_path,
+            peer_path_fingerprint,
+        )?,
+        Request::ContextUnbindPeer {
+            project_id,
+            peer_host_id,
+            peer_project_id,
+        } => s.handle_context_unbind_peer(project_id, peer_host_id, peer_project_id)?,
+        Request::ContextSetConnectorEnabled {
+            connector_id,
+            enabled,
+        } => s.handle_context_set_connector_enabled(connector_id, enabled)?,
+        Request::ContextTestConnector {
+            connector_id,
+            resolve_target,
+        } => {
+            s.handle_context_test_connector(connector_id, resolve_target)
+                .await?
+        }
+        Request::ContextGetTaskState { session_id } => {
+            s.handle_context_get_task_state(session_id)?
+        }
+        Request::ContextUpdateTaskState { patch } => s.handle_context_update_task_state(patch)?,
+        Request::StageContextSnapshots { session_id, items } => {
+            s.handle_stage_context_snapshots(session_id, items)?
+        }
+        Request::ContextHubSyncGrant {
+            origin_host_id,
+            origin_project_id,
+            origin_path_fingerprint,
+            target_host_id,
+            target_project_id,
+            target_path_fingerprint,
+            revoke,
+        } => s.handle_context_hub_sync_grant(
+            origin_host_id,
+            origin_project_id,
+            origin_path_fingerprint,
+            target_host_id,
+            target_project_id,
+            target_path_fingerprint,
+            revoke,
+        )?,
+        Request::ContextHubSyncProjectPolicy {
+            host_id,
+            project_id,
+            path_fingerprint,
+            inherit_env_defaults,
+            enabled_global_connectors,
+            disabled_global_connectors,
+            bootstrap_only,
+        } => s.handle_context_hub_sync_project_policy(
+            host_id,
+            project_id,
+            path_fingerprint,
+            inherit_env_defaults,
+            enabled_global_connectors,
+            disabled_global_connectors,
+            bootstrap_only,
+        )?,
+        Request::ContextHubVerifyAccess {
+            origin_host_id,
+            origin_project_id,
+            origin_path_fingerprint,
+            target_host_id,
+            target_project_id,
+        } => s.handle_context_hub_verify_access(
+            origin_host_id,
+            origin_project_id,
+            origin_path_fingerprint,
+            target_host_id,
+            target_project_id,
+        )?,
     };
     if let Some(resource) = closed_resource {
         let mut guard = claims
@@ -5717,6 +5987,7 @@ mod send_admission_tests {
             providers: Arc::new(Mutex::new(providers::ProviderStore::open(dir).unwrap())),
             peer_hub: peer_sessions::PeerHub::default(),
             scheduler: scheduler::SchedulerHandle::new(),
+            context_store: context_service::open_service_context_store(dir).unwrap(),
         }
     }
 
@@ -6376,6 +6647,7 @@ mod skill_admission_tests {
             providers: Arc::new(Mutex::new(providers::ProviderStore::open(dir).unwrap())),
             peer_hub: peer_sessions::PeerHub::default(),
             scheduler: scheduler::SchedulerHandle::new(),
+            context_store: context_service::open_service_context_store(dir).unwrap(),
         };
         let mut config = service
             .providers
@@ -6450,6 +6722,7 @@ mod skill_admission_tests {
             providers: Arc::new(Mutex::new(providers::ProviderStore::open(dir).unwrap())),
             peer_hub: peer_sessions::PeerHub::default(),
             scheduler: scheduler::SchedulerHandle::new(),
+            context_store: context_service::open_service_context_store(dir).unwrap(),
         };
         let (started, start) = tokio::sync::oneshot::channel();
         let (release, wait) = tokio::sync::oneshot::channel();
@@ -6541,6 +6814,7 @@ mod skill_admission_tests {
             providers: Arc::new(Mutex::new(providers::ProviderStore::open(dir).unwrap())),
             peer_hub: peer_sessions::PeerHub::default(),
             scheduler: scheduler::SchedulerHandle::new(),
+            context_store: context_service::open_service_context_store(dir).unwrap(),
         }
     }
 
