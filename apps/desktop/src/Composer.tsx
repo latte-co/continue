@@ -23,6 +23,7 @@ import {
   FileVideo,
   Folder,
   GitFork,
+  Layers,
   Plus,
   Search,
   SlidersHorizontal,
@@ -134,11 +135,14 @@ export function resolveComposerReferences(
   ) {
     return references.entries.filter(
       (entry) =>
-        entry.path.startsWith("/") || !!entry.sessionRef || !!entry.quoteRef,
+        entry.path.startsWith("/") ||
+        !!entry.sessionRef ||
+        !!entry.contextRef ||
+        !!entry.quoteRef,
     );
   }
   return references.entries.filter(
-    (entry) => !!entry.sessionRef || !!entry.quoteRef,
+    (entry) => !!entry.sessionRef || !!entry.contextRef || !!entry.quoteRef,
   );
 }
 
@@ -160,6 +164,7 @@ interface Props {
   winterInstantExit?: boolean;
   skillCreator?: boolean;
   onRemoveSkillCreator?: () => void;
+  enableContextMentions?: boolean;
   focusRequest?: number;
   inputLabel?: string;
   sideChat?: boolean;
@@ -206,12 +211,13 @@ type Option = {
   detail: string;
   badge?: string;
   section?: string;
-  icon: "file" | "folder" | "back" | "command" | "session";
+  icon: "file" | "folder" | "back" | "command" | "session" | "context";
   uiAction?: AppCommandAction;
   choose: () => void;
 };
 export interface ComposerHandle {
   insertInlineQuote: (quote: string) => void;
+  insertContextItem?: (item: import("./protocol").ContextItemSummary) => void;
 }
 function ComposerInner(props: Props, handle: ForwardedRef<ComposerHandle>) {
   const {
@@ -324,6 +330,9 @@ function ComposerInner(props: Props, handle: ForwardedRef<ComposerHandle>) {
   const sessionMentions = useSessionMentions();
   const [sessionCandidates, setSessionCandidates] = useState<
     SessionSummaryItem[]
+  >([]);
+  const [contextCandidates, setContextCandidates] = useState<
+    import("./protocol").ContextItemSummary[]
   >([]);
   const [hoveredChip, setHoveredChip] = useState<{
     anchor: HTMLElement;
@@ -866,8 +875,170 @@ function ComposerInner(props: Props, handle: ForwardedRef<ComposerHandle>) {
     sessionMentions,
   ]);
   useEffect(() => {
+    const canSearchContext =
+      menu &&
+      !addMenu &&
+      mode === "files" &&
+      browse === null &&
+      slash < 0 &&
+      connected &&
+      (props.enableContextMentions ?? !!sessionMentions);
+    if (!canSearchContext) {
+      setContextCandidates([]);
+      return;
+    }
+    let disposed = false;
+    const timer = window.setTimeout(() => {
+      const q = query.trim();
+      const hostReq = q
+        ? request(hostId, {
+            method: "context_search",
+            query: q,
+            project_id: projectId || undefined,
+            session_id: sessionId || undefined,
+            limit: 6,
+          })
+        : request(projectId ? hostId : "local", {
+            method: "context_catalog",
+            scope: projectId ? "project" : "global",
+            project_id: projectId || undefined,
+            limit: 4,
+          });
+      const isRemoteProject = hostId !== "local" && Boolean(projectId);
+      const sshCfgReq =
+        isRemoteProject && q
+          ? request(hostId, {
+              method: "context_catalog",
+              scope: "project",
+              project_id: projectId,
+              limit: 0,
+            }).catch(() => null)
+          : Promise.resolve(null);
+      const desktopGlobalSearchReq =
+        isRemoteProject && q
+          ? request("local", {
+              method: "context_search",
+              query: q,
+              scope: "global",
+              limit: 4,
+            }).catch(() => null)
+          : Promise.resolve(null);
+      const desktopGlobalCatalogReq = isRemoteProject
+        ? request("local", {
+            method: "context_catalog",
+            scope: "global",
+            limit: q ? 0 : 4,
+          }).catch(() => null)
+        : Promise.resolve(null);
+      void Promise.all([
+        hostReq,
+        sshCfgReq,
+        desktopGlobalSearchReq,
+        desktopGlobalCatalogReq,
+      ])
+        .then(async ([res, sshCfgRes, globalSearchRes, globalCatRes]) => {
+          if (disposed) return;
+          const merged: import("./protocol").ContextItemSummary[] = [];
+          const pushUnique = (
+            list: import("./protocol").ContextItemSummary[],
+          ) => {
+            for (const item of list) {
+              if (!merged.some((x) => x.uri === item.uri)) {
+                merged.push(item);
+              }
+            }
+          };
+          const remoteProjCfg =
+            res.kind === "context_catalog" && res.project_config
+              ? res.project_config
+              : sshCfgRes?.kind === "context_catalog"
+                ? sshCfgRes.project_config
+                : undefined;
+          let allowedRemoteGlobal: Set<string> | null = null;
+          if (isRemoteProject) {
+            if (remoteProjCfg) {
+              await request("local", {
+                method: "context_hub_sync_project_policy",
+                host_id: hostId,
+                project_id: remoteProjCfg.project_id,
+                path_fingerprint: remoteProjCfg.path_fingerprint,
+                inherit_env_defaults: true,
+                enabled_global_connectors: [],
+                disabled_global_connectors: [],
+                bootstrap_only: true,
+              }).catch(() => {});
+              const hubAccess = await request("local", {
+                method: "context_hub_verify_access",
+                origin_host_id: hostId,
+                origin_project_id: remoteProjCfg.project_id,
+                origin_path_fingerprint: remoteProjCfg.path_fingerprint,
+              }).catch(() => null);
+              if (disposed) return;
+              allowedRemoteGlobal =
+                hubAccess && hubAccess.kind === "context_hub_access"
+                  ? new Set<string>(hubAccess.allowed_global_connectors)
+                  : new Set<string>();
+            } else {
+              allowedRemoteGlobal = new Set<string>();
+            }
+          }
+          const filterItem = (
+            item: import("./protocol").ContextItemSummary,
+          ): boolean => {
+            if (
+              allowedRemoteGlobal &&
+              (item.scope_kind === "global" ||
+                item.uri.startsWith("ctx://global/"))
+            ) {
+              return allowedRemoteGlobal.has(item.connector_id);
+            }
+            return true;
+          };
+          if (res.kind === "context_search_results") {
+            pushUnique(res.items.filter(filterItem));
+          } else if (res.kind === "context_catalog") {
+            pushUnique(res.items.filter(filterItem));
+          }
+          if (globalSearchRes?.kind === "context_search_results") {
+            pushUnique(globalSearchRes.items.filter(filterItem));
+          } else if (!q && globalCatRes?.kind === "context_catalog") {
+            pushUnique(globalCatRes.items.filter(filterItem));
+          }
+          setContextCandidates(merged.slice(0, q ? 6 : 4));
+        })
+        .catch(() => {
+          if (!disposed) setContextCandidates([]);
+        });
+    }, 90);
+    return () => {
+      disposed = true;
+      window.clearTimeout(timer);
+    };
+  }, [
+    menu,
+    addMenu,
+    mode,
+    browse,
+    slash,
+    query,
+    hostId,
+    projectId,
+    sessionId,
+    connected,
+    props.enableContextMentions,
+    sessionMentions,
+  ]);
+  useEffect(() => {
     setSelected(0);
-  }, [query, path, mode, entries, commands, sessionCandidates.length]);
+  }, [
+    query,
+    path,
+    mode,
+    entries,
+    commands,
+    sessionCandidates.length,
+    contextCandidates.length,
+  ]);
   useEffect(() => {
     root.current
       ?.querySelector('[aria-selected="true"]')
@@ -998,12 +1169,30 @@ function ComposerInner(props: Props, handle: ForwardedRef<ComposerHandle>) {
     setNotice("");
     replaceTrigger("", entry, range);
   }
+  function attachContextItem(item: import("./protocol").ContextItemSummary) {
+    attach({
+      path: item.uri,
+      name: item.title || item.uri,
+      directory: false,
+      contextRef: {
+        uri: item.uri,
+        connectorId: item.connector_id,
+        connectorName: item.connector_name,
+        hostId: item.origin_host_id,
+        projectId: item.origin_project_id,
+      },
+    });
+  }
+  const attachContextItemRef = useRef(attachContextItem);
+  attachContextItemRef.current = attachContextItem;
   const insertInlineQuoteRef = useRef(insertInlineQuote);
   insertInlineQuoteRef.current = insertInlineQuote;
   useImperativeHandle(
     handle,
     () => ({
       insertInlineQuote: (quote: string) => insertInlineQuoteRef.current(quote),
+      insertContextItem: (item: import("./protocol").ContextItemSummary) =>
+        attachContextItemRef.current(item),
     }),
     [],
   );
@@ -1102,7 +1291,21 @@ function ComposerInner(props: Props, handle: ForwardedRef<ComposerHandle>) {
   const localNavigation =
     sideChat && action !== "model" && action !== "effort" ? null : action;
   const groupedReferenceMenu =
-    mode === "files" && browse === null && slash < 0 && !!sessionMentions;
+    mode === "files" &&
+    browse === null &&
+    slash < 0 &&
+    (!!sessionMentions || contextCandidates.length > 0);
+  const contextOptions: Option[] =
+    mode === "files" && browse === null && slash < 0
+      ? contextCandidates.map((item) => ({
+          id: `ctx:${item.uri}`,
+          label: item.title,
+          detail: item.connector_name,
+          section: groupedReferenceMenu ? "上下文" : undefined,
+          icon: "context" as const,
+          choose: () => attachContextItem(item),
+        }))
+      : [];
   const sessionOptions: Option[] =
     mode === "files" && browse === null && slash < 0
       ? sessionCandidates.map((item) => {
@@ -1209,6 +1412,7 @@ function ComposerInner(props: Props, handle: ForwardedRef<ComposerHandle>) {
                 },
               ]
             : []),
+          ...contextOptions,
           ...sessionOptions,
           ...fileOptions,
         ];
@@ -1702,6 +1906,49 @@ function ComposerInner(props: Props, handle: ForwardedRef<ComposerHandle>) {
       if (sessionMentions && attached.some((entry) => !!entry.sessionRef)) {
         await sessionMentions.stageSessionSnapshots(hostId, attached);
       }
+      if (
+        (props.enableContextMentions ?? !!sessionMentions) &&
+        attached.some((entry) => !!entry.contextRef)
+      ) {
+        const remoteCtxRefs = attached
+          .map((e) => e.contextRef)
+          .filter((ref): ref is NonNullable<typeof ref> => {
+            if (!ref) return false;
+            if (ref.uri.startsWith("ctx://global/")) {
+              return hostId !== "local";
+            }
+            const uriHost = ref.uri.slice("ctx://".length).split("/")[0];
+            return Boolean(uriHost && uriHost !== hostId && uriHost !== "self");
+          });
+        if (remoteCtxRefs.length > 0) {
+          const fetched = await Promise.all(
+            remoteCtxRefs.map(async (ref) => {
+              const srcHost = ref.uri.startsWith("ctx://global/")
+                ? "local"
+                : ref.uri.slice("ctx://".length).split("/")[0] || "local";
+              try {
+                const res = await request(srcHost, {
+                  method: "context_read",
+                  uri: ref.uri,
+                });
+                return res.kind === "context_item" ? res.detail : null;
+              } catch {
+                return null;
+              }
+            }),
+          );
+          const validDetails = fetched.filter(
+            (d): d is import("./protocol").ContextItemDetail => d !== null,
+          );
+          if (validDetails.length > 0) {
+            await request(hostId, {
+              method: "stage_context_snapshots",
+              session_id: sessionId || "*",
+              items: validDetails,
+            }).catch(() => undefined);
+          }
+        }
+      }
       if (!root.current || currentContext.current !== commandContext) return;
       if (await onSubmit(prompt)) {
         if (!props.referenceState && currentScope.current === owner)
@@ -2157,25 +2404,27 @@ function ComposerInner(props: Props, handle: ForwardedRef<ComposerHandle>) {
               const Icon =
                 option.icon === "session"
                   ? null
-                  : option.icon === "folder"
-                    ? Folder
-                    : option.icon === "file"
-                      ? FileText
-                      : option.icon === "back"
-                        ? ArrowLeft
-                        : option.badge
-                          ? Box
-                          : option.uiAction === "model"
-                            ? Cpu
-                            : option.uiAction === "effort"
-                              ? SlidersHorizontal
-                              : option.uiAction === "subagents"
-                                ? GitFork
-                                : option.uiAction === "side"
-                                  ? CornerDownRight
-                                  : option.uiAction === "schedule"
-                                    ? Clock
-                                    : Terminal;
+                  : option.icon === "context"
+                    ? Layers
+                    : option.icon === "folder"
+                      ? Folder
+                      : option.icon === "file"
+                        ? FileText
+                        : option.icon === "back"
+                          ? ArrowLeft
+                          : option.badge
+                            ? Box
+                            : option.uiAction === "model"
+                              ? Cpu
+                              : option.uiAction === "effort"
+                                ? SlidersHorizontal
+                                : option.uiAction === "subagents"
+                                  ? GitFork
+                                  : option.uiAction === "side"
+                                    ? CornerDownRight
+                                    : option.uiAction === "schedule"
+                                      ? Clock
+                                      : Terminal;
               const folderEntry =
                 option.icon === "folder" && option.id.startsWith("entry:")
                   ? entries.find((item) => `entry:${item.path}` === option.id)

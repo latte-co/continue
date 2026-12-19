@@ -26,6 +26,22 @@ pub fn references(text: &str) -> Vec<TaskSource> {
                     && !p.contains('\0')
                     && !p.starts_with("session://")
             })?;
+            if path.starts_with("ctx://") {
+                let clean_uri = path.split('?').next().unwrap_or(path);
+                return Some(TaskSource {
+                    id: format!("ctx:{clean_uri}"),
+                    name: r["name"]
+                        .as_str()
+                        .filter(|s| !s.is_empty() && s.len() <= 256)
+                        .unwrap_or_else(|| clean_uri.rsplit('/').next().unwrap_or(clean_uri))
+                        .into(),
+                    kind: SourceKind::Connector,
+                    path: Some(clean_uri.into()),
+                    mime_type: None,
+                    tools: vec![],
+                    uses: 1,
+                });
+            }
             let kind = match r["type"].as_str()? {
                 "file" => SourceKind::File,
                 "directory" => SourceKind::Directory,
