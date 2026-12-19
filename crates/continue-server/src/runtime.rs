@@ -1195,6 +1195,69 @@ async fn write(input: &mut (impl AsyncWrite + Unpin), bytes: &[u8]) -> Result<()
     Ok(())
 }
 type Outcome = (Status, Option<String>);
+fn finalize_approval_event(
+    mut redacted_event: EventKind,
+    original_exceeds_frame: bool,
+) -> Result<(EventKind, bool)> {
+    if let EventKind::Approval {
+        reason,
+        blocked_path,
+        ..
+    } = &mut redacted_event
+    {
+        if let Some(text) = reason {
+            let bounded: String = text.chars().take(1024).collect();
+            *text = bounded;
+        }
+        if let Some(path) = blocked_path {
+            let bounded: String = path.chars().take(1024).collect();
+            *path = bounded;
+        }
+    }
+    let wire = serde_json::to_vec(&redacted_event)?.len();
+    if wire > crate::store::WHOLE_EVENT_WIRE {
+        let saved = if let EventKind::Approval {
+            reason,
+            blocked_path,
+            ..
+        } = &mut redacted_event
+            && (reason.is_some() || blocked_path.is_some())
+        {
+            Some((reason.take(), blocked_path.take()))
+        } else {
+            None
+        };
+        if let Some((saved_reason, saved_blocked_path)) = saved
+            && serde_json::to_vec(&redacted_event)?.len() > crate::store::WHOLE_EVENT_WIRE
+            && let EventKind::Approval {
+                reason,
+                blocked_path,
+                ..
+            } = &mut redacted_event
+        {
+            *reason = saved_reason;
+            *blocked_path = saved_blocked_path;
+        }
+    }
+    let final_wire = serde_json::to_vec(&redacted_event)?.len();
+    let deny_only = final_wire > crate::store::WHOLE_EVENT_WIRE || original_exceeds_frame;
+    if deny_only {
+        // Set `input_truncated` BEFORE checking `ROW_READ_BYTES` so its 23-byte
+        // serialized footprint (`,"input_truncated":true`) cannot push the stored
+        // row past the 2 MiB SQLite read bound and degrade it to a Notice.
+        if let EventKind::Approval {
+            input_truncated, ..
+        } = &mut redacted_event
+        {
+            *input_truncated = Some(true);
+        }
+        if serde_json::to_vec(&redacted_event)?.len() > crate::store::ROW_READ_BYTES as usize {
+            redacted_event = crate::store::preview_oversized_approval(&redacted_event)?;
+        }
+    }
+    Ok((redacted_event, deny_only))
+}
+
 struct PendingInteraction {
     native_id: String,
     original_input: Value,
@@ -1588,7 +1651,7 @@ impl TurnState {
                     let public_id = uuid::Uuid::new_v4().to_string();
                     let original_exceeds_frame =
                         serde_json::to_vec(&original)?.len() + 4096 > continue_protocol::MAX_FRAME;
-                    let mut redacted_event = config.redact_event(EventKind::Approval {
+                    let redacted_event = config.redact_event(EventKind::Approval {
                         request_id: public_id.clone(),
                         tool_use_id,
                         tool,
@@ -1597,61 +1660,8 @@ impl TurnState {
                         blocked_path,
                         input_truncated: None,
                     })?;
-                    if let EventKind::Approval {
-                        reason,
-                        blocked_path,
-                        ..
-                    } = &mut redacted_event
-                    {
-                        if let Some(text) = reason {
-                            let bounded: String = text.chars().take(1024).collect();
-                            *text = bounded;
-                        }
-                        if let Some(path) = blocked_path {
-                            let bounded: String = path.chars().take(1024).collect();
-                            *path = bounded;
-                        }
-                    }
-                    let wire = serde_json::to_vec(&redacted_event)?.len();
-                    if wire > crate::store::WHOLE_EVENT_WIRE {
-                        let saved = if let EventKind::Approval {
-                            reason,
-                            blocked_path,
-                            ..
-                        } = &mut redacted_event
-                            && (reason.is_some() || blocked_path.is_some())
-                        {
-                            Some((reason.take(), blocked_path.take()))
-                        } else {
-                            None
-                        };
-                        if let Some((saved_reason, saved_blocked_path)) = saved
-                            && serde_json::to_vec(&redacted_event)?.len()
-                                > crate::store::WHOLE_EVENT_WIRE
-                            && let EventKind::Approval {
-                                reason,
-                                blocked_path,
-                                ..
-                            } = &mut redacted_event
-                        {
-                            *reason = saved_reason;
-                            *blocked_path = saved_blocked_path;
-                        }
-                    }
-                    let final_wire = serde_json::to_vec(&redacted_event)?.len();
-                    let deny_only =
-                        final_wire > crate::store::WHOLE_EVENT_WIRE || original_exceeds_frame;
-                    if deny_only {
-                        if final_wire > crate::store::ROW_READ_BYTES as usize {
-                            redacted_event =
-                                crate::store::preview_oversized_approval(&redacted_event)?;
-                        } else if let EventKind::Approval {
-                            input_truncated, ..
-                        } = &mut redacted_event
-                        {
-                            *input_truncated = Some(true);
-                        }
-                    }
+                    let (redacted_event, deny_only) =
+                        finalize_approval_event(redacted_event, original_exceeds_frame)?;
                     self.pending.insert(
                         public_id,
                         PendingInteraction {
@@ -5041,6 +5051,89 @@ mod auxiliary_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn finalize_approval_event_never_crosses_row_read_bytes_after_adding_input_truncated() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = crate::store::Store::open(&tmp.path().join("boundary.sqlite")).unwrap();
+        let project = store.add_project(tmp.path()).unwrap();
+
+        let make_base = |content_len: usize| EventKind::Approval {
+            request_id: "11111111-1111-4111-8111-111111111111".into(),
+            tool_use_id: Some("tool-boundary".into()),
+            tool: "Write".into(),
+            input: serde_json::json!({
+                "file_path": "boundary.txt",
+                "content": "X".repeat(content_len),
+            }),
+            reason: None,
+            blocked_path: None,
+            input_truncated: None,
+        };
+        let overhead = serde_json::to_vec(&make_base(0)).unwrap().len();
+        let row_limit = crate::store::ROW_READ_BYTES as usize;
+
+        // Sweep every critical pre-flag wire size around ROW_READ_BYTES,
+        // including the exact 23-byte window [ROW_READ_BYTES - 22 .. ROW_READ_BYTES].
+        for target_pre_flag_bytes in [
+            row_limit - 25,
+            row_limit - 23,
+            row_limit - 22,
+            row_limit - 10,
+            row_limit - 1,
+            row_limit,
+            row_limit + 1,
+        ] {
+            let content_len = target_pre_flag_bytes - overhead;
+            let event = make_base(content_len);
+            assert_eq!(
+                serde_json::to_vec(&event).unwrap().len(),
+                target_pre_flag_bytes
+            );
+
+            let (finalized, deny_only) = finalize_approval_event(event, true).unwrap();
+            assert!(deny_only, "size {target_pre_flag_bytes} must be deny-only");
+            let stored_bytes = serde_json::to_vec(&finalized).unwrap().len();
+            assert!(
+                stored_bytes <= row_limit,
+                "pre-flag {target_pre_flag_bytes} produced stored size {stored_bytes} > {row_limit}"
+            );
+
+            let session = store
+                .create_session(project.id.clone(), "claude".into())
+                .unwrap();
+            store.event(&session.id, finalized).unwrap();
+
+            let (polled, _) = store.events(&session.id, 0.0).unwrap();
+            assert_eq!(polled.len(), 1);
+            assert!(
+                matches!(
+                    &polled[0].event,
+                    EventKind::Approval {
+                        request_id,
+                        input_truncated: Some(true),
+                        ..
+                    } if request_id == "11111111-1111-4111-8111-111111111111"
+                ),
+                "events() degraded approval at pre-flag {target_pre_flag_bytes}: {:?}",
+                polled[0].event
+            );
+
+            let (history, _, _, _) = store.history(&session.id, None).unwrap();
+            assert!(
+                matches!(
+                    &history[0].event,
+                    EventKind::Approval {
+                        request_id,
+                        input_truncated: Some(true),
+                        ..
+                    } if request_id == "11111111-1111-4111-8111-111111111111"
+                ),
+                "history() degraded approval at pre-flag {target_pre_flag_bytes}: {:?}",
+                history[0].event
+            );
+        }
+    }
 
     #[tokio::test]
     async fn auxiliary_close_barrier_runs_before_native_pid_is_reaped() {

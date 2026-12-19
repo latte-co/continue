@@ -2197,6 +2197,7 @@ async fn oversized_approvals_stay_actionable_and_never_degrade_to_notice() {
     for prompt in [
         "approve-near-wire-limit",
         "approve-oversized-600k",
+        "approve-row-read-boundary",
         "approve-oversized-2m",
     ] {
         let id = session(&mut client, project.path()).await;

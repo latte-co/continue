@@ -771,8 +771,8 @@ for line in sys.stdin:
             path_val='/'+('p'*1009)+'/'+secret+'/tail'
             emit({'type':'assistant','message':{'content':[{'type':'tool_use','id':'tool-secret','name':'Bash','input':{'command':'echo secret'}}]}})
             emit({'type':'control_request','request_id':'perm-secret','request':{'subtype':'can_use_tool','tool_use_id':'tool-secret','tool_name':'Bash','input':{'command':'echo secret'},'decision_reason':reason_val,'blocked_path':path_val}})
-        elif text in ('approve-near-wire-limit', 'approve-oversized-600k', 'approve-oversized-2m'):
-            size = (512 * 1024 - 300) if text=='approve-near-wire-limit' else (600 * 1024) if text=='approve-oversized-600k' else (2200 * 1024)
+        elif text in ('approve-near-wire-limit', 'approve-oversized-600k', 'approve-row-read-boundary', 'approve-oversized-2m'):
+            size = (512 * 1024 - 300) if text=='approve-near-wire-limit' else (600 * 1024) if text=='approve-oversized-600k' else (2 * 1024 * 1024 - 1146) if text=='approve-row-read-boundary' else (2200 * 1024)
             req_id = 'perm-' + text
             emit({'type':'assistant','message':{'content':[{'type':'tool_use','id':'tool-'+text,'name':'Write','input':{'file_path':'oversized.txt','content':'X'*64}}]}})
             emit({'type':'control_request','request_id':req_id,'request':{'subtype':'can_use_tool','tool_use_id':'tool-'+text,'tool_name':'Write','input':{'file_path':'oversized.txt','content':'X'*size},'decision_reason':'D'*900,'blocked_path':'/outside/oversized.txt'}})
@@ -818,7 +818,7 @@ for line in sys.stdin:
             emit({'type':'assistant','message':{'content':[{'type':'text','text':'QUESTION_ANSWERED' if allowed else 'QUESTION_SKIPPED'}]}})
             emit({'type':'result','subtype':'success','is_error':False})
             continue
-        if value['response']['request_id'] in ('permission-reason', 'perm-par-b', 'perm-secret', 'perm-approve-near-wire-limit', 'perm-approve-oversized-600k', 'perm-approve-oversized-2m'):
+        if value['response']['request_id'] in ('permission-reason', 'perm-par-b', 'perm-secret', 'perm-approve-near-wire-limit', 'perm-approve-oversized-600k', 'perm-approve-row-read-boundary', 'perm-approve-oversized-2m'):
             emit({'type':'user','message':{'content':[{'type':'tool_result','tool_use_id':'tool-reason','content':'allowed' if allowed else 'denied','is_error':not allowed}]}})
             emit({'type':'assistant','message':{'content':[{'type':'text','text':'APPROVED_OK' if allowed else 'DENIED_OK'}]}})
             emit({'type':'result','subtype':'success','is_error':False})
