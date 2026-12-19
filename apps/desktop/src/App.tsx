@@ -8,12 +8,47 @@ import { useStatusNotices, type StatusNotice } from "./statusNotices";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   DraftStore,
+  isDraftNonEmpty,
   patchScopedCanvasTask,
   readScopedCanvasTask,
+  type Draft,
 } from "./drafts";
-import { Clock, Folder, PanelRight, SquarePen } from "lucide-react";
-import { request, message } from "./api";
-import { closeSideChat, SideChat, sideDraftKey } from "./SideChat";
+import {
+  Clock,
+  Folder,
+  PanelRight,
+  SquareArrowOutUpRight,
+  SquarePen,
+} from "lucide-react";
+import { request, message, native } from "./api";
+import {
+  DETACHED_HANDOFF_ACKED_EVENT,
+  DOCK_TAB_EVENT,
+  DOCK_TASK_EVENT,
+  PARENT_ACTION_EVENT,
+  ackDockDetachedWindow,
+  findDetachedTabWindow,
+  findDetachedTaskWindow,
+  focusDetachedWindow,
+  openDetachedWindow,
+  subscribeTauriEvent,
+  updateDetachedWorkspaceContext,
+  useDetachedWindows,
+  type DetachedHandoffAckPayload,
+  type DetachedParentActionPayload,
+  type DetachedWindowBoundsHint,
+  type DockEventEnvelope,
+  type SideAdmissionSnapshot,
+} from "./detachedWindows";
+import {
+  adoptSideAdmission,
+  clearSideAdmissionIfRequest,
+  closeSideChat,
+  exportSideAdmission,
+  isSideOperationInFlight,
+  SideChat,
+  sideDraftKey,
+} from "./SideChat";
 import { Conversation } from "./Conversation";
 import { isMarkdownFile } from "./FileTextView";
 import type { HtmlPreviewRequest } from "./messageActions";
@@ -54,22 +89,28 @@ import {
 import { formatDesignTitleFromPath } from "./prototypeSandbox";
 import {
   focusOpenDesignCanvasFile,
+  openBrowser,
   openDesignCanvas,
   openWorkspaceResource,
   openHtmlPreview,
   openTaskInfo,
   openSideChatTab,
+  readWorkspace,
+  restoreDockedTab,
   sideChatId,
   openTurnChanges,
   openSubagent,
   openSubagents,
   updateWorkspace,
+  workspaceKey,
   CONVERSATION_MIN_WIDTH,
+  type WorkspaceTab,
 } from "./workspaceState";
 
 export default function App() {
   useAppLifecycle();
   const workbench = useWorkbench();
+  const detachedWindows = useDetachedWindows();
   const skillsOpen = workbench.modal === "skills";
   const schedulesOpen = workbench.modal === "schedules";
   const stageOverlayOpen = skillsOpen || schedulesOpen;
@@ -90,18 +131,60 @@ export default function App() {
     hostConnectionVersions: workbench.hostConnectionVersions,
   });
   const [mainComposerFocus, setMainComposerFocus] = useState(0);
+  const routeOrOpenSingletonTab = useCallback(
+    (
+      kind: "files" | "diff" | "subagents" | "taskInfo",
+      openLocal: () => void,
+    ) => {
+      openLocal();
+      const detachedTab = findDetachedTabWindow(
+        detachedWindows,
+        workbench.workspaceId,
+        kind,
+      );
+      if (!detachedTab) return;
+      const updatedTab = readWorkspace(workbench.workspaceId).tabs.find(
+        (t) => t.id === kind,
+      );
+      if (!updatedTab) return;
+      updateWorkspace(workbench.workspaceId, (state) => ({
+        tabs: state.tabs.filter((t) => t.id !== kind),
+      }));
+      void openDetachedWindow({
+        kind: "tab",
+        workspaceId: workbench.workspaceId,
+        hostId: workbench.hostId,
+        hostName: workbench.host.name,
+        host: workbench.host,
+        tabHost: workbench.host,
+        parentProjectId: workbench.project?.id ?? "",
+        project: workbench.workspaceProject ?? workbench.project,
+        sessionId: workbench.session?.id,
+        session: workbench.session,
+        tabId: updatedTab.id,
+        tabKind: updatedTab.kind,
+        tabTitle: detachedTab.title,
+        tab: updatedTab,
+      }).catch((cause) => workbench.setError(message(cause)));
+    },
+    [detachedWindows, workbench],
+  );
   const openProjectFile = useCallback(
     (path: string) =>
-      path.endsWith("/")
-        ? openWorkspaceResource(workbench.workspaceId, "files", {
+      routeOrOpenSingletonTab("files", () => {
+        if (path.endsWith("/")) {
+          openWorkspaceResource(workbench.workspaceId, "files", {
             path: path.replace(/\/+$/, ""),
             file: "",
-          })
-        : openWorkspaceResource(workbench.workspaceId, "files", {
+          });
+        } else {
+          openWorkspaceResource(workbench.workspaceId, "files", {
             file: path,
             markdownPreview: isMarkdownFile(path),
-          }),
-    [workbench.workspaceId],
+          });
+        }
+      }),
+    [routeOrOpenSingletonTab, workbench.workspaceId],
   );
   const openCanvasFile = useCallback(
     (path: string) => {
@@ -272,7 +355,13 @@ export default function App() {
         lastTurn.summary.removed,
       ])
     : undefined;
-  const showSubagents = () => openSubagents(workbench.workspaceId);
+  const showSubagents = useCallback(
+    () =>
+      routeOrOpenSingletonTab("subagents", () =>
+        openSubagents(workbench.workspaceId),
+      ),
+    [routeOrOpenSingletonTab, workbench.workspaceId],
+  );
   const statusNotices = workbench.hosts.flatMap<StatusNotice>((target) => {
     const detail = workbench.hostErrors[target.id];
     if (detail)
@@ -618,11 +707,747 @@ export default function App() {
           setMainComposerFocus((value) => value + 1);
         }
       : undefined;
+  const pendingHandoffsRef = useRef(new Map<string, () => void>());
+  const registerPendingHandoff = useCallback(
+    (handoffId: string | null | undefined, onAck: () => void) => {
+      if (!handoffId) return;
+      const map = pendingHandoffsRef.current;
+      if (map.size >= 64) {
+        const oldest = map.keys().next().value;
+        if (oldest) map.delete(oldest);
+      }
+      map.set(handoffId, onAck);
+    },
+    [],
+  );
+
+  // Keep detached draft-workspace tabs informed when the active New Task changes host or project.
+  useEffect(() => {
+    if (!workbench.workspaceId.startsWith("draft:")) return;
+    if (
+      !detachedWindows.some(
+        (w) => w.kind === "tab" && w.workspaceId === workbench.workspaceId,
+      )
+    ) {
+      return;
+    }
+    void updateDetachedWorkspaceContext({
+      workspaceId: workbench.workspaceId,
+      hostId,
+      hostName: host.name,
+      host,
+      parentProjectId: project?.id ?? "",
+      project: workspaceProject,
+    }).catch(() => undefined);
+  }, [
+    detachedWindows,
+    host,
+    hostId,
+    project?.id,
+    workbench.workspaceId,
+    workspaceProject,
+  ]);
+
+  const detachTaskSession = useCallback(
+    async (targetSession: HostedSession) => {
+      try {
+        const existing = findDetachedTaskWindow(
+          detachedWindows,
+          targetSession.hostId,
+          targetSession.id,
+        );
+        if (existing) {
+          await focusDetachedWindow(existing.label);
+          return;
+        }
+        if (workbench.isSendInFlight(targetSession.hostId, targetSession.id)) {
+          throw new Error(
+            "当前消息正在等待发送确认，请待发送结果返回后再拆分为独立窗口",
+          );
+        }
+        const savedWs = readWorkspace(workspaceKey(targetSession.id));
+        const capturedSideDrafts = new Map<string, Draft>();
+        const sideDraftsPayload: Record<string, Draft> = {};
+        const sideAdmissionsPayload: Record<string, SideAdmissionSnapshot> = {};
+        for (const tab of savedWs.tabs) {
+          if (tab.kind !== "sideChat") continue;
+          const sid = sideChatId(tab.id);
+          if (!sid) continue;
+          const sKey = sideDraftKey(
+            targetSession.hostId,
+            targetSession.id,
+            sid,
+          );
+          if (isSideOperationInFlight(drafts, sKey)) {
+            throw new Error(
+              "当前任务分支消息正在等待发送确认，请待结果返回后再拆分为独立窗口",
+            );
+          }
+          const sDraft = drafts.get(sKey);
+          capturedSideDrafts.set(sKey, sDraft);
+          if (isDraftNonEmpty(sDraft)) {
+            sideDraftsPayload[sKey] = sDraft;
+            const sideAdm = exportSideAdmission(drafts, sKey);
+            if (sideAdm) {
+              sideAdmissionsPayload[sKey] = sideAdm;
+            }
+          }
+        }
+        const targetHost = workbench.hosts.find(
+          (h) => h.id === targetSession.hostId,
+        );
+        const targetProject = workbench.projects.find(
+          (p) =>
+            p.hostId === targetSession.hostId &&
+            p.id === targetSession.project_id,
+        );
+        const draftKey = JSON.stringify([
+          targetSession.hostId,
+          targetSession.id,
+        ]);
+        const capturedMainDraft = drafts.get(draftKey);
+        const initialDraft = isDraftNonEmpty(capturedMainDraft)
+          ? capturedMainDraft
+          : undefined;
+        const pendingSend = initialDraft
+          ? workbench.exportPendingSend(
+              targetSession.hostId,
+              targetSession.id,
+              drafts,
+              draftKey,
+            )
+          : undefined;
+
+        const opened = await openDetachedWindow({
+          kind: "task",
+          hostId: targetSession.hostId,
+          hostName: targetHost?.name ?? targetSession.hostId,
+          ...(targetHost ? { host: targetHost } : {}),
+          projectId: targetSession.project_id,
+          project: targetProject,
+          sessionId: targetSession.id,
+          session: targetSession,
+          title: targetSession.title,
+          ...(initialDraft ? { initialDraft } : {}),
+          ...(Object.keys(sideDraftsPayload).length > 0
+            ? { sideDrafts: sideDraftsPayload }
+            : {}),
+          ...(pendingSend ? { pendingSend } : {}),
+          ...(Object.keys(sideAdmissionsPayload).length > 0
+            ? { sideAdmissions: sideAdmissionsPayload }
+            : {}),
+        });
+
+        registerPendingHandoff(opened.handoffId, () => {
+          drafts.clear(draftKey, capturedMainDraft);
+          if (pendingSend) {
+            workbench.clearPendingSendIfId(
+              targetSession.hostId,
+              targetSession.id,
+              pendingSend.id,
+            );
+          }
+          for (const [sKey, sDraft] of capturedSideDrafts) {
+            drafts.clear(sKey, sDraft);
+            const sideAdm = sideAdmissionsPayload[sKey];
+            if (sideAdm) {
+              clearSideAdmissionIfRequest(drafts, sKey, sideAdm.request_id);
+            }
+          }
+        });
+
+        if (
+          targetSession.hostId === hostId &&
+          targetSession.id === session?.id
+        ) {
+          const activeProj = workbench.projects.find(
+            (p) => p.hostId === hostId && p.id === projectId,
+          );
+          await workbench.createSession(activeProj, hostId);
+        }
+      } catch (cause) {
+        setError(message(cause));
+      }
+    },
+    [
+      detachedWindows,
+      drafts,
+      hostId,
+      projectId,
+      registerPendingHandoff,
+      session?.id,
+      setError,
+      workbench,
+    ],
+  );
+
+  const handleDetachTab = useCallback(
+    async (
+      tab: WorkspaceTab,
+      tabTitle: string,
+      bounds?: DetachedWindowBoundsHint,
+    ) => {
+      let capturedSideKey: string | undefined;
+      let capturedSideDraft: Draft | undefined;
+      let initialSideAdmission: SideAdmissionSnapshot | undefined;
+      if (tab.kind === "sideChat" && session) {
+        const sid = sideChatId(tab.id);
+        if (sid) {
+          const key = sideDraftKey(hostId, session.id, sid);
+          if (isSideOperationInFlight(drafts, key)) {
+            throw new Error(
+              "当前任务分支消息正在等待发送确认，请待结果返回后再拆分",
+            );
+          }
+          const draft = drafts.get(key);
+          capturedSideKey = key;
+          capturedSideDraft = draft;
+          if (isDraftNonEmpty(draft)) {
+            initialSideAdmission = exportSideAdmission(drafts, key);
+          }
+        }
+      }
+      const tabHostId = tab.hostId ?? hostId;
+      const resolvedTabHost =
+        workbench.hosts.find((h) => h.id === tabHostId) ??
+        (tabHostId === hostId ? host : undefined);
+      const tabProject = tab.project ?? workspaceProject;
+      const stampedTab: WorkspaceTab = {
+        ...tab,
+        hostId: tabHostId,
+        hostName: tab.hostName ?? resolvedTabHost?.name ?? host.name,
+        ...(tabProject ? { project: tabProject } : {}),
+      };
+
+      const opened = await openDetachedWindow(
+        {
+          kind: "tab",
+          workspaceId: workbench.workspaceId,
+          hostId,
+          hostName: host.name,
+          host,
+          ...(resolvedTabHost ? { tabHost: resolvedTabHost } : {}),
+          parentProjectId: project?.id ?? "",
+          project: workspaceProject,
+          sessionId: session?.id,
+          session,
+          tabId: stampedTab.id,
+          tabKind: stampedTab.kind,
+          tabTitle,
+          tab: stampedTab,
+          ...(capturedSideDraft && isDraftNonEmpty(capturedSideDraft)
+            ? { initialSideDraft: capturedSideDraft }
+            : {}),
+          ...(initialSideAdmission ? { initialSideAdmission } : {}),
+        },
+        bounds,
+      );
+
+      registerPendingHandoff(opened.handoffId, () => {
+        if (capturedSideKey && capturedSideDraft) {
+          drafts.clear(capturedSideKey, capturedSideDraft);
+          if (initialSideAdmission) {
+            clearSideAdmissionIfRequest(
+              drafts,
+              capturedSideKey,
+              initialSideAdmission.request_id,
+            );
+          }
+        }
+      });
+
+      updateWorkspace(workbench.workspaceId, (state) => ({
+        tabs: state.tabs.filter((item) => item.id !== tab.id),
+      }));
+    },
+    [
+      drafts,
+      host,
+      hostId,
+      project?.id,
+      registerPendingHandoff,
+      session,
+      workbench.hosts,
+      workbench.workspaceId,
+      workspaceProject,
+    ],
+  );
+
+  const resolveAndOpenSession = useCallback(
+    async (
+      targetHostId: string,
+      targetSessionId: string,
+      preserveWorkspaceFocus = false,
+    ) => {
+      const known =
+        (targetHostId === workbench.hostId
+          ? workbench.sessions.find((s) => s.id === targetSessionId)
+          : undefined) ??
+        workbench.pinned.find(
+          (s) => s.hostId === targetHostId && s.id === targetSessionId,
+        );
+      if (known) {
+        workbench.openSession(
+          { ...known, hostId: targetHostId },
+          { preserveWorkspaceFocus },
+        );
+        return;
+      }
+      try {
+        const res = await request(targetHostId, {
+          method: "session",
+          session_id: targetSessionId,
+        });
+        if (res.kind === "session") {
+          workbench.openSession(
+            { ...res.session, hostId: targetHostId },
+            { preserveWorkspaceFocus },
+          );
+        }
+      } catch (cause) {
+        setError(message(cause));
+      }
+    },
+    [setError, workbench],
+  );
+
+  useEffect(() => {
+    let disposed = false;
+    const unlisteners = [
+      subscribeTauriEvent<DetachedHandoffAckPayload>(
+        DETACHED_HANDOFF_ACKED_EVENT,
+        (ack) => {
+          if (disposed || !ack?.handoffId) return;
+          const finalize = pendingHandoffsRef.current.get(ack.handoffId);
+          if (finalize) {
+            pendingHandoffsRef.current.delete(ack.handoffId);
+            finalize();
+          }
+        },
+      ),
+      subscribeTauriEvent<DockEventEnvelope>(DOCK_TASK_EVENT, (envelope) => {
+        if (disposed || !envelope?.dockId) return;
+        const dockReq = envelope.request;
+        if (dockReq?.kind !== "task") return;
+        try {
+          const mainKey = JSON.stringify([dockReq.hostId, dockReq.sessionId]);
+          if (dockReq.draft) {
+            const check = drafts.canReceiveHandoff(mainKey, dockReq.draft);
+            if (!check.ok) {
+              throw new Error(check.reason);
+            }
+          }
+          if (dockReq.sideDrafts) {
+            for (const [k, d] of Object.entries(dockReq.sideDrafts)) {
+              if (!d) continue;
+              const check = drafts.canReceiveHandoff(k, d);
+              if (!check.ok) {
+                throw new Error(check.reason);
+              }
+            }
+          }
+          if (dockReq.draft) {
+            const res = drafts.receiveHandoff(mainKey, dockReq.draft);
+            if (!res.ok) throw new Error(res.reason);
+            const adopted = res.draft;
+            if (dockReq.pendingSend) {
+              workbench.adoptPendingSend(
+                dockReq.hostId,
+                dockReq.sessionId,
+                dockReq.pendingSend,
+                adopted,
+                () => drafts.clear(mainKey, adopted),
+              );
+            }
+          }
+          if (dockReq.sideDrafts) {
+            for (const [k, d] of Object.entries(dockReq.sideDrafts)) {
+              if (!d) continue;
+              const res = drafts.receiveHandoff(k, d);
+              if (!res.ok) throw new Error(res.reason);
+              const sideAdm = dockReq.sideAdmissions?.[k];
+              if (sideAdm) {
+                adoptSideAdmission(drafts, k, res.draft, sideAdm);
+              }
+            }
+          }
+          void ackDockDetachedWindow(envelope.dockId).catch(() => undefined);
+          void resolveAndOpenSession(dockReq.hostId, dockReq.sessionId, false);
+        } catch (cause) {
+          const errMsg = message(cause);
+          setError(errMsg);
+          void ackDockDetachedWindow(envelope.dockId, errMsg).catch(
+            () => undefined,
+          );
+        }
+      }),
+      subscribeTauriEvent<DockEventEnvelope>(DOCK_TAB_EVENT, (envelope) => {
+        if (disposed || !envelope?.dockId) return;
+        const dockReq = envelope.request;
+        if (dockReq?.kind !== "tab") return;
+        try {
+          const rebound = !dockReq.sessionId
+            ? workbench.resolveReboundDraftWorkspace(dockReq.workspaceId)
+            : undefined;
+          const targetHostId = rebound?.hostId ?? dockReq.hostId;
+          const targetSessionId = rebound?.sessionId ?? dockReq.sessionId;
+          const targetWorkspaceId = rebound
+            ? rebound.workspaceId
+            : targetSessionId
+              ? workspaceKey(targetSessionId)
+              : dockReq.workspaceId;
+
+          if (
+            !targetSessionId &&
+            targetWorkspaceId.startsWith("draft:") &&
+            targetWorkspaceId !== workbench.workspaceId
+          ) {
+            throw new Error(
+              "原新建任务草稿工作区已关闭，无法移回已废弃的工作区；请在独立窗口中继续使用或关闭该标签",
+            );
+          }
+
+          if (
+            dockReq.sideDraft &&
+            dockReq.tab.kind === "sideChat" &&
+            targetSessionId
+          ) {
+            const sid = sideChatId(dockReq.tab.id);
+            if (sid) {
+              const sKey = sideDraftKey(targetHostId, targetSessionId, sid);
+              const res = drafts.receiveHandoff(sKey, dockReq.sideDraft);
+              if (!res.ok) throw new Error(res.reason);
+              if (dockReq.sideAdmission) {
+                adoptSideAdmission(
+                  drafts,
+                  sKey,
+                  res.draft,
+                  dockReq.sideAdmission,
+                );
+              }
+            }
+          }
+          restoreDockedTab(targetWorkspaceId, dockReq.tab);
+          void ackDockDetachedWindow(envelope.dockId).catch(() => undefined);
+          if (
+            targetSessionId &&
+            (targetHostId !== workbench.hostId ||
+              targetSessionId !== workbench.sessionId)
+          ) {
+            void resolveAndOpenSession(targetHostId, targetSessionId, true);
+          }
+        } catch (cause) {
+          const errMsg = message(cause);
+          setError(errMsg);
+          void ackDockDetachedWindow(envelope.dockId, errMsg).catch(
+            () => undefined,
+          );
+        }
+      }),
+      subscribeTauriEvent<DetachedParentActionPayload>(
+        PARENT_ACTION_EVENT,
+        (actionReq) => {
+          if (disposed) return;
+          const act = actionReq.action;
+          const reboundParent = !actionReq.sessionId
+            ? workbench.resolveReboundDraftWorkspace(actionReq.workspaceId)
+            : undefined;
+          const effectiveHostId = reboundParent?.hostId ?? actionReq.hostId;
+          const effectiveSessionId =
+            reboundParent?.sessionId ?? actionReq.sessionId;
+          const effectiveWorkspaceId = reboundParent
+            ? reboundParent.workspaceId
+            : effectiveSessionId
+              ? workspaceKey(effectiveSessionId)
+              : workbench.workspaceId;
+          const ensureSessionOpen = async () => {
+            if (
+              effectiveSessionId &&
+              (effectiveHostId !== workbench.hostId ||
+                effectiveSessionId !== workbench.sessionId)
+            ) {
+              await resolveAndOpenSession(
+                effectiveHostId,
+                effectiveSessionId,
+                false,
+              );
+            }
+          };
+          if (act.type === "openSession") {
+            void resolveAndOpenSession(act.hostId, act.sessionId, false);
+            return;
+          }
+          if (act.type === "openScheduleDetail") {
+            openScheduleDetail(act.hostId, act.taskId);
+            return;
+          }
+          if (act.type === "openSideChat") {
+            openSideChatTab(
+              effectiveWorkspaceId,
+              act.sideId,
+              false,
+              act.title,
+              act.customTitle,
+            );
+            if (effectiveSessionId) {
+              void resolveAndOpenSession(
+                effectiveHostId,
+                effectiveSessionId,
+                true,
+              );
+            }
+            return;
+          }
+          if (act.type === "openBrowser") {
+            openBrowser(effectiveWorkspaceId, act.url, true);
+            if (effectiveSessionId) {
+              void resolveAndOpenSession(
+                effectiveHostId,
+                effectiveSessionId,
+                true,
+              );
+            }
+            return;
+          }
+          if (act.type === "quoteToMain") {
+            const targetSid = effectiveSessionId ?? workbench.sessionId;
+            if (targetSid) {
+              const key = JSON.stringify([effectiveHostId, targetSid]);
+              const current = drafts.get(key);
+              drafts.update(key, {
+                quotes: [...(current.quotes ?? []), act.quote],
+              });
+              setMainComposerFocus((v) => v + 1);
+            }
+            void ensureSessionOpen();
+          } else if (act.type === "stageCanvasTask") {
+            const targetSid = effectiveSessionId;
+            if (!targetSid && actionReq.workspaceId !== workbench.workspaceId) {
+              setError("当前画布所属的新任务工作区已变更，无法添加到此对话。");
+              return;
+            }
+            const ownerHostId = targetSid ? effectiveHostId : workbench.hostId;
+            const ownerProjectId = targetSid
+              ? (actionReq.projectId ?? "")
+              : (workbench.project?.id ?? "");
+            const sourceTabHostId = actionReq.tabHostId ?? effectiveHostId;
+            const sourceTabProjectId =
+              actionReq.tabProjectId ?? actionReq.projectId ?? "";
+            if (
+              sourceTabHostId !== ownerHostId ||
+              sourceTabProjectId !== ownerProjectId
+            ) {
+              setError("当前画布属于其他主机或项目，无法添加到此对话。");
+              return;
+            }
+            const key = targetSid
+              ? JSON.stringify([ownerHostId, targetSid])
+              : "new-task";
+            const current = drafts.get(key);
+            if (typeof act.task === "string") {
+              const trimmed = act.task.trim();
+              if (trimmed) {
+                drafts.update(key, {
+                  text: [current.text.trim(), trimmed]
+                    .filter(Boolean)
+                    .join("\n\n"),
+                });
+              }
+            } else {
+              const scoped: CanvasTaskPayload = {
+                ...act.task,
+                hostId: act.task.hostId ?? sourceTabHostId,
+                projectId: act.task.projectId ?? sourceTabProjectId,
+              };
+              if (
+                !canvasTaskMatchesScope(
+                  scoped,
+                  ownerHostId,
+                  ownerProjectId || undefined,
+                )
+              ) {
+                setError("当前画布属于其他主机或项目，无法添加到此对话。");
+                return;
+              }
+              const taskErr = canvasTaskError(scoped);
+              if (taskErr) {
+                setError(taskErr);
+                return;
+              }
+              const existing = readScopedCanvasTask(
+                current,
+                ownerHostId,
+                ownerProjectId || undefined,
+              );
+              const mergedTask = mergeCanvasTasks(existing, scoped);
+              if (!mergedTask.ok) {
+                setError(mergedTask.error);
+                return;
+              }
+              drafts.update(
+                key,
+                patchScopedCanvasTask(
+                  current,
+                  ownerHostId,
+                  ownerProjectId || undefined,
+                  mergedTask.task,
+                  !targetSid,
+                ),
+              );
+            }
+            setMainComposerFocus((v) => v + 1);
+            void ensureSessionOpen();
+          } else if (act.type === "openProjectFile") {
+            if (
+              !effectiveSessionId &&
+              (actionReq.workspaceId !== workbench.workspaceId ||
+                (actionReq.tabHostId ?? effectiveHostId) !== workbench.hostId ||
+                (actionReq.tabProjectId ?? actionReq.projectId ?? "") !==
+                  (workbench.project?.id ?? ""))
+            ) {
+              setError(
+                "该标签所属项目与当前新任务不一致，无法在此对话中打开。",
+              );
+              return;
+            }
+            if (act.path.endsWith("/")) {
+              openWorkspaceResource(effectiveWorkspaceId, "files", {
+                path: act.path.replace(/\/+$/, ""),
+                file: "",
+              });
+            } else {
+              openWorkspaceResource(effectiveWorkspaceId, "files", {
+                file: act.path,
+                markdownPreview: isMarkdownFile(act.path),
+              });
+            }
+            if (effectiveSessionId) {
+              void resolveAndOpenSession(
+                effectiveHostId,
+                effectiveSessionId,
+                true,
+              );
+            }
+          } else if (act.type === "openWorkspaceResource") {
+            openWorkspaceResource(effectiveWorkspaceId, act.kind, {
+              path: act.path,
+              file: act.file,
+              markdownPreview: act.markdownPreview,
+            });
+            if (effectiveSessionId) {
+              void resolveAndOpenSession(
+                effectiveHostId,
+                effectiveSessionId,
+                true,
+              );
+            }
+          } else if (act.type === "openSubagents") {
+            openSubagents(effectiveWorkspaceId);
+            if (effectiveSessionId) {
+              void resolveAndOpenSession(
+                effectiveHostId,
+                effectiveSessionId,
+                true,
+              );
+            }
+          } else if (act.type === "openDesignCanvas") {
+            const canvasHostId = actionReq.tabHostId ?? effectiveHostId;
+            const canvasProjectId =
+              actionReq.tabProjectId ?? actionReq.projectId;
+            const targetProj = workbench.projects.find(
+              (p) => p.hostId === canvasHostId && p.id === canvasProjectId,
+            );
+            const targetHost = workbench.hosts.find(
+              (h) => h.id === canvasHostId,
+            );
+            openDesignCanvas(effectiveWorkspaceId, {
+              title: act.title || formatDesignTitleFromPath(act.path),
+              source: { type: "file", path: act.path },
+              hostId: canvasHostId,
+              hostName: targetHost?.name,
+              project: targetProj,
+            });
+            if (effectiveSessionId) {
+              void resolveAndOpenSession(
+                effectiveHostId,
+                effectiveSessionId,
+                true,
+              );
+            }
+          } else if (act.type === "openHtmlPreview") {
+            const previewHostId = actionReq.tabHostId ?? effectiveHostId;
+            const previewProjectId =
+              actionReq.tabProjectId ?? actionReq.projectId;
+            const targetProj = workbench.projects.find(
+              (p) => p.hostId === previewHostId && p.id === previewProjectId,
+            );
+            const targetHost = workbench.hosts.find(
+              (h) => h.id === previewHostId,
+            );
+            openHtmlPreview(
+              effectiveWorkspaceId,
+              {
+                path: act.path,
+                source: act.source,
+                hostId: previewHostId,
+                hostName: targetHost?.name,
+                project: act.source === "project" ? targetProj : undefined,
+              },
+              true,
+            );
+            if (effectiveSessionId) {
+              void resolveAndOpenSession(
+                effectiveHostId,
+                effectiveSessionId,
+                true,
+              );
+            }
+          }
+        },
+      ),
+    ];
+    return () => {
+      disposed = true;
+      for (const unlisten of unlisteners) {
+        unlisten();
+      }
+    };
+  }, [drafts, openScheduleDetail, resolveAndOpenSession, setError, workbench]);
+
+  const detachTaskButton =
+    !workbench.modal && !dialogOpen ? (
+      <IconButton
+        size="sm"
+        className="panel-toggle"
+        label="拆分为独立窗口"
+        title={
+          session
+            ? session.archived
+              ? "已归档任务不可拆分为独立窗口"
+              : "将当前任务拆分为独立窗口"
+            : "发送消息后可拆分为独立窗口"
+        }
+        disabled={!session || session.archived || !native}
+        onClick={() => {
+          if (session) {
+            void detachTaskSession({ ...session, hostId });
+          }
+        }}
+      >
+        <SquareArrowOutUpRight size={15} />
+      </IconButton>
+    ) : null;
+
   const conversationActions =
     !workbench.modal && !dialogOpen ? (
       <SessionMenuButton
         state={workbench}
         onCreateSchedule={openScheduleForSession}
+        onDetachTask={
+          session && !session.archived
+            ? () => void detachTaskSession({ ...session, hostId })
+            : undefined
+        }
       />
     ) : null;
   const overview = (
@@ -632,9 +1457,17 @@ export default function App() {
       project={project}
       connected={connected}
       subagents={subagents}
-      openChanges={() => openWorkspaceResource(workbench.workspaceId, "diff")}
+      openChanges={() =>
+        routeOrOpenSingletonTab("diff", () =>
+          openWorkspaceResource(workbench.workspaceId, "diff"),
+        )
+      }
       openSubagents={showSubagents}
-      openInfo={() => openTaskInfo(workbench.workspaceId)}
+      openInfo={() =>
+        routeOrOpenSingletonTab("taskInfo", () =>
+          openTaskInfo(workbench.workspaceId),
+        )
+      }
       sideChatHistory={
         canOpenSide
           ? {
@@ -672,6 +1505,7 @@ export default function App() {
               workbench.setModal("schedules");
             }}
             onCreateSchedule={openScheduleForSession}
+            onDetachSession={(target) => void detachTaskSession(target)}
           />
           <SplitHandle
             label="调整侧栏宽度"
@@ -746,6 +1580,7 @@ export default function App() {
                       <span>{linkedScheduleTask.schedule_summary}</span>
                     </button>
                   )}
+                  {!merged && detachTaskButton}
                   {!merged && conversationActions}
                   {overview}
                   {!panel && (
@@ -775,7 +1610,9 @@ export default function App() {
                 }
                 subagents={subagents}
                 openSubagent={(task) =>
-                  openSubagent(workbench.workspaceId, task)
+                  routeOrOpenSingletonTab("subagents", () =>
+                    openSubagent(workbench.workspaceId, task),
+                  )
                 }
                 openSubagents={showSubagents}
                 openSideChat={canOpenSide ? showSide : undefined}
@@ -790,12 +1627,14 @@ export default function App() {
                 }
                 openTurnChanges={(changes, path) => {
                   if (session)
-                    openTurnChanges(
-                      workbench.workspaceId,
-                      session.id,
-                      changes.request_id,
-                      changes.summary.baseline_at,
-                      path,
+                    routeOrOpenSingletonTab("diff", () =>
+                      openTurnChanges(
+                        workbench.workspaceId,
+                        session.id,
+                        changes.request_id,
+                        changes.summary.baseline_at,
+                        path,
+                      ),
                     );
                 }}
                 openFile={openProjectFile}
@@ -960,6 +1799,12 @@ export default function App() {
               stageDesignTask={stageDesignTask}
               sendDesignTask={sendDesignTask}
               canOpenSideChat={canOpenSide}
+              onDetachTab={handleDetachTab}
+              headerLeadingActions={
+                merged && workbench.workspace.conversationActive
+                  ? detachTaskButton
+                  : undefined
+              }
               closeSideChat={
                 session
                   ? (tab) =>

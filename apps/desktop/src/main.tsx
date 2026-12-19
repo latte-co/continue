@@ -1,6 +1,6 @@
 import React from "react";
 import { createRoot } from "react-dom/client";
-import App from "./App";
+import { WindowRoot } from "./WindowRoot";
 import { AppearanceProvider } from "./AppearanceProvider";
 import { AppErrorBoundary } from "./ErrorBoundary";
 import { installGlobalErrorReporting } from "./errorReporting";
@@ -34,7 +34,7 @@ createRoot(document.getElementById("root")!).render(
   <React.StrictMode>
     <AppearanceProvider>
       <AppErrorBoundary>
-        <App />
+        <WindowRoot />
       </AppErrorBoundary>
     </AppearanceProvider>
   </React.StrictMode>,

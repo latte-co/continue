@@ -292,6 +292,12 @@ function submissionCallbacks(
         submitted.projectId,
       );
     },
+    readSubmittedDraft() {
+      return submitted.draft;
+    },
+    isDraftCurrent(candidate) {
+      return drafts.isCurrent(submitted.key, candidate);
+    },
   };
 }
 

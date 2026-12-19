@@ -13,9 +13,16 @@ import {
   Pin,
   PinOff,
   Square,
+  SquareArrowDownLeft,
+  SquareArrowOutUpRight,
   X,
 } from "lucide-react";
-import { message, request } from "./api";
+import { message, native, request } from "./api";
+import {
+  findDetachedTaskWindow,
+  focusDetachedWindow,
+  useDetachedWindows,
+} from "./detachedWindows";
 import type { Workbench } from "./useWorkbench";
 import type { HostedSession } from "./sessionNavigation";
 import {
@@ -45,6 +52,9 @@ export function SessionActions({
   point,
   align = "start",
   trigger,
+  isDetachedTaskWindow = false,
+  onDetachTask,
+  onDockTaskBack,
   close,
   state,
   onCreateSchedule,
@@ -54,10 +64,19 @@ export function SessionActions({
   point: { x: number; y: number };
   align?: "start" | "end";
   trigger?: HTMLElement | null;
+  isDetachedTaskWindow?: boolean;
+  onDetachTask?: () => void;
+  onDockTaskBack?: () => void;
   close: () => void;
   state: Workbench;
   onCreateSchedule?: (session: HostedSession) => void;
 }) {
+  const detachedWindows = useDetachedWindows();
+  const detachedTaskWin = findDetachedTaskWindow(
+    detachedWindows,
+    session.hostId,
+    session.id,
+  );
   const [view, setView] = useState<
     "menu" | "rename" | "copy" | "transcript" | "confirm-close"
   >("menu");
@@ -215,6 +234,53 @@ export function SessionActions({
           </>
         ) : (
           <>
+            {isDetachedTaskWindow && onDockTaskBack ? (
+              <>
+                <MenuRow
+                  role="menuitem"
+                  disabled={busy}
+                  leading={<SquareArrowDownLeft size={15} />}
+                  onClick={() => {
+                    close();
+                    onDockTaskBack();
+                  }}
+                >
+                  移回主窗口
+                </MenuRow>
+                <MenuSeparator />
+              </>
+            ) : detachedTaskWin ? (
+              <>
+                <MenuRow
+                  role="menuitem"
+                  disabled={busy || !native}
+                  leading={<SquareArrowOutUpRight size={15} />}
+                  onClick={() =>
+                    void perform(() =>
+                      focusDetachedWindow(detachedTaskWin.label),
+                    )
+                  }
+                >
+                  聚焦独立窗口
+                </MenuRow>
+                <MenuSeparator />
+              </>
+            ) : onDetachTask && !session.archived ? (
+              <>
+                <MenuRow
+                  role="menuitem"
+                  disabled={busy || !native}
+                  leading={<SquareArrowOutUpRight size={15} />}
+                  onClick={() => {
+                    close();
+                    onDetachTask();
+                  }}
+                >
+                  拆分为独立窗口
+                </MenuRow>
+                <MenuSeparator />
+              </>
+            ) : null}
             <MenuRow
               role="menuitem"
               disabled={busy}

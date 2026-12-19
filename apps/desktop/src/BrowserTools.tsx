@@ -8,6 +8,7 @@ import {
 import { createPortal } from "react-dom";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
+import { currentWebviewEventTarget } from "./tauriEventTarget";
 import {
   ChevronDown,
   ChevronUp,
@@ -124,28 +125,41 @@ export function BrowserTools({
   useEffect(() => {
     if (!native) return;
     let disposed = false;
+    const target = currentWebviewEventTarget();
     const listeners = [
-      listen<string>("browser-shortcut", ({ payload }) => {
-        const box = trigger.current?.getBoundingClientRect();
-        if (
-          !disposed &&
-          state.current.active &&
-          state.current.ready &&
-          box &&
-          box.width > 0 &&
-          box.height > 0 &&
-          !document.querySelector(
-            '[role="dialog"], [role="menu"], [role="listbox"]',
+      listen<string>(
+        "browser-shortcut",
+        ({ payload }) => {
+          const box = trigger.current?.getBoundingClientRect();
+          if (
+            !disposed &&
+            state.current.active &&
+            state.current.ready &&
+            box &&
+            box.width > 0 &&
+            box.height > 0 &&
+            !document.querySelector(
+              '[role="dialog"], [role="menu"], [role="listbox"]',
+            )
           )
-        )
-          run.current(payload);
-      }),
-      listen<Download[]>("browser-downloads", ({ payload }) => {
-        if (!disposed) setDownloads(payload);
-      }),
-      listen<string>("browser-download-error", ({ payload }) => {
-        if (!disposed && state.current.active) reportError(payload);
-      }),
+            run.current(payload);
+        },
+        { target },
+      ),
+      listen<Download[]>(
+        "browser-downloads",
+        ({ payload }) => {
+          if (!disposed) setDownloads(payload);
+        },
+        { target },
+      ),
+      listen<string>(
+        "browser-download-error",
+        ({ payload }) => {
+          if (!disposed && state.current.active) reportError(payload);
+        },
+        { target },
+      ),
     ];
     void invoke<Download[]>("browser_downloads").then((items) => {
       if (!disposed) setDownloads(items);

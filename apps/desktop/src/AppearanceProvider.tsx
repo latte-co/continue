@@ -7,6 +7,7 @@ import {
   type ReactNode,
 } from "react";
 import {
+  APPEARANCE_KEY,
   applyAppearance,
   readAppearance,
   resolveTheme,
@@ -14,6 +15,7 @@ import {
   type Appearance,
   type ThemeKind,
 } from "./appearance";
+import { legacyStorageKey } from "./storageMigration";
 import { useAmbientMotion } from "./welcomeSnowStore";
 const AppearanceContext = createContext<{
   settings: Appearance;
@@ -45,6 +47,21 @@ export function AppearanceProvider({ children }: { children: ReactNode }) {
     () => applyAppearance(settings, systemDark),
     [settings, systemDark],
   );
+  useEffect(() => {
+    const onStorage = (event: StorageEvent) => {
+      if (
+        event.key === null ||
+        event.key === APPEARANCE_KEY ||
+        event.key === legacyStorageKey(APPEARANCE_KEY)
+      ) {
+        const latest = readAppearance();
+        setSettings(latest.settings);
+        setError(latest.error);
+      }
+    };
+    window.addEventListener("storage", onStorage);
+    return () => window.removeEventListener("storage", onStorage);
+  }, []);
   useEffect(() => {
     const timers = new Map<HTMLElement, ReturnType<typeof setTimeout>>();
     const onScroll = (event: Event) => {

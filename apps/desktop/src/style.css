@@ -9983,3 +9983,105 @@ button.task-info-row:not(:disabled):hover,
   font-size: var(--text-sm);
   overflow-wrap: anywhere;
 }
+
+/* Detached Task & Side-Tab Windows */
+.detached-window .ui-stage-island {
+  border-radius: 0;
+  box-shadow: none;
+}
+
+.detached-tab-stage {
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  width: 100%;
+  display: flex;
+  flex-direction: column;
+  background: var(--color-canvas);
+}
+
+.detached-tab-pane {
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  width: 100%;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+.detached-tab-heading {
+  min-width: 0;
+}
+
+.detached-tab-context {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: var(--text-sm);
+  font-weight: 450;
+  color: var(--color-text-muted);
+}
+
+.detached-dock-btn {
+  flex-shrink: 0;
+}
+
+.detached-boot-error {
+  align-items: center;
+  justify-content: center;
+  padding: var(--space-6);
+  background: var(--color-canvas);
+}
+
+.workspace-tab[data-dragging="true"] {
+  opacity: 0.42;
+}
+
+.workspace-tab-drag-preview {
+  position: fixed;
+  z-index: 140;
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-2);
+  max-width: 340px;
+  height: var(--control-height-md);
+  padding: 0 var(--space-3);
+  border-radius: var(--radius-card);
+  border: 1px solid var(--color-border);
+  background: var(--color-elevated);
+  color: var(--color-text);
+  box-shadow: var(--shadow-popover);
+  font-family: var(--font-ui);
+  font-size: var(--text-sm);
+  pointer-events: none;
+  user-select: none;
+}
+
+.workspace-tab-drag-preview > span:first-of-type {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.workspace-tab-drag-preview[data-detach-ready="true"] {
+  border-color: color-mix(
+    in srgb,
+    var(--color-primary) 45%,
+    var(--color-border)
+  );
+}
+
+.workspace-tab-drag-hint {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+  padding-left: var(--space-2);
+  border-left: 1px solid var(--color-border-subtle);
+  color: var(--color-brand-text);
+  font-size: var(--text-xs);
+  white-space: nowrap;
+}

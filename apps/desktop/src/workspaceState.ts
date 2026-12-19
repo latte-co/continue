@@ -122,8 +122,17 @@ export function clampWorkspaceWidth(
 const prefix = "continue.conversation-workspace.v1:";
 const legacyPrefix = "latte-work.conversation-workspace.v1:";
 const DRAFT_KEY_PREFIX = "draft:";
+export const DETACHED_TAB_WORKSPACE_PREFIX = "detached-tab:";
 const DEFAULT_WORKSPACE_WIDTH = 350;
 const MAX_CACHED_WORKSPACES = 128;
+
+function isEphemeralDetachedTabWorkspace(key: string): boolean {
+  return key.startsWith(DETACHED_TAB_WORKSPACE_PREFIX);
+}
+
+export function detachedTabWorkspaceKey(windowLabel: string): string {
+  return `${DETACHED_TAB_WORKSPACE_PREFIX}${windowLabel}`;
+}
 const DEFAULT_WORKSPACE_STATE: WorkspaceState = Object.freeze({
   tabs: Object.freeze([]) as unknown as WorkspaceTab[],
   current: "",
@@ -136,6 +145,25 @@ const cache = new Map<string, WorkspaceState>();
 const subscribedKeys = new Map<string, number>();
 const listeners = new Set<() => void>();
 let nextMarkdownPreviewRequest = 0;
+
+if (typeof window !== "undefined") {
+  window.addEventListener("storage", (event: StorageEvent) => {
+    if (event.key === null) {
+      for (const key of Array.from(cache.keys())) {
+        if (!isEphemeralDetachedTabWorkspace(key)) {
+          cache.delete(key);
+        }
+      }
+      listeners.forEach((listener) => listener());
+      return;
+    }
+    if (event.key.startsWith(prefix) && !event.key.startsWith(prefix + "[")) {
+      const changedKey = event.key.slice(prefix.length);
+      cache.delete(changedKey);
+      listeners.forEach((listener) => listener());
+    }
+  });
+}
 
 function isDefaultWorkspace(state: WorkspaceState): boolean {
   return (
@@ -251,6 +279,9 @@ export function readWorkspace(key: string): WorkspaceState {
     cache.delete(key);
     cache.set(key, cached);
     return cached;
+  }
+  if (isEphemeralDetachedTabWorkspace(key)) {
+    return DEFAULT_WORKSPACE_STATE;
   }
   let state: WorkspaceState = DEFAULT_WORKSPACE_STATE;
   try {
@@ -490,6 +521,12 @@ export function updateWorkspace(
   if (nextIsDefault && isDefaultWorkspace(previous)) {
     return;
   }
+  if (isEphemeralDetachedTabWorkspace(key)) {
+    if (nextIsDefault) cache.delete(key);
+    else setCachedWorkspace(key, next);
+    listeners.forEach((listener) => listener());
+    return;
+  }
   if (nextIsDefault) {
     cache.delete(key);
     try {
@@ -513,6 +550,10 @@ export function updateWorkspace(
 }
 export function removeWorkspace(key: string) {
   const existedInCache = cache.delete(key);
+  if (isEphemeralDetachedTabWorkspace(key)) {
+    if (existedInCache) listeners.forEach((listener) => listener());
+    return;
+  }
   let existedInStorage = false;
   try {
     existedInStorage = readStorageItem(prefix + key) !== null;
@@ -1069,6 +1110,17 @@ export function openTaskInfo(workspaceId: string) {
     current: "taskInfo",
     visible: true,
     expanded: false,
+    conversationActive: false,
+  }));
+}
+
+export function restoreDockedTab(workspaceId: string, tab: WorkspaceTab) {
+  updateWorkspace(workspaceId, (state) => ({
+    tabs: state.tabs.some((item) => item.id === tab.id)
+      ? state.tabs.map((item) => (item.id === tab.id ? tab : item))
+      : [...state.tabs, tab],
+    current: tab.id,
+    visible: true,
     conversationActive: false,
   }));
 }
