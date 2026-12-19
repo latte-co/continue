@@ -194,7 +194,10 @@ interface Props {
   value: string;
   onChange: (text: string) => void;
   placeholder: string;
-  onSubmit: (prompt: string) => Promise<boolean>;
+  onSubmit: (
+    prompt: string,
+    options?: { beforeSend?: (sessionId: string) => Promise<void> },
+  ) => Promise<boolean>;
   onOpenSideChat?: (draft?: string) => boolean | Promise<boolean>;
   onOpenScheduleDialog?: (draft?: string) => void;
   onOpenSubagents?: () => void;
@@ -882,8 +885,9 @@ function ComposerInner(props: Props, handle: ForwardedRef<ComposerHandle>) {
       browse === null &&
       slash < 0 &&
       connected &&
+      Boolean(projectId) &&
       (props.enableContextMentions ?? !!sessionMentions);
-    if (!canSearchContext) {
+    if (!canSearchContext || !projectId) {
       setContextCandidates([]);
       return;
     }
@@ -894,17 +898,17 @@ function ComposerInner(props: Props, handle: ForwardedRef<ComposerHandle>) {
         ? request(hostId, {
             method: "context_search",
             query: q,
-            project_id: projectId || undefined,
+            project_id: projectId,
             session_id: sessionId || undefined,
             limit: 6,
           })
-        : request(projectId ? hostId : "local", {
+        : request(hostId, {
             method: "context_catalog",
-            scope: projectId ? "project" : "global",
-            project_id: projectId || undefined,
+            scope: "project",
+            project_id: projectId,
             limit: 4,
           });
-      const isRemoteProject = hostId !== "local" && Boolean(projectId);
+      const isRemoteProject = hostId !== "local";
       const sshCfgReq =
         isRemoteProject && q
           ? request(hostId, {
@@ -914,29 +918,8 @@ function ComposerInner(props: Props, handle: ForwardedRef<ComposerHandle>) {
               limit: 0,
             }).catch(() => null)
           : Promise.resolve(null);
-      const desktopGlobalSearchReq =
-        isRemoteProject && q
-          ? request("local", {
-              method: "context_search",
-              query: q,
-              scope: "global",
-              limit: 4,
-            }).catch(() => null)
-          : Promise.resolve(null);
-      const desktopGlobalCatalogReq = isRemoteProject
-        ? request("local", {
-            method: "context_catalog",
-            scope: "global",
-            limit: q ? 0 : 4,
-          }).catch(() => null)
-        : Promise.resolve(null);
-      void Promise.all([
-        hostReq,
-        sshCfgReq,
-        desktopGlobalSearchReq,
-        desktopGlobalCatalogReq,
-      ])
-        .then(async ([res, sshCfgRes, globalSearchRes, globalCatRes]) => {
+      void Promise.all([hostReq, sshCfgReq])
+        .then(async ([res, sshCfgRes]) => {
           if (disposed) return;
           const merged: import("./protocol").ContextItemSummary[] = [];
           const pushUnique = (
@@ -955,16 +938,21 @@ function ComposerInner(props: Props, handle: ForwardedRef<ComposerHandle>) {
                 ? sshCfgRes.project_config
                 : undefined;
           let allowedRemoteGlobal: Set<string> | null = null;
+          let globalSearchRes: import("./protocol").Response | null = null;
+          let globalCatRes: import("./protocol").Response | null = null;
+
           if (isRemoteProject) {
-            if (remoteProjCfg) {
+            if (remoteProjCfg && !remoteProjCfg.path_changed_reauth_required) {
               await request("local", {
                 method: "context_hub_sync_project_policy",
                 host_id: hostId,
                 project_id: remoteProjCfg.project_id,
                 path_fingerprint: remoteProjCfg.path_fingerprint,
-                inherit_env_defaults: true,
-                enabled_global_connectors: [],
-                disabled_global_connectors: [],
+                inherit_env_defaults: remoteProjCfg.inherit_env_defaults,
+                enabled_global_connectors:
+                  remoteProjCfg.enabled_global_connectors,
+                disabled_global_connectors:
+                  remoteProjCfg.disabled_global_connectors,
                 bootstrap_only: true,
               }).catch(() => {});
               const hubAccess = await request("local", {
@@ -978,6 +966,33 @@ function ComposerInner(props: Props, handle: ForwardedRef<ComposerHandle>) {
                 hubAccess && hubAccess.kind === "context_hub_access"
                   ? new Set<string>(hubAccess.allowed_global_connectors)
                   : new Set<string>();
+              if (allowedRemoteGlobal.size > 0) {
+                if (q) {
+                  globalSearchRes = await request("local", {
+                    method: "context_search",
+                    query: q,
+                    scope: "global",
+                    limit: 4,
+                    peer_caller: {
+                      origin_host_id: hostId,
+                      origin_host_name: hostId,
+                      origin_project_id: remoteProjCfg.project_id,
+                      origin_project_name: remoteProjCfg.project_name,
+                      origin_project_path: remoteProjCfg.project_path,
+                      origin_path_fingerprint: remoteProjCfg.path_fingerprint,
+                      allowed_global_connectors:
+                        Array.from(allowedRemoteGlobal),
+                    },
+                  }).catch(() => null);
+                } else {
+                  globalCatRes = await request("local", {
+                    method: "context_catalog",
+                    scope: "global",
+                    limit: 4,
+                  }).catch(() => null);
+                }
+                if (disposed) return;
+              }
             } else {
               allowedRemoteGlobal = new Set<string>();
             }
@@ -1906,51 +1921,298 @@ function ComposerInner(props: Props, handle: ForwardedRef<ComposerHandle>) {
       if (sessionMentions && attached.some((entry) => !!entry.sessionRef)) {
         await sessionMentions.stageSessionSnapshots(hostId, attached);
       }
+      let pendingSnapshotStaging:
+        ((targetSessionId: string) => Promise<void>) | undefined;
       if (
         (props.enableContextMentions ?? !!sessionMentions) &&
         attached.some((entry) => !!entry.contextRef)
       ) {
-        const remoteCtxRefs = attached
-          .map((e) => e.contextRef)
-          .filter((ref): ref is NonNullable<typeof ref> => {
-            if (!ref) return false;
-            if (ref.uri.startsWith("ctx://global/")) {
-              return hostId !== "local";
-            }
-            const uriHost = ref.uri.slice("ctx://".length).split("/")[0];
-            return Boolean(uriHost && uriHost !== hostId && uriHost !== "self");
+        const allCtxRefs = attached
+          .map((e) =>
+            e.contextRef
+              ? { label: e.name || e.contextRef.uri, ref: e.contextRef }
+              : null,
+          )
+          .filter((x): x is NonNullable<typeof x> => x !== null);
+        if (allCtxRefs.length > 0) {
+          if (!projectId) {
+            throw new Error(
+              "当前会话未绑定项目，无法发送上下文引用；请先选择目标项目或移除引用。",
+            );
+          }
+          const projCatRes = await request(hostId, {
+            method: "context_catalog",
+            scope: "project",
+            project_id: projectId,
+            limit: 0,
           });
-        if (remoteCtxRefs.length > 0) {
-          const fetched = await Promise.all(
-            remoteCtxRefs.map(async (ref) => {
-              const srcHost = ref.uri.startsWith("ctx://global/")
-                ? "local"
-                : ref.uri.slice("ctx://".length).split("/")[0] || "local";
-              try {
-                const res = await request(srcHost, {
+          const projCfg =
+            projCatRes.kind === "context_catalog"
+              ? projCatRes.project_config
+              : undefined;
+          if (!projCfg) {
+            throw new Error("无法校验当前项目的上下文授权状态，请稍后重试。");
+          }
+
+          const slugifySeg = async (raw: string): Promise<string> => {
+            let out = "";
+            let prevDash = false;
+            for (const ch of raw) {
+              if (/^[a-zA-Z0-9]$/.test(ch)) {
+                out += ch.toLowerCase();
+                prevDash = false;
+              } else if (
+                (ch === "_" || ch === "-" || ch === "." || /\s/.test(ch)) &&
+                out.length > 0 &&
+                !prevDash
+              ) {
+                out += "-";
+                prevDash = true;
+              }
+            }
+            const trimmed = out.replace(/^-+|-+$/g, "");
+            if (!trimmed) {
+              const digest = new Uint8Array(
+                await globalThis.crypto.subtle.digest(
+                  "SHA-256",
+                  new TextEncoder().encode(raw),
+                ),
+              );
+              const hex8 = Array.from(digest.slice(0, 4), (b) =>
+                b.toString(16).padStart(2, "0"),
+              ).join("");
+              return `p-${hex8}`;
+            }
+            return Array.from(trimmed).slice(0, 48).join("");
+          };
+          const matchesProjectSelector = async (
+            id: string,
+            name: string,
+            selector: string,
+          ): Promise<boolean> => {
+            if (id === selector) return true;
+            const id8 = id.slice(0, 8).toLowerCase();
+            const slug = await slugifySeg(name);
+            const selLower = selector.toLowerCase();
+            return selLower === slug || selLower === `${slug}-${id8}`;
+          };
+          const inferGlobalCid = (uri: string): string => {
+            const cid = uri.slice("ctx://global/".length).split("/")[0] || "";
+            return cid === "note" || cid === "builtin:notes"
+              ? "builtin:notes"
+              : cid;
+          };
+
+          if (hostId !== "local" && !projCfg.path_changed_reauth_required) {
+            await request("local", {
+              method: "context_hub_sync_project_policy",
+              host_id: hostId,
+              project_id: projCfg.project_id,
+              path_fingerprint: projCfg.path_fingerprint,
+              inherit_env_defaults: projCfg.inherit_env_defaults,
+              enabled_global_connectors: projCfg.enabled_global_connectors,
+              disabled_global_connectors: projCfg.disabled_global_connectors,
+              bootstrap_only: true,
+            }).catch(() => undefined);
+          }
+
+          const validDetails: import("./protocol").ContextItemDetail[] = [];
+          for (const { label, ref } of allCtxRefs) {
+            if (ref.uri.startsWith("ctx://global/")) {
+              if (projCfg.path_changed_reauth_required) {
+                throw new Error(
+                  `当前项目目录已变更，原有全局连接器授权已失效；请重新确认授权或移除引用「${label}」后再发送。`,
+                );
+              }
+              const cid = inferGlobalCid(ref.uri);
+              if (
+                projCfg.disabled_global_connectors.includes(cid) ||
+                (!projCfg.inherit_env_defaults &&
+                  !projCfg.enabled_global_connectors.includes(cid))
+              ) {
+                throw new Error(
+                  `当前项目未启用全局连接器「${cid}」，无法发送引用「${label}」。`,
+                );
+              }
+              const hubAccess = await request("local", {
+                method: "context_hub_verify_access",
+                origin_host_id: hostId,
+                origin_project_id: projCfg.project_id,
+                origin_path_fingerprint: projCfg.path_fingerprint,
+              });
+              if (
+                hubAccess.kind !== "context_hub_access" ||
+                !hubAccess.allowed_global_connectors.includes(cid)
+              ) {
+                throw new Error(
+                  `当前项目未授权访问全局连接器「${cid}」，已阻止发送引用「${label}」。`,
+                );
+              }
+              if (hostId !== "local") {
+                const res = await request("local", {
                   method: "context_read",
                   uri: ref.uri,
+                  full_body: true,
+                  peer_caller: {
+                    origin_host_id: hostId,
+                    origin_host_name: hostId,
+                    origin_project_id: projCfg.project_id,
+                    origin_project_name: projCfg.project_name,
+                    origin_project_path: projCfg.project_path,
+                    origin_path_fingerprint: projCfg.path_fingerprint,
+                    allowed_global_connectors:
+                      hubAccess.allowed_global_connectors,
+                  },
                 });
-                return res.kind === "context_item" ? res.detail : null;
-              } catch {
-                return null;
+                if (res.kind === "context_item") {
+                  validDetails.push(res.detail);
+                }
               }
-            }),
-          );
-          const validDetails = fetched.filter(
-            (d): d is import("./protocol").ContextItemDetail => d !== null,
-          );
+              continue;
+            }
+
+            const withoutScheme = ref.uri.startsWith("ctx://")
+              ? ref.uri.slice("ctx://".length)
+              : "";
+            const [rawUriHost = "", projSel = ""] = withoutScheme.split("/");
+            const effectiveSrcHost =
+              !rawUriHost || rawUriHost === "self" ? hostId : rawUriHost;
+            const isSameProject =
+              effectiveSrcHost === hostId &&
+              (await matchesProjectSelector(
+                projCfg.project_id,
+                projCfg.project_name,
+                projSel,
+              ));
+            if (isSameProject) {
+              continue;
+            }
+
+            if (projCfg.path_changed_reauth_required) {
+              throw new Error(
+                `当前项目目录已变更，跨项目引用「${label}」需重新确认授权后再发送。`,
+              );
+            }
+
+            let matchedLink: import("./protocol").ContextPeerLink | undefined;
+            for (const link of projCfg.peers) {
+              if (
+                link.peer_host_id === effectiveSrcHost &&
+                (await matchesProjectSelector(
+                  link.peer_project_id,
+                  link.peer_project_name,
+                  projSel,
+                ))
+              ) {
+                matchedLink = link;
+                break;
+              }
+            }
+            if (!matchedLink) {
+              // Same-host sibling worktree session turns share `repo_key` without a peer link;
+              // let the host server validate same-host turn URIs directly without cross-host staging.
+              if (
+                effectiveSrcHost === hostId &&
+                ref.uri.includes("/session/")
+              ) {
+                continue;
+              }
+              throw new Error(
+                `当前项目未关联来源项目（${effectiveSrcHost}/${projSel}），已阻止向目标主机传输引用「${label}」。`,
+              );
+            }
+            if (!matchedLink.valid) {
+              throw new Error(
+                matchedLink.invalidation_reason ||
+                  `关联项目「${matchedLink.peer_project_name}」目录指纹已变更，请重新授权后再发送。`,
+              );
+            }
+
+            if (effectiveSrcHost === hostId) {
+              continue;
+            }
+
+            // Cross-host reference: re-authorize exact `(origin, target_host, target_project_id)` on Desktop Hub BEFORE reading plaintext!
+            const hubAccess = await request("local", {
+              method: "context_hub_verify_access",
+              origin_host_id: hostId,
+              origin_project_id: projCfg.project_id,
+              origin_path_fingerprint: projCfg.path_fingerprint,
+              target_host_id: effectiveSrcHost,
+              target_project_id: matchedLink.peer_project_id,
+            });
+            if (
+              hubAccess.kind !== "context_hub_access" ||
+              !hubAccess.authorized_target_project_ids.includes(
+                matchedLink.peer_project_id,
+              )
+            ) {
+              throw new Error(
+                `桌面端未授权当前项目跨主机读取「${label}」，已阻止传输正文。`,
+              );
+            }
+
+            const peerCaller: import("./protocol").ContextPeerGrantCaller = {
+              origin_host_id: hostId,
+              origin_host_name: hostId,
+              origin_project_id: projCfg.project_id,
+              origin_project_name: projCfg.project_name,
+              origin_project_path: projCfg.project_path,
+              origin_path_fingerprint: projCfg.path_fingerprint,
+              expected_target_path_fingerprint:
+                hubAccess.expected_target_path_fingerprint ??
+                matchedLink.peer_path_fingerprint,
+              authorized_target_project_id: matchedLink.peer_project_id,
+              allowed_global_connectors: hubAccess.allowed_global_connectors,
+            };
+
+            try {
+              const readRes = await request(effectiveSrcHost, {
+                method: "context_read",
+                uri: ref.uri,
+                project_id: matchedLink.peer_project_id,
+                full_body: true,
+                peer_caller: peerCaller,
+              });
+              if (readRes.kind === "context_item") {
+                validDetails.push(readRes.detail);
+              }
+            } catch (readErr) {
+              const msg = message(readErr);
+              if (
+                msg.includes("authorization_denied") ||
+                msg.includes("authorization_invalidated_path_changed")
+              ) {
+                throw readErr;
+              }
+              // Source host temporarily offline: no plaintext read or transmitted;
+              // existing sessions may still read any previously staged authorized snapshot.
+            }
+          }
+
           if (validDetails.length > 0) {
-            await request(hostId, {
-              method: "stage_context_snapshots",
-              session_id: sessionId || "*",
-              items: validDetails,
-            }).catch(() => undefined);
+            pendingSnapshotStaging = async (targetSessionId: string) => {
+              await request(hostId, {
+                method: "stage_context_snapshots",
+                session_id: targetSessionId,
+                items: validDetails,
+              });
+            };
           }
         }
       }
       if (!root.current || currentContext.current !== commandContext) return;
-      if (await onSubmit(prompt)) {
+      if (sessionId && pendingSnapshotStaging) {
+        await pendingSnapshotStaging(sessionId);
+      }
+      const submitOptions =
+        !sessionId && pendingSnapshotStaging
+          ? { beforeSend: pendingSnapshotStaging }
+          : undefined;
+      const accepted = submitOptions
+        ? await onSubmit(prompt, submitOptions)
+        : await onSubmit(prompt);
+      if (accepted) {
         if (!props.referenceState && currentScope.current === owner)
           setReferences({ scope: owner, entries: [] });
         setNotice("");

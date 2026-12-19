@@ -2933,6 +2933,38 @@ async fn accept_turn(
     .await
 }
 
+fn record_committed_user_event_for_tcb(
+    database: &Database,
+    session_id: &str,
+    project_id: &str,
+    turn_secrets: Vec<String>,
+    event: EventKind,
+) {
+    let Ok(state_root) = db(database, |s| {
+        Ok(s.snapshot_dir
+            .parent()
+            .unwrap_or(&s.snapshot_dir)
+            .to_path_buf())
+    }) else {
+        return;
+    };
+    if let Some(bridge) = crate::context_service::lookup_runtime_context_bridge(&state_root) {
+        let red = crate::peer_sessions::host_redactor_with_extra(&bridge.providers, turn_secrets);
+        crate::context_docs::observe_live_event_for_tcb(
+            &bridge.context_store,
+            &red,
+            session_id,
+            project_id,
+            &event,
+        );
+    } else if let Ok(cstore) = crate::context_store::ContextStore::open(&state_root) {
+        let red = crate::redaction::Redactor::new(turn_secrets);
+        crate::context_docs::observe_live_event_for_tcb(
+            &cstore, &red, session_id, project_id, &event,
+        );
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn accept_turn_with_peer_guard(
     process: &mut Option<Process>,
@@ -3067,6 +3099,16 @@ async fn accept_turn_with_peer_guard(
     let Some(source_user_seq) = begin_res? else {
         return Ok(false);
     };
+    record_committed_user_event_for_tcb(
+        database,
+        &session.id,
+        &session.project_id,
+        config.secret_values(),
+        EventKind::User {
+            text: turn.text.clone(),
+            request_id: turn.request_id.clone(),
+        },
+    );
     crate::predictions::invalidate(&session.id);
     agents::codex_jobs::registry().cancel_predictions(&session.id);
     if let Some(p) = process.as_mut() {
@@ -3860,16 +3902,26 @@ async fn actor(
                         p.request_prediction_cancel();
                         if let Some(job) = p.prediction_job.take() { job.abort(); }
                         let actions=p.adapter.advance(Input::Queue{request_id:&request_id,prompt:&entry.text})?;
-                        Ok(actions)
+                        Ok((entry.text, actions))
                     })();
                     match prepared {
                         Err(error)=>{let _=reply.send(Err(error.to_string()));Ok(())},
-                        Ok(actions)=> {
+                        Ok((forwarded_text, actions))=> {
                             let result=async {
                                 // After adapter preparation, a failed durable handoff
                                 // must fail/close the actor rather than retain an
                                 // unwritten native UUID in a live adapter.
                                 db(&database,|d|d.mark_forwarded(&session.id,&request_id,revision))?;
+                                record_committed_user_event_for_tcb(
+                                    &database,
+                                    &session.id,
+                                    &session.project_id,
+                                    config.secret_values(),
+                                    EventKind::QueuedMessageSent {
+                                        text: forwarded_text,
+                                        request_id: request_id.clone(),
+                                    },
+                                );
                                 forwarded.insert(request_id.clone());
                                 queued_configs.remove(&request_id);
                                 process.as_mut().expect("prepared process").apply(actions,&database,&session.id).await

@@ -165,8 +165,19 @@ export function ContextPage({
   const [moreMenuOpen, setMoreMenuOpen] = useState(false);
   const [noteDialog, setNoteDialog] = useState<{
     open: boolean;
+    hostId: string;
+    scope: ContextScopeKind;
+    projectId?: string;
+    projectName?: string;
+    existingUri?: string;
     editing: ContextItemDetail | null;
-  }>({ open: false, editing: null });
+  }>({
+    open: false,
+    hostId: "local",
+    scope: "global",
+    editing: null,
+  });
+  const [noteSaveError, setNoteSaveError] = useState("");
   const [resolveDialogOpen, setResolveDialogOpen] = useState(false);
   const [resolveError, setResolveError] = useState("");
   const [watchedDocsOpen, setWatchedDocsOpen] = useState(false);
@@ -352,7 +363,7 @@ export function ContextPage({
               .map((c) => c.id),
           );
           let allowedGlobal = new Set<string>();
-          if (projCfg) {
+          if (projCfg && !projCfg.path_changed_reauth_required) {
             // Bootstrap-register SSH project on Desktop `"local"` Hub without trusting remote
             // `enabled_global_connectors` or overwriting any existing Desktop Hub policy, then
             // read the Hub-authoritative allowlist via `context_hub_verify_access`.
@@ -361,9 +372,9 @@ export function ContextPage({
               host_id: effectiveRpcHostId,
               project_id: projCfg.project_id,
               path_fingerprint: projCfg.path_fingerprint,
-              inherit_env_defaults: true,
+              inherit_env_defaults: projCfg.inherit_env_defaults,
               enabled_global_connectors: [],
-              disabled_global_connectors: [],
+              disabled_global_connectors: projCfg.disabled_global_connectors,
               bootstrap_only: true,
             }).catch(() => undefined);
             const hubAccess = await request("local", {
@@ -724,7 +735,21 @@ export function ContextPage({
                     disabled={scope === "project" && !currentProject}
                     onClick={() => {
                       setAddMenuOpen(false);
-                      setNoteDialog({ open: true, editing: null });
+                      setNoteSaveError("");
+                      setNoteDialog({
+                        open: true,
+                        hostId:
+                          scope === "global" ? "local" : effectiveRpcHostId,
+                        scope,
+                        projectId:
+                          scope === "project" ? targetProjectId : undefined,
+                        projectName:
+                          scope === "project"
+                            ? currentProject?.name
+                            : undefined,
+                        existingUri: undefined,
+                        editing: null,
+                      });
                     }}
                   >
                     {scope === "global" ? "新建全局笔记" : "新建项目笔记"}
@@ -1052,9 +1077,27 @@ export function ContextPage({
                         <Button
                           variant="primary"
                           size="sm"
-                          onClick={() =>
-                            setNoteDialog({ open: true, editing: null })
-                          }
+                          onClick={() => {
+                            setNoteSaveError("");
+                            setNoteDialog({
+                              open: true,
+                              hostId:
+                                scope === "global"
+                                  ? "local"
+                                  : effectiveRpcHostId,
+                              scope,
+                              projectId:
+                                scope === "project"
+                                  ? targetProjectId
+                                  : undefined,
+                              projectName:
+                                scope === "project"
+                                  ? currentProject?.name
+                                  : undefined,
+                              existingUri: undefined,
+                              editing: null,
+                            });
+                          }}
                         >
                           <FilePlus2 size={14} />
                           {scope === "global" ? "新建全局笔记" : "新建项目笔记"}
@@ -1236,9 +1279,53 @@ export function ContextPage({
                         <Button
                           variant="subtle"
                           size="sm"
-                          onClick={() =>
-                            setNoteDialog({ open: true, editing: detail })
-                          }
+                          disabled={actionBusy}
+                          onClick={() => {
+                            const isGlobalNote =
+                              selectedItemSummary.scope_kind === "global" ||
+                              selectedItemSummary.uri.startsWith(
+                                "ctx://global/",
+                              );
+                            const ownerHostId = isGlobalNote
+                              ? "local"
+                              : selectedItemSummary.origin_host_id ||
+                                effectiveRpcHostId;
+                            const ownerScope: ContextScopeKind = isGlobalNote
+                              ? "global"
+                              : "project";
+                            const ownerProjectId = isGlobalNote
+                              ? undefined
+                              : selectedItemSummary.origin_project_id ||
+                                targetProjectId;
+                            const ownerProjectName = isGlobalNote
+                              ? undefined
+                              : selectedItemSummary.origin_project_name ||
+                                currentProject?.name;
+                            setActionBusy(true);
+                            setNoteSaveError("");
+                            void request(ownerHostId, {
+                              method: "context_read",
+                              uri: selectedItemSummary.uri,
+                              project_id: ownerProjectId,
+                              full_body: true,
+                            })
+                              .then((res) => {
+                                if (res.kind !== "context_item") {
+                                  throw new Error("无法加载完整笔记正文");
+                                }
+                                setNoteDialog({
+                                  open: true,
+                                  hostId: ownerHostId,
+                                  scope: ownerScope,
+                                  projectId: ownerProjectId,
+                                  projectName: ownerProjectName,
+                                  existingUri: res.detail.item.uri,
+                                  editing: res.detail,
+                                });
+                              })
+                              .catch((cause) => setPageError(message(cause)))
+                              .finally(() => setActionBusy(false));
+                          }}
                         >
                           <Pencil size={13} />
                           编辑
@@ -1549,30 +1636,47 @@ export function ContextPage({
       {/* Dialogs */}
       <ContextNoteDialog
         open={noteDialog.open}
-        scope={scope}
-        projectName={currentProject?.name}
+        scope={noteDialog.scope}
+        projectName={noteDialog.projectName}
         editing={noteDialog.editing}
         busy={actionBusy}
-        onClose={() => setNoteDialog({ open: false, editing: null })}
+        error={noteSaveError}
+        onClose={() => {
+          setNoteSaveError("");
+          setNoteDialog((prev) => ({
+            ...prev,
+            open: false,
+            existingUri: undefined,
+            editing: null,
+          }));
+        }}
         onSave={({ noteId, title, body }) => {
           setActionBusy(true);
-          void request(effectiveRpcHostId, {
+          setNoteSaveError("");
+          void request(noteDialog.hostId, {
             method: "context_upsert_note",
-            scope,
-            project_id: scope === "project" ? targetProjectId : undefined,
+            scope: noteDialog.scope,
+            project_id:
+              noteDialog.scope === "project" ? noteDialog.projectId : undefined,
             note_id: noteId,
+            existing_uri: noteDialog.existingUri,
             title,
             body,
           })
             .then((res) => {
-              setNoteDialog({ open: false, editing: null });
+              setNoteDialog((prev) => ({
+                ...prev,
+                open: false,
+                existingUri: undefined,
+                editing: null,
+              }));
               if (res.kind === "context_item") {
                 setSelectedUri(res.detail.item.uri);
                 setDetail(res.detail);
               }
               return loadCatalog(true);
             })
-            .catch((cause) => setPageError(message(cause)))
+            .catch((cause) => setNoteSaveError(message(cause)))
             .finally(() => setActionBusy(false));
         }}
       />

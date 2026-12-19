@@ -1710,6 +1710,9 @@ pub enum Request {
         offset: Option<u32>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[ts(optional)]
+        full_body: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
         peer_caller: Option<ContextPeerGrantCaller>,
     },
     ContextResolveUrl {
@@ -1735,6 +1738,9 @@ pub enum Request {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[ts(optional)]
         note_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        existing_uri: Option<String>,
         title: String,
         body: String,
     },

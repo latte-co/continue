@@ -6,7 +6,8 @@ use crate::{
         GlobalReadFilter, ReadLocalContextParams, UpsertUserNoteParams, build_peer_grant_caller,
         effective_project_global_connectors, inspect_project_config_fast, list_connector_summaries,
         read_local_context_uri, redact_item_detail, redact_item_summary, resolve_external_url,
-        summarize_peer_links_as_items, test_connector, upsert_user_note, verify_target_peer_caller,
+        search_global_plugins, summarize_peer_links_as_items, sync_global_plugins, test_connector,
+        upsert_user_note, verify_target_peer_caller,
     },
     context_docs::{
         project_matches_uri_selector, reconcile_project_docs, resolve_unique_project_by_selector,
@@ -76,6 +77,15 @@ pub(crate) fn lookup_runtime_context_bridge(state_dir: &Path) -> Option<RuntimeC
     map.lock().ok()?.get(&key).cloned()
 }
 
+struct CallerContextPolicy {
+    has_project_or_session_scope: bool,
+    resolved_project: Option<Project>,
+    path_changed_reauth_required: bool,
+    allowed_global_connectors: BTreeSet<String>,
+    may_query_remote_hub_global: bool,
+    global_read_filter: GlobalReadFilter,
+}
+
 impl Service {
     fn all_visible_projects(&self) -> Result<Vec<Project>> {
         db(&self.database, |d| d.projects())
@@ -97,6 +107,120 @@ impl Service {
             .filter(|c| c.enabled)
             .map(|c| c.id)
             .collect())
+    }
+
+    /// Unified project & global-connector authorization resolver shared across
+    /// `search`, `read`, `resolve`, `peers`, and `stage_context_snapshots`:
+    /// - Any caller specifying a `session_id` or `project_id` that fails to resolve to a visible
+    ///   `Project` (e.g. a general/projectless Agent session or deleted project) fails closed (`Exact({})`).
+    /// - Any project whose directory changed via `UpdateProject` (`path_changed_reauth_required == true`)
+    ///   fails closed on global connectors (`Exact({})`, `may_query_remote_hub_global = false`) until re-authorized.
+    fn resolve_caller_context_policy(
+        &self,
+        self_host_id: &str,
+        all_projects: &[Project],
+        project_id: Option<&str>,
+        session_id: Option<&str>,
+    ) -> Result<CallerContextPolicy> {
+        let clean_pid = project_id.map(str::trim).filter(|s| !s.is_empty());
+        let clean_sid = session_id.map(str::trim).filter(|s| !s.is_empty());
+        let has_project_or_session_scope = clean_pid.is_some() || clean_sid.is_some();
+
+        let resolved_project = if let Some(pid) = clean_pid {
+            all_projects.iter().find(|p| p.id == pid).cloned()
+        } else if let Some(sid) = clean_sid {
+            let pid = db(&self.database, |d| {
+                Ok(d.session(sid).ok().map(|s| s.project_id))
+            })?;
+            pid.and_then(|id| all_projects.iter().find(|p| p.id == id).cloned())
+        } else {
+            None
+        };
+
+        let enabled_global = self.enabled_global_connector_ids()?;
+
+        if let Some(proj) = &resolved_project {
+            let (conns, env_cfg, _) = list_connector_summaries(
+                &self.context_store,
+                ContextScopeKind::Project,
+                Some(proj),
+            )?;
+            let proj_cfg =
+                inspect_project_config_fast(&self.context_store, self_host_id, proj, all_projects)?;
+            if proj_cfg.path_changed_reauth_required {
+                return Ok(CallerContextPolicy {
+                    has_project_or_session_scope,
+                    resolved_project,
+                    path_changed_reauth_required: true,
+                    allowed_global_connectors: BTreeSet::new(),
+                    may_query_remote_hub_global: false,
+                    global_read_filter: GlobalReadFilter::Exact(BTreeSet::new()),
+                });
+            }
+            let eff = effective_project_global_connectors(&conns, &env_cfg, &proj_cfg);
+            let may_query_remote_hub_global =
+                proj_cfg.inherit_env_defaults || !proj_cfg.enabled_global_connectors.is_empty();
+            let global_read_filter = if self_host_id == "local" {
+                GlobalReadFilter::Exact(eff.intersection(&enabled_global).cloned().collect())
+            } else if !proj_cfg.inherit_env_defaults {
+                GlobalReadFilter::Exact(eff.clone())
+            } else {
+                let mut explicitly_denied: BTreeSet<String> =
+                    proj_cfg.disabled_global_connectors.into_iter().collect();
+                for c in &conns {
+                    if (c.scope == ContextScopeKind::Global || c.id == BUILTIN_NOTES_ID)
+                        && (!c.enabled || !eff.contains(&c.id))
+                    {
+                        explicitly_denied.insert(c.id.clone());
+                    }
+                }
+                GlobalReadFilter::RemoteInheritDefaults { explicitly_denied }
+            };
+            return Ok(CallerContextPolicy {
+                has_project_or_session_scope,
+                resolved_project,
+                path_changed_reauth_required: false,
+                allowed_global_connectors: eff,
+                may_query_remote_hub_global,
+                global_read_filter,
+            });
+        }
+
+        if has_project_or_session_scope {
+            // Fail closed when an Agent session or project_id cannot resolve to a visible project!
+            return Ok(CallerContextPolicy {
+                has_project_or_session_scope: true,
+                resolved_project: None,
+                path_changed_reauth_required: false,
+                allowed_global_connectors: BTreeSet::new(),
+                may_query_remote_hub_global: false,
+                global_read_filter: GlobalReadFilter::Exact(BTreeSet::new()),
+            });
+        }
+
+        // Unrestricted Desktop global UI view (no project_id and no session_id).
+        let global_read_filter = if self_host_id == "local" {
+            GlobalReadFilter::Exact(enabled_global.clone())
+        } else {
+            let (conns, _, _) =
+                list_connector_summaries(&self.context_store, ContextScopeKind::Global, None)?;
+            let explicitly_denied = conns
+                .into_iter()
+                .filter(|c| {
+                    (c.scope == ContextScopeKind::Global || c.id == BUILTIN_NOTES_ID) && !c.enabled
+                })
+                .map(|c| c.id)
+                .collect();
+            GlobalReadFilter::RemoteInheritDefaults { explicitly_denied }
+        };
+        Ok(CallerContextPolicy {
+            has_project_or_session_scope: false,
+            resolved_project: None,
+            path_changed_reauth_required: false,
+            allowed_global_connectors: enabled_global,
+            may_query_remote_hub_global: true,
+            global_read_filter,
+        })
     }
 
     pub(crate) async fn handle_context_catalog(
@@ -385,6 +509,17 @@ impl Service {
                 if allowed.is_empty() {
                     return Ok((Vec::new(), warnings));
                 }
+                let (plugin_items, plugin_warnings) = search_global_plugins(
+                    &self.context_store,
+                    &redactor,
+                    &self_host_id,
+                    query,
+                    cap,
+                    &allowed,
+                    connector_id,
+                )
+                .await;
+                warnings.extend(plugin_warnings);
                 let mut items = self.context_store.query_items(ContextItemQuery {
                     is_global_db: true,
                     allowed_connectors: Some(&allowed),
@@ -394,6 +529,12 @@ impl Service {
                     limit: cap,
                     ..Default::default()
                 })?;
+                for pi in plugin_items {
+                    if kind.is_none_or(|k| pi.kind == k) && !items.iter().any(|x| x.uri == pi.uri) {
+                        items.push(pi);
+                    }
+                }
+                items.truncate(cap);
                 for item in &mut items {
                     redact_item_summary(&redactor, item);
                 }
@@ -432,32 +573,14 @@ impl Service {
 
         let scope_norm = scope.map(str::trim).filter(|s| !s.is_empty());
         let enabled_global = self.enabled_global_connector_ids()?;
-
-        // Compute effective global connector allowlist for this caller (respecting project isolation!).
-        let mut may_query_remote_hub_global = false;
-        let caller_allowed_global: BTreeSet<String> = if let Some(pid) =
-            resolved_project_id.as_deref()
-            && let Ok(proj) = self.find_project(pid)
-        {
-            let (conns, env_cfg, _) = list_connector_summaries(
-                &self.context_store,
-                ContextScopeKind::Project,
-                Some(&proj),
-            )?;
-            let proj_cfg = inspect_project_config_fast(
-                &self.context_store,
-                &self_host_id,
-                &proj,
-                &all_projects,
-            )?;
-            may_query_remote_hub_global =
-                proj_cfg.inherit_env_defaults || !proj_cfg.enabled_global_connectors.is_empty();
-            effective_project_global_connectors(&conns, &env_cfg, &proj_cfg)
-        } else if session_id.is_some() {
-            BTreeSet::new()
-        } else {
-            enabled_global.clone()
-        };
+        let policy = self.resolve_caller_context_policy(
+            &self_host_id,
+            &all_projects,
+            project_id,
+            session_id,
+        )?;
+        let may_query_remote_hub_global = policy.may_query_remote_hub_global;
+        let caller_allowed_global = policy.allowed_global_connectors;
         let local_active_global: BTreeSet<String> = caller_allowed_global
             .intersection(&enabled_global)
             .cloned()
@@ -468,7 +591,18 @@ impl Service {
             let mut items = if local_active_global.is_empty() {
                 Vec::new()
             } else {
-                self.context_store.query_items(ContextItemQuery {
+                let (plugin_items, plugin_warnings) = search_global_plugins(
+                    &self.context_store,
+                    &redactor,
+                    &self_host_id,
+                    query,
+                    cap,
+                    &local_active_global,
+                    connector_id,
+                )
+                .await;
+                warnings.extend(plugin_warnings);
+                let mut hits = self.context_store.query_items(ContextItemQuery {
                     is_global_db: true,
                     allowed_connectors: Some(&local_active_global),
                     connector_filter: connector_id,
@@ -476,19 +610,24 @@ impl Service {
                     raw_query: Some(query),
                     limit: cap,
                     ..Default::default()
-                })?
+                })?;
+                for pi in plugin_items {
+                    if kind.is_none_or(|k| pi.kind == k) && !hits.iter().any(|x| x.uri == pi.uri) {
+                        hits.push(pi);
+                    }
+                }
+                hits
             };
             if self_host_id != "local"
                 && self.peer_hub.has_bridge()
                 && may_query_remote_hub_global
-                && let Some(pid) = resolved_project_id.as_deref()
-                && let Ok(proj) = self.find_project(pid)
+                && let Some(proj) = &policy.resolved_project
             {
                 let caller = build_peer_grant_caller(
                     &self.context_store,
                     &self_host_id,
                     &self_host_name,
-                    &proj,
+                    proj,
                     None,
                 )?;
                 match self
@@ -624,9 +763,7 @@ impl Service {
 
         // Default: current project (watched docs + shared repo turns) + allowed global items (+ peers if `--in all`).
         let mut combined = Vec::new();
-        if let Some(pid) = resolved_project_id.as_deref()
-            && let Ok(proj) = self.find_project(pid)
-        {
+        if let Some(proj) = policy.resolved_project.clone() {
             let proj_cfg = reconcile_project_docs(
                 &self.context_store,
                 &redactor,
@@ -652,6 +789,17 @@ impl Service {
                 && scope_norm != Some("project")
             {
                 if !local_active_global.is_empty() {
+                    let (plugin_items, plugin_warnings) = search_global_plugins(
+                        &self.context_store,
+                        &redactor,
+                        &self_host_id,
+                        query,
+                        cap,
+                        &local_active_global,
+                        connector_id,
+                    )
+                    .await;
+                    warnings.extend(plugin_warnings);
                     let global_hits = self.context_store.query_items(ContextItemQuery {
                         is_global_db: true,
                         allowed_connectors: Some(&local_active_global),
@@ -664,6 +812,13 @@ impl Service {
                     for gh in global_hits {
                         if !combined.iter().any(|x| x.uri == gh.uri) {
                             combined.push(gh);
+                        }
+                    }
+                    for pi in plugin_items {
+                        if kind.is_none_or(|k| pi.kind == k)
+                            && !combined.iter().any(|x| x.uri == pi.uri)
+                        {
+                            combined.push(pi);
                         }
                     }
                 }
@@ -774,23 +929,8 @@ impl Service {
                     }
                 }
             }
-        } else if session_id.is_some() {
-            // Projectless session: fail closed on project scopes (never expose other projects on the host).
-            if scope_norm != Some("project") && !local_active_global.is_empty() {
-                for gh in self.context_store.query_items(ContextItemQuery {
-                    is_global_db: true,
-                    allowed_connectors: Some(&local_active_global),
-                    connector_filter: connector_id,
-                    kind_filter: kind,
-                    raw_query: Some(query),
-                    limit: cap,
-                    ..Default::default()
-                })? {
-                    if !combined.iter().any(|x| x.uri == gh.uri) {
-                        combined.push(gh);
-                    }
-                }
-            }
+        } else if policy.has_project_or_session_scope {
+            // Unresolvable project or projectless Agent session: fail closed across both project and global scopes!
         } else {
             // Desktop UI search without specific project: restrict strictly to visible projects + enabled global connectors.
             let mut visible_scopes = Vec::new();
@@ -811,6 +951,17 @@ impl Service {
                 })?);
             }
             if !local_active_global.is_empty() {
+                let (plugin_items, plugin_warnings) = search_global_plugins(
+                    &self.context_store,
+                    &redactor,
+                    &self_host_id,
+                    query,
+                    cap,
+                    &local_active_global,
+                    connector_id,
+                )
+                .await;
+                warnings.extend(plugin_warnings);
                 for gh in self.context_store.query_items(ContextItemQuery {
                     is_global_db: true,
                     allowed_connectors: Some(&local_active_global),
@@ -822,6 +973,13 @@ impl Service {
                 })? {
                     if !combined.iter().any(|x| x.uri == gh.uri) {
                         combined.push(gh);
+                    }
+                }
+                for pi in plugin_items {
+                    if kind.is_none_or(|k| pi.kind == k)
+                        && !combined.iter().any(|x| x.uri == pi.uri)
+                    {
+                        combined.push(pi);
                     }
                 }
             }
@@ -838,6 +996,7 @@ impl Service {
         Ok((combined, warnings))
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) async fn federated_context_read(
         &self,
         uri: &str,
@@ -845,22 +1004,19 @@ impl Service {
         session_id: Option<&str>,
         section: Option<&str>,
         offset: Option<u32>,
+        full_body: bool,
         peer_caller: Option<&ContextPeerGrantCaller>,
     ) -> Result<ContextItemDetail> {
         let (self_host_id, self_host_name) = self.peer_hub.self_identity();
         let redactor = peer_sessions::host_redactor(&self.providers);
         let all_projects = self.all_visible_projects()?;
-
-        let resolved_project = if let Some(pid) = project_id.filter(|s| !s.is_empty()) {
-            all_projects.iter().find(|p| p.id == pid).cloned()
-        } else if let Some(sid) = session_id.filter(|s| !s.is_empty()) {
-            let pid = db(&self.database, |d| {
-                Ok(d.session(sid).ok().map(|s| s.project_id))
-            })?;
-            pid.and_then(|id| all_projects.iter().find(|p| p.id == id).cloned())
-        } else {
-            None
-        };
+        let policy = self.resolve_caller_context_policy(
+            &self_host_id,
+            &all_projects,
+            project_id,
+            session_id,
+        )?;
+        let resolved_project = policy.resolved_project;
 
         let current_target_label = if let Some(caller) = peer_caller {
             Some(format!(
@@ -928,55 +1084,14 @@ impl Service {
             }
         }
 
-        let is_session_bound =
-            session_id.filter(|s| !s.is_empty()).is_some() && peer_caller.is_none();
+        let is_session_bound = (session_id.filter(|s| !s.is_empty()).is_some()
+            || (policy.has_project_or_session_scope && resolved_project.is_none()))
+            && peer_caller.is_none();
         let enabled_global = self.enabled_global_connector_ids()?;
         let global_read_filter = if peer_caller.is_some() {
             GlobalReadFilter::Exact(enabled_global.clone())
-        } else if let Some(proj) = &resolved_project {
-            let (conns, env_cfg, _) = list_connector_summaries(
-                &self.context_store,
-                ContextScopeKind::Project,
-                Some(proj),
-            )?;
-            let proj_cfg = inspect_project_config_fast(
-                &self.context_store,
-                &self_host_id,
-                proj,
-                &all_projects,
-            )?;
-            let eff = effective_project_global_connectors(&conns, &env_cfg, &proj_cfg);
-            if self_host_id == "local" {
-                GlobalReadFilter::Exact(eff.intersection(&enabled_global).cloned().collect())
-            } else if !proj_cfg.inherit_env_defaults {
-                GlobalReadFilter::Exact(eff)
-            } else {
-                let mut explicitly_denied: BTreeSet<String> =
-                    proj_cfg.disabled_global_connectors.into_iter().collect();
-                for c in &conns {
-                    if (c.scope == ContextScopeKind::Global || c.id == BUILTIN_NOTES_ID)
-                        && (!c.enabled || !eff.contains(&c.id))
-                    {
-                        explicitly_denied.insert(c.id.clone());
-                    }
-                }
-                GlobalReadFilter::RemoteInheritDefaults { explicitly_denied }
-            }
-        } else if is_session_bound {
-            GlobalReadFilter::Exact(BTreeSet::new())
-        } else if self_host_id == "local" {
-            GlobalReadFilter::Exact(enabled_global.clone())
         } else {
-            let (conns, _, _) =
-                list_connector_summaries(&self.context_store, ContextScopeKind::Global, None)?;
-            let explicitly_denied = conns
-                .into_iter()
-                .filter(|c| {
-                    (c.scope == ContextScopeKind::Global || c.id == BUILTIN_NOTES_ID) && !c.enabled
-                })
-                .map(|c| c.id)
-                .collect();
-            GlobalReadFilter::RemoteInheritDefaults { explicitly_denied }
+            policy.global_read_filter
         };
 
         // Try local host store first (enforces live `project_doc_manifests` gate on project docs!).
@@ -990,6 +1105,7 @@ impl Service {
                 raw_uri: uri,
                 explicit_section: section,
                 offset,
+                full_body,
                 current_target_label: current_target_label.as_deref(),
                 peer_caller,
                 session_bound_project: is_session_bound.then_some(resolved_project.as_ref()),
@@ -1025,6 +1141,7 @@ impl Service {
         };
 
         let mut expected_target_fp: Option<String> = None;
+        let mut expected_target_project_id: Option<String> = None;
         if uri_host == "global" {
             let cid = crate::context_docs::infer_connector_id_from_uri(uri);
             if !global_read_filter.allows_candidate(&cid) {
@@ -1067,6 +1184,7 @@ impl Service {
                 );
             }
             expected_target_fp = Some(matched.peer_path_fingerprint.clone());
+            expected_target_project_id = Some(matched.peer_project_id.clone());
         }
 
         if self.peer_hub.has_bridge() {
@@ -1087,6 +1205,7 @@ impl Service {
                     origin_project_path: String::new(),
                     origin_path_fingerprint: String::new(),
                     expected_target_path_fingerprint: expected_target_fp,
+                    authorized_target_project_id: None,
                     allowed_global_connectors: Vec::new(),
                 }
             };
@@ -1094,6 +1213,7 @@ impl Service {
                 .peer_hub
                 .query(PeerQuery::ContextRead {
                     target_host_id: Some(target_host.clone()),
+                    target_project_id: expected_target_project_id,
                     uri: uri.to_owned(),
                     section: section.map(str::to_owned),
                     offset,
@@ -1111,11 +1231,11 @@ impl Service {
                         &self_host_id,
                         current_target_label.as_deref(),
                     );
-                    // Cache read-through snapshot for disconnect resilience!
-                    if let Some(sid) = session_id.filter(|s| !s.is_empty()) {
+                    // Cache slice-aware read-through snapshot for disconnect resilience!
+                    if let Some(sid) = session_id.filter(|s| !s.is_empty() && *s != "*") {
                         let _ = self
                             .context_store
-                            .stage_snapshots(sid, std::slice::from_ref(&detail));
+                            .stage_read_through_snapshot(sid, uri, section, offset, &detail);
                     }
                     return Ok(*detail);
                 }
@@ -1126,8 +1246,15 @@ impl Service {
             }
         }
 
-        // Offline disconnect fallback: check staged snapshots!
-        if let Some(mut cached) = self.context_store.get_staged_snapshot(session_id, uri)? {
+        // Offline disconnect fallback: check slice-accurate session-isolated staged snapshots!
+        if let Some(mut cached) = self.context_store.get_staged_snapshot(
+            session_id,
+            uri,
+            section,
+            offset,
+            &self_host_id,
+            current_target_label.as_deref(),
+        )? {
             redact_item_detail(
                 &redactor,
                 &mut cached,
@@ -1136,7 +1263,7 @@ impl Service {
             );
             return Ok(cached);
         }
-        bail!("host_offline: 目标上下文主机当前离线且本地无已缓存快照（{uri}）")
+        bail!("host_offline: 目标上下文主机当前离线且本地无该切片缓存快照（{uri}）")
     }
 
     pub(crate) async fn federated_context_resolve(
@@ -1151,34 +1278,29 @@ impl Service {
         let redactor = peer_sessions::host_redactor(&self.providers);
         let all_projects = self.all_visible_projects()?;
 
-        let resolved_project = if let Some(pid) = project_id.filter(|s| !s.is_empty()) {
-            all_projects.iter().find(|p| p.id == pid).cloned()
-        } else if let Some(sid) = session_id.filter(|s| !s.is_empty()) {
-            let pid = db(&self.database, |d| {
-                Ok(d.session(sid).ok().map(|s| s.project_id))
-            })?;
-            pid.and_then(|id| all_projects.iter().find(|p| p.id == id).cloned())
-        } else {
-            None
-        };
+        let policy = self.resolve_caller_context_policy(
+            &self_host_id,
+            &all_projects,
+            project_id,
+            session_id,
+        )?;
+        let resolved_project = policy.resolved_project;
+
+        if peer_caller.is_none() {
+            if policy.path_changed_reauth_required {
+                bail!(
+                    "authorization_invalidated_path_changed: 当前项目目录已变更，原有全局连接器授权已失效，请重新确认授权"
+                );
+            }
+            if policy.has_project_or_session_scope && resolved_project.is_none() {
+                bail!("authorization_denied: 当前会话无法解析所属项目，已默认拒绝访问全局连接器");
+            }
+        }
 
         let allowed_set: Option<BTreeSet<String>> = if let Some(caller) = peer_caller {
             Some(caller.allowed_global_connectors.iter().cloned().collect())
-        } else if let Some(proj) = &resolved_project {
-            let (conns, env_cfg, _) = list_connector_summaries(
-                &self.context_store,
-                ContextScopeKind::Project,
-                Some(proj),
-            )?;
-            let proj_cfg = inspect_project_config_fast(
-                &self.context_store,
-                &self_host_id,
-                proj,
-                &all_projects,
-            )?;
-            Some(effective_project_global_connectors(
-                &conns, &env_cfg, &proj_cfg,
-            ))
+        } else if policy.has_project_or_session_scope {
+            Some(policy.allowed_global_connectors)
         } else {
             None
         };
@@ -1218,7 +1340,11 @@ impl Service {
             Err(local_err) => {
                 // If running on a remote SSH host bridged to Desktop Hub, forward `ContextResolve`
                 // over the single SSH pipe so desktop-resident global connectors can unfurl it!
-                if peer_caller.is_none() && self_host_id != "local" && self.peer_hub.has_bridge() {
+                if peer_caller.is_none()
+                    && self_host_id != "local"
+                    && self.peer_hub.has_bridge()
+                    && policy.may_query_remote_hub_global
+                {
                     let caller = if let Some(proj) = &resolved_project {
                         build_peer_grant_caller(
                             &self.context_store,
@@ -1236,6 +1362,7 @@ impl Service {
                             origin_project_path: String::new(),
                             origin_path_fingerprint: String::new(),
                             expected_target_path_fingerprint: None,
+                            authorized_target_project_id: None,
                             allowed_global_connectors: allowed_set
                                 .unwrap_or_default()
                                 .into_iter()
@@ -1260,10 +1387,14 @@ impl Service {
                                 &self_host_id,
                                 current_target_label.as_deref(),
                             );
-                            if let Some(sid) = session_id.filter(|s| !s.is_empty()) {
-                                let _ = self
-                                    .context_store
-                                    .stage_snapshots(sid, std::slice::from_ref(&detail));
+                            if let Some(sid) = session_id.filter(|s| !s.is_empty() && *s != "*") {
+                                let _ = self.context_store.stage_read_through_snapshot(
+                                    sid,
+                                    &detail.item.uri,
+                                    None,
+                                    None,
+                                    &detail,
+                                );
                             }
                             return Ok(*detail);
                         }
@@ -1288,11 +1419,18 @@ impl Service {
     )> {
         let (self_host_id, self_host_name) = self.peer_hub.self_identity();
         let all_projects = self.all_visible_projects()?;
-        let project = if let Some(sid) = caller_session_id {
-            let pid = db(&self.database, |d| {
-                Ok(d.session(sid).ok().map(|s| s.project_id))
-            })?;
-            pid.and_then(|id| all_projects.iter().find(|p| p.id == id).cloned())
+        let has_session_caller = caller_session_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .is_some();
+        let policy = self.resolve_caller_context_policy(
+            &self_host_id,
+            &all_projects,
+            None,
+            caller_session_id,
+        )?;
+        let project = if has_session_caller {
+            policy.resolved_project
         } else {
             all_projects.first().cloned()
         };
@@ -1327,6 +1465,9 @@ impl Service {
                 .into_iter()
                 .filter(|c| allowed.contains(&c.id))
                 .collect()
+        } else if has_session_caller {
+            // Projectless / unresolvable Agent session: fail closed on global connectors!
+            Vec::new()
         } else {
             local_conns
                 .into_iter()
@@ -1381,6 +1522,7 @@ impl Service {
         scope: ContextScopeKind,
         project_id: Option<String>,
         note_id: Option<String>,
+        existing_uri: Option<String>,
         title: String,
         body: String,
     ) -> Result<Response> {
@@ -1400,6 +1542,7 @@ impl Service {
                 scope,
                 project: project.as_ref(),
                 note_id: note_id.as_deref(),
+                existing_uri: existing_uri.as_deref(),
                 title: &title,
                 body: &body,
             },
@@ -1463,6 +1606,15 @@ impl Service {
         let (self_host_id, self_host_name) = self.peer_hub.self_identity();
         let redactor = peer_sessions::host_redactor(&self.providers);
 
+        if let Some(cid) = uri
+            .as_deref()
+            .and_then(|s| s.strip_prefix("connector:"))
+            .filter(|s| !s.is_empty())
+        {
+            let _ = sync_global_plugins(&self.context_store, &redactor, &self_host_id, Some(cid))
+                .await?;
+            return Ok(Response::Ok);
+        }
         if let Some(target_uri) = uri.as_deref().filter(|s| s.starts_with("ctx://global/")) {
             let detail = resolve_external_url(
                 &self.context_store,
@@ -1477,9 +1629,12 @@ impl Service {
                 detail: Box::new(detail),
             });
         }
-        if scope != ContextScopeKind::Global
-            && let Some(pid) = project_id.as_deref().filter(|s| !s.is_empty())
-        {
+        if scope == ContextScopeKind::Global {
+            let _ =
+                sync_global_plugins(&self.context_store, &redactor, &self_host_id, None).await?;
+            return Ok(Response::Ok);
+        }
+        if let Some(pid) = project_id.as_deref().filter(|s| !s.is_empty()) {
             let proj = self.find_project(pid)?;
             let all_projects = self.all_visible_projects()?;
             let mut cfg = reconcile_project_docs(
@@ -1773,14 +1928,107 @@ impl Service {
     pub(crate) fn handle_stage_context_snapshots(
         &self,
         session_id: String,
-        mut items: Vec<ContextItemDetail>,
+        items: Vec<ContextItemDetail>,
     ) -> Result<Response> {
-        let (self_host_id, _) = self.peer_hub.self_identity();
-        let redactor = peer_sessions::host_redactor(&self.providers);
-        for item in &mut items {
-            redact_item_detail(&redactor, item, &self_host_id, None);
+        let sid = session_id.trim();
+        if sid.is_empty() || sid == "*" {
+            bail!("invalid_session: 离线快照必须绑定具体的任务会话 ID");
         }
-        self.context_store.stage_snapshots(&session_id, &items)?;
+        let (self_host_id, _) = self.peer_hub.self_identity();
+        let all_projects = self.all_visible_projects()?;
+        let session = db(&self.database, |d| d.session(sid))
+            .map_err(|_| anyhow::anyhow!("session_not_found: 未找到目标会话 `{sid}`"))?;
+        let policy = self.resolve_caller_context_policy(
+            &self_host_id,
+            &all_projects,
+            Some(&session.project_id),
+            Some(sid),
+        )?;
+        if policy.path_changed_reauth_required {
+            bail!(
+                "authorization_invalidated_path_changed: 当前项目目录已变更，请重新确认上下文授权后再发送跨主机引用"
+            );
+        }
+        let Some(project) = &policy.resolved_project else {
+            bail!("authorization_denied: 无项目归属的会话不允许接收跨主机上下文快照");
+        };
+        let links = self.context_store.list_peer_links(
+            &project.id,
+            &project.path,
+            &self_host_id,
+            |tpid| {
+                all_projects
+                    .iter()
+                    .find(|p| p.id == tpid)
+                    .map(|p| p.path.clone())
+            },
+        )?;
+
+        let redactor = peer_sessions::host_redactor(&self.providers);
+        let current_target_label = format!("{self_host_id}:{}", project.path);
+        let mut authorized_items = Vec::with_capacity(items.len());
+
+        for mut item in items {
+            let trimmed_uri = item.item.uri.trim();
+            if trimmed_uri.starts_with("ctx://global/") {
+                let cid = crate::context_docs::infer_connector_id_from_uri(trimmed_uri);
+                if !policy.global_read_filter.allows_candidate(&cid) {
+                    bail!(
+                        "authorization_denied: 目标项目 `{}` 未启用全局连接器 `{cid}`，已拒绝写入快照 `{trimmed_uri}`",
+                        project.name
+                    );
+                }
+            } else {
+                let without = trimmed_uri
+                    .strip_prefix("ctx://")
+                    .context("上下文快照 URI 必须以 `ctx://` 开头")?;
+                let mut segs = without.split('/');
+                let uri_host = segs.next().unwrap_or("");
+                let proj_sel = segs.next().unwrap_or("");
+                let same_project = (uri_host == self_host_id || uri_host == "self")
+                    && project_matches_uri_selector(project, proj_sel);
+                if !same_project {
+                    let matched = links
+                        .iter()
+                        .find(|l| {
+                            (l.peer_host_id == uri_host
+                                || (uri_host == "self" && l.peer_host_id == self_host_id))
+                                && {
+                                    let fake_proj = Project {
+                                        id: l.peer_project_id.clone(),
+                                        name: l.peer_project_name.clone(),
+                                        path: l.peer_project_path.clone(),
+                                    };
+                                    project_matches_uri_selector(&fake_proj, proj_sel)
+                                }
+                        })
+                        .with_context(|| {
+                            format!(
+                                "authorization_denied: 目标项目 `{}` 未关联 `{uri_host}/{proj_sel}`，已拒绝写入跨主机快照",
+                                project.name
+                            )
+                        })?;
+                    if !matched.valid {
+                        bail!(
+                            "{}",
+                            matched
+                                .invalidation_reason
+                                .as_deref()
+                                .unwrap_or("authorization_invalidated_path_changed")
+                        );
+                    }
+                }
+            }
+            redact_item_detail(
+                &redactor,
+                &mut item,
+                &self_host_id,
+                Some(&current_target_label),
+            );
+            authorized_items.push(item);
+        }
+
+        self.context_store.stage_snapshots(sid, &authorized_items)?;
         Ok(Response::Ok)
     }
 

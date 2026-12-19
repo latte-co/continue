@@ -908,6 +908,7 @@ export type ProjectContextConfig = {
   inherit_env_defaults: boolean;
   enabled_global_connectors: Array<string>;
   disabled_global_connectors: Array<string>;
+  path_changed_reauth_required: boolean;
   peers: Array<ContextPeerLink>;
 };
 export type ProjectContextConfigInput = {
@@ -960,6 +961,7 @@ export type ContextPeerGrantCaller = {
   origin_project_path: string;
   origin_path_fingerprint: string;
   expected_target_path_fingerprint?: string;
+  authorized_target_project_id?: string;
   allowed_global_connectors: Array<string>;
 };
 export type Request =
@@ -1500,6 +1502,7 @@ export type Request =
       session_id?: string;
       section?: string;
       offset?: number;
+      full_body?: boolean;
       peer_caller?: ContextPeerGrantCaller;
     }
   | {
@@ -1515,6 +1518,7 @@ export type Request =
       scope: ContextScopeKind;
       project_id?: string;
       note_id?: string;
+      existing_uri?: string;
       title: string;
       body: string;
     }

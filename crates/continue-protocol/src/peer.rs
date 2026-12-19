@@ -132,6 +132,8 @@ pub enum Query {
     ContextRead {
         #[serde(default)]
         target_host_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        target_project_id: Option<String>,
         uri: String,
         #[serde(default)]
         section: Option<String>,

@@ -48,12 +48,15 @@ export function sanitizeSplitFlowAuthUrl(raw?: string | null): string | null {
   }
 }
 
+const MAX_NOTE_BODY_BYTES = 256 * 1024;
+
 export function ContextNoteDialog({
   open,
   scope,
   projectName,
   editing,
   busy,
+  error,
   onClose,
   onSave,
 }: {
@@ -62,6 +65,7 @@ export function ContextNoteDialog({
   projectName?: string;
   editing?: ContextItemDetail | null;
   busy: boolean;
+  error?: string;
   onClose: () => void;
   onSave: (input: { noteId?: string; title: string; body: string }) => void;
 }) {
@@ -82,6 +86,8 @@ export function ContextNoteDialog({
   const noteId = editing
     ? editing.item.uri.split("/note/")[1]?.split("#")[0]
     : undefined;
+  const bodyBytes = new TextEncoder().encode(body).length;
+  const bodyTooLarge = bodyBytes > MAX_NOTE_BODY_BYTES;
 
   return (
     <Dialog
@@ -93,7 +99,9 @@ export function ContextNoteDialog({
       size="lg"
       title={
         editing
-          ? "编辑自定义笔记"
+          ? scope === "global"
+            ? "编辑全局笔记"
+            : `编辑项目笔记${projectName ? ` · ${projectName}` : ""}`
           : scope === "global"
             ? "新建全局笔记"
             : `新建项目笔记${projectName ? ` · ${projectName}` : ""}`
@@ -101,7 +109,7 @@ export function ContextNoteDialog({
       description={
         scope === "global"
           ? "保存至本机 global_context.db，跨环境共享个人工程规范与通用约束。"
-          : "保存至当前执行主机 context.db，仅对当前项目可见。"
+          : `保存至目标主机 context.db${projectName ? `（${projectName}）` : ""}，仅对该项目可见。`
       }
       footer={
         <div className="context-dialog-footer">
@@ -111,7 +119,7 @@ export function ContextNoteDialog({
           <Button
             variant="primary"
             size="md"
-            disabled={busy || !title.trim()}
+            disabled={busy || !title.trim() || bodyTooLarge}
             onClick={() =>
               onSave({
                 noteId,
@@ -126,6 +134,13 @@ export function ContextNoteDialog({
       }
     >
       <div className="context-dialog-stack">
+        {(bodyTooLarge || error) && (
+          <NoticeBanner tone="danger">
+            {bodyTooLarge
+              ? `笔记正文超过 256 KiB 上限（当前 ${(bodyBytes / 1024).toFixed(1)} KiB），请精简或拆分为多条笔记后再保存。`
+              : error}
+          </NoticeBanner>
+        )}
         <Field label="标题" htmlFor="ctx-note-title">
           <TextInput
             id="ctx-note-title"
@@ -138,7 +153,7 @@ export function ContextNoteDialog({
         <Field
           label="Markdown 内容"
           htmlFor="ctx-note-body"
-          hint="所有写入内容均在入库前自动执行凭据脱敏并建立 FTS5 索引。"
+          hint={`所有写入内容均在入库前自动执行凭据脱敏并建立 FTS5 索引（当前 ${(bodyBytes / 1024).toFixed(1)} / 256.0 KiB）。`}
         >
           <TextArea
             id="ctx-note-body"

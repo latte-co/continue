@@ -8,7 +8,7 @@ use continue_protocol::{
     ContextPeerLink, ContextScopeKind, ContextSectionSummary, ContextTrustTier,
     EnvironmentContextConfig, TaskContextMount, TaskContextPatch, TaskContextState,
 };
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, params, params_from_iter, types::Value as SqlValue};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
@@ -334,6 +334,8 @@ pub struct UpsertContextRecord {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct StoredProjectSettings {
     pub filter_digest: String,
+    #[serde(default)]
+    pub path_fingerprint: String,
     pub has_host_override: bool,
     pub watched_dirs: Vec<String>,
     pub include_globs: Vec<String>,
@@ -574,40 +576,65 @@ impl ContextStore {
             self.lock_host()?
         };
         let cap = limit.min(200);
+        if allowed_scopes.is_some_and(|s| s.is_empty())
+            || allowed_connectors.is_some_and(|c| c.is_empty())
+        {
+            return Ok(Vec::new());
+        }
         let fts_expr = raw_query
             .map(str::trim)
             .filter(|q| !q.is_empty())
             .and_then(fts_build_match_query);
 
-        let mut results = Vec::new();
-        let accept = |item: &ContextItemSummary| -> bool {
-            if let Some(scopes) = allowed_scopes
-                && !scopes
-                    .iter()
-                    .any(|(sk, sid)| *sk == item.scope_kind && sid == &item.scope_id)
-            {
-                return false;
+        let build_filter_clause = |alias: &str, sql_params: &mut Vec<SqlValue>| -> String {
+            let mut clauses = Vec::new();
+            if let Some(scopes) = allowed_scopes {
+                let mut scope_ors = Vec::with_capacity(scopes.len());
+                for (sk, sid) in scopes {
+                    sql_params.push(SqlValue::Text(sk.as_str().to_owned()));
+                    let p_sk = sql_params.len();
+                    sql_params.push(SqlValue::Text(sid.clone()));
+                    let p_sid = sql_params.len();
+                    scope_ors.push(format!(
+                        "({alias}.scope_kind = ?{p_sk} AND {alias}.scope_id = ?{p_sid})"
+                    ));
+                }
+                clauses.push(format!("({})", scope_ors.join(" OR ")));
             }
-            if let Some(allowed) = allowed_connectors
-                && !allowed.contains(&item.connector_id)
-            {
-                return false;
+            if let Some(allowed) = allowed_connectors {
+                let mut placeholders = Vec::with_capacity(allowed.len());
+                for cid in allowed {
+                    sql_params.push(SqlValue::Text(cid.clone()));
+                    placeholders.push(format!("?{}", sql_params.len()));
+                }
+                clauses.push(format!(
+                    "{alias}.connector_id IN ({})",
+                    placeholders.join(", ")
+                ));
             }
-            if let Some(cf) = connector_filter.filter(|s| !s.is_empty())
-                && item.connector_id != cf
-            {
-                return false;
+            if let Some(cf) = connector_filter.filter(|s| !s.is_empty()) {
+                sql_params.push(SqlValue::Text(cf.to_owned()));
+                clauses.push(format!("{alias}.connector_id = ?{}", sql_params.len()));
             }
-            if let Some(kf) = kind_filter.filter(|s| !s.is_empty())
-                && item.kind != kf
-            {
-                return false;
+            if let Some(kf) = kind_filter.filter(|s| !s.is_empty()) {
+                sql_params.push(SqlValue::Text(kf.to_owned()));
+                clauses.push(format!("{alias}.kind = ?{}", sql_params.len()));
             }
-            true
+            clauses.join(" AND ")
         };
 
+        let mut results = Vec::new();
         if let Some(match_expr) = fts_expr {
-            let mut stmt = conn.prepare(
+            let mut sql_params = vec![SqlValue::Text(match_expr)];
+            let extra_where = build_filter_clause("ci", &mut sql_params);
+            let where_suffix = if extra_where.is_empty() {
+                String::new()
+            } else {
+                format!(" AND {extra_where}")
+            };
+            sql_params.push(SqlValue::Integer(i64::try_from(cap).unwrap_or(200)));
+            let limit_idx = sql_params.len();
+            let sql = format!(
                 "SELECT
                     ci.uri, ci.scope_kind, ci.scope_id, ci.connector_id, ci.connector_name,
                     ci.kind, ci.title, ci.breadcrumb, ci.summary, ci.rel_path,
@@ -617,7 +644,7 @@ impl ContextStore {
                     ci.origin_project_name, ci.origin_project_path, ci.editable, ci.deletable
                  FROM context_fts
                  JOIN context_items ci ON ci.uri = context_fts.uri
-                 WHERE context_fts MATCH ?1
+                 WHERE context_fts MATCH ?1{where_suffix}
                  ORDER BY (
                     CASE
                         WHEN ci.kind = 'project_doc' THEN -3.5
@@ -627,76 +654,78 @@ impl ContextStore {
                     END + bm25(context_fts, 0.0, 8.0, 5.0, 2.5, 1.0)
                  ) ASC,
                  ci.source_updated_at DESC
-                 LIMIT 400",
-            )?;
-            let rows = stmt.query_map(params![match_expr], row_to_item_summary)?;
-            for row in rows {
-                let item = row?;
-                if accept(&item) {
-                    results.push(item);
-                    if results.len() >= cap {
-                        break;
-                    }
-                }
+                 LIMIT ?{limit_idx}"
+            );
+            let mut stmt = conn.prepare(&sql)?;
+            for row in stmt.query_map(params_from_iter(sql_params), row_to_item_summary)? {
+                results.push(row?);
             }
             // Fallback substring check on URI if user pasted a literal `ctx://` URI in search box.
             if results.is_empty()
                 && let Some(q) = raw_query.map(str::trim).filter(|q| q.starts_with("ctx://"))
             {
-                let like = format!("%{q}%");
-                let mut uri_stmt = conn.prepare(
+                let mut uri_params = vec![SqlValue::Text(format!("%{q}%"))];
+                let extra_where = build_filter_clause("ci", &mut uri_params);
+                let where_suffix = if extra_where.is_empty() {
+                    String::new()
+                } else {
+                    format!(" AND {extra_where}")
+                };
+                uri_params.push(SqlValue::Integer(i64::try_from(cap).unwrap_or(100)));
+                let limit_idx = uri_params.len();
+                let uri_sql = format!(
                     "SELECT
-                        uri, scope_kind, scope_id, connector_id, connector_name,
-                        kind, title, breadcrumb, summary, rel_path,
-                        line_start, line_end, trust_tier, staleness_anchor,
-                        token_estimate, source_updated_at, ingested_at,
-                        origin_host_id, origin_host_name, origin_project_id,
-                        origin_project_name, origin_project_path, editable, deletable
-                     FROM context_items
-                     WHERE uri LIKE ?1
-                     ORDER BY source_updated_at DESC
-                     LIMIT 100",
-                )?;
-                for row in uri_stmt.query_map(params![like], row_to_item_summary)? {
-                    let item = row?;
-                    if accept(&item) {
-                        results.push(item);
-                        if results.len() >= cap {
-                            break;
-                        }
-                    }
+                        ci.uri, ci.scope_kind, ci.scope_id, ci.connector_id, ci.connector_name,
+                        ci.kind, ci.title, ci.breadcrumb, ci.summary, ci.rel_path,
+                        ci.line_start, ci.line_end, ci.trust_tier, ci.staleness_anchor,
+                        ci.token_estimate, ci.source_updated_at, ci.ingested_at,
+                        ci.origin_host_id, ci.origin_host_name, ci.origin_project_id,
+                        ci.origin_project_name, ci.origin_project_path, ci.editable, ci.deletable
+                     FROM context_items ci
+                     WHERE ci.uri LIKE ?1{where_suffix}
+                     ORDER BY ci.source_updated_at DESC
+                     LIMIT ?{limit_idx}"
+                );
+                let mut uri_stmt = conn.prepare(&uri_sql)?;
+                for row in uri_stmt.query_map(params_from_iter(uri_params), row_to_item_summary)? {
+                    results.push(row?);
                 }
             }
         } else {
-            let mut stmt = conn.prepare(
+            let mut sql_params = Vec::new();
+            let extra_where = build_filter_clause("ci", &mut sql_params);
+            let where_clause = if extra_where.is_empty() {
+                String::new()
+            } else {
+                format!("WHERE {extra_where}")
+            };
+            sql_params.push(SqlValue::Integer(i64::try_from(cap).unwrap_or(200)));
+            let limit_idx = sql_params.len();
+            let sql = format!(
                 "SELECT
-                    uri, scope_kind, scope_id, connector_id, connector_name,
-                    kind, title, breadcrumb, summary, rel_path,
-                    line_start, line_end, trust_tier, staleness_anchor,
-                    token_estimate, source_updated_at, ingested_at,
-                    origin_host_id, origin_host_name, origin_project_id,
-                    origin_project_name, origin_project_path, editable, deletable
-                 FROM context_items
+                    ci.uri, ci.scope_kind, ci.scope_id, ci.connector_id, ci.connector_name,
+                    ci.kind, ci.title, ci.breadcrumb, ci.summary, ci.rel_path,
+                    ci.line_start, ci.line_end, ci.trust_tier, ci.staleness_anchor,
+                    ci.token_estimate, ci.source_updated_at, ci.ingested_at,
+                    ci.origin_host_id, ci.origin_host_name, ci.origin_project_id,
+                    ci.origin_project_name, ci.origin_project_path, ci.editable, ci.deletable
+                 FROM context_items ci
+                 {where_clause}
                  ORDER BY
                     CASE
-                        WHEN kind = 'note' THEN 0
-                        WHEN kind = 'project_doc' THEN 1
-                        WHEN kind = 'external_slice' THEN 2
-                        WHEN kind = 'task_summary' THEN 3
+                        WHEN ci.kind = 'note' THEN 0
+                        WHEN ci.kind = 'project_doc' THEN 1
+                        WHEN ci.kind = 'external_slice' THEN 2
+                        WHEN ci.kind = 'task_summary' THEN 3
                         ELSE 4
                     END ASC,
-                    source_updated_at DESC,
-                    uri ASC
-                 LIMIT 500",
-            )?;
-            for row in stmt.query_map([], row_to_item_summary)? {
-                let item = row?;
-                if accept(&item) {
-                    results.push(item);
-                    if results.len() >= cap {
-                        break;
-                    }
-                }
+                    ci.source_updated_at DESC,
+                    ci.uri ASC
+                 LIMIT ?{limit_idx}"
+            );
+            let mut stmt = conn.prepare(&sql)?;
+            for row in stmt.query_map(params_from_iter(sql_params), row_to_item_summary)? {
+                results.push(row?);
             }
         }
         Ok(results)
@@ -708,6 +737,25 @@ impl ContextStore {
         base_uri: &str,
         section: Option<&str>,
         offset: Option<u32>,
+        current_host_id: &str,
+        current_target_label: Option<&str>,
+    ) -> Result<Option<ContextItemDetail>> {
+        self.read_item_detail_ext(
+            base_uri,
+            section,
+            offset,
+            false,
+            current_host_id,
+            current_target_label,
+        )
+    }
+
+    pub fn read_item_detail_ext(
+        &self,
+        base_uri: &str,
+        section: Option<&str>,
+        offset: Option<u32>,
+        full_body: bool,
         current_host_id: &str,
         current_target_label: Option<&str>,
     ) -> Result<Option<ContextItemDetail>> {
@@ -739,7 +787,7 @@ impl ContextStore {
                 },
             )
             .optional()?;
-        let Some((item, full_body, sections_raw, related_raw)) = row else {
+        let Some((item, stored_body, sections_raw, related_raw)) = row else {
             return Ok(None);
         };
         let sections: Vec<ContextSectionSummary> =
@@ -748,21 +796,22 @@ impl ContextStore {
 
         let selected_body = if let Some(sec_sel) = section.map(str::trim).filter(|s| !s.is_empty())
         {
-            slice_body_by_section(&full_body, &sections, sec_sel)
-                .unwrap_or_else(|| full_body.clone())
+            slice_body_by_section(&stored_body, &sections, sec_sel)
+                .unwrap_or_else(|| stored_body.clone())
         } else {
-            full_body
+            stored_body
         };
 
         let byte_start = clamp_char_boundary(&selected_body, offset.unwrap_or(0) as usize);
         let remaining = &selected_body[byte_start..];
-        let (body_slice, truncated, next_offset) = if remaining.len() > MAX_READ_SLICE_BYTES {
-            let cut = clamp_char_boundary(remaining, MAX_READ_SLICE_BYTES);
-            let next = u32::try_from(byte_start + cut).ok();
-            (remaining[..cut].to_owned(), true, next)
-        } else {
-            (remaining.to_owned(), false, None)
-        };
+        let (body_slice, truncated, next_offset) =
+            if !full_body && remaining.len() > MAX_READ_SLICE_BYTES {
+                let cut = clamp_char_boundary(remaining, MAX_READ_SLICE_BYTES);
+                let next = u32::try_from(byte_start + cut).ok();
+                (remaining[..cut].to_owned(), true, next)
+            } else {
+                (remaining.to_owned(), false, None)
+            };
 
         let display_uri = match section.map(str::trim).filter(|s| !s.is_empty()) {
             Some(sec) => format!("{base_uri}#{sec}"),
@@ -826,10 +875,28 @@ impl ContextStore {
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
     }
 
+    /// Read the stored `symbols_and_paths` metadata (e.g. original source URL on resolved plugin items).
+    pub fn read_item_symbols_and_paths(&self, base_uri: &str) -> Result<Option<String>> {
+        let is_global = base_uri.starts_with("ctx://global/");
+        let conn = if is_global {
+            self.lock_global()?
+        } else {
+            self.lock_host()?
+        };
+        conn.query_row(
+            "SELECT symbols_and_paths FROM context_items WHERE uri = ?1",
+            params![base_uri],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(Into::into)
+    }
+
     /// Atomically apply watched-document upserts, retroactive evictions, and updated `filter_digest`.
     pub fn apply_doc_reconciliation(
         &self,
         project_id: &str,
+        path_fingerprint: &str,
         repo_key: Option<&str>,
         filter_digest: &str,
         evict_rel_paths: &[(String, String)],
@@ -845,6 +912,18 @@ impl ContextStore {
             delete_item_in_tx(&tx, uri)?;
         }
         for (manifest, record) in upserts {
+            let prev_uri: Option<String> = tx
+                .query_row(
+                    "SELECT uri FROM project_doc_manifests WHERE project_id = ?1 AND rel_path = ?2",
+                    params![project_id, manifest.rel_path],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if let Some(old_uri) = prev_uri
+                && old_uri != manifest.uri
+            {
+                delete_item_in_tx(&tx, &old_uri)?;
+            }
             upsert_item_in_tx(&tx, record)?;
             tx.execute(
                 "INSERT INTO project_doc_manifests(project_id, rel_path, mtime_ns, byte_len, content_hash, uri)
@@ -864,18 +943,82 @@ impl ContextStore {
                 ],
             )?;
         }
+        // Sweep any orphaned `project_doc` rows (e.g. left after project rename) no longer referenced by manifests.
+        let orphan_uris: Vec<String> = {
+            let mut orphan_stmt = tx.prepare(
+                "SELECT uri FROM context_items
+                 WHERE scope_kind = 'project' AND scope_id = ?1 AND connector_id = ?2
+                   AND uri NOT IN (SELECT uri FROM project_doc_manifests WHERE project_id = ?1)",
+            )?;
+            let collected = orphan_stmt
+                .query_map(params![project_id, BUILTIN_DOCS_ID], |r| r.get(0))?
+                .collect::<rusqlite::Result<Vec<_>>>();
+            collected?
+        };
+        for orphan_uri in orphan_uris {
+            delete_item_in_tx(&tx, &orphan_uri)?;
+        }
         let now = now_epoch_secs();
         tx.execute(
             "INSERT INTO project_context_settings(
-                project_id, filter_digest, has_host_override, watched_dirs_json,
+                project_id, filter_digest, path_fingerprint, has_host_override, watched_dirs_json,
                 include_globs_json, exclude_globs_json, respect_gitignore,
                 inherit_env_defaults, enabled_global_json, disabled_global_json, repo_key, updated_at
-             ) VALUES (?1, ?2, 0, '[]', '[]', '[]', 1, 1, '[]', '[]', ?3, ?4)
+             ) VALUES (?1, ?2, ?3, 0, '[]', '[]', '[]', 1, 1, '[]', '[]', ?4, ?5)
              ON CONFLICT(project_id) DO UPDATE SET
                 filter_digest = excluded.filter_digest,
+                path_fingerprint = CASE
+                    WHEN project_context_settings.path_fingerprint = '' THEN excluded.path_fingerprint
+                    ELSE project_context_settings.path_fingerprint
+                END,
                 repo_key = excluded.repo_key,
                 updated_at = excluded.updated_at",
-            params![project_id, filter_digest, repo_key, now],
+            params![project_id, filter_digest, path_fingerprint, repo_key, now],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Quarantine a project's global-connector grants and evict old watched docs when `UpdateProject`
+    /// changes its directory path (`projects.path`), requiring explicit re-confirmation for the new directory.
+    pub fn quarantine_project_on_path_change(
+        &self,
+        project_id: &str,
+        old_path_fingerprint: &str,
+    ) -> Result<()> {
+        let mut conn = self.lock_host()?;
+        let tx = conn.transaction()?;
+        tx.execute(
+            "DELETE FROM project_doc_manifests WHERE project_id = ?1",
+            params![project_id],
+        )?;
+        let doc_uris: Vec<String> = {
+            let mut stmt = tx.prepare(
+                "SELECT uri FROM context_items
+                 WHERE scope_kind = 'project' AND scope_id = ?1 AND connector_id = ?2",
+            )?;
+            let collected = stmt
+                .query_map(params![project_id, BUILTIN_DOCS_ID], |r| r.get(0))?
+                .collect::<rusqlite::Result<Vec<_>>>();
+            collected?
+        };
+        for uri in doc_uris {
+            delete_item_in_tx(&tx, &uri)?;
+        }
+        tx.execute(
+            "INSERT INTO project_context_settings(
+                project_id, filter_digest, path_fingerprint, has_host_override, watched_dirs_json,
+                include_globs_json, exclude_globs_json, respect_gitignore,
+                inherit_env_defaults, enabled_global_json, disabled_global_json, repo_key, updated_at
+             ) VALUES (?1, '', ?2, 0, '[]', '[]', '[]', 1, 1, '[]', '[]', NULL, ?3)
+             ON CONFLICT(project_id) DO UPDATE SET
+                filter_digest = '',
+                path_fingerprint = CASE
+                    WHEN project_context_settings.path_fingerprint = '' THEN excluded.path_fingerprint
+                    ELSE project_context_settings.path_fingerprint
+                END,
+                updated_at = excluded.updated_at",
+            params![project_id, old_path_fingerprint, now_epoch_secs()],
         )?;
         tx.commit()?;
         Ok(())
@@ -886,8 +1029,8 @@ impl ContextStore {
         let row = conn
             .query_row(
                 "SELECT
-                    filter_digest, has_host_override, watched_dirs_json, include_globs_json,
-                    exclude_globs_json, respect_gitignore, inherit_env_defaults,
+                    filter_digest, path_fingerprint, has_host_override, watched_dirs_json,
+                    include_globs_json, exclude_globs_json, respect_gitignore, inherit_env_defaults,
                     enabled_global_json, disabled_global_json, repo_key
                  FROM project_context_settings
                  WHERE project_id = ?1",
@@ -895,20 +1038,21 @@ impl ContextStore {
                 |r| {
                     Ok(StoredProjectSettings {
                         filter_digest: r.get(0)?,
-                        has_host_override: r.get::<_, i64>(1)? != 0,
-                        watched_dirs: serde_json::from_str(&r.get::<_, String>(2)?)
+                        path_fingerprint: r.get(1)?,
+                        has_host_override: r.get::<_, i64>(2)? != 0,
+                        watched_dirs: serde_json::from_str(&r.get::<_, String>(3)?)
                             .unwrap_or_default(),
-                        include_globs: serde_json::from_str(&r.get::<_, String>(3)?)
+                        include_globs: serde_json::from_str(&r.get::<_, String>(4)?)
                             .unwrap_or_default(),
-                        exclude_globs: serde_json::from_str(&r.get::<_, String>(4)?)
+                        exclude_globs: serde_json::from_str(&r.get::<_, String>(5)?)
                             .unwrap_or_default(),
-                        respect_gitignore: r.get::<_, i64>(5)? != 0,
-                        inherit_env_defaults: r.get::<_, i64>(6)? != 0,
-                        enabled_global_connectors: serde_json::from_str(&r.get::<_, String>(7)?)
+                        respect_gitignore: r.get::<_, i64>(6)? != 0,
+                        inherit_env_defaults: r.get::<_, i64>(7)? != 0,
+                        enabled_global_connectors: serde_json::from_str(&r.get::<_, String>(8)?)
                             .unwrap_or_default(),
-                        disabled_global_connectors: serde_json::from_str(&r.get::<_, String>(8)?)
+                        disabled_global_connectors: serde_json::from_str(&r.get::<_, String>(9)?)
                             .unwrap_or_default(),
-                        repo_key: r.get(9)?,
+                        repo_key: r.get(10)?,
                     })
                 },
             )
@@ -928,12 +1072,13 @@ impl ContextStore {
         let conn = self.lock_host()?;
         conn.execute(
             "INSERT INTO project_context_settings(
-                project_id, filter_digest, has_host_override, watched_dirs_json,
+                project_id, filter_digest, path_fingerprint, has_host_override, watched_dirs_json,
                 include_globs_json, exclude_globs_json, respect_gitignore,
                 inherit_env_defaults, enabled_global_json, disabled_global_json, repo_key, updated_at
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
              ON CONFLICT(project_id) DO UPDATE SET
                 filter_digest = excluded.filter_digest,
+                path_fingerprint = excluded.path_fingerprint,
                 has_host_override = excluded.has_host_override,
                 watched_dirs_json = excluded.watched_dirs_json,
                 include_globs_json = excluded.include_globs_json,
@@ -947,6 +1092,7 @@ impl ContextStore {
             params![
                 project_id,
                 settings.filter_digest,
+                settings.path_fingerprint,
                 i64::from(settings.has_host_override),
                 serde_json::to_string(&settings.watched_dirs)?,
                 serde_json::to_string(&settings.include_globs)?,
@@ -1343,13 +1489,28 @@ impl ContextStore {
     }
 
     /// Stage redacted snapshots of cross-host or global `ctx://` mounts on the execution host
-    /// so active remote turns continue operating during laptop sleep or SSH disconnect.
+    /// bound strictly to a concrete `session_id` (never `"*"`).
     pub fn stage_snapshots(&self, session_id: &str, items: &[ContextItemDetail]) -> Result<()> {
+        let sid = session_id.trim();
+        if sid.is_empty() || sid == "*" {
+            bail!("暂存离线上下文快照必须绑定具体会话 ID");
+        }
         let mut conn = self.lock_host()?;
         let tx = conn.transaction()?;
         let now = now_epoch_secs();
         for detail in items.iter().take(32) {
-            let json = serde_json::to_string(detail)?;
+            let (base_uri, uri_sec) = split_snapshot_uri(&detail.item.uri);
+            let is_full_body = uri_sec.is_none() && !detail.truncated;
+            let key_uri = if is_full_body {
+                base_uri.to_owned()
+            } else {
+                snapshot_slice_key(base_uri, uri_sec, Some(0))
+            };
+            let wrapper = StoredStagedSnapshot {
+                detail: detail.clone(),
+                is_full_body,
+            };
+            let json = serde_json::to_string(&wrapper)?;
             if json.len() <= MAX_STORED_BODY_BYTES * 2 {
                 tx.execute(
                     "INSERT INTO staged_context_snapshots(session_id, uri, detail_json, staged_at)
@@ -1357,7 +1518,7 @@ impl ContextStore {
                      ON CONFLICT(session_id, uri) DO UPDATE SET
                         detail_json = excluded.detail_json,
                         staged_at = excluded.staged_at",
-                    params![session_id, detail.item.uri, json, now],
+                    params![sid, key_uri, json, now],
                 )?;
             }
         }
@@ -1365,58 +1526,155 @@ impl ContextStore {
         Ok(())
     }
 
+    /// Cache an online read-through slice under its exact `(session_id, uri, section, offset)` key
+    /// (or as a full-body snapshot only when `!detail.truncated && section.is_none() && offset == 0`).
+    pub fn stage_read_through_snapshot(
+        &self,
+        session_id: &str,
+        raw_uri: &str,
+        explicit_section: Option<&str>,
+        offset: Option<u32>,
+        detail: &ContextItemDetail,
+    ) -> Result<()> {
+        let sid = session_id.trim();
+        if sid.is_empty() || sid == "*" {
+            return Ok(());
+        }
+        let (base_uri, uri_sec) = split_snapshot_uri(raw_uri);
+        let eff_sec = explicit_section
+            .or(uri_sec)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let off = offset.unwrap_or(0);
+        let is_full_body = eff_sec.is_none() && off == 0 && !detail.truncated;
+        let key_uri = if is_full_body {
+            base_uri.to_owned()
+        } else {
+            snapshot_slice_key(base_uri, eff_sec, Some(off))
+        };
+        let wrapper = StoredStagedSnapshot {
+            detail: detail.clone(),
+            is_full_body,
+        };
+        let json = serde_json::to_string(&wrapper)?;
+        if json.len() <= MAX_STORED_BODY_BYTES * 2 {
+            let conn = self.lock_host()?;
+            conn.execute(
+                "INSERT INTO staged_context_snapshots(session_id, uri, detail_json, staged_at)
+                 VALUES (?1, ?2, ?3, ?4)
+                 ON CONFLICT(session_id, uri) DO UPDATE SET
+                    detail_json = excluded.detail_json,
+                    staged_at = excluded.staged_at",
+                params![sid, key_uri, json, now_epoch_secs()],
+            )?;
+        }
+        Ok(())
+    }
+
     pub fn get_staged_snapshot(
         &self,
         session_id: Option<&str>,
-        uri: &str,
+        raw_uri: &str,
+        explicit_section: Option<&str>,
+        offset: Option<u32>,
+        current_host_id: &str,
+        current_target_label: Option<&str>,
     ) -> Result<Option<ContextItemDetail>> {
+        let Some(sid) = session_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && *s != "*")
+        else {
+            return Ok(None);
+        };
+        let (base_uri, uri_sec) = split_snapshot_uri(raw_uri);
+        let eff_sec = explicit_section
+            .or(uri_sec)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let off = offset.unwrap_or(0);
         let conn = self.lock_host()?;
-        let raw: Option<String> = if let Some(sid) = session_id {
-            let direct = conn
-                .query_row(
-                    "SELECT detail_json FROM staged_context_snapshots WHERE session_id = ?1 AND uri = ?2",
-                    params![sid, uri],
-                    |r| r.get::<_, String>(0),
-                )
-                .optional()?;
-            if direct.is_some() {
-                direct
-            } else {
-                let mounted_on_session = conn
-                    .query_row(
-                        "SELECT mounts_json FROM task_context_state WHERE session_id = ?1",
-                        params![sid],
-                        |r| r.get::<_, String>(0),
-                    )
-                    .optional()?
-                    .and_then(|j| {
-                        serde_json::from_str::<Vec<continue_protocol::TaskContextMount>>(&j).ok()
-                    })
-                    .is_some_and(|mounts| mounts.iter().any(|m| m.uri == uri));
-                if mounted_on_session {
-                    conn.query_row(
-                        "SELECT detail_json FROM staged_context_snapshots WHERE session_id = '*' AND uri = ?1",
-                        params![uri],
-                        |r| r.get::<_, String>(0),
-                    )
-                    .optional()?
-                } else {
-                    None
-                }
-            }
-        } else {
-            conn.query_row(
-                "SELECT detail_json FROM staged_context_snapshots WHERE uri = ?1 ORDER BY staged_at DESC LIMIT 1",
-                params![uri],
-                |r| r.get(0),
+
+        // 1. Check if a complete full-body snapshot is staged for `(sid, base_uri)` and dynamically re-slice!
+        if let Some(full_raw) = conn
+            .query_row(
+                "SELECT detail_json FROM staged_context_snapshots WHERE session_id = ?1 AND uri = ?2",
+                params![sid, base_uri],
+                |r| r.get::<_, String>(0),
             )
             .optional()?
-        };
-        Ok(raw.and_then(|json| {
-            let mut parsed: ContextItemDetail = serde_json::from_str(&json).ok()?;
-            parsed.item.cached_fallback = true;
-            Some(parsed)
-        }))
+            && let Some(stored) = parse_stored_staged_snapshot(&full_raw)
+            && stored.is_full_body
+        {
+            let selected_body = if let Some(sec_sel) = eff_sec {
+                let Some(sec_body) =
+                    slice_body_by_section(&stored.detail.body, &stored.detail.sections, sec_sel)
+                else {
+                    return Ok(None);
+                };
+                sec_body
+            } else {
+                stored.detail.body.clone()
+            };
+            if (off as usize) > selected_body.len()
+                || (off > 0 && (off as usize) == selected_body.len() && !selected_body.is_empty())
+            {
+                return Ok(None);
+            }
+            let byte_start = clamp_char_boundary(&selected_body, off as usize);
+            let remaining = &selected_body[byte_start..];
+            let (body_slice, truncated, next_offset) = if remaining.len() > MAX_READ_SLICE_BYTES {
+                let cut = clamp_char_boundary(remaining, MAX_READ_SLICE_BYTES);
+                let next = u32::try_from(byte_start + cut).ok();
+                (remaining[..cut].to_owned(), true, next)
+            } else {
+                (remaining.to_owned(), false, None)
+            };
+            let display_uri = match eff_sec {
+                Some(sec) => format!("{base_uri}#{sec}"),
+                None => base_uri.to_owned(),
+            };
+            let mut item = stored.detail.item;
+            item.cached_fallback = true;
+            let envelope = format_context_envelope(
+                &EnvelopeProvenance {
+                    uri: &display_uri,
+                    connector_id: &item.connector_id,
+                    trust: item.trust_tier,
+                    origin_host_id: item.origin_host_id.as_deref(),
+                    origin_host_name: item.origin_host_name.as_deref(),
+                    origin_project_name: item.origin_project_name.as_deref(),
+                    origin_project_path: item.origin_project_path.as_deref(),
+                    current_host_id,
+                    current_target_label,
+                },
+                &body_slice,
+            );
+            return Ok(Some(ContextItemDetail {
+                item,
+                body: body_slice,
+                envelope,
+                sections: stored.detail.sections,
+                related_uris: stored.detail.related_uris,
+                truncated,
+                next_offset,
+            }));
+        }
+
+        // 2. Otherwise check for an exact `(sid, base_uri, section, offset)` slice match.
+        let slice_key = snapshot_slice_key(base_uri, eff_sec, Some(off));
+        let slice_raw: Option<String> = conn
+            .query_row(
+                "SELECT detail_json FROM staged_context_snapshots WHERE session_id = ?1 AND uri = ?2",
+                params![sid, slice_key],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(slice_raw
+            .and_then(|json| parse_stored_staged_snapshot(&json))
+            .map(|mut stored| {
+                stored.detail.item.cached_fallback = true;
+                stored.detail
+            }))
     }
 
     pub fn upsert_inbound_peer_grant(&self, grant: &InboundPeerGrant) -> Result<()> {
@@ -1823,6 +2081,7 @@ fn init_host_specific_schema(conn: &Connection) -> Result<()> {
          CREATE TABLE IF NOT EXISTS project_context_settings (
             project_id TEXT PRIMARY KEY,
             filter_digest TEXT NOT NULL DEFAULT '',
+            path_fingerprint TEXT NOT NULL DEFAULT '',
             has_host_override INTEGER NOT NULL DEFAULT 0,
             watched_dirs_json TEXT NOT NULL DEFAULT '[]',
             include_globs_json TEXT NOT NULL DEFAULT '[]',
@@ -1878,6 +2137,14 @@ fn init_host_specific_schema(conn: &Connection) -> Result<()> {
             PRIMARY KEY (target_project_id, origin_host_id, origin_project_id)
          );",
     )?;
+    let _ = conn.execute(
+        "ALTER TABLE project_context_settings ADD COLUMN path_fingerprint TEXT NOT NULL DEFAULT ''",
+        [],
+    );
+    let _ = conn.execute(
+        "DELETE FROM staged_context_snapshots WHERE session_id = '*'",
+        [],
+    );
     Ok(())
 }
 
@@ -1923,7 +2190,48 @@ fn init_global_specific_schema(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
+#[derive(Serialize, Deserialize)]
+struct StoredStagedSnapshot {
+    detail: ContextItemDetail,
+    #[serde(default)]
+    is_full_body: bool,
+}
+
+fn parse_stored_staged_snapshot(raw: &str) -> Option<StoredStagedSnapshot> {
+    if let Ok(wrapped) = serde_json::from_str::<StoredStagedSnapshot>(raw) {
+        return Some(wrapped);
+    }
+    serde_json::from_str::<ContextItemDetail>(raw)
+        .ok()
+        .map(|detail| StoredStagedSnapshot {
+            is_full_body: !detail.truncated,
+            detail,
+        })
+}
+
+fn split_snapshot_uri(raw_uri: &str) -> (&str, Option<&str>) {
+    let trimmed = raw_uri.trim();
+    match trimmed.split_once('#') {
+        Some((b, s)) if !trimmed.contains("/session/") => (b, (!s.is_empty()).then_some(s)),
+        _ => (trimmed, None),
+    }
+}
+
+fn snapshot_slice_key(base_uri: &str, section: Option<&str>, offset: Option<u32>) -> String {
+    format!(
+        "{base_uri}::slice#sec={}@off={}",
+        section.unwrap_or(""),
+        offset.unwrap_or(0)
+    )
+}
+
 fn upsert_item_in_tx(tx: &rusqlite::Transaction<'_>, record: &UpsertContextRecord) -> Result<()> {
+    if record.editable && record.body.len() > MAX_STORED_BODY_BYTES {
+        bail!(
+            "笔记正文超出 256 KiB 上限（当前 {} B），请精简或拆分后再保存",
+            record.body.len()
+        );
+    }
     let bounded_cut = clamp_char_boundary(&record.body, MAX_STORED_BODY_BYTES);
     let bounded_body = &record.body[..bounded_cut];
     let token_est = estimate_tokens(bounded_body);
@@ -2242,6 +2550,412 @@ mod tests {
                 .as_deref()
                 .unwrap_or("")
                 .contains("authorization_invalidated_path_changed")
+        );
+    }
+
+    #[test]
+    fn sql_pushdown_preserves_project_results_when_another_project_has_500_newer_matches() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ContextStore::open(&dir.path().join("state")).unwrap();
+
+        // Project B has 1 older matching document.
+        store
+            .upsert_item(&UpsertContextRecord {
+                uri: "ctx://local/proj-b/doc/docs/target.md".into(),
+                scope_kind: ContextScopeKind::Project,
+                scope_id: "proj-b".into(),
+                connector_id: BUILTIN_DOCS_ID.into(),
+                connector_name: "项目文档".into(),
+                kind: "project_doc".into(),
+                title: "Target Architecture".into(),
+                breadcrumb: "docs/target.md".into(),
+                summary: "sharedkeyword in project B".into(),
+                body: "# Target\nsharedkeyword details for project B.".into(),
+                sections: vec![],
+                symbols_and_paths: "docs/target.md".into(),
+                related_uris: vec![],
+                rel_path: Some("docs/target.md".into()),
+                line_start: Some(1),
+                line_end: Some(2),
+                trust_tier: ContextTrustTier::ProjectAuthoritative,
+                staleness_anchor: None,
+                source_updated_at: 10.0,
+                origin_host_id: Some("local".into()),
+                origin_host_name: Some("本机".into()),
+                origin_project_id: Some("proj-b".into()),
+                origin_project_name: Some("proj-b".into()),
+                origin_project_path: Some("/tmp/proj-b".into()),
+                editable: false,
+                deletable: false,
+            })
+            .unwrap();
+
+        // Project A has 520 newer matching documents (exceeding both FTS 400 and catalog 500 caps).
+        for idx in 0..520 {
+            store
+                .upsert_item(&UpsertContextRecord {
+                    uri: format!("ctx://local/proj-a/doc/docs/doc-{idx}.md"),
+                    scope_kind: ContextScopeKind::Project,
+                    scope_id: "proj-a".into(),
+                    connector_id: BUILTIN_DOCS_ID.into(),
+                    connector_name: "项目文档".into(),
+                    kind: "project_doc".into(),
+                    title: format!("Project A Doc {idx}"),
+                    breadcrumb: format!("docs/doc-{idx}.md"),
+                    summary: format!("sharedkeyword newer entry {idx}"),
+                    body: format!("# Doc {idx}\nsharedkeyword content {idx}"),
+                    sections: vec![],
+                    symbols_and_paths: format!("docs/doc-{idx}.md"),
+                    related_uris: vec![],
+                    rel_path: Some(format!("docs/doc-{idx}.md")),
+                    line_start: Some(1),
+                    line_end: Some(2),
+                    trust_tier: ContextTrustTier::ProjectAuthoritative,
+                    staleness_anchor: None,
+                    source_updated_at: 1_000.0 + f64::from(idx),
+                    origin_host_id: Some("local".into()),
+                    origin_host_name: Some("本机".into()),
+                    origin_project_id: Some("proj-a".into()),
+                    origin_project_name: Some("proj-a".into()),
+                    origin_project_path: Some("/tmp/proj-a".into()),
+                    editable: false,
+                    deletable: false,
+                })
+                .unwrap();
+        }
+
+        let b_scopes = vec![(ContextScopeKind::Project, "proj-b".to_owned())];
+        let fts_hits = store
+            .query_items(ContextItemQuery {
+                allowed_scopes: Some(&b_scopes),
+                raw_query: Some("sharedkeyword"),
+                limit: 20,
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(
+            fts_hits.len(),
+            1,
+            "FTS5 search must push project scope before LIMIT"
+        );
+        assert_eq!(fts_hits[0].uri, "ctx://local/proj-b/doc/docs/target.md");
+
+        let catalog_hits = store
+            .query_items(ContextItemQuery {
+                allowed_scopes: Some(&b_scopes),
+                raw_query: None,
+                limit: 20,
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(
+            catalog_hits.len(),
+            1,
+            "catalog listing must push project scope before LIMIT"
+        );
+        assert_eq!(catalog_hits[0].uri, "ctx://local/proj-b/doc/docs/target.md");
+
+        let uri_fallback_hits = store
+            .query_items(ContextItemQuery {
+                allowed_scopes: Some(&b_scopes),
+                raw_query: Some("ctx://local/"),
+                limit: 20,
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(
+            uri_fallback_hits.len(),
+            1,
+            "URI LIKE fallback must push project scope before LIMIT"
+        );
+    }
+
+    #[test]
+    fn editable_notes_reject_over_256kib_and_round_trip_20kib_with_full_body() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ContextStore::open(&dir.path().join("state")).unwrap();
+
+        let oversized = "x".repeat(MAX_STORED_BODY_BYTES + 1);
+        let err = store
+            .upsert_item(&UpsertContextRecord {
+                uri: "ctx://global/note/huge".into(),
+                scope_kind: ContextScopeKind::Global,
+                scope_id: "global".into(),
+                connector_id: BUILTIN_NOTES_ID.into(),
+                connector_name: "自定义笔记".into(),
+                kind: "note".into(),
+                title: "Oversized Note".into(),
+                breadcrumb: "全局自定义笔记".into(),
+                summary: "too big".into(),
+                body: oversized,
+                sections: vec![],
+                symbols_and_paths: "huge".into(),
+                related_uris: vec![],
+                rel_path: None,
+                line_start: None,
+                line_end: None,
+                trust_tier: ContextTrustTier::UserAuthored,
+                staleness_anchor: None,
+                source_updated_at: 100.0,
+                origin_host_id: Some("local".into()),
+                origin_host_name: None,
+                origin_project_id: None,
+                origin_project_name: None,
+                origin_project_path: None,
+                editable: true,
+                deletable: true,
+            })
+            .expect_err("editable note > 256 KiB must fail explicitly instead of truncating");
+        assert!(err.to_string().contains("256 KiB"));
+
+        let twenty_kib = format!("{}\nTAIL_MARKER_END", "a".repeat(20 * 1024));
+        store
+            .upsert_item(&UpsertContextRecord {
+                uri: "ctx://global/note/twenty-kib".into(),
+                scope_kind: ContextScopeKind::Global,
+                scope_id: "global".into(),
+                connector_id: BUILTIN_NOTES_ID.into(),
+                connector_name: "自定义笔记".into(),
+                kind: "note".into(),
+                title: "20 KiB Spec".into(),
+                breadcrumb: "全局自定义笔记".into(),
+                summary: "long note".into(),
+                body: twenty_kib.clone(),
+                sections: vec![],
+                symbols_and_paths: "twenty-kib".into(),
+                related_uris: vec![],
+                rel_path: None,
+                line_start: None,
+                line_end: None,
+                trust_tier: ContextTrustTier::UserAuthored,
+                staleness_anchor: None,
+                source_updated_at: 101.0,
+                origin_host_id: Some("local".into()),
+                origin_host_name: None,
+                origin_project_id: None,
+                origin_project_name: None,
+                origin_project_path: None,
+                editable: true,
+                deletable: true,
+            })
+            .unwrap();
+
+        let preview = store
+            .read_item_detail("ctx://global/note/twenty-kib", None, None, "local", None)
+            .unwrap()
+            .unwrap();
+        assert!(preview.truncated);
+        assert_eq!(preview.body.len(), MAX_READ_SLICE_BYTES);
+
+        let full = store
+            .read_item_detail_ext(
+                "ctx://global/note/twenty-kib",
+                None,
+                None,
+                true,
+                "local",
+                None,
+            )
+            .unwrap()
+            .unwrap();
+        assert!(!full.truncated);
+        assert_eq!(full.body, twenty_kib);
+    }
+
+    #[test]
+    fn offline_staged_snapshots_reject_wildcard_isolate_sessions_and_slice_accurately() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ContextStore::open(&dir.path().join("state")).unwrap();
+
+        let page1 = "P1_".repeat(6000); // 18,000 bytes (> 16 KiB)
+        let page2 = "P2_".repeat(6000); // 18,000 bytes
+        let full_doc = format!("# Intro\n{page1}\n## Deep Dive\n{page2}\nFINAL_LINE");
+        let base_item = ContextItemSummary {
+            uri: "ctx://local/peer-proj/doc/docs/long.md".into(),
+            scope_kind: ContextScopeKind::Project,
+            scope_id: "peer-proj".into(),
+            connector_id: BUILTIN_DOCS_ID.into(),
+            connector_name: "项目文档".into(),
+            kind: "project_doc".into(),
+            title: "Long Peer Doc".into(),
+            breadcrumb: "docs/long.md".into(),
+            summary: "long doc".into(),
+            rel_path: Some("docs/long.md".into()),
+            line_start: Some(1),
+            line_end: Some(5),
+            trust_tier: ContextTrustTier::CrossProjectReference,
+            staleness_anchor: None,
+            token_estimate: 9000,
+            source_updated_at: 100.0,
+            ingested_at: 100.0,
+            origin_host_id: Some("local".into()),
+            origin_host_name: Some("本机".into()),
+            origin_project_id: Some("peer-proj".into()),
+            origin_project_name: Some("peer-proj".into()),
+            origin_project_path: Some("/tmp/peer-proj".into()),
+            editable: false,
+            deletable: false,
+            cached_fallback: false,
+        };
+        let full_detail = ContextItemDetail {
+            item: base_item.clone(),
+            body: full_doc.clone(),
+            envelope: String::new(),
+            sections: vec![
+                continue_protocol::ContextSectionSummary {
+                    id: "intro".into(),
+                    heading: "Intro".into(),
+                    line_start: Some(1),
+                    line_end: Some(2),
+                },
+                continue_protocol::ContextSectionSummary {
+                    id: "deep-dive".into(),
+                    heading: "Deep Dive".into(),
+                    line_start: Some(3),
+                    line_end: Some(5),
+                },
+            ],
+            related_uris: vec![],
+            truncated: false,
+            next_offset: None,
+        };
+
+        // 1. Wildcard `*` session ID must be rejected!
+        assert!(
+            store
+                .stage_snapshots("*", std::slice::from_ref(&full_detail))
+                .is_err()
+        );
+
+        // 2. Partial read-through of Page 2 (`offset = 16384`) must NOT masquerade as Page 1 (`offset = 0`)!
+        let page2_slice = ContextItemDetail {
+            body: "PAGE_TWO_ONLY_SLICE".into(),
+            truncated: false,
+            next_offset: None,
+            ..full_detail.clone()
+        };
+        store
+            .stage_read_through_snapshot(
+                "sess-partial",
+                &base_item.uri,
+                None,
+                Some(16384),
+                &page2_slice,
+            )
+            .unwrap();
+        assert!(
+            store
+                .get_staged_snapshot(
+                    "Some-other-sess".into(),
+                    &base_item.uri,
+                    None,
+                    Some(16384),
+                    "devbox",
+                    None
+                )
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            store
+                .get_staged_snapshot(
+                    Some("sess-partial"),
+                    &base_item.uri,
+                    None,
+                    None,
+                    "devbox",
+                    None,
+                )
+                .unwrap()
+                .is_none(),
+            "reading Page 1 offline when only Page 2 was cached must return None instead of Page 2"
+        );
+        let hit_p2 = store
+            .get_staged_snapshot(
+                Some("sess-partial"),
+                &base_item.uri,
+                None,
+                Some(16384),
+                "devbox",
+                None,
+            )
+            .unwrap()
+            .expect("exact cached Page 2 slice must hit");
+        assert_eq!(hit_p2.body, "PAGE_TWO_ONLY_SLICE");
+
+        // 3. Partial read-through of truncated Page 1 (`offset = 0, truncated = true`) must NOT repeat Page 1 for Page 2!
+        let page1_truncated = ContextItemDetail {
+            body: "PAGE_ONE_TRUNCATED".into(),
+            truncated: true,
+            next_offset: Some(16384),
+            ..full_detail.clone()
+        };
+        store
+            .stage_read_through_snapshot(
+                "sess-p1-only",
+                &base_item.uri,
+                None,
+                None,
+                &page1_truncated,
+            )
+            .unwrap();
+        assert!(
+            store
+                .get_staged_snapshot(
+                    Some("sess-p1-only"),
+                    &base_item.uri,
+                    None,
+                    Some(16384),
+                    "devbox",
+                    None,
+                )
+                .unwrap()
+                .is_none(),
+            "reading uncached Page 2 offline must return None instead of repeating Page 1"
+        );
+
+        // 4. Full-body snapshot staged for `sess-full` dynamically re-slices Page 1, Page 2, and `--section`!
+        store
+            .stage_snapshots("sess-full", std::slice::from_ref(&full_detail))
+            .unwrap();
+        let s_p1 = store
+            .get_staged_snapshot(
+                Some("sess-full"),
+                &base_item.uri,
+                None,
+                None,
+                "devbox",
+                None,
+            )
+            .unwrap()
+            .unwrap();
+        assert!(s_p1.truncated);
+        assert_eq!(s_p1.next_offset, Some(MAX_READ_SLICE_BYTES as u32));
+
+        let s_sec = store
+            .get_staged_snapshot(
+                Some("sess-full"),
+                &base_item.uri,
+                Some("deep-dive"),
+                None,
+                "devbox",
+                None,
+            )
+            .unwrap()
+            .unwrap();
+        assert!(s_sec.body.starts_with("## Deep Dive"));
+        assert!(
+            store
+                .get_staged_snapshot(
+                    Some("sess-full"),
+                    &base_item.uri,
+                    Some("non-existent-section"),
+                    None,
+                    "devbox",
+                    None,
+                )
+                .unwrap()
+                .is_none()
         );
     }
 }

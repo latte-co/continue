@@ -54,6 +54,12 @@ pub struct EffectiveDocRules {
     pub repo_toml_raw: Option<String>,
 }
 
+fn path_has_hard_skip_component(rel_path: &str) -> bool {
+    rel_path
+        .split('/')
+        .any(|seg| HARD_SKIP_DIR_NAMES.contains(&seg))
+}
+
 /// Read `<project>/.latte/context.toml` safely (data-only, rejecting symlinks) and merge with host override.
 pub fn resolve_effective_doc_rules(
     project_root: &Path,
@@ -92,6 +98,7 @@ pub fn resolve_effective_doc_rules(
     let watched_dirs: Vec<String> = raw_dirs
         .into_iter()
         .filter_map(|d| validate_clean_rel_path(&d))
+        .filter(|d| !path_has_hard_skip_component(d))
         .collect::<BTreeSet<_>>()
         .into_iter()
         .take(32)
@@ -256,7 +263,13 @@ pub fn reconcile_project_docs(
         resolve_effective_doc_rules(canonical_root.as_deref().unwrap_or(project_path), &stored);
 
     let mut hasher = Sha256::new();
-    hasher.update(b"continue-doc-filter-v1\n");
+    hasher.update(b"continue-doc-filter-v2\n");
+    hasher.update(b"project_name:");
+    hasher.update(project.name.as_bytes());
+    hasher.update(b"\n");
+    hasher.update(b"host_id:");
+    hasher.update(host_id.as_bytes());
+    hasher.update(b"\n");
     for d in &rules.watched_dirs {
         hasher.update(b"dir:");
         hasher.update(d.as_bytes());
@@ -341,6 +354,9 @@ pub fn reconcile_project_docs(
         for watched_rel in &rules.watched_dirs {
             if discovered.len() >= MAX_WATCHED_DOCS_PER_PROJECT {
                 break;
+            }
+            if path_has_hard_skip_component(watched_rel) {
+                continue;
             }
             let start_dir = root.join(watched_rel);
             if path_has_symlink_component(root, &start_dir) {
@@ -450,13 +466,16 @@ pub fn reconcile_project_docs(
         upserts.push((manifest, record));
     }
 
+    let live_fp = canonical_path_fingerprint(&project.path);
     if !evict_rel_paths.is_empty()
         || !upserts.is_empty()
         || stored.filter_digest != filter_digest
         || stored.repo_key != repo_key
+        || stored.path_fingerprint.is_empty()
     {
         store.apply_doc_reconciliation(
             &project.id,
+            &live_fp,
             repo_key.as_deref(),
             &filter_digest,
             &evict_rel_paths,
@@ -781,11 +800,24 @@ pub fn build_project_context_config(
         same_host_project_path,
     )?;
 
+    let live_fp = canonical_path_fingerprint(&project.path);
+    let path_changed_reauth_required =
+        !stored.path_fingerprint.is_empty() && stored.path_fingerprint != live_fp;
+    let (inherit_env_defaults, enabled_global_connectors) = if path_changed_reauth_required {
+        (false, Vec::new())
+    } else {
+        (
+            stored.inherit_env_defaults,
+            stored.enabled_global_connectors,
+        )
+    };
+
     Ok(ProjectContextConfig {
         project_id: project.id.clone(),
         project_name: project.name.clone(),
         project_path: project.path.clone(),
-        path_fingerprint: canonical_path_fingerprint(&project.path),
+        path_fingerprint: live_fp,
+        path_changed_reauth_required,
         repo_key,
         watched_dirs: rules.watched_dirs.clone(),
         include_globs: rules.include_globs.clone(),
@@ -796,8 +828,8 @@ pub fn build_project_context_config(
         filter_digest,
         indexed_doc_count,
         indexed_turn_count,
-        inherit_env_defaults: stored.inherit_env_defaults,
-        enabled_global_connectors: stored.enabled_global_connectors,
+        inherit_env_defaults,
+        enabled_global_connectors,
         disabled_global_connectors: stored.disabled_global_connectors,
         peers,
     })
@@ -813,6 +845,19 @@ pub fn save_project_context_config(
     same_host_project_path: impl FnMut(&str) -> Option<String>,
 ) -> Result<ProjectContextConfig> {
     let mut current = store.get_project_settings(&project.id)?;
+    let live_fp = canonical_path_fingerprint(&project.path);
+    let was_quarantined =
+        !current.path_fingerprint.is_empty() && current.path_fingerprint != live_fp;
+    let touches_global_auth = input.inherit_env_defaults.is_some()
+        || input.enabled_global_connectors.is_some()
+        || input.disabled_global_connectors.is_some();
+    if was_quarantined && touches_global_auth {
+        current.inherit_env_defaults = false;
+        current.enabled_global_connectors.clear();
+        current.path_fingerprint = live_fp;
+    } else if current.path_fingerprint.is_empty() {
+        current.path_fingerprint = live_fp;
+    }
     if input.clear_host_override {
         current.has_host_override = false;
         current.watched_dirs.clear();
@@ -1006,7 +1051,7 @@ pub fn observe_live_event_for_tcb(
     event: &EventKind,
 ) {
     match event {
-        EventKind::User { text, .. } => {
+        EventKind::User { text, .. } | EventKind::QueuedMessageSent { text, .. } => {
             let Ok(mut state) = store.get_task_state(session_id, project_id) else {
                 return;
             };
@@ -1435,5 +1480,122 @@ mod tests {
         assert!(feat_items.iter().any(|i| i.title == "Unmerged RFC"));
         assert!(feat_items.iter().any(|i| i.title == "KV Cache Fix"));
         assert!(!feat_items.iter().any(|i| i.title == "Main Doc"));
+    }
+
+    #[test]
+    fn hard_skip_applies_to_root_watched_dirs_and_project_rename_cleans_old_uris() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("svc-repo");
+        std::fs::create_dir_all(repo.join(".git/info")).unwrap();
+        std::fs::create_dir_all(repo.join(".latte")).unwrap();
+        std::fs::create_dir_all(repo.join("target/generated")).unwrap();
+        std::fs::create_dir_all(repo.join("node_modules/pkg")).unwrap();
+        std::fs::create_dir_all(repo.join("docs")).unwrap();
+
+        std::fs::write(
+            repo.join(".latte/context.toml"),
+            "[project_docs]\ndirs = [\"target/generated\", \"node_modules/pkg\", \"docs\"]\ninclude = [\"*.md\"]\nrespect_gitignore = false\n",
+        )
+        .unwrap();
+        std::fs::write(
+            repo.join("target/generated/should-skip.md"),
+            "# Build Artifact\nNEVER_INDEX_TARGET_GENERATED\n",
+        )
+        .unwrap();
+        std::fs::write(
+            repo.join("node_modules/pkg/should-skip.md"),
+            "# Node Module\nNEVER_INDEX_NODE_MODULES\n",
+        )
+        .unwrap();
+        std::fs::write(
+            repo.join("docs/guide.md"),
+            "# Service Guide\nRENAMED_CLEANUP_KEYWORD\n",
+        )
+        .unwrap();
+
+        let store = ContextStore::open(&dir.path().join("state")).unwrap();
+        let redactor = Redactor::new(std::iter::empty::<String>());
+        let mut project = Project {
+            id: "proj-rename-1".into(),
+            name: "alpha-service".into(),
+            path: repo.to_string_lossy().into_owned(),
+        };
+
+        let cfg1 = reconcile_project_docs(&store, &redactor, "local", "本机", &project).unwrap();
+        assert_eq!(
+            cfg1.indexed_doc_count, 1,
+            "hard-excluded root dirs target/generated and node_modules/pkg must never be indexed"
+        );
+        let scopes = vec![(ContextScopeKind::Project, project.id.clone())];
+        assert!(
+            store
+                .query_items(crate::context_store::ContextItemQuery {
+                    allowed_scopes: Some(&scopes),
+                    raw_query: Some("NEVER_INDEX_TARGET_GENERATED"),
+                    limit: 10,
+                    ..Default::default()
+                })
+                .unwrap()
+                .is_empty()
+        );
+
+        let old_uri = make_project_doc_uri("local", &project, "docs/guide.md");
+        assert!(
+            store
+                .read_item_detail(&old_uri, None, None, "local", None)
+                .unwrap()
+                .is_some()
+        );
+
+        // Rename project (`alpha-service` -> `beta-service`) without changing file mtime or size.
+        project.name = "beta-service".into();
+        let cfg2 = reconcile_project_docs(&store, &redactor, "local", "本机", &project).unwrap();
+        assert_eq!(cfg2.indexed_doc_count, 1);
+        let new_uri = make_project_doc_uri("local", &project, "docs/guide.md");
+        assert_ne!(old_uri, new_uri);
+
+        assert!(
+            store
+                .read_item_detail(&old_uri, None, None, "local", None)
+                .unwrap()
+                .is_none(),
+            "old URI before project rename must be atomically purged"
+        );
+        let hits_after_rename = store
+            .query_items(crate::context_store::ContextItemQuery {
+                allowed_scopes: Some(&scopes),
+                raw_query: Some("RENAMED_CLEANUP_KEYWORD"),
+                limit: 10,
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(
+            hits_after_rename.len(),
+            1,
+            "must not leave duplicate FTS entries after project rename"
+        );
+        assert_eq!(hits_after_rename[0].uri, new_uri);
+
+        // Now re-enable gitignore and ignore `docs/guide.md`: 0 stale entries may remain!
+        std::fs::write(
+            repo.join(".latte/context.toml"),
+            "[project_docs]\ndirs = [\"docs\"]\ninclude = [\"*.md\"]\nrespect_gitignore = true\n",
+        )
+        .unwrap();
+        std::fs::write(repo.join(".gitignore"), "docs/guide.md\n").unwrap();
+        let cfg3 = reconcile_project_docs(&store, &redactor, "local", "本机", &project).unwrap();
+        assert_eq!(cfg3.indexed_doc_count, 0);
+        let post_ignore_hits = store
+            .query_items(crate::context_store::ContextItemQuery {
+                allowed_scopes: Some(&scopes),
+                raw_query: Some("RENAMED_CLEANUP_KEYWORD"),
+                limit: 10,
+                ..Default::default()
+            })
+            .unwrap();
+        assert!(
+            post_ignore_hits.is_empty(),
+            "no stale FTS record from pre-rename URI may survive gitignore exclusion"
+        );
     }
 }

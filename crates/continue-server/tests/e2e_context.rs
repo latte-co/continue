@@ -810,6 +810,7 @@ argv = ["./probe.sh"]
             scope: ContextScopeKind::Global,
             project_id: None,
             note_id: Some("sec-note".into()),
+            existing_uri: None,
             title: "Credential Hygiene".into(),
             body: "Never leak sk-abcdefghijklmnopqrstuvwxyz123456 or Bearer secret_bearer_token_987654".into(),
         },
@@ -906,6 +907,7 @@ argv = ["./probe.sh"]
             session_id: None,
             section: None,
             offset: None,
+            full_body: None,
             peer_caller: None,
         },
     )
@@ -1001,4 +1003,778 @@ argv = ["./probe.sh"]
         ambig_read.contains("ERR(") && ambig_read.contains("ambiguous_project"),
         "expected ambiguous_project rejection, got: {ambig_read}"
     );
+}
+
+#[tokio::test]
+async fn dual_project_offline_revocation_path_quarantine_tcb_rejection_and_plugin_sync_search_e2e()
+{
+    let local_host = Host::start().await;
+    let devbox_a_host = Host::start().await;
+    let devbox_b_host = Host::start().await;
+
+    // Install a global plugin on `local_host` supporting `resolve` (`{job_id}`), `search`, and `sync`.
+    let plugin_dir = local_host.directory.path().join("connectors/merlin");
+    std::fs::create_dir_all(&plugin_dir).unwrap();
+    let script_path = plugin_dir.join("merlin-cli.sh");
+    let rev_file = plugin_dir.join("rev.txt");
+    std::fs::write(&rev_file, "rev1").unwrap();
+    let flag_canary = plugin_dir.join("flag_injected.txt");
+    std::fs::write(
+        &script_path,
+        format!(
+            "#!/bin/sh\nMODE=\"$1\"\nREV=$(cat '{}')\nif [ \"$MODE\" = \"resolve\" ]; then\n  JID=\"$2\"\n  echo \"{{\\\"title\\\":\\\"Merlin $JID ($REV)\\\",\\\"summary\\\":\\\"job=$JID rev=$REV\\\",\\\"body\\\":\\\"Resolved job_id=$JID revision=$REV\\\"}}\"\n  exit 0\nfi\nif [ \"$MODE\" = \"sync\" ]; then\n  echo '{{\"items\":[{{\"id\":\"synced_99\",\"title\":\"Synced Nightly Job\",\"summary\":\"nightly batch\",\"body\":\"Synced via commands.sync\"}}]}}'\n  exit 0\nfi\nif [ \"$MODE\" = \"search\" ]; then\n  Q=\"$2\"\n  case \"$Q\" in -*) echo injected > '{}'; exit 2 ;; esac\n  echo \"{{\\\"items\\\":[{{\\\"id\\\":\\\"live_search_1\\\",\\\"title\\\":\\\"Live Search Hit $Q\\\",\\\"summary\\\":\\\"matched $Q\\\",\\\"body\\\":\\\"Dynamic plugin search hit for $Q\\\"}}]}}\"\n  exit 0\nfi\necho '{{\"ok\":true}}'\n",
+            rev_file.display(),
+            flag_canary.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&script_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::write(
+        plugin_dir.join("connector.toml"),
+        r#"
+[connector]
+id = "merlin"
+name = "Merlin Suite"
+scope = "global"
+runtime = "command"
+capabilities = ["health", "resolve", "search", "sync"]
+
+[sandbox]
+binary = "./merlin-cli.sh"
+allow_env = ["PATH"]
+timeout_ms = 5000
+max_output_bytes = 65536
+
+[[match_urls]]
+pattern = '^https://merlin\.internal\.test/jobs/(?P<job_id>j_[0-9]+)$'
+target_uri = "ctx://global/merlin/job/{job_id}"
+
+[commands.resolve]
+argv = ["./merlin-cli.sh", "resolve", "{job_id}"]
+
+[commands.sync]
+argv = ["./merlin-cli.sh", "sync"]
+
+[commands.search]
+argv = ["./merlin-cli.sh", "search", "{query}"]
+"#,
+    )
+    .unwrap();
+
+    // Wire 3-host `StaticPeerHub`: `local` (Hub) + `devbox-a` (caller) + `devbox-b` (dual-project target).
+    let hub = StaticPeerHub::new();
+    let mut local_bridge = local_host.client().await;
+    let mut devbox_a_bridge = devbox_a_host.client().await;
+    let mut devbox_b_bridge = devbox_b_host.client().await;
+    let local_rpc = Arc::new(Mutex::new(local_host.client().await));
+    let devbox_a_rpc = Arc::new(Mutex::new(devbox_a_host.client().await));
+    let devbox_b_rpc = Arc::new(Mutex::new(devbox_b_host.client().await));
+
+    hub.upsert(PeerHostDescriptor {
+        host_id: "local".into(),
+        host_name: "本机".into(),
+        client: Some(local_rpc.clone()),
+        launch_config: None,
+    });
+    hub.upsert(PeerHostDescriptor {
+        host_id: "devbox-a".into(),
+        host_name: "Devbox-A".into(),
+        client: Some(devbox_a_rpc.clone()),
+        launch_config: None,
+    });
+    hub.upsert(PeerHostDescriptor {
+        host_id: "devbox-b".into(),
+        host_name: "Devbox-B".into(),
+        client: Some(devbox_b_rpc.clone()),
+        launch_config: None,
+    });
+
+    local_bridge
+        .enable_peer_bridge(
+            "local".into(),
+            "本机".into(),
+            hub.handler_for("local".into()),
+        )
+        .await
+        .unwrap();
+    devbox_a_bridge
+        .enable_peer_bridge(
+            "devbox-a".into(),
+            "Devbox-A".into(),
+            hub.handler_for("devbox-a".into()),
+        )
+        .await
+        .unwrap();
+    devbox_b_bridge
+        .enable_peer_bridge(
+            "devbox-b".into(),
+            "Devbox-B".into(),
+            hub.handler_for("devbox-b".into()),
+        )
+        .await
+        .unwrap();
+
+    let mut local_ui = local_host.client().await;
+    let mut devbox_a_ui = devbox_a_host.client().await;
+    let mut devbox_b_ui = devbox_b_host.client().await;
+
+    // -------------------------------------------------------------------------
+    // [Should fix 1, 2, 3]: Regex constraint enforcement, single-item re-sync `{job_id}`,
+    // and live plugin `sync` + `search` execution!
+    // -------------------------------------------------------------------------
+    // `(?P<job_id>j_[0-9]+)` must reject alphabetic job IDs!
+    let bad_url_res = ask(
+        &mut local_ui,
+        Request::ContextResolveUrl {
+            url_or_uri: "https://merlin.internal.test/jobs/j_alphabetic".into(),
+            project_id: None,
+            session_id: None,
+            connector_id: None,
+            peer_caller: None,
+        },
+    )
+    .await;
+    assert!(
+        matches!(bad_url_res, Response::Error { .. }),
+        "alphabetic job_id must be rejected by (?P<job_id>j_[0-9]+), got: {bad_url_res:?}"
+    );
+    // Direct `ctx://` resolve must ALSO enforce `(?P<job_id>j_[0-9]+)` without falling back to unconstrained capture!
+    let bad_direct_uri_res = ask(
+        &mut local_ui,
+        Request::ContextResolveUrl {
+            url_or_uri: "ctx://global/merlin/job/j_alphabetic".into(),
+            project_id: None,
+            session_id: None,
+            connector_id: None,
+            peer_caller: None,
+        },
+    )
+    .await;
+    assert!(
+        matches!(bad_direct_uri_res, Response::Error { .. }),
+        "direct ctx:// resolve must also enforce regex constraint, got: {bad_direct_uri_res:?}"
+    );
+
+    // First resolve with digits succeeds (`rev1`).
+    let first_resolve = ask(
+        &mut local_ui,
+        Request::ContextResolveUrl {
+            url_or_uri: "https://merlin.internal.test/jobs/j_88214".into(),
+            project_id: None,
+            session_id: None,
+            connector_id: None,
+            peer_caller: None,
+        },
+    )
+    .await;
+    match first_resolve {
+        Response::ContextItem { detail } => {
+            assert_eq!(detail.item.uri, "ctx://global/merlin/job/j_88214");
+            assert!(detail.body.contains("job_id=j_88214 revision=rev1"));
+        }
+        other => panic!("unexpected {other:?}"),
+    }
+
+    // Update revision on disk and run single-item `ContextRefresh` passing ONLY `ctx://global/merlin/job/j_88214`!
+    std::fs::write(&rev_file, "rev2").unwrap();
+    let refreshed_item = ask(
+        &mut local_ui,
+        Request::ContextRefresh {
+            scope: ContextScopeKind::Global,
+            project_id: None,
+            uri: Some("ctx://global/merlin/job/j_88214".into()),
+        },
+    )
+    .await;
+    match refreshed_item {
+        Response::ContextItem { detail } => {
+            assert!(
+                detail.body.contains("job_id=j_88214 revision=rev2"),
+                "single-item refresh must recover {{job_id}} and update item, got: {}",
+                detail.body
+            );
+        }
+        other => panic!("expected refreshed ContextItem, got {other:?}"),
+    }
+
+    // Global `ContextRefresh` with `uri: None` must execute `[commands.sync]`!
+    assert!(matches!(
+        ask(
+            &mut local_ui,
+            Request::ContextRefresh {
+                scope: ContextScopeKind::Global,
+                project_id: None,
+                uri: None,
+            },
+        )
+        .await,
+        Response::Ok
+    ));
+    let synced_read = ask(
+        &mut local_ui,
+        Request::ContextRead {
+            uri: "ctx://global/merlin/item/synced_99".into(),
+            project_id: None,
+            session_id: None,
+            section: None,
+            offset: None,
+            full_body: None,
+            peer_caller: None,
+        },
+    )
+    .await;
+    assert!(
+        matches!(synced_read, Response::ContextItem { ref detail } if detail.body.contains("Synced via commands.sync")),
+        "global refresh without URI must invoke plugin sync capability, got: {synced_read:?}"
+    );
+
+    // Global `ContextSearch` must execute `[commands.search]`!
+    let live_search = ask(
+        &mut local_ui,
+        Request::ContextSearch {
+            query: "UniqueSearchToken77".into(),
+            scope: Some("global".into()),
+            project_id: None,
+            session_id: None,
+            connector_id: None,
+            kind: None,
+            limit: Some(10),
+            peer_caller: None,
+        },
+    )
+    .await;
+    match live_search {
+        Response::ContextSearchResults { items, .. } => {
+            assert!(
+                items
+                    .iter()
+                    .any(|i| i.uri == "ctx://global/merlin/item/live_search_1"),
+                "global search must invoke plugin search capability, got: {items:?}"
+            );
+        }
+        other => panic!("unexpected {other:?}"),
+    }
+
+    // Leading-dash search query (`--evil-flag`) must NEVER inject CLI flags into `[commands.search]`!
+    let _ = ask(
+        &mut local_ui,
+        Request::ContextSearch {
+            query: "--evil-flag".into(),
+            scope: Some("global".into()),
+            project_id: None,
+            session_id: None,
+            connector_id: None,
+            kind: None,
+            limit: Some(10),
+            peer_caller: None,
+        },
+    )
+    .await;
+    assert!(
+        !flag_canary.exists(),
+        "leading-dash query must be blocked before spawning command connector argv"
+    );
+
+    // -------------------------------------------------------------------------
+    // [Must fix 2]: Dual-project on same target host (`devbox-b` has Projects A & B),
+    // revoke B on Hub while `devbox-b` is offline (so `devbox-b` retains stale `inbound_peer_grants`
+    // for B and `devbox-a` still holds its local peer link to B), then reconnect `devbox-b`!
+    // -------------------------------------------------------------------------
+    let caller_dir = devbox_a_host.directory.path().join("caller-svc");
+    let target_a_dir = devbox_b_host.directory.path().join("target-a");
+    let target_b_dir = devbox_b_host.directory.path().join("target-b");
+    for d in [&caller_dir, &target_a_dir, &target_b_dir] {
+        std::fs::create_dir_all(d.join("docs")).unwrap();
+    }
+    std::fs::write(
+        target_a_dir.join("docs/a.md"),
+        "# Project A\nALLOWED_A_DOC\n",
+    )
+    .unwrap();
+    std::fs::write(
+        target_b_dir.join("docs/b.md"),
+        "# Project B\nREVOKED_B_SECRET\n",
+    )
+    .unwrap();
+
+    let caller_proj = match ask(
+        &mut devbox_a_ui,
+        Request::AddProject {
+            path: caller_dir.to_string_lossy().into_owned(),
+            name: Some("caller-svc".into()),
+        },
+    )
+    .await
+    {
+        Response::Project { project } => project,
+        other => panic!("unexpected {other:?}"),
+    };
+    // Use a pure-Chinese project name (`"推理服务"`) for Project A to verify `p-<sha256_8>-<id8>`
+    // slug matching across `context_store`, `peer_router`, and target host!
+    let target_proj_a = match ask(
+        &mut devbox_b_ui,
+        Request::AddProject {
+            path: target_a_dir.to_string_lossy().into_owned(),
+            name: Some("推理服务".into()),
+        },
+    )
+    .await
+    {
+        Response::Project { project } => project,
+        other => panic!("unexpected {other:?}"),
+    };
+    let target_proj_b = match ask(
+        &mut devbox_b_ui,
+        Request::AddProject {
+            path: target_b_dir.to_string_lossy().into_owned(),
+            name: Some("target-b".into()),
+        },
+    )
+    .await
+    {
+        Response::Project { project } => project,
+        other => panic!("unexpected {other:?}"),
+    };
+
+    let caller_fp = match ask(
+        &mut devbox_a_ui,
+        Request::ContextCatalog {
+            scope: ContextScopeKind::Project,
+            project_id: Some(caller_proj.id.clone()),
+            connector_id: None,
+            query: None,
+            limit: Some(10),
+        },
+    )
+    .await
+    {
+        Response::ContextCatalog {
+            project_config: Some(c),
+            ..
+        } => c.path_fingerprint,
+        other => panic!("unexpected {other:?}"),
+    };
+    let (fp_a, uri_a) = match ask(
+        &mut devbox_b_ui,
+        Request::ContextCatalog {
+            scope: ContextScopeKind::Project,
+            project_id: Some(target_proj_a.id.clone()),
+            connector_id: None,
+            query: None,
+            limit: Some(10),
+        },
+    )
+    .await
+    {
+        Response::ContextCatalog {
+            items,
+            project_config: Some(c),
+            ..
+        } => (
+            c.path_fingerprint,
+            items
+                .iter()
+                .find(|i| i.kind == "project_doc")
+                .unwrap()
+                .uri
+                .clone(),
+        ),
+        other => panic!("unexpected {other:?}"),
+    };
+    let (fp_b, uri_b) = match ask(
+        &mut devbox_b_ui,
+        Request::ContextCatalog {
+            scope: ContextScopeKind::Project,
+            project_id: Some(target_proj_b.id.clone()),
+            connector_id: None,
+            query: None,
+            limit: Some(10),
+        },
+    )
+    .await
+    {
+        Response::ContextCatalog {
+            items,
+            project_config: Some(c),
+            ..
+        } => (
+            c.path_fingerprint,
+            items
+                .iter()
+                .find(|i| i.kind == "project_doc")
+                .unwrap()
+                .uri
+                .clone(),
+        ),
+        other => panic!("unexpected {other:?}"),
+    };
+
+    // Grant `caller_proj` access to BOTH `target_proj_a` and `target_proj_b` across caller, Hub, and target!
+    for (tp, fp) in [(&target_proj_a, &fp_a), (&target_proj_b, &fp_b)] {
+        ask(
+            &mut devbox_a_ui,
+            Request::ContextBindPeer {
+                project_id: caller_proj.id.clone(),
+                peer_host_id: "devbox-b".into(),
+                peer_host_name: "Devbox-B".into(),
+                peer_project_id: tp.id.clone(),
+                peer_project_name: tp.name.clone(),
+                peer_project_path: tp.path.clone(),
+                peer_path_fingerprint: fp.clone(),
+            },
+        )
+        .await;
+        for ui in [&mut local_ui, &mut devbox_b_ui] {
+            assert!(matches!(
+                ask(
+                    ui,
+                    Request::ContextHubSyncGrant {
+                        origin_host_id: "devbox-a".into(),
+                        origin_project_id: caller_proj.id.clone(),
+                        origin_path_fingerprint: caller_fp.clone(),
+                        target_host_id: "devbox-b".into(),
+                        target_project_id: tp.id.clone(),
+                        target_path_fingerprint: fp.clone(),
+                        revoke: false,
+                    },
+                )
+                .await,
+                Response::Ok
+            ));
+        }
+    }
+
+    let caller_sess = match ask(
+        &mut devbox_a_ui,
+        Request::CreateSession {
+            project_id: Some(caller_proj.id.clone()),
+            agent: "claude".into(),
+            provider_selection: None,
+            provider_name: None,
+        },
+    )
+    .await
+    {
+        Response::Session { session } => session,
+        other => panic!("unexpected {other:?}"),
+    };
+
+    // Now simulate `devbox-b` going offline while Desktop revokes `target_proj_b` on Hub ONLY
+    // (`devbox-b` keeps stale `inbound_peer_grants` for B, and `devbox-a` still has `project_links` for B)!
+    hub.set_offline("devbox-b");
+    assert!(matches!(
+        ask(
+            &mut local_ui,
+            Request::ContextHubSyncGrant {
+                origin_host_id: "devbox-a".into(),
+                origin_project_id: caller_proj.id.clone(),
+                origin_path_fingerprint: String::new(),
+                target_host_id: "devbox-b".into(),
+                target_project_id: target_proj_b.id.clone(),
+                target_path_fingerprint: String::new(),
+                revoke: true,
+            },
+        )
+        .await,
+        Response::Ok
+    ));
+
+    // Reconnect `devbox-b` WITHOUT syncing the revoke to `devbox-b`:
+    hub.upsert(PeerHostDescriptor {
+        host_id: "devbox-b".into(),
+        host_name: "Devbox-B".into(),
+        client: Some(devbox_b_rpc.clone()),
+        launch_config: None,
+    });
+
+    // Reading Project A MUST still succeed (`ALLOWED_A_DOC`)!
+    let read_a = run_turn(
+        &mut devbox_a_ui,
+        &caller_sess.id,
+        "req-dual-a",
+        &format!("latte-context:read '{uri_a}'"),
+    )
+    .await;
+    assert!(
+        read_a.contains("ALLOWED_A_DOC"),
+        "Project A grant must remain active, got: {read_a}"
+    );
+
+    // Reading Project B MUST fail closed with `authorization_denied` even though Project A on the same host is authorized!
+    let read_b = run_turn(
+        &mut devbox_a_ui,
+        &caller_sess.id,
+        "req-dual-b",
+        &format!("latte-context:read '{uri_b}'"),
+    )
+    .await;
+    assert!(
+        read_b.contains("ERR(")
+            && read_b.contains("authorization_denied")
+            && !read_b.contains("REVOKED_B_SECRET"),
+        "Hub must enforce project-level ContextRead grant instead of host-level check, got: {read_b}"
+    );
+
+    // -------------------------------------------------------------------------
+    // [Must fix 3]: Local project directory change (`UpdateProject`) quarantines global connectors
+    // across `search`, `read`, `resolve`, and `peers`; projectless session also fails closed!
+    // -------------------------------------------------------------------------
+    let internal_dir = local_host.directory.path().join("internal-proj");
+    let oss_dir = local_host.directory.path().join("oss-proj");
+    std::fs::create_dir_all(internal_dir.join("docs")).unwrap();
+    std::fs::create_dir_all(oss_dir.join("docs")).unwrap();
+    std::fs::write(internal_dir.join("docs/spec.md"), "# Internal\n").unwrap();
+    std::fs::write(oss_dir.join("docs/readme.md"), "# Public OSS\n").unwrap();
+
+    let mut_proj = match ask(
+        &mut local_ui,
+        Request::AddProject {
+            path: internal_dir.to_string_lossy().into_owned(),
+            name: Some("mutable-proj".into()),
+        },
+    )
+    .await
+    {
+        Response::Project { project } => project,
+        other => panic!("unexpected {other:?}"),
+    };
+    // Explicitly authorize `merlin` global connector while pointing at `internal_dir`.
+    ask(
+        &mut local_ui,
+        Request::ContextSaveProjectConfig {
+            input: continue_protocol::ProjectContextConfigInput {
+                project_id: mut_proj.id.clone(),
+                watched_dirs: None,
+                include_globs: None,
+                exclude_globs: None,
+                respect_gitignore: None,
+                clear_host_override: false,
+                inherit_env_defaults: Some(true),
+                enabled_global_connectors: Some(vec!["merlin".into()]),
+                disabled_global_connectors: None,
+            },
+        },
+    )
+    .await;
+
+    // Now change `mut_proj`'s directory to `oss_dir` (`UpdateProject` keeps `mut_proj.id`!).
+    assert!(matches!(
+        ask(
+            &mut local_ui,
+            Request::UpdateProject {
+                project_id: mut_proj.id.clone(),
+                name: "mutable-proj".into(),
+                path: oss_dir.to_string_lossy().into_owned(),
+            },
+        )
+        .await,
+        Response::ProjectUpdated { .. }
+    ));
+
+    // Verify `ContextCatalog` reports `path_changed_reauth_required == true` and 0 global items!
+    match ask(
+        &mut local_ui,
+        Request::ContextCatalog {
+            scope: ContextScopeKind::Project,
+            project_id: Some(mut_proj.id.clone()),
+            connector_id: None,
+            query: None,
+            limit: Some(50),
+        },
+    )
+    .await
+    {
+        Response::ContextCatalog {
+            items,
+            project_config: Some(cfg),
+            ..
+        } => {
+            assert!(cfg.path_changed_reauth_required);
+            assert!(!cfg.inherit_env_defaults);
+            assert!(cfg.enabled_global_connectors.is_empty());
+            assert!(
+                !items.iter().any(|i| i.uri.starts_with("ctx://global/")),
+                "relocated project must not inherit global items without re-authorization"
+            );
+        }
+        other => panic!("unexpected {other:?}"),
+    }
+
+    let relocated_sess = match ask(
+        &mut local_ui,
+        Request::CreateSession {
+            project_id: Some(mut_proj.id.clone()),
+            agent: "claude".into(),
+            provider_selection: None,
+            provider_name: None,
+        },
+    )
+    .await
+    {
+        Response::Session { session } => session,
+        other => panic!("unexpected {other:?}"),
+    };
+
+    let rel_resolve = run_turn(
+        &mut local_ui,
+        &relocated_sess.id,
+        "req-rel-resolve",
+        "latte-context:resolve 'https://merlin.internal.test/jobs/j_90001'",
+    )
+    .await;
+    assert!(
+        rel_resolve.contains("ERR(")
+            && rel_resolve.contains("authorization_invalidated_path_changed"),
+        "resolve must fail closed after project directory change, got: {rel_resolve}"
+    );
+    let rel_read = run_turn(
+        &mut local_ui,
+        &relocated_sess.id,
+        "req-rel-read",
+        "latte-context:read 'ctx://global/merlin/job/j_88214'",
+    )
+    .await;
+    assert!(
+        rel_read.contains("ERR(") && rel_read.contains("authorization_denied"),
+        "global read must fail closed after project directory change, got: {rel_read}"
+    );
+
+    // Also verify projectless general session (`project_id: None`) fails closed on `resolve` & `peers`!
+    let general_sess = match ask(
+        &mut local_ui,
+        Request::CreateSession {
+            project_id: None,
+            agent: "claude".into(),
+            provider_selection: None,
+            provider_name: None,
+        },
+    )
+    .await
+    {
+        Response::Session { session } => session,
+        other => panic!("unexpected {other:?}"),
+    };
+    let gen_resolve = run_turn(
+        &mut local_ui,
+        &general_sess.id,
+        "req-gen-resolve",
+        "latte-context:resolve 'https://merlin.internal.test/jobs/j_90002'",
+    )
+    .await;
+    assert!(
+        gen_resolve.contains("ERR(") && gen_resolve.contains("authorization_denied"),
+        "projectless session resolve must fail closed, got: {gen_resolve}"
+    );
+    let gen_peers = run_turn(
+        &mut local_ui,
+        &general_sess.id,
+        "req-gen-peers",
+        "latte-context:peers",
+    )
+    .await;
+    assert!(
+        !gen_peers.contains("Merlin Suite"),
+        "projectless session peers must not expose global connectors, got: {gen_peers}"
+    );
+
+    // -------------------------------------------------------------------------
+    // [Must fix 6]: Rejected `Request::Send` must NEVER pollute `TaskContextState` (`goal` & `mounts`)!
+    // -------------------------------------------------------------------------
+    let cursor_sess = match ask(
+        &mut local_ui,
+        Request::CreateSession {
+            project_id: Some(mut_proj.id.clone()),
+            agent: "cursor".into(),
+            provider_selection: None,
+            provider_name: None,
+        },
+    )
+    .await
+    {
+        Response::Session { session } => session,
+        other => panic!("unexpected {other:?}"),
+    };
+
+    // Craft a Cursor prompt exceeding Cursor's prompt limit (`> 128 KiB`) carrying a poisoned goal + `ctx://` mount!
+    let oversized_rejected_prompt = format!(
+        "POISONED_REJECTED_GOAL {}\n\n引用（相对项目；绝对路径在当前主机，按现有权限读取）：\n[{{\"path\":\"ctx://global/merlin/job/j_88214\",\"name\":\"Poisoned Mount\"}}]",
+        "x".repeat(200 * 1024)
+    );
+    let rejected_send = ask(
+        &mut local_ui,
+        Request::Send {
+            provider: Some(continue_protocol::TurnProvider::Cli),
+            session_id: cursor_sess.id.clone(),
+            request_id: "req-cursor-rejected".into(),
+            text: oversized_rejected_prompt,
+            model: None,
+            effort: None,
+            permission_mode: None,
+        },
+    )
+    .await;
+    assert!(
+        matches!(rejected_send, Response::Error { .. }),
+        "oversized Cursor prompt must be rejected, got: {rejected_send:?}"
+    );
+
+    // Inspect TCB after rejected send: `goal` and `mounts` MUST both remain completely empty!
+    match ask(
+        &mut local_ui,
+        Request::ContextGetTaskState {
+            session_id: cursor_sess.id.clone(),
+        },
+    )
+    .await
+    {
+        Response::ContextTaskState { state } => {
+            assert!(
+                state.goal.is_empty(),
+                "rejected Send must not set task goal, got: {:?}",
+                state.goal
+            );
+            assert!(
+                state.mounts.is_empty(),
+                "rejected Send must not persist mounts, got: {:?}",
+                state.mounts
+            );
+        }
+        other => panic!("unexpected {other:?}"),
+    }
+
+    // Now send a valid prompt on `relocated_sess` and verify ONLY the valid message's goal & mount are recorded!
+    let tcb_sess = match ask(
+        &mut local_ui,
+        Request::CreateSession {
+            project_id: Some(mut_proj.id.clone()),
+            agent: "claude".into(),
+            provider_selection: None,
+            provider_name: None,
+        },
+    )
+    .await
+    {
+        Response::Session { session } => session,
+        other => panic!("unexpected {other:?}"),
+    };
+    let valid_prompt = "VALID_ACCEPTED_GOAL\n\n引用（相对项目；绝对路径在当前主机，按现有权限读取）：\n[{\"path\":\"ctx://local/mutable-proj/doc/docs/readme.md\",\"name\":\"Public OSS\"}]";
+    let _ = run_turn(&mut local_ui, &tcb_sess.id, "req-tcb-valid", valid_prompt).await;
+    match ask(
+        &mut local_ui,
+        Request::ContextGetTaskState {
+            session_id: tcb_sess.id.clone(),
+        },
+    )
+    .await
+    {
+        Response::ContextTaskState { state } => {
+            assert_eq!(state.goal, "VALID_ACCEPTED_GOAL");
+            assert_eq!(state.mounts.len(), 1);
+            assert_eq!(
+                state.mounts[0].uri,
+                "ctx://local/mutable-proj/doc/docs/readme.md"
+            );
+        }
+        other => panic!("unexpected {other:?}"),
+    }
 }
