@@ -912,6 +912,42 @@ mod tests {
         assert!(!text.contains("description:"));
         assert!(!text.contains("---"));
     }
+    #[tokio::test]
+    async fn continue_sessions_platform_instructions_enforce_continue_only_trigger() {
+        let dir = tempfile::Builder::new()
+            .prefix("ct-sk-")
+            .tempdir_in("/tmp")
+            .unwrap();
+        let (_listener, _sock) = crate::cli_tools::provision_and_bind(dir.path()).unwrap();
+        let text = platform_instructions(dir.path());
+        crate::cli_tools::cleanup_socket(dir.path());
+
+        assert!(text.contains("# Continue Sessions (`latte-continue`)"));
+        assert!(text.contains("# Continue Schedules (`latte-continue schedule`)"));
+        assert!(text.contains("## Trigger & Activation"));
+        assert!(text.contains(
+            "The prompt contains an attached Continue conversation reference (`session://`)."
+        ));
+        assert!(
+            text.contains(
+                "The user explicitly requests access to or interaction with a Continue task conversation."
+            )
+        );
+        assert!(text.contains("Otherwise, this skill does not apply."));
+        for forbidden in [
+            "Never attempt to enumerate, read, or message unreferenced conversations",
+            "explicitly refers to",
+            "do not run `latte-continue`",
+            ".claude",
+            ".codex",
+            "jsonl",
+        ] {
+            assert!(
+                !text.contains(forbidden),
+                "Continue Sessions platform instructions must not contain `{forbidden}`"
+            );
+        }
+    }
     #[test]
     fn imports_enforce_entry_byte_and_depth_boundaries_without_partial_installations() {
         for (case, accepted) in [
