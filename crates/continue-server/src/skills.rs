@@ -913,7 +913,7 @@ mod tests {
         assert!(!text.contains("---"));
     }
     #[tokio::test]
-    async fn continue_sessions_platform_instructions_preserve_direct_native_session_file_reads() {
+    async fn continue_sessions_platform_instructions_enforce_continue_only_trigger() {
         let dir = tempfile::Builder::new()
             .prefix("ct-sk-")
             .tempdir_in("/tmp")
@@ -923,16 +923,22 @@ mod tests {
         crate::cli_tools::cleanup_socket(dir.path());
 
         assert!(text.contains("# Continue Sessions (`latte-continue`)"));
+        assert!(text.contains("## Trigger & Activation"));
         assert!(text.contains("session://<host>/<session_id>"));
-        assert!(text.contains("~/.claude/projects/**/*.jsonl"));
-        assert!(text.contains("~/.codex/sessions/**"));
-        assert!(text.contains("NOT restricted by this skill"));
+        assert!(text.contains("do not activate this skill"));
+        assert!(text.contains("do not apply this skill's `@`-reference requirement"));
         assert!(
             !text.contains(
                 "Never attempt to enumerate, read, or message unreferenced conversations"
             ),
-            "platform prompt must not forbid reading local native CLI session files"
+            "platform prompt must not impose a global ban outside Continue Sessions trigger"
         );
+        for foreign in [".claude", ".codex", "jsonl"] {
+            assert!(
+                !text.contains(foreign),
+                "Continue Sessions skill must not contain foreign agent session logic ({foreign})"
+            );
+        }
     }
     #[test]
     fn imports_enforce_entry_byte_and_depth_boundaries_without_partial_installations() {

@@ -2751,7 +2751,7 @@ pub fn require_session_grant(
             _ => target_session_id.to_owned(),
         };
         bail!(
-            "未获授权：`latte-continue` 仅用于访问当前对话中由用户通过 @ 显式引用的 Continue 对话（`{display}` 未在 @ 引用列表中）。若目标为当前执行主机上的其他 Agent 原生会话文件（如 Claude Code `~/.claude/projects/**/*.jsonl`、Codex `~/.codex/sessions/**` 等）且用户已要求查看，此限制不适用，请按当前会话常规文件/工具权限直接定位并读取本地会话文件；仅当目标为其他主机上的对话或仅存在于 Continue 中时，才需请用户通过 @ 引用该 Continue 对话。"
+            "未获授权：`latte-continue` 仅用于访问当前对话中已通过 @ 显式引用的 Continue 任务对话（`{display}` 未在当前 @ 引用列表中）。若需访问该 Continue 任务对话，请先由用户在消息中通过 @ 引用。"
         );
     }
     Ok(())
@@ -5375,8 +5375,9 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(denied_msg.contains("未获授权"));
-        assert!(denied_msg.contains("`latte-continue` 仅用于访问"));
-        assert!(denied_msg.contains("~/.claude/projects/**/*.jsonl"));
+        assert!(denied_msg.contains("Continue 任务对话"));
+        assert!(!denied_msg.contains(".claude"));
+        assert!(!denied_msg.contains(".codex"));
 
         // Human user explicitly @-mentions sess_b in sess_a.
         let human_prompt = format!(
