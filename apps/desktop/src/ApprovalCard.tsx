@@ -122,11 +122,17 @@ export function ApprovalCard({
                 : tool?.status === "unconfirmed"
                   ? "已允许 · 结果待确认"
                   : "已允许";
+  const inputTruncated = request.input_truncated === true;
   const reasonText = request.reason?.trim() || undefined;
   const blockedPath = request.blocked_path?.trim() || undefined;
   const reasonNote =
-    reasonText || blockedPath ? (
+    inputTruncated || reasonText || blockedPath ? (
       <div className="approval-reason">
+        {inputTruncated && (
+          <p className="approval-reason-text">
+            该操作的参数超出完整展示或传输上限，无法确认全部内容，仅支持拒绝。
+          </p>
+        )}
         {reasonText && <p className="approval-reason-text">{reasonText}</p>}
         {blockedPath && (
           <p className="approval-blocked-path">
@@ -239,20 +245,23 @@ export function ApprovalCard({
           <Button
             variant="subtle"
             size="sm"
+            busy={inputTruncated && busy}
             disabled={disabled || busy}
             onClick={() => onDecision(false)}
           >
-            拒绝
+            {inputTruncated && busy ? "处理中…" : "拒绝"}
           </Button>
-          <Button
-            variant="primary"
-            size="sm"
-            busy={busy}
-            disabled={disabled || busy}
-            onClick={() => onDecision(true)}
-          >
-            {busy ? "处理中…" : "允许一次"}
-          </Button>
+          {!inputTruncated && (
+            <Button
+              variant="primary"
+              size="sm"
+              busy={busy}
+              disabled={disabled || busy}
+              onClick={() => onDecision(true)}
+            >
+              {busy ? "处理中…" : "允许一次"}
+            </Button>
+          )}
         </div>
       </footer>
     </section>

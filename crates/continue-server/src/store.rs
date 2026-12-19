@@ -144,6 +144,7 @@ fn preview_event(event: &EventKind, head: String, size: usize) -> EventKind {
             input,
             reason,
             blocked_path,
+            ..
         } => {
             let mut preview_input = serde_json::Map::new();
             for key in ["file_path", "path", "command", "description", "cwd"] {
@@ -164,6 +165,7 @@ fn preview_event(event: &EventKind, head: String, size: usize) -> EventKind {
                 input: serde_json::Value::Object(preview_input),
                 reason: reason.as_deref().map(|text| clip_head(text, 512)),
                 blocked_path: blocked_path.as_deref().map(|path| clip_head(path, 512)),
+                input_truncated: Some(true),
             }
         }
         _ => EventKind::Notice {
@@ -7593,6 +7595,7 @@ mod tests {
                     input: serde_json::json!({}),
                     reason: None,
                     blocked_path: None,
+                    input_truncated: None,
                 },
             )
             .unwrap();
@@ -7628,6 +7631,7 @@ mod tests {
                     input: serde_json::json!({}),
                     reason: None,
                     blocked_path: None,
+                    input_truncated: None,
                 },
             )
             .unwrap();
@@ -8084,6 +8088,7 @@ mod tests {
             }),
             reason: Some("Reason explaining why confirmation is required".into()),
             blocked_path: Some("/outside/big.txt".into()),
+            input_truncated: None,
         };
         assert!(serde_json::to_vec(&medium_approval).unwrap().len() > WHOLE_EVENT_WIRE);
         store.event(&session.id, medium_approval).unwrap();
@@ -8098,6 +8103,7 @@ mod tests {
                 input,
                 reason,
                 blocked_path,
+                input_truncated,
             } => {
                 assert_eq!(request_id, "req-medium");
                 assert_eq!(tool_use_id.as_deref(), Some("tool-medium"));
@@ -8110,13 +8116,18 @@ mod tests {
                     Some("Reason explaining why confirmation is required")
                 );
                 assert_eq!(blocked_path.as_deref(), Some("/outside/big.txt"));
+                assert_eq!(*input_truncated, Some(true));
             }
             other => panic!("expected actionable Approval preview, got {other:?}"),
         }
         let (history, _, _, _) = store.history(&session.id, None).unwrap();
         assert!(matches!(
             &history[0].event,
-            EventKind::Approval { request_id, .. } if request_id == "req-medium"
+            EventKind::Approval {
+                request_id,
+                input_truncated: Some(true),
+                ..
+            } if request_id == "req-medium"
         ));
 
         // 2. Approval exceeding ROW_READ_BYTES (2 MiB) compacted for storage stays
@@ -8131,6 +8142,7 @@ mod tests {
             }),
             reason: Some("Huge write requires explicit confirmation".into()),
             blocked_path: Some("/outside/huge.txt".into()),
+            input_truncated: None,
         };
         assert!(serde_json::to_vec(&huge_approval).unwrap().len() > ROW_READ_BYTES as usize);
         let compact = preview_oversized_approval(&huge_approval).unwrap();
@@ -8141,6 +8153,7 @@ mod tests {
                 ref request_id,
                 ref tool,
                 ref input,
+                input_truncated: Some(true),
                 ..
             } if request_id == "req-huge"
                 && tool == "Write"

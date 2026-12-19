@@ -2308,8 +2308,12 @@ fn is_known_claude_permission_mode(mode: &str) -> bool {
         "default" | "acceptEdits" | "plan" | "auto" | "dontAsk" | "bypassPermissions"
     )
 }
-/// Returns `true` only when `actual` is strictly no wider than `requested` and
-/// preserves restrictive non-interactive / read-only mode contracts.
+/// Returns `true` only when `actual` is provably no wider than `requested`.
+/// `plan` is not considered narrower than `default`, `acceptEdits`, or `auto`
+/// because Claude's `useAutoModeDuringPlan` can auto-approve shell, web, and
+/// read-only MCP operations via classifier without manual confirmation.
+/// Similarly, `acceptEdits` is not considered narrower than `auto` because
+/// `auto` classifies edits instead of accepting them unconditionally.
 fn claude_permission_mode_safe_fallback(requested: &str, actual: &str) -> bool {
     let requested = canonical_permission_mode(requested);
     let actual = canonical_permission_mode(actual);
@@ -2318,9 +2322,9 @@ fn claude_permission_mode_safe_fallback(requested: &str, actual: &str) -> bool {
     }
     match requested {
         "plan" | "dontAsk" => false,
-        "default" => matches!(actual, "plan" | "dontAsk"),
-        "acceptEdits" => matches!(actual, "plan" | "dontAsk" | "default"),
-        "auto" => matches!(actual, "plan" | "dontAsk" | "default" | "acceptEdits"),
+        "default" => matches!(actual, "dontAsk"),
+        "acceptEdits" => matches!(actual, "default" | "dontAsk"),
+        "auto" => matches!(actual, "default" | "dontAsk"),
         "bypassPermissions" => {
             matches!(
                 actual,
@@ -6459,14 +6463,20 @@ mod tests {
             assert!(err.to_string().contains("未确认所选权限模式"));
         }
 
-        // 4. Unauthorized permission widening must ALWAYS fail closed (latte-init, system/init, system/status).
+        // 4. Unauthorized permission widening and non-strictly-narrower transitions (including
+        // default/manual/acceptEdits/auto -> plan and auto -> acceptEdits) must ALWAYS fail closed.
         for (requested, widened) in [
+            ("default", "plan"),
+            ("manual", "plan"),
             ("default", "acceptEdits"),
             ("default", "auto"),
             ("default", "bypassPermissions"),
             ("manual", "bypassPermissions"),
+            ("acceptEdits", "plan"),
             ("acceptEdits", "auto"),
             ("acceptEdits", "bypassPermissions"),
+            ("auto", "plan"),
+            ("auto", "acceptEdits"),
             ("auto", "bypassPermissions"),
             ("bypassPermissions", "unknownMode"),
         ] {
@@ -6521,6 +6531,39 @@ mod tests {
                 )
                 .is_err(),
                 "widening {requested} -> {widened} on system/status must fail closed"
+            );
+        }
+
+        // 5. Strictly narrower known fallbacks (e.g. acceptEdits -> default, auto -> default,
+        // default -> dontAsk) emit an explicit downgrade notice without failing closed.
+        for (requested, narrowed) in [
+            ("acceptEdits", "default"),
+            ("auto", "default"),
+            ("default", "dontAsk"),
+        ] {
+            let mut adapter = Claude::default();
+            adapter
+                .command("claude", "/tmp", None, &make_config(Some(requested)))
+                .unwrap();
+            adapter.advance(Input::Start { prompt: "go" }).unwrap();
+            let actions = message(
+                &mut adapter,
+                json!({
+                    "type": "control_response",
+                    "response": {
+                        "request_id": "latte-init",
+                        "subtype": "success",
+                        "response": { "current_permission_mode": narrowed }
+                    }
+                }),
+            )
+            .unwrap();
+            assert!(
+                actions.iter().any(|action| matches!(
+                    action,
+                    Action::Event(EventKind::Notice { text }) if text.starts_with("请求的权限模式「")
+                )),
+                "strictly narrower fallback {requested} -> {narrowed} should notify"
             );
         }
     }

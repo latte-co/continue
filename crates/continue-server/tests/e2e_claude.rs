@@ -2217,16 +2217,25 @@ async fn oversized_approvals_stay_actionable_and_never_degrade_to_notice() {
             Response::Accepted { duplicate: false }
         ));
         let waiting = wait(&mut client, &id, Status::Waiting).await;
-        let req_id = waiting
+        let expect_truncated = prompt != "approve-near-wire-limit";
+        let (req_id, truncated) = waiting
             .iter()
             .rev()
             .find_map(|e| match &e.event {
                 EventKind::Approval {
-                    request_id, tool, ..
-                } if tool == "Write" => Some(request_id.clone()),
+                    request_id,
+                    tool,
+                    input_truncated,
+                    ..
+                } if tool == "Write" => Some((request_id.clone(), *input_truncated)),
                 _ => None,
             })
             .unwrap_or_else(|| panic!("{prompt} must present an actionable Approval event"));
+        assert_eq!(
+            truncated,
+            expect_truncated.then_some(true),
+            "{prompt} input_truncated mismatch"
+        );
         assert!(
             !waiting.iter().any(|e| matches!(
                 &e.event,
@@ -2264,9 +2273,13 @@ async fn oversized_approvals_stay_actionable_and_never_degrade_to_notice() {
         assert!(
             hist_events.iter().any(|e| matches!(
                 &e.event,
-                EventKind::Approval { request_id, .. } if request_id == &req_id
+                EventKind::Approval {
+                    request_id,
+                    input_truncated,
+                    ..
+                } if request_id == &req_id && *input_truncated == expect_truncated.then_some(true)
             )),
-            "history for {prompt} must preserve Approval request_id"
+            "history for {prompt} must preserve Approval request_id and truncation flag"
         );
         assert!(
             !hist_events.iter().any(|e| matches!(
@@ -2275,21 +2288,67 @@ async fn oversized_approvals_stay_actionable_and_never_degrade_to_notice() {
             )),
             "history for {prompt} must never degrade Approval to Notice"
         );
-        let approve_resp = ask(
-            &mut client,
-            Request::Approve {
-                session_id: id.clone(),
-                request_id: req_id,
-                // Inputs over MAX_FRAME (2 MiB) cannot be echoed back as updatedInput,
-                // but the compacted Approval remains actionable so denying unblocks Waiting.
-                allow: prompt != "approve-oversized-2m",
-            },
-        )
-        .await;
-        assert!(
-            matches!(approve_resp, Response::Ok),
-            "{prompt} approve failed: {approve_resp:?}"
-        );
+        if expect_truncated {
+            // Server must reject allowing any truncated/oversized approval (even if an
+            // older client attempts it) while keeping the session Waiting so deny succeeds.
+            let allow_resp = ask(
+                &mut client,
+                Request::Approve {
+                    session_id: id.clone(),
+                    request_id: req_id.clone(),
+                    allow: true,
+                },
+            )
+            .await;
+            assert!(
+                matches!(&allow_resp, Response::Error { message, .. } if message.contains("仅支持拒绝")),
+                "{prompt} allow must be rejected server-side, got: {allow_resp:?}"
+            );
+            let Response::Session {
+                session: still_waiting,
+            } = ask(
+                &mut client,
+                Request::Session {
+                    session_id: id.clone(),
+                },
+            )
+            .await
+            else {
+                panic!("expected Session response");
+            };
+            assert_eq!(
+                still_waiting.status,
+                Status::Waiting,
+                "{prompt} must stay Waiting after rejected allow"
+            );
+            let deny_resp = ask(
+                &mut client,
+                Request::Approve {
+                    session_id: id.clone(),
+                    request_id: req_id,
+                    allow: false,
+                },
+            )
+            .await;
+            assert!(
+                matches!(deny_resp, Response::Ok),
+                "{prompt} deny failed after rejected allow: {deny_resp:?}"
+            );
+        } else {
+            let approve_resp = ask(
+                &mut client,
+                Request::Approve {
+                    session_id: id.clone(),
+                    request_id: req_id,
+                    allow: true,
+                },
+            )
+            .await;
+            assert!(
+                matches!(approve_resp, Response::Ok),
+                "{prompt} approve failed: {approve_resp:?}"
+            );
+        }
         wait(&mut client, &id, Status::Completed).await;
     }
 }
@@ -2363,6 +2422,39 @@ async fn contradictory_startup_modes_widening_and_runtime_status_downgrade() {
     ));
     let widened_failed = wait(&mut widened_client, &widened_sid, Status::Failed).await;
     assert!(widened_failed.iter().any(|e| matches!(
+        &e.event,
+        EventKind::State {
+            status: Status::Failed,
+            message: Some(message),
+        } if message.contains("未确认所选权限模式")
+    )));
+
+    // 2b. Non-strictly-narrower transition: user requests default, CLI reports plan -> fail closed.
+    let plan_host = Host::start_with_environment(&[(
+        "LATTE_FIXTURE_EFFECTIVE_PERMISSION_MODE",
+        std::ffi::OsStr::new("plan"),
+    )])
+    .await;
+    let mut plan_client = plan_host.client().await;
+    let plan_sid = session(&mut plan_client, project.path()).await;
+    assert!(matches!(
+        ask(
+            &mut plan_client,
+            Request::Send {
+                provider: None,
+                session_id: plan_sid.clone(),
+                request_id: "default-to-plan".into(),
+                text: "hello".into(),
+                model: None,
+                effort: None,
+                permission_mode: Some("default".into()),
+            }
+        )
+        .await,
+        Response::Accepted { duplicate: false }
+    ));
+    let plan_failed = wait(&mut plan_client, &plan_sid, Status::Failed).await;
+    assert!(plan_failed.iter().any(|e| matches!(
         &e.event,
         EventKind::State {
             status: Status::Failed,

@@ -300,3 +300,31 @@ it("renders approval reason and blocked path in both active requests and collaps
   ).toBeTruthy();
   expect(screen.getByText("/outside/path")).toBeTruthy();
 });
+
+it("blocks allowing a truncated approval and explains why only denying is available", () => {
+  const decide = vi.fn();
+  render(
+    <ApprovalCard
+      request={{
+        kind: "approval",
+        request_id: "r-truncated",
+        tool: "Write",
+        input: {
+          file_path: "big.txt",
+          preview: "AAAA…（内容过大，已截断）",
+          truncated: true,
+        },
+        input_truncated: true,
+      }}
+      onDecision={decide}
+    />,
+  );
+  expect(
+    screen.getByText(
+      "该操作的参数超出完整展示或传输上限，无法确认全部内容，仅支持拒绝。",
+    ),
+  ).toBeTruthy();
+  expect(screen.queryByRole("button", { name: "允许一次" })).toBeNull();
+  fireEvent.click(screen.getByRole("button", { name: "拒绝" }));
+  expect(decide).toHaveBeenCalledWith(false);
+});

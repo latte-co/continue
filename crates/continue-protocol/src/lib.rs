@@ -598,6 +598,9 @@ pub enum EventKind {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[ts(optional)]
         blocked_path: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        input_truncated: Option<bool>,
     },
     ApprovalResolved {
         request_id: String,

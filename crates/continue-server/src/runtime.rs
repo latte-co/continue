@@ -1195,13 +1195,19 @@ async fn write(input: &mut (impl AsyncWrite + Unpin), bytes: &[u8]) -> Result<()
     Ok(())
 }
 type Outcome = (Status, Option<String>);
+struct PendingInteraction {
+    native_id: String,
+    original_input: Value,
+    questions: Option<Vec<continue_protocol::UserQuestion>>,
+    deny_only: bool,
+}
 #[derive(Default)]
 struct TurnState {
     ready: bool,
     redactor: Option<Arc<crate::redaction::Redactor>>,
     text_tails: HashMap<String, String>,
     pending_main_events: Vec<EventKind>,
-    pending: HashMap<String, (String, Value, Option<Vec<continue_protocol::UserQuestion>>)>,
+    pending: HashMap<String, PendingInteraction>,
 }
 impl TurnState {
     async fn flush_main_events(&mut self, database: &Database, session_id: &str) -> Result<()> {
@@ -1545,8 +1551,15 @@ impl TurnState {
                         bail!("待处理交互数量超出限制");
                     }
                     let public_id = uuid::Uuid::new_v4().to_string();
-                    self.pending
-                        .insert(public_id.clone(), (id, input, Some(questions.clone())));
+                    self.pending.insert(
+                        public_id.clone(),
+                        PendingInteraction {
+                            native_id: id,
+                            original_input: input,
+                            questions: Some(questions.clone()),
+                            deny_only: false,
+                        },
+                    );
                     let redacted_event = config.redact_event(EventKind::Question {
                         request_id: public_id,
                         tool_use_id,
@@ -1573,15 +1586,16 @@ impl TurnState {
                         bail!("待审批工具数量超出限制");
                     }
                     let public_id = uuid::Uuid::new_v4().to_string();
-                    self.pending
-                        .insert(public_id.clone(), (id, original.clone(), None));
+                    let original_exceeds_frame =
+                        serde_json::to_vec(&original)?.len() + 4096 > continue_protocol::MAX_FRAME;
                     let mut redacted_event = config.redact_event(EventKind::Approval {
-                        request_id: public_id,
+                        request_id: public_id.clone(),
                         tool_use_id,
                         tool,
-                        input: original,
+                        input: original.clone(),
                         reason,
                         blocked_path,
+                        input_truncated: None,
                     })?;
                     if let EventKind::Approval {
                         reason,
@@ -1623,13 +1637,30 @@ impl TurnState {
                             *reason = saved_reason;
                             *blocked_path = saved_blocked_path;
                         }
-                        if serde_json::to_vec(&redacted_event)?.len()
-                            > crate::store::ROW_READ_BYTES as usize
-                        {
+                    }
+                    let final_wire = serde_json::to_vec(&redacted_event)?.len();
+                    let deny_only =
+                        final_wire > crate::store::WHOLE_EVENT_WIRE || original_exceeds_frame;
+                    if deny_only {
+                        if final_wire > crate::store::ROW_READ_BYTES as usize {
                             redacted_event =
                                 crate::store::preview_oversized_approval(&redacted_event)?;
+                        } else if let EventKind::Approval {
+                            input_truncated, ..
+                        } = &mut redacted_event
+                        {
+                            *input_truncated = Some(true);
                         }
                     }
+                    self.pending.insert(
+                        public_id,
+                        PendingInteraction {
+                            native_id: id,
+                            original_input: original,
+                            questions: None,
+                            deny_only,
+                        },
+                    );
                     let sid = session_id.to_owned();
                     db_async(database, move |s| {
                         s.event(&sid, redacted_event)?;
@@ -2229,12 +2260,16 @@ impl Process {
                 let pending_reply = self.approval_replies.remove(&native);
                 match result {
                     Ok(allow) => {
-                        if let Some(request_id) = self.state.pending.iter().find_map(
-                            |(request_id, (pending, _, questions))| {
-                                (pending == &native && questions.is_none())
+                        if let Some(request_id) =
+                            self.state
+                                .pending
+                                .iter()
+                                .find_map(|(request_id, interaction)| {
+                                    (interaction.native_id == native
+                                        && interaction.questions.is_none())
                                     .then(|| request_id.clone())
-                            },
-                        ) {
+                                })
+                        {
                             self.state.flush_text(database, id, "").await?;
                             self.state.flush_main_events(database, id).await?;
                             self.record_approval(database, id, request_id, allow)?;
@@ -2268,8 +2303,9 @@ impl Process {
                     self.state
                         .pending
                         .iter()
-                        .find_map(|(request_id, (pending, _, questions))| {
-                            (pending == &native).then(|| (request_id.clone(), questions.is_some()))
+                        .find_map(|(request_id, interaction)| {
+                            (interaction.native_id == native)
+                                .then(|| (request_id.clone(), interaction.questions.is_some()))
                         })
                 {
                     self.state.flush_text(database, id, "").await?;
@@ -2338,7 +2374,7 @@ impl Process {
                 .state
                 .pending
                 .values()
-                .any(|(native, _, _)| !self.adapter.is_child_interaction(native))
+                .any(|interaction| !self.adapter.is_child_interaction(&interaction.native_id))
             {
                 bail!("Agent 在审批完成前结束了本轮任务");
             }
@@ -4091,15 +4127,15 @@ async fn actor(
                     break;
                 }
                 Some(Control::AnswerQuestion { id, answers, reply }) => {
-                    let validation = process.as_ref().and_then(|p| p.state.pending.get(&id)).and_then(|(_, _, questions)| questions.as_ref()).context("问题已过期或不属于当前执行").and_then(|questions| match &answers { Some(answers) => crate::questions::validate(questions, answers), None => Ok(()) });
+                    let validation = process.as_ref().and_then(|p| p.state.pending.get(&id)).and_then(|interaction| interaction.questions.as_ref()).context("问题已过期或不属于当前执行").and_then(|questions| match &answers { Some(answers) => crate::questions::validate(questions, answers), None => Ok(()) });
                     if let Err(error) = validation {
                         let _ = reply.send(Err(error.to_string()));
                         Ok(())
                     } else {
                         let result = async {
                             let p = process.as_mut().context("此会话没有运行中的任务")?;
-                            let (native_id, original, questions) = p.state.pending.remove(&id).context("问题已过期")?;
-                            let actions = p.adapter.advance(Input::QuestionAnswer { id: &native_id, input: original, questions: questions.context("此交互不是问题")?, answers: answers.clone() })?;
+                            let PendingInteraction { native_id, original_input, questions, .. } = p.state.pending.remove(&id).context("问题已过期")?;
+                            let actions = p.adapter.advance(Input::QuestionAnswer { id: &native_id, input: original_input, questions: questions.context("此交互不是问题")?, answers: answers.clone() })?;
                             p.apply(actions, &database, &session.id).await?;
                             db(&database, |s| {
                                 s.event(&session.id, p.config.redact_event(EventKind::QuestionResolved { request_id: id, answers, cancelled: None })?)?;
@@ -4117,22 +4153,50 @@ async fn actor(
                             let _ = reply.send(Err("审批已过期或不属于当前执行".into()));
                             return Ok(());
                         };
-                        let Some((native, original, None)) = p.state.pending.get(&id) else {
+                        let Some(pending) = p
+                            .state
+                            .pending
+                            .get(&id)
+                            .filter(|interaction| interaction.questions.is_none())
+                        else {
                             let _ = reply.send(Err("审批已过期或不属于当前执行".into()));
                             return Ok(());
                         };
-                        if p.approval_replies.contains_key(native) {
+                        if allow && pending.deny_only {
+                            let _ = reply.send(Err(
+                                "该审批参数超出完整展示或传输上限，无法确认全部内容，仅支持拒绝。"
+                                    .into(),
+                            ));
+                            return Ok(());
+                        }
+                        let native = pending.native_id.clone();
+                        let original = pending.original_input.clone();
+                        if p.approval_replies.contains_key(&native) {
                             let _ = reply.send(Err("OpenCode 审批结果待确认".into()));
                             return Ok(());
                         }
-                        let deferred = p.adapter.awaits_approval_reply(native);
+                        let deferred = p.adapter.awaits_approval_reply(&native);
                         let actions = p.adapter.advance(Input::Approval {
-                            id: native,
-                            input: original.clone(),
+                            id: &native,
+                            input: original,
                             allow,
                         })?;
+                        if !deferred
+                            && allow
+                            && actions.iter().any(|action| {
+                                matches!(
+                                    action,
+                                    Action::Write(bytes) if bytes.len() > continue_protocol::MAX_FRAME
+                                )
+                            })
+                        {
+                            let _ = reply.send(Err(
+                                "该审批参数超出传输上限，无法确认全部内容，仅支持拒绝。".into(),
+                            ));
+                            return Ok(());
+                        }
                         if deferred {
-                            p.approval_replies.insert(native.clone(), PendingApprovalReply {
+                            p.approval_replies.insert(native, PendingApprovalReply {
                                 reply: Some(reply),
                                 deadline: tokio::time::Instant::now() + Duration::from_secs(8),
                                 allow,

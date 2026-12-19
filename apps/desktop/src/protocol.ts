@@ -383,6 +383,7 @@ export type EventKind =
       input: JsonValue;
       reason?: string;
       blocked_path?: string;
+      input_truncated?: boolean;
     }
   | {
       kind: "approval_resolved";

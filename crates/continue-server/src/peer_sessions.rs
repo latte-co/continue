@@ -6242,6 +6242,7 @@ mod tests {
                         input: serde_json::json!({"command": "echo hi"}),
                         reason: None,
                         blocked_path: None,
+                        input_truncated: None,
                     })
                     .unwrap()
                 ],
@@ -6420,6 +6421,7 @@ mod tests {
                     input: serde_json::json!({"command": "pwd"}),
                     reason: None,
                     blocked_path: None,
+                    input_truncated: None,
                 },
             )
             .unwrap();
