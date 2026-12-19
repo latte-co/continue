@@ -912,6 +912,28 @@ mod tests {
         assert!(!text.contains("description:"));
         assert!(!text.contains("---"));
     }
+    #[tokio::test]
+    async fn continue_sessions_platform_instructions_preserve_direct_native_session_file_reads() {
+        let dir = tempfile::Builder::new()
+            .prefix("ct-sk-")
+            .tempdir_in("/tmp")
+            .unwrap();
+        let (_listener, _sock) = crate::cli_tools::provision_and_bind(dir.path()).unwrap();
+        let text = platform_instructions(dir.path());
+        crate::cli_tools::cleanup_socket(dir.path());
+
+        assert!(text.contains("# Continue Sessions (`latte-continue`)"));
+        assert!(text.contains("session://<host>/<session_id>"));
+        assert!(text.contains("~/.claude/projects/**/*.jsonl"));
+        assert!(text.contains("~/.codex/sessions/**"));
+        assert!(text.contains("NOT restricted by this skill"));
+        assert!(
+            !text.contains(
+                "Never attempt to enumerate, read, or message unreferenced conversations"
+            ),
+            "platform prompt must not forbid reading local native CLI session files"
+        );
+    }
     #[test]
     fn imports_enforce_entry_byte_and_depth_boundaries_without_partial_installations() {
         for (case, accepted) in [

@@ -1571,7 +1571,7 @@ fn neutralize_closing_tags(text: &str) -> String {
 fn print_usage() {
     println!(
         "Usage: latte-continue <command> [options]\n\n\
-         Continue conversation tools (scoped to explicitly @-referenced conversations):\n  \
+         Continue conversation tools (for Continue `session://` conversations attached via `@`; does not restrict normal file tools on native local CLI session files):\n  \
          hosts                                              List connected & cached hosts\n  \
          list [--host <host|all>] [--query <q>] [--limit N] List @-authorized conversations\n  \
          search <query> [--host <host|all>] [--session REF] Search across @-authorized sessions\n  \
@@ -2384,7 +2384,9 @@ fn render_human(resp: CliWireResponse) {
                 eprintln!("Warning: {w}");
             }
             if sessions.is_empty() {
-                println!("No authorized @-referenced conversations found.");
+                println!(
+                    "No authorized @-referenced Continue conversations found (latte-continue only lists Continue session:// references; native local CLI session files on this host are read with normal file tools)."
+                );
                 return;
             }
             for s in sessions {

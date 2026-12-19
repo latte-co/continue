@@ -220,8 +220,11 @@ async fn cross_host_peer_bridge_cli_redaction_and_offline_snapshot_fallback() {
     )
     .await;
     assert!(
-        unauthorized_show.starts_with("ERR(") && unauthorized_show.contains("未获授权"),
-        "expected unauthorized error before @ mention, got: {unauthorized_show}"
+        unauthorized_show.starts_with("ERR(")
+            && unauthorized_show.contains("未获授权")
+            && unauthorized_show.contains("`latte-continue` 仅用于访问")
+            && unauthorized_show.contains("~/.claude/projects/**/*.jsonl"),
+        "expected scoped unauthorized error distinguishing native local CLI session files before @ mention, got: {unauthorized_show}"
     );
     let unauthorized_send = run_turn(
         &mut devbox_ctl,
