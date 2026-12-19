@@ -923,20 +923,28 @@ mod tests {
         crate::cli_tools::cleanup_socket(dir.path());
 
         assert!(text.contains("# Continue Sessions (`latte-continue`)"));
+        assert!(text.contains("# Continue Schedules (`latte-continue schedule`)"));
         assert!(text.contains("## Trigger & Activation"));
-        assert!(text.contains("session://<host>/<session_id>"));
-        assert!(text.contains("do not activate this skill"));
-        assert!(text.contains("do not apply this skill's `@`-reference requirement"));
+        assert!(text.contains(
+            "The prompt contains an attached Continue conversation reference (`session://`)."
+        ));
         assert!(
-            !text.contains(
-                "Never attempt to enumerate, read, or message unreferenced conversations"
-            ),
-            "platform prompt must not impose a global ban outside Continue Sessions trigger"
+            text.contains(
+                "The user explicitly requests access to or interaction with a Continue task conversation."
+            )
         );
-        for foreign in [".claude", ".codex", "jsonl"] {
+        assert!(text.contains("Otherwise, this skill does not apply."));
+        for forbidden in [
+            "Never attempt to enumerate, read, or message unreferenced conversations",
+            "explicitly refers to",
+            "do not run `latte-continue`",
+            ".claude",
+            ".codex",
+            "jsonl",
+        ] {
             assert!(
-                !text.contains(foreign),
-                "Continue Sessions skill must not contain foreign agent session logic ({foreign})"
+                !text.contains(forbidden),
+                "Continue Sessions platform instructions must not contain `{forbidden}`"
             );
         }
     }

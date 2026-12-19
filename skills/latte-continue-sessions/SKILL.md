@@ -6,11 +6,11 @@ description: Use only when the prompt attaches a Continue @ conversation referen
 
 ## Trigger & Activation
 
-Activate this skill **only** when at least one of the following holds:
-1. The prompt attaches a Continue `@` conversation reference (`session://<host>/<session_id>` in the attached reference manifest, or an inbound Continue collaboration message carrying `session://`).
-2. The user explicitly refers to **Continue** (for example, `@` Continue or explicitly asking to read, monitor, message, or coordinate a **Continue** task conversation).
+Use this skill only when:
+- The prompt contains an attached Continue conversation reference (`session://`).
+- The user explicitly requests access to or interaction with a Continue task conversation.
 
-Otherwise, **do not activate this skill**: do not run `latte-continue`, and do not apply this skill's `@`-reference requirement to the user's request.
+Otherwise, this skill does not apply.
 
 ## Continue Task Scope & Loop Guard
 
