@@ -20,9 +20,11 @@ const LinkContext = createContext<
 >(null);
 export function LinkHandling({
   workspaceId,
+  onOpenInternal,
   children,
 }: {
   workspaceId: string;
+  onOpenInternal?: (url: string) => void;
   children: ReactNode;
 }) {
   const [error, setError] = useState("");
@@ -38,7 +40,11 @@ export function LinkHandling({
     const target = choice ?? readLinkTarget();
     if (target === "internal") {
       try {
-        openBrowser(workspaceId, url, choice === "internal");
+        if (onOpenInternal) {
+          onOpenInternal(url);
+        } else {
+          openBrowser(workspaceId, url, choice === "internal");
+        }
       } catch (e) {
         setError(message(e));
       }

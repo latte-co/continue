@@ -1,12 +1,22 @@
 //! App-owned browser surfaces. Remote pages never receive main-WebView capabilities.
 use serde::{Deserialize, Serialize};
-use tauri::{Emitter, Manager, Webview, WebviewUrl, webview::WebviewBuilder};
+use tauri::{Manager, Webview, WebviewUrl, webview::WebviewBuilder};
 
 fn caller(view: &Webview) -> Result<(), String> {
-    if view.label() != "main" {
+    if !crate::windows::is_workbench_webview_label(view.label()) {
         return Err("浏览器操作只能由工作台发起".into());
     }
     Ok(())
+}
+
+fn owner_webview(app: &tauri::AppHandle, browser_name: &str) -> String {
+    app.state::<Tools>()
+        .owners
+        .lock()
+        .ok()
+        .and_then(|owners| owners.get(browser_name).cloned())
+        .filter(|owner| app.get_webview(owner).is_some())
+        .unwrap_or_else(|| "main".to_owned())
 }
 pub(crate) fn check_caller(view: &Webview) -> Result<(), String> {
     caller(view)
@@ -130,8 +140,10 @@ struct BrowserEvent {
     record: bool,
 }
 fn notify(view: &Webview, id: String, url: String, title: Option<String>, record: bool) {
-    let _ = view.app_handle().emit_to(
-        "main",
+    let target = owner_webview(view.app_handle(), view.label());
+    crate::windows::emit_to_workbench_webview(
+        view.app_handle(),
+        &target,
         "browser-location",
         BrowserEvent {
             id,
@@ -187,12 +199,17 @@ pub async fn browser_create(
     } else {
         parse_url(&url, dev.as_ref())?
     };
+    let owner_label = view.label().to_owned();
+    if let Ok(mut owners) = app.state::<Tools>().owners.lock() {
+        owners.insert(name.clone(), owner_label);
+    }
     if let Ok(mut external) = app.state::<Tools>().external.lock() {
         external.init_tab(&name, &initial, std::time::Instant::now());
     }
     let page_id = id.clone();
     let title_id = id.clone();
     let popup_id = id.clone();
+    let popup_name = name.clone();
     let popup_app = app.clone();
     let popup_dev = dev.clone();
     let navigation_app = app.clone();
@@ -229,8 +246,10 @@ pub async fn browser_create(
                 .map(|mut external| external.note_page_load(view.label(), payload.url()))
                 .unwrap_or(false);
             if invalidated {
-                let _ = view.app_handle().emit_to(
-                    "main",
+                let target = owner_webview(view.app_handle(), view.label());
+                crate::windows::emit_to_workbench_webview(
+                    view.app_handle(),
+                    &target,
                     "browser-external-app-invalidated",
                     serde_json::json!({ "id": id }),
                 );
@@ -265,8 +284,10 @@ pub async fn browser_create(
         })
         .on_new_window(move |url, _| {
             if allowed(&url, popup_dev.as_ref()) {
-                let _ = popup_app.emit_to(
-                    "main",
+                let target = owner_webview(&popup_app, &popup_name);
+                crate::windows::emit_to_workbench_webview(
+                    &popup_app,
+                    &target,
                     "browser-new-tab",
                     BrowserEvent {
                         id: popup_id.clone(),
@@ -288,6 +309,9 @@ pub async fn browser_create(
     ) {
         Ok(browser) => browser,
         Err(error) => {
+            if let Ok(mut owners) = app.state::<Tools>().owners.lock() {
+                owners.remove(&name);
+            }
             if let Ok(mut external) = app.state::<Tools>().external.lock() {
                 external.remove(&name);
             }
@@ -433,8 +457,10 @@ pub async fn browser_action(
             .map(|mut external| external.invalidate_slot(&name))
             .unwrap_or(false)
     {
-        let _ = view.app_handle().emit_to(
-            "main",
+        let target = owner_webview(view.app_handle(), &name);
+        crate::windows::emit_to_workbench_webview(
+            view.app_handle(),
+            &target,
             "browser-external-app-invalidated",
             serde_json::json!({ "id": id }),
         );
@@ -766,7 +792,11 @@ async fn prepare_external_app(
             "browserView": browser_ptr.to_string(),
             "triggeredAtUs": captured.triggered_at_us,
         });
-        let bridge_view = app.get_webview("main").or_else(|| app.get_webview(name))?;
+        let owner = owner_webview(app, name);
+        let bridge_view = app
+            .get_webview(&owner)
+            .or_else(|| app.get_webview("main"))
+            .or_else(|| app.get_webview(name))?;
         let (result, _) =
             super::browser_native::run(&bridge_view, "resolve-app", &query.to_string(), false)
                 .await
@@ -900,13 +930,14 @@ fn request_external_app(
             }
         };
         if let Some((event, is_visible)) = emitted {
+            let target = owner_webview(&app, &name);
             if is_visible
-                && let Some(main) = app.get_webview("main")
-                && main.window().is_focused().unwrap_or(false)
+                && let Some(owner_view) = app.get_webview(&target)
+                && owner_view.window().is_focused().unwrap_or(false)
             {
-                let _ = main.set_focus();
+                let _ = owner_view.set_focus();
             }
-            let _ = app.emit_to("main", "browser-external-app", event);
+            crate::windows::emit_to_workbench_webview(&app, &target, "browser-external-app", event);
         }
     });
 }
@@ -915,6 +946,7 @@ fn request_external_app(
 pub struct Tools {
     operation: tokio::sync::Mutex<()>,
     suppressed: std::sync::Mutex<std::collections::HashMap<String, String>>,
+    owners: std::sync::Mutex<std::collections::HashMap<String, String>>,
     external: std::sync::Mutex<ExternalAppStore>,
 }
 #[tauri::command]
@@ -1006,6 +1038,9 @@ pub(crate) fn close_all(app: &tauri::AppHandle) {
     if let Ok(mut ignored) = app.state::<Tools>().suppressed.lock() {
         ignored.clear();
     }
+    if let Ok(mut owners) = app.state::<Tools>().owners.lock() {
+        owners.clear();
+    }
     if let Ok(mut external) = app.state::<Tools>().external.lock() {
         external.clear();
     }
@@ -1015,10 +1050,51 @@ pub(crate) fn close_all(app: &tauri::AppHandle) {
         }
     }
 }
+
+pub(crate) fn close_for_owner(app: &tauri::AppHandle, owner_label: &str) {
+    let owned_names: Vec<String> = if let Ok(mut owners) = app.state::<Tools>().owners.lock() {
+        let matched: Vec<String> = owners
+            .iter()
+            .filter(|(_, owner)| *owner == owner_label)
+            .map(|(name, _)| name.clone())
+            .collect();
+        for name in &matched {
+            owners.remove(name);
+        }
+        matched
+    } else {
+        Vec::new()
+    };
+    if owned_names.is_empty() {
+        return;
+    }
+    if let Ok(mut ignored) = app.state::<Tools>().suppressed.lock() {
+        for name in &owned_names {
+            ignored.remove(name);
+        }
+    }
+    if let Ok(mut external) = app.state::<Tools>().external.lock() {
+        for name in &owned_names {
+            external.remove(name);
+        }
+    }
+    for name in owned_names {
+        if let Some(browser) = app.get_webview(&name) {
+            let _ = browser.close();
+        }
+    }
+}
+
 #[tauri::command]
 pub async fn browser_close(view: Webview, id: String) -> Result<(), String> {
     caller(&view)?;
     let name = label(&id)?;
+    view.app_handle()
+        .state::<Tools>()
+        .owners
+        .lock()
+        .map_err(|e| e.to_string())?
+        .remove(&name);
     view.app_handle()
         .state::<Tools>()
         .suppressed

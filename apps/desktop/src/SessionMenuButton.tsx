@@ -8,9 +8,15 @@ import type { HostedSession } from "./sessionNavigation";
 
 export function SessionMenuButton({
   state,
+  isDetachedTaskWindow = false,
+  onDetachTask,
+  onDockTaskBack,
   onCreateSchedule,
 }: {
   state: Workbench;
+  isDetachedTaskWindow?: boolean;
+  onDetachTask?: () => void;
+  onDockTaskBack?: () => void;
   onCreateSchedule?: (session: HostedSession) => void;
 }) {
   const trigger = useRef<HTMLButtonElement>(null);
@@ -58,6 +64,9 @@ export function SessionMenuButton({
           point={anchor.point}
           align="end"
           trigger={trigger.current}
+          isDetachedTaskWindow={isDetachedTaskWindow}
+          onDetachTask={onDetachTask}
+          onDockTaskBack={onDockTaskBack}
           close={() => setAnchor(null)}
           onCreateSchedule={onCreateSchedule}
         />

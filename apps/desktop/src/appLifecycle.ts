@@ -2,6 +2,7 @@ import { useEffect, useRef } from "react";
 import { listen } from "@tauri-apps/api/event";
 import { invoke } from "@tauri-apps/api/core";
 import { native } from "./api";
+import { currentWebviewEventTarget } from "./tauriEventTarget";
 
 type Participant = {
   label: string;
@@ -68,28 +69,42 @@ export function useAppLifecycle() {
   useEffect(() => {
     if (!native) return;
     let disposed = false;
+    const target = currentWebviewEventTarget();
     const listeners = [
-      listen<string>("app-close-requested", async ({ payload: requestId }) => {
-        if (disposed) return;
-        let error: string | null = null;
-        try {
-          await appClose.run();
-        } catch (cause) {
-          error = cause instanceof Error ? cause.message : String(cause);
-        }
-        if (!disposed)
-          await invoke("app_close_ready", { requestId, error }).catch(() =>
-            appClose.resume(),
-          );
-      }),
-      listen("app-close-cancelled", () => {
-        if (!disposed) appClose.resume();
-      }),
+      listen<string>(
+        "app-close-requested",
+        async ({ payload: requestId }) => {
+          if (disposed) return;
+          let error: string | null = null;
+          try {
+            await appClose.run();
+          } catch (cause) {
+            error = cause instanceof Error ? cause.message : String(cause);
+          }
+          if (!disposed)
+            await invoke("app_close_ready", { requestId, error }).catch(() =>
+              appClose.resume(),
+            );
+        },
+        { target },
+      ),
+      listen(
+        "app-close-cancelled",
+        () => {
+          if (!disposed) appClose.resume();
+        },
+        { target },
+      ),
     ];
     return () => {
       disposed = true;
-      for (const listener of listeners)
-        void listener.then((unlisten) => unlisten());
+      for (const listener of listeners) {
+        void listener
+          .then((unlisten) =>
+            Promise.resolve(unlisten()).catch(() => undefined),
+          )
+          .catch(() => undefined);
+      }
     };
   }, []);
 }

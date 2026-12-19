@@ -49,6 +49,11 @@ import { ProjectActions } from "./ProjectActions";
 import { RemoteProjectIcon } from "./RemoteProjectIcon";
 import type { HostedProject } from "./projectCatalog";
 import { message, request } from "./api";
+import {
+  findDetachedTaskWindow,
+  focusDetachedWindow,
+  useDetachedWindows,
+} from "./detachedWindows";
 import { statusNames } from "./Conversation";
 import type { Session } from "./protocol";
 import type { SubagentsState } from "./useSubagents";
@@ -82,6 +87,7 @@ export function Sidebar({
   statusCenter,
   onOpenSchedules,
   onCreateSchedule,
+  onDetachSession,
 }: {
   state: Workbench;
   subagents?: SubagentsState;
@@ -90,7 +96,9 @@ export function Sidebar({
   statusCenter?: React.ReactNode;
   onOpenSchedules?: () => void;
   onCreateSchedule?: (session: HostedSession) => void;
+  onDetachSession?: (session: HostedSession) => void;
 }) {
+  const detachedWindows = useDetachedWindows();
   const visible = state.sidebarOpen;
   const navRef = useRef<HTMLDivElement>(null);
   const [navScrolled, setNavScrolled] = useState(false);
@@ -659,6 +667,17 @@ export function Sidebar({
                 ...old,
                 [projectOrderKey({ hostId: s.hostId, id: s.project_id })]: true,
               }));
+            const detachedWin = findDetachedTaskWindow(
+              detachedWindows,
+              s.hostId,
+              s.id,
+            );
+            if (detachedWin) {
+              void focusDetachedWindow(detachedWin.label).then((focused) => {
+                if (!focused) state.openSession(s);
+              });
+              return;
+            }
             state.openSession(s);
           }}
           onContextMenu={(e) => {
@@ -1377,6 +1396,9 @@ export function Sidebar({
           session={menuSession}
           agentState={liveSessionState(menuSession)}
           point={sessionContext.point}
+          onDetachTask={
+            onDetachSession ? () => onDetachSession(menuSession) : undefined
+          }
           state={{
             ...state,
             sessionAction: async (hostId, action) => {
