@@ -29,7 +29,7 @@ export function ApprovalCard({
 }: {
   request: Request;
   resolved?: boolean;
-  decision?: "allowed" | "denied" | "expired";
+  decision?: "allowed" | "denied" | "expired" | "cancelled";
   tool?: ToolActivity;
   disabled?: boolean;
   busy?: boolean;
@@ -107,19 +107,41 @@ export function ApprovalCard({
     kind === "bash" ? "是否允许运行以下命令？" : `是否允许${label}？`;
   const status = !resolved
     ? "等待审批"
-    : decision === "denied"
-      ? "已拒绝"
-      : decision !== "allowed"
-        ? "审批已过期"
-        : tool?.status === "failed"
-          ? "执行失败"
-          : tool?.status === "completed"
-            ? "已完成"
-            : tool?.status === "pending"
-              ? "已允许 · 执行中"
-              : tool?.status === "unconfirmed"
-                ? "已允许 · 结果待确认"
-                : "已允许";
+    : decision === "cancelled"
+      ? "已取消"
+      : decision === "denied"
+        ? "已拒绝"
+        : decision !== "allowed"
+          ? "审批已过期"
+          : tool?.status === "failed"
+            ? "执行失败"
+            : tool?.status === "completed"
+              ? "已完成"
+              : tool?.status === "pending"
+                ? "已允许 · 执行中"
+                : tool?.status === "unconfirmed"
+                  ? "已允许 · 结果待确认"
+                  : "已允许";
+  const inputTruncated = request.input_truncated === true;
+  const reasonText = request.reason?.trim() || undefined;
+  const blockedPath = request.blocked_path?.trim() || undefined;
+  const reasonNote =
+    inputTruncated || reasonText || blockedPath ? (
+      <div className="approval-reason">
+        {inputTruncated && (
+          <p className="approval-reason-text">
+            该操作的参数超出完整展示或传输上限，无法确认全部内容，仅支持拒绝。
+          </p>
+        )}
+        {reasonText && <p className="approval-reason-text">{reasonText}</p>}
+        {blockedPath && (
+          <p className="approval-blocked-path">
+            <span>受限路径：</span>
+            <code>{blockedPath}</code>
+          </p>
+        )}
+      </div>
+    ) : null;
   const parameters = (
     <details className="approval-parameters">
       <summary>
@@ -190,6 +212,7 @@ export function ApprovalCard({
           role="region"
           aria-label={`${label.replace(/\s+/g, " ")}的详情`}
         >
+          {reasonNote}
           <ToolDetailBody
             tool={effectiveTool}
             loadContext={loadContext}
@@ -209,6 +232,7 @@ export function ApprovalCard({
         <span>{category}</span>
       </header>
       <p className="approval-summary">{question}</p>
+      {reasonNote}
       <ToolDetailBody
         tool={requestTool}
         projectPath={projectPath}
@@ -221,20 +245,23 @@ export function ApprovalCard({
           <Button
             variant="subtle"
             size="sm"
+            busy={inputTruncated && busy}
             disabled={disabled || busy}
             onClick={() => onDecision(false)}
           >
-            拒绝
+            {inputTruncated && busy ? "处理中…" : "拒绝"}
           </Button>
-          <Button
-            variant="primary"
-            size="sm"
-            busy={busy}
-            disabled={disabled || busy}
-            onClick={() => onDecision(true)}
-          >
-            {busy ? "处理中…" : "允许一次"}
-          </Button>
+          {!inputTruncated && (
+            <Button
+              variant="primary"
+              size="sm"
+              busy={busy}
+              disabled={disabled || busy}
+              onClick={() => onDecision(true)}
+            >
+              {busy ? "处理中…" : "允许一次"}
+            </Button>
+          )}
         </div>
       </footer>
     </section>

@@ -126,11 +126,17 @@ pub enum Action {
         tool_use_id: Option<String>,
         tool: String,
         input: Value,
+        reason: Option<String>,
+        blocked_path: Option<String>,
     },
     /// Authoritative native decision, or failure to submit a requested decision.
     ApprovalReply {
         id: String,
         result: Result<bool, String>,
+    },
+    /// The native agent withdrew a pending approval or question request.
+    InteractionCancelled {
+        id: String,
     },
     Question {
         id: String,

@@ -61,6 +61,14 @@ def emit(value):
                 if status in ('completed','failed','stopped','killed'):
                     native_tasks.discard(task_id)
         print(json.dumps(value),flush=True)
+def emit_batch(values):
+    global last_result_error
+    with output_lock:
+        for value in values:
+            if value.get('type')=='result' and not value.get('parent_tool_use_id'):
+                last_result_error=bool(value.get('is_error')) or str(value.get('subtype','')).startswith('error')
+        sys.stdout.write(''.join(json.dumps(v)+'\n' for v in values))
+        sys.stdout.flush()
 native_id='11111111-1111-4111-8111-111111111111'
 resume_id=next((arg.split('=',1)[1] for arg in sys.argv if arg.startswith('--resume=')),None)
 if '--fork-session' in sys.argv:
@@ -88,6 +96,25 @@ if '--fork-session' in sys.argv or (resume_id and side_process):
             rewritten.append(json.dumps(entry))
         store.write_text('\n'.join(rewritten)+('\n' if rewritten else ''))
 readonly='--safe-mode' in sys.argv
+def resolve_effective_permission_mode():
+    override = os.environ.get('LATTE_FIXTURE_EFFECTIVE_PERMISSION_MODE')
+    if override:
+        return override
+    if readonly:
+        return 'plan'
+    cli_mode = next((a.split('=',1)[1] for a in sys.argv if a.startswith('--permission-mode=')), None)
+    if cli_mode:
+        return cli_mode
+    settings_path = os.path.join(os.getcwd(), '.claude/settings.json')
+    if os.path.isfile(settings_path):
+        with open(settings_path) as f:
+            mode = json.load(f).get('permissions', {}).get('defaultMode')
+            if mode:
+                return mode
+    return 'default'
+effective_permission_mode = resolve_effective_permission_mode()
+init_permission_mode_override = os.environ.get('LATTE_FIXTURE_INIT_PERMISSION_MODE')
+sys_init_permission_mode_override = os.environ.get('LATTE_FIXTURE_SYSTEM_INIT_PERMISSION_MODE')
 if side_process:
     assert os.environ.get('CLAUDE_CODE_DISABLE_CRON') == '1'
     assert json.loads(pathlib.Path(sys.argv[sys.argv.index('--settings')+1]).read_text())['env'].get('CLAUDE_CODE_DISABLE_CRON') == '1'
@@ -252,7 +279,14 @@ for line in sys.stdin:
                 for child in sorted(skills_dir.iterdir()):
                     if (child/'SKILL.md').is_file() and all(c['name']!=child.name for c in discovered_commands):
                         discovered_commands.append({'name':child.name,'description':f'Configured skill {child.name}','argumentHint':'[task]'})
-        emit({'type':'control_response','response':{'subtype':'success','request_id':value['request_id'],'response':{'current_permission_mode':'plan' if readonly else 'default','commands':discovered_commands}}})
+        init_payload={'commands':discovered_commands}
+        if init_permission_mode_override == '__OMIT__':
+            pass
+        elif init_permission_mode_override is not None:
+            init_payload['current_permission_mode'] = init_permission_mode_override
+        else:
+            init_payload['current_permission_mode'] = effective_permission_mode
+        emit({'type':'control_response','response':{'subtype':'success','request_id':value['request_id'],'response':init_payload}})
     elif value['type']=='user':
         text=value['message']['content']
         managed_user_prompt(text)
@@ -261,7 +295,11 @@ for line in sys.stdin:
         metadata({'type':'user','message':{'content':text},'sessionId':native_id})
         if persisted_ai_title: metadata({'type':'ai-title','aiTitle':persisted_ai_title,'sessionId':native_id})
         if name: metadata({'type':'custom-title','customTitle':name,'sessionId':native_id})
-        emit({'type':'system','subtype':'init','session_id':native_id,'tools':['Read','Glob','Grep','Skill'] if readonly else [],'mcp_servers':[]})
+        sys_init_mode = effective_permission_mode if sys_init_permission_mode_override is None else sys_init_permission_mode_override
+        sys_init_event = {'type':'system','subtype':'init','session_id':native_id,'tools':['Read','Glob','Grep','Skill'] if readonly else [],'mcp_servers':[]}
+        if sys_init_mode != '__OMIT__':
+            sys_init_event['permissionMode'] = sys_init_mode
+        emit(sys_init_event)
         if text=='model-skill-call':
             assert '--disable-slash-commands' not in sys.argv
             emit({'type':'assistant','message':{'content':[{'type':'tool_use','id':'skill-call-1','name':'Skill','input':{'skill':'review-code-changes'}}]}})
@@ -688,6 +726,72 @@ for line in sys.stdin:
         elif text=='approve':
             emit({'type':'assistant','message':{'content':[{'type':'tool_use','id':'tool-1','name':'Write','input':{'file_path':'approved.txt','content':'approved'}}]}})
             emit({'type':'control_request','request_id':'permission-1','request':{'subtype':'can_use_tool','tool_use_id':'tool-1','tool_name':'Write','input':{'file_path':'approved.txt','content':'approved'}}})
+        elif text=='approve-with-reason':
+            emit({'type':'assistant','message':{'content':[{'type':'tool_use','id':'tool-reason','name':'Bash','input':{'command':'rm -rf /outside/path'}}]}})
+            emit({'type':'control_request','request_id':'permission-reason','request':{'subtype':'can_use_tool','tool_use_id':'tool-reason','tool_name':'Bash','input':{'command':'rm -rf /outside/path'},'decision_reason':'Dangerous removal requires confirmation even in bypassPermissions mode.','blocked_path':'/outside/path'}})
+        elif text=='approve-cancel':
+            emit({'type':'assistant','message':{'content':[{'type':'tool_use','id':'tool-cancel','name':'Bash','input':{'command':'echo cancelled'}}]}})
+            emit({'type':'control_request','request_id':'permission-cancel','request':{'subtype':'can_use_tool','tool_use_id':'tool-cancel','tool_name':'Bash','input':{'command':'echo cancelled'}}})
+            def cancel_later():
+                deadline = time.time() + 10
+                while time.time() < deadline and not os.path.exists('cancel-approval.trigger'):
+                    time.sleep(0.02)
+                emit({'type':'control_cancel_request','request_id':'permission-cancel'})
+                emit({'type':'assistant','message':{'content':[{'type':'text','text':'APPROVAL_CANCELLED_CONTINUED'}]}})
+                emit({'type':'result','subtype':'success','is_error':False})
+            threading.Thread(target=cancel_later,daemon=True).start()
+        elif text=='approve-cancel-same-batch':
+            emit_batch([
+                {'type':'assistant','message':{'content':[{'type':'tool_use','id':'tool-sb-1','name':'Bash','input':{'command':'echo same-batch'}}]}},
+                {'type':'control_request','request_id':'permission-sb-1','request':{'subtype':'can_use_tool','tool_use_id':'tool-sb-1','tool_name':'Bash','input':{'command':'echo same-batch'}}},
+                {'type':'control_cancel_request','request_id':'permission-sb-1'},
+                {'type':'assistant','message':{'content':[{'type':'text','text':'SAME_BATCH_APPROVAL_CANCELLED_OK'}]}},
+                {'type':'result','subtype':'success','is_error':False},
+            ])
+        elif text=='question-cancel-same-batch':
+            q_in={'questions':[{'question':'Proceed?','header':'Confirm','multiSelect':False,'options':[{'label':'Yes','description':'Continue'},{'label':'No','description':'Stop'}]}]}
+            emit_batch([
+                {'type':'assistant','message':{'content':[{'type':'tool_use','id':'q-sb-1','name':'AskUserQuestion','input':q_in}]}},
+                {'type':'control_request','request_id':'question-sb-1','request':{'subtype':'can_use_tool','tool_use_id':'q-sb-1','tool_name':'AskUserQuestion','input':q_in}},
+                {'type':'control_cancel_request','request_id':'question-sb-1'},
+                {'type':'assistant','message':{'content':[{'type':'text','text':'SAME_BATCH_QUESTION_CANCELLED_OK'}]}},
+                {'type':'result','subtype':'success','is_error':False},
+            ])
+        elif text=='approve-parallel-cancel-same-batch':
+            emit_batch([
+                {'type':'assistant','message':{'content':[{'type':'tool_use','id':'tool-par-a','name':'Bash','input':{'command':'echo a'}},{'type':'tool_use','id':'tool-par-b','name':'Bash','input':{'command':'echo b'}}]}},
+                {'type':'control_request','request_id':'perm-par-a','request':{'subtype':'can_use_tool','tool_use_id':'tool-par-a','tool_name':'Bash','input':{'command':'echo a'}}},
+                {'type':'control_request','request_id':'perm-par-b','request':{'subtype':'can_use_tool','tool_use_id':'tool-par-b','tool_name':'Bash','input':{'command':'echo b'}}},
+                {'type':'control_cancel_request','request_id':'perm-par-a'},
+            ])
+        elif text=='approve-secret-boundary':
+            secret=os.environ.get('ANTHROPIC_AUTH_TOKEN','')
+            assert secret, 'expected ANTHROPIC_AUTH_TOKEN for boundary redaction test'
+            reason_val=('R'*1010)+secret+('Z'*40)
+            path_val='/'+('p'*1009)+'/'+secret+'/tail'
+            emit({'type':'assistant','message':{'content':[{'type':'tool_use','id':'tool-secret','name':'Bash','input':{'command':'echo secret'}}]}})
+            emit({'type':'control_request','request_id':'perm-secret','request':{'subtype':'can_use_tool','tool_use_id':'tool-secret','tool_name':'Bash','input':{'command':'echo secret'},'decision_reason':reason_val,'blocked_path':path_val}})
+        elif text in ('approve-near-wire-limit', 'approve-oversized-600k', 'approve-row-read-boundary', 'approve-oversized-2m'):
+            size = (512 * 1024 - 300) if text=='approve-near-wire-limit' else (600 * 1024) if text=='approve-oversized-600k' else (2 * 1024 * 1024 - 1146) if text=='approve-row-read-boundary' else (2200 * 1024)
+            req_id = 'perm-' + text
+            emit({'type':'assistant','message':{'content':[{'type':'tool_use','id':'tool-'+text,'name':'Write','input':{'file_path':'oversized.txt','content':'X'*64}}]}})
+            emit({'type':'control_request','request_id':req_id,'request':{'subtype':'can_use_tool','tool_use_id':'tool-'+text,'tool_name':'Write','input':{'file_path':'oversized.txt','content':'X'*size},'decision_reason':'D'*900,'blocked_path':'/outside/oversized.txt'}})
+        elif text=='status-downgrade':
+            emit({'type':'system','subtype':'status','status':None,'permissionMode':'default'})
+            emit({'type':'assistant','message':{'content':[{'type':'text','text':'STATUS_DOWNGRADE_OK'}]}})
+            emit({'type':'result','subtype':'success','is_error':False})
+        elif text=='question-cancel':
+            question_input={'questions':[{'question':'Proceed?','header':'Confirm','multiSelect':False,'options':[{'label':'Yes','description':'Continue'},{'label':'No','description':'Stop'}]}]}
+            emit({'type':'assistant','message':{'content':[{'type':'tool_use','id':'question-cancel-tool','name':'AskUserQuestion','input':question_input}]}})
+            emit({'type':'control_request','request_id':'question-cancel','request':{'subtype':'can_use_tool','tool_use_id':'question-cancel-tool','tool_name':'AskUserQuestion','input':question_input}})
+            def cancel_question_later():
+                deadline = time.time() + 10
+                while time.time() < deadline and not os.path.exists('cancel-question.trigger'):
+                    time.sleep(0.02)
+                emit({'type':'control_cancel_request','request_id':'question-cancel'})
+                emit({'type':'assistant','message':{'content':[{'type':'text','text':'QUESTION_CANCELLED_CONTINUED'}]}})
+                emit({'type':'result','subtype':'success','is_error':False})
+            threading.Thread(target=cancel_question_later,daemon=True).start()
         elif text in ('receipt-background-unconfirmed', 'receipt-background-xml-close', 'receipt-background-tool-log-spoof'):
             background_mode=text
             emit({'type':'assistant','parent_tool_use_id':None,'message':{'content':[{'type':'tool_use','id':'bash-receipt','name':'Bash','input':{'command':'sleep 60','description':'Receipt sleep','run_in_background':True}}]}})
@@ -712,6 +816,11 @@ for line in sys.stdin:
                 with open('question-answers.json','w') as f:json.dump(updated['answers'],f)
             emit({'type':'user','message':{'content':[{'type':'tool_result','tool_use_id':'question-tool','content':'answered' if allowed else 'skipped','is_error':not allowed}]}})
             emit({'type':'assistant','message':{'content':[{'type':'text','text':'QUESTION_ANSWERED' if allowed else 'QUESTION_SKIPPED'}]}})
+            emit({'type':'result','subtype':'success','is_error':False})
+            continue
+        if value['response']['request_id'] in ('permission-reason', 'perm-par-b', 'perm-secret', 'perm-approve-near-wire-limit', 'perm-approve-oversized-600k', 'perm-approve-row-read-boundary', 'perm-approve-oversized-2m'):
+            emit({'type':'user','message':{'content':[{'type':'tool_result','tool_use_id':'tool-reason','content':'allowed' if allowed else 'denied','is_error':not allowed}]}})
+            emit({'type':'assistant','message':{'content':[{'type':'text','text':'APPROVED_OK' if allowed else 'DENIED_OK'}]}})
             emit({'type':'result','subtype':'success','is_error':False})
             continue
         if allowed:

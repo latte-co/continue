@@ -9,6 +9,7 @@ export function QuestionCard({
   request,
   resolved,
   answers,
+  cancelled,
   disabled,
   busy,
   record = false,
@@ -17,6 +18,7 @@ export function QuestionCard({
   request: QuestionRequest;
   resolved?: boolean;
   answers?: QuestionAnswer[] | null;
+  cancelled?: boolean;
   disabled?: boolean;
   busy?: boolean;
   record?: boolean;
@@ -68,11 +70,13 @@ export function QuestionCard({
           <span className="activity-status">
             {!resolved
               ? "等待回答"
-              : answers === undefined
-                ? "问题已过期"
-                : answers === null
-                  ? "已跳过"
-                  : "已回答"}
+              : cancelled
+                ? "已取消"
+                : answers === undefined
+                  ? "问题已过期"
+                  : answers === null
+                    ? "已跳过"
+                    : "已回答"}
           </span>
           <ChevronRight size={13} className="activity-chevron" />
         </summary>

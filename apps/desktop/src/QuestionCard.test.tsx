@@ -116,6 +116,16 @@ it("shows saved answers, skipped and expired states without live controls or HTM
     />,
   );
   expect(screen.getByText("已跳过")).toBeTruthy();
+  view.rerender(
+    <QuestionCard
+      request={request}
+      resolved
+      answers={null}
+      cancelled
+      onAnswer={vi.fn()}
+    />,
+  );
+  expect(screen.getByText("已取消")).toBeTruthy();
   view.rerender(<QuestionCard request={request} resolved onAnswer={vi.fn()} />);
   expect(screen.getByText("问题已过期")).toBeTruthy();
 });

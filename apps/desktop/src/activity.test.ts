@@ -4,6 +4,7 @@ import {
   activityTranscript,
   countWrittenFileLines,
   diffStringLines,
+  isProcessActivity,
   netToolsDiffStat,
   toolDisplayParts,
   toolGroupLabel,
@@ -558,4 +559,23 @@ it("counts POSIX trailing-newline Write creations without adding an extra blank 
     added: 3,
     removed: 0,
   });
+});
+
+it("keeps permission mode downgrade notices out of folded process activity", () => {
+  const downgradeNotice =
+    "请求的权限模式「完全访问权限」未生效，Claude 当前以「请求批准」运行（可能受主机策略、环境变量或安全限制影响）。";
+  expect(
+    isProcessActivity({
+      key: 2,
+      type: "event",
+      value: { kind: "notice", text: downgradeNotice },
+    }),
+  ).toBe(false);
+  expect(
+    isProcessActivity({
+      key: 3,
+      type: "event",
+      value: { kind: "notice", text: "普通过程提示" },
+    }),
+  ).toBe(true);
 });

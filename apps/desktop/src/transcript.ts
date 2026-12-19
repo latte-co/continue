@@ -103,7 +103,8 @@ export type Item =
       value: Event["event"];
       resolved?: boolean;
       answers?: QuestionAnswer[] | null;
-      decision?: "allowed" | "denied" | "expired";
+      cancelled?: boolean;
+      decision?: "allowed" | "denied" | "expired" | "cancelled";
     };
 export function appendEvents(existing: Event[], incoming: Event[]): Event[] {
   // Overlapping poll and history windows can repeat inside either side of a
@@ -174,14 +175,27 @@ export function transcript(
   const resolved = new Map(
     events.flatMap((e) =>
       e.event.kind === "approval_resolved"
-        ? [[e.event.request_id, e.event.allow] as const]
+        ? [
+            [
+              e.event.request_id,
+              { allow: e.event.allow, cancelled: e.event.cancelled === true },
+            ] as const,
+          ]
         : [],
     ),
   );
   const answered = new Map(
     events.flatMap(({ event }) =>
       event.kind === "question_resolved"
-        ? [[event.request_id, event.answers] as const]
+        ? [
+            [
+              event.request_id,
+              {
+                answers: event.answers,
+                cancelled: event.cancelled === true,
+              },
+            ] as const,
+          ]
         : [],
     ),
   );
@@ -261,25 +275,29 @@ export function transcript(
       if (last?.type === "assistant") last.text += event.text;
       else items.push({ key: seq, type: "assistant", text: event.text });
     } else if (event.kind === "question") {
+      const answer = answered.get(event.request_id);
       items.push({
         key: seq,
         type: "event",
         value: event,
-        resolved:
-          answered.has(event.request_id) || terminal.some((end) => end > seq),
-        answers: answered.get(event.request_id),
+        resolved: !!answer || terminal.some((end) => end > seq),
+        answers: answer?.answers,
+        ...(answer?.cancelled ? { cancelled: true } : {}),
       });
     } else if (event.kind === "approval") {
       const inactive = terminal.some((end) => end > seq);
+      const resolution = resolved.get(event.request_id);
       items.push({
         key: seq,
         type: "event",
         value: event,
-        resolved: inactive || resolved.has(event.request_id),
-        decision: resolved.has(event.request_id)
-          ? resolved.get(event.request_id)
-            ? "allowed"
-            : "denied"
+        resolved: inactive || !!resolution,
+        decision: resolution
+          ? resolution.cancelled
+            ? "cancelled"
+            : resolution.allow
+              ? "allowed"
+              : "denied"
           : inactive
             ? "expired"
             : undefined,

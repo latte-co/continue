@@ -334,8 +334,22 @@ impl Redactor {
             | EventKind::Notice { text }
             | EventKind::User { text, .. }
             | EventKind::QueuedMessageSent { text, .. } => *text = self.text(text),
-            EventKind::Tool { input, .. } | EventKind::Approval { input, .. } => {
+            EventKind::Tool { input, .. } => {
                 self.json(input);
+            }
+            EventKind::Approval {
+                input,
+                reason,
+                blocked_path,
+                ..
+            } => {
+                self.json(input);
+                if let Some(text) = reason {
+                    *text = self.text(text);
+                }
+                if let Some(path) = blocked_path {
+                    *path = self.text(path);
+                }
             }
             EventKind::ToolResult { content, .. } => {
                 if let Value::Array(blocks) = content {
@@ -726,6 +740,7 @@ mod tests {
             serde_json::json!({"kind":"tool","id":"text","name":"approval","input":{"body":"text"}}),
             serde_json::json!({"kind":"tool_result","id":"text","content":[{"type":"text","text":"text","extra":{"value":"text"}}],"is_error":false}),
             serde_json::json!({"kind":"state","status":"running","message":"text"}),
+            serde_json::json!({"kind":"approval","request_id":"approval","tool":"Bash","input":{"command":"text"},"reason":"text blocked","blocked_path":"/tmp/text/file"}),
             serde_json::json!({"kind":"approval_resolved","request_id":"approval","allow":true}),
         ];
         for value in cases {
@@ -734,6 +749,10 @@ mod tests {
             assert_eq!(redacted["kind"], value["kind"]);
             for key in ["id", "name", "request_id", "status"] {
                 assert_eq!(redacted[key], value[key]);
+            }
+            if value["kind"] == "approval" {
+                assert_eq!(redacted["reason"], format!("{MASK} blocked"));
+                assert_eq!(redacted["blocked_path"], format!("/tmp/{MASK}/file"));
             }
             if value["kind"] == "tool_result" {
                 assert_eq!(redacted["content"][0]["type"], "text");
