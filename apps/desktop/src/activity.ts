@@ -51,7 +51,9 @@ export function isProcessActivity(item: ActivityItem): boolean {
   if (item.value.kind === "progress" || item.value.kind === "usage")
     return true;
   return (
-    item.value.kind === "notice" && !/^已加载 Skill：\S+$/.test(item.value.text)
+    item.value.kind === "notice" &&
+    !/^已加载 Skill：\S+$/.test(item.value.text) &&
+    !item.value.text.startsWith("请求的权限模式「")
   );
 }
 

@@ -1575,7 +1575,7 @@ impl TurnState {
                     let public_id = uuid::Uuid::new_v4().to_string();
                     self.pending
                         .insert(public_id.clone(), (id, original.clone(), None));
-                    let redacted_event = config.redact_event(EventKind::Approval {
+                    let mut redacted_event = config.redact_event(EventKind::Approval {
                         request_id: public_id,
                         tool_use_id,
                         tool,
@@ -1583,6 +1583,53 @@ impl TurnState {
                         reason,
                         blocked_path,
                     })?;
+                    if let EventKind::Approval {
+                        reason,
+                        blocked_path,
+                        ..
+                    } = &mut redacted_event
+                    {
+                        if let Some(text) = reason {
+                            let bounded: String = text.chars().take(1024).collect();
+                            *text = bounded;
+                        }
+                        if let Some(path) = blocked_path {
+                            let bounded: String = path.chars().take(1024).collect();
+                            *path = bounded;
+                        }
+                    }
+                    let wire = serde_json::to_vec(&redacted_event)?.len();
+                    if wire > crate::store::WHOLE_EVENT_WIRE {
+                        let saved = if let EventKind::Approval {
+                            reason,
+                            blocked_path,
+                            ..
+                        } = &mut redacted_event
+                            && (reason.is_some() || blocked_path.is_some())
+                        {
+                            Some((reason.take(), blocked_path.take()))
+                        } else {
+                            None
+                        };
+                        if let Some((saved_reason, saved_blocked_path)) = saved
+                            && serde_json::to_vec(&redacted_event)?.len()
+                                > crate::store::WHOLE_EVENT_WIRE
+                            && let EventKind::Approval {
+                                reason,
+                                blocked_path,
+                                ..
+                            } = &mut redacted_event
+                        {
+                            *reason = saved_reason;
+                            *blocked_path = saved_blocked_path;
+                        }
+                        if serde_json::to_vec(&redacted_event)?.len()
+                            > crate::store::ROW_READ_BYTES as usize
+                        {
+                            redacted_event =
+                                crate::store::preview_oversized_approval(&redacted_event)?;
+                        }
+                    }
                     let sid = session_id.to_owned();
                     db_async(database, move |s| {
                         s.event(&sid, redacted_event)?;
@@ -2072,9 +2119,20 @@ impl Process {
                     bail!("单轮Agent不能宣称常驻会话Ready");
                 }
             }
+            // Flush before and after interaction resolution/cancellation actions so
+            // same-batch `Approval`/`Question` -> `InteractionCancelled`/`ApprovalReply`
+            // -> `Finished` sequences execute in strict native arrival order.
+            let interaction_barrier = matches!(
+                action,
+                Action::InteractionCancelled { .. } | Action::ApprovalReply { .. }
+            );
+            if interaction_barrier && !batch.is_empty() {
+                self.apply_batch(std::mem::take(&mut batch), database, id)
+                    .await?;
+            }
             let finished = matches!(action, Action::Finished { .. });
             batch.push(action);
-            if finished {
+            if finished || interaction_barrier {
                 self.apply_batch(std::mem::take(&mut batch), database, id)
                     .await?;
             }
@@ -2177,6 +2235,8 @@ impl Process {
                                     .then(|| request_id.clone())
                             },
                         ) {
+                            self.state.flush_text(database, id, "").await?;
+                            self.state.flush_main_events(database, id).await?;
                             self.record_approval(database, id, request_id, allow)?;
                         }
                         if let Some(pending) = pending_reply

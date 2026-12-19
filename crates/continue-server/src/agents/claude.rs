@@ -261,7 +261,6 @@ pub struct Claude {
     side_read_only: bool,
     requested_permission_mode: Option<String>,
     reported_permission_mode: Option<String>,
-    init_permission_mode_checked: bool,
     renaming: Option<(String, String)>,
     rename_result_title: Option<String>,
     streamed: bool,
@@ -338,14 +337,45 @@ impl Claude {
     }
     fn reconcile_permission_mode(
         &mut self,
-        actual: Option<&str>,
+        actual: &Value,
+        source: PermissionModeSource,
         output: &mut Vec<Action>,
     ) -> Result<()> {
-        let Some(actual) = actual.map(str::trim).filter(|mode| !mode.is_empty()) else {
+        let parsed = if actual.is_null() {
+            None
+        } else if let Some(mode) = actual.as_str().map(str::trim).filter(|m| !m.is_empty()) {
+            Some(mode)
+        } else {
+            if self.side_read_only {
+                bail!("Claude 未确认侧边聊天的只读权限，请检查 CLI 版本和权限设置");
+            }
+            if let Some(requested) = self.requested_permission_mode.as_deref() {
+                bail!(
+                    "Claude 返回了无效的权限模式（请求：{}），请检查 CLI 版本或主机权限策略",
+                    permission_mode_label(requested)
+                );
+            }
             return Ok(());
         };
+        let Some(actual) = parsed else {
+            if self.side_read_only && source == PermissionModeSource::InitHandshake {
+                bail!("Claude 未确认侧边聊天的只读权限，请检查 CLI 版本和权限设置");
+            }
+            if let Some(requested) = self.requested_permission_mode.as_deref()
+                && source == PermissionModeSource::InitHandshake
+                && (matches!(canonical_permission_mode(requested), "plan" | "dontAsk")
+                    || !is_known_claude_permission_mode(requested))
+            {
+                bail!(
+                    "Claude 未确认所选权限模式（请求：{}，未返回当前权限模式），请检查 CLI 版本或主机权限策略",
+                    permission_mode_label(requested)
+                );
+            }
+            return Ok(());
+        };
+        let canonical_actual = canonical_permission_mode(actual);
         if self.side_read_only {
-            if actual != "plan" {
+            if canonical_actual != "plan" {
                 bail!("Claude 未确认侧边聊天的只读权限，请检查 CLI 版本和权限设置");
             }
             return Ok(());
@@ -353,21 +383,20 @@ impl Claude {
         let Some(requested) = self.requested_permission_mode.as_deref() else {
             return Ok(());
         };
-        let first_check = !self.init_permission_mode_checked;
-        self.init_permission_mode_checked = true;
-        if canonical_permission_mode(actual) == canonical_permission_mode(requested) {
-            self.reported_permission_mode = Some(actual.to_owned());
+        let canonical_requested = canonical_permission_mode(requested);
+        if canonical_actual == canonical_requested {
+            self.reported_permission_mode = Some(canonical_actual.to_owned());
             return Ok(());
         }
-        if first_check && matches!(requested, "plan" | "dontAsk") {
+        if !claude_permission_mode_safe_fallback(requested, actual) {
             bail!(
                 "Claude 未确认所选权限模式（请求：{}，实际：{}），请检查 CLI 版本或主机权限策略",
                 permission_mode_label(requested),
                 permission_mode_label(actual)
             );
         }
-        if self.reported_permission_mode.as_deref() != Some(actual) {
-            self.reported_permission_mode = Some(actual.to_owned());
+        if self.reported_permission_mode.as_deref() != Some(canonical_actual) {
+            self.reported_permission_mode = Some(canonical_actual.to_owned());
             output.push(Action::Event(EventKind::Notice {
                 text: format!(
                     "请求的权限模式「{}」未生效，Claude 当前以「{}」运行（可能受主机策略、环境变量或安全限制影响）。",
@@ -613,7 +642,6 @@ impl AgentAdapter for Claude {
         self.native_session_id = resume.map(str::to_owned);
         self.requested_permission_mode = None;
         self.reported_permission_mode = None;
-        self.init_permission_mode_checked = false;
         self.set_accounting_model(
             config
                 .model
@@ -1575,7 +1603,8 @@ impl Claude {
                     return Ok(vec![Action::Commands(commands)]);
                 }
                 self.reconcile_permission_mode(
-                    m["response"]["response"]["current_permission_mode"].as_str(),
+                    &m["response"]["response"]["current_permission_mode"],
+                    PermissionModeSource::InitHandshake,
                     &mut output,
                 )?;
                 if matches!(self.phase, Phase::Initializing(_) | Phase::Opening) {
@@ -1678,7 +1707,18 @@ impl Claude {
                 if let Some(model) = bounded_field(&m, "model", 256) {
                     self.set_accounting_model(Some(model));
                 }
-                self.reconcile_permission_mode(m["permissionMode"].as_str(), &mut output)?;
+                self.reconcile_permission_mode(
+                    &m["permissionMode"],
+                    PermissionModeSource::SystemInit,
+                    &mut output,
+                )?;
+            }
+            "system" if m["subtype"] == "status" && m["parent_tool_use_id"].is_null() => {
+                self.reconcile_permission_mode(
+                    &m["permissionMode"],
+                    PermissionModeSource::SystemStatus,
+                    &mut output,
+                )?;
             }
             "system" if m["subtype"] == "session_state_changed" => {
                 self.session_state = m["state"].as_str().map(str::to_owned);
@@ -1852,9 +1892,9 @@ impl Claude {
                             Err(_) => output.push(write_action(json!({"type":"control_response","response":{"subtype":"success","request_id":id,"response":{"behavior":"deny","message":"Continue 无法读取问题参数；请重新提出有效的问题"}}}))?),
                         }
                     } else {
-                        let reason = bounded_trimmed_field(request, "decision_reason", 1024)
-                            .or_else(|| bounded_trimmed_field(request, "description", 1024));
-                        let blocked_path = bounded_trimmed_field(request, "blocked_path", 1024);
+                        let reason = trimmed_field(request, "decision_reason")
+                            .or_else(|| trimmed_field(request, "description"));
+                        let blocked_path = trimmed_field(request, "blocked_path");
                         output.push(Action::Approval {
                             id,
                             tool_use_id: request["tool_use_id"].as_str().map(str::to_owned),
@@ -2253,8 +2293,42 @@ fn native_task_id(message: &Value) -> Result<&str> {
         .filter(|id| !id.is_empty() && id.len() <= 256)
         .context("无效的 Claude 后台任务标识")
 }
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PermissionModeSource {
+    InitHandshake,
+    SystemInit,
+    SystemStatus,
+}
 fn canonical_permission_mode(mode: &str) -> &str {
     if mode == "manual" { "default" } else { mode }
+}
+fn is_known_claude_permission_mode(mode: &str) -> bool {
+    matches!(
+        canonical_permission_mode(mode),
+        "default" | "acceptEdits" | "plan" | "auto" | "dontAsk" | "bypassPermissions"
+    )
+}
+/// Returns `true` only when `actual` is strictly no wider than `requested` and
+/// preserves restrictive non-interactive / read-only mode contracts.
+fn claude_permission_mode_safe_fallback(requested: &str, actual: &str) -> bool {
+    let requested = canonical_permission_mode(requested);
+    let actual = canonical_permission_mode(actual);
+    if requested == actual {
+        return true;
+    }
+    match requested {
+        "plan" | "dontAsk" => false,
+        "default" => matches!(actual, "plan" | "dontAsk"),
+        "acceptEdits" => matches!(actual, "plan" | "dontAsk" | "default"),
+        "auto" => matches!(actual, "plan" | "dontAsk" | "default" | "acceptEdits"),
+        "bypassPermissions" => {
+            matches!(
+                actual,
+                "plan" | "dontAsk" | "default" | "acceptEdits" | "auto"
+            )
+        }
+        _ => false,
+    }
 }
 fn permission_mode_label(mode: &str) -> &str {
     match mode {
@@ -2273,12 +2347,12 @@ fn bounded_field(value: &Value, key: &str, limit: usize) -> Option<String> {
         .filter(|s| !s.is_empty())
         .map(|s| s.chars().take(limit).collect())
 }
-fn bounded_trimmed_field(value: &Value, key: &str, limit: usize) -> Option<String> {
+fn trimmed_field(value: &Value, key: &str) -> Option<String> {
     value[key]
         .as_str()
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .map(|s| s.chars().take(limit).collect())
+        .map(str::to_owned)
 }
 fn extract_content_text(content: &Value) -> String {
     match content {
@@ -6154,6 +6228,36 @@ mod tests {
                 && blocked_path.is_none()
         ));
 
+        let long_reason = format!("{}SECRET_TAIL", "x".repeat(1200));
+        let long_path = format!("/{}/secret", "d".repeat(1200));
+        let unclipped = message(
+            &mut adapter,
+            json!({
+                "type": "control_request",
+                "request_id": "req-long",
+                "request": {
+                    "subtype": "can_use_tool",
+                    "tool_use_id": "tool-long",
+                    "tool_name": "Bash",
+                    "input": {"command": "echo hi"},
+                    "decision_reason": long_reason,
+                    "blocked_path": long_path
+                }
+            }),
+        )
+        .unwrap();
+        assert!(matches!(
+            &unclipped[..],
+            [Action::Approval {
+                reason: Some(reason),
+                blocked_path: Some(path),
+                ..
+            }] if reason.len() > 1024
+                && reason.ends_with("SECRET_TAIL")
+                && path.len() > 1024
+                && path.ends_with("/secret")
+        ));
+
         let cancelled = message(
             &mut adapter,
             json!({
@@ -6223,15 +6327,44 @@ mod tests {
                 "type": "system",
                 "subtype": "init",
                 "session_id": "11111111-1111-4111-8111-111111111111",
-                "permissionMode": "default"
+                "permissionMode": "manual"
             }),
         )
         .unwrap();
         assert!(
             !sys_same
                 .iter()
-                .any(|action| matches!(action, Action::Event(EventKind::Notice { .. })))
+                .any(|action| matches!(action, Action::Event(EventKind::Notice { .. }))),
+            "manual and default must deduplicate canonically"
         );
+        // Runtime system/status transition to another narrower mode emits a new notice;
+        // subagent system/status frames are ignored.
+        let subagent_status = message(
+            &mut downgraded,
+            json!({
+                "type": "system",
+                "subtype": "status",
+                "parent_tool_use_id": "sub-1",
+                "permissionMode": "plan"
+            }),
+        )
+        .unwrap();
+        assert!(subagent_status.is_empty());
+        let status_downgrade = message(
+            &mut downgraded,
+            json!({
+                "type": "system",
+                "subtype": "status",
+                "status": null,
+                "permissionMode": "plan"
+            }),
+        )
+        .unwrap();
+        assert!(status_downgrade.iter().any(|action| matches!(
+            action,
+            Action::Event(EventKind::Notice { text })
+                if text.contains("完全访问权限") && text.contains("计划模式")
+        )));
 
         // 2. manual and default are canonical aliases -> no spurious warning.
         let mut manual = Claude::default();
@@ -6257,27 +6390,138 @@ mod tests {
                 .any(|action| matches!(action, Action::Event(EventKind::Notice { .. })))
         );
 
-        // 3. Restrictive modes (plan / dontAsk) fail closed on initial handshake mismatch.
+        // 3. Restrictive modes (plan / dontAsk) fail closed on mismatch, missing/empty/non-string
+        // latte-init mode, AND contradictory system/init after a matching latte-init.
         for restrictive in ["plan", "dontAsk"] {
-            let mut adapter = Claude::default();
-            adapter
+            for bad_init in [
+                json!({ "current_permission_mode": "default" }),
+                json!({}),
+                json!({ "current_permission_mode": null }),
+                json!({ "current_permission_mode": "   " }),
+                json!({ "current_permission_mode": 42 }),
+            ] {
+                let mut adapter = Claude::default();
+                adapter
+                    .command("claude", "/tmp", None, &make_config(Some(restrictive)))
+                    .unwrap();
+                adapter.advance(Input::Start { prompt: "go" }).unwrap();
+                let Err(err) = message(
+                    &mut adapter,
+                    json!({
+                        "type": "control_response",
+                        "response": {
+                            "request_id": "latte-init",
+                            "subtype": "success",
+                            "response": bad_init
+                        }
+                    }),
+                ) else {
+                    panic!("restrictive mode {restrictive} must fail closed on {bad_init}");
+                };
+                assert!(
+                    err.to_string().contains("未确认所选权限模式")
+                        || err.to_string().contains("无效的权限模式")
+                );
+            }
+
+            // Contradictory startup frames: latte-init confirms restrictive mode,
+            // then system/init contradicts it -> must STILL fail closed!
+            let mut contradictory = Claude::default();
+            contradictory
                 .command("claude", "/tmp", None, &make_config(Some(restrictive)))
                 .unwrap();
-            adapter.advance(Input::Start { prompt: "go" }).unwrap();
-            let Err(err) = message(
-                &mut adapter,
+            contradictory
+                .advance(Input::Start { prompt: "go" })
+                .unwrap();
+            message(
+                &mut contradictory,
                 json!({
                     "type": "control_response",
                     "response": {
                         "request_id": "latte-init",
                         "subtype": "success",
-                        "response": { "current_permission_mode": "default" }
+                        "response": { "current_permission_mode": restrictive }
                     }
                 }),
+            )
+            .unwrap();
+            let Err(err) = message(
+                &mut contradictory,
+                json!({
+                    "type": "system",
+                    "subtype": "init",
+                    "session_id": "11111111-1111-4111-8111-111111111111",
+                    "permissionMode": "default"
+                }),
             ) else {
-                panic!("restrictive mode {restrictive} must fail closed on mismatch");
+                panic!("contradictory system/init for {restrictive} must fail closed");
             };
             assert!(err.to_string().contains("未确认所选权限模式"));
+        }
+
+        // 4. Unauthorized permission widening must ALWAYS fail closed (latte-init, system/init, system/status).
+        for (requested, widened) in [
+            ("default", "acceptEdits"),
+            ("default", "auto"),
+            ("default", "bypassPermissions"),
+            ("manual", "bypassPermissions"),
+            ("acceptEdits", "auto"),
+            ("acceptEdits", "bypassPermissions"),
+            ("auto", "bypassPermissions"),
+            ("bypassPermissions", "unknownMode"),
+        ] {
+            let mut init_widened = Claude::default();
+            init_widened
+                .command("claude", "/tmp", None, &make_config(Some(requested)))
+                .unwrap();
+            init_widened.advance(Input::Start { prompt: "go" }).unwrap();
+            assert!(
+                message(
+                    &mut init_widened,
+                    json!({
+                        "type": "control_response",
+                        "response": {
+                            "request_id": "latte-init",
+                            "subtype": "success",
+                            "response": { "current_permission_mode": widened }
+                        }
+                    }),
+                )
+                .is_err(),
+                "widening {requested} -> {widened} on latte-init must fail closed"
+            );
+
+            let mut runtime_widened = Claude::default();
+            runtime_widened
+                .command("claude", "/tmp", None, &make_config(Some(requested)))
+                .unwrap();
+            runtime_widened
+                .advance(Input::Start { prompt: "go" })
+                .unwrap();
+            message(
+                &mut runtime_widened,
+                json!({
+                    "type": "control_response",
+                    "response": {
+                        "request_id": "latte-init",
+                        "subtype": "success",
+                        "response": { "current_permission_mode": requested }
+                    }
+                }),
+            )
+            .unwrap();
+            assert!(
+                message(
+                    &mut runtime_widened,
+                    json!({
+                        "type": "system",
+                        "subtype": "status",
+                        "permissionMode": widened
+                    }),
+                )
+                .is_err(),
+                "widening {requested} -> {widened} on system/status must fail closed"
+            );
         }
     }
 }

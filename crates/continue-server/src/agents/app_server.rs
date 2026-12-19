@@ -938,7 +938,7 @@ impl AppServer {
                     .as_str()
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
-                    .map(|s| s.chars().take(1024).collect());
+                    .map(str::to_owned);
                 Ok(vec![Action::Approval {
                     id,
                     tool_use_id,

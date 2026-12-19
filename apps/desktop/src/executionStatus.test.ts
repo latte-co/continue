@@ -169,3 +169,94 @@ it("shares actual phase and tool status with subagent conversations while termin
     subagentExecutionStatus({ ...child, status: "unknown" }, "s", [], false),
   ).toBe("连接已断开，状态待确认");
 });
+
+it("clears cancelled approval and question tools from pending status while preserving parallel or allowed tools", () => {
+  const bash = {
+    kind: "tool",
+    id: "t-bash",
+    name: "Bash",
+    input: { command: "echo hi" },
+  } as const;
+  const read = {
+    kind: "tool",
+    id: "t-read",
+    name: "Read",
+    input: { file_path: "a.ts" },
+  } as const;
+  const approval = {
+    kind: "approval",
+    request_id: "req-1",
+    tool_use_id: "t-bash",
+    tool: "Bash",
+    input: { command: "echo hi" },
+  } as const;
+
+  // Cancelled approval clears t-bash even when no tool_result follows.
+  expect(
+    executionStatus(
+      session,
+      events(bash, approval, {
+        kind: "approval_resolved",
+        request_id: "req-1",
+        allow: false,
+        cancelled: true,
+      }),
+      true,
+    ),
+  ).toBe("等待响应…");
+
+  // Parallel in-flight tool remains reflected when only one approval is cancelled.
+  expect(
+    executionStatus(
+      session,
+      events(bash, read, approval, {
+        kind: "approval_resolved",
+        request_id: "req-1",
+        allow: false,
+        cancelled: true,
+      }),
+      true,
+    ),
+  ).toBe("正在读取文件…");
+
+  // Normal allowed approval keeps the tool active until tool_result arrives.
+  expect(
+    executionStatus(
+      session,
+      events(bash, approval, {
+        kind: "approval_resolved",
+        request_id: "req-1",
+        allow: true,
+      }),
+      true,
+    ),
+  ).toBe("正在运行命令…");
+
+  // Cancelled question clears its AskUserQuestion tool from pending status.
+  expect(
+    executionStatus(
+      session,
+      events(
+        {
+          kind: "tool",
+          id: "t-q",
+          name: "AskUserQuestion",
+          input: {},
+        },
+        {
+          kind: "question",
+          request_id: "q-1",
+          tool_use_id: "t-q",
+          questions: [],
+        },
+        {
+          kind: "question_resolved",
+          request_id: "q-1",
+          answers: null,
+          cancelled: true,
+        },
+      ),
+      true,
+    ),
+  ).toBe("等待响应…");
+});

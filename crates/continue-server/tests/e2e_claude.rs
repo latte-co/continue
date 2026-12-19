@@ -1934,6 +1934,473 @@ async fn permission_mode_downgrade_notice_and_restrictive_mode_fail_closed() {
     )));
 }
 
+#[tokio::test]
+async fn same_batch_interaction_cancel_and_parallel_cancel_preserve_order() {
+    let host = Host::start().await;
+    let mut client = host.client().await;
+    let project = tempfile::tempdir().unwrap();
+    let id = session(&mut client, project.path()).await;
+
+    // 1. Approval + control_cancel_request + result in the exact same stdout flush.
+    assert!(matches!(
+        ask(
+            &mut client,
+            Request::Send {
+                provider: None,
+                session_id: id.clone(),
+                request_id: "same-batch-approval-cancel".into(),
+                text: "approve-cancel-same-batch".into(),
+                model: None,
+                effort: None,
+                permission_mode: Some("bypassPermissions".into()),
+            }
+        )
+        .await,
+        Response::Accepted { duplicate: false }
+    ));
+    let completed = wait(&mut client, &id, Status::Completed).await;
+    let approval_req_id = completed
+        .iter()
+        .find_map(|e| match &e.event {
+            EventKind::Approval {
+                request_id,
+                tool_use_id: Some(tid),
+                ..
+            } if tid == "tool-sb-1" => Some(request_id.clone()),
+            _ => None,
+        })
+        .expect("same-batch approval event must be recorded");
+    assert!(completed.iter().any(|e| matches!(
+        &e.event,
+        EventKind::ApprovalResolved {
+            request_id,
+            allow: false,
+            cancelled: Some(true),
+        } if request_id == &approval_req_id
+    )));
+    assert!(completed.iter().any(|e| matches!(
+        &e.event,
+        EventKind::Text { text } if text.contains("SAME_BATCH_APPROVAL_CANCELLED_OK")
+    )));
+
+    // 2. AskUserQuestion + control_cancel_request + result in the exact same stdout flush.
+    assert!(matches!(
+        ask(
+            &mut client,
+            Request::Send {
+                provider: None,
+                session_id: id.clone(),
+                request_id: "same-batch-question-cancel".into(),
+                text: "question-cancel-same-batch".into(),
+                model: None,
+                effort: None,
+                permission_mode: Some("bypassPermissions".into()),
+            }
+        )
+        .await,
+        Response::Accepted { duplicate: false }
+    ));
+    let completed_q = wait(&mut client, &id, Status::Completed).await;
+    let question_req_id = completed_q
+        .iter()
+        .find_map(|e| match &e.event {
+            EventKind::Question {
+                request_id,
+                tool_use_id: Some(tid),
+                ..
+            } if tid == "q-sb-1" => Some(request_id.clone()),
+            _ => None,
+        })
+        .expect("same-batch question event must be recorded");
+    assert!(completed_q.iter().any(|e| matches!(
+        &e.event,
+        EventKind::QuestionResolved {
+            request_id,
+            answers: None,
+            cancelled: Some(true),
+        } if request_id == &question_req_id
+    )));
+    assert!(completed_q.iter().any(|e| matches!(
+        &e.event,
+        EventKind::Text { text } if text.contains("SAME_BATCH_QUESTION_CANCELLED_OK")
+    )));
+
+    // 3. Parallel approvals (req-a, req-b) + cancel(req-a) in one batch:
+    // req-a resolves as cancelled while req-b stays Waiting and remains actionable.
+    assert!(matches!(
+        ask(
+            &mut client,
+            Request::Send {
+                provider: None,
+                session_id: id.clone(),
+                request_id: "same-batch-parallel-cancel".into(),
+                text: "approve-parallel-cancel-same-batch".into(),
+                model: None,
+                effort: None,
+                permission_mode: Some("bypassPermissions".into()),
+            }
+        )
+        .await,
+        Response::Accepted { duplicate: false }
+    ));
+    let waiting = wait(&mut client, &id, Status::Waiting).await;
+    let req_a = waiting
+        .iter()
+        .find_map(|e| match &e.event {
+            EventKind::Approval {
+                request_id,
+                tool_use_id: Some(tid),
+                ..
+            } if tid == "tool-par-a" => Some(request_id.clone()),
+            _ => None,
+        })
+        .expect("parallel req-a");
+    let req_b = waiting
+        .iter()
+        .find_map(|e| match &e.event {
+            EventKind::Approval {
+                request_id,
+                tool_use_id: Some(tid),
+                ..
+            } if tid == "tool-par-b" => Some(request_id.clone()),
+            _ => None,
+        })
+        .expect("parallel req-b");
+    assert!(waiting.iter().any(|e| matches!(
+        &e.event,
+        EventKind::ApprovalResolved {
+            request_id,
+            allow: false,
+            cancelled: Some(true),
+        } if request_id == &req_a
+    )));
+    assert!(matches!(
+        ask(
+            &mut client,
+            Request::Approve {
+                session_id: id.clone(),
+                request_id: req_b,
+                allow: true,
+            }
+        )
+        .await,
+        Response::Ok
+    ));
+    let finished = wait(&mut client, &id, Status::Completed).await;
+    assert!(finished.iter().any(|e| matches!(
+        &e.event,
+        EventKind::Text { text } if text.contains("APPROVED_OK")
+    )));
+}
+
+#[tokio::test]
+async fn approval_secret_crossing_1024_boundary_is_redacted_before_truncation() {
+    let secret = "sk-ant-boundary-secret-9876543210-secretvalue";
+    let host = Host::start().await;
+    let mut client = host.client().await;
+    let project = tempfile::tempdir().unwrap();
+    let id = session(&mut client, project.path()).await;
+
+    let mut env = std::collections::BTreeMap::new();
+    env.insert("ANTHROPIC_AUTH_TOKEN".into(), secret.into());
+    assert!(matches!(
+        ask(
+            &mut client,
+            Request::Send {
+                provider: Some(continue_protocol::TurnProvider::Configured {
+                    provider: None,
+                    environment: continue_protocol::AgentEnvironment(env),
+                }),
+                session_id: id.clone(),
+                request_id: "secret-boundary".into(),
+                text: "approve-secret-boundary".into(),
+                model: None,
+                effort: None,
+                permission_mode: Some("default".into()),
+            }
+        )
+        .await,
+        Response::Accepted { duplicate: false }
+    ));
+    let waiting = wait(&mut client, &id, Status::Waiting).await;
+    let (req_id, reason, blocked_path) = waiting
+        .iter()
+        .find_map(|e| match &e.event {
+            EventKind::Approval {
+                request_id,
+                reason: Some(reason),
+                blocked_path: Some(blocked_path),
+                ..
+            } => Some((request_id.clone(), reason.clone(), blocked_path.clone())),
+            _ => None,
+        })
+        .expect("redacted approval event");
+    assert!(reason.chars().count() <= 1024);
+    assert!(blocked_path.chars().count() <= 1024);
+    assert!(
+        !reason.contains("sk-ant-boundary"),
+        "reason leaked: {reason}"
+    );
+    assert!(
+        !blocked_path.contains("sk-ant-boundary"),
+        "blocked_path leaked: {blocked_path}"
+    );
+    assert!(
+        reason.contains("[redacted]"),
+        "reason missing mask: {reason}"
+    );
+    assert!(
+        blocked_path.contains("[redacted]"),
+        "blocked_path missing mask: {blocked_path}"
+    );
+
+    // Verify raw persisted SQLite rows contain no prefix or full secret either.
+    let db = rusqlite::Connection::open(host.directory.path().join("state.sqlite")).unwrap();
+    let mut stmt = db
+        .prepare("SELECT data FROM events WHERE session_id = ?1")
+        .unwrap();
+    let rows: Vec<String> = stmt
+        .query_map([&id], |r| r.get(0))
+        .unwrap()
+        .map(|r| r.unwrap())
+        .collect();
+    assert!(!rows.is_empty());
+    for raw in &rows {
+        assert!(
+            !raw.contains("sk-ant-boundary"),
+            "SQLite event leaked secret prefix: {raw}"
+        );
+    }
+
+    let approve_resp = ask(
+        &mut client,
+        Request::Approve {
+            session_id: id.clone(),
+            request_id: req_id,
+            allow: false,
+        },
+    )
+    .await;
+    assert!(
+        matches!(approve_resp, Response::Ok),
+        "unexpected: {approve_resp:?}"
+    );
+    wait(&mut client, &id, Status::Completed).await;
+}
+
+#[tokio::test]
+async fn oversized_approvals_stay_actionable_and_never_degrade_to_notice() {
+    let host = Host::start().await;
+    let mut client = host.client().await;
+    let project = tempfile::tempdir().unwrap();
+
+    for prompt in [
+        "approve-near-wire-limit",
+        "approve-oversized-600k",
+        "approve-oversized-2m",
+    ] {
+        let id = session(&mut client, project.path()).await;
+        assert!(matches!(
+            ask(
+                &mut client,
+                Request::Send {
+                    provider: None,
+                    session_id: id.clone(),
+                    request_id: format!("req-{prompt}"),
+                    text: prompt.into(),
+                    model: None,
+                    effort: None,
+                    permission_mode: Some("default".into()),
+                }
+            )
+            .await,
+            Response::Accepted { duplicate: false }
+        ));
+        let waiting = wait(&mut client, &id, Status::Waiting).await;
+        let req_id = waiting
+            .iter()
+            .rev()
+            .find_map(|e| match &e.event {
+                EventKind::Approval {
+                    request_id, tool, ..
+                } if tool == "Write" => Some(request_id.clone()),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("{prompt} must present an actionable Approval event"));
+        assert!(
+            !waiting.iter().any(|e| matches!(
+                &e.event,
+                EventKind::Notice { text } if text.contains("超过展示上限") || text.contains("超过读取上限")
+            )),
+            "{prompt} must never degrade Approval to Notice"
+        );
+        // History endpoint (following `needs_earlier` when a >256 KiB approval spans
+        // into the preceding page) must also return an actionable Approval event.
+        let mut hist_events = Vec::new();
+        let mut before = None;
+        loop {
+            let Response::History {
+                events: page,
+                needs_earlier,
+                before: next_before,
+                ..
+            } = ask(
+                &mut client,
+                Request::History {
+                    session_id: id.clone(),
+                    before,
+                },
+            )
+            .await
+            else {
+                panic!("expected History response");
+            };
+            hist_events.extend(page);
+            if !needs_earlier || next_before.is_none() {
+                break;
+            }
+            before = next_before;
+        }
+        assert!(
+            hist_events.iter().any(|e| matches!(
+                &e.event,
+                EventKind::Approval { request_id, .. } if request_id == &req_id
+            )),
+            "history for {prompt} must preserve Approval request_id"
+        );
+        assert!(
+            !hist_events.iter().any(|e| matches!(
+                &e.event,
+                EventKind::Notice { text } if text.contains("超过展示上限") || text.contains("超过读取上限")
+            )),
+            "history for {prompt} must never degrade Approval to Notice"
+        );
+        let approve_resp = ask(
+            &mut client,
+            Request::Approve {
+                session_id: id.clone(),
+                request_id: req_id,
+                // Inputs over MAX_FRAME (2 MiB) cannot be echoed back as updatedInput,
+                // but the compacted Approval remains actionable so denying unblocks Waiting.
+                allow: prompt != "approve-oversized-2m",
+            },
+        )
+        .await;
+        assert!(
+            matches!(approve_resp, Response::Ok),
+            "{prompt} approve failed: {approve_resp:?}"
+        );
+        wait(&mut client, &id, Status::Completed).await;
+    }
+}
+
+#[tokio::test]
+async fn contradictory_startup_modes_widening_and_runtime_status_downgrade() {
+    let project = tempfile::tempdir().unwrap();
+
+    // 1. Contradictory startup frames: latte-init says plan, system/init says default -> fail closed.
+    let contradictory_host = Host::start_with_environment(&[
+        (
+            "LATTE_FIXTURE_INIT_PERMISSION_MODE",
+            std::ffi::OsStr::new("plan"),
+        ),
+        (
+            "LATTE_FIXTURE_SYSTEM_INIT_PERMISSION_MODE",
+            std::ffi::OsStr::new("default"),
+        ),
+    ])
+    .await;
+    let mut client = contradictory_host.client().await;
+    let sid = session(&mut client, project.path()).await;
+    assert!(matches!(
+        ask(
+            &mut client,
+            Request::Send {
+                provider: None,
+                session_id: sid.clone(),
+                request_id: "contradictory-plan".into(),
+                text: "hello".into(),
+                model: None,
+                effort: None,
+                permission_mode: Some("plan".into()),
+            }
+        )
+        .await,
+        Response::Accepted { duplicate: false }
+    ));
+    let failed = wait(&mut client, &sid, Status::Failed).await;
+    assert!(failed.iter().any(|e| matches!(
+        &e.event,
+        EventKind::State {
+            status: Status::Failed,
+            message: Some(message),
+        } if message.contains("未确认所选权限模式")
+    )));
+
+    // 2. Unauthorized widening: user requests default, CLI reports bypassPermissions -> fail closed.
+    let widened_host = Host::start_with_environment(&[(
+        "LATTE_FIXTURE_EFFECTIVE_PERMISSION_MODE",
+        std::ffi::OsStr::new("bypassPermissions"),
+    )])
+    .await;
+    let mut widened_client = widened_host.client().await;
+    let widened_sid = session(&mut widened_client, project.path()).await;
+    assert!(matches!(
+        ask(
+            &mut widened_client,
+            Request::Send {
+                provider: None,
+                session_id: widened_sid.clone(),
+                request_id: "widened-default".into(),
+                text: "hello".into(),
+                model: None,
+                effort: None,
+                permission_mode: Some("default".into()),
+            }
+        )
+        .await,
+        Response::Accepted { duplicate: false }
+    ));
+    let widened_failed = wait(&mut widened_client, &widened_sid, Status::Failed).await;
+    assert!(widened_failed.iter().any(|e| matches!(
+        &e.event,
+        EventKind::State {
+            status: Status::Failed,
+            message: Some(message),
+        } if message.contains("未确认所选权限模式")
+    )));
+
+    // 3. Runtime system/status downgrade from bypassPermissions -> default emits Notice and completes.
+    let status_host = Host::start().await;
+    let mut status_client = status_host.client().await;
+    let status_sid = session(&mut status_client, project.path()).await;
+    assert!(matches!(
+        ask(
+            &mut status_client,
+            Request::Send {
+                provider: None,
+                session_id: status_sid.clone(),
+                request_id: "runtime-status-downgrade".into(),
+                text: "status-downgrade".into(),
+                model: None,
+                effort: None,
+                permission_mode: Some("bypassPermissions".into()),
+            }
+        )
+        .await,
+        Response::Accepted { duplicate: false }
+    ));
+    let completed = wait(&mut status_client, &status_sid, Status::Completed).await;
+    assert!(completed.iter().any(|e| matches!(
+        &e.event,
+        EventKind::Notice { text } if text.contains("完全访问权限") && text.contains("请求批准")
+    )));
+    assert!(completed.iter().any(|e| matches!(
+        &e.event,
+        EventKind::Text { text } if text.contains("STATUS_DOWNGRADE_OK")
+    )));
+}
+
 /// The App owns the catalog. No local Server/client is constructed in this flow.
 #[tokio::test]
 async fn app_providers_and_native_defaults_only_contact_the_selected_host() {

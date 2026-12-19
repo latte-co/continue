@@ -18,7 +18,7 @@ use uuid::Uuid;
 // an oversized legacy row can never block the cursor; larger payloads stream
 // on demand instead.
 /// Serialized events up to this size ride whole in poll and history batches.
-const WHOLE_EVENT_WIRE: usize = 512 * 1024;
+pub(crate) const WHOLE_EVENT_WIRE: usize = 512 * 1024;
 /// Oversized tool payloads preview their leading bytes; the rest loads on click.
 const PREVIEW_BYTES: usize = 64 * 1024;
 /// Previews themselves stay under this serialized size, escape inflation included.
@@ -31,7 +31,7 @@ const CHUNK_RAW: usize = 512 * 1024;
 const CHUNK_WIRE: usize = continue_protocol::MAX_FRAME - 768 * 1024;
 /// Poll and history never read stored rows larger than this; bigger rows
 /// preview through their byte length alone and stream on explicit request.
-const ROW_READ_BYTES: i64 = 2 * 1024 * 1024;
+pub(crate) const ROW_READ_BYTES: i64 = 2 * 1024 * 1024;
 const PRESENTATION_MARKER: &str = "…（内容过大，已截断）";
 
 /// Exact proof that an admitted request never started a native Agent process.
@@ -101,6 +101,7 @@ fn presentation_payload(event: &EventKind) -> Result<(String, ContentEncoding)> 
             serde_json::Value::String(text) => (text.clone(), ContentEncoding::Text),
             other => (serde_json::to_string(other)?, ContentEncoding::Json),
         },
+        EventKind::Approval { input, .. } => (serde_json::to_string(input)?, ContentEncoding::Json),
         other => (serde_json::to_string(other)?, ContentEncoding::Json),
     })
 }
@@ -136,9 +137,56 @@ fn preview_event(event: &EventKind, head: String, size: usize) -> EventKind {
             content: serde_json::Value::String(head),
             is_error: *is_error,
         },
+        EventKind::Approval {
+            request_id,
+            tool_use_id,
+            tool,
+            input,
+            reason,
+            blocked_path,
+        } => {
+            let mut preview_input = serde_json::Map::new();
+            for key in ["file_path", "path", "command", "description", "cwd"] {
+                if let Some(value) = input
+                    .get(key)
+                    .and_then(serde_json::Value::as_str)
+                    .filter(|s| s.len() <= 1024)
+                {
+                    preview_input.insert(key.into(), serde_json::Value::String(value.to_owned()));
+                }
+            }
+            preview_input.insert("preview".into(), serde_json::Value::String(head));
+            preview_input.insert("truncated".into(), serde_json::Value::Bool(true));
+            EventKind::Approval {
+                request_id: request_id.clone(),
+                tool_use_id: tool_use_id.clone(),
+                tool: tool.clone(),
+                input: serde_json::Value::Object(preview_input),
+                reason: reason.as_deref().map(|text| clip_head(text, 512)),
+                blocked_path: blocked_path.as_deref().map(|path| clip_head(path, 512)),
+            }
+        }
         _ => EventKind::Notice {
             text: format!("内容 {size} 字节超过展示上限，已省略；原始记录保留。"),
         },
+    }
+}
+
+/// Compacts an oversized `Approval` event into an actionable preview variant
+/// that stays below `PREVIEW_WIRE` (and thus `ROW_READ_BYTES`) while preserving
+/// `request_id` and tool context.
+pub(crate) fn preview_oversized_approval(event: &EventKind) -> Result<EventKind> {
+    let (payload, _) = presentation_payload(event)?;
+    let size = payload.len();
+    let mut head_limit = PREVIEW_BYTES.min(size);
+    loop {
+        let head = clip_head(&payload, head_limit);
+        let preview = preview_event(event, head, size);
+        let wire = serde_json::to_vec(&preview)?.len();
+        if wire <= PREVIEW_WIRE || head_limit <= 32 {
+            return Ok(preview);
+        }
+        head_limit = (head_limit / 2).max(32);
     }
 }
 
@@ -8016,6 +8064,91 @@ mod tests {
                 .unwrap()
         );
     }
+    #[test]
+    fn oversized_approval_stays_actionable_across_events_history_and_compaction() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("oversized-approval.db");
+        let store = Store::open(&path).unwrap();
+        let project = store.add_project(tmp.path()).unwrap();
+        let session = store.create_session(project.id, "claude".into()).unwrap();
+
+        // 1. Approval between WHOLE_EVENT_WIRE (512 KiB) and ROW_READ_BYTES (2 MiB)
+        // must present as an actionable EventKind::Approval (never degrade to Notice).
+        let medium_approval = EventKind::Approval {
+            request_id: "req-medium".into(),
+            tool_use_id: Some("tool-medium".into()),
+            tool: "Write".into(),
+            input: serde_json::json!({
+                "file_path": "big.txt",
+                "content": "A".repeat(600 * 1024),
+            }),
+            reason: Some("Reason explaining why confirmation is required".into()),
+            blocked_path: Some("/outside/big.txt".into()),
+        };
+        assert!(serde_json::to_vec(&medium_approval).unwrap().len() > WHOLE_EVENT_WIRE);
+        store.event(&session.id, medium_approval).unwrap();
+
+        let (polled, _) = store.events(&session.id, 0.0).unwrap();
+        assert_eq!(polled.len(), 1);
+        match &polled[0].event {
+            EventKind::Approval {
+                request_id,
+                tool_use_id,
+                tool,
+                input,
+                reason,
+                blocked_path,
+            } => {
+                assert_eq!(request_id, "req-medium");
+                assert_eq!(tool_use_id.as_deref(), Some("tool-medium"));
+                assert_eq!(tool, "Write");
+                assert_eq!(input["file_path"], "big.txt");
+                assert_eq!(input["truncated"], true);
+                assert!(input["preview"].as_str().is_some_and(|p| !p.is_empty()));
+                assert_eq!(
+                    reason.as_deref(),
+                    Some("Reason explaining why confirmation is required")
+                );
+                assert_eq!(blocked_path.as_deref(), Some("/outside/big.txt"));
+            }
+            other => panic!("expected actionable Approval preview, got {other:?}"),
+        }
+        let (history, _, _, _) = store.history(&session.id, None).unwrap();
+        assert!(matches!(
+            &history[0].event,
+            EventKind::Approval { request_id, .. } if request_id == "req-medium"
+        ));
+
+        // 2. Approval exceeding ROW_READ_BYTES (2 MiB) compacted for storage stays
+        // below PREVIEW_WIRE while retaining request_id and tool context.
+        let huge_approval = EventKind::Approval {
+            request_id: "req-huge".into(),
+            tool_use_id: Some("tool-huge".into()),
+            tool: "Write".into(),
+            input: serde_json::json!({
+                "file_path": "huge.txt",
+                "content": "B".repeat(2_300_000),
+            }),
+            reason: Some("Huge write requires explicit confirmation".into()),
+            blocked_path: Some("/outside/huge.txt".into()),
+        };
+        assert!(serde_json::to_vec(&huge_approval).unwrap().len() > ROW_READ_BYTES as usize);
+        let compact = preview_oversized_approval(&huge_approval).unwrap();
+        assert!(serde_json::to_vec(&compact).unwrap().len() <= PREVIEW_WIRE);
+        assert!(matches!(
+            compact,
+            EventKind::Approval {
+                ref request_id,
+                ref tool,
+                ref input,
+                ..
+            } if request_id == "req-huge"
+                && tool == "Write"
+                && input["file_path"] == "huge.txt"
+                && input["truncated"] == true
+        ));
+    }
+
     #[test]
     fn deduplication_and_restart_never_infer_success() {
         let tmp = tempfile::tempdir().unwrap();
