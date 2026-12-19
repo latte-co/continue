@@ -1,5 +1,6 @@
 import {
   useCallback,
+  useEffect,
   useId,
   useLayoutEffect,
   useMemo,
@@ -11,7 +12,9 @@ import {
   Check,
   Circle,
   CircleDashed,
+  ExternalLink,
   GitCompareArrows,
+  Layers,
   ListTodo,
   FolderInput,
   Package,
@@ -22,7 +25,7 @@ import {
   ChevronRight,
 } from "lucide-react";
 import { request } from "./api";
-import type { Event, GitReview, Project } from "./protocol";
+import type { Event, GitReview, Project, TaskContextState } from "./protocol";
 import {
   formatGitRepositoryLabel,
   isEmptyRepositoryReviewError,
@@ -138,6 +141,29 @@ export function TaskInfo({
     ? JSON.stringify(["summary", hostId, sessionId])
     : undefined;
   const [revision, refresh] = useState(0);
+  const [taskContext, setTaskContext] = useState<TaskContextState | null>(null);
+  useEffect(() => {
+    if (!active || !connected || !sessionId) {
+      setTaskContext(null);
+      return;
+    }
+    let cancelled = false;
+    void request(hostId, {
+      method: "context_get_task_state",
+      session_id: sessionId,
+    })
+      .then((res) => {
+        if (!cancelled && res.kind === "context_task_state") {
+          setTaskContext(res.state);
+        }
+      })
+      .catch(() => {
+        if (!cancelled) setTaskContext(null);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [active, connected, hostId, sessionId, events.length, revision]);
   const readInfo = useMemo(() => createTaskInfoReader(), [scope]);
   const [info, setInfo] = useState({ scope: "", data: emptyInfo });
   // Only committed renders may advance the incremental reader. A suspended or
@@ -487,6 +513,73 @@ export function TaskInfo({
             </li>
           ))}
         </ul>
+      </Section>
+      <Section
+        title="任务上下文"
+        icon={<Layers size={16} />}
+        scope={disclosureScope}
+        count={taskContext?.mounts.length || undefined}
+        action={
+          <IconButton
+            label="打开上下文管理"
+            size="sm"
+            onClick={() => {
+              window.dispatchEvent(
+                new CustomEvent("continue:open-context-page", {
+                  detail: { hostId, projectId: project?.id },
+                }),
+              );
+            }}
+          >
+            <ExternalLink size={13} />
+          </IconButton>
+        }
+      >
+        {taskContext &&
+        (taskContext.goal ||
+          taskContext.mounts.length > 0 ||
+          taskContext.open_loops.length > 0) ? (
+          <div className="task-context-rail-list">
+            {taskContext.goal && (
+              <p className="task-context-rail-goal">{taskContext.goal}</p>
+            )}
+            {taskContext.mounts.map((mount) => (
+              <button
+                key={mount.uri}
+                type="button"
+                className="task-context-mount-row"
+                title={mount.uri}
+                onClick={() => {
+                  const isGlobal = mount.uri.startsWith("ctx://global/");
+                  const uriHost = isGlobal
+                    ? "local"
+                    : mount.uri.slice("ctx://".length).split("/")[0] || hostId;
+                  const resolvedHostId = uriHost === "self" ? hostId : uriHost;
+                  window.dispatchEvent(
+                    new CustomEvent("continue:open-context-uri", {
+                      detail: isGlobal
+                        ? { uri: mount.uri }
+                        : {
+                            uri: mount.uri,
+                            hostId: resolvedHostId,
+                            projectId:
+                              resolvedHostId === hostId
+                                ? project?.id
+                                : undefined,
+                          },
+                    }),
+                  );
+                }}
+              >
+                <Layers size={13} />
+                <span className="task-context-mount-title">{mount.title}</span>
+                <small>{mount.connector_name}</small>
+              </button>
+            ))}
+          </div>
+        ) : (
+          empty("在输入框键入 @ 引用上下文，或点击右上角管理项目文档与连接器")
+        )}
       </Section>
       <Section
         title="调用的 Tools"

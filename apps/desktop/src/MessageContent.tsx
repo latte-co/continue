@@ -1059,6 +1059,32 @@ export function UserInlineReferenceChip({
     [],
   );
 
+  if (reference.contextRef) {
+    const ctxMeta = reference.contextRef;
+    return (
+      <button
+        type="button"
+        className="composer-inline-reference composer-inline-reference--context user-inline-reference"
+        title={ctxMeta.uri}
+        onClick={() => {
+          window.dispatchEvent(
+            new CustomEvent("continue:open-context-uri", {
+              detail: {
+                uri: ctxMeta.uri,
+                hostId: ctxMeta.hostId,
+                projectId: ctxMeta.projectId,
+              },
+            }),
+          );
+        }}
+      >
+        <span className="composer-inline-reference-at" aria-hidden="true">
+          @
+        </span>
+        <span className="composer-inline-reference-name">{reference.name}</span>
+      </button>
+    );
+  }
   if (reference.sessionRef) {
     const resolved = sessionMentions
       ? sessionMentions.resolveSessionMeta(reference.sessionRef)

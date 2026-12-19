@@ -1,9 +1,10 @@
 //! Native-only bidirectional peer session federation frames over an existing host bridge.
 //! Excluded from the WebView protocol surface; routed exclusively by native clients.
 use crate::{
-    CachedSessionSnapshot, PeerHostInfo, PeerSessionCaller, PeerWatchMode, ProviderSelection,
-    SessionLiveStatus, SessionOverview, SessionSearchHit, SessionSendOutcome, SessionSummaryItem,
-    SessionTurnDetail, SessionWatchOutcome, TurnProvider,
+    CachedSessionSnapshot, ConnectorSummary, ContextItemDetail, ContextItemSummary,
+    ContextPeerGrantCaller, ContextPeerLink, PeerHostInfo, PeerSessionCaller, PeerWatchMode,
+    ProviderSelection, SessionLiveStatus, SessionOverview, SessionSearchHit, SessionSendOutcome,
+    SessionSummaryItem, SessionTurnDetail, SessionWatchOutcome, TurnProvider,
 };
 use serde::{Deserialize, Serialize};
 
@@ -107,6 +108,42 @@ pub enum Query {
         #[serde(default)]
         is_new_session: bool,
     },
+    /// List authorized global connectors and validate path-bound cross-host peer links.
+    ContextPeers {
+        caller: ContextPeerGrantCaller,
+        #[serde(default)]
+        peers: Vec<ContextPeerLink>,
+    },
+    /// Read-only federated context search across authorized peer projects or global connectors.
+    ContextSearch {
+        #[serde(default)]
+        target_host_id: Option<String>,
+        #[serde(default)]
+        target_project_id: Option<String>,
+        #[serde(default)]
+        include_global: bool,
+        query: String,
+        #[serde(default)]
+        kind: Option<String>,
+        limit: u32,
+        caller: ContextPeerGrantCaller,
+    },
+    /// Read-only federated `ctx://` slice read from an authorized peer host or global connector.
+    ContextRead {
+        #[serde(default)]
+        target_host_id: Option<String>,
+        uri: String,
+        #[serde(default)]
+        section: Option<String>,
+        #[serde(default)]
+        offset: Option<u32>,
+        caller: ContextPeerGrantCaller,
+    },
+    /// Read-only federated external URL unfurling via authorized global connectors (`[[match_urls]]`).
+    ContextResolve {
+        url_or_uri: String,
+        caller: ContextPeerGrantCaller,
+    },
 }
 
 /// Read-only response returned from the native peer hub back to the requesting host daemon.
@@ -146,6 +183,19 @@ pub enum QueryResult {
     },
     LaunchConfig {
         provider: TurnProvider,
+    },
+    ContextPeers {
+        hosts: Vec<PeerHostInfo>,
+        global_connectors: Vec<ConnectorSummary>,
+        peers: Vec<ContextPeerLink>,
+    },
+    ContextSearch {
+        items: Vec<ContextItemSummary>,
+        #[serde(default)]
+        warnings: Vec<String>,
+    },
+    ContextItem {
+        detail: Box<ContextItemDetail>,
     },
     Error {
         code: String,

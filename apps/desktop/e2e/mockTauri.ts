@@ -17,6 +17,8 @@ import { isDetachedWindowLabel } from "../src/detachedWindows";
 import type {
   AgentEnvironment,
   AgentInfo,
+  ConnectorSummary,
+  ContextItemDetail,
   Event,
   EventKind,
   FileEntry,
@@ -94,6 +96,116 @@ export class MockWorkbenchHost {
       origin: "Continue",
     },
   ];
+  contextConnectors: ConnectorSummary[] = [
+    {
+      id: "builtin:notes",
+      name: "自定义笔记",
+      description: "跨项目工程规范与自定义 Markdown 上下文卡片",
+      origin: "builtin",
+      runtime: "builtin",
+      scope: "global",
+      capabilities: ["read", "search", "write"],
+      enabled: true,
+      status: "connected",
+      item_count: 1,
+      match_urls: [],
+    },
+    {
+      id: "builtin:project-docs",
+      name: "项目文档",
+      description: "自动追踪受监听仓库目录",
+      origin: "builtin",
+      runtime: "builtin",
+      scope: "project",
+      capabilities: ["watch", "read", "search"],
+      enabled: true,
+      status: "connected",
+      item_count: 1,
+      match_urls: [],
+    },
+  ];
+  contextItems = new Map<string, ContextItemDetail>([
+    [
+      "ctx://global/note/rust-safety",
+      {
+        item: {
+          uri: "ctx://global/note/rust-safety",
+          scope_kind: "global",
+          scope_id: "global",
+          connector_id: "builtin:notes",
+          connector_name: "自定义笔记",
+          kind: "note",
+          title: "Rust 2024 安全与错误处理约定",
+          breadcrumb: "全局自定义笔记",
+          summary: "禁用 unsafe；开启 Clippy 警告拒绝。",
+          trust_tier: "user_authored",
+          token_estimate: 32,
+          source_updated_at: 1000,
+          ingested_at: 1000,
+          editable: true,
+          deletable: true,
+          cached_fallback: false,
+        },
+        body: "# Rust 2024 安全约定\n- 禁用 unsafe\n- 优先有界 I/O",
+        envelope:
+          '<continue-context\n  uri="ctx://global/note/rust-safety"\n  connector="builtin:notes"\n  trust="user-authored">\n# Rust 2024 安全约定\n- 禁用 unsafe\n- 优先有界 I/O\n</continue-context>',
+        sections: [],
+        related_uris: [],
+        truncated: false,
+      },
+    ],
+    [
+      "ctx://local/continue/doc/docs/architecture.md",
+      {
+        item: {
+          uri: "ctx://local/continue/doc/docs/architecture.md",
+          scope_kind: "project",
+          scope_id: "proj-continue",
+          connector_id: "builtin:project-docs",
+          connector_name: "项目文档",
+          kind: "project_doc",
+          title: "Continue Architecture",
+          breadcrumb: "docs/architecture.md > Duplex Channel",
+          summary: "Single-pipe full-duplex SSH transport.",
+          rel_path: "docs/architecture.md",
+          line_start: 1,
+          line_end: 18,
+          trust_tier: "project_authoritative",
+          staleness_anchor: "a1b2c3d4",
+          token_estimate: 64,
+          source_updated_at: 1000,
+          ingested_at: 1000,
+          origin_host_id: "local",
+          origin_host_name: "本机",
+          origin_project_id: "proj-continue",
+          origin_project_name: "continue",
+          origin_project_path: "/Users/dev/continue",
+          editable: false,
+          deletable: false,
+          cached_fallback: false,
+        },
+        body: "# Continue Architecture\n\n## Duplex Channel\nReverse queries capped at 4 concurrent in-flight.",
+        envelope:
+          '<continue-context\n  uri="ctx://local/continue/doc/docs/architecture.md"\n  connector="builtin:project-docs"\n  trust="project-authoritative">\n# Continue Architecture\n\n## Duplex Channel\nReverse queries capped at 4 concurrent in-flight.\n</continue-context>',
+        sections: [
+          {
+            id: "continue-architecture",
+            heading: "Continue Architecture",
+            line_start: 1,
+            line_end: 4,
+          },
+          {
+            id: "duplex-channel",
+            heading: "Duplex Channel",
+            line_start: 3,
+            line_end: 4,
+          },
+        ],
+        related_uris: [],
+        truncated: false,
+      },
+    ],
+  ]);
   terminals = new Map<string, MockTerminalState>();
   queuesBySession = new Map<
     string,
@@ -1055,6 +1167,7 @@ export class MockWorkbenchHost {
         event_stream: false,
         managed_workspaces: true,
         scheduled_tasks: true,
+        duplex_context: true,
       };
     }
     if (cmd === "provider_request" || cmd === "agent_providers") {
@@ -1688,6 +1801,150 @@ export class MockWorkbenchHost {
           truncated: false,
         };
       }
+      case "context_catalog": {
+        const all = Array.from(this.contextItems.values()).map((d) => d.item);
+        const filtered = all.filter((item) => {
+          if (req.scope === "global" && item.scope_kind !== "global")
+            return false;
+          if (req.connector_id && item.connector_id !== req.connector_id)
+            return false;
+          if (
+            req.query &&
+            !`${item.title} ${item.summary} ${item.uri}`
+              .toLowerCase()
+              .includes(req.query.toLowerCase())
+          )
+            return false;
+          return true;
+        });
+        const proj =
+          (this.projectsByHost.get(hostId) ?? []).find(
+            (p) => p.id === req.project_id,
+          ) ?? null;
+        return {
+          kind: "context_catalog",
+          connectors: this.contextConnectors,
+          items: filtered,
+          env_config: { default_global_connectors: ["builtin:notes"] },
+          project_config: proj
+            ? {
+                project_id: proj.id,
+                project_name: proj.name,
+                project_path: proj.path,
+                path_fingerprint: "fp-mock-continue",
+                watched_dirs: ["docs", "skills"],
+                include_globs: ["*.md"],
+                exclude_globs: [],
+                respect_gitignore: true,
+                has_repo_toml: true,
+                has_host_override: false,
+                filter_digest: "fd-mock",
+                indexed_doc_count: 1,
+                indexed_turn_count: 0,
+                inherit_env_defaults: true,
+                enabled_global_connectors: [],
+                disabled_global_connectors: [],
+                peers: [],
+              }
+            : undefined,
+          pending_auth_count: 0,
+          invalid_peer_count: 0,
+          warnings: [],
+        };
+      }
+      case "context_search": {
+        const q = req.query.toLowerCase();
+        const items = Array.from(this.contextItems.values())
+          .map((d) => d.item)
+          .filter((i) =>
+            `${i.title} ${i.summary} ${i.uri}`.toLowerCase().includes(q),
+          );
+        return {
+          kind: "context_search_results",
+          items,
+          warnings: [],
+        };
+      }
+      case "context_read": {
+        const found = this.contextItems.get(req.uri);
+        if (!found) {
+          return {
+            kind: "error",
+            code: "context_not_found",
+            message: `未找到上下文条目 ${req.uri}`,
+          };
+        }
+        return { kind: "context_item", detail: found };
+      }
+      case "context_upsert_note": {
+        const slug =
+          (req.note_id ??
+            req.title
+              .toLowerCase()
+              .replace(/[^a-z0-9]+/g, "-")
+              .replace(/^-|-$/g, "")) ||
+          "note-1";
+        const uri =
+          req.scope === "global"
+            ? `ctx://global/note/${slug}`
+            : `ctx://${hostId}/continue/note/${slug}`;
+        const detail: ContextItemDetail = {
+          item: {
+            uri,
+            scope_kind: req.scope,
+            scope_id:
+              req.scope === "global"
+                ? "global"
+                : (req.project_id ?? "proj-continue"),
+            connector_id: "builtin:notes",
+            connector_name: "自定义笔记",
+            kind: "note",
+            title: req.title,
+            breadcrumb: req.scope === "global" ? "全局自定义笔记" : "项目笔记",
+            summary: req.body.split("\n")[0] || req.title,
+            trust_tier: "user_authored",
+            token_estimate: Math.max(8, Math.round(req.body.length / 4)),
+            source_updated_at: 2000,
+            ingested_at: 2000,
+            editable: true,
+            deletable: true,
+            cached_fallback: false,
+          },
+          body: req.body,
+          envelope: `<continue-context\n  uri="${uri}"\n  connector="builtin:notes"\n  trust="user-authored">\n${req.body}\n</continue-context>`,
+          sections: [],
+          related_uris: [],
+          truncated: false,
+        };
+        this.contextItems.set(uri, detail);
+        return { kind: "context_item", detail };
+      }
+      case "context_delete_item": {
+        this.contextItems.delete(req.uri);
+        return { kind: "ok" };
+      }
+      case "context_get_task_state":
+        return {
+          kind: "context_task_state",
+          state: {
+            session_id: req.session_id,
+            project_id: "proj-continue",
+            goal: "",
+            constraints: [],
+            plan_items: [],
+            open_loops: [],
+            active_files: [],
+            mounts: [],
+            updated_at: 0,
+          },
+        };
+      case "context_hub_verify_access":
+        return {
+          kind: "context_hub_access",
+          allowed_global_connectors: ["builtin:notes"],
+          authorized_target_project_ids: [],
+          project_policy_registered: true,
+        };
       default:
         return { kind: "ok" };
     }

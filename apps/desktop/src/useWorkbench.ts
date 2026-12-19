@@ -2856,7 +2856,7 @@ export function useWorkbench(options?: WorkbenchOptions) {
   const currentRestoreVersions = useRef(restoreVersions);
   currentRestoreVersions.current = restoreVersions;
   const [modal, setModal] = useState<
-    "project" | "settings" | "skills" | "schedules" | null
+    "project" | "settings" | "skills" | "schedules" | "context" | null
   >(null);
   const projectlessDraft = useRef(false);
   const [settingsTab, setSettingsTab] = useState<
@@ -3529,6 +3529,7 @@ export function useWorkbench(options?: WorkbenchOptions) {
         !predictionVisibility.current ||
         foregroundPage.current === "settings" ||
         foregroundPage.current === "skills" ||
+        foregroundPage.current === "context" ||
         document.visibilityState === "hidden"
       ) {
         setPrediction((old) => (old?.scope === predictionScope ? null : old));
@@ -5071,7 +5072,8 @@ export function useWorkbench(options?: WorkbenchOptions) {
       }).catch((cause) => setError(message(cause)));
       return;
     }
-    if (modal === "skills" || modal === "schedules") setModal(null);
+    if (modal === "skills" || modal === "schedules" || modal === "context")
+      setModal(null);
     setStandaloneSideChat(null);
     const targetWorkspaceKey = workspaceKey(target.id);
     if (!options?.preserveWorkspaceFocus) {
@@ -5087,7 +5089,10 @@ export function useWorkbench(options?: WorkbenchOptions) {
     const targetKey = JSON.stringify([target.hostId, target.id]);
     const revealMain =
       !options?.preserveWorkspaceFocus &&
-      (modal === null || modal === "skills" || modal === "schedules") &&
+      (modal === null ||
+        modal === "skills" ||
+        modal === "schedules" ||
+        modal === "context") &&
       !passwordPromptRef.current;
     if (revealMain) {
       // Opening the main conversation consumes only the manual/hidden-main
@@ -5368,7 +5373,8 @@ export function useWorkbench(options?: WorkbenchOptions) {
     const targetHostId = target?.hostId ?? draftHostId ?? hostId;
     if (!hosts.some((h) => h.id === targetHostId))
       throw new Error("项目所在主机已移除");
-    if (modal === "skills" || modal === "schedules") setModal(null);
+    if (modal === "skills" || modal === "schedules" || modal === "context")
+      setModal(null);
     setStandaloneSideChat(null);
     pendingSession.current = null;
     draft.current = true;
@@ -5571,7 +5577,7 @@ export function useWorkbench(options?: WorkbenchOptions) {
       if (
         (event.metaKey || event.ctrlKey) &&
         event.key === "," &&
-        (!modal || modal === "skills") &&
+        (!modal || modal === "skills" || modal === "context") &&
         !document.querySelector('[role="dialog"]')
       ) {
         event.preventDefault();
@@ -5583,7 +5589,7 @@ export function useWorkbench(options?: WorkbenchOptions) {
         !isSecondaryWindow &&
         (event.metaKey || event.ctrlKey) &&
         event.key.toLowerCase() === "n" &&
-        (!modal || modal === "skills") &&
+        (!modal || modal === "skills" || modal === "context") &&
         !document.querySelector('[role="dialog"]')
       ) {
         event.preventDefault();
@@ -5937,7 +5943,8 @@ export function useWorkbench(options?: WorkbenchOptions) {
   }
   function selectProject(targetHostId: string, id: string) {
     if (pinnedDetachedTask) return;
-    if (modal === "skills" || modal === "schedules") setModal(null);
+    if (modal === "skills" || modal === "schedules" || modal === "context")
+      setModal(null);
     projectlessDraft.current = false;
     pendingSession.current = null;
     const current = selection.current;
@@ -6222,6 +6229,7 @@ export function useWorkbench(options?: WorkbenchOptions) {
       predictionVisible &&
       modal !== "settings" &&
       modal !== "skills" &&
+      modal !== "context" &&
       session?.status === "completed" &&
       !session.archived &&
       prediction?.epoch === predictionEpoch.current &&

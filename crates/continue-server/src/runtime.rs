@@ -2227,6 +2227,59 @@ impl Process {
             self.clear_approval_replies();
             self.state.pending.clear();
         }
+        let relevant_tcb_events: Vec<EventKind> = actions
+            .iter()
+            .filter_map(|action| match action {
+                Action::Event(event @ EventKind::Tool { .. })
+                    if crate::context_docs::tool_event_needs_tcb_update(event) =>
+                {
+                    Some(event.clone())
+                }
+                _ => None,
+            })
+            .collect();
+        if !relevant_tcb_events.is_empty() && !self.config.settings_dir.as_os_str().is_empty() {
+            let settings_dir = self.config.settings_dir.clone();
+            let turn_secrets = self.config.secret_values();
+            let sid = id.to_owned();
+            let project_id = db(database, |s| {
+                Ok(s.session(id)
+                    .ok()
+                    .map(|sess| sess.project_id)
+                    .unwrap_or_default())
+            })
+            .unwrap_or_default();
+            drop(tokio::task::spawn_blocking(move || {
+                if let Some(bridge) =
+                    crate::context_service::lookup_runtime_context_bridge(&settings_dir)
+                {
+                    let red = crate::peer_sessions::host_redactor_with_extra(
+                        &bridge.providers,
+                        turn_secrets,
+                    );
+                    for ev in &relevant_tcb_events {
+                        crate::context_docs::observe_live_event_for_tcb(
+                            &bridge.context_store,
+                            &red,
+                            &sid,
+                            &project_id,
+                            ev,
+                        );
+                    }
+                } else if let Ok(cstore) = crate::context_store::ContextStore::open(&settings_dir) {
+                    let red = crate::redaction::Redactor::new(turn_secrets);
+                    for ev in &relevant_tcb_events {
+                        crate::context_docs::observe_live_event_for_tcb(
+                            &cstore,
+                            &red,
+                            &sid,
+                            &project_id,
+                            ev,
+                        );
+                    }
+                }
+            }));
+        }
         if let Some(context) = &mut self.prediction_turn {
             for action in &actions {
                 match action {
@@ -2267,6 +2320,10 @@ impl Process {
             } else {
                 (status, message.map(|s| self.config.redact(&s)))
             };
+            let turn_texts = self.prediction_turn.as_ref().map(|c| {
+                let (p, r) = c.texts();
+                (c.request_id.clone(), p.to_owned(), r.to_owned())
+            });
             finish_turn(
                 database,
                 id,
@@ -2275,6 +2332,19 @@ impl Process {
                 self.background_at_start || self.adapter.has_background_work(),
             )
             .await?;
+            if status == Status::Completed
+                && let Some((req_id, user_prompt, assistant_reply)) = turn_texts
+            {
+                spawn_turn_context_consolidation(
+                    database.clone(),
+                    self.config.settings_dir.clone(),
+                    self.config.secret_values(),
+                    id.to_owned(),
+                    req_id,
+                    user_prompt,
+                    assistant_reply,
+                );
+            }
             if let Some(context) = self.prediction_turn.take()
                 && status == Status::Completed
                 && context.useful()
@@ -2726,6 +2796,95 @@ async fn finish_turn(
         db_async(database, move |s| s.finish_turn(&sid, &turn)).await?;
     }
     Ok(())
+}
+
+fn spawn_turn_context_consolidation(
+    database: Database,
+    settings_dir: std::path::PathBuf,
+    turn_secrets: Vec<String>,
+    session_id: String,
+    request_id: String,
+    user_prompt: String,
+    assistant_reply: String,
+) {
+    tokio::spawn(async move {
+        let meta = db_async(&database, move |s| {
+            let sess = s.session(&session_id)?;
+            if s.side_parent(&session_id)?.is_some() {
+                return Ok(None);
+            }
+            let Ok(proj) = s.project(&sess.project_id) else {
+                return Ok(None);
+            };
+            let state_root = if !settings_dir.as_os_str().is_empty() {
+                settings_dir
+            } else {
+                s.snapshot_dir
+                    .parent()
+                    .unwrap_or(&s.snapshot_dir)
+                    .to_path_buf()
+            };
+            let changed: Vec<String> = s
+                .turn_changes(&session_id, &request_id)
+                .ok()
+                .map(|tc| {
+                    tc.changes
+                        .summary
+                        .entries
+                        .into_iter()
+                        .map(|e| e.path)
+                        .collect()
+                })
+                .unwrap_or_default();
+            Ok(Some((
+                state_root, proj, sess.id, sess.title, request_id, changed,
+            )))
+        })
+        .await;
+
+        let Ok(Some((state_root, proj, sid, title, req_id, changed))) = meta else {
+            return;
+        };
+        let _ = tokio::task::spawn_blocking(move || {
+            if let Some(bridge) = crate::context_service::lookup_runtime_context_bridge(&state_root)
+            {
+                let (host_id, host_name) = bridge.peer_hub.self_identity();
+                let red =
+                    crate::peer_sessions::host_redactor_with_extra(&bridge.providers, turn_secrets);
+                let _ = crate::context_docs::consolidate_settled_turn(
+                    &bridge.context_store,
+                    &red,
+                    &host_id,
+                    &host_name,
+                    &proj,
+                    &sid,
+                    &title,
+                    &req_id,
+                    &user_prompt,
+                    &assistant_reply,
+                    &changed,
+                    crate::context_store::now_epoch_secs(),
+                );
+            } else if let Ok(cstore) = crate::context_store::ContextStore::open(&state_root) {
+                let red = crate::redaction::Redactor::new(turn_secrets);
+                let _ = crate::context_docs::consolidate_settled_turn(
+                    &cstore,
+                    &red,
+                    "local",
+                    "本机",
+                    &proj,
+                    &sid,
+                    &title,
+                    &req_id,
+                    &user_prompt,
+                    &assistant_reply,
+                    &changed,
+                    crate::context_store::now_epoch_secs(),
+                );
+            }
+        })
+        .await;
+    });
 }
 fn same_config(a: &LaunchConfig, b: &LaunchConfig) -> bool {
     a.model == b.model
