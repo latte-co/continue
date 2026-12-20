@@ -115,7 +115,9 @@ it("uses real page titles when available and keeps link rows aligned with files"
   expect(document.activeElement).toBe(link);
   expect(
     mocks.request.mock.calls.every(([, request]) =>
-      ["git_review", "sources"].includes(request.method),
+      ["git_review", "sources", "context_get_task_state"].includes(
+        request.method,
+      ),
     ),
   ).toBe(true);
 });
@@ -202,6 +204,7 @@ it("renders ordered information and routes links and files into reusable tabs", 
     "子智能体",
     "待办事项",
     "调用的 Skill",
+    "任务上下文",
     "调用的 Tools",
     "任务产物",
     "任务资源",
@@ -233,7 +236,12 @@ it("renders ordered information and routes links and files into reusable tabs", 
   );
   expect(
     mocks.request.mock.calls.every(([, value]) =>
-      ["git_review", "sources", "resolve_reference"].includes(value.method),
+      [
+        "git_review",
+        "sources",
+        "resolve_reference",
+        "context_get_task_state",
+      ].includes(value.method),
     ),
   ).toBe(true);
 });
@@ -256,7 +264,7 @@ it("does not read hidden/offline panes and fences late snapshots after session c
   await new Promise((done) => setTimeout(done, 120));
   expect(mocks.request).not.toHaveBeenCalled();
   view.rerender(<TaskInfo {...props} />);
-  await waitFor(() => expect(mocks.request).toHaveBeenCalledTimes(2));
+  await waitFor(() => expect(mocks.request).toHaveBeenCalledTimes(3));
   view.rerender(
     <TaskInfo {...props} hostId="remote" sessionId="other" connected={false} />,
   );

@@ -121,7 +121,9 @@ export const UserMessage = memo(function UserMessage({
         {blockReferences.length > 0 && (
           <div className="user-message-attachments" aria-label="消息附件">
             {blockReferences.map((reference, index) =>
-              reference.quoteRef || reference.sessionRef ? (
+              reference.quoteRef ||
+              reference.sessionRef ||
+              reference.contextRef ? (
                 <UserInlineReferenceChip
                   key={`${reference.path}:${index}`}
                   reference={reference}

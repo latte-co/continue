@@ -1,8 +1,9 @@
 import type {
   ComposerReference,
+  ContextReferenceMeta,
   SessionReferenceMeta,
 } from "./pasteAttachments";
-import type { Status } from "./protocol";
+import type { ContextItemSummary, Status } from "./protocol";
 import {
   attachmentKind,
   quoteReferenceLabel,
@@ -124,6 +125,41 @@ function encodeSessionReferenceUri(s: SessionReferenceMeta): string {
   params.set("cli", `latte-continue show ${s.hostId}/${s.sessionId}`);
   const qs = params.toString();
   return `${sessionReferencePath(s.hostId, s.sessionId)}${qs ? `?${qs}` : ""}`;
+}
+
+export function contextItemToReferenceMeta(
+  item: ContextItemSummary,
+): ContextReferenceMeta {
+  const isPeerSummary =
+    item.kind === "peer_link" || item.uri.includes("/peer/");
+  const uriOwnerHost = item.uri.startsWith("ctx://")
+    ? item.uri.slice("ctx://".length).split("/")[0] || undefined
+    : undefined;
+  return {
+    uri: item.uri,
+    connectorId: item.connector_id,
+    connectorName: item.connector_name,
+    hostId: isPeerSummary ? uriOwnerHost : (item.origin_host_id ?? undefined),
+    projectId:
+      item.scope_kind === "project"
+        ? item.scope_id ||
+          (!isPeerSummary ? (item.origin_project_id ?? undefined) : undefined)
+        : isPeerSummary
+          ? undefined
+          : (item.origin_project_id ?? undefined),
+  };
+}
+
+function encodeContextReferenceUri(c: ContextReferenceMeta): string {
+  const base = c.uri.split("?")[0];
+  const params = new URLSearchParams();
+  if (c.connectorId) params.set("c", c.connectorId.slice(0, 128));
+  if (c.connectorName) params.set("cn", c.connectorName.slice(0, 128));
+  if (c.hostId) params.set("h", c.hostId.slice(0, 128));
+  if (c.projectId) params.set("p", c.projectId.slice(0, 128));
+  params.set("cli", `latte-context read "${base}"`);
+  const qs = params.toString();
+  return `${base}${qs ? `?${qs}` : ""}`;
 }
 
 function nonEmptyStr(value: unknown, maxLen: number): string | undefined {
@@ -421,10 +457,17 @@ export function referencePrompt(
   }
 
   if (!remainingRefs.length) return expandedBody;
-  const hasFiles = remainingRefs.some((entry) => !entry.sessionRef);
+  const hasFiles = remainingRefs.some(
+    (entry) => !entry.sessionRef && !entry.contextRef,
+  );
+  const hasSession = remainingRefs.some((entry) => !!entry.sessionRef);
   const body =
     expandedBody ||
-    (hasFiles ? "请查看所附文件。" : "请结合所引用的对话上下文处理。");
+    (hasFiles
+      ? "请查看所附文件。"
+      : hasSession
+        ? "请结合所引用的对话上下文处理。"
+        : "请结合所引用的上下文处理。");
   return `${body}${referenceMarker}${JSON.stringify(
     remainingRefs.map((entry) => {
       const inlineOffset =
@@ -440,6 +483,14 @@ export function referencePrompt(
           path: encodeSessionReferenceUri(entry.sessionRef),
           type: "file",
           name: entry.name || "任务引用",
+          ...(inlineOffset !== undefined ? { offset: inlineOffset } : {}),
+        };
+      }
+      if (entry.contextRef) {
+        return {
+          path: encodeContextReferenceUri(entry.contextRef),
+          type: "file",
+          name: entry.name || "上下文引用",
           ...(inlineOffset !== undefined ? { offset: inlineOffset } : {}),
         };
       }
@@ -459,7 +510,7 @@ export function referencePrompt(
 }
 
 export function referenceKind(entry: ComposerReference) {
-  if (entry.quoteRef || entry.sessionRef) return "file";
+  if (entry.quoteRef || entry.sessionRef || entry.contextRef) return "file";
   return entry.attachmentKind ?? attachmentKind(entry.name, entry.mimeType);
 }
 
@@ -502,6 +553,54 @@ export function referenceMessage(text: string): {
           record.offset >= 0 &&
           record.offset <= 131072);
       if (!offsetOk) return fallback;
+
+      const isContextEntry =
+        typeof record.path === "string" &&
+        record.path.startsWith("ctx://") &&
+        (record.type === "file" || record.type === "context");
+
+      if (isContextEntry) {
+        const allowedKeys = new Set(["path", "type", "name", "cli", "offset"]);
+        if (
+          Object.keys(record).some((key) => !allowedKeys.has(key)) ||
+          typeof record.path !== "string" ||
+          record.path.length > 4096 ||
+          record.path.includes("\0")
+        ) {
+          return fallback;
+        }
+        const qIndex = record.path.indexOf("?");
+        const baseUri =
+          qIndex >= 0 ? record.path.slice(0, qIndex) : record.path;
+        const queryPart = qIndex >= 0 ? record.path.slice(qIndex + 1) : "";
+        if (!baseUri.startsWith("ctx://") || baseUri.length < 8) {
+          return fallback;
+        }
+        const params = new URLSearchParams(queryPart);
+        const name =
+          nonEmptyStr(record.name, 256) ?? baseUri.split("/").at(-1) ?? baseUri;
+        const connectorId = nonEmptyStr(params.get("c"), 128);
+        const connectorName = nonEmptyStr(params.get("cn"), 128);
+        const hostId = nonEmptyStr(params.get("h"), 128);
+        const projectId = nonEmptyStr(params.get("p"), 128);
+        const contextRef: ContextReferenceMeta = {
+          uri: baseUri,
+          ...(connectorId ? { connectorId } : {}),
+          ...(connectorName ? { connectorName } : {}),
+          ...(hostId ? { hostId } : {}),
+          ...(projectId ? { projectId } : {}),
+        };
+        references.push({
+          path: baseUri,
+          name,
+          directory: false,
+          contextRef,
+          ...(typeof record.offset === "number"
+            ? { inlineOffset: Math.min(record.offset, bodyText.length) }
+            : {}),
+        });
+        continue;
+      }
 
       const isSessionEntry =
         record.type === "session" ||

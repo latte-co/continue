@@ -371,3 +371,50 @@ it("preserves significant whitespace adjacent to inline quotes for slash skills 
     }),
   ).toBe("file");
 });
+
+it("round-trips inline ctx:// context references and rejects malformed ctx manifests", () => {
+  const ctxRef: ComposerReference = {
+    path: "ctx://global/merlin/job/j_88214",
+    name: "Merlin · j_88214 (CUDA OOM)",
+    directory: false,
+    inlineOffset: 3,
+    contextRef: {
+      uri: "ctx://global/merlin/job/j_88214",
+      connectorId: "merlin",
+      connectorName: "Merlin Jobs",
+    },
+  };
+  const docRef: ComposerReference = {
+    path: "ctx://local/continue/doc/docs/kv-cache.md",
+    name: "KV Cache Budget",
+    directory: false,
+    inlineOffset: 7,
+    contextRef: {
+      uri: "ctx://local/continue/doc/docs/kv-cache.md",
+      connectorId: "builtin:project-docs",
+      connectorName: "项目文档",
+      hostId: "local",
+      projectId: "proj-1",
+    },
+  };
+
+  const prompt = referencePrompt("对照  以及  定位根因", [ctxRef, docRef]);
+  expect(prompt).toContain('"type":"file"');
+  expect(prompt).toContain("ctx://global/merlin/job/j_88214?");
+  expect(prompt).toContain("latte-context+read");
+
+  const parsed = referenceMessage(prompt);
+  expect(parsed.text).toBe("对照  以及  定位根因");
+  expect(parsed.references).toEqual([ctxRef, docRef]);
+
+  const emptyWithCtx = referencePrompt("   ", [ctxRef]);
+  expect(referenceMessage(emptyWithCtx).text).toBe(
+    "请结合所引用的上下文处理。",
+  );
+
+  const malformed = `正文${referenceMarker}[{"path":"ctx://","type":"file","name":"bad","unexpected":1}]`;
+  expect(referenceMessage(malformed)).toEqual({
+    text: malformed,
+    references: [],
+  });
+});

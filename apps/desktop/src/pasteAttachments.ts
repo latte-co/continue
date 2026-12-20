@@ -33,14 +33,24 @@ export interface QuoteReferenceMeta {
   text: string;
 }
 
+export interface ContextReferenceMeta {
+  uri: string;
+  connectorId?: string;
+  connectorName?: string;
+  hostId?: string;
+  projectId?: string;
+}
+
 export interface ComposerReference extends FileEntry {
   attachmentKind?: AttachmentKind;
   mimeType?: string;
   size?: number;
-  /** Draft-only caret position for a path, session, or quote reference in the composer text. */
+  /** Draft-only caret position for a path, session, context, or quote reference in the composer text. */
   inlineOffset?: number;
   /** Present when this `@` reference targets a local or cross-host conversation. */
   sessionRef?: SessionReferenceMeta;
+  /** Present when this `@` or URL reference targets a three-tier `ctx://` context item. */
+  contextRef?: ContextReferenceMeta;
   /** Present when this inline chip quotes selected text from a conversation reply. */
   quoteRef?: QuoteReferenceMeta;
 }

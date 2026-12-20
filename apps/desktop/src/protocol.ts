@@ -792,6 +792,187 @@ export type SchedulePreview = {
   next_runs: Array<number>;
   error?: string;
 };
+export type ContextScopeKind = "global" | "repo" | "project" | "task";
+export type ContextTrustTier =
+  | "project_authoritative"
+  | "project_derived"
+  | "user_authored"
+  | "cross_project_reference"
+  | "external_verified"
+  | "external_untrusted";
+export type ConnectorOrigin = "builtin" | "plugin";
+export type ConnectorRuntimeKind = "builtin" | "command" | "stdio" | "mcp";
+export type ConnectorStatusKind =
+  "connected" | "disabled" | "auth_required" | "scope_missing" | "error";
+export type ConnectorAuthAction = {
+  url?: string;
+  qrcode_hint?: string;
+  missing_scope?: string;
+  verify_hint?: string;
+  command_hint?: string;
+};
+export type ConnectorUrlRule = { pattern: string; target_uri: string };
+export type ConnectorSandboxSummary = {
+  binary?: string;
+  allow_env: Array<string>;
+  timeout_ms: number;
+  max_output_bytes: number;
+  max_concurrency: number;
+};
+export type ConnectorSummary = {
+  id: string;
+  name: string;
+  description: string;
+  origin: ConnectorOrigin;
+  runtime: ConnectorRuntimeKind;
+  scope: ContextScopeKind;
+  capabilities: Array<string>;
+  enabled: boolean;
+  status: ConnectorStatusKind;
+  status_message?: string;
+  auth_action?: ConnectorAuthAction;
+  item_count: number;
+  match_urls: Array<ConnectorUrlRule>;
+  manifest_path?: string;
+  sandbox?: ConnectorSandboxSummary;
+};
+export type ContextSectionSummary = {
+  id: string;
+  heading: string;
+  line_start?: number;
+  line_end?: number;
+};
+export type ContextItemSummary = {
+  uri: string;
+  scope_kind: ContextScopeKind;
+  scope_id: string;
+  connector_id: string;
+  connector_name: string;
+  kind: string;
+  title: string;
+  breadcrumb: string;
+  summary: string;
+  rel_path?: string;
+  line_start?: number;
+  line_end?: number;
+  trust_tier: ContextTrustTier;
+  staleness_anchor?: string;
+  token_estimate: number;
+  source_updated_at: number;
+  ingested_at: number;
+  origin_host_id?: string;
+  origin_host_name?: string;
+  origin_project_id?: string;
+  origin_project_name?: string;
+  origin_project_path?: string;
+  editable: boolean;
+  deletable: boolean;
+  cached_fallback: boolean;
+};
+export type ContextItemDetail = {
+  item: ContextItemSummary;
+  body: string;
+  envelope: string;
+  sections: Array<ContextSectionSummary>;
+  related_uris: Array<string>;
+  truncated: boolean;
+  next_offset?: number;
+};
+export type ConnectorTestResult = {
+  connector_id: string;
+  ok: boolean;
+  status: ConnectorStatusKind;
+  message: string;
+  auth_action?: ConnectorAuthAction;
+  resolved_item?: ContextItemDetail;
+  elapsed_ms: number;
+};
+export type ContextPeerLink = {
+  peer_host_id: string;
+  peer_host_name: string;
+  peer_project_id: string;
+  peer_project_name: string;
+  peer_project_path: string;
+  path_fingerprint: string;
+  peer_path_fingerprint: string;
+  valid: boolean;
+  invalidation_reason?: string;
+  created_at: number;
+};
+export type ProjectContextConfig = {
+  project_id: string;
+  project_name: string;
+  project_path: string;
+  path_fingerprint: string;
+  repo_key?: string;
+  watched_dirs: Array<string>;
+  include_globs: Array<string>;
+  exclude_globs: Array<string>;
+  respect_gitignore: boolean;
+  has_repo_toml: boolean;
+  has_host_override: boolean;
+  filter_digest: string;
+  indexed_doc_count: number;
+  indexed_turn_count: number;
+  inherit_env_defaults: boolean;
+  enabled_global_connectors: Array<string>;
+  disabled_global_connectors: Array<string>;
+  path_changed_reauth_required: boolean;
+  peers: Array<ContextPeerLink>;
+};
+export type ProjectContextConfigInput = {
+  project_id: string;
+  watched_dirs?: Array<string>;
+  include_globs?: Array<string>;
+  exclude_globs?: Array<string>;
+  respect_gitignore?: boolean;
+  clear_host_override: boolean;
+  inherit_env_defaults?: boolean;
+  enabled_global_connectors?: Array<string>;
+  disabled_global_connectors?: Array<string>;
+};
+export type EnvironmentContextConfig = {
+  default_global_connectors: Array<string>;
+};
+export type TaskContextMount = {
+  uri: string;
+  title: string;
+  connector_id: string;
+  connector_name: string;
+  trust_tier: ContextTrustTier;
+  pinned_at: number;
+};
+export type TaskContextState = {
+  session_id: string;
+  project_id: string;
+  goal: string;
+  constraints: Array<string>;
+  plan_items: Array<string>;
+  open_loops: Array<string>;
+  active_files: Array<string>;
+  mounts: Array<TaskContextMount>;
+  updated_at: number;
+};
+export type TaskContextPatch = {
+  session_id: string;
+  goal?: string;
+  constraints?: Array<string>;
+  plan_items?: Array<string>;
+  open_loops?: Array<string>;
+  mount_uris?: Array<string>;
+  unmount_uris?: Array<string>;
+};
+export type ContextPeerGrantCaller = {
+  origin_host_id: string;
+  origin_host_name: string;
+  origin_project_id: string;
+  origin_project_name: string;
+  origin_project_path: string;
+  origin_path_fingerprint: string;
+  expected_target_path_fingerprint?: string;
+  authorized_target_project_id?: string;
+  allowed_global_connectors: Array<string>;
+};
 export type Request =
   | {
       method: "hello";
@@ -1303,6 +1484,125 @@ export type Request =
       spec: ScheduleSpec;
       timezone: string;
       count?: number;
+    }
+  | {
+      method: "context_catalog";
+      scope: ContextScopeKind;
+      project_id?: string;
+      connector_id?: string;
+      query?: string;
+      limit?: number;
+    }
+  | {
+      method: "context_search";
+      query: string;
+      scope?: string;
+      project_id?: string;
+      session_id?: string;
+      connector_id?: string;
+      kind?: string;
+      limit?: number;
+      peer_caller?: ContextPeerGrantCaller;
+    }
+  | {
+      method: "context_read";
+      uri: string;
+      project_id?: string;
+      session_id?: string;
+      section?: string;
+      offset?: number;
+      full_body?: boolean;
+      peer_caller?: ContextPeerGrantCaller;
+    }
+  | {
+      method: "context_resolve_url";
+      url_or_uri: string;
+      project_id?: string;
+      session_id?: string;
+      connector_id?: string;
+      peer_caller?: ContextPeerGrantCaller;
+    }
+  | {
+      method: "context_upsert_note";
+      scope: ContextScopeKind;
+      project_id?: string;
+      note_id?: string;
+      existing_uri?: string;
+      title: string;
+      body: string;
+    }
+  | { method: "context_delete_item"; uri: string; project_id?: string }
+  | {
+      method: "context_refresh";
+      scope: ContextScopeKind;
+      project_id?: string;
+      uri?: string;
+    }
+  | { method: "context_save_project_config"; input: ProjectContextConfigInput }
+  | {
+      method: "context_save_env_defaults";
+      default_global_connectors: Array<string>;
+    }
+  | {
+      method: "context_bind_peer";
+      project_id: string;
+      peer_host_id: string;
+      peer_host_name: string;
+      peer_project_id: string;
+      peer_project_name: string;
+      peer_project_path: string;
+      peer_path_fingerprint: string;
+    }
+  | {
+      method: "context_unbind_peer";
+      project_id: string;
+      peer_host_id: string;
+      peer_project_id: string;
+    }
+  | {
+      method: "context_set_connector_enabled";
+      connector_id: string;
+      enabled: boolean;
+    }
+  | {
+      method: "context_test_connector";
+      connector_id: string;
+      resolve_target?: string;
+    }
+  | { method: "context_get_task_state"; session_id: string }
+  | { method: "context_update_task_state"; patch: TaskContextPatch }
+  | {
+      method: "stage_context_snapshots";
+      session_id: string;
+      items: Array<ContextItemDetail>;
+    }
+  | {
+      method: "context_hub_sync_grant";
+      origin_host_id: string;
+      origin_project_id: string;
+      origin_path_fingerprint: string;
+      target_host_id: string;
+      target_project_id: string;
+      target_path_fingerprint: string;
+      revoke: boolean;
+    }
+  | {
+      method: "context_hub_sync_project_policy";
+      host_id: string;
+      project_id: string;
+      path_fingerprint: string;
+      inherit_env_defaults: boolean;
+      enabled_global_connectors: Array<string>;
+      disabled_global_connectors: Array<string>;
+      bootstrap_only: boolean;
+    }
+  | {
+      method: "context_hub_verify_access";
+      origin_host_id: string;
+      origin_project_id: string;
+      origin_path_fingerprint: string;
+      target_host_id?: string;
+      target_project_id?: string;
     };
 export type Response =
   | {
@@ -1474,6 +1774,7 @@ export type Response =
       event_stream: boolean;
       managed_workspaces: boolean;
       scheduled_tasks: boolean;
+      duplex_context: boolean;
     }
   | { kind: "projects"; projects: Array<Project> }
   | { kind: "project"; project: Project }
@@ -1556,6 +1857,34 @@ export type Response =
   | { kind: "scheduled_runs"; runs: Array<ScheduledRun>; has_more: boolean }
   | { kind: "scheduled_run_started"; run: ScheduledRun }
   | { kind: "schedule_preview"; preview: SchedulePreview }
+  | {
+      kind: "context_catalog";
+      connectors: Array<ConnectorSummary>;
+      items: Array<ContextItemSummary>;
+      env_config: EnvironmentContextConfig;
+      project_config?: ProjectContextConfig;
+      pending_auth_count: number;
+      invalid_peer_count: number;
+      warnings: Array<string>;
+    }
+  | {
+      kind: "context_search_results";
+      items: Array<ContextItemSummary>;
+      warnings: Array<string>;
+    }
+  | { kind: "context_item"; detail: ContextItemDetail }
+  | { kind: "context_project_config"; config: ProjectContextConfig }
+  | { kind: "context_env_config"; config: EnvironmentContextConfig }
+  | { kind: "context_connector_updated"; connector: ConnectorSummary }
+  | { kind: "context_connector_tested"; result: ConnectorTestResult }
+  | { kind: "context_task_state"; state: TaskContextState }
+  | {
+      kind: "context_hub_access";
+      allowed_global_connectors: Array<string>;
+      expected_target_path_fingerprint?: string;
+      authorized_target_project_ids: Array<string>;
+      project_policy_registered: boolean;
+    }
   | { kind: "side_chat_closed" }
   | { kind: "ok" }
   | { kind: "error"; code: string; message: string };

@@ -9,6 +9,7 @@ import {
   Plus,
   Boxes,
   Clock,
+  Layers,
   Folder,
   FolderOpen,
   ChevronDown,
@@ -83,6 +84,7 @@ export function Sidebar({
   state,
   subagents,
   schedules,
+  contextAlertCount = 0,
   historyPending = state.historyLoading,
   statusCenter,
   onOpenSchedules,
@@ -92,6 +94,7 @@ export function Sidebar({
   state: Workbench;
   subagents?: SubagentsState;
   schedules?: SchedulesState;
+  contextAlertCount?: number;
   historyPending?: boolean;
   statusCenter?: React.ReactNode;
   onOpenSchedules?: () => void;
@@ -650,7 +653,7 @@ export function Sidebar({
         agentState={liveState}
       >
         <button
-          className={`session-row ${list === "pinned" ? "pinned-session" : list === "recent" ? "recent-session" : ""} ${state.modal !== "skills" && s.id === sessionId && s.hostId === hostId ? "active" : ""}`}
+          className={`session-row ${list === "pinned" ? "pinned-session" : list === "recent" ? "recent-session" : ""} ${state.modal !== "skills" && state.modal !== "context" && s.id === sessionId && s.hostId === hostId ? "active" : ""}`}
           aria-label={s.title}
           aria-description={`${sourceProject?.name ?? "项目"} · ${sourceHost?.name ?? s.hostId} · ${taskStatusLabel}${liveState === "closed" ? "" : ` · ${liveLabel}`}${list === "pinned" ? " · 拖动调整顺序，或按 Option + 上下方向键" : ""}`}
           onPointerDown={
@@ -863,6 +866,26 @@ export function Sidebar({
       >
         <SquarePen size={16} />
         新任务<span>⌘ N</span>
+      </button>
+      <button
+        id="sidebar-context"
+        className="new-task sidebar-context"
+        aria-current={state.modal === "context" ? "page" : undefined}
+        onClick={() => {
+          state.setSettingsReturnToProject(false);
+          setModal("context");
+        }}
+      >
+        <Layers size={16} />
+        上下文
+        {contextAlertCount > 0 && (
+          <span className="sidebar-schedules-trailing">
+            <StatusSignal
+              status="waiting"
+              title={`${contextAlertCount} 项连接器待授权或关联路径需确认`}
+            />
+          </span>
+        )}
       </button>
       <button
         id="sidebar-skills"

@@ -13,7 +13,8 @@ use std::{
 const LIMIT: usize = 512;
 const FILE_LIMIT: u64 = 64 * 1024;
 const BUILTIN: &str = include_str!("../../../skills/continue-context/SKILL.md");
-const BUILTIN_ID: &str = "platform:continue-context";
+pub const BUILTIN_ID: &str = "platform:continue-context";
+pub const BUILTIN_CONTEXT_ID: &str = BUILTIN_ID;
 const LEGACY_BUILTIN_ID: &str = "platform:latte-work-context";
 const BUILTIN_SESSIONS: &str = include_str!("../../../skills/latte-continue-sessions/SKILL.md");
 pub const BUILTIN_SESSIONS_ID: &str = "platform:latte-continue-sessions";

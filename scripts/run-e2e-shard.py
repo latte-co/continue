@@ -18,6 +18,7 @@ DEFAULT_TARGETS = (
     "e2e_lifecycle",
     "e2e_peer",
     "e2e_schedule",
+    "e2e_context",
 )
 
 

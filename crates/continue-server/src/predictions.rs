@@ -138,6 +138,9 @@ impl TurnContext {
         self.reply.clear();
         self.text_tail.clear();
     }
+    pub(crate) fn texts(&self) -> (&str, &str) {
+        (&self.prompt, &self.reply)
+    }
     pub(crate) fn observe(&mut self, event: &EventKind) {
         match event {
             EventKind::Text { text } => {

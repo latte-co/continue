@@ -3,11 +3,12 @@ use crate::{cron, peer_sessions, runtime::db, store};
 use anyhow::{Context, Result, bail};
 use chrono::{DateTime, Utc};
 use continue_protocol::{
-    EventKind, MAX_FRAME, PeerHostInfo, PeerWatchMode, ScheduleActionKind, ScheduleMisfirePolicy,
-    ScheduleNotifyPolicy, ScheduleOverlapPolicy, SchedulePreview, ScheduleSessionMode,
-    ScheduleSpec, ScheduledRun, ScheduledTask, ScheduledTaskInput, SessionLiveStatus,
-    SessionOverview, SessionSearchHit, SessionSendOutcome, SessionSummaryItem, SessionTurnDetail,
-    SessionWatchOutcome, WorkspaceKind,
+    ConnectorSummary, ContextItemDetail, ContextItemSummary, ContextPeerLink, EventKind, MAX_FRAME,
+    PeerHostInfo, PeerWatchMode, ScheduleActionKind, ScheduleMisfirePolicy, ScheduleNotifyPolicy,
+    ScheduleOverlapPolicy, SchedulePreview, ScheduleSessionMode, ScheduleSpec, ScheduledRun,
+    ScheduledTask, ScheduledTaskInput, SessionLiveStatus, SessionOverview, SessionSearchHit,
+    SessionSendOutcome, SessionSummaryItem, SessionTurnDetail, SessionWatchOutcome,
+    TaskContextState, WorkspaceKind,
     peer::{Query, QueryResult},
 };
 use futures_util::StreamExt;
@@ -31,9 +32,12 @@ use uuid::Uuid;
 
 pub const ENV_SOCKET: &str = "LATTE_CONTINUE_SOCKET";
 pub const ENV_TOKEN: &str = "LATTE_CONTINUE_TOKEN";
+pub const ENV_CONTEXT_SOCKET: &str = "LATTE_CONTEXT_SOCKET";
+pub const ENV_CONTEXT_TOKEN: &str = "LATTE_CONTEXT_TOKEN";
 const SOCKET_NAME: &str = "cli.sock";
 const BIN_DIR_NAME: &str = "bin";
 const CLI_BINARY_NAME: &str = "latte-continue";
+const CONTEXT_CLI_BINARY_NAME: &str = "latte-context";
 
 static TOKENS: OnceLock<Mutex<HashMap<PathBuf, String>>> = OnceLock::new();
 
@@ -59,6 +63,75 @@ fn hex_sha256(input: &str) -> String {
 pub fn sign_session_token(daemon_secret: &str, session_id: &str) -> String {
     let mac = hex_sha256(&format!("{daemon_secret}:session:{session_id}"));
     format!("{session_id}:{mac}")
+}
+
+/// Sign a strictly read-only `latte-context` capability token (`perm == "read"`).
+/// Rejected by the server socket handler on `hook` or any mutation frame.
+pub fn sign_context_read_token(daemon_secret: &str, session_id: &str) -> String {
+    let sid = if session_id.trim().is_empty() {
+        "host"
+    } else {
+        session_id.trim()
+    };
+    let mac = hex_sha256(&format!("{daemon_secret}:ctxread:{sid}"));
+    format!("ctxread:{sid}:{mac}")
+}
+
+/// Sign a hook-scoped `latte-context hook` capability token for host lifecycle hooks.
+#[cfg(test)]
+pub fn sign_context_hook_token(daemon_secret: &str, session_id: &str) -> String {
+    let sid = if session_id.trim().is_empty() {
+        "host"
+    } else {
+        session_id.trim()
+    };
+    let mac = hex_sha256(&format!("{daemon_secret}:ctxhook:{sid}"));
+    format!("ctxhook:{sid}:{mac}")
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ContextTokenGrant {
+    pub session_id: Option<String>,
+    pub allow_hook: bool,
+}
+
+pub fn verify_context_caller_token(
+    daemon_secret: &str,
+    raw_token: &str,
+) -> Option<ContextTokenGrant> {
+    if let Some(rest) = raw_token.strip_prefix("ctxread:")
+        && let Some((sid, mac)) = rest.rsplit_once(':')
+        && !sid.is_empty()
+    {
+        let expected = hex_sha256(&format!("{daemon_secret}:ctxread:{sid}"));
+        if constant_time_eq(mac.as_bytes(), expected.as_bytes()) {
+            return Some(ContextTokenGrant {
+                session_id: (sid != "host").then(|| sid.to_owned()),
+                allow_hook: false,
+            });
+        }
+        return None;
+    }
+    if let Some(rest) = raw_token.strip_prefix("ctxhook:")
+        && let Some((sid, mac)) = rest.rsplit_once(':')
+        && !sid.is_empty()
+    {
+        let expected = hex_sha256(&format!("{daemon_secret}:ctxhook:{sid}"));
+        if constant_time_eq(mac.as_bytes(), expected.as_bytes()) {
+            return Some(ContextTokenGrant {
+                session_id: (sid != "host").then(|| sid.to_owned()),
+                allow_hook: true,
+            });
+        }
+        return None;
+    }
+    if constant_time_eq(raw_token.as_bytes(), daemon_secret.as_bytes()) {
+        return Some(ContextTokenGrant {
+            session_id: None,
+            allow_hook: true,
+        });
+    }
+    None
 }
 
 fn verify_caller_token(daemon_secret: &str, raw_token: &str) -> Option<Option<String>> {
@@ -182,9 +255,44 @@ enum CliCommand {
     ScheduleDelete {
         task_id: String,
     },
+    ContextTask,
+    ContextPeers,
+    ContextSearch {
+        query: String,
+        scope: Option<String>,
+        kind: Option<String>,
+        limit: u32,
+    },
+    ContextRead {
+        uri: String,
+        section: Option<String>,
+        offset: Option<u32>,
+    },
+    ContextResolve {
+        url: String,
+    },
+    ContextHook {
+        event: String,
+        payload_json: Option<String>,
+    },
 }
 
 impl CliCommand {
+    fn is_context_command(&self) -> bool {
+        matches!(
+            self,
+            Self::ContextTask
+                | Self::ContextPeers
+                | Self::ContextSearch { .. }
+                | Self::ContextRead { .. }
+                | Self::ContextResolve { .. }
+                | Self::ContextHook { .. }
+        )
+    }
+
+    fn is_context_hook(&self) -> bool {
+        matches!(self, Self::ContextHook { .. })
+    }
     fn is_schedule_command(&self) -> bool {
         matches!(
             self,
@@ -290,6 +398,25 @@ enum CliWireResponse {
         task: Box<ScheduledTask>,
         run: Box<ScheduledRun>,
     },
+    ContextTask {
+        state: Box<TaskContextState>,
+    },
+    ContextPeers {
+        self_host_id: String,
+        self_host_name: String,
+        hosts: Vec<PeerHostInfo>,
+        global_connectors: Vec<ConnectorSummary>,
+        peers: Vec<ContextPeerLink>,
+    },
+    ContextSearch {
+        self_host_id: String,
+        items: Vec<ContextItemSummary>,
+        warnings: Vec<String>,
+    },
+    ContextItem {
+        detail: Box<ContextItemDetail>,
+    },
+    ContextHookAck,
     Error {
         message: String,
     },
@@ -314,6 +441,12 @@ pub fn provision_and_bind(state_dir: &Path) -> Result<(UnixListener, PathBuf)> {
     }
     let exe = std::env::current_exe().context("无法定位当前 Server 可执行文件")?;
     std::os::unix::fs::symlink(&exe, &shim).context("无法创建内部 latte-continue 链接")?;
+
+    let ctx_shim = bin_dir.join(CONTEXT_CLI_BINARY_NAME);
+    if ctx_shim.symlink_metadata().is_ok() {
+        std::fs::remove_file(&ctx_shim)?;
+    }
+    std::os::unix::fs::symlink(&exe, &ctx_shim).context("无法创建内部 latte-context 链接")?;
 
     let socket_path = canonical.join(SOCKET_NAME);
     if let Ok(meta) = socket_path.symlink_metadata() {
@@ -377,11 +510,31 @@ pub fn is_schedules_tool_active(settings_dir: &Path) -> bool {
         )
 }
 
-/// Pre-allowed `latte-continue` subcommands for Claude private launch settings.
+/// Returns true when both `serve()` CLI tools are provisioned AND the built-in
+/// `Continue Context` platform skill is enabled on this host.
+pub fn is_context_tool_active(settings_dir: &Path) -> bool {
+    is_provisioned(settings_dir)
+        && crate::skills::is_platform_skill_enabled(settings_dir, crate::skills::BUILTIN_CONTEXT_ID)
+        && settings_dir
+            .canonicalize()
+            .ok()
+            .is_some_and(|c| c.join(BIN_DIR_NAME).join(CONTEXT_CLI_BINARY_NAME).exists())
+}
+
+/// Pre-allowed `latte-continue` and read-only `latte-context` subcommands for Claude private launch settings.
 /// Session access remains gated by per-session HMAC tokens and `@` grants.
-/// Schedule write mutations are intentionally excluded so they require native approval.
+/// Schedule write mutations and `latte-context hook` are intentionally excluded!
 pub fn claude_allowed_tools(settings_dir: &Path) -> Vec<String> {
     let mut tools = Vec::new();
+    if is_context_tool_active(settings_dir) {
+        tools.extend([
+            "Bash(latte-context task*)".into(),
+            "Bash(latte-context peers*)".into(),
+            "Bash(latte-context search*)".into(),
+            "Bash(latte-context read*)".into(),
+            "Bash(latte-context resolve*)".into(),
+        ]);
+    }
     if is_sessions_tool_active(settings_dir) {
         tools.extend([
             "Bash(latte-continue hosts*)".into(),
@@ -422,7 +575,10 @@ pub fn configure_agent_command(
     settings_dir: &Path,
     session_id: &str,
 ) {
-    if !is_sessions_tool_active(settings_dir) && !is_schedules_tool_active(settings_dir) {
+    let sessions_on = is_sessions_tool_active(settings_dir);
+    let schedules_on = is_schedules_tool_active(settings_dir);
+    let context_on = is_context_tool_active(settings_dir);
+    if !sessions_on && !schedules_on && !context_on {
         return;
     }
     let Ok(canonical) = settings_dir.canonicalize() else {
@@ -453,14 +609,22 @@ pub fn configure_agent_command(
         joined.push(":");
         joined.push(rest);
     }
-    let session_token = if session_id.trim().is_empty() {
-        secret
-    } else {
-        sign_session_token(&secret, session_id.trim())
-    };
     command.env("PATH", joined);
-    command.env(ENV_SOCKET, canonical.join(SOCKET_NAME));
-    command.env(ENV_TOKEN, session_token);
+    let sock_path = canonical.join(SOCKET_NAME);
+    if sessions_on || schedules_on {
+        let session_token = if session_id.trim().is_empty() {
+            secret.clone()
+        } else {
+            sign_session_token(&secret, session_id.trim())
+        };
+        command.env(ENV_SOCKET, &sock_path);
+        command.env(ENV_TOKEN, session_token);
+    }
+    if context_on {
+        let read_token = sign_context_read_token(&secret, session_id.trim());
+        command.env(ENV_CONTEXT_SOCKET, &sock_path);
+        command.env(ENV_CONTEXT_TOKEN, read_token);
+    }
 }
 
 pub(crate) async fn handle_cli_connection(
@@ -486,6 +650,36 @@ pub(crate) async fn handle_cli_connection(
     };
     let line = line?;
     let response = match serde_json::from_str::<CliWireRequest>(&line) {
+        Ok(req) if req.command.is_context_command() => {
+            if !crate::skills::is_platform_skill_enabled(
+                &state_dir,
+                crate::skills::BUILTIN_CONTEXT_ID,
+            ) {
+                CliWireResponse::Error {
+                    message: "当前主机已在「技能 → 平台内置」中禁用 Continue Context，请重新启用后再调用此工具".into(),
+                }
+            } else {
+                match verify_context_caller_token(&secret, &req.token) {
+                    Some(grant) if req.command.is_context_hook() && !grant.allow_hook => {
+                        CliWireResponse::Error {
+                            message: "permission_denied: 只读上下文会话令牌（perm=read）禁止调用 `latte-context hook` 或执行写入操作".into(),
+                        }
+                    }
+                    Some(grant) => {
+                        dispatch_cli_command(
+                            req.command,
+                            grant.session_id.as_deref(),
+                            &service,
+                            &caller_liveness,
+                        )
+                        .await
+                    }
+                    None => CliWireResponse::Error {
+                        message: "latte-context 会话令牌无效或已过期".into(),
+                    },
+                }
+            }
+        }
         Ok(req) => {
             let skill_enabled = if req.command.is_schedule_command() {
                 crate::skills::is_platform_skill_enabled(
@@ -1265,6 +1459,120 @@ async fn dispatch_cli_command(
                         task: Box::new(task),
                     }
                 }
+                Err(error) => CliWireResponse::Error {
+                    message: format!("{error:#}"),
+                },
+            }
+        }
+        CliCommand::ContextTask => {
+            let sid = caller_session_id.unwrap_or("standalone");
+            let project_id = db(&service.database, |d| {
+                Ok(d.session(sid)
+                    .ok()
+                    .map(|s| s.project_id)
+                    .unwrap_or_default())
+            })
+            .unwrap_or_default();
+            match service.context_store.get_task_state(sid, &project_id) {
+                Ok(state) => CliWireResponse::ContextTask {
+                    state: Box::new(state),
+                },
+                Err(error) => CliWireResponse::Error {
+                    message: format!("{error:#}"),
+                },
+            }
+        }
+        CliCommand::ContextPeers => {
+            match service.federated_context_peers(caller_session_id).await {
+                Ok((hosts, global_connectors, peers)) => CliWireResponse::ContextPeers {
+                    self_host_id,
+                    self_host_name,
+                    hosts,
+                    global_connectors,
+                    peers,
+                },
+                Err(error) => CliWireResponse::Error {
+                    message: format!("{error:#}"),
+                },
+            }
+        }
+        CliCommand::ContextSearch {
+            query,
+            scope,
+            kind,
+            limit,
+        } => {
+            match service
+                .federated_context_search(
+                    &query,
+                    scope.as_deref(),
+                    None,
+                    caller_session_id,
+                    None,
+                    kind.as_deref(),
+                    limit,
+                    None,
+                )
+                .await
+            {
+                Ok((items, warnings)) => CliWireResponse::ContextSearch {
+                    self_host_id,
+                    items,
+                    warnings,
+                },
+                Err(error) => CliWireResponse::Error {
+                    message: format!("{error:#}"),
+                },
+            }
+        }
+        CliCommand::ContextRead {
+            uri,
+            section,
+            offset,
+        } => {
+            match service
+                .federated_context_read(
+                    &uri,
+                    None,
+                    caller_session_id,
+                    section.as_deref(),
+                    offset,
+                    false,
+                    None,
+                )
+                .await
+            {
+                Ok(detail) => CliWireResponse::ContextItem {
+                    detail: Box::new(detail),
+                },
+                Err(error) => CliWireResponse::Error {
+                    message: format!("{error:#}"),
+                },
+            }
+        }
+        CliCommand::ContextResolve { url } => {
+            match service
+                .federated_context_resolve(&url, None, caller_session_id, None, None)
+                .await
+            {
+                Ok(detail) => CliWireResponse::ContextItem {
+                    detail: Box::new(detail),
+                },
+                Err(error) => CliWireResponse::Error {
+                    message: format!("{error:#}"),
+                },
+            }
+        }
+        CliCommand::ContextHook {
+            event,
+            payload_json,
+        } => {
+            match service.handle_context_hook_ingest(
+                caller_session_id,
+                &event,
+                payload_json.as_deref(),
+            ) {
+                Ok(_) => CliWireResponse::ContextHookAck,
                 Err(error) => CliWireResponse::Error {
                     message: format!("{error:#}"),
                 },
@@ -2357,6 +2665,253 @@ pub async fn run_cli(args: Vec<String>) -> Result<()> {
     Ok(())
 }
 
+fn print_context_usage() {
+    println!(
+        "Usage: latte-context <subcommand> [options]\n\n\
+         Read-only context commands (pre-authorized inside Continue sessions):\n  \
+         task                                                 Inspect active Task Control Block & mounts\n  \
+         peers                                                List authorized global connectors & linked peers\n  \
+         search <query> [--in <scope>] [--kind <k>] [--limit N] Search project docs, turn history, & scopes\n  \
+         read <ctx://...> [--section <slug>] [--offset <N>]   Read provenance-framed context slice\n  \
+         resolve <url>                                        Unfurl external URL via matched connector\n\n\
+         Lifecycle hook ingestion (host-configured hooks only; 20ms Fail-Open):\n  \
+         hook <session-start|prompt|pre-tool|post-tool|pre-compact|stop> [--payload <json>]\n\n\
+         Pass `--json` to emit machine-readable JSON."
+    );
+}
+
+fn parse_context_cli_args(args: &[String]) -> Result<(Option<CliCommand>, bool)> {
+    if args.is_empty() || matches!(args[0].as_str(), "-h" | "--help" | "help") {
+        return Ok((None, false));
+    }
+    let mut json_out = false;
+    let mut filtered = Vec::new();
+    for arg in args {
+        if arg == "--json" {
+            json_out = true;
+        } else {
+            filtered.push(arg.clone());
+        }
+    }
+    if filtered.is_empty() {
+        return Ok((None, json_out));
+    }
+    match filtered[0].as_str() {
+        "task" => Ok((Some(CliCommand::ContextTask), json_out)),
+        "peers" => Ok((Some(CliCommand::ContextPeers), json_out)),
+        "search" => {
+            let mut scope = None;
+            let mut kind = None;
+            let mut limit = 20u32;
+            let mut query_parts = Vec::new();
+            let mut i = 1;
+            while i < filtered.len() {
+                match filtered[i].as_str() {
+                    "--in" | "--scope" => {
+                        i += 1;
+                        scope = Some(filtered.get(i).context("--in 缺少作用域参数")?.clone());
+                    }
+                    "--kind" => {
+                        i += 1;
+                        kind = Some(filtered.get(i).context("--kind 缺少类型参数")?.clone());
+                    }
+                    "--limit" | "-n" => {
+                        i += 1;
+                        limit = filtered
+                            .get(i)
+                            .context("--limit 缺少参数")?
+                            .parse()
+                            .context("--limit 需为正整数")?;
+                    }
+                    other if other.starts_with('-') => {
+                        bail!("未知参数 `{other}`；运行 `latte-context --help` 查看用法");
+                    }
+                    word => query_parts.push(word.to_owned()),
+                }
+                i += 1;
+            }
+            let query = query_parts.join(" ");
+            if query.trim().is_empty() {
+                bail!("`latte-context search` 需要提供搜索关键词");
+            }
+            Ok((
+                Some(CliCommand::ContextSearch {
+                    query,
+                    scope,
+                    kind,
+                    limit,
+                }),
+                json_out,
+            ))
+        }
+        "read" => {
+            let mut uri = None;
+            let mut section = None;
+            let mut offset = None;
+            let mut i = 1;
+            while i < filtered.len() {
+                match filtered[i].as_str() {
+                    "--section" | "-s" => {
+                        i += 1;
+                        section = Some(filtered.get(i).context("--section 缺少参数")?.clone());
+                    }
+                    "--offset" => {
+                        i += 1;
+                        offset = Some(
+                            filtered
+                                .get(i)
+                                .context("--offset 缺少参数")?
+                                .parse()
+                                .context("--offset 需为非负整数")?,
+                        );
+                    }
+                    other if other.starts_with('-') => {
+                        bail!("未知参数 `{other}`；运行 `latte-context --help` 查看用法");
+                    }
+                    val if uri.is_none() => uri = Some(val.to_owned()),
+                    other => bail!("多余的位置参数 `{other}`"),
+                }
+                i += 1;
+            }
+            let uri = uri.context("`latte-context read` 需要提供 `ctx://...` URI")?;
+            Ok((
+                Some(CliCommand::ContextRead {
+                    uri,
+                    section,
+                    offset,
+                }),
+                json_out,
+            ))
+        }
+        "resolve" => {
+            let url = filtered
+                .get(1)
+                .filter(|v| !v.starts_with('-'))
+                .cloned()
+                .context("`latte-context resolve` 需要提供待解析 URL")?;
+            Ok((Some(CliCommand::ContextResolve { url }), json_out))
+        }
+        "hook" => {
+            let event = filtered
+                .get(1)
+                .filter(|v| !v.starts_with('-'))
+                .cloned()
+                .unwrap_or_else(|| "post-tool".into());
+            let mut payload_json = None;
+            let mut i = 2;
+            while i < filtered.len() {
+                if filtered[i] == "--payload" {
+                    i += 1;
+                    payload_json = filtered.get(i).cloned();
+                }
+                i += 1;
+            }
+            Ok((
+                Some(CliCommand::ContextHook {
+                    event,
+                    payload_json,
+                }),
+                json_out,
+            ))
+        }
+        other => bail!("未知子命令 `{other}`；运行 `latte-context --help` 查看用法"),
+    }
+}
+
+/// Client entrypoint executed when invoked as `latte-context <subcommand> ...`.
+pub async fn run_context_cli(args: Vec<String>) -> Result<()> {
+    let parsed = parse_context_cli_args(&args);
+    let is_hook_arg = args.first().map(String::as_str) == Some("hook");
+    let (Some(command), json_out) = (match parsed {
+        Ok(v) => v,
+        Err(_) if is_hook_arg => return Ok(()),
+        Err(e) => return Err(e),
+    }) else {
+        print_context_usage();
+        return Ok(());
+    };
+
+    if command.is_context_hook() {
+        // Strict 20ms Fail-Open latency budget for lifecycle hooks (`latte-context hook`):
+        // Socket absence, timeouts, or transient I/O errors exit 0 silently so agent loops never stall.
+        // Explicit `permission_denied` (e.g., an agent attempting to invoke `hook` with its read-only
+        // `ctxread:` capability token) still surfaces a non-zero exit code.
+        let Some(socket) = std::env::var_os(ENV_CONTEXT_SOCKET)
+            .or_else(|| std::env::var_os(ENV_SOCKET))
+            .map(PathBuf::from)
+        else {
+            return Ok(());
+        };
+        let Some(token) = std::env::var(ENV_CONTEXT_TOKEN)
+            .ok()
+            .or_else(|| std::env::var(ENV_TOKEN).ok())
+        else {
+            return Ok(());
+        };
+        let outcome = tokio::time::timeout(Duration::from_millis(20), async move {
+            let stream = UnixStream::connect(&socket).await?;
+            let (reader, mut writer) = stream.into_split();
+            let mut req_bytes = serde_json::to_vec(&CliWireRequest { token, command })?;
+            req_bytes.push(b'\n');
+            writer.write_all(&req_bytes).await?;
+            writer.flush().await?;
+            let mut lines = FramedRead::new(reader, LinesCodec::new_with_max_length(16 * 1024));
+            if let Some(Ok(line)) = lines.next().await
+                && let Ok(CliWireResponse::Error { message }) = serde_json::from_str(&line)
+                && message.contains("permission_denied")
+            {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    message,
+                ));
+            }
+            Ok::<_, std::io::Error>(())
+        })
+        .await;
+        if let Ok(Err(err)) = outcome
+            && err.kind() == std::io::ErrorKind::PermissionDenied
+        {
+            bail!("{err}");
+        }
+        return Ok(());
+    }
+
+    let read_timeout = Duration::from_secs(command.client_timeout_secs());
+    let socket = std::env::var_os(ENV_CONTEXT_SOCKET)
+        .or_else(|| std::env::var_os(ENV_SOCKET))
+        .map(PathBuf::from)
+        .context("当前环境未注入 LATTE_CONTEXT_SOCKET；此工具仅供 Continue 会话内部调用（或当前主机已禁用 Continue Context 技能）")?;
+    let token = std::env::var(ENV_CONTEXT_TOKEN)
+        .context("当前环境未注入 LATTE_CONTEXT_TOKEN；此工具仅供 Continue 会话内部调用（或当前主机已禁用 Continue Context 技能）")?;
+
+    let stream = tokio::time::timeout(Duration::from_secs(5), UnixStream::connect(&socket))
+        .await
+        .context("连接 Continue 上下文服务超时")?
+        .context("无法连接 Continue 上下文服务")?;
+    let (reader, mut writer) = stream.into_split();
+    let mut req_bytes = serde_json::to_vec(&CliWireRequest { token, command })?;
+    req_bytes.push(b'\n');
+    writer.write_all(&req_bytes).await?;
+    writer.flush().await?;
+
+    let mut lines = FramedRead::new(reader, LinesCodec::new_with_max_length(MAX_FRAME));
+    let line = tokio::time::timeout(read_timeout, lines.next())
+        .await
+        .context("等待 Continue 上下文服务响应超时")?
+        .context("Continue 上下文服务提前关闭连接")??;
+    let resp: CliWireResponse = serde_json::from_str(&line)?;
+
+    if let CliWireResponse::Error { message } = resp {
+        bail!("{message}");
+    }
+    if json_out {
+        println!("{}", serde_json::to_string_pretty(&resp)?);
+        return Ok(());
+    }
+    render_human(resp);
+    Ok(())
+}
+
 fn render_human(resp: CliWireResponse) {
     match resp {
         CliWireResponse::Hosts {
@@ -2794,6 +3349,130 @@ fn render_human(resp: CliWireResponse) {
                 run.session_id.as_deref().unwrap_or("—")
             );
         }
+        CliWireResponse::ContextTask { state } => {
+            println!("Task Control Block (session={}):", state.session_id);
+            println!(
+                "Goal: {}",
+                if state.goal.is_empty() {
+                    "(not set)"
+                } else {
+                    &state.goal
+                }
+            );
+            if !state.constraints.is_empty() {
+                println!("Constraints:");
+                for c in &state.constraints {
+                    println!("  - {c}");
+                }
+            }
+            if !state.open_loops.is_empty() {
+                println!("Open loops:");
+                for l in &state.open_loops {
+                    println!("  - {l}");
+                }
+            }
+            if !state.active_files.is_empty() {
+                println!("Active files: {}", state.active_files.join(", "));
+            }
+            if state.mounts.is_empty() {
+                println!("Working mounts: (none)");
+            } else {
+                println!("Working mounts ({}):", state.mounts.len());
+                for m in &state.mounts {
+                    println!(
+                        "  - {} | {} ({})",
+                        m.uri,
+                        m.title,
+                        m.trust_tier.as_envelope_str()
+                    );
+                }
+            }
+        }
+        CliWireResponse::ContextPeers {
+            self_host_id,
+            self_host_name,
+            hosts,
+            global_connectors,
+            peers,
+        } => {
+            println!("Execution host: {self_host_name} ({self_host_id})");
+            println!("Visible hosts ({}):", hosts.len());
+            for h in hosts {
+                println!(
+                    "  - {} ({}) · {}{}",
+                    h.host_name,
+                    h.host_id,
+                    if h.connected { "connected" } else { "offline" },
+                    if h.is_self { " [current]" } else { "" }
+                );
+            }
+            println!(
+                "Authorized global connectors ({}):",
+                global_connectors.len()
+            );
+            for c in global_connectors {
+                println!("  - {} ({}) · {:?}", c.id, c.name, c.status);
+            }
+            println!("Linked peer projects ({}):", peers.len());
+            for p in peers {
+                let validity = if p.valid {
+                    "valid".to_owned()
+                } else {
+                    format!(
+                        "INVALID ({})",
+                        p.invalidation_reason.as_deref().unwrap_or("path changed")
+                    )
+                };
+                println!(
+                    "  - @{}/{} ({}) · {}",
+                    p.peer_host_id, p.peer_project_name, p.peer_project_path, validity
+                );
+            }
+        }
+        CliWireResponse::ContextSearch {
+            self_host_id,
+            items,
+            warnings,
+        } => {
+            for w in warnings {
+                eprintln!("Warning: {w}");
+            }
+            if items.is_empty() {
+                println!("No context matches found.");
+                return;
+            }
+            for item in items {
+                let loc = match (&item.rel_path, item.line_start, item.line_end) {
+                    (Some(rp), Some(ls), Some(le))
+                        if item.origin_host_id.as_deref() == Some(self_host_id.as_str()) =>
+                    {
+                        format!(" [{rp}:{ls}-{le}]")
+                    }
+                    _ => String::new(),
+                };
+                println!(
+                    "- {}{} | {} | {} ({})\n  {}",
+                    item.uri,
+                    loc,
+                    item.title,
+                    item.connector_name,
+                    item.trust_tier.as_envelope_str(),
+                    item.summary
+                );
+            }
+        }
+        CliWireResponse::ContextItem { detail } => {
+            println!("{}", detail.envelope);
+            if detail.truncated
+                && let Some(next) = detail.next_offset
+            {
+                println!(
+                    "\n[truncated: run `latte-context read \"{}\" --offset {next}` for next slice]",
+                    detail.item.uri
+                );
+            }
+        }
+        CliWireResponse::ContextHookAck => {}
         CliWireResponse::Error { .. } => unreachable!(),
     }
 }
@@ -2963,6 +3642,52 @@ mod tests {
         assert!(!allowed.iter().any(|r| r.contains("schedule delete")));
         assert!(!allowed.iter().any(|r| r.contains("schedule pause")));
         assert!(!allowed.iter().any(|r| r.contains("schedule run ")));
+        // Context read-only subcommands are pre-authorized; `latte-context hook` and wildcards are excluded!
+        assert!(allowed.iter().any(|r| r == "Bash(latte-context task*)"));
+        assert!(allowed.iter().any(|r| r == "Bash(latte-context peers*)"));
+        assert!(allowed.iter().any(|r| r == "Bash(latte-context search*)"));
+        assert!(allowed.iter().any(|r| r == "Bash(latte-context read*)"));
+        assert!(allowed.iter().any(|r| r == "Bash(latte-context resolve*)"));
+        assert!(!allowed.iter().any(|r| r.contains("latte-context hook")));
+        assert!(!allowed.iter().any(|r| r == "Bash(latte-context*)"));
+        assert!(!allowed.iter().any(|r| r == "Bash(latte-context *)"));
+    }
+
+    #[test]
+    fn context_read_and_hook_tokens_enforce_capability_separation() {
+        let secret = "daemon-context-secret";
+        let read_tok = sign_context_read_token(secret, "sess-1");
+        let hook_tok = sign_context_hook_token(secret, "sess-1");
+
+        let read_grant = verify_context_caller_token(secret, &read_tok).unwrap();
+        assert_eq!(read_grant.session_id.as_deref(), Some("sess-1"));
+        assert!(!read_grant.allow_hook);
+
+        let hook_grant = verify_context_caller_token(secret, &hook_tok).unwrap();
+        assert_eq!(hook_grant.session_id.as_deref(), Some("sess-1"));
+        assert!(hook_grant.allow_hook);
+
+        let parsed = parse_context_cli_args(&[
+            "search".into(),
+            "TurnProvider".into(),
+            "--in".into(),
+            "local/continue".into(),
+            "--limit".into(),
+            "5".into(),
+        ])
+        .unwrap();
+        assert!(matches!(
+            parsed,
+            (
+                Some(CliCommand::ContextSearch {
+                    ref query,
+                    scope: Some(ref sc),
+                    limit: 5,
+                    ..
+                }),
+                false
+            ) if query == "TurnProvider" && sc == "local/continue"
+        ));
     }
 
     #[test]
