@@ -2751,7 +2751,7 @@ pub fn require_session_grant(
             _ => target_session_id.to_owned(),
         };
         bail!(
-            "未获授权：当前对话尚未由用户通过 @ 显式引用目标对话 `{display}`，无法读取或交互。请先由用户在消息中 @ 引用该对话。"
+            "未获授权：`latte-continue` 仅用于访问当前对话中已通过 @ 显式引用的 Continue 任务对话（`{display}` 未在当前 @ 引用列表中）。若需访问该 Continue 任务对话，请先由用户在消息中通过 @ 引用。"
         );
     }
     Ok(())
@@ -5367,6 +5367,17 @@ mod tests {
         let initial = authorized_grants(&store, "local", "本机", &sess_a.id).unwrap();
         assert!(grant_matches(&initial, "local", "本机", None, &sess_a.id));
         assert!(!grant_matches(&initial, "local", "本机", None, &sess_b.id));
+        let database: Database = Arc::new(Mutex::new(
+            Store::open(&dir.path().join("state.sqlite")).unwrap(),
+        ));
+        let hub = PeerHub::default();
+        let denied_msg = require_session_grant(&database, &hub, Some(&sess_a.id), None, &sess_b.id)
+            .unwrap_err()
+            .to_string();
+        assert!(denied_msg.contains("未获授权"));
+        assert!(denied_msg.contains("Continue 任务对话"));
+        assert!(!denied_msg.contains(".claude"));
+        assert!(!denied_msg.contains(".codex"));
 
         // Human user explicitly @-mentions sess_b in sess_a.
         let human_prompt = format!(
@@ -6240,6 +6251,9 @@ mod tests {
                         tool_use_id: None,
                         tool: "Bash".into(),
                         input: serde_json::json!({"command": "echo hi"}),
+                        reason: None,
+                        blocked_path: None,
+                        input_truncated: None,
                     })
                     .unwrap()
                 ],
@@ -6380,6 +6394,7 @@ mod tests {
                 EventKind::ApprovalResolved {
                     request_id: "apr-after-33k".into(),
                     allow: true,
+                    cancelled: None,
                 },
             )
             .unwrap();
@@ -6415,6 +6430,9 @@ mod tests {
                     tool_use_id: None,
                     tool: "Bash".into(),
                     input: serde_json::json!({"command": "pwd"}),
+                    reason: None,
+                    blocked_path: None,
+                    input_truncated: None,
                 },
             )
             .unwrap();

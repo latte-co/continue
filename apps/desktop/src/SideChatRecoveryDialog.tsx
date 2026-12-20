@@ -379,6 +379,7 @@ export function SideChatRecoveryDialog({
                       request={value}
                       resolved={item.resolved}
                       answers={item.answers}
+                      cancelled={item.cancelled}
                       disabled={!connected || busy || !running}
                       onAnswer={(answers) =>
                         void perform({

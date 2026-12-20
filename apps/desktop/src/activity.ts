@@ -51,7 +51,9 @@ export function isProcessActivity(item: ActivityItem): boolean {
   if (item.value.kind === "progress" || item.value.kind === "usage")
     return true;
   return (
-    item.value.kind === "notice" && !/^已加载 Skill：\S+$/.test(item.value.text)
+    item.value.kind === "notice" &&
+    !/^已加载 Skill：\S+$/.test(item.value.text) &&
+    !item.value.text.startsWith("请求的权限模式「")
   );
 }
 
@@ -191,15 +193,17 @@ export function activityTranscript(
           tool.status =
             value.kind === "question"
               ? item.resolved
-                ? item.answers === null
-                  ? "denied"
-                  : item.answers === undefined
-                    ? "expired"
-                    : "pending"
+                ? item.cancelled
+                  ? "expired"
+                  : item.answers === null
+                    ? "denied"
+                    : item.answers === undefined
+                      ? "expired"
+                      : "pending"
                 : "waiting"
               : item.decision === "denied"
                 ? "denied"
-                : item.decision === "expired"
+                : item.decision === "expired" || item.decision === "cancelled"
                   ? "expired"
                   : item.decision === "allowed"
                     ? "pending"

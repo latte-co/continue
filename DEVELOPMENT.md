@@ -424,11 +424,15 @@ session-scoped HMAC tokens (`LATTE_CONTINUE_TOKEN`), and exposes the built-in
 (`skills.rs`). Toggling `Continue Sessions` in Skills Settings gates prompt injection,
 `PATH`/socket environment injection, and live `cli.sock` enforcement simultaneously.
 
-Access from `latte-continue` is strictly capability-gated to conversations explicitly
-`@`-referenced in human-authored prompts of the calling session (plus 1-hop inbound
-return grants recorded in `peer_session_grants` when an authorized peer interacts with
-the session; agent-originated turns in `inter_session_turns` never escalate third-party
-grants). Supported subcommands cover both progressive reading (`hosts`, `list`, `search`,
+Access from `latte-continue` is strictly capability-gated to Continue task conversations
+explicitly `@`-referenced in human-authored prompts of the calling session (plus 1-hop
+inbound return grants recorded in `peer_session_grants` when an authorized peer interacts
+with the session; agent-originated turns in `inter_session_turns` never escalate
+third-party grants). The built-in `Continue Sessions` skill triggers strictly when a
+prompt attaches a `session://` `@` conversation reference or the user explicitly asks to
+inspect or coordinate a Continue task conversation, leaving unrelated requests (including
+other code agents' own sessions) outside the skill without embedding foreign agent
+session-ID logic. Supported subcommands cover both progressive reading (`hosts`, `list`, `search`,
 `show`, `turn`) and session coordination (`status`, `wait`, `send`, `event`, `watch`)
 over the full-duplex `peer::Request::RegisterPeerBridge` channel routed 1-hop by the
 desktop hub (`devbox ↔ local`, `devbox A ↔ sandbox B`). Automatic cross-session wakeups

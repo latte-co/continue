@@ -1050,7 +1050,7 @@ async fn user_questions_are_not_permissions_and_answers_are_bound_single_use_and
         Response::Ok
     ));
     let events = wait(&mut reconnect, &sid, Status::Completed).await;
-    assert!(events.iter().any(|e| matches!(&e.event, EventKind::QuestionResolved { request_id, answers: Some(answers) } if request_id==&public && answers.len()==2)));
+    assert!(events.iter().any(|e| matches!(&e.event, EventKind::QuestionResolved { request_id, answers: Some(answers), .. } if request_id==&public && answers.len()==2)));
     let values: serde_json::Value =
         serde_json::from_slice(&std::fs::read(root.path().join("question-answers.json")).unwrap())
             .unwrap();

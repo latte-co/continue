@@ -69,6 +69,7 @@ function reportedExecutionStatus(
   let phase: ExecutionPhase = "waiting";
   let reported = false;
   const pending = new Map<string, string>();
+  const interactionTools = new Map<string, string>();
   for (const { event } of events.filter((e) => e.session_id === sessionId)) {
     // Events may arrive across a navigation boundary.
     // Caller's session scope must match before consuming them.
@@ -77,6 +78,7 @@ function reportedExecutionStatus(
       (event.kind === "state" && !["running", "waiting"].includes(event.status))
     ) {
       pending.clear();
+      interactionTools.clear();
       phase = "waiting";
       reported = false;
     } else if (event.kind === "progress") {
@@ -89,6 +91,19 @@ function reportedExecutionStatus(
       reported = true;
       pending.set(event.id, event.name.toLowerCase());
       phase = "waiting";
+    } else if (event.kind === "approval" || event.kind === "question") {
+      if (event.tool_use_id) {
+        interactionTools.set(event.request_id, event.tool_use_id);
+      }
+    } else if (
+      event.kind === "approval_resolved" ||
+      event.kind === "question_resolved"
+    ) {
+      const toolId = interactionTools.get(event.request_id);
+      interactionTools.delete(event.request_id);
+      if (event.cancelled && toolId) {
+        pending.delete(toolId);
+      }
     } else if (event.kind === "tool_result") {
       reported = true;
       pending.delete(event.id);

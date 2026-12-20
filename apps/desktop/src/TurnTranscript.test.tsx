@@ -1438,6 +1438,40 @@ it("folds sequential file edits so reverting a file back to its original content
   });
 });
 
+it("keeps permission mode downgrade notices visible after a turn completes", () => {
+  const downgradeNotice =
+    "请求的权限模式「完全访问权限」未生效，Claude 当前以「请求批准」运行（可能受主机策略、环境变量或安全限制影响）。";
+  const rows: Event[] = [
+    { seq: 1, session_id: "s", at: 1000, event: user("hello") },
+    {
+      seq: 2,
+      session_id: "s",
+      at: 1100,
+      event: { kind: "notice", text: downgradeNotice },
+    },
+    { seq: 3, session_id: "s", at: 1200, event: text("已完成。") },
+    { seq: 4, session_id: "s", at: 1300, event: state("completed") },
+  ];
+  const turns = turnTranscript(rows);
+  expect(turns).toHaveLength(1);
+  expect(
+    turns[0].visible.some(
+      (item) =>
+        item.type === "event" &&
+        item.value.kind === "notice" &&
+        item.value.text === downgradeNotice,
+    ),
+  ).toBe(true);
+  expect(
+    turns[0].process.some(
+      (item) =>
+        item.type === "event" &&
+        item.value.kind === "notice" &&
+        item.value.text === downgradeNotice,
+    ),
+  ).toBe(false);
+});
+
 it.each(["failed", "completed"] as const)(
   "invalidates cached historical turns when an existing persisted subagent transitions to %s in a later turn",
   (terminalStatus) => {

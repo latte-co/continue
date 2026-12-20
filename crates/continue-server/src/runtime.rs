@@ -1195,13 +1195,82 @@ async fn write(input: &mut (impl AsyncWrite + Unpin), bytes: &[u8]) -> Result<()
     Ok(())
 }
 type Outcome = (Status, Option<String>);
+fn finalize_approval_event(
+    mut redacted_event: EventKind,
+    original_exceeds_frame: bool,
+) -> Result<(EventKind, bool)> {
+    if let EventKind::Approval {
+        reason,
+        blocked_path,
+        ..
+    } = &mut redacted_event
+    {
+        if let Some(text) = reason {
+            let bounded: String = text.chars().take(1024).collect();
+            *text = bounded;
+        }
+        if let Some(path) = blocked_path {
+            let bounded: String = path.chars().take(1024).collect();
+            *path = bounded;
+        }
+    }
+    let wire = serde_json::to_vec(&redacted_event)?.len();
+    if wire > crate::store::WHOLE_EVENT_WIRE {
+        let saved = if let EventKind::Approval {
+            reason,
+            blocked_path,
+            ..
+        } = &mut redacted_event
+            && (reason.is_some() || blocked_path.is_some())
+        {
+            Some((reason.take(), blocked_path.take()))
+        } else {
+            None
+        };
+        if let Some((saved_reason, saved_blocked_path)) = saved
+            && serde_json::to_vec(&redacted_event)?.len() > crate::store::WHOLE_EVENT_WIRE
+            && let EventKind::Approval {
+                reason,
+                blocked_path,
+                ..
+            } = &mut redacted_event
+        {
+            *reason = saved_reason;
+            *blocked_path = saved_blocked_path;
+        }
+    }
+    let final_wire = serde_json::to_vec(&redacted_event)?.len();
+    let deny_only = final_wire > crate::store::WHOLE_EVENT_WIRE || original_exceeds_frame;
+    if deny_only {
+        // Set `input_truncated` BEFORE checking `ROW_READ_BYTES` so its 23-byte
+        // serialized footprint (`,"input_truncated":true`) cannot push the stored
+        // row past the 2 MiB SQLite read bound and degrade it to a Notice.
+        if let EventKind::Approval {
+            input_truncated, ..
+        } = &mut redacted_event
+        {
+            *input_truncated = Some(true);
+        }
+        if serde_json::to_vec(&redacted_event)?.len() > crate::store::ROW_READ_BYTES as usize {
+            redacted_event = crate::store::preview_oversized_approval(&redacted_event)?;
+        }
+    }
+    Ok((redacted_event, deny_only))
+}
+
+struct PendingInteraction {
+    native_id: String,
+    original_input: Value,
+    questions: Option<Vec<continue_protocol::UserQuestion>>,
+    deny_only: bool,
+}
 #[derive(Default)]
 struct TurnState {
     ready: bool,
     redactor: Option<Arc<crate::redaction::Redactor>>,
     text_tails: HashMap<String, String>,
     pending_main_events: Vec<EventKind>,
-    pending: HashMap<String, (String, Value, Option<Vec<continue_protocol::UserQuestion>>)>,
+    pending: HashMap<String, PendingInteraction>,
 }
 impl TurnState {
     async fn flush_main_events(&mut self, database: &Database, session_id: &str) -> Result<()> {
@@ -1339,6 +1408,7 @@ impl TurnState {
                 Action::SpawnTurn(_) => bail!("未处理的Agent进程启动"),
                 Action::TitleRenamed(_) => bail!("未处理的原生标题确认"),
                 Action::ApprovalReply { .. } => bail!("未处理的原生审批确认"),
+                Action::InteractionCancelled { .. } => bail!("未处理的原生交互取消"),
                 Action::GenerateTitle { .. } => bail!("未处理的标题生成请求"),
                 Action::SourceUsed { id, name } => {
                     let sid = session_id.to_owned();
@@ -1544,8 +1614,15 @@ impl TurnState {
                         bail!("待处理交互数量超出限制");
                     }
                     let public_id = uuid::Uuid::new_v4().to_string();
-                    self.pending
-                        .insert(public_id.clone(), (id, input, Some(questions.clone())));
+                    self.pending.insert(
+                        public_id.clone(),
+                        PendingInteraction {
+                            native_id: id,
+                            original_input: input,
+                            questions: Some(questions.clone()),
+                            deny_only: false,
+                        },
+                    );
                     let redacted_event = config.redact_event(EventKind::Question {
                         request_id: public_id,
                         tool_use_id,
@@ -1563,6 +1640,8 @@ impl TurnState {
                     tool_use_id,
                     tool,
                     input: original,
+                    reason,
+                    blocked_path,
                 } => {
                     self.flush_text(database, session_id, "").await?;
                     self.flush_main_events(database, session_id).await?;
@@ -1570,14 +1649,28 @@ impl TurnState {
                         bail!("待审批工具数量超出限制");
                     }
                     let public_id = uuid::Uuid::new_v4().to_string();
-                    self.pending
-                        .insert(public_id.clone(), (id, original.clone(), None));
+                    let original_exceeds_frame =
+                        serde_json::to_vec(&original)?.len() + 4096 > continue_protocol::MAX_FRAME;
                     let redacted_event = config.redact_event(EventKind::Approval {
-                        request_id: public_id,
+                        request_id: public_id.clone(),
                         tool_use_id,
                         tool,
-                        input: original,
+                        input: original.clone(),
+                        reason,
+                        blocked_path,
+                        input_truncated: None,
                     })?;
+                    let (redacted_event, deny_only) =
+                        finalize_approval_event(redacted_event, original_exceeds_frame)?;
+                    self.pending.insert(
+                        public_id,
+                        PendingInteraction {
+                            native_id: id,
+                            original_input: original,
+                            questions: None,
+                            deny_only,
+                        },
+                    );
                     let sid = session_id.to_owned();
                     db_async(database, move |s| {
                         s.event(&sid, redacted_event)?;
@@ -2067,9 +2160,20 @@ impl Process {
                     bail!("单轮Agent不能宣称常驻会话Ready");
                 }
             }
+            // Flush before and after interaction resolution/cancellation actions so
+            // same-batch `Approval`/`Question` -> `InteractionCancelled`/`ApprovalReply`
+            // -> `Finished` sequences execute in strict native arrival order.
+            let interaction_barrier = matches!(
+                action,
+                Action::InteractionCancelled { .. } | Action::ApprovalReply { .. }
+            );
+            if interaction_barrier && !batch.is_empty() {
+                self.apply_batch(std::mem::take(&mut batch), database, id)
+                    .await?;
+            }
             let finished = matches!(action, Action::Finished { .. });
             batch.push(action);
-            if finished {
+            if finished || interaction_barrier {
                 self.apply_batch(std::mem::take(&mut batch), database, id)
                     .await?;
             }
@@ -2166,12 +2270,18 @@ impl Process {
                 let pending_reply = self.approval_replies.remove(&native);
                 match result {
                     Ok(allow) => {
-                        if let Some(request_id) = self.state.pending.iter().find_map(
-                            |(request_id, (pending, _, questions))| {
-                                (pending == &native && questions.is_none())
+                        if let Some(request_id) =
+                            self.state
+                                .pending
+                                .iter()
+                                .find_map(|(request_id, interaction)| {
+                                    (interaction.native_id == native
+                                        && interaction.questions.is_none())
                                     .then(|| request_id.clone())
-                            },
-                        ) {
+                                })
+                        {
+                            self.state.flush_text(database, id, "").await?;
+                            self.state.flush_main_events(database, id).await?;
                             self.record_approval(database, id, request_id, allow)?;
                         }
                         if let Some(pending) = pending_reply
@@ -2190,6 +2300,27 @@ impl Process {
                             let _ = reply.send(Err(error));
                         }
                     }
+                }
+            } else if let Action::InteractionCancelled { id: native } = action {
+                if let Some(reply) = self
+                    .approval_replies
+                    .remove(&native)
+                    .and_then(|pending| pending.reply)
+                {
+                    let _ = reply.send(Err("原生 Agent 已取消此审批请求".into()));
+                }
+                if let Some((request_id, is_question)) =
+                    self.state
+                        .pending
+                        .iter()
+                        .find_map(|(request_id, interaction)| {
+                            (interaction.native_id == native)
+                                .then(|| (request_id.clone(), interaction.questions.is_some()))
+                        })
+                {
+                    self.state.flush_text(database, id, "").await?;
+                    self.state.flush_main_events(database, id).await?;
+                    self.cancel_interaction(database, id, request_id, is_question)?;
                 }
             } else {
                 if matches!(&action, Action::NativeName(_)) {
@@ -2253,7 +2384,7 @@ impl Process {
                 .state
                 .pending
                 .values()
-                .any(|(native, _, _)| !self.adapter.is_child_interaction(native))
+                .any(|interaction| !self.adapter.is_child_interaction(&interaction.native_id))
             {
                 bail!("Agent 在审批完成前结束了本轮任务");
             }
@@ -2419,7 +2550,41 @@ impl Process {
     ) -> Result<()> {
         self.state.pending.remove(&request_id);
         db(database, |s| {
-            s.event(id, EventKind::ApprovalResolved { request_id, allow })?;
+            s.event(
+                id,
+                EventKind::ApprovalResolved {
+                    request_id,
+                    allow,
+                    cancelled: None,
+                },
+            )?;
+            Ok(())
+        })?;
+        self.state_after_interaction(database, id)
+    }
+    fn cancel_interaction(
+        &mut self,
+        database: &Database,
+        id: &str,
+        request_id: String,
+        is_question: bool,
+    ) -> Result<()> {
+        self.state.pending.remove(&request_id);
+        let event = if is_question {
+            EventKind::QuestionResolved {
+                request_id,
+                answers: None,
+                cancelled: Some(true),
+            }
+        } else {
+            EventKind::ApprovalResolved {
+                request_id,
+                allow: false,
+                cancelled: Some(true),
+            }
+        };
+        db(database, |s| {
+            s.event(id, event)?;
             Ok(())
         })?;
         self.state_after_interaction(database, id)
@@ -3972,18 +4137,18 @@ async fn actor(
                     break;
                 }
                 Some(Control::AnswerQuestion { id, answers, reply }) => {
-                    let validation = process.as_ref().and_then(|p| p.state.pending.get(&id)).and_then(|(_, _, questions)| questions.as_ref()).context("问题已过期或不属于当前执行").and_then(|questions| match &answers { Some(answers) => crate::questions::validate(questions, answers), None => Ok(()) });
+                    let validation = process.as_ref().and_then(|p| p.state.pending.get(&id)).and_then(|interaction| interaction.questions.as_ref()).context("问题已过期或不属于当前执行").and_then(|questions| match &answers { Some(answers) => crate::questions::validate(questions, answers), None => Ok(()) });
                     if let Err(error) = validation {
                         let _ = reply.send(Err(error.to_string()));
                         Ok(())
                     } else {
                         let result = async {
                             let p = process.as_mut().context("此会话没有运行中的任务")?;
-                            let (native_id, original, questions) = p.state.pending.remove(&id).context("问题已过期")?;
-                            let actions = p.adapter.advance(Input::QuestionAnswer { id: &native_id, input: original, questions: questions.context("此交互不是问题")?, answers: answers.clone() })?;
+                            let PendingInteraction { native_id, original_input, questions, .. } = p.state.pending.remove(&id).context("问题已过期")?;
+                            let actions = p.adapter.advance(Input::QuestionAnswer { id: &native_id, input: original_input, questions: questions.context("此交互不是问题")?, answers: answers.clone() })?;
                             p.apply(actions, &database, &session.id).await?;
                             db(&database, |s| {
-                                s.event(&session.id, p.config.redact_event(EventKind::QuestionResolved { request_id: id, answers })?)?;
+                                s.event(&session.id, p.config.redact_event(EventKind::QuestionResolved { request_id: id, answers, cancelled: None })?)?;
                                 Ok(())
                             })?;
                             p.state_after_interaction(&database, &session.id)
@@ -3998,22 +4163,50 @@ async fn actor(
                             let _ = reply.send(Err("审批已过期或不属于当前执行".into()));
                             return Ok(());
                         };
-                        let Some((native, original, None)) = p.state.pending.get(&id) else {
+                        let Some(pending) = p
+                            .state
+                            .pending
+                            .get(&id)
+                            .filter(|interaction| interaction.questions.is_none())
+                        else {
                             let _ = reply.send(Err("审批已过期或不属于当前执行".into()));
                             return Ok(());
                         };
-                        if p.approval_replies.contains_key(native) {
+                        if allow && pending.deny_only {
+                            let _ = reply.send(Err(
+                                "该审批参数超出完整展示或传输上限，无法确认全部内容，仅支持拒绝。"
+                                    .into(),
+                            ));
+                            return Ok(());
+                        }
+                        let native = pending.native_id.clone();
+                        let original = pending.original_input.clone();
+                        if p.approval_replies.contains_key(&native) {
                             let _ = reply.send(Err("OpenCode 审批结果待确认".into()));
                             return Ok(());
                         }
-                        let deferred = p.adapter.awaits_approval_reply(native);
+                        let deferred = p.adapter.awaits_approval_reply(&native);
                         let actions = p.adapter.advance(Input::Approval {
-                            id: native,
-                            input: original.clone(),
+                            id: &native,
+                            input: original,
                             allow,
                         })?;
+                        if !deferred
+                            && allow
+                            && actions.iter().any(|action| {
+                                matches!(
+                                    action,
+                                    Action::Write(bytes) if bytes.len() > continue_protocol::MAX_FRAME
+                                )
+                            })
+                        {
+                            let _ = reply.send(Err(
+                                "该审批参数超出传输上限，无法确认全部内容，仅支持拒绝。".into(),
+                            ));
+                            return Ok(());
+                        }
                         if deferred {
-                            p.approval_replies.insert(native.clone(), PendingApprovalReply {
+                            p.approval_replies.insert(native, PendingApprovalReply {
                                 reply: Some(reply),
                                 deadline: tokio::time::Instant::now() + Duration::from_secs(8),
                                 allow,
@@ -4858,6 +5051,89 @@ mod auxiliary_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn finalize_approval_event_never_crosses_row_read_bytes_after_adding_input_truncated() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = crate::store::Store::open(&tmp.path().join("boundary.sqlite")).unwrap();
+        let project = store.add_project(tmp.path()).unwrap();
+
+        let make_base = |content_len: usize| EventKind::Approval {
+            request_id: "11111111-1111-4111-8111-111111111111".into(),
+            tool_use_id: Some("tool-boundary".into()),
+            tool: "Write".into(),
+            input: serde_json::json!({
+                "file_path": "boundary.txt",
+                "content": "X".repeat(content_len),
+            }),
+            reason: None,
+            blocked_path: None,
+            input_truncated: None,
+        };
+        let overhead = serde_json::to_vec(&make_base(0)).unwrap().len();
+        let row_limit = crate::store::ROW_READ_BYTES as usize;
+
+        // Sweep every critical pre-flag wire size around ROW_READ_BYTES,
+        // including the exact 23-byte window [ROW_READ_BYTES - 22 .. ROW_READ_BYTES].
+        for target_pre_flag_bytes in [
+            row_limit - 25,
+            row_limit - 23,
+            row_limit - 22,
+            row_limit - 10,
+            row_limit - 1,
+            row_limit,
+            row_limit + 1,
+        ] {
+            let content_len = target_pre_flag_bytes - overhead;
+            let event = make_base(content_len);
+            assert_eq!(
+                serde_json::to_vec(&event).unwrap().len(),
+                target_pre_flag_bytes
+            );
+
+            let (finalized, deny_only) = finalize_approval_event(event, true).unwrap();
+            assert!(deny_only, "size {target_pre_flag_bytes} must be deny-only");
+            let stored_bytes = serde_json::to_vec(&finalized).unwrap().len();
+            assert!(
+                stored_bytes <= row_limit,
+                "pre-flag {target_pre_flag_bytes} produced stored size {stored_bytes} > {row_limit}"
+            );
+
+            let session = store
+                .create_session(project.id.clone(), "claude".into())
+                .unwrap();
+            store.event(&session.id, finalized).unwrap();
+
+            let (polled, _) = store.events(&session.id, 0.0).unwrap();
+            assert_eq!(polled.len(), 1);
+            assert!(
+                matches!(
+                    &polled[0].event,
+                    EventKind::Approval {
+                        request_id,
+                        input_truncated: Some(true),
+                        ..
+                    } if request_id == "11111111-1111-4111-8111-111111111111"
+                ),
+                "events() degraded approval at pre-flag {target_pre_flag_bytes}: {:?}",
+                polled[0].event
+            );
+
+            let (history, _, _, _) = store.history(&session.id, None).unwrap();
+            assert!(
+                matches!(
+                    &history[0].event,
+                    EventKind::Approval {
+                        request_id,
+                        input_truncated: Some(true),
+                        ..
+                    } if request_id == "11111111-1111-4111-8111-111111111111"
+                ),
+                "history() degraded approval at pre-flag {target_pre_flag_bytes}: {:?}",
+                history[0].event
+            );
+        }
+    }
 
     #[tokio::test]
     async fn auxiliary_close_barrier_runs_before_native_pid_is_reaped() {

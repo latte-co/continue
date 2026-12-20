@@ -211,7 +211,34 @@ describe("durable transcript projection", () => {
         approval,
         e(2, { kind: "approval_resolved", request_id: "r", allow: false }),
       ])[0],
-    ).toMatchObject({ resolved: true });
+    ).toMatchObject({ resolved: true, decision: "denied" });
+    expect(
+      transcript([
+        approval,
+        e(2, {
+          kind: "approval_resolved",
+          request_id: "r",
+          allow: false,
+          cancelled: true,
+        }),
+      ])[0],
+    ).toMatchObject({ resolved: true, decision: "cancelled" });
+    expect(
+      transcript([
+        e(1, {
+          kind: "question",
+          request_id: "q",
+          tool_use_id: null,
+          questions: [],
+        }),
+        e(2, {
+          kind: "question_resolved",
+          request_id: "q",
+          answers: null,
+          cancelled: true,
+        }),
+      ])[0],
+    ).toMatchObject({ resolved: true, cancelled: true });
   });
 });
 it("does not reactivate an interrupted approval when a later turn starts", () => {
