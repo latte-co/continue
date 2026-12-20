@@ -63,8 +63,8 @@ To prevent container proliferation (avoiding parallel `Workspace`, `Space`, `Dir
 ### 2.1 Crate Responsibilities
 
 - `continue-protocol`: Adds `src/assistant.rs` (re-exported from `lib.rs`) defining Assistant configurations, paginated task/event wire types bounded well within `MAX_FRAME` (`2 MiB`), stewardship states, `Hello` capability flags, and `ts-rs` TypeScript bindings.
-- `continue-config`: Filters HTTP API Providers eligible for Assistant control loops and constructs transient Provider snapshots or V2 `AssistantLeasePayload`s in native desktop memory from `~/.latte/continue/config/providers.json`.
-- `continue-client`: Transports Assistant RPCs and V2 private lease provisioning/revocation calls exclusively over the target host's authenticated pipe.
+- `continue-config`: Filters HTTP API Providers eligible for Assistant control loops, persists local user-authorized `assistant_grants` (`(host_id, assistant_id) -> { control_provider_id, worker_provider_id }`) alongside `session_grants` in `providers.json` while keeping existing remote `Session` grant checks untouched, and constructs Desktop-attached snapshots or V2 `AssistantLeasePayload`s in native memory.
+- `continue-client`: Verifies `(host_id, assistant_id, provider_id)` against local `continue-config` grants before attaching snapshots to forward Assistant RPCs (and V2 lease calls) exclusively over the target host's authenticated pipe.
 - `continue-server`: Persists all Assistant relational state inside `store.rs` / `state.sqlite`, enforces unified private-directory path exclusion across `files.rs` and Brain tools, tracks server-trusted `SubmissionOrigin` across `store.rs`, `message_queue.rs`, and `peer_sessions.rs`, coordinates `upgrade.rs` idle shutdown vs. binary upgrade, and runs the Assistant HTTP control loop.
 - `apps/desktop` & `src-tauri`: Pure presentation, user intent, and native lifecycle coordination (`src-tauri/src/lifecycle.rs`).
 
@@ -126,9 +126,13 @@ Before any Assistant feature ships (V1), `continue-server` introduces a single c
 
 Consequently, Continue establishes an explicit two-tier credential security contract:
 
-1. **V1 Online-Proxied Mode (Zero At-Rest Host Lease)**:
-   - While the Desktop App is connected, Assistant control turns resolve their HTTP Provider snapshot transiently in memory via `peer::Query::ResolveLaunchConfig` (matching `scheduler.rs`), writing nothing to `data/assistants/<id>/lease.json`.
-   - If strong secret isolation between an Assistant's Brain API key and untrusted Worker shell code on a remote machine is required, users either keep the Assistant in online-proxied mode or run Workers under separate OS accounts/containers outside `v0.1`'s single-user daemon model.
+1. **V1 Desktop-Attached Snapshot Mode (Zero At-Rest Host Lease, Zero `ResolveLaunchConfig` Abuse)**:
+   - Existing reverse credential pulls (`peer::Query::ResolveLaunchConfig` in `crates/continue-client/src/peer_router.rs` and `launch_for_host_session` in `crates/continue-config/src/lib.rs`) intentionally reject remote App Provider requests that lack a concrete `session_id` and a locally recorded `(host_id, session_id)` grant. Because an Assistant Brain is not a Worker `Session` (and zero Worker sessions exist during initial planning), **Assistant Brain turns never use `peer::Query::ResolveLaunchConfig`**, leaving existing remote `Session` grant checks 100% intact.
+   - Instead, when `CreateAssistant` or `UpdateAssistant` succeeds, the native Desktop Tauri command atomically records an explicit **`AssistantProviderGrant`** `(host_id, assistant_id) -> { control_provider_id, worker_provider_id }` inside `~/.latte/continue/config/providers.json` before returning to the WebView. (`AdoptManagedSession` preserves the adopted `Session`'s existing locked `provider_selection` and `(host_id, session_id)` `session_grants` entry unchanged.)
+   - Every forward Desktop RPC that wakes the Brain or dispatches/resumes V1 work (`SendAssistantMessage`, `DecideAssistantPlan`, `WakeAssistantNow`, `CompactAssistantSegment`, and `GetAssistant` / reconnect sync) runs through native Tauri / `continue-client` middleware, which verifies `(host_id, assistant_id, provider_id)` against `assistant_grants` and proactively attaches `control_provider: Option<Box<ProviderSnapshot>>` (plus `worker_provider: Option<TurnProvider>` on `DecideAssistantPlan` / reconnect when `worker_credential_mode == SharedProvider`).
+   - When `DecideAssistantPlan` approves tasks using `SharedProvider`, the client pre-allocates the approved Worker `session_id`s (UUIDv4) and records `(host_id, session_id) -> ProviderSelection::Provider { provider_id }` into Desktop `session_grants` before dispatch so opening, resuming, or taking over those Worker `Session`s works natively with `launch_for_host_session`.
+   - While the authenticated Desktop connection stays open, `continue-server` holds the verified snapshot strictly in a connection-scoped in-memory cache (`Drop`-wiped on disconnect, never written to disk) so queued serial tasks in an approved plan and post-Worker summary wakes proceed while connected. If the Desktop bridge disconnects in V1 (`lease_state == Unprovisioned`), pending Brain wakes or `SharedProvider` launches pause cleanly in `AssistantStatus::AwaitingCredentials` (never falling back to `Cli`) until Desktop reconnects and re-supplies the snapshot.
+   - Users requiring strict secret isolation between Brain API keys and untrusted Worker shell code on a remote machine either keep the Assistant in V1 Desktop-attached mode with `worker_credential_mode == Cli` or run Workers under separate OS accounts/containers outside `v0.1`'s single-user daemon model.
 2. **V2 Opt-In Unattended Credential Lease (`lease.json`)**:
    - Enabled only when the user explicitly opts an Assistant into **24×7 Unattended Execution** (accompanied by a clear UI disclosure on SSH hosts that the credential snapshot is stored `0600` under the remote user account and readable by processes running as that OS user).
    - Written atomically (temp file + `0600` chmod + `fsync` + rename, `<= 64 KiB`) to `data/assistants/<assistant_id>/lease.json`, holding `lease_epoch`, `provider_id`, `provider_revision`, `control_provider: ProviderSnapshot`, and `worker_launch` (`Cli` or `SharedProvider`).
@@ -142,7 +146,7 @@ Consequently, Continue establishes an explicit two-tier credential security cont
 Keeping Assistant tables inside `state.sqlite` eliminates cross-database crash skew (`sqlite.org/wal.html` does not provide atomic two-phase commit across `ATTACH`ed WAL files) while reusing `snapshot_storage` for payloads `> 16 KiB`:
 
 1. **`assistants`**:
-   `id TEXT PRIMARY KEY`, `name TEXT NOT NULL`, `status TEXT NOT NULL` (`armed_idle | waking | waiting_decision | paused | lease_error`), `pause_reason TEXT`, `autonomy_mode TEXT NOT NULL` (`plan_confirm | auto_dispatch | observe_only`), `provider_id TEXT NOT NULL`, `provider_name TEXT NOT NULL`, `provider_protocol TEXT NOT NULL`, `interactive_model TEXT NOT NULL`, `patrol_model TEXT`, `effort TEXT`, `default_worker_agent TEXT NOT NULL`, `default_worker_permission_mode TEXT`, `worker_credential_mode TEXT NOT NULL` (`cli | shared_provider`), `allow_general_workspace INTEGER NOT NULL DEFAULT 0`, `lease_state TEXT NOT NULL` (`unprovisioned | active | revoked | auth_failed`), `lease_epoch INTEGER NOT NULL DEFAULT 0`, `budget_policy_json TEXT NOT NULL`, `budget_epoch_at REAL NOT NULL`, `quiet_hours_json TEXT`, `active_segment_id TEXT NOT NULL`, `unread INTEGER NOT NULL DEFAULT 0`, `consecutive_failures INTEGER NOT NULL DEFAULT 0`, `state_seq INTEGER NOT NULL`, `last_wake_at REAL`, `created_at REAL NOT NULL`, `updated_at REAL NOT NULL`.
+   `id TEXT PRIMARY KEY`, `name TEXT NOT NULL`, `status TEXT NOT NULL` (`armed_idle | waking | waiting_decision | awaiting_credentials | paused | lease_error`), `pause_reason TEXT`, `autonomy_mode TEXT NOT NULL` (`plan_confirm | auto_dispatch | observe_only`), `provider_id TEXT NOT NULL`, `provider_name TEXT NOT NULL`, `provider_protocol TEXT NOT NULL`, `interactive_model TEXT NOT NULL`, `patrol_model TEXT`, `effort TEXT`, `default_worker_agent TEXT NOT NULL`, `default_worker_permission_mode TEXT`, `worker_credential_mode TEXT NOT NULL` (`cli | shared_provider`), `allow_general_workspace INTEGER NOT NULL DEFAULT 0`, `lease_state TEXT NOT NULL` (`unprovisioned | active | revoked | auth_failed`), `lease_epoch INTEGER NOT NULL DEFAULT 0`, `budget_policy_json TEXT NOT NULL`, `budget_epoch_at REAL NOT NULL`, `quiet_hours_json TEXT`, `active_segment_id TEXT NOT NULL`, `unread INTEGER NOT NULL DEFAULT 0`, `consecutive_failures INTEGER NOT NULL DEFAULT 0`, `state_seq INTEGER NOT NULL`, `last_wake_at REAL`, `created_at REAL NOT NULL`, `updated_at REAL NOT NULL`.
 2. **`assistant_projects` (Path-Bound Authorization from V1)**:
    `(assistant_id TEXT NOT NULL, project_id TEXT NOT NULL, canonical_path_fingerprint TEXT NOT NULL, auth_state TEXT NOT NULL DEFAULT 'valid', watch_git_mode TEXT NOT NULL DEFAULT 'off', watch_doc_globs_json TEXT NOT NULL DEFAULT '[]', PRIMARY KEY (assistant_id, project_id))`.
    - Stores `SHA-256(canonicalize(project.path))` in **V1**. Every `update_project`, `DecideAssistantPlan`, `task_create`, and `project_inspect` re-verifies the live canonical fingerprint; path rebinding immediately flips `auth_state = 'invalidated_path_changed'` and blocks dispatch/inspection until explicitly re-authorized.
@@ -158,9 +162,12 @@ Keeping Assistant tables inside `state.sqlite` eliminates cross-database crash s
    `assistant_segments(id PRIMARY KEY, assistant_id, segment_index, status, handoff_json, opened_at, closed_at)` and `assistant_events(seq INTEGER PRIMARY KEY AUTOINCREMENT, assistant_id, segment_id, turn_id, at, kind, payload_json, blob_hash)` indexed by `(assistant_id, seq DESC)`.
 7. **`assistant_wake_ledger` (V2+ Rolling Cost Budgets)** & **`assistant_watch_cursors` (V3)**:
    `assistant_wake_ledger(turn_id PRIMARY KEY, assistant_id, origin_tier, spawned_tasks, input_tokens, output_tokens, at)` indexed by `(assistant_id, at)` for rolling-window budget enforcement; `assistant_watch_cursors(assistant_id, project_id, cursor_kind, cursor_key, digest_or_oid, updated_at, PRIMARY KEY (assistant_id, project_id, cursor_kind, cursor_key))`.
-8. **`scheduled_tasks` & Submission Provenance Columns**:
+8. **`scheduled_tasks` & Safe Submission Provenance Migration**:
    - `scheduled_tasks` adds `owner_assistant_id TEXT NULL REFERENCES assistants(id) ON DELETE CASCADE`.
-   - `requests` and `message_queue` add `origin_kind TEXT NOT NULL DEFAULT 'human_interactive'` and `origin_actor_id TEXT NULL` (§5.1).
+   - `requests` and `message_queue` add `origin_kind TEXT NOT NULL DEFAULT 'legacy_unknown'` and `origin_actor_id TEXT NULL` (§5.1):
+     - **Never default historical rows to `'human_interactive'`**: Because SQLite `ALTER TABLE ... ADD COLUMN ... DEFAULT` evaluates the default literal for all pre-existing rows, defaulting to `'human_interactive'` would misclassify historical `ScheduledTask` and cross-session turns as human-authored.
+     - **Migration Backfill**: Inside the schema migration transaction, rows matching `inter_session_turns.request_id` backfill to `origin_kind = 'peer_session'`, and rows matching `scheduled_runs.request_id` backfill to `origin_kind = 'scheduled_run'` (`origin_actor_id = scheduled_runs.task_id`). Remaining unverified pre-migration rows retain `'legacy_unknown'`.
+     - **Explicit Post-Migration Writes**: All new inserts in `store.rs` and `message_queue.rs` bind an explicit non-legacy `SubmissionOrigin` value (`human_interactive | assistant_steward | scheduled_run | peer_session`).
 
 #### Guaranteed Cross-Table Atomic Transactions
 
@@ -187,8 +194,8 @@ An Assistant consumes **zero tokens and zero child processes while `ArmedIdle`**
                   V2+: + Task Settled / Approval / Due Timer      │             │
                   V3+: + Coalesced Git / Watched Doc Trigger      ▼             │
           ┌───────────┐                                     ┌───────────┐       │
-          │LeaseError │◀── 401/403 or Missing V2 Lease ─────│  Waking   │───────┘
-          └───────────┘                                     └─────┬─────┘  post_to_user /
+          │LeaseError │◀── 401/403 or Bad V2 Lease ─────────│  Waking   │───────┘
+          └───────────┘    (V1 offline -> AwaitingCreds)    └─────┬─────┘  post_to_user /
                                                                   │        finish_silent
                                      propose_task_plan or Worker  │
                                      Approval / Rework Escalation ▼
@@ -247,17 +254,26 @@ This single provenance primitive governs three hard invariants:
      - `stewardship_mode == 'assistant_managed' AND stewardship_epoch == expected_epoch`, **and**
      - `NOT EXISTS (SELECT 1 FROM message_queue WHERE session_id = ?1 AND origin_kind = 'human_interactive' AND status IN ('pending', 'forwarded'))`.
    - The instant a human message is admitted or queued, any racing in-flight Assistant intervention aborts cleanly with `StewardshipLostToHuman` before mutating the Worker session or its queue.
-3. **Zero Privilege Escalation in `peer_sessions::sync_session_at_grants`**:
-   - `requests` and `message_queue` persist `origin_kind`. `sync_session_at_grants` (`peer_sessions.rs`) mints `peer_session_grants` **exclusively** for turns whose `origin_kind == 'human_interactive'` — ensuring `@` strings inside `AssistantSteward`, `ScheduledRun`, or `PeerSession` prompts can never authorize access to other conversations.
+3. **Zero Privilege Escalation in `peer_sessions::sync_session_at_grants` (Including Historical Rows)**:
+   - Already-confirmed `peer_session_grants` rows created prior to migration remain valid.
+   - When `sync_session_at_grants` (`peer_sessions.rs`) scans any event above `peer_session_grant_cursors.last_seq`, it resolves `origin_kind` from `requests` (for `EventKind::User`) or `message_queue` (for `EventKind::QueuedMessageSent`) by `request_id` and mints new `peer_session_grants` **if and only if `origin_kind == 'human_interactive'`**.
+   - Turns with `origin_kind IN ('legacy_unknown', 'assistant_steward', 'scheduled_run', 'peer_session')` — or historical events lacking an explicit `'human_interactive'` record — are skipped fail-closed and **never** mint new cross-session `@` grants.
 
 ### 5.2 Host-Wide Same-Project Write Coordination & Change-Attribution Honesty
 
-#### Host-Wide Per-Project Write Serialization
+#### Bidirectional Same-Project Concurrency Contract (Human-First Priority)
 
-Intra-plan ordering alone cannot stop two separate Assistants, two sequential plans, or an Assistant and an active interactive session from concurrently modifying the same project working tree.
+Continue's existing session admission (`Store::admit_send` in `crates/continue-server/src/store.rs`) checks activity per `session_id` and intentionally allows users to run concurrent sessions in the same `Project`. Assistant coordination preserves this freedom — **human actions and standalone user schedules are never blocked by an Assistant**, while Assistant-managed background tasks strictly avoid colliding with active work and downgrade attribution honesty whenever overlap occurs:
 
-- Before dispatching an `AssistantManaged` task targeting `project_id`, `state.sqlite` resolves `canonical_path_fingerprint = SHA-256(canonicalize(project.path))` and checks inside `BEGIN IMMEDIATE` whether **any** active `Session` on the host (`status IN ('running', 'waiting')` or `agent_session_busy == true`, across user sessions, scheduled runs, and all Assistants) or another `Running`/`WaitingApproval`/`Reviewing` `assistant_managed_tasks` row currently holds that `canonical_path_fingerprint`.
-- If busy, the managed task remains in `ManagedTaskStatus::Queued` and is automatically promoted when `StateHub` observes the conflicting session settle. Tasks in distinct `Project` paths or isolated `WorkspaceKind::General` (`project_id: None`) directories run concurrently (up to `MAX_CONCURRENT_MANAGED_TASKS = 4` per Assistant).
+| Execution Ordering on Same `canonical_path_fingerprint` | Deterministic Host Behavior | Resulting `ChangeAttributionState` on Managed Task |
+| --- | --- | --- |
+| **Human `Session` active → Assistant dispatches later** | Assistant task waits in `ManagedTaskStatus::Queued`; auto-promotes once all active sessions on that path settle | `IsolatedRoot` (once dispatched in clean window) |
+| **Assistant A active → Assistant B (or later plan item) dispatches** | Strict host-wide FIFO queue (`ManagedTaskStatus::Queued`); at most **1** active `AssistantManaged` task per canonical path across all Assistants | `IsolatedRoot` |
+| **Standalone `ScheduledTask` active → Assistant dispatches later** | Assistant task waits in `ManagedTaskStatus::Queued` until the scheduled run settles | `IsolatedRoot` |
+| **Assistant active → Human starts/sends turn in same Project** | **Human turn admits immediately without blocking.** Inside the same `Store::admit_send` transaction, all currently active (`Running \| WaitingApproval \| Reviewing`) `assistant_managed_tasks` on that canonical path flip `concurrent_overlap = 1` and `attribution_state = 'shared_or_incomplete'`; further queued Assistant tasks hold until the human turn settles | `SharedOrIncomplete` (forbids V3 `change_summary`-only auto-acceptance) |
+| **Assistant active → Standalone `ScheduledTask` (`owner_assistant_id IS NULL`) triggers** | **Standalone schedule executes on time per its own `ScheduleOverlapPolicy`.** Its admission transaction atomically marks overlapping active `assistant_managed_tasks` on that canonical path as `concurrent_overlap = 1` / `attribution_state = 'shared_or_incomplete'` and holds further queued Assistant tasks until the scheduled run settles | `SharedOrIncomplete` (forbids V3 `change_summary`-only auto-acceptance) |
+
+*(Note: Assistant-owned timers `owner_assistant_id = Some(id)` only enqueue `DueTimer` into `assistant_inbox` and never spawn raw `Session`s directly, so any resulting dispatch enters the Assistant queue above.)* Tasks in distinct `Project` paths or isolated `WorkspaceKind::General` (`project_id: None`) directories run concurrently (up to `MAX_CONCURRENT_MANAGED_TASKS = 4` per Assistant).
 
 #### Change-Attribution Confidence (`runtime.rs` Rooted Snapshots vs. External Worktrees)
 
@@ -374,6 +390,8 @@ pub enum AssistantStatus {
     ArmedIdle,
     Waking,
     WaitingDecision,
+    /// V1 `Unprovisioned` Assistant awaiting Desktop reconnection to supply transient Provider snapshots.
+    AwaitingCredentials,
     Paused,
     LeaseError,
 }
@@ -381,7 +399,7 @@ pub enum AssistantStatus {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "snake_case")]
 pub enum AssistantLeaseState {
-    /// V1 default: uses live Desktop-proxied Provider snapshots while connected; no host lease file.
+    /// V1 default: uses Desktop-attached forward snapshots verified against local `assistant_grants`; no host lease file.
     #[default]
     Unprovisioned,
     /// V2+: `0600` host `lease.json` active for unattended offline execution.
@@ -584,6 +602,13 @@ pub struct ProposedTaskItem {
     pub depends_on_item_id: Option<String>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+pub struct ApprovedPlanTaskLaunch {
+    pub item_id: String,
+    /// Pre-allocated UUIDv4 bound in Desktop `session_grants` before dispatch when `SharedProvider` is used.
+    pub session_id: String,
+}
+
 /// Bounded summary record (`< 1.5 KiB`); full file diffs load via `Request::ChangeSummary`.
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
 pub struct ManagedTaskRecord {
@@ -766,6 +791,13 @@ pub enum AssistantRequest {
     ListAssistants,
     GetAssistant {
         assistant_id: String,
+        /// Optional Desktop-attached snapshots used on connect/open to resume `AwaitingCredentials` work in V1.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        control_provider: Option<Box<ProviderSnapshot>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        worker_provider: Option<TurnProvider>,
     },
     ListAssistantTasks {
         assistant_id: String,
@@ -814,6 +846,9 @@ pub enum AssistantRequest {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[ts(optional)]
         note: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        control_provider: Option<Box<ProviderSnapshot>>,
     },
     DeleteAssistant {
         assistant_id: String,
@@ -822,10 +857,10 @@ pub enum AssistantRequest {
         assistant_id: String,
         request_id: String,
         text: String,
-        /// Live Desktop-resolved Provider snapshot used in V1 (and when `lease_state != Active`).
+        /// Desktop-attached HTTP Brain snapshot verified against local `(host_id, assistant_id, provider_id)` grant.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[ts(optional)]
-        provider: Option<TurnProvider>,
+        control_provider: Option<Box<ProviderSnapshot>>,
     },
     CancelAssistantTurn {
         assistant_id: String,
@@ -862,8 +897,13 @@ pub enum AssistantRequest {
         assistant_id: String,
         decision_id: String,
         approved: bool,
-        approved_item_ids: Vec<String>,
-        /// Live Provider snapshot for V1 Worker launch when `worker_credential_mode == SharedProvider`.
+        /// Approved plan items paired with client-allocated `session_id`s registered in local `session_grants`.
+        approved_launches: Vec<ApprovedPlanTaskLaunch>,
+        /// Desktop-attached Brain snapshot for immediate post-decision summary/follow-up turns in V1.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        control_provider: Option<Box<ProviderSnapshot>>,
+        /// Desktop-attached Worker launch config when `worker_credential_mode == SharedProvider` in V1.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[ts(optional)]
         worker_provider: Option<TurnProvider>,
@@ -881,6 +921,9 @@ pub enum AssistantRequest {
     },
     CompactAssistantSegment {
         assistant_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        control_provider: Option<Box<ProviderSnapshot>>,
     },
     ReadAssistantMemory {
         assistant_id: String,
@@ -918,7 +961,7 @@ All UI surfaces compose strictly from `apps/desktop/src/ui/` primitives and `tok
 1. **`L1` Left Sidebar (`Sidebar.tsx`)**:
    - Adds a collapsible **`助理`** section at the top of `.sidebar-navigation` (above `置顶` and `项目`) with a trailing `+` `IconButton`.
    - **Row Anatomy (`30 px`)**: Leading `Bot` icon (local) or remote-badged icon (SSH, matching `RemoteProjectIcon.tsx`), single-line `--font-ui` title, and one trailing `<StatusSignal />` resolved in strict priority order:
-     `waiting` (`WaitingDecision`) > `failed` (`LeaseError` or invalidated project path) > `running` (`Waking`) > `background` (`>_` when `ArmedIdle` with `running_task_count > 0`) > `unknown` (SSH transport disconnected) > `unread` (`5.5 px` sky-blue dot) > visual silence (`ArmedIdle` idle).
+     `waiting` (`WaitingDecision` or `AwaitingCredentials`) > `failed` (`LeaseError` or invalidated project path) > `running` (`Waking`) > `background` (`>_` when `ArmedIdle` with `running_task_count > 0`) > `unknown` (SSH transport disconnected) > `unread` (`5.5 px` sky-blue dot) > visual silence (`ArmedIdle` idle).
    - **Project Tree Noise Control**: Mirrors `s.scheduled_task_id` filtering in `Sidebar.tsx` — `Session`s with `s.assistant_id` appear under their `Project` while `running`, `waiting`, `unknown`, `unread`, or currently selected, and fold once settled and read.
 2. **Zero Modal-on-Modal Creation & Configuration**:
    - Clicking `+` in Sidebar opens an in-stage setup view inside `StageIsland`; **Settings → AI Capabilities → Assistants** (`设置 → AI 能力 → 助理`) renders a `<CardList>` + `<ItemRow>` list that drills down in-place (`52 px` breadcrumb header + form + `54 px` sticky footer).
@@ -943,7 +986,7 @@ All UI surfaces compose strictly from `apps/desktop/src/ui/` primitives and `tok
 
 | Phase | Scope & Primitives | Product & Engineering Validation Goal |
 | --- | --- | --- |
-| **V1: Human-Confirmed Task Steward** | • Single `Environment` (`local` / connected `SSH`), single `state.sqlite` tables<br>• `is_protected_internal_path` denylist (`files.rs` + Brain) & `canonical_path_fingerprint` project authorization<br>• HTTP Brain (`AnthropicMessages` + `OpenaiResponses`, live Desktop-proxied `TurnProvider`, zero host `lease.json`)<br>• `PlanConfirm` (`TaskPlanCard` → atomic `DecideAssistantPlan`), `AdoptManagedSession`, host-wide same-project write queue, `ChangeAttributionState` tracking<br>• Trusted `SubmissionOrigin` + dual-path (`store.rs` & `message_queue.rs`) atomic `HumanTakeover` + `peer_sessions` grant isolation<br>• Paginated `ListAssistantTasks`, basic `INSTRUCTIONS.md` / `MEMORY.md`, and V1 Workbench UI | Verify that users can delegate multi-step goals to one Assistant, coordinate multiple Worker sessions without prompt-queue contention or shared-workdir collisions, and review summarized results |
+| **V1: Human-Confirmed Task Steward** | • Single `Environment` (`local` / connected `SSH`), single `state.sqlite` tables<br>• `is_protected_internal_path` denylist (`files.rs` + Brain) & `canonical_path_fingerprint` project authorization<br>• HTTP Brain (`AnthropicMessages` + `OpenaiResponses`) using **Desktop-attached forward snapshots** verified against local `(host_id, assistant_id, provider_id)` `assistant_grants` (preserving `peer_router` / `session_grants` invariants untouched; zero host `lease.json`)<br>• `PlanConfirm` (`TaskPlanCard` → atomic `DecideAssistantPlan` with pre-granted Worker `session_id`s), `AdoptManagedSession`, human-first bidirectional project concurrency & `ChangeAttributionState` tainting<br>• Trusted `SubmissionOrigin` (`DEFAULT 'legacy_unknown'` + `scheduled_runs` / `inter_session_turns` migration backfill + fail-closed `peer_sessions` grant filter) & dual-path (`store.rs` + `message_queue.rs`) atomic `HumanTakeover`<br>• Paginated `ListAssistantTasks`, basic `INSTRUCTIONS.md` / `MEMORY.md`, and V1 Workbench UI | Verify that users can delegate multi-step goals to one Assistant, coordinate multiple Worker sessions without prompt-queue contention or shared-workdir collisions, and review summarized results |
 | **V2: Unattended Always-On Continuity** | • Opt-in `0600` `lease.json` with same-UID disclosure & sticky `Revoked` tombstone (`lease_epoch`)<br>• `⌘Q` survival (`assistant:<id>` `CloseOwnedResources` exemption + `upgrade.rs` `preserve_scheduled` idle-exit veto decoupled from binary `PrepareUpgrade`)<br>• Durable `assistant_inbox`, `StateHub` Worker completion/failure/approval hooks, atomic `scheduler.rs` `owner_assistant_id` patrols & Follow-ups<br>• `EscalatedApprovalCard` single-use forwarding, `SilentPatrolGroup`, `WakeProvenanceHeader`, `OpenaiChat` HTTP adapter, and rolling-window wake/task cost budgets | Verify crash-safe, budget-bounded unattended execution across desktop `⌘Q` exits, daemon upgrades, and SSH disconnects |
 | **V3: Autonomous Execution & Adaptive Context** | • `AutoDispatch` mode + 2-round autonomous review/rework (`task_steer` / `task_settle`) gated by `ChangeAttributionState`<br>• Scoped Git ref & watched-document glob triggers (`Perception & Timers` tab)<br>• Telemetry-calibrated extensions: dual `interactive_model` / `patrol_model` routing, automatic `SegmentHandoff` rotation thresholds, and background `MEMORY.md` consolidation (`Dreaming`) | Verify whether higher autonomy and proactive repository perception materially reduce human intervention without false-positive acceptances or runaway token spend |
 
@@ -953,12 +996,14 @@ Every phase must pass `make ci` using deterministic localhost HTTP mock upstream
 
 1. **Path & Credential Isolation (`V1` + `V2`)**:
    - Registering a parent directory containing `state_dir` / `~/.latte/continue` as a `Project` proves `files::list`, `files::read`, `sources`, and Brain `project_inspect` reject and hide `data/`, `config/`, and `lease.json`; rebinding `project.path` via `update_project` immediately invalidates `assistant_projects.auth_state` and blocks dispatch.
+   - `V1`: Remote SSH Assistant executes initial Brain planning (`SendAssistantMessage`) and plan approval (`DecideAssistantPlan` with `SharedProvider`) via Desktop-attached snapshots verified against local `(host_id, assistant_id, provider_id)` grants without invoking `ResolveLaunchConfig` without a session, while keeping ungranted remote `ResolveLaunchConfig` probes rejected by `peer_router.rs` and `continue-config`. Dropping the Desktop connection transitions pending V1 Brain work cleanly to `AwaitingCredentials` and resumes upon reconnect.
    - `V2`: Revoking a lease (`RevokeAssistantLease`) proves subsequent `RefreshAssistantLease` calls fail closed and cannot re-create `lease.json` without `GrantAssistantLease`.
-2. **Single-DB Atomicity, Provenance, & Takeover Fencing (`V1` + `V2`)**:
+2. **Single-DB Atomicity, Migration Provenance, & Takeover Fencing (`V1` + `V2`)**:
+   - Upgrading an existing pre-Assistant `state.sqlite` containing historical `scheduled_runs`, `inter_session_turns`, and unscanned `@`-mention events proves migration backfills `scheduled_run` and `peer_session` accurately, leaves remaining legacy rows as `legacy_unknown`, and never mints `peer_session_grants` from `legacy_unknown` or automated turns.
    - Busy Worker session: user submits `Request::SendQueued` (`message_queue.rs`) while an Assistant `task_steer` is in flight — proves `stewardship_mode` flips to `HumanTakeover` upon queue insertion, the racing `task_steer` aborts via `stewardship_epoch` / pending-human-queue check, `ScheduledTask` and `PeerSession` deliveries do **not** flip `stewardship_mode`, and `@` mentions inside Assistant-dispatched prompts never mint `peer_session_grants`.
    - `V2`: Fault-injection test proving `claim_due_scheduled_tasks` for a `ScheduleSpec::Once` Follow-up and `assistant_inbox` insertion commit or roll back atomically.
-3. **Host-Wide Write Serialization, Attribution, & Frame Bounds (`V1`)**:
-   - Two Assistants dispatching tasks to the same canonical `project.path` serialize cleanly without overlapping turns; Worker `cd` into an external worktree marks `ChangeAttributionState::ExternalWorkdir`.
+3. **Bidirectional Project Concurrency, Attribution Tainting, & Frame Bounds (`V1`)**:
+   - Assistant A and Assistant B targeting the same canonical `project.path` serialize strictly (`Queued`), whereas starting a human turn or a standalone `ScheduledTask` while an Assistant task is active on that project admits immediately and atomically taints the active Assistant task's `attribution_state` to `SharedOrIncomplete` (while holding further queued Assistant tasks until idle); Worker `cd` into an external worktree marks `ChangeAttributionState::ExternalWorkdir`.
    - `AssistantDetail` and paginated `ListAssistantTasks` stay well below `MAX_FRAME` (`2 MiB`) with `500+` historical managed tasks.
 4. **Desktop `⌘Q` Survival vs. Binary Upgrade (`V2` / `V3`)**:
    - Full lifecycle E2E with a local `ArmedIdle` Assistant having **zero `scheduled_tasks` and zero active Workers**: executing desktop `⌘Q` (`CloseOwnedResources` + `shutdown_if_idle()`) leaves `latte-continue-server` running so a subsequent incoming event/Git commit wakes the Assistant, whereas `PrepareUpgrade { preserve_scheduled: false }` succeeds cleanly when idle and rehydrates armed Assistants on startup.
