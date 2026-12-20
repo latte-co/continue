@@ -1,12 +1,14 @@
 import { useEffect, useState } from "react";
-import { Archive, Folder } from "lucide-react";
+import { Archive, Folder, Trash2 } from "lucide-react";
 import { message, request } from "./api";
+import { isManagedWorkspaceSession } from "./sessionNavigation";
 import { SettingsPane } from "./SettingsPane";
 import type { Session } from "./protocol";
 import type { Workbench } from "./useWorkbench";
 import {
   Button,
   CardList,
+  Dialog,
   EmptyState,
   FilterBar,
   ItemRow,
@@ -38,6 +40,10 @@ export function ArchivedChats({
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const [revision, setRevision] = useState(0);
+  const [pendingDelete, setPendingDelete] = useState<{
+    hostId: string;
+    session: Session;
+  } | null>(null);
   const targets = JSON.stringify(
     state.projects.map((p) => ({ hostId: p.hostId, id: p.id })),
   );
@@ -88,6 +94,31 @@ export function ArchivedChats({
         ...old,
         [key]: (old[key] ?? []).filter((s) => s.id !== session.id),
       }));
+    } catch (e) {
+      setError(message(e));
+    } finally {
+      setBusy(false);
+      onBusy(false);
+    }
+  }
+
+  async function confirmDelete() {
+    if (!pendingDelete) return;
+    const { hostId, session } = pendingDelete;
+    setBusy(true);
+    onBusy(true);
+    setError("");
+    try {
+      await state.sessionAction(hostId, {
+        method: "delete_session",
+        session_id: session.id,
+      });
+      const key = `${hostId}:${session.project_id}`;
+      setRecords((old) => ({
+        ...old,
+        [key]: (old[key] ?? []).filter((s) => s.id !== session.id),
+      }));
+      setPendingDelete(null);
     } catch (e) {
       setError(message(e));
     } finally {
@@ -174,15 +205,30 @@ export function ArchivedChats({
                     key={s.id}
                     title={s.title}
                     actions={
-                      <Button
-                        size="sm"
-                        variant="subtle"
-                        disabled={busy || loading}
-                        aria-label={`取消归档 ${s.title}`}
-                        onClick={() => void restore(p.hostId, s)}
-                      >
-                        取消归档
-                      </Button>
+                      <>
+                        <Button
+                          size="sm"
+                          variant="subtle"
+                          disabled={busy || loading}
+                          aria-label={`取消归档 ${s.title}`}
+                          onClick={() => void restore(p.hostId, s)}
+                        >
+                          取消归档
+                        </Button>
+                        <Button
+                          size="sm"
+                          variant="ghost"
+                          disabled={busy || loading}
+                          leading={<Trash2 size={13.5} />}
+                          aria-label={`永久删除 ${s.title}`}
+                          onClick={() => {
+                            setError("");
+                            setPendingDelete({ hostId: p.hostId, session: s });
+                          }}
+                        >
+                          删除
+                        </Button>
+                      </>
                     }
                   />
                 ))}
@@ -203,6 +249,47 @@ export function ArchivedChats({
               : "在左侧边栏对会话执行归档后，可随时在此找回并恢复。"
           }
         />
+      )}
+      {pendingDelete && (
+        <Dialog
+          open
+          size="sm"
+          ariaLabel="永久删除已归档任务"
+          title="永久删除任务"
+          busy={busy}
+          onClose={() => !busy && setPendingDelete(null)}
+          footer={
+            <>
+              <Button
+                variant="subtle"
+                size="md"
+                disabled={busy}
+                onClick={() => setPendingDelete(null)}
+              >
+                取消
+              </Button>
+              <Button
+                variant="danger"
+                size="md"
+                busy={busy}
+                disabled={busy}
+                onClick={() => void confirmDelete()}
+              >
+                {busy ? "删除中…" : "永久删除"}
+              </Button>
+            </>
+          }
+        >
+          <p className="ui-field-hint" style={{ margin: 0 }}>
+            将永久物理删除「{pendingDelete.session.title}
+            」及其全部对话历史、任务分支和变更快照
+            {isManagedWorkspaceSession(pendingDelete.session)
+              ? "，以及该通用对话的独立工作区目录"
+              : ""}
+            。此操作不可恢复。
+          </p>
+          {error && <NoticeBanner tone="danger">{error}</NoticeBanner>}
+        </Dialog>
       )}
     </SettingsPane>
   );

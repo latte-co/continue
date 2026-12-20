@@ -903,6 +903,13 @@ it("disables close until the live conversation is open and skips it with the key
   fireEvent.click(closeButton());
   expect(base.sessionAction).not.toHaveBeenCalled();
   fireEvent.keyDown(document, { key: "End" });
+  expect(document.activeElement).toBe(
+    screen.getByRole("menuitem", { name: "删除…" }),
+  );
+  fireEvent.keyDown(document, { key: "ArrowUp" });
+  expect(document.activeElement).toBe(
+    screen.getByRole("menuitem", { name: "归档" }),
+  );
   fireEvent.keyDown(document, { key: "ArrowUp" });
   expect(document.activeElement).toBe(
     screen.getByRole("menuitem", { name: "复制…" }),

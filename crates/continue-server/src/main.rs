@@ -1235,9 +1235,13 @@ fn spawn_connection_push_task(
                             reset,
                             patches,
                             upserts,
+                            deleted_ids,
                         } = resp
                         {
-                            let non_empty = reset || !patches.is_empty() || !upserts.is_empty();
+                            let non_empty = reset
+                                || !patches.is_empty()
+                                || !upserts.is_empty()
+                                || deleted_ids.as_ref().is_some_and(|ids| !ids.is_empty());
                             if non_empty {
                                 let ev = continue_protocol::ServerEvent::SessionStates {
                                     server_id,
@@ -1246,6 +1250,7 @@ fn spawn_connection_push_task(
                                     reset,
                                     patches,
                                     upserts,
+                                    deleted_ids,
                                 };
                                 match send_pushed_event(&out_tx, &service.lifecycle, &ev).await {
                                     Ok(true) => {}
@@ -2366,6 +2371,7 @@ fn request_telemetry(request: &Request) -> (&'static str, Option<String>, Option
         Request::ArchiveSession { session_id, .. } => {
             ("archive_session", Some(session_id.clone()), None)
         }
+        Request::DeleteSession { session_id } => ("delete_session", Some(session_id.clone()), None),
         Request::OpenAgentSession { session_id, .. } => {
             ("open_agent_session", Some(session_id.clone()), None)
         }
@@ -2946,7 +2952,10 @@ async fn dispatch_reserved_at(
         | Request::ArchiveSession {
             session_id,
             archived: true,
-        } => Some(upgrade::Resource::AgentSession(session_id.clone())),
+        }
+        | Request::DeleteSession { session_id } => {
+            Some(upgrade::Resource::AgentSession(session_id.clone()))
+        }
         Request::CloseTerminal { terminal_id } => {
             Some(upgrade::Resource::Terminal(terminal_id.clone()))
         }
@@ -2967,6 +2976,7 @@ async fn dispatch_reserved_at(
             | Request::ConfirmAgentClosed { .. }
             | Request::CloseTerminal { .. }
             | Request::ArchiveSession { archived: true, .. }
+            | Request::DeleteSession { .. }
             | Request::RenameSession { .. }
             | Request::UpdateProject { .. }
     );
@@ -3002,7 +3012,10 @@ async fn dispatch_reserved_at(
         | Request::ArchiveSession {
             session_id,
             archived: true,
-        } => Some(upgrade::Resource::AgentSession(session_id.clone())),
+        }
+        | Request::DeleteSession { session_id } => {
+            Some(upgrade::Resource::AgentSession(session_id.clone()))
+        }
         Request::CloseTerminal { terminal_id } => {
             Some(upgrade::Resource::Terminal(terminal_id.clone()))
         }
@@ -3827,6 +3840,7 @@ async fn dispatch_admitted(
                         reset: false,
                         patches: Vec::new(),
                         upserts: Vec::new(),
+                        deleted_ids: None,
                     });
                 }
             }
@@ -3943,6 +3957,28 @@ async fn dispatch_admitted(
                 s.lifecycle.forget_claim(&resource, version, &mut guard)?;
             }
             Response::Session { session }
+        }
+        Request::DeleteSession { session_id } => {
+            let children = db(&s.database, |d| d.side_chat_ids(&session_id))?
+                .into_iter()
+                .map(|id| {
+                    let resource = upgrade::Resource::AgentSession(id);
+                    let version = s.lifecycle.claim_version(&resource)?;
+                    Ok((resource, version))
+                })
+                .collect::<Result<Vec<_>>>()?;
+            let deleted_ids =
+                runtime::delete(&s.database, &s.runs, &s.state_dir, &session_id).await?;
+            for (resource, version) in children {
+                let mut guard = claims
+                    .lock()
+                    .map_err(|_| anyhow::anyhow!("连接归属锁异常"))?;
+                s.lifecycle.forget_claim(&resource, version, &mut guard)?;
+            }
+            if let Ok(mut cache) = s.title_refresh.lock() {
+                cache.forget_sessions(&deleted_ids);
+            }
+            Response::Ok
         }
         Request::OpenSideChat {
             session_id,
@@ -7153,6 +7189,7 @@ mod skill_admission_tests {
             reset: true,
             patches,
             upserts,
+            ..
         } = dispatch(
             &service,
             Request::SyncSessionStates {

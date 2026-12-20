@@ -67,3 +67,30 @@ it("keeps failed restores visible and reports offline projects instead of empty 
   await screen.findByText("Error: 恢复失败");
   expect(screen.getByText("Keep me")).toBeTruthy();
 });
+
+it("permanently deletes an archived chat only after explicit confirmation", async () => {
+  mocks.request.mockResolvedValue({
+    kind: "sessions",
+    sessions: [
+      { id: "s", project_id: "p", title: "Obsolete task", archived: true },
+    ],
+  });
+  const s = state();
+  render(<ArchivedChats state={s} active onBusy={vi.fn()} />);
+  expect(await screen.findByText("Obsolete task")).toBeTruthy();
+  fireEvent.click(
+    screen.getByRole("button", { name: "永久删除 Obsolete task" }),
+  );
+  expect(s.sessionAction).not.toHaveBeenCalled();
+  expect(
+    screen.getByRole("dialog", { name: "永久删除已归档任务" }),
+  ).toBeTruthy();
+  fireEvent.click(screen.getByRole("button", { name: "永久删除" }));
+  await waitFor(() =>
+    expect(s.sessionAction).toHaveBeenCalledWith("remote", {
+      method: "delete_session",
+      session_id: "s",
+    }),
+  );
+  await screen.findByText("还没有已归档的聊天");
+});

@@ -134,6 +134,7 @@ pub fn rpc_tier(request: &Request) -> RpcTier {
         | Request::ConfirmSideWritesEnded { .. }
         | Request::ConfirmAgentClosed { .. }
         | Request::ArchiveSession { .. }
+        | Request::DeleteSession { .. }
         | Request::RenameSession { .. }
         | Request::RenameProject { .. }
         | Request::UpdateProject { .. }

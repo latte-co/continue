@@ -76,6 +76,12 @@ export class HistoryCache {
       this.entries.delete(oldest);
     }
   }
+  delete(scope: string) {
+    const entry = this.entries.get(scope);
+    if (!entry) return;
+    this.size -= entry.size;
+    this.entries.delete(scope);
+  }
   clearHost(host: string) {
     for (const [scope, entry] of this.entries) {
       if (JSON.parse(scope)[0] === host) {

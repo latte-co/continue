@@ -817,6 +817,58 @@ export function useWorkbench(options?: WorkbenchOptions) {
     }
     return sameSessionList(old, merged) ? (old as Session[]) : merged;
   }
+  function purgeDeletedSessionState(
+    targetHostId: string,
+    deletedSessionId: string,
+  ) {
+    const key = JSON.stringify([targetHostId, deletedSessionId]);
+    clearSubagentSessionCache(targetHostId, deletedSessionId);
+    historyCache.delete(key);
+    foregroundCursors.current.delete(key);
+    openSessionChecks.current.delete(key);
+    inFlightAgentOpens.current.delete(key);
+    openedEvidence.current.delete(key);
+    preparedEvidence.current.delete(key);
+    knownSessionMeta.current.delete(key);
+    sessionSyncWatermarks.current.delete(key);
+    localSessionMutations.current.delete(key);
+    deferredUnreadReasons.current.delete(key);
+    completedReadEpochs.current.delete(key);
+    closedVersions.current.delete(key);
+    setAgentSessionTransitions((old) => {
+      if (!(key in old)) return old;
+      const next = { ...old };
+      delete next[key];
+      return next;
+    });
+    setSessions((old) =>
+      selection.current.hostId === targetHostId &&
+      old.some((s) => s.id === deletedSessionId)
+        ? old.filter((s) => s.id !== deletedSessionId)
+        : old,
+    );
+    setPinCache((old) => {
+      const list = old[targetHostId];
+      if (!list || !list.some((s) => s.id === deletedSessionId)) return old;
+      return {
+        ...old,
+        [targetHostId]: list.filter((s) => s.id !== deletedSessionId),
+      };
+    });
+    if (
+      !isSecondaryWindow &&
+      selection.current.hostId === targetHostId &&
+      selectedSessionId.current === deletedSessionId
+    ) {
+      draft.current = true;
+      setDraftWorkspaceId(crypto.randomUUID());
+      resetConversationView();
+      activeEventsRef.current = { scope: "", events: [] };
+      activeEarlierRef.current = null;
+      setSessionId("");
+      setEvents([]);
+    }
+  }
   function applyHostStateFrame(
     targetHostId: string,
     frame: Extract<Response, { kind: "session_states" }>,
@@ -1105,7 +1157,12 @@ export function useWorkbench(options?: WorkbenchOptions) {
           runtimeSeq: frame.runtime_seq,
         });
       }
-      if (keptUpserts.length === 0 && keptPatches.length === 0) {
+      const hasDeletedIds = Boolean(frame.deleted_ids?.length);
+      if (
+        keptUpserts.length === 0 &&
+        keptPatches.length === 0 &&
+        !hasDeletedIds
+      ) {
         reconcileProjectAfterReset();
         if (shouldReconcileProjects) {
           window.dispatchEvent(
@@ -1131,6 +1188,11 @@ export function useWorkbench(options?: WorkbenchOptions) {
         upserts: keptUpserts,
         patches: keptPatches,
       };
+    }
+    if (effectiveFrame.deleted_ids?.length) {
+      for (const deletedId of effectiveFrame.deleted_ids) {
+        purgeDeletedSessionState(targetHostId, deletedId);
+      }
     }
     reconcileProjectAfterReset();
     const resetParentMeta = new Map<
@@ -4694,6 +4756,31 @@ export function useWorkbench(options?: WorkbenchOptions) {
       result = await request(targetHostId, action);
     }
     let response = result;
+    if (action.method === "delete_session" && result.kind === "ok") {
+      purgeDeletedSessionState(targetHostId, action.session_id);
+      const wm = hostSyncWatermarks.current.get(targetHostId);
+      window.dispatchEvent(
+        new CustomEvent(HOST_SESSION_STATES_EVENT, {
+          detail: {
+            hostId: targetHostId,
+            frame: {
+              kind: "session_states",
+              server_id:
+                wm?.serverId ??
+                hostHellos.current.get(targetHostId)?.server_id ??
+                "",
+              state_seq: wm?.stateSeq ?? 0,
+              runtime_seq: wm?.runtimeSeq ?? 0,
+              reset: false,
+              patches: [],
+              upserts: [],
+              deleted_ids: [action.session_id],
+            },
+          },
+        }),
+      );
+      return response;
+    }
     if (
       (action.method === "close_agent_session" &&
         (result.kind === "ok" || result.kind === "side_chat_closed")) ||

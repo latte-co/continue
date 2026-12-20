@@ -227,3 +227,30 @@ it("exposes stop during execution and keeps archive unavailable until it finishe
     session_id: "s",
   });
 });
+
+it("requires confirmation before permanently deleting a session and disables delete while running", async () => {
+  const { rerender } = render(
+    <SessionMenuButton
+      state={{ ...state, session: { ...session, status: "running" } }}
+    />,
+  );
+  open();
+  expect(
+    (screen.getByRole("menuitem", { name: "删除…" }) as HTMLButtonElement)
+      .disabled,
+  ).toBe(true);
+  fireEvent.keyDown(window, { key: "Escape" });
+
+  rerender(<SessionMenuButton state={state} />);
+  open();
+  fireEvent.click(screen.getByRole("menuitem", { name: "删除…" }));
+  expect(state.sessionAction).not.toHaveBeenCalled();
+  expect(screen.getByRole("dialog", { name: "永久删除任务" })).toBeTruthy();
+  await act(async () =>
+    fireEvent.click(screen.getByRole("button", { name: "永久删除" })),
+  );
+  expect(state.sessionAction).toHaveBeenCalledExactlyOnceWith("remote", {
+    method: "delete_session",
+    session_id: "s",
+  });
+});

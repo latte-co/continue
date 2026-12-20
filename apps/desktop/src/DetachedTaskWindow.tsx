@@ -46,6 +46,7 @@ import {
   PARENT_ACTION_EVENT,
   ackDetachedWindowInit,
   ackDockDetachedWindow,
+  confirmDetachedWindowClose,
   dispatchDetachedParentAction,
   dockDetachedWindow,
   findDetachedTabWindow,
@@ -72,6 +73,10 @@ import type { HtmlPreviewRequest } from "./messageActions";
 import type { Effort } from "./protocol";
 import { formatDesignTitleFromPath } from "./prototypeSandbox";
 import { wakeSessionPoll } from "./sessionEquality";
+import {
+  HOST_SESSION_STATES_EVENT,
+  type HostSessionStatesDetail,
+} from "./sessionStateSync";
 import { useStatusNotices, type StatusNotice } from "./statusNotices";
 import { latestTurnChanges } from "./transcript";
 import { Button, IconButton, SplitHandle, StageIsland, Topbar } from "./ui";
@@ -128,6 +133,28 @@ export function DetachedTaskWindow({
     hostSupportsSchedules: workbench.hostSupportsSchedules,
     hostConnectionVersions: workbench.hostConnectionVersions,
   });
+
+  useEffect(() => {
+    const onHostStates = (event: globalThis.Event) => {
+      const detail = (event as CustomEvent<HostSessionStatesDetail>).detail;
+      if (
+        detail?.hostId === payload.hostId &&
+        detail.frame.deleted_ids?.includes(payload.sessionId)
+      ) {
+        void confirmDetachedWindowClose();
+      }
+    };
+    window.addEventListener(
+      HOST_SESSION_STATES_EVENT,
+      onHostStates as EventListener,
+    );
+    return () => {
+      window.removeEventListener(
+        HOST_SESSION_STATES_EVENT,
+        onHostStates as EventListener,
+      );
+    };
+  }, [payload.hostId, payload.sessionId]);
 
   const drafts = useRef(new DraftStore()).current;
   const adoptedRef = useRef(false);

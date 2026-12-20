@@ -145,6 +145,11 @@ pub struct TitleRefreshCache {
 impl TitleRefreshCache {
     const INTERVAL: Duration = Duration::from_secs(2);
     const LIMIT: usize = 2048;
+    pub fn forget_sessions(&mut self, session_ids: &[String]) {
+        for sid in session_ids {
+            self.reads.remove(sid);
+        }
+    }
     fn select(&mut self, mut sessions: Vec<Session>, now: Instant) -> Vec<Session> {
         // Refresh the least recently read identities first so a slow-polling list
         // with more than one batch cannot starve the rows after the first 16.
@@ -1083,6 +1088,63 @@ pub async fn archive(
         })?;
     }
     db(database, |s| s.archive_session(id, archived))
+}
+
+/// The caller holds exclusive admission until close and physical deletion both complete.
+/// Never delete a session whose turn, side chat, native close, or background write is active/unconfirmed.
+pub async fn delete(
+    database: &Database,
+    runs: &Runs,
+    state_dir: &std::path::Path,
+    id: &str,
+) -> Result<Vec<String>> {
+    db(database, |s| {
+        let session = s.session(id)?;
+        if s.side_parent(id)?.is_some() {
+            bail!("侧边聊天不支持单独删除，请在主任务中操作");
+        }
+        if session.status.active() {
+            bail!("请先停止任务，再删除会话");
+        }
+        if let Some(reason) = s.unconfirmed_agent_close(id)? {
+            bail!(reason);
+        }
+        if let Some(reason) = s.unconfirmed_background_write(id)? {
+            bail!(reason);
+        }
+        Ok(())
+    })?;
+    let children = db(database, |s| s.side_chat_ids(id))?;
+    for child in &children {
+        db(database, |s| {
+            if s.session(child)?.status.active() {
+                bail!("侧边聊天仍在执行，请等待完成或停止后再删除");
+            }
+            if let Some(reason) = s.unconfirmed_agent_close(child)? {
+                bail!(reason);
+            }
+            if let Some(reason) = s.unconfirmed_background_write(child)? {
+                bail!(reason);
+            }
+            Ok(())
+        })?;
+    }
+    for child in children {
+        close(database, runs, &child, true).await?;
+        db(database, |s| {
+            if let Some(reason) = s.unconfirmed_background_write(&child)? {
+                bail!(reason);
+            }
+            Ok(())
+        })?;
+    }
+    close(database, runs, id, false).await?;
+    db(database, |s| {
+        if let Some(reason) = s.unconfirmed_background_write(id)? {
+            bail!(reason);
+        }
+        s.delete_session(state_dir, id)
+    })
 }
 
 /// True if `id` currently has a live runtime actor registered in `runs`.

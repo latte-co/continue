@@ -1241,6 +1241,11 @@ pub enum Request {
         session_id: String,
         archived: bool,
     },
+    /// Permanently delete a top-level session, its side chats, transcript history,
+    /// turn snapshots, and any unreferenced general managed workspace directory.
+    DeleteSession {
+        session_id: String,
+    },
     CreateSession {
         /// Optional user project ID. `None` creates a project-less conversation in an isolated
         /// host-managed workspace.
@@ -1941,6 +1946,9 @@ pub enum Response {
         reset: bool,
         patches: Vec<SessionStatePatch>,
         upserts: Vec<SessionStateUpsert>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        deleted_ids: Option<Vec<String>>,
     },
     SideChatHistory {
         sessions: Vec<Session>,
@@ -2334,6 +2342,9 @@ pub enum ServerEvent {
         reset: bool,
         patches: Vec<SessionStatePatch>,
         upserts: Vec<SessionStateUpsert>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        deleted_ids: Option<Vec<String>>,
     },
     /// Layer 2 (focused conversation only): coalesced live events and session snapshot for
     /// the single conversation selected via `Request::SetFocusSession`.
