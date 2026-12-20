@@ -231,6 +231,8 @@ pub struct AssistantSummary {
     pub patrol_model: Option<String>,
     pub default_worker_agent: String,
     pub worker_credential_mode: AssistantWorkerCredentialMode,
+    #[serde(default)]
+    pub allow_general_workspace: bool,
     pub authorized_project_ids: Vec<String>,
     pub invalidated_project_ids: Vec<String>,
     pub running_task_count: u32,

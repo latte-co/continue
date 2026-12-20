@@ -128,6 +128,51 @@ pub fn is_protected_internal_path(
     false
 }
 
+/// Checks whether a root-relative path inside `canonical_root` points to (or once pointed to,
+/// e.g. a deleted Git-tracked entry) a protected internal state/credential path.
+pub(crate) fn is_relative_path_protected(
+    canonical_root: &Path,
+    relative_path: &str,
+    state_dir: Option<&Path>,
+) -> bool {
+    let trimmed = relative_path.trim_start_matches("./");
+    if trimmed.is_empty() {
+        return is_protected_internal_path(canonical_root, Some(canonical_root), state_dir);
+    }
+    let joined = canonical_root.join(trimmed);
+    // Guard the lexical path inside `canonical_root` first so symlinks placed inside
+    // `.latte/continue/{data,config,cache,workspaces}` (e.g. `data/bin/latte-continue`)
+    // cannot escape filtering when `canonicalize()` resolves their target outside `state_dir`.
+    if is_protected_internal_path(&joined, Some(canonical_root), state_dir) {
+        return true;
+    }
+    let candidate = match joined.canonicalize() {
+        Ok(c) => c,
+        Err(_) => {
+            // For deleted tracked files, canonicalize the deepest existing ancestor so symlinked
+            // parent directories still resolve to their real filesystem target.
+            let mut existing = joined.as_path();
+            let mut suffix = Vec::new();
+            while let Some(name) = existing.file_name() {
+                let Some(parent) = existing.parent() else {
+                    break;
+                };
+                suffix.push(name);
+                existing = parent;
+                if let Ok(canon_parent) = existing.canonicalize() {
+                    let mut rebuilt = canon_parent;
+                    for comp in suffix.into_iter().rev() {
+                        rebuilt.push(comp);
+                    }
+                    return is_protected_internal_path(&rebuilt, Some(canonical_root), state_dir);
+                }
+            }
+            joined
+        }
+    };
+    is_protected_internal_path(&candidate, Some(canonical_root), state_dir)
+}
+
 #[derive(Debug)]
 pub(crate) struct NotGitRepository;
 impl std::fmt::Display for NotGitRepository {
@@ -274,7 +319,11 @@ pub fn resolve_in_state(
         bail!("路径必须位于项目目录内");
     }
     let root = root.canonicalize()?;
-    let target = root.join(path).canonicalize()?;
+    let lexical_target = root.join(path);
+    if is_protected_internal_path(&lexical_target, Some(&root), state_dir) {
+        bail!("拒绝访问内部状态或凭据路径");
+    }
+    let target = lexical_target.canonicalize()?;
     if !target.starts_with(&root) {
         bail!("拒绝访问指向项目外部的路径");
     }
@@ -367,14 +416,35 @@ pub async fn read_in_state(
     }
     Ok((String::from_utf8_lossy(&bytes).into_owned(), truncated))
 }
+#[cfg(test)]
 pub async fn diff(root: &Path) -> Result<(String, bool)> {
-    let ((unstaged, a), (staged, b), (status, c)) = tokio::try_join!(
-        git(root, &["diff", "--no-ext-diff", "--no-textconv", "--", "."]),
+    diff_in_state(root, None).await
+}
+
+pub async fn diff_in_state(root: &Path, state_dir: Option<&Path>) -> Result<(String, bool)> {
+    let canonical_root = root.canonicalize()?;
+    if is_protected_internal_path(&canonical_root, Some(&canonical_root), state_dir) {
+        bail!("拒绝访问内部状态或凭据路径");
+    }
+    let ((prefix, _), (unstaged, a), (staged, b), (status, c)) = tokio::try_join!(
+        git(root, &["rev-parse", "--show-prefix"]),
+        git(
+            root,
+            &[
+                "diff",
+                "--relative",
+                "--no-ext-diff",
+                "--no-textconv",
+                "--",
+                ".",
+            ],
+        ),
         git(
             root,
             &[
                 "diff",
                 "--cached",
+                "--relative",
                 "--no-ext-diff",
                 "--no-textconv",
                 "--",
@@ -386,10 +456,99 @@ pub async fn diff(root: &Path) -> Result<(String, bool)> {
             &["status", "--short", "--untracked-files=normal", "--", "."],
         ),
     )?;
+    let prefix = prefix.strip_suffix('\n').unwrap_or(&prefix);
+    let filtered_status = filter_git_short_status(&status, prefix, &canonical_root, state_dir);
+    let filtered_unstaged = filter_unified_git_diff(&unstaged, &canonical_root, state_dir);
+    let filtered_staged = filter_unified_git_diff(&staged, &canonical_root, state_dir);
     Ok((
-        format!("# 工作区状态\n{status}\n# 未暂存改动\n{unstaged}\n# 已暂存改动\n{staged}"),
+        format!(
+            "# 工作区状态\n{filtered_status}\n# 未暂存改动\n{filtered_unstaged}\n# 已暂存改动\n{filtered_staged}"
+        ),
         a || b || c,
     ))
+}
+
+fn filter_git_short_status(
+    status_text: &str,
+    repo_prefix: &str,
+    canonical_root: &Path,
+    state_dir: Option<&Path>,
+) -> String {
+    let mut out = String::new();
+    for line in status_text.lines() {
+        if line.len() < 4 {
+            continue;
+        }
+        let raw_paths = &line[3..];
+        let blocked = if let Some((old_p, new_p)) = raw_paths.split_once(" -> ") {
+            let old_rel = old_p.strip_prefix(repo_prefix).unwrap_or(old_p);
+            let new_rel = new_p.strip_prefix(repo_prefix).unwrap_or(new_p);
+            is_relative_path_protected(canonical_root, old_rel, state_dir)
+                || is_relative_path_protected(canonical_root, new_rel, state_dir)
+        } else {
+            let rel = raw_paths.strip_prefix(repo_prefix).unwrap_or(raw_paths);
+            is_relative_path_protected(canonical_root, rel, state_dir)
+        };
+        if !blocked {
+            out.push_str(line);
+            out.push('\n');
+        }
+    }
+    out
+}
+
+fn filter_unified_git_diff(
+    diff_text: &str,
+    canonical_root: &Path,
+    state_dir: Option<&Path>,
+) -> String {
+    if diff_text.is_empty() {
+        return String::new();
+    }
+    let mut out = String::with_capacity(diff_text.len());
+    let mut lines = diff_text.split_inclusive('\n').peekable();
+    while let Some(line) = lines.next() {
+        if let Some(rest) = line.strip_prefix("diff --git ") {
+            let header = rest.trim_end_matches(['\r', '\n']);
+            let mut blocked = false;
+            if let Some((a_side, b_side)) = header.split_once(" b/") {
+                let a_rel = a_side.strip_prefix("a/").unwrap_or(a_side);
+                blocked = is_relative_path_protected(canonical_root, a_rel, state_dir)
+                    || is_relative_path_protected(canonical_root, b_side, state_dir);
+            }
+            let mut block = String::from(line);
+            while let Some(next_line) = lines.peek() {
+                if next_line.starts_with("diff --git ") {
+                    break;
+                }
+                if let Some(l) = lines.next() {
+                    if !blocked {
+                        if let Some(a_rel) = l
+                            .strip_prefix("--- a/")
+                            .map(|s| s.trim_end_matches(['\r', '\n']))
+                            && is_relative_path_protected(canonical_root, a_rel, state_dir)
+                        {
+                            blocked = true;
+                        }
+                        if let Some(b_rel) = l
+                            .strip_prefix("+++ b/")
+                            .map(|s| s.trim_end_matches(['\r', '\n']))
+                            && is_relative_path_protected(canonical_root, b_rel, state_dir)
+                        {
+                            blocked = true;
+                        }
+                    }
+                    block.push_str(l);
+                }
+            }
+            if !blocked {
+                out.push_str(&block);
+            }
+        } else {
+            out.push_str(line);
+        }
+    }
+    out
 }
 /// Porcelain -z always reports repository-relative paths, including in subprojects.
 /// Read one bounded snapshot, and keep project paths literal throughout Git calls.
@@ -435,9 +594,7 @@ pub async fn changes_in_state(
         if path.is_empty() {
             continue;
         }
-        let joined = canonical_root.join(path);
-        let candidate = joined.canonicalize().unwrap_or(joined);
-        if is_protected_internal_path(&candidate, Some(&canonical_root), state_dir) {
+        if is_relative_path_protected(&canonical_root, path, state_dir) {
             continue;
         }
         let previous_path = previous
@@ -501,9 +658,7 @@ pub async fn change_diff_in_state(
         bail!("路径必须位于项目目录内");
     }
     let canonical_root = root.canonicalize()?;
-    let joined = canonical_root.join(path);
-    let candidate = joined.canonicalize().unwrap_or(joined);
-    if is_protected_internal_path(&candidate, Some(&canonical_root), state_dir) {
+    if is_relative_path_protected(&canonical_root, path, state_dir) {
         bail!("拒绝访问内部状态或凭据路径");
     }
     if section == ChangeSection::Untracked {
@@ -521,13 +676,16 @@ pub async fn change_diff_in_state(
     if section == ChangeSection::Staged {
         args.push("--cached");
     }
-    let (entries, _) = changes(root).await?;
+    let (entries, _) = changes_in_state(root, state_dir).await?;
     let previous = entries
         .iter()
         .find(|entry| entry.path == path && entry.section == section)
         .and_then(|entry| entry.previous_path.as_deref());
     args.extend(["--", path]);
     if let Some(previous) = previous {
+        if is_relative_path_protected(&canonical_root, previous, state_dir) {
+            bail!("拒绝访问内部状态或凭据路径");
+        }
         args.push(previous);
     }
     git(root, &args).await

@@ -92,20 +92,41 @@ async fn git_paths(
         "--exclude=venv/",
         "--exclude=__pycache__/",
         "--exclude=dist/",
+        "--exclude=lease.json",
+        "--exclude=*.sock",
+        "--exclude=.latte/continue/data/",
+        "--exclude=.latte/continue/config/",
+        "--exclude=.latte/continue/cache/",
     ]);
-    if let Some(relative) = excluded
-        .and_then(|path| path.strip_prefix(root).ok())
-        .filter(|path| !path.as_os_str().is_empty())
-    {
-        let mut pattern = String::from("--exclude=/");
-        for c in relative.to_string_lossy().chars() {
-            if matches!(c, '*' | '?' | '[' | ']' | '\\') {
-                pattern.push('\\');
+    let mut exclude_dirs: Vec<PathBuf> = Vec::new();
+    if let Some(ex) = excluded {
+        exclude_dirs.push(ex.to_path_buf());
+        if ex.file_name().is_some_and(|n| n == "data")
+            && let Some(parent) = ex.parent()
+        {
+            exclude_dirs.push(parent.join("config"));
+            exclude_dirs.push(parent.join("cache"));
+            if !is_managed_workspace_in_state(ex, root) {
+                exclude_dirs.push(parent.join("workspaces"));
             }
-            pattern.push(c);
+        } else if !is_managed_workspace_in_state(ex, root) {
+            exclude_dirs.push(ex.join("workspaces"));
         }
-        pattern.push('/');
-        command.arg(pattern);
+    }
+    for dir in exclude_dirs {
+        if let Ok(relative) = dir.strip_prefix(root)
+            && !relative.as_os_str().is_empty()
+        {
+            let mut pattern = String::from("--exclude=/");
+            for c in relative.to_string_lossy().chars() {
+                if matches!(c, '*' | '?' | '[' | ']' | '\\') {
+                    pattern.push('\\');
+                }
+                pattern.push(c);
+            }
+            pattern.push('/');
+            command.arg(pattern);
+        }
     }
     let mut child = command
         .args(["--", target_path.unwrap_or(".")])
@@ -173,6 +194,7 @@ async fn inventory_directory(root: &Path, path: &Path) -> Result<Option<tokio::f
 async fn inventory_entry_type(
     root: &Path,
     entry: &tokio::fs::DirEntry,
+    excluded: Option<&Path>,
 ) -> Result<Option<std::fs::FileType>> {
     if_present(
         async {
@@ -180,11 +202,12 @@ async fn inventory_entry_type(
             if !kind.is_symlink() {
                 let path = entry.path();
                 no_symlink_ancestors(root, path.strip_prefix(root)?)?;
-                files::resolve(
+                files::resolve_in_state(
                     root,
                     path.strip_prefix(root)?
                         .to_str()
                         .context("文件路径不是 UTF-8")?,
+                    excluded,
                 )?;
             }
             Ok(kind)
@@ -204,7 +227,8 @@ fn decode_git_paths(
         match std::str::from_utf8(raw) {
             Ok(path) => {
                 if let Some(path) = path.strip_prefix(prefix)
-                    && !excluded.is_some_and(|excluded| root.join(path).starts_with(excluded))
+                    && !path.is_empty()
+                    && !files::is_relative_path_protected(root, path, excluded)
                 {
                     paths.push(path.to_owned());
                 }
@@ -240,7 +264,9 @@ async fn inventory_with(root: &Path, excluded: Option<&Path>) -> Result<(Vec<Str
     let mut truncated = false;
     while let Some(directory) = directories.pop() {
         if let Some(path) = if_present(directory.canonicalize().map_err(Into::into))? {
-            if excluded.is_some_and(|excluded| path.starts_with(excluded)) {
+            if path != canonical
+                && files::is_protected_internal_path(&path, Some(&canonical), excluded)
+            {
                 continue;
             }
         } else {
@@ -270,7 +296,14 @@ async fn inventory_with(root: &Path, excluded: Option<&Path>) -> Result<(Vec<Str
             ) {
                 continue;
             }
-            let Some(kind) = inventory_entry_type(root, &entry).await? else {
+            let entry_path = entry.path();
+            if let Ok(rel_path) = entry_path.strip_prefix(root)
+                && let Some(rel_str) = rel_path.to_str()
+                && files::is_relative_path_protected(&canonical, rel_str, excluded)
+            {
+                continue;
+            }
+            let Some(kind) = inventory_entry_type(root, &entry, excluded).await? else {
                 continue;
             };
             if kind.is_symlink() {
@@ -316,7 +349,7 @@ async fn path_eligible_in_snapshot(
     excluded: Option<&Path>,
 ) -> Result<bool> {
     validate_path(path)?;
-    if excluded.is_some_and(|ex| canonical_root.join(path).starts_with(ex)) {
+    if files::is_relative_path_protected(canonical_root, path, excluded) {
         return Ok(false);
     }
     let (inside, truncated) = match files::git(root, &["rev-parse", "--is-inside-work-tree"]).await
@@ -352,7 +385,7 @@ async fn path_eligible_in_snapshot(
     let target = root.join(path);
     if target.symlink_metadata().is_ok() {
         no_symlink_ancestors(root, Path::new(path))?;
-        files::resolve(root, path)?;
+        files::resolve_in_state(root, path, excluded)?;
     }
     Ok(true)
 }
@@ -3865,7 +3898,7 @@ mod tests {
         let entry = entries.next_entry().await.unwrap().unwrap();
         std::fs::remove_file(entry.path()).unwrap();
         assert!(
-            inventory_entry_type(dir.path(), &entry)
+            inventory_entry_type(dir.path(), &entry, None)
                 .await
                 .unwrap()
                 .is_none()

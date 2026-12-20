@@ -10,18 +10,40 @@ use continue_protocol::{
     AssistantDecisionItem, AssistantDetailPayload, AssistantEvent, AssistantEventKind,
     AssistantLeaseState, AssistantProjectScope, AssistantStatus, AssistantSummary,
     AssistantWakeSource, AssistantWatchMode, AssistantWorkerCredentialMode, ChangeAttributionState,
-    Effort, ManagedTaskCursor, ManagedTaskFilter, ManagedTaskRecord, ManagedTaskStatus,
+    Effort, EventKind, ManagedTaskCursor, ManagedTaskFilter, ManagedTaskRecord, ManagedTaskStatus,
     ProjectAuthorizationState, ProposedTaskItem, ProviderProtocol, ProviderSelection,
-    QuietHoursConfig, ScheduleSpec, SilentWakeDigest, StewardshipMode, WorkspaceKind,
+    QuietHoursConfig, ScheduleSpec, SilentWakeDigest, Status, StewardshipMode, WorkspaceKind,
 };
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use sha2::{Digest, Sha256};
-use std::{collections::HashMap, path::Path};
+use std::{
+    collections::{HashMap, HashSet},
+    path::Path,
+};
 use uuid::Uuid;
 
 pub(crate) const MAX_MEMORY_MD_BYTES: usize = 32 * 1024;
 pub(crate) const MAX_NOTE_MD_BYTES: usize = 64 * 1024;
 pub(crate) const MAX_INSTRUCTIONS_MD_BYTES: usize = 32 * 1024;
+pub(crate) const ASSISTANT_EVENTS_PAGE_MAX_BYTES: usize = 512 * 1024;
+pub(crate) const MAX_SINGLE_ASSISTANT_EVENT_BYTES: usize = 200 * 1024;
+pub(crate) const MAX_SINGLE_DECISION_BYTES: usize = 64 * 1024;
+pub(crate) const MAX_DETAIL_DECISIONS_BYTES: usize = 256 * 1024;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum QueuedTaskReadiness {
+    NotRunnable,
+    Blocked,
+    Aborted,
+    Ready { assistant_id: String },
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct LatestSessionTurnDigest {
+    pub summary_verdict: Option<String>,
+    pub recent_assistant_messages: Vec<String>,
+    pub pending_approval: Option<serde_json::Value>,
+}
 
 /// Server-minted provenance for every `Session` turn admission and queue entry.
 /// Never deserialized from untrusted client request fields.
@@ -458,20 +480,106 @@ pub(crate) fn recover_after_restart(store: &Store) -> Result<()> {
         )?;
     }
 
-    // Any managed task whose Worker session was interrupted into `unknown` becomes `failed` with
-    // `shared_or_incomplete` attribution so success is never inferred.
-    store.db.execute(
-        "UPDATE assistant_managed_tasks
-         SET status = 'failed',
-             attribution_state = 'shared_or_incomplete',
-             last_verdict = COALESCE(last_verdict, 'Server 已重启，先前任务执行状态未知，请核对工作区'),
-             updated_at = ?1
-         WHERE status IN ('running', 'waiting_approval', 'reviewing')
-           AND session_id IN (
-               SELECT id FROM sessions WHERE json_extract(data, '$.status') = 'unknown'
-           )",
-        [ts],
-    )?;
+    // Reconcile every active managed task against its Worker session and deterministic launch request ID.
+    let active_tasks: Vec<(String, String, String, i64, Option<String>)> = {
+        let mut stmt = store.db.prepare(
+            "SELECT t.session_id, t.assistant_id, t.stewardship_mode, t.stewardship_epoch,
+                    json_extract(s.data, '$.status')
+             FROM assistant_managed_tasks t
+             LEFT JOIN sessions s ON s.id = t.session_id
+             WHERE t.status IN ('running', 'waiting_approval', 'reviewing')",
+        )?;
+        stmt.query_map([], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?
+    };
+
+    for (sid, _aid, mode, epoch_raw, sess_status_opt) in active_tasks {
+        let epoch = u64::try_from(epoch_raw.max(1)).unwrap_or(1);
+        match sess_status_opt.as_deref() {
+            Some("ready") => {
+                if mode == "human_takeover" {
+                    store.db.execute(
+                        "UPDATE assistant_managed_tasks
+                         SET status = 'stopped',
+                             attribution_state = 'shared_or_incomplete',
+                             last_verdict = COALESCE(last_verdict, '人工已接管未启动的任务会话'),
+                             updated_at = ?2
+                         WHERE session_id = ?1",
+                        params![sid, ts],
+                    )?;
+                } else {
+                    let launch_req_id = format!("asst-launch:{sid}:{epoch}");
+                    let has_launch_req: bool = store.db.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM requests WHERE id = ?1)",
+                        [&launch_req_id],
+                        |r| r.get(0),
+                    )?;
+                    let has_any_events: bool = store.db.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM events WHERE session_id = ?1)",
+                        [&sid],
+                        |r| r.get(0),
+                    )?;
+                    if !has_launch_req && !has_any_events {
+                        // Daemon crashed between claiming `ManagedTask -> running` and committing
+                        // `Request::Send`. Zero instructions reached any Worker; safely re-queue.
+                        store.db.execute(
+                            "UPDATE assistant_managed_tasks
+                             SET status = 'queued', updated_at = ?2
+                             WHERE session_id = ?1",
+                            params![sid, ts],
+                        )?;
+                    } else {
+                        store.db.execute(
+                            "UPDATE assistant_managed_tasks
+                             SET status = 'failed',
+                                 attribution_state = 'shared_or_incomplete',
+                                 last_verdict = COALESCE(last_verdict, 'Server 在任务启动期间中断，执行状态未知，已停止自动重放以防重复执行'),
+                                 updated_at = ?2
+                             WHERE session_id = ?1",
+                            params![sid, ts],
+                        )?;
+                    }
+                }
+            }
+            Some("completed") => {
+                store.db.execute(
+                    "UPDATE assistant_managed_tasks
+                     SET status = 'accepted',
+                         attribution_state = CASE WHEN stewardship_mode = 'human_takeover' OR concurrent_overlap <> 0
+                             THEN 'shared_or_incomplete' ELSE attribution_state END,
+                         updated_at = ?2
+                     WHERE session_id = ?1",
+                    params![sid, ts],
+                )?;
+            }
+            Some("stopped") => {
+                store.db.execute(
+                    "UPDATE assistant_managed_tasks
+                     SET status = 'stopped',
+                         attribution_state = 'shared_or_incomplete',
+                         updated_at = ?2
+                     WHERE session_id = ?1",
+                    params![sid, ts],
+                )?;
+            }
+            Some("unknown") | Some("failed") | None => {
+                store.db.execute(
+                    "UPDATE assistant_managed_tasks
+                     SET status = 'failed',
+                         attribution_state = 'shared_or_incomplete',
+                         last_verdict = COALESCE(last_verdict, 'Server 已重启，先前任务执行状态未知，请核对工作区'),
+                         updated_at = ?2
+                     WHERE session_id = ?1",
+                    params![sid, ts],
+                )?;
+            }
+            _ => {}
+        }
+    }
+
+    let _ = store.abort_queued_tasks_with_failed_dependencies()?;
     Ok(())
 }
 
@@ -525,27 +633,33 @@ pub(crate) fn apply_admission_provenance_in_tx(
             }
         }
         SubmissionOrigin::HumanInteractive => {
-            let managed: Option<(String, String)> = tx
+            let managed: Option<(String, String, String)> = tx
                 .query_row(
-                    "SELECT assistant_id, stewardship_mode
+                    "SELECT assistant_id, stewardship_mode, status
                      FROM assistant_managed_tasks
                      WHERE session_id = ?1",
                     [session_id],
-                    |r| Ok((r.get(0)?, r.get(1)?)),
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
                 )
                 .optional()?;
-            if let Some((assistant_id, mode)) = managed
+            if let Some((assistant_id, mode, cur_status)) = managed
                 && mode == "assistant_managed"
             {
+                let next_status = if is_direct_admission && cur_status == "queued" {
+                    "running"
+                } else {
+                    cur_status.as_str()
+                };
                 tx.execute(
                     "UPDATE assistant_managed_tasks
                      SET stewardship_mode = 'human_takeover',
                          stewardship_epoch = stewardship_epoch + 1,
+                         status = ?2,
                          concurrent_overlap = 1,
                          attribution_state = 'shared_or_incomplete',
-                         updated_at = ?2
+                         updated_at = ?3
                      WHERE session_id = ?1",
-                    params![session_id, ts],
+                    params![session_id, next_status, ts],
                 )?;
                 tx.execute(
                     "UPDATE message_queue
@@ -1197,22 +1311,58 @@ impl Store {
         pause_reason: Option<&str>,
         mark_unread: bool,
     ) -> Result<AssistantSummary> {
+        let (cur_status, cur_pause_reason, cur_unread): (String, Option<String>, i32) = self
+            .db
+            .query_row(
+                "SELECT status, pause_reason, unread FROM assistants WHERE id = ?1",
+                [assistant_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()?
+            .context("助理不存在")?;
+
+        let requested_str = enum_to_snake(&status)?;
+        // User-initiated `Paused` state takes strict precedence over credential or idle transitions;
+        // only `set_assistant_paused(false)` clears `paused` / `pause_reason`.
+        if cur_status == "paused"
+            && !matches!(status, AssistantStatus::Paused | AssistantStatus::Waking)
+        {
+            return self.get_assistant_summary(assistant_id);
+        }
+
+        let next_pause_reason = if requested_str == "paused" {
+            pause_reason
+                .map(str::to_owned)
+                .or_else(|| cur_pause_reason.clone())
+        } else {
+            cur_pause_reason.clone()
+        };
+        let next_unread = if mark_unread { 1 } else { cur_unread };
+
+        // Idempotency guard: avoid redundant writes, `state_seq` churn, and 25ms supervisor wake loops.
+        if status != AssistantStatus::Waking
+            && requested_str == cur_status
+            && next_pause_reason == cur_pause_reason
+            && next_unread == cur_unread
+        {
+            return self.get_assistant_summary(assistant_id);
+        }
+
         let ts = now();
-        let status_str = enum_to_snake(&status)?;
         self.db.execute(
             "UPDATE assistants
              SET status = ?2,
-                 pause_reason = CASE WHEN ?2 = 'paused' THEN ?3 ELSE pause_reason END,
-                 unread = CASE WHEN ?4 = 1 THEN 1 ELSE unread END,
+                 pause_reason = ?3,
+                 unread = ?4,
                  last_wake_at = CASE WHEN ?2 = 'waking' THEN ?5 ELSE last_wake_at END,
                  state_seq = state_seq + 1,
                  updated_at = ?5
              WHERE id = ?1",
             params![
                 assistant_id,
-                status_str,
-                pause_reason,
-                i32::from(mark_unread),
+                requested_str,
+                next_pause_reason,
+                next_unread,
                 ts
             ],
         )?;
@@ -1366,11 +1516,16 @@ impl Store {
                      a.default_worker_agent, a.worker_credential_mode,
                      a.unread, a.pause_reason, a.last_wake_at, a.created_at, a.updated_at,
                      (SELECT COUNT(*) FROM assistant_managed_tasks t
-                      WHERE t.assistant_id = a.id AND t.status IN ('running', 'reviewing')),
+                      WHERE t.assistant_id = a.id
+                        AND t.stewardship_mode = 'assistant_managed'
+                        AND t.status IN ('running', 'reviewing')),
                      (SELECT COUNT(*) FROM assistant_managed_tasks t
-                      WHERE t.assistant_id = a.id AND t.status = 'queued'),
+                      WHERE t.assistant_id = a.id
+                        AND t.stewardship_mode = 'assistant_managed'
+                        AND t.status = 'queued'),
                      (SELECT COUNT(*) FROM assistant_decisions d
-                      WHERE d.assistant_id = a.id AND d.status = 'pending')
+                      WHERE d.assistant_id = a.id AND d.status = 'pending'),
+                     a.allow_general_workspace
                  FROM assistants a
                  WHERE a.id = ?1",
             )?
@@ -1397,6 +1552,7 @@ impl Store {
                     r.get::<_, u32>(18)?,
                     r.get::<_, u32>(19)?,
                     r.get::<_, u32>(20)?,
+                    r.get::<_, i32>(21)? != 0,
                 ))
             })
             .optional()?
@@ -1445,6 +1601,7 @@ impl Store {
             patrol_model: row.10,
             default_worker_agent: row.11,
             worker_credential_mode: enum_from_snake(&row.12)?,
+            allow_general_workspace: row.21,
             authorized_project_ids,
             invalidated_project_ids,
             running_task_count: row.18,
@@ -1636,7 +1793,14 @@ impl Store {
             .query_map(params![assistant_id, clamped], |r| r.get::<_, String>(0))?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         let mut items = Vec::with_capacity(rows.len());
+        let mut total_bytes = 0usize;
         for raw in rows {
+            if !items.is_empty()
+                && total_bytes.saturating_add(raw.len()) > MAX_DETAIL_DECISIONS_BYTES
+            {
+                break;
+            }
+            total_bytes = total_bytes.saturating_add(raw.len());
             items.push(serde_json::from_str(&raw)?);
         }
         Ok(items)
@@ -1699,9 +1863,9 @@ impl Store {
             assistant_id,
             project_id,
             project_name,
-            title,
+            title: continue_log::clip_utf8(&title, 240),
             agent,
-            done_when,
+            done_when: continue_log::clip_utf8(&done_when, 512),
             status: enum_from_snake(&status_raw)?,
             stewardship_mode: enum_from_snake(&mode_raw)?,
             stewardship_epoch: u64::try_from(epoch_raw.max(0)).unwrap_or(1),
@@ -1712,7 +1876,7 @@ impl Store {
             added_lines,
             removed_lines,
             depends_on_session_id,
-            last_verdict,
+            last_verdict: last_verdict.map(|v| continue_log::clip_utf8(&v, 512)),
             created_at,
             updated_at,
         })
@@ -1824,7 +1988,8 @@ impl Store {
         event: &AssistantEventKind,
     ) -> Result<AssistantEvent> {
         let ts = now();
-        let payload_json = serde_json::to_string(event)?;
+        let bounded = bounded_assistant_event_kind(event.clone());
+        let payload_json = serde_json::to_string(&bounded)?;
         let kind = serde_json::from_str::<serde_json::Value>(&payload_json)?
             .get("kind")
             .and_then(serde_json::Value::as_str)
@@ -1846,7 +2011,7 @@ impl Store {
             assistant_id: assistant_id.to_owned(),
             segment_id: segment_id.to_owned(),
             at: ts,
-            event: event.clone(),
+            event: bounded,
         })
     }
 
@@ -1911,16 +2076,25 @@ impl Store {
                 ))
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
-        let has_more = rows.len() > clamped;
+        let mut has_more = rows.len() > clamped;
         let mut events = Vec::with_capacity(rows.len().min(clamped));
-        for (seq, segment_id, at, raw) in rows.into_iter().take(clamped) {
-            events.push(AssistantEvent {
+        let mut page_bytes = 0usize;
+        for (idx, (seq, segment_id, at, raw)) in rows.into_iter().take(clamped).enumerate() {
+            let parsed = bounded_assistant_event_kind(serde_json::from_str(&raw)?);
+            let ev = AssistantEvent {
                 seq: u64::try_from(seq.max(0)).unwrap_or(0),
                 assistant_id: assistant_id.to_owned(),
                 segment_id,
                 at,
-                event: serde_json::from_str(&raw)?,
-            });
+                event: parsed,
+            };
+            let wire_len = serde_json::to_vec(&ev)?.len() + 8;
+            if idx > 0 && page_bytes.saturating_add(wire_len) > ASSISTANT_EVENTS_PAGE_MAX_BYTES {
+                has_more = true;
+                break;
+            }
+            page_bytes = page_bytes.saturating_add(wire_len);
+            events.push(ev);
         }
         events.reverse();
         Ok((summary, events, has_more))
@@ -1953,16 +2127,25 @@ impl Store {
                 ))
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
-        let has_more = rows.len() > clamped;
+        let mut has_more = rows.len() > clamped;
         let mut events = Vec::with_capacity(rows.len().min(clamped));
-        for (seq, segment_id, at, raw) in rows.into_iter().take(clamped) {
-            events.push(AssistantEvent {
+        let mut page_bytes = 0usize;
+        for (idx, (seq, segment_id, at, raw)) in rows.into_iter().take(clamped).enumerate() {
+            let parsed = bounded_assistant_event_kind(serde_json::from_str(&raw)?);
+            let ev = AssistantEvent {
                 seq: u64::try_from(seq.max(0)).unwrap_or(0),
                 assistant_id: assistant_id.to_owned(),
                 segment_id,
                 at,
-                event: serde_json::from_str(&raw)?,
-            });
+                event: parsed,
+            };
+            let wire_len = serde_json::to_vec(&ev)?.len() + 8;
+            if idx > 0 && page_bytes.saturating_add(wire_len) > ASSISTANT_EVENTS_PAGE_MAX_BYTES {
+                has_more = true;
+                break;
+            }
+            page_bytes = page_bytes.saturating_add(wire_len);
+            events.push(ev);
         }
         Ok((summary, events, has_more))
     }
@@ -2025,40 +2208,81 @@ impl Store {
         if items.is_empty() || items.len() > 8 {
             bail!("单次任务计划必须包含 1 至 8 个子任务");
         }
-        let (cfg, segment_id) = {
-            let allow_general: bool = self.db.query_row(
-                "SELECT allow_general_workspace FROM assistants WHERE id = ?1",
+        let trimmed_plan_title = title.trim();
+        if trimmed_plan_title.is_empty() || trimmed_plan_title.len() > 240 {
+            bail!("任务计划标题不能为空且不能超过 240 字节");
+        }
+        let (allow_general, default_agent, cur_status, segment_id): (bool, String, String, String) =
+            self.db.query_row(
+                "SELECT allow_general_workspace, default_worker_agent, status, active_segment_id
+                 FROM assistants WHERE id = ?1",
                 [assistant_id],
-                |r| Ok(r.get::<_, i32>(0)? != 0),
+                |r| {
+                    Ok((
+                        r.get::<_, i32>(0)? != 0,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, String>(3)?,
+                    ))
+                },
             )?;
-            let seg: String = self.db.query_row(
-                "SELECT active_segment_id FROM assistants WHERE id = ?1",
-                [assistant_id],
-                |r| r.get(0),
-            )?;
-            (allow_general, seg)
-        };
         let mut normalized_items = Vec::with_capacity(items.len());
         for mut item in items {
+            item.item_id = item.item_id.trim().to_owned();
+            if item.item_id.is_empty() || item.item_id.len() > 64 {
+                bail!("计划子任务 item_id 不能为空且不能超过 64 字节");
+            }
             if let Some(pid) = item.project_id.as_deref() {
                 let (proj, _) = self.verify_assistant_project_access(assistant_id, pid)?;
                 item.project_name = Some(proj.name);
-            } else if !cfg {
+            } else if !allow_general {
                 bail!("该助理未开启通用工作区任务权限，每个子任务必须指定已授权的项目");
             }
-            if item.title.trim().is_empty() || item.goal_prompt.trim().is_empty() {
+            let item_agent = item.agent.trim();
+            if !item_agent.is_empty() && item_agent != default_agent {
+                bail!(
+                    "当前助理绑定的默认托管执行器为「{default_agent}」，子任务不允许跨执行器指定「{item_agent}」"
+                );
+            }
+            item.agent = default_agent.clone();
+            item.title = item.title.trim().to_owned();
+            item.goal_prompt = item.goal_prompt.trim().to_owned();
+            item.done_when = item.done_when.trim().to_owned();
+            if item.title.is_empty() || item.goal_prompt.is_empty() {
                 bail!("任务计划标题与执行提示词不能为空");
             }
+            if item.title.len() > 240
+                || item.goal_prompt.len() > 16 * 1024
+                || item.done_when.len() > 4 * 1024
+            {
+                bail!("子任务字段超出协议上限（标题 ≤ 240B，执行提示词 ≤ 16KiB，验收条件 ≤ 4KiB）");
+            }
+            item.depends_on_item_id = item
+                .depends_on_item_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
             normalized_items.push(item);
         }
+
+        validate_task_plan_dag(&normalized_items)?;
 
         let decision_id = Uuid::new_v4().to_string();
         let decision = AssistantDecisionItem::TaskPlan {
             decision_id: decision_id.clone(),
-            title: title.trim().to_owned(),
+            title: trimmed_plan_title.to_owned(),
             items: normalized_items,
         };
         let payload_json = serde_json::to_string(&decision)?;
+        if payload_json.len() > MAX_SINGLE_DECISION_BYTES {
+            bail!("单次任务计划体积超过 64 KiB 上限，请精简提示词后重试");
+        }
+        let next_status = if cur_status == "paused" {
+            "paused"
+        } else {
+            "waiting_decision"
+        };
         let ts = now();
         let tx = self.db.unchecked_transaction()?;
         tx.execute(
@@ -2068,12 +2292,12 @@ impl Store {
         )?;
         tx.execute(
             "UPDATE assistants
-             SET status = 'waiting_decision',
+             SET status = ?2,
                  unread = 1,
                  state_seq = state_seq + 1,
-                 updated_at = ?2
+                 updated_at = ?3
              WHERE id = ?1",
-            params![assistant_id, ts],
+            params![assistant_id, next_status, ts],
         )?;
         tx.commit()?;
         self.append_assistant_event_raw(
@@ -2143,7 +2367,11 @@ impl Store {
             )?;
             tx.execute(
                 "UPDATE assistants
-                 SET status = CASE WHEN ?2 = 1 THEN 'waiting_decision' ELSE 'armed_idle' END,
+                 SET status = CASE
+                         WHEN status = 'paused' THEN 'paused'
+                         WHEN ?2 = 1 THEN 'waiting_decision'
+                         ELSE 'armed_idle'
+                     END,
                      state_seq = state_seq + 1,
                      updated_at = ?3
                  WHERE id = ?1",
@@ -2163,16 +2391,41 @@ impl Store {
             return Ok(Vec::new());
         }
 
-        // Pre-verify all target project paths & pre-allocate workspaces before opening the write tx.
+        // Pre-verify dependency graph, selected item completeness, worker agent consistency,
+        // and target project authorizations before opening the write tx.
+        validate_task_plan_dag(&items)?;
+        let known_item_ids: HashSet<&str> = items.iter().map(|i| i.item_id.as_str()).collect();
         let mut launch_by_item: HashMap<&str, Uuid> = HashMap::new();
         for launch in approved_launches {
+            let item_key = launch.item_id.as_str();
+            if !known_item_ids.contains(item_key) {
+                bail!("批准列表中包含未知的计划子任务 ID：{item_key}");
+            }
             let parsed = Uuid::parse_str(launch.session_id.trim())
                 .context("批准任务的会话 ID 必须是有效的 UUID")?;
-            if launch_by_item
-                .insert(launch.item_id.as_str(), parsed)
-                .is_some()
-            {
+            if launch_by_item.insert(item_key, parsed).is_some() {
                 bail!("计划子任务 ID 重复");
+            }
+        }
+
+        for item in &items {
+            if launch_by_item.contains_key(item.item_id.as_str()) {
+                let item_agent = item.agent.trim();
+                if !item_agent.is_empty() && item_agent != cfg.default_worker_agent {
+                    bail!(
+                        "助理的默认托管执行器已变更为「{}」，原计划子任务「{}」面向「{item_agent}」，请让助理重新生成计划",
+                        cfg.default_worker_agent,
+                        item.title
+                    );
+                }
+                if let Some(dep_id) = item.depends_on_item_id.as_deref()
+                    && !launch_by_item.contains_key(dep_id)
+                {
+                    bail!(
+                        "所选子任务「{}」依赖前置任务「{dep_id}」，不能跳过前置依赖单独执行；请同时勾选前置任务或微调计划",
+                        item.title
+                    );
+                }
             }
         }
 
@@ -2233,11 +2486,7 @@ impl Store {
             let kind = self.project_kind(&effective_project_id)?;
             let workspace_kind = (kind != WorkspaceKind::Project).then_some(kind);
             let workspace_path = (kind != WorkspaceKind::Project).then_some(proj.path);
-            let agent = if item.agent.trim().is_empty() {
-                cfg.default_worker_agent.clone()
-            } else {
-                item.agent.trim().to_owned()
-            };
+            let agent = cfg.default_worker_agent.clone();
             let session = continue_protocol::Session {
                 id: sid_str.clone(),
                 project_id: effective_project_id.clone(),
@@ -2281,10 +2530,15 @@ impl Store {
                 ],
             )?;
 
-            let dep_sid = item
-                .depends_on_item_id
-                .as_deref()
-                .and_then(|dep_item| session_id_by_item.get(dep_item).cloned());
+            let dep_sid = match item.depends_on_item_id.as_deref() {
+                Some(dep_item) => Some(
+                    session_id_by_item
+                        .get(dep_item)
+                        .cloned()
+                        .with_context(|| format!("缺失前置依赖任务「{dep_item}」"))?,
+                ),
+                None => None,
+            };
             let user_project_id = (kind == WorkspaceKind::Project).then_some(effective_project_id);
             tx.execute(
                 "INSERT INTO assistant_managed_tasks(
@@ -2324,7 +2578,11 @@ impl Store {
         )?;
         tx.execute(
             "UPDATE assistants
-             SET status = CASE WHEN ?2 = 1 THEN 'waiting_decision' ELSE 'armed_idle' END,
+             SET status = CASE
+                     WHEN status = 'paused' THEN 'paused'
+                     WHEN ?2 = 1 THEN 'waiting_decision'
+                     ELSE 'armed_idle'
+                 END,
                  state_seq = state_seq + 1,
                  updated_at = ?3
              WHERE id = ?1",
@@ -2361,14 +2619,265 @@ impl Store {
         Ok(records)
     }
 
+    /// Pre-evaluate a `Queued` managed task before resolving credentials so `Paused` assistants,
+    /// revoked/rebound projects, failed upstream dependencies, and busy project locks are handled
+    /// cleanly without false `AwaitingCredentials` transitions or tight DB write loops.
+    pub(crate) fn evaluate_queued_managed_task_readiness(
+        &self,
+        session_id: &str,
+    ) -> Result<QueuedTaskReadiness> {
+        type Row = (
+            String,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+            String,
+            String,
+            f64,
+        );
+        let row: Option<Row> = self
+            .db
+            .query_row(
+                "SELECT assistant_id, project_id, canonical_path_fingerprint,
+                        depends_on_session_id, status, stewardship_mode, created_at
+                 FROM assistant_managed_tasks
+                 WHERE session_id = ?1",
+                [session_id],
+                |r| {
+                    Ok((
+                        r.get(0)?,
+                        r.get(1)?,
+                        r.get(2)?,
+                        r.get(3)?,
+                        r.get(4)?,
+                        r.get(5)?,
+                        r.get(6)?,
+                    ))
+                },
+            )
+            .optional()?;
+        let Some((assistant_id, project_id, fp_opt, dep_opt, status, mode, created_at)) = row
+        else {
+            return Ok(QueuedTaskReadiness::NotRunnable);
+        };
+        if status != "queued" || mode != "assistant_managed" {
+            return Ok(QueuedTaskReadiness::NotRunnable);
+        }
+
+        let (asst_status, allow_general): (String, bool) = self.db.query_row(
+            "SELECT status, allow_general_workspace FROM assistants WHERE id = ?1",
+            [&assistant_id],
+            |r| Ok((r.get(0)?, r.get::<_, i32>(1)? != 0)),
+        )?;
+        if asst_status == "paused" {
+            return Ok(QueuedTaskReadiness::Blocked);
+        }
+
+        if let Some(dep_sid) = dep_opt.as_deref() {
+            let dep_status: Option<String> = self
+                .db
+                .query_row(
+                    "SELECT status FROM assistant_managed_tasks WHERE session_id = ?1",
+                    [dep_sid],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            match dep_status.as_deref() {
+                Some("accepted") => {}
+                Some("failed" | "stopped" | "escalated") | None => {
+                    self.abort_queued_task_and_dependents(
+                        session_id,
+                        ManagedTaskStatus::Stopped,
+                        "前置依赖任务未成功完成，已自动中止后续排队任务",
+                    )?;
+                    return Ok(QueuedTaskReadiness::Aborted);
+                }
+                _ => return Ok(QueuedTaskReadiness::Blocked),
+            }
+        }
+
+        // Re-verify live workspace authorization and original plan path fingerprint.
+        if let Err(reason) = self.verify_queued_task_authorization(
+            &assistant_id,
+            project_id.as_deref(),
+            fp_opt.as_deref(),
+            allow_general,
+        )? {
+            self.abort_queued_task_and_dependents(session_id, ManagedTaskStatus::Failed, &reason)?;
+            return Ok(QueuedTaskReadiness::Aborted);
+        }
+
+        let active_for_assistant: u32 = self.db.query_row(
+            "SELECT COUNT(*) FROM assistant_managed_tasks
+             WHERE assistant_id = ?1
+               AND stewardship_mode = 'assistant_managed'
+               AND status IN ('running', 'waiting_approval', 'reviewing')",
+            [&assistant_id],
+            |r| r.get(0),
+        )?;
+        if active_for_assistant >= 4 {
+            return Ok(QueuedTaskReadiness::Blocked);
+        }
+
+        if let Some(fp) = fp_opt.as_deref()
+            && !self.is_project_fingerprint_available_for_queued_task(
+                &self.db, fp, session_id, created_at,
+            )?
+        {
+            return Ok(QueuedTaskReadiness::Blocked);
+        }
+
+        Ok(QueuedTaskReadiness::Ready { assistant_id })
+    }
+
+    fn verify_queued_task_authorization(
+        &self,
+        assistant_id: &str,
+        project_id: Option<&str>,
+        expected_task_fp: Option<&str>,
+        allow_general: bool,
+    ) -> Result<std::result::Result<(), String>> {
+        if let Some(pid) = project_id {
+            let auth_row: Option<(String, String)> = self
+                .db
+                .query_row(
+                    "SELECT canonical_path_fingerprint, auth_state
+                     FROM assistant_projects
+                     WHERE assistant_id = ?1 AND project_id = ?2",
+                    params![assistant_id, pid],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()?;
+            let Some((stored_auth_fp, auth_state)) = auth_row else {
+                return Ok(Err("项目授权已被移除，未启动的排队任务已终止".into()));
+            };
+            let Ok(proj) = self.project(pid) else {
+                return Ok(Err("关联项目已删除，未启动的排队任务已终止".into()));
+            };
+            let Ok(live_fp) = canonical_path_fingerprint(Path::new(&proj.path)) else {
+                let _ = self.db.execute(
+                    "UPDATE assistant_projects SET auth_state = 'missing_on_disk'
+                     WHERE assistant_id = ?1 AND project_id = ?2",
+                    params![assistant_id, pid],
+                );
+                self.state_hub.bump_assistants();
+                return Ok(Err(
+                    "项目目录在磁盘上不存在或无法访问，已终止未启动的排队任务".into(),
+                ));
+            };
+            if live_fp != stored_auth_fp {
+                let _ = self.db.execute(
+                    "UPDATE assistant_projects SET auth_state = 'invalidated_path_changed'
+                     WHERE assistant_id = ?1 AND project_id = ?2",
+                    params![assistant_id, pid],
+                );
+                self.state_hub.bump_assistants();
+                return Ok(Err(
+                    "项目目录已变更，原目录计划任务拒绝在新路径执行；请重新确认授权并重新生成计划"
+                        .into(),
+                ));
+            }
+            if auth_state != "valid" {
+                return Ok(Err(format!(
+                    "项目授权当前处于失效状态（{auth_state}），已终止未启动的排队任务"
+                )));
+            }
+            if expected_task_fp != Some(live_fp.as_str()) {
+                return Ok(Err(
+                    "项目目录在计划批准后已发生变更，拒绝在新目录执行原计划任务".into(),
+                ));
+            }
+        } else if !allow_general {
+            return Ok(Err(
+                "通用工作区任务权限已关闭，未启动的排队任务已终止".into()
+            ));
+        }
+        Ok(Ok(()))
+    }
+
+    fn is_project_fingerprint_available_for_queued_task(
+        &self,
+        conn: &Connection,
+        fp: &str,
+        session_id: &str,
+        created_at: f64,
+    ) -> Result<bool> {
+        let mut proj_stmt = conn.prepare("SELECT id, path FROM projects WHERE kind = 'user'")?;
+        let matching_project_ids: Vec<String> = proj_stmt
+            .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
+            .filter_map(|res| {
+                let (pid, ppath) = res.ok()?;
+                (canonical_path_fingerprint(Path::new(&ppath))
+                    .ok()
+                    .as_deref()
+                    == Some(fp))
+                .then_some(pid)
+            })
+            .collect();
+        for pid in &matching_project_ids {
+            let busy_in_proj: bool = conn.query_row(
+                "SELECT EXISTS(
+                     SELECT 1 FROM sessions
+                     WHERE project_id = ?1
+                       AND id <> ?2
+                       AND json_extract(data, '$.status') IN ('running', 'waiting')
+                 )",
+                params![pid, session_id],
+                |r| r.get(0),
+            )?;
+            if busy_in_proj {
+                return Ok(false);
+            }
+        }
+        let active_managed_on_path: bool = conn.query_row(
+            "SELECT EXISTS(
+                 SELECT 1 FROM assistant_managed_tasks
+                 WHERE canonical_path_fingerprint = ?1
+                   AND session_id <> ?2
+                   AND stewardship_mode = 'assistant_managed'
+                   AND status IN ('running', 'waiting_approval', 'reviewing')
+             )",
+            params![fp, session_id],
+            |r| r.get(0),
+        )?;
+        if active_managed_on_path {
+            return Ok(false);
+        }
+
+        // Enforce FIFO ordering among eligible queued tasks on this canonical path.
+        let earlier_queued: bool = conn.query_row(
+            "SELECT EXISTS(
+                 SELECT 1 FROM assistant_managed_tasks t
+                 JOIN assistants a ON a.id = t.assistant_id
+                 WHERE t.canonical_path_fingerprint = ?1
+                   AND t.status = 'queued'
+                   AND t.stewardship_mode = 'assistant_managed'
+                   AND a.status NOT IN ('paused', 'awaiting_credentials', 'lease_error')
+                   AND (
+                       t.depends_on_session_id IS NULL
+                       OR EXISTS(
+                           SELECT 1 FROM assistant_managed_tasks dep
+                           WHERE dep.session_id = t.depends_on_session_id AND dep.status = 'accepted'
+                       )
+                   )
+                   AND (t.created_at < ?2 OR (t.created_at = ?2 AND t.session_id < ?3))
+             )",
+            params![fp, created_at, session_id],
+            |r| r.get(0),
+        )?;
+        Ok(!earlier_queued)
+    }
+
     /// Check whether a `Queued` managed task is eligible to start under host-wide FIFO project write
-    /// serialization and task dependency rules, and atomically transition it to `Running` if ready.
+    /// serialization, live project authorization, and task dependency rules, and atomically transition
+    /// it to `Running` if ready.
     pub fn try_claim_queued_managed_task_for_launch(
         &self,
         session_id: &str,
     ) -> Result<Option<(ManagedTaskRecord, String, u64)>> {
         type ClaimRow = (
             String,
+            Option<String>,
             Option<String>,
             Option<String>,
             String,
@@ -2380,7 +2889,7 @@ impl Store {
         let tx = self.db.unchecked_transaction()?;
         let row: Option<ClaimRow> = tx
             .query_row(
-                "SELECT assistant_id, canonical_path_fingerprint, depends_on_session_id,
+                "SELECT assistant_id, project_id, canonical_path_fingerprint, depends_on_session_id,
                         goal_prompt, status, stewardship_mode, stewardship_epoch, created_at
                  FROM assistant_managed_tasks
                  WHERE session_id = ?1",
@@ -2395,12 +2904,22 @@ impl Store {
                         r.get(5)?,
                         r.get(6)?,
                         r.get(7)?,
+                        r.get(8)?,
                     ))
                 },
             )
             .optional()?;
-        let Some((assistant_id, fp_opt, dep_opt, goal_prompt, status, mode, epoch, created_at)) =
-            row
+        let Some((
+            assistant_id,
+            project_id,
+            fp_opt,
+            dep_opt,
+            goal_prompt,
+            status,
+            mode,
+            epoch,
+            created_at,
+        )) = row
         else {
             return Ok(None);
         };
@@ -2408,17 +2927,17 @@ impl Store {
             return Ok(None);
         }
 
-        // Check Assistant pause state.
-        let asst_status: String = tx.query_row(
-            "SELECT status FROM assistants WHERE id = ?1",
+        // Check Assistant pause state and general workspace flag atomically inside `tx`.
+        let (asst_status, allow_general): (String, bool) = tx.query_row(
+            "SELECT status, allow_general_workspace FROM assistants WHERE id = ?1",
             [&assistant_id],
-            |r| r.get(0),
+            |r| Ok((r.get(0)?, r.get::<_, i32>(1)? != 0)),
         )?;
         if asst_status == "paused" {
             return Ok(None);
         }
 
-        // Check dependency completion.
+        // Re-verify dependency completion inside `tx`.
         if let Some(dep_sid) = dep_opt.as_deref() {
             let dep_status: Option<String> = tx
                 .query_row(
@@ -2428,14 +2947,89 @@ impl Store {
                 )
                 .optional()?;
             if dep_status.as_deref() != Some("accepted") {
+                drop(tx);
+                if matches!(
+                    dep_status.as_deref(),
+                    Some("failed" | "stopped" | "escalated") | None
+                ) {
+                    self.abort_queued_task_and_dependents(
+                        session_id,
+                        ManagedTaskStatus::Stopped,
+                        "前置依赖任务未成功完成，已自动中止后续排队任务",
+                    )?;
+                }
                 return Ok(None);
             }
         }
 
-        // Per-Assistant concurrency cap (`MAX_CONCURRENT_MANAGED_TASKS = 4`).
+        // Re-verify live project authorization & original path fingerprint inside `tx` (no TOCTOU).
+        if let Some(pid) = project_id.as_deref() {
+            let auth_row: Option<(String, String, Option<String>)> = tx
+                .query_row(
+                    "SELECT ap.canonical_path_fingerprint, ap.auth_state, p.path
+                     FROM assistant_projects ap
+                     LEFT JOIN projects p ON p.id = ap.project_id
+                     WHERE ap.assistant_id = ?1 AND ap.project_id = ?2",
+                    params![assistant_id, pid],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .optional()?;
+            let auth_failure: Option<String> = match auth_row {
+                None => Some("项目授权已被移除，未启动的排队任务已终止".into()),
+                Some((_, _, None)) => Some("关联项目已删除，未启动的排队任务已终止".into()),
+                Some((stored_fp, auth_state, Some(live_path))) => {
+                    match canonical_path_fingerprint(Path::new(&live_path)) {
+                        Err(_) => {
+                            let _ = tx.execute(
+                                "UPDATE assistant_projects SET auth_state = 'missing_on_disk'
+                                 WHERE assistant_id = ?1 AND project_id = ?2",
+                                params![assistant_id, pid],
+                            );
+                            Some("项目目录在磁盘上不存在或无法访问，已终止未启动的排队任务".into())
+                        }
+                        Ok(live_fp) if live_fp != stored_fp => {
+                            let _ = tx.execute(
+                                "UPDATE assistant_projects SET auth_state = 'invalidated_path_changed'
+                                 WHERE assistant_id = ?1 AND project_id = ?2",
+                                params![assistant_id, pid],
+                            );
+                            Some("项目目录已变更，原目录计划任务拒绝在新路径执行；请重新确认授权并重新生成计划".into())
+                        }
+                        Ok(_) if auth_state != "valid" => Some(format!(
+                            "项目授权当前处于失效状态（{auth_state}），已终止未启动的排队任务"
+                        )),
+                        Ok(live_fp) if fp_opt.as_deref() != Some(live_fp.as_str()) => Some(
+                            "项目目录在计划批准后已发生变更，拒绝在新目录执行原计划任务".into(),
+                        ),
+                        Ok(_) => None,
+                    }
+                }
+            };
+            if let Some(reason) = auth_failure {
+                tx.commit()?;
+                self.abort_queued_task_and_dependents(
+                    session_id,
+                    ManagedTaskStatus::Failed,
+                    &reason,
+                )?;
+                return Ok(None);
+            }
+        } else if !allow_general {
+            drop(tx);
+            self.abort_queued_task_and_dependents(
+                session_id,
+                ManagedTaskStatus::Failed,
+                "通用工作区任务权限已关闭，未启动的排队任务已终止",
+            )?;
+            return Ok(None);
+        }
+
+        // Per-Assistant concurrency cap (`MAX_CONCURRENT_MANAGED_TASKS = 4`), excluding human-taken-over sessions.
         let active_for_assistant: u32 = tx.query_row(
             "SELECT COUNT(*) FROM assistant_managed_tasks
-             WHERE assistant_id = ?1 AND status IN ('running', 'waiting_approval', 'reviewing')",
+             WHERE assistant_id = ?1
+               AND stewardship_mode = 'assistant_managed'
+               AND status IN ('running', 'waiting_approval', 'reviewing')",
             [&assistant_id],
             |r| r.get(0),
         )?;
@@ -2445,73 +3039,11 @@ impl Store {
 
         // Host-wide same-project write coordination across ALL sessions (human, scheduled, or Assistant)
         // and strict FIFO ordering across all Assistants targeting the same canonical project path.
-        if let Some(fp) = fp_opt.as_deref() {
-            // Check if ANY session in a project with this canonical path is currently running/waiting.
-            let mut proj_stmt = tx.prepare("SELECT id, path FROM projects WHERE kind = 'user'")?;
-            let matching_project_ids: Vec<String> = proj_stmt
-                .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
-                .filter_map(|res| {
-                    let (pid, ppath) = res.ok()?;
-                    (canonical_path_fingerprint(Path::new(&ppath))
-                        .ok()
-                        .as_deref()
-                        == Some(fp))
-                    .then_some(pid)
-                })
-                .collect();
-            for pid in &matching_project_ids {
-                let busy_in_proj: bool = tx.query_row(
-                    "SELECT EXISTS(
-                         SELECT 1 FROM sessions
-                         WHERE project_id = ?1
-                           AND id <> ?2
-                           AND json_extract(data, '$.status') IN ('running', 'waiting')
-                     )",
-                    params![pid, session_id],
-                    |r| r.get(0),
-                )?;
-                if busy_in_proj {
-                    return Ok(None);
-                }
-            }
-            let active_managed_on_path: bool = tx.query_row(
-                "SELECT EXISTS(
-                     SELECT 1 FROM assistant_managed_tasks
-                     WHERE canonical_path_fingerprint = ?1
-                       AND session_id <> ?2
-                       AND status IN ('running', 'waiting_approval', 'reviewing')
-                 )",
-                params![fp, session_id],
-                |r| r.get(0),
-            )?;
-            if active_managed_on_path {
-                return Ok(None);
-            }
-
-            // Enforce FIFO ordering among eligible queued tasks on this canonical path.
-            let earlier_queued: bool = tx.query_row(
-                "SELECT EXISTS(
-                     SELECT 1 FROM assistant_managed_tasks t
-                     JOIN assistants a ON a.id = t.assistant_id
-                     WHERE t.canonical_path_fingerprint = ?1
-                       AND t.status = 'queued'
-                       AND t.stewardship_mode = 'assistant_managed'
-                       AND a.status <> 'paused'
-                       AND (
-                           t.depends_on_session_id IS NULL
-                           OR EXISTS(
-                               SELECT 1 FROM assistant_managed_tasks dep
-                               WHERE dep.session_id = t.depends_on_session_id AND dep.status = 'accepted'
-                           )
-                       )
-                       AND (t.created_at < ?2 OR (t.created_at = ?2 AND t.session_id < ?3))
-                 )",
-                params![fp, created_at, session_id],
-                |r| r.get(0),
-            )?;
-            if earlier_queued {
-                return Ok(None);
-            }
+        if let Some(fp) = fp_opt.as_deref()
+            && !self
+                .is_project_fingerprint_available_for_queued_task(&tx, fp, session_id, created_at)?
+        {
+            return Ok(None);
         }
 
         let ts = now();
@@ -2561,6 +3093,22 @@ impl Store {
              WHERE session_id = ?1",
             params![session_id, status_str, verdict, ts],
         )?;
+        if matches!(
+            status,
+            ManagedTaskStatus::Failed | ManagedTaskStatus::Stopped | ManagedTaskStatus::Escalated
+        ) {
+            if let Ok(rec) = self.get_managed_task(session_id) {
+                let aid = rec.assistant_id.clone();
+                let _ = self.append_assistant_event(
+                    &aid,
+                    None,
+                    &AssistantEventKind::ManagedTaskCard {
+                        task: Box::new(rec),
+                    },
+                );
+            }
+            let _ = self.abort_queued_tasks_with_failed_dependencies()?;
+        }
         self.state_hub.bump_assistants();
         Ok(())
     }
@@ -2611,8 +3159,233 @@ impl Store {
             params![assistant_id, ts],
         )?;
         tx.commit()?;
+        if matches!(
+            status,
+            ManagedTaskStatus::Failed | ManagedTaskStatus::Stopped | ManagedTaskStatus::Escalated
+        ) {
+            let _ = self.abort_queued_tasks_with_failed_dependencies()?;
+        }
         self.state_hub.bump_assistants();
         Ok(Some(self.get_managed_task(session_id)?))
+    }
+
+    pub fn settle_human_takeover_task(
+        &self,
+        session_id: &str,
+        status: ManagedTaskStatus,
+        verdict: Option<&str>,
+    ) -> Result<Option<ManagedTaskRecord>> {
+        let tx = self.db.unchecked_transaction()?;
+        let row: Option<(String, String, String)> = tx
+            .query_row(
+                "SELECT assistant_id, stewardship_mode, status
+                 FROM assistant_managed_tasks WHERE session_id = ?1",
+                [session_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()?;
+        let Some((assistant_id, mode, cur_status)) = row else {
+            return Ok(None);
+        };
+        if mode != "human_takeover"
+            || !matches!(
+                cur_status.as_str(),
+                "running" | "waiting_approval" | "reviewing"
+            )
+        {
+            return Ok(None);
+        }
+        let status_str = enum_to_snake(&status)?;
+        let ts = now();
+        tx.execute(
+            "UPDATE assistant_managed_tasks
+             SET status = ?2,
+                 attribution_state = 'shared_or_incomplete',
+                 last_verdict = COALESCE(?3, last_verdict),
+                 updated_at = ?4
+             WHERE session_id = ?1",
+            params![session_id, status_str, verdict, ts],
+        )?;
+        tx.execute(
+            "UPDATE assistants SET state_seq = state_seq + 1, updated_at = ?2 WHERE id = ?1",
+            params![assistant_id, ts],
+        )?;
+        tx.commit()?;
+        if matches!(
+            status,
+            ManagedTaskStatus::Failed | ManagedTaskStatus::Stopped | ManagedTaskStatus::Escalated
+        ) {
+            let _ = self.abort_queued_tasks_with_failed_dependencies()?;
+        }
+        self.state_hub.bump_assistants();
+        Ok(Some(self.get_managed_task(session_id)?))
+    }
+
+    /// Reconciles an active `assistant_managed_tasks` row whose Worker `Session` is still `Ready`
+    /// while no launch call is currently in-flight on `AssistantHub`.
+    pub fn reconcile_ready_session_managed_task(
+        &self,
+        session_id: &str,
+    ) -> Result<Option<ManagedTaskRecord>> {
+        let row: Option<(String, String, String, i64)> = self
+            .db
+            .query_row(
+                "SELECT assistant_id, status, stewardship_mode, stewardship_epoch
+                 FROM assistant_managed_tasks WHERE session_id = ?1",
+                [session_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .optional()?;
+        let Some((assistant_id, status, mode, epoch_raw)) = row else {
+            return Ok(None);
+        };
+        if !matches!(
+            status.as_str(),
+            "running" | "waiting_approval" | "reviewing"
+        ) {
+            return Ok(None);
+        }
+        let ts = now();
+        if mode == "human_takeover" {
+            return self.settle_human_takeover_task(
+                session_id,
+                ManagedTaskStatus::Stopped,
+                Some("人工已接管未启动的任务会话"),
+            );
+        }
+        let epoch = u64::try_from(epoch_raw.max(1)).unwrap_or(1);
+        let launch_req_id = format!("asst-launch:{session_id}:{epoch}");
+        let has_launch_req: bool = self.db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM requests WHERE id = ?1)",
+            [&launch_req_id],
+            |r| r.get(0),
+        )?;
+        let has_any_events: bool = self.db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM events WHERE session_id = ?1)",
+            [session_id],
+            |r| r.get(0),
+        )?;
+        if !has_launch_req && !has_any_events {
+            self.db.execute(
+                "UPDATE assistant_managed_tasks
+                 SET status = 'queued', updated_at = ?2
+                 WHERE session_id = ?1 AND status IN ('running', 'waiting_approval', 'reviewing')",
+                params![session_id, ts],
+            )?;
+            self.db.execute(
+                "UPDATE assistants SET state_seq = state_seq + 1, updated_at = ?2 WHERE id = ?1",
+                params![assistant_id, ts],
+            )?;
+            self.state_hub.bump_assistants();
+            return Ok(None);
+        }
+        self.settle_managed_task_from_worker(
+            session_id,
+            epoch,
+            ManagedTaskStatus::Failed,
+            ChangeAttributionState::SharedOrIncomplete,
+            Some("Server 在任务启动期间中断，执行状态未知，已停止自动重放以防重复执行"),
+        )
+    }
+
+    pub(crate) fn abort_queued_task_and_dependents(
+        &self,
+        session_id: &str,
+        status: ManagedTaskStatus,
+        reason: &str,
+    ) -> Result<()> {
+        let status_str = enum_to_snake(&status)?;
+        let ts = now();
+        let row: Option<String> = self
+            .db
+            .query_row(
+                "SELECT assistant_id FROM assistant_managed_tasks
+                 WHERE session_id = ?1 AND status = 'queued'",
+                [session_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let Some(assistant_id) = row else {
+            return Ok(());
+        };
+        self.db.execute(
+            "UPDATE assistant_managed_tasks
+             SET status = ?2,
+                 last_verdict = ?3,
+                 updated_at = ?4
+             WHERE session_id = ?1 AND status = 'queued'",
+            params![session_id, status_str, reason, ts],
+        )?;
+        self.db.execute(
+            "UPDATE assistants SET state_seq = state_seq + 1, updated_at = ?2 WHERE id = ?1",
+            params![assistant_id, ts],
+        )?;
+        if let Ok(rec) = self.get_managed_task(session_id) {
+            let _ = self.append_assistant_event(
+                &assistant_id,
+                None,
+                &AssistantEventKind::ManagedTaskCard {
+                    task: Box::new(rec),
+                },
+            );
+        }
+        let _ = self.abort_queued_tasks_with_failed_dependencies()?;
+        self.state_hub.bump_assistants();
+        Ok(())
+    }
+
+    /// Transitively aborts any `queued` managed tasks whose `depends_on_session_id` has terminated
+    /// without `accepted` (`failed`, `stopped`, `escalated`, or deleted).
+    pub(crate) fn abort_queued_tasks_with_failed_dependencies(
+        &self,
+    ) -> Result<Vec<ManagedTaskRecord>> {
+        let mut aborted = Vec::new();
+        loop {
+            let blocked: Vec<(String, String)> = {
+                let mut stmt = self.db.prepare(
+                    "SELECT t.session_id, t.assistant_id
+                     FROM assistant_managed_tasks t
+                     LEFT JOIN assistant_managed_tasks dep ON dep.session_id = t.depends_on_session_id
+                     WHERE t.status = 'queued'
+                       AND t.depends_on_session_id IS NOT NULL
+                       AND (dep.session_id IS NULL OR dep.status IN ('failed', 'stopped', 'escalated'))",
+                )?;
+                stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+                    .collect::<rusqlite::Result<Vec<_>>>()?
+            };
+            if blocked.is_empty() {
+                break;
+            }
+            let ts = now();
+            for (sid, aid) in blocked {
+                self.db.execute(
+                    "UPDATE assistant_managed_tasks
+                     SET status = 'stopped',
+                         last_verdict = '前置依赖任务未成功完成，已自动中止后续排队任务',
+                         updated_at = ?2
+                     WHERE session_id = ?1 AND status = 'queued'",
+                    params![sid, ts],
+                )?;
+                self.db.execute(
+                    "UPDATE assistants SET state_seq = state_seq + 1, updated_at = ?2 WHERE id = ?1",
+                    params![aid, ts],
+                )?;
+                if let Ok(rec) = self.get_managed_task(&sid) {
+                    let _ = self.append_assistant_event(
+                        &aid,
+                        None,
+                        &AssistantEventKind::ManagedTaskCard {
+                            task: Box::new(rec.clone()),
+                        },
+                    );
+                    aborted.push(rec);
+                }
+            }
+        }
+        if !aborted.is_empty() {
+            self.state_hub.bump_assistants();
+        }
+        Ok(aborted)
     }
 
     pub fn adopt_managed_session(
@@ -2731,17 +3504,19 @@ impl Store {
         session_id: &str,
         mode: StewardshipMode,
     ) -> Result<continue_protocol::Session> {
-        let row: Option<String> = self
+        let row: Option<(String, Option<String>, Option<String>, String)> = self
             .db
             .query_row(
-                "SELECT assistant_id FROM assistant_managed_tasks WHERE session_id = ?1",
+                "SELECT assistant_id, project_id, canonical_path_fingerprint, status
+                 FROM assistant_managed_tasks WHERE session_id = ?1",
                 [session_id],
-                |r| r.get(0),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
             )
             .optional()?;
-        let Some(assistant_id) = row else {
+        let Some((assistant_id, task_project_id, task_fp, cur_task_status)) = row else {
             bail!("当前会话未关联任何助理");
         };
+        let cur_session = self.session(session_id)?;
         if mode == StewardshipMode::AssistantManaged {
             let has_human_queued: bool = self.db.query_row(
                 "SELECT EXISTS(
@@ -2756,7 +3531,40 @@ impl Store {
             if has_human_queued {
                 bail!("队列中仍有待执行的人工消息，请等待执行完成或清空后再交回助理托管");
             }
+            if let Some(pid) = task_project_id.as_deref() {
+                let (_, live_fp) = self.verify_assistant_project_access(&assistant_id, pid)?;
+                if task_fp.as_deref() != Some(live_fp.as_str()) {
+                    bail!("项目目录已变更，无法将原目录会话恢复为助理托管");
+                }
+            } else {
+                let allow_general: bool = self.db.query_row(
+                    "SELECT allow_general_workspace FROM assistants WHERE id = ?1",
+                    [&assistant_id],
+                    |r| Ok(r.get::<_, i32>(0)? != 0),
+                )?;
+                if !allow_general {
+                    bail!("该助理已关闭通用工作区任务权限，无法恢复托管");
+                }
+            }
         }
+        let next_task_status =
+            if mode == StewardshipMode::HumanTakeover && cur_task_status == "queued" {
+                match cur_session.status {
+                    Status::Running => "running",
+                    Status::Waiting => "waiting_approval",
+                    _ => "stopped",
+                }
+            } else if mode == StewardshipMode::AssistantManaged {
+                match cur_session.status {
+                    Status::Running => "running",
+                    Status::Waiting => "waiting_approval",
+                    Status::Failed | Status::Unknown => "failed",
+                    Status::Stopped => "stopped",
+                    Status::Ready | Status::Completed => "accepted",
+                }
+            } else {
+                cur_task_status.as_str()
+            };
         let mode_str = enum_to_snake(&mode)?;
         let ts = now();
         let tx = self.db.unchecked_transaction()?;
@@ -2764,17 +3572,21 @@ impl Store {
             "UPDATE assistant_managed_tasks
              SET stewardship_mode = ?2,
                  stewardship_epoch = stewardship_epoch + 1,
+                 status = ?3,
                  concurrent_overlap = CASE WHEN ?2 = 'human_takeover' THEN 1 ELSE concurrent_overlap END,
                  attribution_state = CASE WHEN ?2 = 'human_takeover' THEN 'shared_or_incomplete' ELSE attribution_state END,
-                 updated_at = ?3
+                 updated_at = ?4
              WHERE session_id = ?1",
-            params![session_id, mode_str, ts],
+            params![session_id, mode_str, next_task_status, ts],
         )?;
         tx.execute(
             "UPDATE assistants SET state_seq = state_seq + 1, updated_at = ?2 WHERE id = ?1",
             params![assistant_id, ts],
         )?;
         tx.commit()?;
+        if next_task_status == "stopped" {
+            let _ = self.abort_queued_tasks_with_failed_dependencies()?;
+        }
         self.publish_state_seq();
         self.state_hub.bump_assistants();
         let mut session = self.session(session_id)?;
@@ -2970,6 +3782,271 @@ impl Store {
             },
         )
     }
+
+    /// Re-verifies current workspace authorization AND original path fingerprint before any Assistant
+    /// Brain `task_inspect` call, including on sessions previously managed by this Assistant.
+    pub fn verify_assistant_session_inspect_access(
+        &self,
+        assistant_id: &str,
+        session: &continue_protocol::Session,
+    ) -> Result<Option<ManagedTaskRecord>> {
+        let managed_meta: Option<(String, Option<String>)> = self
+            .db
+            .query_row(
+                "SELECT assistant_id, canonical_path_fingerprint
+                 FROM assistant_managed_tasks WHERE session_id = ?1",
+                [&session.id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        let kind = self.project_kind(&session.project_id)?;
+        match kind {
+            WorkspaceKind::Project => {
+                let (_, live_fp) =
+                    self.verify_assistant_project_access(assistant_id, &session.project_id)?;
+                if let Some((_, Some(task_fp))) = &managed_meta
+                    && task_fp != &live_fp
+                {
+                    bail!("该历史任务会话绑定于变更前的旧项目目录，拒绝跨目录读取");
+                }
+            }
+            WorkspaceKind::General => {
+                let allow_general: bool = self.db.query_row(
+                    "SELECT allow_general_workspace FROM assistants WHERE id = ?1",
+                    [assistant_id],
+                    |r| Ok(r.get::<_, i32>(0)? != 0),
+                )?;
+                if !allow_general {
+                    bail!("该助理未开启通用工作区任务权限，无权读取通用工作区会话");
+                }
+                if !managed_meta
+                    .as_ref()
+                    .is_some_and(|(owner_id, _)| owner_id == assistant_id)
+                {
+                    bail!("助理仅允许读取由自身托管的通用工作区任务会话");
+                }
+            }
+            WorkspaceKind::Schedule | WorkspaceKind::Assistant => {
+                bail!("助理无权读取定时工作区或内部工作区会话");
+            }
+        }
+        Ok(self.get_managed_task(&session.id).ok())
+    }
+
+    /// Reads the latest turn of a `Session` in reverse (`ORDER BY seq DESC`), coalescing streaming
+    /// `EventKind::Text` fragments and matching `ApprovalResolved`, so long sessions (>200 events)
+    /// always report their final turn's outcome rather than early turn-1 progress.
+    pub fn latest_session_turn_digest(
+        &self,
+        session_id: &str,
+        session_status: Status,
+    ) -> Result<LatestSessionTurnDigest> {
+        const MAX_SCAN_ROWS: i64 = 512;
+        const MAX_ROW_BYTES: i64 = 256 * 1024;
+
+        let latest_user_seq: i64 = self
+            .db
+            .query_row(
+                "SELECT COALESCE(MAX(seq), 0)
+                 FROM events
+                 WHERE session_id = ?1 AND json_extract(data, '$.kind') = 'user'",
+                [session_id],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+
+        let mut stmt = self.db.prepare_cached(
+            "SELECT CASE WHEN octet_length(data) > ?3 THEN NULL ELSE data END
+             FROM events
+             WHERE session_id = ?1 AND seq >= ?2
+             ORDER BY seq DESC
+             LIMIT ?4",
+        )?;
+        let raw_rows = stmt
+            .query_map(
+                params![session_id, latest_user_seq, MAX_ROW_BYTES, MAX_SCAN_ROWS],
+                |r| r.get::<_, Option<String>>(0),
+            )?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+
+        let mut resolved_approvals: HashSet<String> = HashSet::new();
+        let mut pending_approval: Option<serde_json::Value> = None;
+        let mut latest_terminal_error: Option<String> = None;
+        let mut text_blocks_newest_first: Vec<String> = Vec::new();
+        let mut current_text_fragments_rev: Vec<String> = Vec::new();
+
+        let flush_fragments = |frags: &mut Vec<String>, blocks: &mut Vec<String>| {
+            if frags.is_empty() {
+                return;
+            }
+            let merged: String = frags.drain(..).rev().collect();
+            let trimmed = merged.trim();
+            if !trimmed.is_empty() && blocks.len() < 3 {
+                blocks.push(continue_log::clip_utf8(trimmed, 1500));
+            }
+        };
+
+        for raw_opt in raw_rows {
+            let Some(raw) = raw_opt else {
+                flush_fragments(
+                    &mut current_text_fragments_rev,
+                    &mut text_blocks_newest_first,
+                );
+                continue;
+            };
+            let Ok(ev_kind) = serde_json::from_str::<EventKind>(&raw) else {
+                continue;
+            };
+            match ev_kind {
+                EventKind::Text { text } => {
+                    current_text_fragments_rev.push(text);
+                }
+                other => {
+                    flush_fragments(
+                        &mut current_text_fragments_rev,
+                        &mut text_blocks_newest_first,
+                    );
+                    match other {
+                        EventKind::ApprovalResolved { request_id, .. } => {
+                            resolved_approvals.insert(request_id);
+                        }
+                        EventKind::Approval {
+                            request_id,
+                            tool,
+                            reason,
+                            ..
+                        } if session_status == Status::Waiting
+                            && pending_approval.is_none()
+                            && !resolved_approvals.contains(&request_id) =>
+                        {
+                            pending_approval = Some(serde_json::json!({
+                                "request_id": request_id,
+                                "tool": tool,
+                                "reason": reason,
+                            }));
+                        }
+                        EventKind::State {
+                            status: Status::Failed | Status::Stopped,
+                            message: Some(msg),
+                        } if latest_terminal_error.is_none() && !msg.trim().is_empty() => {
+                            latest_terminal_error = Some(continue_log::clip_utf8(msg.trim(), 360));
+                        }
+                        EventKind::User { .. } => {
+                            break;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        flush_fragments(
+            &mut current_text_fragments_rev,
+            &mut text_blocks_newest_first,
+        );
+
+        let summary_verdict = if matches!(session_status, Status::Failed | Status::Unknown)
+            && let Some(err) = &latest_terminal_error
+        {
+            Some(err.clone())
+        } else {
+            text_blocks_newest_first
+                .first()
+                .map(|latest| continue_log::clip_utf8(latest, 360))
+                .or(latest_terminal_error)
+        };
+
+        text_blocks_newest_first.reverse();
+        Ok(LatestSessionTurnDigest {
+            summary_verdict,
+            recent_assistant_messages: text_blocks_newest_first,
+            pending_approval,
+        })
+    }
+}
+
+fn validate_task_plan_dag(items: &[ProposedTaskItem]) -> Result<()> {
+    let mut index_by_id: HashMap<&str, usize> = HashMap::with_capacity(items.len());
+    for (idx, item) in items.iter().enumerate() {
+        let id = item.item_id.as_str();
+        if id.is_empty() {
+            bail!("计划子任务 item_id 不能为空");
+        }
+        if index_by_id.insert(id, idx).is_some() {
+            bail!("计划子任务 item_id「{id}」重复");
+        }
+    }
+    for item in items {
+        if let Some(dep) = item.depends_on_item_id.as_deref() {
+            if dep == item.item_id {
+                bail!("计划子任务「{}」不能依赖自身", item.item_id);
+            }
+            if !index_by_id.contains_key(dep) {
+                bail!(
+                    "计划子任务「{}」引用的前置依赖「{dep}」不存在于当前计划中",
+                    item.item_id
+                );
+            }
+        }
+    }
+
+    // 3-color DFS cycle check across `depends_on_item_id` edges (`0=unvisited, 1=visiting, 2=done`).
+    let mut color = vec![0u8; items.len()];
+    fn dfs(
+        idx: usize,
+        items: &[ProposedTaskItem],
+        index_by_id: &HashMap<&str, usize>,
+        color: &mut [u8],
+    ) -> Result<()> {
+        color[idx] = 1;
+        if let Some(dep) = items[idx].depends_on_item_id.as_deref()
+            && let Some(&dep_idx) = index_by_id.get(dep)
+        {
+            match color[dep_idx] {
+                1 => bail!("任务计划存在循环依赖（涉及「{}」）", items[idx].item_id),
+                0 => dfs(dep_idx, items, index_by_id, color)?,
+                _ => {}
+            }
+        }
+        color[idx] = 2;
+        Ok(())
+    }
+    for idx in 0..items.len() {
+        if color[idx] == 0 {
+            dfs(idx, items, &index_by_id, &mut color)?;
+        }
+    }
+    Ok(())
+}
+
+fn bounded_assistant_event_kind(mut event: AssistantEventKind) -> AssistantEventKind {
+    if serde_json::to_vec(&event)
+        .map(|b| b.len() <= MAX_SINGLE_ASSISTANT_EVENT_BYTES)
+        .unwrap_or(false)
+    {
+        return event;
+    }
+    match &mut event {
+        AssistantEventKind::UserMessage { text, .. }
+        | AssistantEventKind::AssistantText { text, .. } => {
+            *text = format!(
+                "{}\n…（消息体积超过单事件上限，已截断）",
+                continue_log::clip_utf8(text, 128 * 1024)
+            );
+        }
+        AssistantEventKind::ControlTool { summary, .. } => {
+            *summary = continue_log::clip_utf8(summary, 16 * 1024);
+        }
+        AssistantEventKind::SegmentRotated { summary, .. } => {
+            *summary = continue_log::clip_utf8(summary, 16 * 1024);
+        }
+        AssistantEventKind::TurnState {
+            message: Some(msg), ..
+        } => {
+            *msg = continue_log::clip_utf8(msg, 4096);
+        }
+        _ => {}
+    }
+    event
 }
 
 fn validate_memory_rel_path(rel_path: &str) -> Result<(String, bool)> {

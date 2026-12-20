@@ -1070,6 +1070,7 @@ export type AssistantSummary = {
   patrol_model?: string;
   default_worker_agent: string;
   worker_credential_mode: AssistantWorkerCredentialMode;
+  allow_general_workspace: boolean;
   authorized_project_ids: Array<string>;
   invalidated_project_ids: Array<string>;
   running_task_count: number;

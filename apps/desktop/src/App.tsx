@@ -151,15 +151,32 @@ export default function App() {
   });
   const [selectedAssistant, setSelectedAssistant] =
     useState<SelectedAssistantState | null>(null);
-  const [assistantDetail, setAssistantDetail] =
-    useState<AssistantDetailPayload | null>(null);
+  const [scopedAssistantDetail, setScopedAssistantDetail] = useState<{
+    hostId: string;
+    assistantId: string;
+    detail: AssistantDetailPayload;
+  } | null>(null);
   const [assistantWorkspaceVisible, setAssistantWorkspaceVisible] =
     useState(true);
   const [assistantWorkspaceTab, setAssistantWorkspaceTab] =
     useState<AssistantWorkspaceTabId>("tasks");
-  const [assistantTaskSessionId, setAssistantTaskSessionId] = useState<
-    string | null
-  >(null);
+  const [scopedAssistantTaskSession, setScopedAssistantTaskSession] = useState<{
+    hostId: string;
+    assistantId: string;
+    sessionId: string;
+  } | null>(null);
+  const assistantDetail =
+    selectedAssistant?.mode === "view" &&
+    scopedAssistantDetail?.hostId === selectedAssistant.hostId &&
+    scopedAssistantDetail?.assistantId === selectedAssistant.assistantId
+      ? scopedAssistantDetail.detail
+      : null;
+  const assistantTaskSessionId =
+    selectedAssistant?.mode === "view" &&
+    scopedAssistantTaskSession?.hostId === selectedAssistant.hostId &&
+    scopedAssistantTaskSession?.assistantId === selectedAssistant.assistantId
+      ? scopedAssistantTaskSession.sessionId
+      : null;
   const prevViewRevisionRef = useRef(workbench.viewRevision);
   useEffect(() => {
     if (prevViewRevisionRef.current !== workbench.viewRevision) {
@@ -1657,6 +1674,11 @@ export default function App() {
             {assistantStageActive && selectedAssistant && (
               <>
                 <AssistantStage
+                  key={
+                    selectedAssistant.mode === "view"
+                      ? `view:${selectedAssistant.hostId}:${selectedAssistant.assistantId}`
+                      : `create:${selectedAssistant.hostId}`
+                  }
                   selection={selectedAssistant}
                   hosts={workbench.hosts}
                   projects={workbench.projects}
@@ -1673,8 +1695,12 @@ export default function App() {
                   }
                   onInspectWorkspaceTab={(tab, taskSessionId) => {
                     setAssistantWorkspaceTab(tab);
-                    if (taskSessionId) {
-                      setAssistantTaskSessionId(taskSessionId);
+                    if (taskSessionId && selectedAssistant.mode === "view") {
+                      setScopedAssistantTaskSession({
+                        hostId: selectedAssistant.hostId,
+                        assistantId: selectedAssistant.assistantId,
+                        sessionId: taskSessionId,
+                      });
                     }
                     setAssistantWorkspaceVisible(true);
                   }}
@@ -1697,7 +1723,19 @@ export default function App() {
                     workbench.setSettingsTab("providers");
                     workbench.setModal("settings");
                   }}
-                  onDetailLoaded={setAssistantDetail}
+                  onDetailLoaded={(loaded) => {
+                    if (!loaded || selectedAssistant.mode !== "view") {
+                      setScopedAssistantDetail(null);
+                      return;
+                    }
+                    if (loaded.summary.id === selectedAssistant.assistantId) {
+                      setScopedAssistantDetail({
+                        hostId: selectedAssistant.hostId,
+                        assistantId: selectedAssistant.assistantId,
+                        detail: loaded,
+                      });
+                    }
+                  }}
                   sidebarControls={
                     !sidebarOpen ? (
                       <>
@@ -1719,6 +1757,7 @@ export default function App() {
                       onPointerDown={(e) => resize(e, "right")}
                     />
                     <AssistantWorkspace
+                      key={`${selectedAssistant.hostId}:${selectedAssistant.assistantId}`}
                       hostId={selectedAssistant.hostId}
                       detail={assistantDetail}
                       projects={workbench.projects}
@@ -1726,7 +1765,13 @@ export default function App() {
                       activeTab={assistantWorkspaceTab}
                       onTabChange={setAssistantWorkspaceTab}
                       selectedTaskSessionId={assistantTaskSessionId}
-                      onSelectTaskSessionId={setAssistantTaskSessionId}
+                      onSelectTaskSessionId={(sid) =>
+                        setScopedAssistantTaskSession({
+                          hostId: selectedAssistant.hostId,
+                          assistantId: selectedAssistant.assistantId,
+                          sessionId: sid,
+                        })
+                      }
                       onOpenWorkerSession={(targetHostId, targetSessionId) => {
                         setSelectedAssistant(null);
                         void workbench

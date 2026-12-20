@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   ArrowUpRight,
   FileCode2,
@@ -88,6 +88,28 @@ export function AssistantWorkspace({
   const [newNoteName, setNewNoteName] = useState("");
 
   const assistantId = detail?.summary.id ?? null;
+  const scopeKey = `${hostId}:${assistantId ?? ""}`;
+  const tasksGenRef = useRef(0);
+  const memoryGenRef = useRef(0);
+  const prevScopeKeyRef = useRef(scopeKey);
+  if (prevScopeKeyRef.current !== scopeKey) {
+    prevScopeKeyRef.current = scopeKey;
+    tasksGenRef.current += 1;
+    memoryGenRef.current += 1;
+  }
+
+  useEffect(() => {
+    setPagedTasks([]);
+    setNextCursor(null);
+    setTasksLoading(false);
+    setMemoryContent("");
+    setMemorySha256(null);
+    setMemoryReadOnly(false);
+    setMemoryError("");
+    setMemoryNotice("");
+    setCreatingNote(false);
+    setNewNoteName("");
+  }, [scopeKey]);
 
   const loadTasksPage = useCallback(
     async (
@@ -96,6 +118,7 @@ export function AssistantWorkspace({
       reset: boolean,
     ) => {
       if (!assistantId) return;
+      const gen = ++tasksGenRef.current;
       setTasksLoading(true);
       try {
         const resp = await request(hostId, {
@@ -105,6 +128,7 @@ export function AssistantWorkspace({
           limit: 30,
           ...(before ? { before } : {}),
         });
+        if (gen !== tasksGenRef.current) return;
         if (resp.kind === "assistant_tasks") {
           setPagedTasks((prev) =>
             reset ? resp.tasks : [...prev, ...resp.tasks],
@@ -114,7 +138,9 @@ export function AssistantWorkspace({
       } catch {
         /* Keep existing active_tasks projection if historical page load fails. */
       } finally {
-        setTasksLoading(false);
+        if (gen === tasksGenRef.current) {
+          setTasksLoading(false);
+        }
       }
     },
     [hostId, assistantId],
@@ -175,6 +201,7 @@ export function AssistantWorkspace({
   const loadMemoryFile = useCallback(
     async (relPath: string) => {
       if (!assistantId) return;
+      const gen = ++memoryGenRef.current;
       setMemoryBusy(true);
       setMemoryError("");
       setMemoryNotice("");
@@ -184,15 +211,20 @@ export function AssistantWorkspace({
           assistant_id: assistantId,
           rel_path: relPath,
         });
+        if (gen !== memoryGenRef.current) return;
         if (resp.kind === "assistant_memory_file") {
           setMemoryContent(resp.content);
           setMemorySha256(resp.sha256);
           setMemoryReadOnly(resp.read_only);
         }
       } catch (err) {
-        setMemoryError(message(err));
+        if (gen === memoryGenRef.current) {
+          setMemoryError(message(err));
+        }
       } finally {
-        setMemoryBusy(false);
+        if (gen === memoryGenRef.current) {
+          setMemoryBusy(false);
+        }
       }
     },
     [hostId, assistantId],
@@ -205,6 +237,7 @@ export function AssistantWorkspace({
 
   const handleSaveMemory = async () => {
     if (!assistantId || memoryBusy) return;
+    const gen = ++memoryGenRef.current;
     setMemoryBusy(true);
     setMemoryError("");
     setMemoryNotice("");
@@ -216,15 +249,20 @@ export function AssistantWorkspace({
         content: memoryContent,
         ...(memorySha256 ? { expected_sha256: memorySha256 } : {}),
       });
+      if (gen !== memoryGenRef.current) return;
       if (resp.kind === "assistant_memory_file") {
         setMemoryContent(resp.content);
         setMemorySha256(resp.sha256);
         setMemoryNotice("已保存并更新版本指纹。");
       }
     } catch (err) {
-      setMemoryError(message(err));
+      if (gen === memoryGenRef.current) {
+        setMemoryError(message(err));
+      }
     } finally {
-      setMemoryBusy(false);
+      if (gen === memoryGenRef.current) {
+        setMemoryBusy(false);
+      }
     }
   };
 

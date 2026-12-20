@@ -4,21 +4,26 @@ pub(crate) mod http_llm;
 pub(crate) mod tools;
 
 use crate::{
-    DispatchFrameContext, Service, admission, agent_workdir, assistant_store::SubmissionOrigin,
-    peer_sessions, redaction::Redactor, runtime, runtime::db, upgrade, workspaces,
+    DispatchFrameContext, Service, admission, agent_workdir,
+    assistant_store::{QueuedTaskReadiness, SubmissionOrigin},
+    peer_sessions,
+    redaction::Redactor,
+    runtime,
+    runtime::db,
+    upgrade, workspaces,
 };
 use anyhow::{Context, Result, bail};
 use continue_config::reqwest;
 use continue_protocol::{
-    AssistantDecisionItem, AssistantEventKind, AssistantLeasePayload, AssistantLeaseState,
-    AssistantStatus, AssistantWakeSource, AssistantWorkerCredentialMode, ChangeAttributionState,
-    ManagedTaskFilter, ManagedTaskStatus, ProviderSelection, ProviderSnapshot, Request, Response,
-    Status, TurnProvider,
+    AssistantConfigInput, AssistantDecisionItem, AssistantEventKind, AssistantLeasePayload,
+    AssistantLeaseState, AssistantStatus, AssistantWakeSource, AssistantWorkerCredentialMode,
+    ChangeAttributionState, ManagedTaskFilter, ManagedTaskStatus, ProviderProtocol,
+    ProviderSelection, ProviderSnapshot, Request, Response, Status, TurnProvider,
 };
 use http_llm::{BrainTurnMessage, HttpAuthFailed, complete_control_step};
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     os::unix::fs::PermissionsExt,
     path::Path,
     sync::{
@@ -35,11 +40,55 @@ pub(crate) const MAX_CONTROL_STEPS: usize = 12;
 const BRAIN_TURN_TIMEOUT: Duration = Duration::from_secs(180);
 const MAX_LEASE_BYTES: usize = 64 * 1024;
 
+#[derive(Clone, PartialEq, Eq)]
+struct AssistantCredentialConfigStamp {
+    provider_id: String,
+    provider_protocol: ProviderProtocol,
+    worker_credential_mode: AssistantWorkerCredentialMode,
+    default_worker_agent: String,
+}
+
+impl AssistantCredentialConfigStamp {
+    fn from_config(cfg: &AssistantConfigInput) -> Self {
+        Self {
+            provider_id: cfg.provider_id.clone(),
+            provider_protocol: cfg.provider_protocol.clone(),
+            worker_credential_mode: cfg.worker_credential_mode,
+            default_worker_agent: cfg.default_worker_agent.clone(),
+        }
+    }
+}
+
 #[derive(Clone)]
-struct CachedAssistantCredentials {
-    connection_id: u64,
-    control_provider: Box<ProviderSnapshot>,
+struct ConnectionAssistantCredentials {
+    config_stamp: AssistantCredentialConfigStamp,
+    control_provider: Option<Box<ProviderSnapshot>>,
     worker_provider: Option<TurnProvider>,
+}
+
+fn turn_provider_matches_config(wp: &TurnProvider, cfg: &AssistantConfigInput) -> bool {
+    match cfg.worker_credential_mode {
+        AssistantWorkerCredentialMode::SharedProvider => match wp {
+            TurnProvider::Snapshot(snap) => {
+                snap.provider.id == cfg.provider_id
+                    && snap.provider.protocol == cfg.provider_protocol
+            }
+            TurnProvider::Configured {
+                provider: Some(snap),
+                ..
+            } => {
+                snap.provider.id == cfg.provider_id
+                    && snap.provider.protocol == cfg.provider_protocol
+            }
+            TurnProvider::Cli
+            | TurnProvider::Configured { provider: None, .. }
+            | TurnProvider::Cached { .. } => false,
+        },
+        AssistantWorkerCredentialMode::Cli => matches!(
+            wp,
+            TurnProvider::Cli | TurnProvider::Configured { provider: None, .. }
+        ),
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -54,10 +103,24 @@ struct PersistedLeaseDisk {
 pub(crate) struct AssistantHub {
     http_client: reqwest::Client,
     next_conn_id: Arc<AtomicU64>,
-    ephemeral_creds: Arc<Mutex<HashMap<String, CachedAssistantCredentials>>>,
+    ephemeral_creds: Arc<Mutex<HashMap<String, HashMap<u64, ConnectionAssistantCredentials>>>>,
+    launching_sessions: Arc<Mutex<HashSet<String>>>,
     active_wakes: Arc<Mutex<HashMap<String, watch::Sender<bool>>>>,
     pending_wakes: Arc<Mutex<HashMap<String, AssistantWakeSource>>>,
     pub(crate) supervisor_notify: Arc<Notify>,
+}
+
+struct LaunchingSessionGuard {
+    launching: Arc<Mutex<HashSet<String>>>,
+    session_id: String,
+}
+
+impl Drop for LaunchingSessionGuard {
+    fn drop(&mut self) {
+        if let Ok(mut set) = self.launching.lock() {
+            set.remove(&self.session_id);
+        }
+    }
 }
 
 pub(crate) struct AssistantConnectionGuard {
@@ -82,10 +145,27 @@ impl AssistantHub {
             http_client,
             next_conn_id: Arc::new(AtomicU64::new(1)),
             ephemeral_creds: Arc::default(),
+            launching_sessions: Arc::default(),
             active_wakes: Arc::default(),
             pending_wakes: Arc::default(),
             supervisor_notify: Arc::new(Notify::new()),
         })
+    }
+
+    fn begin_launching_session(&self, session_id: &str) -> LaunchingSessionGuard {
+        if let Ok(mut set) = self.launching_sessions.lock() {
+            set.insert(session_id.to_owned());
+        }
+        LaunchingSessionGuard {
+            launching: self.launching_sessions.clone(),
+            session_id: session_id.to_owned(),
+        }
+    }
+
+    fn is_session_launching(&self, session_id: &str) -> bool {
+        self.launching_sessions
+            .lock()
+            .is_ok_and(|set| set.contains(session_id))
     }
 
     pub(crate) fn register_connection(&self) -> AssistantConnectionGuard {
@@ -98,34 +178,88 @@ impl AssistantHub {
 
     pub(crate) fn clear_connection_credentials(&self, connection_id: u64) {
         if let Ok(mut guard) = self.ephemeral_creds.lock() {
-            guard.retain(|_, entry| entry.connection_id != connection_id);
+            guard.retain(|_, by_conn| {
+                by_conn.remove(&connection_id);
+                !by_conn.is_empty()
+            });
+        }
+    }
+
+    pub(crate) fn invalidate_incompatible_credentials(
+        &self,
+        assistant_id: &str,
+        cfg: &AssistantConfigInput,
+    ) {
+        let expected = AssistantCredentialConfigStamp::from_config(cfg);
+        if let Ok(mut guard) = self.ephemeral_creds.lock() {
+            let remove_all = if let Some(by_conn) = guard.get_mut(assistant_id) {
+                by_conn.retain(|_, entry| {
+                    entry.config_stamp == expected
+                        && entry.control_provider.as_ref().is_none_or(|cp| {
+                            cp.provider.id == cfg.provider_id
+                                && cp.provider.protocol == cfg.provider_protocol
+                        })
+                        && entry
+                            .worker_provider
+                            .as_ref()
+                            .is_none_or(|wp| turn_provider_matches_config(wp, cfg))
+                });
+                by_conn.is_empty()
+            } else {
+                false
+            };
+            if remove_all {
+                guard.remove(assistant_id);
+            }
         }
     }
 
     pub(crate) fn cache_connection_credentials(
         &self,
+        service: &Service,
         connection_id: u64,
         assistant_id: &str,
         control_provider: Option<Box<ProviderSnapshot>>,
         worker_provider: Option<TurnProvider>,
     ) {
-        let Some(control) = control_provider else {
+        if control_provider.is_none() && worker_provider.is_none() {
+            return;
+        }
+        let Ok((cfg, _)) = db(&service.database, |d| {
+            d.get_assistant_config(&service.state_dir, assistant_id)
+        }) else {
             return;
         };
+        let stamp = AssistantCredentialConfigStamp::from_config(&cfg);
+        let valid_control = control_provider.filter(|cp| {
+            cp.provider.id == cfg.provider_id && cp.provider.protocol == cfg.provider_protocol
+        });
+        let valid_worker = worker_provider.filter(|wp| turn_provider_matches_config(wp, &cfg));
+        if valid_control.is_none() && valid_worker.is_none() {
+            return;
+        }
         if let Ok(mut guard) = self.ephemeral_creds.lock() {
-            let merged_worker = worker_provider.or_else(|| {
-                guard
-                    .get(assistant_id)
-                    .and_then(|prev| prev.worker_provider.clone())
-            });
-            guard.insert(
-                assistant_id.to_owned(),
-                CachedAssistantCredentials {
-                    connection_id,
-                    control_provider: control,
-                    worker_provider: merged_worker,
-                },
-            );
+            let by_conn = guard.entry(assistant_id.to_owned()).or_default();
+            match by_conn.get_mut(&connection_id) {
+                Some(existing) if existing.config_stamp == stamp => {
+                    if let Some(cp) = valid_control {
+                        existing.control_provider = Some(cp);
+                    }
+                    if let Some(wp) = valid_worker {
+                        existing.worker_provider = Some(wp);
+                    }
+                }
+                _ => {
+                    by_conn.insert(
+                        connection_id,
+                        ConnectionAssistantCredentials {
+                            config_stamp: stamp,
+                            control_provider: valid_control,
+                            worker_provider: valid_worker,
+                        },
+                    );
+                }
+            }
         }
     }
 
@@ -208,11 +342,22 @@ impl AssistantHub {
                 d.get_assistant_config(&service.state_dir, assistant_id)?,
             ))
         })?;
+        let expected = AssistantCredentialConfigStamp::from_config(&cfg);
         if let Ok(guard) = self.ephemeral_creds.lock()
-            && let Some(cached) = guard.get(assistant_id)
-            && cached.control_provider.provider.id == cfg.provider_id
+            && let Some(by_conn) = guard.get(assistant_id)
         {
-            return Ok(Some((cached.control_provider.clone(), false)));
+            let mut conn_ids: Vec<u64> = by_conn.keys().copied().collect();
+            conn_ids.sort_unstable_by(|a, b| b.cmp(a));
+            for cid in conn_ids {
+                if let Some(entry) = by_conn.get(&cid)
+                    && entry.config_stamp == expected
+                    && let Some(cp) = &entry.control_provider
+                    && cp.provider.id == cfg.provider_id
+                    && cp.provider.protocol == cfg.provider_protocol
+                {
+                    return Ok(Some((cp.clone(), false)));
+                }
+            }
         }
         if summary.lease_state == AssistantLeaseState::Active {
             match Self::read_lease_file(
@@ -249,19 +394,20 @@ impl AssistantHub {
                 d.get_assistant_config(&service.state_dir, assistant_id)?,
             ))
         })?;
-        if cfg.worker_credential_mode == AssistantWorkerCredentialMode::Cli {
-            return Ok(Some(TurnProvider::Cli));
-        }
+        let expected = AssistantCredentialConfigStamp::from_config(&cfg);
         if let Ok(guard) = self.ephemeral_creds.lock()
-            && let Some(cached) = guard.get(assistant_id)
+            && let Some(by_conn) = guard.get(assistant_id)
         {
-            if let Some(wp) = &cached.worker_provider {
-                return Ok(Some(wp.clone()));
-            }
-            if cached.control_provider.provider.id == cfg.provider_id {
-                return Ok(Some(TurnProvider::Snapshot(
-                    cached.control_provider.clone(),
-                )));
+            let mut conn_ids: Vec<u64> = by_conn.keys().copied().collect();
+            conn_ids.sort_unstable_by(|a, b| b.cmp(a));
+            for cid in conn_ids {
+                if let Some(entry) = by_conn.get(&cid)
+                    && entry.config_stamp == expected
+                    && let Some(wp) = &entry.worker_provider
+                    && turn_provider_matches_config(wp, &cfg)
+                {
+                    return Ok(Some(wp.clone()));
+                }
             }
         }
         if summary.lease_state == AssistantLeaseState::Active
@@ -272,10 +418,20 @@ impl AssistantHub {
                 &cfg.provider_id,
             )
         {
-            if let Some(wp) = disk.worker_launch {
+            if let Some(wp) = disk.worker_launch
+                && turn_provider_matches_config(&wp, &cfg)
+            {
                 return Ok(Some(wp));
             }
-            return Ok(Some(TurnProvider::Snapshot(disk.control_provider)));
+            if cfg.worker_credential_mode == AssistantWorkerCredentialMode::SharedProvider
+                && disk.control_provider.provider.id == cfg.provider_id
+                && disk.control_provider.provider.protocol == cfg.provider_protocol
+            {
+                return Ok(Some(TurnProvider::Snapshot(disk.control_provider)));
+            }
+        }
+        if cfg.worker_credential_mode == AssistantWorkerCredentialMode::Cli {
+            return Ok(Some(TurnProvider::Cli));
         }
         Ok(None)
     }
@@ -342,16 +498,50 @@ impl AssistantHub {
     }
 
     pub(crate) fn resume_if_awaiting_credentials(&self, service: &Service, assistant_id: &str) {
-        let pending = self
+        let can_brain = self
+            .resolve_brain_snapshot(service, assistant_id)
+            .ok()
+            .flatten()
+            .is_some();
+        let can_worker = self
+            .resolve_worker_provider(service, assistant_id)
+            .ok()
+            .flatten()
+            .is_some();
+
+        let pending = if can_brain {
+            self.pending_wakes
+                .lock()
+                .ok()
+                .and_then(|mut map| map.remove(assistant_id))
+        } else {
+            None
+        };
+        let has_unserved_pending = self
             .pending_wakes
             .lock()
-            .ok()
-            .and_then(|mut map| map.remove(assistant_id));
-        let needs_status_heal = db(&service.database, |d| {
-            Ok(d.get_assistant_summary(assistant_id)
-                .is_ok_and(|s| s.status == AssistantStatus::AwaitingCredentials))
+            .is_ok_and(|map| map.contains_key(assistant_id));
+        let has_ready_queued_worker = db(&service.database, |d| {
+            let sids = d.queued_managed_task_session_ids()?;
+            for sid in sids {
+                if matches!(
+                    d.evaluate_queued_managed_task_readiness(&sid)?,
+                    QueuedTaskReadiness::Ready { assistant_id: ref aid } if aid == assistant_id
+                ) {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
         })
         .unwrap_or(false);
+
+        let needs_status_heal = !has_unserved_pending
+            && (!has_ready_queued_worker || can_worker)
+            && db(&service.database, |d| {
+                Ok(d.get_assistant_summary(assistant_id)
+                    .is_ok_and(|s| s.status == AssistantStatus::AwaitingCredentials))
+            })
+            .unwrap_or(false);
         if let Some(source) = pending {
             let _ = self.trigger_wake(service, assistant_id.to_owned(), source);
         } else if needs_status_heal {
@@ -369,7 +559,9 @@ impl AssistantHub {
                 )
             });
         }
-        self.supervisor_notify.notify_one();
+        if can_worker {
+            self.supervisor_notify.notify_one();
+        }
     }
 }
 
@@ -436,18 +628,16 @@ async fn run_brain_wake_turn(
 
             if step_resp.tool_calls.is_empty() {
                 let text = redactor.text(step_resp.text.trim());
-                let final_text = if text.is_empty() {
-                    "已完成当前状态检查。".to_owned()
-                } else {
-                    text
-                };
+                if text.is_empty() {
+                    bail!("模型返回了空响应（未包含任何有效回复或控制工具调用）");
+                }
                 db(&service.database, |d| {
                     d.append_assistant_event(
                         &assistant_id,
                         Some(&turn_id),
                         &AssistantEventKind::AssistantText {
                             turn_id: turn_id.clone(),
-                            text: final_text,
+                            text,
                         },
                     )
                 })?;
@@ -513,10 +703,13 @@ async fn run_brain_wake_turn(
     match outcome {
         Ok(()) => {
             let _ = db(&service.database, |d| {
+                let summary = d.get_assistant_summary(&assistant_id)?;
                 let has_open_decision = !d
                     .list_open_assistant_decisions(&assistant_id, 1)?
                     .is_empty();
-                let next_status = if has_open_decision {
+                let next_status = if summary.pause_reason.is_some() {
+                    AssistantStatus::Paused
+                } else if has_open_decision {
                     AssistantStatus::WaitingDecision
                 } else {
                     AssistantStatus::ArmedIdle
@@ -525,7 +718,12 @@ async fn run_brain_wake_turn(
                     "UPDATE assistants SET consecutive_failures = 0 WHERE id = ?1",
                     [&assistant_id],
                 )?;
-                d.set_assistant_status(&assistant_id, next_status, None, has_open_decision)?;
+                d.set_assistant_status(
+                    &assistant_id,
+                    next_status,
+                    summary.pause_reason.as_deref(),
+                    has_open_decision,
+                )?;
                 d.append_assistant_event(
                     &assistant_id,
                     Some(&turn_id),
@@ -541,11 +739,12 @@ async fn run_brain_wake_turn(
             let is_auth = err.is::<HttpAuthFailed>();
             let clean_msg = redactor.text(&err.to_string());
             let _ = db(&service.database, |d| {
+                let summary = d.get_assistant_summary(&assistant_id)?;
                 if is_auth && from_lease {
                     d.db.execute(
                         "UPDATE assistants
                          SET lease_state = 'auth_failed',
-                             status = 'lease_error',
+                             status = CASE WHEN pause_reason IS NOT NULL THEN 'paused' ELSE 'lease_error' END,
                              unread = 1,
                              state_seq = state_seq + 1
                          WHERE id = ?1",
@@ -555,12 +754,19 @@ async fn run_brain_wake_turn(
                     let has_open_decision = !d
                         .list_open_assistant_decisions(&assistant_id, 1)?
                         .is_empty();
-                    let next_status = if has_open_decision {
+                    let next_status = if summary.pause_reason.is_some() {
+                        AssistantStatus::Paused
+                    } else if has_open_decision {
                         AssistantStatus::WaitingDecision
                     } else {
                         AssistantStatus::ArmedIdle
                     };
-                    d.set_assistant_status(&assistant_id, next_status, None, true)?;
+                    d.set_assistant_status(
+                        &assistant_id,
+                        next_status,
+                        summary.pause_reason.as_deref(),
+                        true,
+                    )?;
                 }
                 d.append_assistant_event(
                     &assistant_id,
@@ -775,15 +981,19 @@ pub(crate) async fn handle_request(
             control_provider,
             worker_provider,
         } => {
+            let supplied_any = control_provider.is_some() || worker_provider.is_some();
             service.assistants.cache_connection_credentials(
+                service,
                 connection_id,
                 &assistant_id,
                 control_provider,
                 worker_provider,
             );
-            service
-                .assistants
-                .resume_if_awaiting_credentials(service, &assistant_id);
+            if supplied_any {
+                service
+                    .assistants
+                    .resume_if_awaiting_credentials(service, &assistant_id);
+            }
             let state_dir = service.state_dir.clone();
             let detail = service
                 .read_pool
@@ -824,6 +1034,10 @@ pub(crate) async fn handle_request(
             let detail = db(&service.database, |d| {
                 d.update_assistant(&state_dir, &assistant_id, &input)
             })?;
+            service
+                .assistants
+                .invalidate_incompatible_credentials(&assistant_id, &detail.config);
+            service.assistants.supervisor_notify.notify_one();
             Ok(Response::AssistantDetail {
                 detail: Box::new(detail),
             })
@@ -912,6 +1126,7 @@ pub(crate) async fn handle_request(
             control_provider,
         } => {
             service.assistants.cache_connection_credentials(
+                service,
                 connection_id,
                 &assistant_id,
                 control_provider,
@@ -964,6 +1179,7 @@ pub(crate) async fn handle_request(
                 bail!("无效的请求 ID");
             }
             service.assistants.cache_connection_credentials(
+                service,
                 connection_id,
                 &assistant_id,
                 control_provider,
@@ -1066,6 +1282,7 @@ pub(crate) async fn handle_request(
             worker_provider,
         } => {
             service.assistants.cache_connection_credentials(
+                service,
                 connection_id,
                 &assistant_id,
                 control_provider,
@@ -1125,6 +1342,7 @@ pub(crate) async fn handle_request(
                     let _ = service.lifecycle.release_assistant_owner(&session_id);
                 }
             }
+            service.assistants.supervisor_notify.notify_one();
             Ok(Response::Session { session })
         }
         Request::CompactAssistantSegment {
@@ -1132,6 +1350,7 @@ pub(crate) async fn handle_request(
             control_provider,
         } => {
             service.assistants.cache_connection_credentials(
+                service,
                 connection_id,
                 &assistant_id,
                 control_provider,
@@ -1270,13 +1489,13 @@ pub(crate) async fn run_supervisor_loop(service: Service) {
 }
 
 async fn reconcile_active_managed_tasks(service: &Service) -> Result<()> {
-    let active_rows: Vec<(String, String, Option<String>, String, u64)> =
-        db(&service.database, |d| {
+    let active_rows: Vec<(String, String, Option<String>, String, String, u64)> = db(
+        &service.database,
+        |d| {
             let mut stmt = d.db.prepare_cached(
-                "SELECT session_id, assistant_id, project_id, status, stewardship_epoch
+                "SELECT session_id, assistant_id, project_id, status, stewardship_mode, stewardship_epoch
                  FROM assistant_managed_tasks
-                 WHERE stewardship_mode = 'assistant_managed'
-                   AND status IN ('running', 'waiting_approval', 'reviewing')",
+                 WHERE status IN ('running', 'waiting_approval', 'reviewing')",
             )?;
             let rows = stmt
                 .query_map([], |r| {
@@ -1285,14 +1504,16 @@ async fn reconcile_active_managed_tasks(service: &Service) -> Result<()> {
                         r.get::<_, String>(1)?,
                         r.get::<_, Option<String>>(2)?,
                         r.get::<_, String>(3)?,
-                        u64::try_from(r.get::<_, i64>(4)?.max(0)).unwrap_or(1),
+                        r.get::<_, String>(4)?,
+                        u64::try_from(r.get::<_, i64>(5)?.max(0)).unwrap_or(1),
                     ))
                 })?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
             Ok(rows)
-        })?;
+        },
+    )?;
 
-    for (sid, assistant_id, user_project_id, cur_task_status, epoch) in active_rows {
+    for (sid, assistant_id, user_project_id, cur_task_status, mode, epoch) in active_rows {
         let Ok(session) = db(&service.database, |d| d.session(&sid)) else {
             continue;
         };
@@ -1320,7 +1541,22 @@ async fn reconcile_active_managed_tasks(service: &Service) -> Result<()> {
                 }
             }
             Status::Ready => {
-                // Newly claimed task still launching its initial turn; leave as `running`.
+                if !service.assistants.is_session_launching(&sid)
+                    && let Ok(Some(record)) = db(&service.database, |d| {
+                        d.reconcile_ready_session_managed_task(&sid)
+                    })
+                {
+                    let _ = db(&service.database, |d| {
+                        d.append_assistant_event(
+                            &assistant_id,
+                            None,
+                            &AssistantEventKind::ManagedTaskCard {
+                                task: Box::new(record),
+                            },
+                        )
+                    });
+                    let _ = service.lifecycle.release_assistant_owner(&sid);
+                }
             }
             Status::Completed | Status::Failed | Status::Stopped | Status::Unknown => {
                 let target_status = match session.status {
@@ -1329,9 +1565,27 @@ async fn reconcile_active_managed_tasks(service: &Service) -> Result<()> {
                     Status::Failed | Status::Unknown => ManagedTaskStatus::Failed,
                     _ => unreachable!(),
                 };
+                let verdict = extract_latest_session_summary(service, &sid, session.status);
+                if mode == "human_takeover" {
+                    if let Ok(Some(record)) = db(&service.database, |d| {
+                        d.settle_human_takeover_task(&sid, target_status, verdict.as_deref())
+                    }) {
+                        let _ = db(&service.database, |d| {
+                            d.append_assistant_event(
+                                &assistant_id,
+                                None,
+                                &AssistantEventKind::ManagedTaskCard {
+                                    task: Box::new(record),
+                                },
+                            )
+                        });
+                    }
+                    let _ = service.lifecycle.release_assistant_owner(&sid);
+                    continue;
+                }
+
                 let attribution =
                     compute_task_attribution(service, &sid, user_project_id.as_deref()).await;
-                let verdict = extract_latest_session_summary(service, &sid);
                 let settled = db(&service.database, |d| {
                     d.settle_managed_task_from_worker(
                         &sid,
@@ -1450,24 +1704,14 @@ async fn compute_task_attribution(
     }
 }
 
-fn extract_latest_session_summary(service: &Service, session_id: &str) -> Option<String> {
+fn extract_latest_session_summary(
+    service: &Service,
+    session_id: &str,
+    session_status: Status,
+) -> Option<String> {
     db(&service.database, |d| {
-        let (events, _) = d.events(session_id, 0.0)?;
-        for ev in events.iter().rev() {
-            match &ev.event {
-                continue_protocol::EventKind::Text { text } if !text.trim().is_empty() => {
-                    return Ok(Some(continue_log::clip_utf8(text.trim(), 360)));
-                }
-                continue_protocol::EventKind::State {
-                    status: Status::Failed,
-                    message: Some(msg),
-                } if !msg.trim().is_empty() => {
-                    return Ok(Some(continue_log::clip_utf8(msg.trim(), 360)));
-                }
-                _ => {}
-            }
-        }
-        Ok(None)
+        Ok(d.latest_session_turn_digest(session_id, session_status)?
+            .summary_verdict)
     })
     .ok()
     .flatten()
@@ -1476,11 +1720,17 @@ fn extract_latest_session_summary(service: &Service, session_id: &str) -> Option
 async fn pump_queued_managed_tasks(service: &Service) -> Result<()> {
     let queued_sids = db(&service.database, |d| d.queued_managed_task_session_ids())?;
     for sid in queued_sids {
-        let Some(assistant_id) = db(&service.database, |d| {
-            Ok(d.assistant_owner_for_session(&sid)?.map(|(aid, _)| aid))
-        })?
-        else {
-            continue;
+        // 1. Evaluate pause state, dependencies, live project authorization, and project locks
+        // BEFORE resolving credentials so `Paused` is never overwritten and blocked tasks never
+        // trigger `AwaitingCredentials` write loops.
+        let readiness = db(&service.database, |d| {
+            d.evaluate_queued_managed_task_readiness(&sid)
+        })?;
+        let assistant_id = match readiness {
+            QueuedTaskReadiness::Ready { assistant_id } => assistant_id,
+            QueuedTaskReadiness::NotRunnable
+            | QueuedTaskReadiness::Blocked
+            | QueuedTaskReadiness::Aborted => continue,
         };
 
         let Some(worker_provider) = service
@@ -1498,6 +1748,9 @@ async fn pump_queued_managed_tasks(service: &Service) -> Result<()> {
             continue;
         };
 
+        // Mark session as in-flight launch before transitioning `ManagedTask -> running` so the
+        // supervisor's `Status::Ready` reconciliation never races a live `dispatch_reserved_at`.
+        let _launch_guard = service.assistants.begin_launching_session(&sid);
         let claimed = db(&service.database, |d| {
             d.try_claim_queued_managed_task_for_launch(&sid)
         })?;
@@ -1512,6 +1765,7 @@ async fn pump_queued_managed_tasks(service: &Service) -> Result<()> {
         let session = match db(&service.database, |d| d.session(&sid)) {
             Ok(s) => s,
             Err(err) => {
+                let _ = service.lifecycle.release_assistant_owner(&sid);
                 let _ = db(&service.database, |d| {
                     d.revert_managed_task_to_queued_or_failed(
                         &sid,
@@ -1527,8 +1781,11 @@ async fn pump_queued_managed_tasks(service: &Service) -> Result<()> {
         if matches!(
             session.provider_selection,
             Some(ProviderSelection::Provider { .. })
-        ) && matches!(worker_provider, TurnProvider::Cli)
-        {
+        ) && matches!(
+            worker_provider,
+            TurnProvider::Cli | TurnProvider::Configured { provider: None, .. }
+        ) {
+            let _ = service.lifecycle.release_assistant_owner(&sid);
             let _ = db(&service.database, |d| {
                 d.revert_managed_task_to_queued_or_failed(&sid, ManagedTaskStatus::Queued, None)?;
                 d.set_assistant_status(
@@ -1544,7 +1801,13 @@ async fn pump_queued_managed_tasks(service: &Service) -> Result<()> {
         let req_id = format!("asst-launch:{sid}:{epoch}");
         let guard = match admission::Guard::reserve(&service.database, &req_id) {
             Ok(g) => g,
-            Err(_) => continue,
+            Err(_) => {
+                let _ = service.lifecycle.release_assistant_owner(&sid);
+                let _ = db(&service.database, |d| {
+                    d.revert_managed_task_to_queued_or_failed(&sid, ManagedTaskStatus::Queued, None)
+                });
+                continue;
+            }
         };
         let send_req = Request::Send {
             provider: Some(worker_provider),

@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { Bot, Pause, Play, Plus, RefreshCw, Trash2 } from "lucide-react";
-import { message, providerRequest, type Host } from "./api";
+import { message, providerRequest, request, type Host } from "./api";
 import type { HostedProject } from "./projectCatalog";
 import type {
   AgentInfo,
@@ -98,8 +98,28 @@ export function assistantSummaryToDraft(
     workerCredentialMode: assistant.worker_credential_mode,
     autonomyMode: assistant.autonomy_mode,
     projectIds: [...assistant.authorized_project_ids],
-    allowGeneralWorkspace: true,
+    allowGeneralWorkspace: assistant.allow_general_workspace ?? false,
     initialInstructions: "",
+  };
+}
+
+export function assistantConfigToDraft(
+  hostId: string,
+  config: AssistantConfigInput,
+): AssistantDraftState {
+  return {
+    hostId,
+    name: config.name,
+    providerId: config.provider_id,
+    providerName: config.provider_name,
+    providerProtocol: config.provider_protocol,
+    interactiveModel: config.interactive_model,
+    defaultWorkerAgent: config.default_worker_agent,
+    workerCredentialMode: config.worker_credential_mode,
+    autonomyMode: config.autonomy_mode,
+    projectIds: config.authorized_projects.map((p) => p.project_id),
+    allowGeneralWorkspace: config.allow_general_workspace,
+    initialInstructions: config.instructions_markdown ?? "",
   };
 }
 
@@ -107,6 +127,7 @@ export function draftToConfigInput(
   draft: AssistantDraftState,
   providers: Provider[],
   isCreate: boolean,
+  baseConfig?: AssistantConfigInput | null,
 ): AssistantConfigInput {
   const name = draft.name.trim();
   if (!name) throw new Error("请输入助理名称");
@@ -124,27 +145,52 @@ export function draftToConfigInput(
   if (draft.projectIds.length === 0 && !draft.allowGeneralWorkspace) {
     throw new Error("请至少授权一个项目，或开启通用工作区任务权限");
   }
+  const existingScopes = new Map(
+    (baseConfig?.authorized_projects ?? []).map((scope) => [
+      scope.project_id,
+      scope,
+    ]),
+  );
   return {
     name,
-    authorized_projects: draft.projectIds.map((pid) => ({
-      project_id: pid,
-      auth_state: "valid",
-      watch_git: "off",
-      watch_doc_globs: [],
-    })),
+    authorized_projects: draft.projectIds.map((pid) => {
+      const prev = existingScopes.get(pid);
+      return prev
+        ? { ...prev }
+        : {
+            project_id: pid,
+            auth_state: "valid",
+            watch_git: "off",
+            watch_doc_globs: [],
+          };
+    }),
     allow_general_workspace: draft.allowGeneralWorkspace,
     provider_id: draft.providerId,
     provider_name: matchedProvider?.name || draft.providerName || "Provider",
     provider_protocol: matchedProvider?.protocol ?? draft.providerProtocol,
     interactive_model: interactiveModel,
+    ...(baseConfig?.patrol_model
+      ? { patrol_model: baseConfig.patrol_model }
+      : {}),
+    ...(baseConfig?.effort ? { effort: baseConfig.effort } : {}),
     default_worker_agent: draft.defaultWorkerAgent,
+    ...(baseConfig?.default_worker_permission_mode
+      ? {
+          default_worker_permission_mode:
+            baseConfig.default_worker_permission_mode,
+        }
+      : {}),
     worker_credential_mode: draft.workerCredentialMode,
     autonomy_mode: draft.autonomyMode,
-    budget_policy: {
+    budget_policy: baseConfig?.budget_policy ?? {
       max_autonomous_wakes_per_hour: 20,
       max_autonomous_tasks_per_day: 12,
     },
-    timezone: detectBrowserTimezone(),
+    ...(baseConfig?.patrol_schedule
+      ? { patrol_schedule: baseConfig.patrol_schedule }
+      : {}),
+    timezone: baseConfig?.timezone || detectBrowserTimezone(),
+    ...(baseConfig?.quiet_hours ? { quiet_hours: baseConfig.quiet_hours } : {}),
     ...(isCreate && draft.initialInstructions.trim()
       ? { instructions_markdown: draft.initialInstructions.trim() }
       : {}),
@@ -558,6 +604,8 @@ export function AssistantSettings({
     | {
         mode: "edit";
         assistant: HostedAssistantSummary;
+        baseConfig: AssistantConfigInput | null;
+        loadingDetail: boolean;
         draft: AssistantDraftState;
       }
     | null
@@ -567,6 +615,7 @@ export function AssistantSettings({
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
   const genRef = useRef(0);
+  const editLoadGenRef = useRef(0);
 
   useEffect(() => {
     if (!active) {
@@ -633,8 +682,65 @@ export function AssistantSettings({
     });
   };
 
+  const startEdit = (item: HostedAssistantSummary) => {
+    const loadGen = ++editLoadGenRef.current;
+    setError("");
+    setNotice("");
+    setSubview({
+      mode: "edit",
+      assistant: item,
+      baseConfig: null,
+      loadingDetail: true,
+      draft: assistantSummaryToDraft(item.hostId, item),
+    });
+    void request(item.hostId, {
+      method: "get_assistant",
+      assistant_id: item.id,
+    })
+      .then((resp) => {
+        if (loadGen !== editLoadGenRef.current) return;
+        if (resp.kind === "assistant_detail") {
+          setSubview((prev) => {
+            if (
+              !prev ||
+              prev.mode !== "edit" ||
+              prev.assistant.hostId !== item.hostId ||
+              prev.assistant.id !== item.id
+            ) {
+              return prev;
+            }
+            return {
+              ...prev,
+              assistant: { ...prev.assistant, ...resp.detail.summary },
+              baseConfig: resp.detail.config,
+              loadingDetail: false,
+              draft: assistantConfigToDraft(item.hostId, resp.detail.config),
+            };
+          });
+        } else {
+          setSubview((prev) =>
+            prev && prev.mode === "edit"
+              ? { ...prev, loadingDetail: false }
+              : prev,
+          );
+        }
+      })
+      .catch((err) => {
+        if (loadGen !== editLoadGenRef.current) return;
+        setError(message(err));
+        setSubview(null);
+      });
+  };
+
   const handleSave = async () => {
-    if (!subview || !assistants || busy) return;
+    if (
+      !subview ||
+      !assistants ||
+      busy ||
+      (subview.mode === "edit" && subview.loadingDetail)
+    ) {
+      return;
+    }
     setError("");
     setNotice("");
     let input: AssistantConfigInput;
@@ -643,6 +749,7 @@ export function AssistantSettings({
         subview.draft,
         providers,
         subview.mode === "create",
+        subview.mode === "edit" ? subview.baseConfig : null,
       );
     } catch (err) {
       setError(message(err));
@@ -702,6 +809,7 @@ export function AssistantSettings({
                   : `编辑「${subview.assistant.name}」`,
               onBack: () => {
                 if (!busy) {
+                  editLoadGenRef.current++;
                   setError("");
                   setSubview(null);
                 }
@@ -714,6 +822,7 @@ export function AssistantSettings({
                     size="sm"
                     disabled={busy}
                     onClick={() => {
+                      editLoadGenRef.current++;
                       setError("");
                       setSubview(null);
                     }}
@@ -723,7 +832,10 @@ export function AssistantSettings({
                   <Button
                     variant="primary"
                     size="sm"
-                    busy={busy}
+                    busy={
+                      busy || (subview.mode === "edit" && subview.loadingDetail)
+                    }
+                    disabled={subview.mode === "edit" && subview.loadingDetail}
                     onClick={() => void handleSave()}
                   >
                     {subview.mode === "create" ? "创建助理" : "保存配置"}
@@ -752,7 +864,7 @@ export function AssistantSettings({
           providers={providers}
           hostAgents={hostAgents}
           hostSupportsAssistants={hostSupportsAssistants}
-          busy={busy}
+          busy={busy || (subview.mode === "edit" && subview.loadingDetail)}
           onOpenProviders={onOpenProviders}
           onReauthorizeProject={
             subview.mode === "edit" && assistants
@@ -770,6 +882,7 @@ export function AssistantSettings({
                           ...subview.assistant,
                           ...detail.summary,
                         },
+                        baseConfig: detail.config,
                       });
                       setNotice("已重新确认项目当前路径授权。");
                     })
@@ -878,15 +991,7 @@ export function AssistantSettings({
                         size="xs"
                         variant="subtle"
                         disabled={busy}
-                        onClick={() => {
-                          setError("");
-                          setNotice("");
-                          setSubview({
-                            mode: "edit",
-                            assistant: item,
-                            draft: assistantSummaryToDraft(item.hostId, item),
-                          });
-                        }}
+                        onClick={() => startEdit(item)}
                       >
                         编辑
                       </Button>

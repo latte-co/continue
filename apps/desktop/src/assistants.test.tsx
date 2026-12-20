@@ -58,6 +58,7 @@ function makeAssistantSummary(
     interactive_model: "claude-sonnet-4-5-20250929",
     default_worker_agent: "claude",
     worker_credential_mode: "cli",
+    allow_general_workspace: true,
     authorized_project_ids: ["p1"],
     invalidated_project_ids: [],
     running_task_count: 0,
@@ -564,5 +565,292 @@ describe("AssistantSettings in-place drill-down", () => {
     await waitFor(() =>
       expect(assistants.createAssistant).toHaveBeenCalledTimes(1),
     );
+  });
+
+  it("preserves allow_general_workspace=false and full AssistantDetail.config fields when renaming an assistant", async () => {
+    vi.spyOn(api, "providerRequest").mockResolvedValue({
+      kind: "providers",
+      providers: [
+        {
+          id: "prov-1",
+          name: "Anthropic",
+          protocol: "anthropic_messages",
+          base_url: "https://api.anthropic.com",
+          model: "claude-sonnet-4-5-20250929",
+          models: ["claude-sonnet-4-5-20250929"],
+          model_labels: {},
+          models_1m: [],
+          auth: "api_key",
+          has_credential: true,
+          revision: "rev-1",
+        },
+      ],
+      bindings: [],
+    });
+
+    const restrictedSummary = makeAssistantSummary({
+      id: "asst-restricted",
+      name: "严格受限管家",
+      allow_general_workspace: false,
+      authorized_project_ids: ["p1"],
+    });
+    const restrictedDetail = makeDetail({
+      summary: restrictedSummary,
+      config: {
+        ...makeAssistantConfig(),
+        name: "严格受限管家",
+        allow_general_workspace: false,
+        patrol_model: "claude-haiku-4-5",
+        timezone: "UTC",
+        authorized_projects: [
+          {
+            project_id: "p1",
+            auth_state: "valid",
+            watch_git: "ambient",
+            watch_doc_globs: ["docs/**/*.md"],
+          },
+        ],
+      },
+    });
+    vi.spyOn(api, "request").mockImplementation(async (_hostId, req) => {
+      if (
+        req.method === "get_assistant" &&
+        req.assistant_id === "asst-restricted"
+      ) {
+        return { kind: "assistant_detail", detail: restrictedDetail };
+      }
+      return { kind: "ok" };
+    });
+
+    const assistants = makeAssistantsState([restrictedSummary]);
+    render(
+      <AppearanceProvider>
+        <AssistantSettings
+          active
+          hosts={[{ id: "local", name: "本机", ssh: null, server_path: null }]}
+          projects={[
+            {
+              id: "p1",
+              name: "continue",
+              path: "/workspace/continue",
+              hostId: "local",
+            },
+          ]}
+          hostAgents={() => [
+            {
+              id: "claude",
+              name: "Claude Code",
+              detail: "2.0",
+              available: true,
+              provider_protocols: ["anthropic_messages"],
+            },
+          ]}
+          assistants={assistants}
+          onBusy={vi.fn()}
+        />
+      </AppearanceProvider>,
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: "编辑" }));
+    await waitFor(() =>
+      expect(
+        (screen.getByLabelText("助理名称") as HTMLInputElement).disabled,
+      ).toBe(false),
+    );
+
+    const generalSwitch = screen.getByRole("switch", {
+      name: "允许通用工作区任务",
+    });
+    expect(generalSwitch.getAttribute("aria-checked")).toBe("false");
+
+    fireEvent.change(screen.getByLabelText("助理名称"), {
+      target: { value: "严格受限管家 v2" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "保存配置" }));
+
+    await waitFor(() =>
+      expect(assistants.updateAssistant).toHaveBeenCalledTimes(1),
+    );
+    const [, updatedId, savedInput] = (
+      assistants.updateAssistant as ReturnType<typeof vi.fn>
+    ).mock.calls[0];
+    expect(updatedId).toBe("asst-restricted");
+    expect(savedInput.name).toBe("严格受限管家 v2");
+    expect(savedInput.allow_general_workspace).toBe(false);
+    expect(savedInput.patrol_model).toBe("claude-haiku-4-5");
+    expect(savedInput.timezone).toBe("UTC");
+    expect(savedInput.authorized_projects[0].watch_git).toBe("ambient");
+    expect(savedInput.authorized_projects[0].watch_doc_globs).toEqual([
+      "docs/**/*.md",
+    ]);
+  });
+
+  it("isolates AssistantStage composer/messages across (hostId, assistantId) switches and discards late responses", async () => {
+    vi.spyOn(api, "providerRequest").mockResolvedValue({
+      kind: "providers",
+      providers: [],
+      bindings: [],
+    });
+
+    const summaryA = makeAssistantSummary({ id: "asst-a", name: "本地助理 A" });
+    const detailA = makeDetail({
+      summary: summaryA,
+      config: { ...makeAssistantConfig(), name: "本地助理 A" },
+    });
+    const summaryB = makeAssistantSummary({ id: "asst-b", name: "远端助理 B" });
+    const detailB = makeDetail({
+      summary: summaryB,
+      config: { ...makeAssistantConfig(), name: "远端助理 B" },
+    });
+
+    let resolveLateA: (() => void) | null = null;
+    const lateGateA = new Promise<void>((resolve) => {
+      resolveLateA = resolve;
+    });
+
+    const requestSpy = vi
+      .spyOn(api, "request")
+      .mockImplementation(async (hostId, req) => {
+        if (req.method === "get_assistant") {
+          if (hostId === "local" && req.assistant_id === "asst-a") {
+            await lateGateA;
+            return { kind: "assistant_detail", detail: detailA };
+          }
+          return { kind: "assistant_detail", detail: detailB };
+        }
+        if (req.method === "assistant_history") {
+          if (hostId === "local" && req.assistant_id === "asst-a") {
+            await lateGateA;
+            return {
+              kind: "assistant_events",
+              summary: summaryA,
+              events: [
+                {
+                  seq: 1,
+                  assistant_id: "asst-a",
+                  segment_id: "seg-a",
+                  at: 1700000001,
+                  event: {
+                    kind: "assistant_text",
+                    turn_id: "t-a",
+                    text: "来自 A 的迟到旧回复",
+                  },
+                },
+              ],
+              has_more: false,
+            };
+          }
+          return {
+            kind: "assistant_events",
+            summary: summaryB,
+            events: [
+              {
+                seq: 1,
+                assistant_id: "asst-b",
+                segment_id: "seg-b",
+                at: 1700000002,
+                event: {
+                  kind: "assistant_text",
+                  turn_id: "t-b",
+                  text: "来自 B 的当前回复",
+                },
+              },
+            ],
+            has_more: false,
+          };
+        }
+        if (req.method === "poll_assistant_sync") {
+          await new Promise((r) => setTimeout(r, 80));
+          return {
+            kind: "assistant_events",
+            summary: req.assistant_id === "asst-a" ? summaryA : summaryB,
+            events: [],
+            has_more: false,
+          };
+        }
+        return { kind: "accepted", duplicate: false };
+      });
+
+    const hosts = [
+      { id: "local", name: "本机", ssh: null, server_path: null },
+      { id: "ssh-1", name: "SSH 生产机", ssh: "prod", server_path: null },
+    ];
+    const assistantsState = makeAssistantsState([summaryA, summaryB]);
+
+    const { rerender } = render(
+      <AppearanceProvider>
+        <AssistantStage
+          selection={{ mode: "view", hostId: "local", assistantId: "asst-a" }}
+          hosts={hosts}
+          projects={[]}
+          hostAgents={() => []}
+          assistants={assistantsState}
+          workspaceVisible={false}
+          onToggleWorkspace={vi.fn()}
+          onInspectWorkspaceTab={vi.fn()}
+          onSelectAssistant={vi.fn()}
+          onCancelCreate={vi.fn()}
+          onOpenWorkerSession={vi.fn()}
+          onOpenProviderSettings={vi.fn()}
+        />
+      </AppearanceProvider>,
+    );
+
+    const composer = screen.getByLabelText(
+      "向助理发送指令",
+    ) as HTMLTextAreaElement;
+    fireEvent.change(composer, { target: { value: "给 A 的未发送草稿" } });
+    expect(composer.value).toBe("给 A 的未发送草稿");
+
+    rerender(
+      <AppearanceProvider>
+        <AssistantStage
+          selection={{ mode: "view", hostId: "ssh-1", assistantId: "asst-b" }}
+          hosts={hosts}
+          projects={[]}
+          hostAgents={() => []}
+          assistants={assistantsState}
+          workspaceVisible={false}
+          onToggleWorkspace={vi.fn()}
+          onInspectWorkspaceTab={vi.fn()}
+          onSelectAssistant={vi.fn()}
+          onCancelCreate={vi.fn()}
+          onOpenWorkerSession={vi.fn()}
+          onOpenProviderSettings={vi.fn()}
+        />
+      </AppearanceProvider>,
+    );
+
+    await waitFor(() =>
+      expect(screen.getByText("来自 B 的当前回复")).toBeTruthy(),
+    );
+    expect(
+      (screen.getByLabelText("向助理发送指令") as HTMLTextAreaElement).value,
+    ).toBe("");
+
+    // Now let Assistant A's delayed responses resolve; they MUST NOT overwrite Assistant B!
+    resolveLateA!();
+    await new Promise((r) => setTimeout(r, 30));
+
+    expect(screen.queryByText("来自 A 的迟到旧回复")).toBeNull();
+    expect(screen.getByText("来自 B 的当前回复")).toBeTruthy();
+    expect(screen.getByText("远端助理 B")).toBeTruthy();
+
+    fireEvent.change(screen.getByLabelText("向助理发送指令"), {
+      target: { value: "发送给 B 的指令" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "发送" }));
+
+    await waitFor(() => {
+      const sendCall = requestSpy.mock.calls.find(
+        ([, r]) => r.method === "send_assistant_message",
+      );
+      expect(sendCall).toBeTruthy();
+      expect(sendCall![0]).toBe("ssh-1");
+      if (sendCall![1].method === "send_assistant_message") {
+        expect(sendCall![1].assistant_id).toBe("asst-b");
+        expect(sendCall![1].text).toBe("发送给 B 的指令");
+      }
+    });
   });
 });

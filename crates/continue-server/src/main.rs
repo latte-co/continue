@@ -5751,7 +5751,7 @@ async fn dispatch_admitted(
                             repo_path.as_deref(),
                         )
                         .await?;
-                        git_review::image_chunk(
+                        git_review::image_chunk_in_state(
                             &repo_root,
                             scope,
                             base.as_deref(),
@@ -5759,6 +5759,7 @@ async fn dispatch_admitted(
                             &path,
                             before,
                             offset,
+                            Some(&s.state_dir),
                         )
                         .await
                     }
@@ -5929,7 +5930,9 @@ async fn dispatch_admitted(
             let p = s.read_pool.read(move |d| d.project(&project_id)).await?;
             let repo_root =
                 git_review::resolve_repository(Path::new(&p.path), repo_path.as_deref()).await?;
-            let mut review = git_review::review(&repo_root, scope, base.as_deref()).await?;
+            let mut review =
+                git_review::review_in_state(&repo_root, scope, base.as_deref(), Some(&s.state_dir))
+                    .await?;
             if ack_rev.is_some() && review.rev.is_some() && ack_rev == review.rev {
                 review.entries.clear();
                 review.unchanged = Some(true);
@@ -5948,13 +5951,14 @@ async fn dispatch_admitted(
             let p = s.read_pool.read(move |d| d.project(&project_id)).await?;
             let repo_root =
                 git_review::resolve_repository(Path::new(&p.path), repo_path.as_deref()).await?;
-            let (text, truncated) = git_review::diff(
+            let (text, truncated) = git_review::diff_in_state(
                 &repo_root,
                 scope,
                 base.as_deref(),
                 head.as_deref(),
                 &path,
                 full_context,
+                Some(&s.state_dir),
             )
             .await?;
             Response::Content { text, truncated }
@@ -5972,7 +5976,8 @@ async fn dispatch_admitted(
         }
         Request::Diff { project_id } => {
             let p = s.read_pool.read(move |d| d.project(&project_id)).await?;
-            let (text, truncated) = files::diff(Path::new(&p.path)).await?;
+            let (text, truncated) =
+                files::diff_in_state(Path::new(&p.path), Some(&s.state_dir)).await?;
             Response::Content { text, truncated }
         }
         Request::ListScheduledTasks {

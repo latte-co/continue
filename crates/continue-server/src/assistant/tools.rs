@@ -2,7 +2,7 @@
 use super::http_llm::{BrainToolCall, BrainToolSpec};
 use crate::{Service, files, redaction::Redactor, runtime::db};
 use anyhow::{Context, Result, bail};
-use continue_protocol::{AssistantEventKind, EventKind, ProposedTaskItem, Response};
+use continue_protocol::{AssistantEventKind, ProposedTaskItem, Response};
 use serde_json::{Value, json};
 use std::path::Path;
 
@@ -112,7 +112,10 @@ pub(crate) fn v1_tool_specs() -> Vec<BrainToolSpec> {
                                 "item_id": { "type": "string" },
                                 "project_id": { "type": "string" },
                                 "title": { "type": "string" },
-                                "agent": { "type": "string" },
+                                "agent": {
+                                    "type": "string",
+                                    "description": "可选：必须与当前助理配置的默认托管执行器一致（省略时自动填充）"
+                                },
                                 "goal_prompt": { "type": "string" },
                                 "done_when": { "type": "string" },
                                 "depends_on_item_id": { "type": "string" }
@@ -473,37 +476,8 @@ fn exec_task_inspect(
     db(&service.database, |d| {
         let mut session = d.session(session_id)?;
         d.project_session_recovery(&mut session)?;
-        let managed = d.get_managed_task(session_id).ok();
-        let authorized_by_management = managed
-            .as_ref()
-            .is_some_and(|m| m.assistant_id == assistant_id);
-        if !authorized_by_management {
-            let _ = d.verify_assistant_project_access(assistant_id, &session.project_id)?;
-        }
-        let (events, _) = d.events(session_id, 0.0)?;
-        let mut recent_texts = Vec::new();
-        let mut pending_approval = None;
-        for ev in events.iter().rev().take(30) {
-            match &ev.event {
-                EventKind::Text { text } if recent_texts.len() < 3 => {
-                    recent_texts.push(continue_log::clip_utf8(text, 1500));
-                }
-                EventKind::Approval {
-                    request_id,
-                    tool,
-                    reason,
-                    ..
-                } if pending_approval.is_none() => {
-                    pending_approval = Some(json!({
-                        "request_id": request_id,
-                        "tool": tool,
-                        "reason": reason,
-                    }));
-                }
-                _ => {}
-            }
-        }
-        recent_texts.reverse();
+        let managed = d.verify_assistant_session_inspect_access(assistant_id, &session)?;
+        let digest = d.latest_session_turn_digest(session_id, session.status.clone())?;
         let payload = json!({
             "session_id": session.id,
             "title": session.title,
@@ -511,8 +485,8 @@ fn exec_task_inspect(
             "status": session.status,
             "stewardship_mode": session.stewardship_mode,
             "managed_task": managed,
-            "pending_approval": pending_approval,
-            "recent_assistant_messages": recent_texts,
+            "pending_approval": digest.pending_approval,
+            "recent_assistant_messages": digest.recent_assistant_messages,
         });
         Ok((
             serde_json::to_string_pretty(&payload)?,

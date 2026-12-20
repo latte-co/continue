@@ -1987,7 +1987,10 @@ async fn host_request(
                 done_when,
             })
             .await;
-        if matches!(adopted, Ok(Response::AssistantDetail { .. } | Response::Ok)) {
+        if matches!(
+            adopted,
+            Ok(Response::Session { .. } | Response::AssistantDetail { .. } | Response::Ok)
+        ) {
             state
                 .turns
                 .lock()

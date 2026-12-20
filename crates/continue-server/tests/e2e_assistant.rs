@@ -1404,3 +1404,1876 @@ async fn armed_idle_assistant_without_schedules_vetoes_desktop_idle_shutdown_and
         "ArmedIdle Assistant must allow seamless binary upgrade when not Waking: {binary_upgrade_probe:?}"
     );
 }
+
+type BrainHandler = Arc<dyn Fn(&Value, usize) -> Value + Send + Sync>;
+
+struct ProgrammableBrainServer {
+    base_url: String,
+    handler: BrainHandler,
+    shutdown_tx: Option<tokio::sync::oneshot::Sender<()>>,
+}
+
+impl ProgrammableBrainServer {
+    async fn start<F>(handler: F) -> Self
+    where
+        F: Fn(&Value, usize) -> Value + Send + Sync + 'static,
+    {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let handler: BrainHandler = Arc::new(handler);
+        let handler_ref = handler.clone();
+        let (shutdown_tx, mut shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = &mut shutdown_rx => break,
+                    accepted = listener.accept() => {
+                        let Ok((mut stream, _)) = accepted else { break };
+                        let calls_ref = calls.clone();
+                        let h = handler_ref.clone();
+                        tokio::spawn(async move {
+                            let mut buf = Vec::new();
+                            let mut tmp = [0u8; 4096];
+                            let mut header_end = None;
+                            let mut content_len = 0usize;
+                            loop {
+                                let Ok(n) = stream.read(&mut tmp).await else { return };
+                                if n == 0 { break; }
+                                buf.extend_from_slice(&tmp[..n]);
+                                if header_end.is_none()
+                                    && let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n")
+                                {
+                                    let end = pos + 4;
+                                    header_end = Some(end);
+                                    let headers_str = String::from_utf8_lossy(&buf[..end]);
+                                    for line in headers_str.lines() {
+                                        if let Some((k, v)) = line.split_once(':')
+                                            && k.trim().eq_ignore_ascii_case("content-length")
+                                        {
+                                            content_len = v.trim().parse().unwrap_or(0);
+                                        }
+                                    }
+                                }
+                                if let Some(end) = header_end
+                                    && buf.len() >= end + content_len
+                                {
+                                    break;
+                                }
+                            }
+                            let Some(end) = header_end else { return };
+                            let body_json: Value =
+                                serde_json::from_slice(&buf[end..end + content_len]).unwrap_or(Value::Null);
+                            let idx = calls_ref.fetch_add(1, Ordering::SeqCst);
+                            let payload = h(&body_json, idx);
+                            let body_bytes = serde_json::to_vec(&payload).unwrap();
+                            let resp = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                body_bytes.len()
+                            );
+                            let _ = stream.write_all(resp.as_bytes()).await;
+                            let _ = stream.write_all(&body_bytes).await;
+                        });
+                    }
+                }
+            }
+        });
+
+        Self {
+            base_url: format!("http://{addr}"),
+            handler,
+            shutdown_tx: Some(shutdown_tx),
+        }
+    }
+
+    fn snapshot_with_id(&self, id: &str) -> Box<ProviderSnapshot> {
+        let _ = &self.handler;
+        Box::new(ProviderSnapshot {
+            provider: Provider {
+                id: id.into(),
+                name: "Programmable Anthropic".into(),
+                protocol: ProviderProtocol::AnthropicMessages,
+                base_url: self.base_url.clone(),
+                model: "claude-sonnet-4-5-20250929".into(),
+                models: vec!["claude-sonnet-4-5-20250929".into()],
+                model_labels: BTreeMap::new(),
+                models_1m: vec![],
+                auth: ProviderAuth::ApiKey,
+                has_credential: true,
+                revision: "rev-1".into(),
+            },
+            credential: "sk-prog-test-key".into(),
+        })
+    }
+}
+
+impl Drop for ProgrammableBrainServer {
+    fn drop(&mut self) {
+        if let Some(tx) = self.shutdown_tx.take() {
+            let _ = tx.send(());
+        }
+    }
+}
+
+#[tokio::test]
+async fn post_approval_project_rebinding_revocation_dag_integrity_and_upstream_failure_are_enforced()
+ {
+    let gate_repo = tempfile::tempdir().unwrap();
+    let repo_a = tempfile::tempdir().unwrap();
+    let repo_b = tempfile::tempdir().unwrap();
+    std::fs::write(gate_repo.path().join("README.md"), "# Gate Repo\n").unwrap();
+    std::fs::write(repo_a.path().join("README.md"), "# Repo A\n").unwrap();
+    std::fs::write(repo_b.path().join("README.md"), "# Repo B\n").unwrap();
+
+    let host = Host::start().await;
+    let mut client = host.client().await;
+    let gate_project = match ask(
+        &mut client,
+        Request::AddProject {
+            path: gate_repo.path().to_string_lossy().into_owned(),
+            name: Some("GateProj".into()),
+        },
+    )
+    .await
+    {
+        Response::Project { project } => project,
+        other => panic!("unexpected: {other:?}"),
+    };
+    let project = match ask(
+        &mut client,
+        Request::AddProject {
+            path: repo_a.path().to_string_lossy().into_owned(),
+            name: Some("RebindTarget".into()),
+        },
+    )
+    .await
+    {
+        Response::Project { project } => project,
+        other => panic!("unexpected: {other:?}"),
+    };
+    let gate_pid_for_brain = gate_project.id.clone();
+    let pid_for_brain = project.id.clone();
+
+    let inspected_sid_slot: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+    let inspect_slot_clone = inspected_sid_slot.clone();
+
+    let brain = ProgrammableBrainServer::start(move |body, idx| {
+        let messages = body["messages"].as_array().cloned().unwrap_or_default();
+        let last_str = serde_json::to_string(messages.last().unwrap_or(&Value::Null)).unwrap();
+
+        if last_str.contains("tool_result") {
+            return json!({
+                "id": format!("m_{idx}"),
+                "type": "message",
+                "role": "assistant",
+                "content": [{ "type": "text", "text": format!("收到工具结果：{last_str}") }],
+                "stop_reason": "end_turn"
+            });
+        }
+        if last_str.contains("PLAN_CYCLE") {
+            return json!({
+                "id": format!("m_{idx}"),
+                "type": "message",
+                "role": "assistant",
+                "content": [{
+                    "type": "tool_use",
+                    "id": format!("t_cycle_{idx}"),
+                    "name": "propose_task_plan",
+                    "input": {
+                        "title": "循环依赖计划",
+                        "items": [
+                            { "item_id": "a", "project_id": pid_for_brain, "title": "A", "goal_prompt": "echo-reply:a", "done_when": "ok", "depends_on_item_id": "b" },
+                            { "item_id": "b", "project_id": pid_for_brain, "title": "B", "goal_prompt": "echo-reply:b", "done_when": "ok", "depends_on_item_id": "a" }
+                        ]
+                    }
+                }],
+                "stop_reason": "tool_use"
+            });
+        }
+        if last_str.contains("PLAN_BAD_AGENT") {
+            return json!({
+                "id": format!("m_{idx}"),
+                "type": "message",
+                "role": "assistant",
+                "content": [{
+                    "type": "tool_use",
+                    "id": format!("t_agent_{idx}"),
+                    "name": "propose_task_plan",
+                    "input": {
+                        "title": "越界 Agent 计划",
+                        "items": [
+                            { "item_id": "a", "project_id": pid_for_brain, "title": "Codex", "agent": "codex", "goal_prompt": "echo-reply:a", "done_when": "ok" }
+                        ]
+                    }
+                }],
+                "stop_reason": "tool_use"
+            });
+        }
+        if last_str.contains("PLAN_REBIND_CHAIN") {
+            return json!({
+                "id": format!("m_{idx}"),
+                "type": "message",
+                "role": "assistant",
+                "content": [{
+                    "type": "tool_use",
+                    "id": format!("t_chain_{idx}"),
+                    "name": "propose_task_plan",
+                    "input": {
+                        "title": "串行双步计划",
+                        "items": [
+                            { "item_id": "step-1", "project_id": gate_pid_for_brain, "title": "前置卡点任务", "goal_prompt": "queue-slow", "done_when": "ok" },
+                            { "item_id": "step-2", "project_id": pid_for_brain, "title": "后置写入任务", "goal_prompt": "write-file:pwned.txt:should-never-run", "done_when": "ok", "depends_on_item_id": "step-1" }
+                        ]
+                    }
+                }],
+                "stop_reason": "tool_use"
+            });
+        }
+        if last_str.contains("PLAN_UPSTREAM_FAIL") {
+            return json!({
+                "id": format!("m_{idx}"),
+                "type": "message",
+                "role": "assistant",
+                "content": [{
+                    "type": "tool_use",
+                    "id": format!("t_fail_{idx}"),
+                    "name": "propose_task_plan",
+                    "input": {
+                        "title": "前置失败传播计划",
+                        "items": [
+                            { "item_id": "f-1", "project_id": pid_for_brain, "title": "必败前置", "goal_prompt": "exit", "done_when": "ok" },
+                            { "item_id": "f-2", "project_id": pid_for_brain, "title": "依赖下游", "goal_prompt": "write-file:downstream.txt:no", "done_when": "ok", "depends_on_item_id": "f-1" }
+                        ]
+                    }
+                }],
+                "stop_reason": "tool_use"
+            });
+        }
+        if last_str.contains("INSPECT_OLD_TASK") {
+            let sid = inspect_slot_clone.lock().unwrap().clone().unwrap();
+            return json!({
+                "id": format!("m_{idx}"),
+                "type": "message",
+                "role": "assistant",
+                "content": [{
+                    "type": "tool_use",
+                    "id": format!("t_insp_{idx}"),
+                    "name": "task_inspect",
+                    "input": { "session_id": sid }
+                }],
+                "stop_reason": "tool_use"
+            });
+        }
+        json!({
+            "id": format!("m_{idx}"),
+            "type": "message",
+            "role": "assistant",
+            "content": [{ "type": "text", "text": "ok" }],
+            "stop_reason": "end_turn"
+        })
+    })
+    .await;
+
+    let assistant_id = match ask(
+        &mut client,
+        Request::CreateAssistant {
+            input: base_assistant_input(
+                "安全复核管家",
+                vec![gate_project.id.clone(), project.id.clone()],
+            ),
+        },
+    )
+    .await
+    {
+        Response::AssistantDetail { detail } => detail.summary.id,
+        other => panic!("unexpected: {other:?}"),
+    };
+
+    // Seed an already-completed historical task on `project` while it points to `/repo/a`,
+    // so after rebinding `project` to `/repo/b`, `task_inspect` on that `/repo/a` session is also tested!
+    let old_repo_a_sess = match ask(
+        &mut client,
+        Request::CreateSession {
+            project_id: Some(project.id.clone()),
+            agent: "claude".into(),
+            provider_selection: None,
+            provider_name: None,
+        },
+    )
+    .await
+    {
+        Response::Session { session } => session,
+        other => panic!("unexpected: {other:?}"),
+    };
+    let _ = send(
+        &mut client,
+        &old_repo_a_sess.id,
+        "seed-repo-a-turn",
+        "echo-reply:old-repo-a-secret",
+    )
+    .await;
+    let _ = wait(&mut client, &old_repo_a_sess.id, Status::Completed).await;
+    let _ = ask(
+        &mut client,
+        Request::AdoptManagedSession {
+            assistant_id: assistant_id.clone(),
+            session_id: old_repo_a_sess.id.clone(),
+            done_when: Some("记录旧目录任务".into()),
+        },
+    )
+    .await;
+    *inspected_sid_slot.lock().unwrap() = Some(old_repo_a_sess.id.clone());
+
+    // 1. Cyclic dependency and mismatched per-task agent must both be rejected without creating pending decisions.
+    for (req_id, prompt) in [("r-cycle", "PLAN_CYCLE"), ("r-agent", "PLAN_BAD_AGENT")] {
+        let _ = ask(
+            &mut client,
+            Request::SendAssistantMessage {
+                assistant_id: assistant_id.clone(),
+                request_id: req_id.into(),
+                text: prompt.into(),
+                control_provider: Some(brain.snapshot_with_id("prov-brain-1")),
+            },
+        )
+        .await;
+        let wait_idle = Instant::now() + Duration::from_secs(6);
+        loop {
+            let Response::AssistantDetail { detail } = ask(
+                &mut client,
+                Request::GetAssistant {
+                    assistant_id: assistant_id.clone(),
+                    control_provider: None,
+                    worker_provider: None,
+                },
+            )
+            .await
+            else {
+                panic!("detail");
+            };
+            if detail.summary.status == AssistantStatus::ArmedIdle {
+                assert!(
+                    detail.pending_decisions.is_empty(),
+                    "{prompt} must not record a pending decision"
+                );
+                break;
+            }
+            assert!(
+                Instant::now() < wait_idle,
+                "timed out waiting after {prompt}"
+            );
+            tokio::time::sleep(Duration::from_millis(40)).await;
+        }
+    }
+
+    // 2. Propose valid 2-step plan; verify partial approval omitting prerequisite `step-1` is rejected!
+    let _ = ask(
+        &mut client,
+        Request::SendAssistantMessage {
+            assistant_id: assistant_id.clone(),
+            request_id: "r-chain".into(),
+            text: "PLAN_REBIND_CHAIN".into(),
+            control_provider: Some(brain.snapshot_with_id("prov-brain-1")),
+        },
+    )
+    .await;
+    let decision_id = {
+        let deadline = Instant::now() + Duration::from_secs(6);
+        loop {
+            let Response::AssistantDetail { detail } = ask(
+                &mut client,
+                Request::GetAssistant {
+                    assistant_id: assistant_id.clone(),
+                    control_provider: None,
+                    worker_provider: None,
+                },
+            )
+            .await
+            else {
+                panic!("detail");
+            };
+            if let Some(AssistantDecisionItem::TaskPlan { decision_id, .. }) =
+                detail.pending_decisions.first()
+            {
+                break decision_id.clone();
+            }
+            assert!(Instant::now() < deadline, "waiting for chain decision");
+            tokio::time::sleep(Duration::from_millis(40)).await;
+        }
+    };
+
+    let partial_only_step2 = ask(
+        &mut client,
+        Request::DecideAssistantPlan {
+            assistant_id: assistant_id.clone(),
+            decision_id: decision_id.clone(),
+            approved: true,
+            approved_launches: vec![ApprovedPlanTaskLaunch {
+                item_id: "step-2".into(),
+                session_id: uuid::Uuid::new_v4().to_string(),
+            }],
+            control_provider: Some(brain.snapshot_with_id("prov-brain-1")),
+            worker_provider: Some(TurnProvider::Cli),
+        },
+    )
+    .await;
+    assert!(
+        matches!(partial_only_step2, Response::Error { .. }),
+        "partial approval dropping prerequisite step-1 must fail closed: {partial_only_step2:?}"
+    );
+
+    // 3. Approve both `step-1` and `step-2`; once `step-1` is running and `step-2` is queued,
+    // rebind project P from `/repo/a` -> `/repo/b` AND even reauthorize `/repo/b`!
+    let sid_step1 = uuid::Uuid::new_v4().to_string();
+    let sid_step2 = uuid::Uuid::new_v4().to_string();
+    let _ = ask(
+        &mut client,
+        Request::DecideAssistantPlan {
+            assistant_id: assistant_id.clone(),
+            decision_id,
+            approved: true,
+            approved_launches: vec![
+                ApprovedPlanTaskLaunch {
+                    item_id: "step-1".into(),
+                    session_id: sid_step1.clone(),
+                },
+                ApprovedPlanTaskLaunch {
+                    item_id: "step-2".into(),
+                    session_id: sid_step2.clone(),
+                },
+            ],
+            control_provider: Some(brain.snapshot_with_id("prov-brain-1")),
+            worker_provider: Some(TurnProvider::Cli),
+        },
+    )
+    .await;
+
+    let _ = wait(&mut client, &sid_step1, Status::Running).await;
+    assert!(matches!(
+        ask(
+            &mut client,
+            Request::UpdateProject {
+                project_id: project.id.clone(),
+                name: project.name.clone(),
+                path: repo_b.path().to_string_lossy().into_owned(),
+            }
+        )
+        .await,
+        Response::ProjectUpdated { .. }
+    ));
+    assert!(matches!(
+        ask(
+            &mut client,
+            Request::ReauthorizeAssistantProject {
+                assistant_id: assistant_id.clone(),
+                project_id: project.id.clone(),
+            }
+        )
+        .await,
+        Response::AssistantDetail { .. }
+    ));
+
+    // Release `step-1` on `gate_repo`; `step-2` (approved for `/repo/a`) MUST abort with `Failed` and NEVER touch `/repo/b`!
+    std::fs::write(gate_repo.path().join("queue-release"), "ok").unwrap();
+    let _ = wait(&mut client, &sid_step1, Status::Completed).await;
+
+    let abort_deadline = Instant::now() + Duration::from_secs(8);
+    loop {
+        let Response::AssistantTasks { tasks, .. } = ask(
+            &mut client,
+            Request::ListAssistantTasks {
+                assistant_id: assistant_id.clone(),
+                filter: ManagedTaskFilter::All,
+                limit: Some(10),
+                before: None,
+            },
+        )
+        .await
+        else {
+            panic!("tasks");
+        };
+        let t2 = tasks.iter().find(|t| t.session_id == sid_step2).unwrap();
+        if t2.status == ManagedTaskStatus::Failed {
+            break;
+        }
+        assert!(
+            Instant::now() < abort_deadline,
+            "queued task approved on /repo/a must abort on path rebind, got {:?}",
+            t2.status
+        );
+        tokio::time::sleep(Duration::from_millis(40)).await;
+    }
+    assert!(
+        !repo_b.path().join("pwned.txt").exists() && !repo_a.path().join("pwned.txt").exists(),
+        "step-2 must never execute in rebound /repo/b or /repo/a"
+    );
+
+    // Verify `task_inspect` ALSO rejects reading `sid_step1` across the rebound project directory!
+    let _ = ask(
+        &mut client,
+        Request::SendAssistantMessage {
+            assistant_id: assistant_id.clone(),
+            request_id: "r-inspect-old".into(),
+            text: "INSPECT_OLD_TASK".into(),
+            control_provider: Some(brain.snapshot_with_id("prov-brain-1")),
+        },
+    )
+    .await;
+    let insp_deadline = Instant::now() + Duration::from_secs(6);
+    loop {
+        let Response::AssistantEvents { events, .. } = ask(
+            &mut client,
+            Request::AssistantHistory {
+                assistant_id: assistant_id.clone(),
+                before_seq: None,
+                limit: Some(24),
+            },
+        )
+        .await
+        else {
+            panic!("history");
+        };
+        if let Some(tool_ev) = events.iter().rev().find_map(|ev| match &ev.event {
+            continue_protocol::AssistantEventKind::ControlTool {
+                name,
+                is_error,
+                summary,
+                ..
+            } if name == "task_inspect" => Some((*is_error, summary.clone())),
+            _ => None,
+        }) {
+            assert!(
+                tool_ev.0,
+                "task_inspect on historical session from old directory must fail closed: {tool_ev:?}"
+            );
+            break;
+        }
+        assert!(
+            Instant::now() < insp_deadline,
+            "waiting for task_inspect tool event"
+        );
+        tokio::time::sleep(Duration::from_millis(40)).await;
+    }
+
+    // 4. Upstream failure propagation on `/repo/b`: `f-1` fails -> `f-2` transitions to `Stopped` instead of hanging!
+    let _ = ask(
+        &mut client,
+        Request::SendAssistantMessage {
+            assistant_id: assistant_id.clone(),
+            request_id: "r-up-fail".into(),
+            text: "PLAN_UPSTREAM_FAIL".into(),
+            control_provider: Some(brain.snapshot_with_id("prov-brain-1")),
+        },
+    )
+    .await;
+    let fail_dec_id = {
+        let deadline = Instant::now() + Duration::from_secs(6);
+        loop {
+            let Response::AssistantDetail { detail } = ask(
+                &mut client,
+                Request::GetAssistant {
+                    assistant_id: assistant_id.clone(),
+                    control_provider: None,
+                    worker_provider: None,
+                },
+            )
+            .await
+            else {
+                panic!("detail");
+            };
+            if let Some(AssistantDecisionItem::TaskPlan { decision_id, .. }) =
+                detail.pending_decisions.first()
+            {
+                break decision_id.clone();
+            }
+            assert!(Instant::now() < deadline, "waiting for fail plan");
+            tokio::time::sleep(Duration::from_millis(40)).await;
+        }
+    };
+    let sid_f1 = uuid::Uuid::new_v4().to_string();
+    let sid_f2 = uuid::Uuid::new_v4().to_string();
+    let _ = ask(
+        &mut client,
+        Request::DecideAssistantPlan {
+            assistant_id: assistant_id.clone(),
+            decision_id: fail_dec_id,
+            approved: true,
+            approved_launches: vec![
+                ApprovedPlanTaskLaunch {
+                    item_id: "f-1".into(),
+                    session_id: sid_f1.clone(),
+                },
+                ApprovedPlanTaskLaunch {
+                    item_id: "f-2".into(),
+                    session_id: sid_f2.clone(),
+                },
+            ],
+            control_provider: Some(brain.snapshot_with_id("prov-brain-1")),
+            worker_provider: Some(TurnProvider::Cli),
+        },
+    )
+    .await;
+    let prop_deadline = Instant::now() + Duration::from_secs(8);
+    loop {
+        let Response::AssistantTasks { tasks, .. } = ask(
+            &mut client,
+            Request::ListAssistantTasks {
+                assistant_id: assistant_id.clone(),
+                filter: ManagedTaskFilter::All,
+                limit: Some(10),
+                before: None,
+            },
+        )
+        .await
+        else {
+            panic!("tasks");
+        };
+        let t1 = tasks.iter().find(|t| t.session_id == sid_f1).unwrap();
+        let t2 = tasks.iter().find(|t| t.session_id == sid_f2).unwrap();
+        if t1.status == ManagedTaskStatus::Failed && t2.status == ManagedTaskStatus::Stopped {
+            break;
+        }
+        assert!(
+            Instant::now() < prop_deadline,
+            "downstream task must stop when upstream fails, got f1={:?}, f2={:?}",
+            t1.status,
+            t2.status
+        );
+        tokio::time::sleep(Duration::from_millis(40)).await;
+    }
+}
+
+#[tokio::test]
+async fn human_takeover_settles_and_unblocks_project_queue_and_restart_reconciles_ready_launch_window()
+ {
+    let repo = tempfile::tempdir().unwrap();
+    std::fs::write(repo.path().join("README.md"), "# Takeover Queue Repo\n").unwrap();
+
+    let mut host = Host::start().await;
+    let mut client = host.client().await;
+    let project = match ask(
+        &mut client,
+        Request::AddProject {
+            path: repo.path().to_string_lossy().into_owned(),
+            name: Some("TakeoverSlotRepo".into()),
+        },
+    )
+    .await
+    {
+        Response::Project { project } => project,
+        other => panic!("unexpected: {other:?}"),
+    };
+    let pid = project.id.clone();
+
+    let brain = ProgrammableBrainServer::start(move |body, idx| {
+        let messages = body["messages"].as_array().cloned().unwrap_or_default();
+        let last_str = serde_json::to_string(messages.last().unwrap_or(&Value::Null)).unwrap();
+        if last_str.contains("PLAN_TWO_SAME_PROJ") {
+            return json!({
+                "id": format!("m_{idx}"),
+                "type": "message",
+                "role": "assistant",
+                "content": [{
+                    "type": "tool_use",
+                    "id": format!("t_two_{idx}"),
+                    "name": "propose_task_plan",
+                    "input": {
+                        "title": "同仓库双任务",
+                        "items": [
+                            { "item_id": "t1", "project_id": pid, "title": "任务一（将被接管）", "goal_prompt": "queue-slow", "done_when": "ok" },
+                            { "item_id": "t2", "project_id": pid, "title": "任务二（接管完成后续跑）", "goal_prompt": "write-file:after-takeover.txt:unblocked-ok", "done_when": "ok" }
+                        ]
+                    }
+                }],
+                "stop_reason": "tool_use"
+            });
+        }
+        if last_str.contains("PLAN_CRASH_PAIR") {
+            return json!({
+                "id": format!("m_{idx}"),
+                "type": "message",
+                "role": "assistant",
+                "content": [{
+                    "type": "tool_use",
+                    "id": format!("t_crash_{idx}"),
+                    "name": "propose_task_plan",
+                    "input": {
+                        "title": "崩溃恢复对账",
+                        "items": [
+                            { "item_id": "c-uncommitted", "project_id": pid, "title": "未提交请求崩溃", "goal_prompt": "write-file:requeued.txt:recovered-ok", "done_when": "ok" },
+                            { "item_id": "c-committed", "project_id": pid, "title": "已记录请求崩溃", "goal_prompt": "write-file:never-replay.txt:replayed-bad", "done_when": "ok" }
+                        ]
+                    }
+                }],
+                "stop_reason": "tool_use"
+            });
+        }
+        json!({
+            "id": format!("m_{idx}"),
+            "type": "message",
+            "role": "assistant",
+            "content": [{ "type": "text", "text": "ok" }],
+            "stop_reason": "end_turn"
+        })
+    })
+    .await;
+
+    let assistant_id = match ask(
+        &mut client,
+        Request::CreateAssistant {
+            input: base_assistant_input("并发与恢复管家", vec![project.id.clone()]),
+        },
+    )
+    .await
+    {
+        Response::AssistantDetail { detail } => detail.summary.id,
+        other => panic!("unexpected: {other:?}"),
+    };
+
+    let _ = ask(
+        &mut client,
+        Request::SendAssistantMessage {
+            assistant_id: assistant_id.clone(),
+            request_id: "r-two".into(),
+            text: "PLAN_TWO_SAME_PROJ".into(),
+            control_provider: Some(brain.snapshot_with_id("prov-brain-1")),
+        },
+    )
+    .await;
+    let dec_id = {
+        let deadline = Instant::now() + Duration::from_secs(6);
+        loop {
+            let Response::AssistantDetail { detail } = ask(
+                &mut client,
+                Request::GetAssistant {
+                    assistant_id: assistant_id.clone(),
+                    control_provider: None,
+                    worker_provider: None,
+                },
+            )
+            .await
+            else {
+                panic!("detail");
+            };
+            if let Some(AssistantDecisionItem::TaskPlan { decision_id, .. }) =
+                detail.pending_decisions.first()
+            {
+                break decision_id.clone();
+            }
+            assert!(Instant::now() < deadline, "waiting for two-task plan");
+            tokio::time::sleep(Duration::from_millis(40)).await;
+        }
+    };
+
+    let sid_t1 = uuid::Uuid::new_v4().to_string();
+    let sid_t2 = uuid::Uuid::new_v4().to_string();
+    let _ = ask(
+        &mut client,
+        Request::DecideAssistantPlan {
+            assistant_id: assistant_id.clone(),
+            decision_id: dec_id,
+            approved: true,
+            approved_launches: vec![
+                ApprovedPlanTaskLaunch {
+                    item_id: "t1".into(),
+                    session_id: sid_t1.clone(),
+                },
+                ApprovedPlanTaskLaunch {
+                    item_id: "t2".into(),
+                    session_id: sid_t2.clone(),
+                },
+            ],
+            control_provider: Some(brain.snapshot_with_id("prov-brain-1")),
+            worker_provider: Some(TurnProvider::Cli),
+        },
+    )
+    .await;
+
+    let _ = wait(&mut client, &sid_t1, Status::Running).await;
+    // Human takes over `t1` while it is busy!
+    assert!(matches!(
+        queue_send(
+            &mut client,
+            &sid_t1,
+            "human-takeover-turn",
+            "echo-reply:human-finished"
+        )
+        .await,
+        Response::MessageQueued { duplicate: false }
+    ));
+
+    // Release `t1`; once both the initial turn and human queued turn complete, `t1` MUST settle
+    // and release the project slot so `t2` runs and writes `after-takeover.txt`!
+    std::fs::write(repo.path().join("queue-release"), "ok").unwrap();
+    let unblock_deadline = Instant::now() + Duration::from_secs(12);
+    loop {
+        let Response::AssistantTasks { tasks, .. } = ask(
+            &mut client,
+            Request::ListAssistantTasks {
+                assistant_id: assistant_id.clone(),
+                filter: ManagedTaskFilter::All,
+                limit: Some(10),
+                before: None,
+            },
+        )
+        .await
+        else {
+            panic!("tasks");
+        };
+        let r1 = tasks.iter().find(|t| t.session_id == sid_t1).unwrap();
+        let r2 = tasks.iter().find(|t| t.session_id == sid_t2).unwrap();
+        if r1.status == ManagedTaskStatus::Accepted && r2.status == ManagedTaskStatus::Accepted {
+            assert_eq!(r1.stewardship_mode, StewardshipMode::HumanTakeover);
+            assert_eq!(
+                r1.attribution_state,
+                ChangeAttributionState::SharedOrIncomplete
+            );
+            break;
+        }
+        assert!(
+            Instant::now() < unblock_deadline,
+            "human_takeover task must settle and unblock second task on same project: t1={:?}, t2={:?}",
+            r1.status,
+            r2.status
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(
+        std::fs::read_to_string(repo.path().join("after-takeover.txt")).unwrap(),
+        "unblocked-ok"
+    );
+
+    // Pause assistant so we can approve 2 tasks in `Queued`, stop server, simulate crash window, and restart!
+    let _ = ask(
+        &mut client,
+        Request::SetAssistantPaused {
+            assistant_id: assistant_id.clone(),
+            paused: true,
+        },
+    )
+    .await;
+    let _ = ask(
+        &mut client,
+        Request::SendAssistantMessage {
+            assistant_id: assistant_id.clone(),
+            request_id: "r-crash".into(),
+            text: "PLAN_CRASH_PAIR".into(),
+            control_provider: Some(brain.snapshot_with_id("prov-brain-1")),
+        },
+    )
+    .await;
+    let crash_dec_id = {
+        let deadline = Instant::now() + Duration::from_secs(6);
+        loop {
+            let Response::AssistantDetail { detail } = ask(
+                &mut client,
+                Request::GetAssistant {
+                    assistant_id: assistant_id.clone(),
+                    control_provider: None,
+                    worker_provider: None,
+                },
+            )
+            .await
+            else {
+                panic!("detail");
+            };
+            if let Some(AssistantDecisionItem::TaskPlan { decision_id, .. }) =
+                detail.pending_decisions.first()
+            {
+                break decision_id.clone();
+            }
+            assert!(Instant::now() < deadline, "waiting for crash plan");
+            tokio::time::sleep(Duration::from_millis(40)).await;
+        }
+    };
+    let sid_uncommitted = uuid::Uuid::new_v4().to_string();
+    let sid_committed = uuid::Uuid::new_v4().to_string();
+    let _ = ask(
+        &mut client,
+        Request::DecideAssistantPlan {
+            assistant_id: assistant_id.clone(),
+            decision_id: crash_dec_id,
+            approved: true,
+            approved_launches: vec![
+                ApprovedPlanTaskLaunch {
+                    item_id: "c-uncommitted".into(),
+                    session_id: sid_uncommitted.clone(),
+                },
+                ApprovedPlanTaskLaunch {
+                    item_id: "c-committed".into(),
+                    session_id: sid_committed.clone(),
+                },
+            ],
+            control_provider: Some(brain.snapshot_with_id("prov-brain-1")),
+            worker_provider: Some(TurnProvider::Cli),
+        },
+    )
+    .await;
+
+    drop(client);
+    let _ = kill(Pid::from_raw(host.process.id() as i32), Signal::SIGINT);
+    let _ = host.process.wait();
+
+    // Simulate crash between `ManagedTask -> running` and `Session -> running`:
+    // - `sid_uncommitted`: `ManagedTask = running`, `Session = ready`, NO `asst-launch` request row -> MUST re-queue & run!
+    // - `sid_committed`: `ManagedTask = running`, `Session = ready`, WITH `asst-launch` request row -> MUST fail without replay!
+    {
+        let conn = rusqlite::Connection::open(host.directory.path().join("state.sqlite")).unwrap();
+        conn.execute(
+            "UPDATE assistants SET status = 'armed_idle', pause_reason = NULL WHERE id = ?1",
+            [&assistant_id],
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE assistant_managed_tasks SET status = 'running' WHERE session_id IN (?1, ?2)",
+            rusqlite::params![sid_uncommitted, sid_committed],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO requests(id, session_id, text) VALUES (?1, ?2, 'crash-recorded')",
+            rusqlite::params![format!("asst-launch:{sid_committed}:1"), sid_committed],
+        )
+        .unwrap();
+    }
+
+    host.process = Host::spawn(host.directory.path(), &[]);
+    host.wait_ready().await;
+    let mut client2 = host.client().await;
+
+    let recover_deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let Response::AssistantTasks { tasks, .. } = ask(
+            &mut client2,
+            Request::ListAssistantTasks {
+                assistant_id: assistant_id.clone(),
+                filter: ManagedTaskFilter::All,
+                limit: Some(10),
+                before: None,
+            },
+        )
+        .await
+        else {
+            panic!("tasks");
+        };
+        let u = tasks
+            .iter()
+            .find(|t| t.session_id == sid_uncommitted)
+            .unwrap();
+        let c = tasks
+            .iter()
+            .find(|t| t.session_id == sid_committed)
+            .unwrap();
+        if u.status == ManagedTaskStatus::Accepted && c.status == ManagedTaskStatus::Failed {
+            break;
+        }
+        assert!(
+            Instant::now() < recover_deadline,
+            "expected uncommitted=Accepted and committed=Failed, got u={:?}, c={:?}",
+            u.status,
+            c.status
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(
+        std::fs::read_to_string(repo.path().join("requeued.txt")).unwrap(),
+        "recovered-ok"
+    );
+    assert!(
+        !repo.path().join("never-replay.txt").exists(),
+        "already-recorded launch request must never auto-replay after restart"
+    );
+}
+
+#[tokio::test]
+async fn credential_connection_isolation_paused_precedence_cli_env_and_empty_model_response_are_enforced()
+ {
+    let repo = tempfile::tempdir().unwrap();
+    std::fs::write(repo.path().join("README.md"), "# Cred Isolation\n").unwrap();
+
+    let host = Host::start().await;
+    let mut conn_a = host.client().await;
+    let project = match ask(
+        &mut conn_a,
+        Request::AddProject {
+            path: repo.path().to_string_lossy().into_owned(),
+            name: Some("CredRepo".into()),
+        },
+    )
+    .await
+    {
+        Response::Project { project } => project,
+        other => panic!("unexpected: {other:?}"),
+    };
+    let pid = project.id.clone();
+
+    let brain = ProgrammableBrainServer::start(move |body, idx| {
+        let messages = body["messages"].as_array().cloned().unwrap_or_default();
+        let last_str = serde_json::to_string(messages.last().unwrap_or(&Value::Null)).unwrap();
+        if last_str.contains("EMPTY_REPLY") {
+            return json!({
+                "id": format!("m_{idx}"),
+                "type": "message",
+                "role": "assistant",
+                "content": [],
+                "stop_reason": "end_turn"
+            });
+        }
+        if last_str.contains("PLAN_SHARED_CRED") {
+            return json!({
+                "id": format!("m_{idx}"),
+                "type": "message",
+                "role": "assistant",
+                "content": [{
+                    "type": "tool_use",
+                    "id": format!("t_sc_{idx}"),
+                    "name": "propose_task_plan",
+                    "input": {
+                        "title": "共享凭据任务",
+                        "items": [
+                            { "item_id": "sc-1", "project_id": pid, "title": "写入", "goal_prompt": "write-file:sc.txt:ran", "done_when": "ok" }
+                        ]
+                    }
+                }],
+                "stop_reason": "tool_use"
+            });
+        }
+        if last_str.contains("PLAN_CLI_ENV") {
+            return json!({
+                "id": format!("m_{idx}"),
+                "type": "message",
+                "role": "assistant",
+                "content": [{
+                    "type": "tool_use",
+                    "id": format!("t_env_{idx}"),
+                    "name": "propose_task_plan",
+                    "input": {
+                        "title": "CLI 环境变量任务",
+                        "items": [
+                            { "item_id": "env-1", "project_id": pid, "title": "读取环境", "goal_prompt": "echo-env:CUSTOM_ASST_WORKER_ENV", "done_when": "ok" }
+                        ]
+                    }
+                }],
+                "stop_reason": "tool_use"
+            });
+        }
+        json!({
+            "id": format!("m_{idx}"),
+            "type": "message",
+            "role": "assistant",
+            "content": [{ "type": "text", "text": "收到。" }],
+            "stop_reason": "end_turn"
+        })
+    })
+    .await;
+
+    let mut shared_input = base_assistant_input("凭据隔离管家", vec![project.id.clone()]);
+    shared_input.worker_credential_mode = AssistantWorkerCredentialMode::SharedProvider;
+    let assistant_id = match ask(
+        &mut conn_a,
+        Request::CreateAssistant {
+            input: shared_input,
+        },
+    )
+    .await
+    {
+        Response::AssistantDetail { detail } => detail.summary.id,
+        other => panic!("unexpected: {other:?}"),
+    };
+
+    // 1. Empty model response must record a failed `TurnState` instead of fake `"已完成当前状态检查。"`.
+    let _ = ask(
+        &mut conn_a,
+        Request::SendAssistantMessage {
+            assistant_id: assistant_id.clone(),
+            request_id: "r-empty".into(),
+            text: "EMPTY_REPLY".into(),
+            control_provider: Some(brain.snapshot_with_id("prov-brain-1")),
+        },
+    )
+    .await;
+    let empty_deadline = Instant::now() + Duration::from_secs(6);
+    loop {
+        let Response::AssistantEvents { events, .. } = ask(
+            &mut conn_a,
+            Request::AssistantHistory {
+                assistant_id: assistant_id.clone(),
+                before_seq: None,
+                limit: Some(24),
+            },
+        )
+        .await
+        else {
+            panic!("history");
+        };
+        let has_fake_text = events.iter().any(|ev| {
+            matches!(
+                &ev.event,
+                continue_protocol::AssistantEventKind::AssistantText { text, .. }
+                    if text.contains("已完成当前状态检查")
+            )
+        });
+        assert!(
+            !has_fake_text,
+            "empty LLM response must never fabricate success text"
+        );
+        if events.iter().any(|ev| {
+            matches!(
+                &ev.event,
+                continue_protocol::AssistantEventKind::TurnState { failed: true, .. }
+            )
+        }) {
+            break;
+        }
+        assert!(
+            Instant::now() < empty_deadline,
+            "waiting for failed TurnState on empty LLM reply"
+        );
+        tokio::time::sleep(Duration::from_millis(40)).await;
+    }
+
+    // 2. Propose plan, pause Assistant, approve on `conn_a` (supplying both Brain & Worker snapshots),
+    // then open `conn_b` sending ONLY Brain snapshot, and drop `conn_a`!
+    let _ = ask(
+        &mut conn_a,
+        Request::SendAssistantMessage {
+            assistant_id: assistant_id.clone(),
+            request_id: "r-sc".into(),
+            text: "PLAN_SHARED_CRED".into(),
+            control_provider: Some(brain.snapshot_with_id("prov-brain-1")),
+        },
+    )
+    .await;
+    let sc_dec_id = {
+        let deadline = Instant::now() + Duration::from_secs(6);
+        loop {
+            let Response::AssistantDetail { detail } = ask(
+                &mut conn_a,
+                Request::GetAssistant {
+                    assistant_id: assistant_id.clone(),
+                    control_provider: None,
+                    worker_provider: None,
+                },
+            )
+            .await
+            else {
+                panic!("detail");
+            };
+            if let Some(AssistantDecisionItem::TaskPlan { decision_id, .. }) =
+                detail.pending_decisions.first()
+            {
+                break decision_id.clone();
+            }
+            assert!(Instant::now() < deadline, "waiting for shared cred plan");
+            tokio::time::sleep(Duration::from_millis(40)).await;
+        }
+    };
+
+    let _ = ask(
+        &mut conn_a,
+        Request::SetAssistantPaused {
+            assistant_id: assistant_id.clone(),
+            paused: true,
+        },
+    )
+    .await;
+
+    let sid_sc = uuid::Uuid::new_v4().to_string();
+    let snap = brain.snapshot_with_id("prov-brain-1");
+    let _ = ask(
+        &mut conn_a,
+        Request::DecideAssistantPlan {
+            assistant_id: assistant_id.clone(),
+            decision_id: sc_dec_id,
+            approved: true,
+            approved_launches: vec![ApprovedPlanTaskLaunch {
+                item_id: "sc-1".into(),
+                session_id: sid_sc.clone(),
+            }],
+            control_provider: Some(snap.clone()),
+            worker_provider: Some(TurnProvider::Snapshot(snap.clone())),
+        },
+    )
+    .await;
+
+    let mut conn_b = host.client().await;
+    let _ = ask(
+        &mut conn_b,
+        Request::SendAssistantMessage {
+            assistant_id: assistant_id.clone(),
+            request_id: "r-connb-brain-only".into(),
+            text: "仅提供控制面快照".into(),
+            control_provider: Some(snap.clone()),
+        },
+    )
+    .await;
+
+    // Wait for `conn_b`'s message turn to finish, then drop `conn_a`!
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    drop(conn_a);
+    tokio::time::sleep(Duration::from_millis(120)).await;
+
+    // While `Paused`, missing Worker credentials MUST NOT overwrite `Paused` and MUST NOT spin `state_seq`!
+    let seq_paused_1: i64 = {
+        let conn = rusqlite::Connection::open(host.directory.path().join("state.sqlite")).unwrap();
+        let (st, seq): (String, i64) = conn
+            .query_row(
+                "SELECT status, state_seq FROM assistants WHERE id = ?1",
+                [&assistant_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(
+            st, "paused",
+            "missing Worker credentials must never overwrite Paused"
+        );
+        seq
+    };
+    tokio::time::sleep(Duration::from_millis(180)).await;
+    let seq_paused_2: i64 = {
+        let conn = rusqlite::Connection::open(host.directory.path().join("state.sqlite")).unwrap();
+        conn.query_row(
+            "SELECT state_seq FROM assistants WHERE id = ?1",
+            [&assistant_id],
+            |r| r.get(0),
+        )
+        .unwrap()
+    };
+    assert_eq!(
+        seq_paused_1, seq_paused_2,
+        "Paused Assistant with missing credentials must not spin state_seq"
+    );
+
+    // Unpause on `conn_b`: since `conn_a` disconnected and `conn_b` never supplied `worker_provider`,
+    // the queued task MUST NOT inherit `conn_a`'s Worker snapshot — it transitions once to `AwaitingCredentials` without spinning!
+    let _ = ask(
+        &mut conn_b,
+        Request::SetAssistantPaused {
+            assistant_id: assistant_id.clone(),
+            paused: false,
+        },
+    )
+    .await;
+    let await_deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let Response::AssistantDetail { detail } = ask(
+            &mut conn_b,
+            Request::GetAssistant {
+                assistant_id: assistant_id.clone(),
+                control_provider: None,
+                worker_provider: None,
+            },
+        )
+        .await
+        else {
+            panic!("detail");
+        };
+        if detail.summary.status == AssistantStatus::AwaitingCredentials {
+            break;
+        }
+        assert!(
+            Instant::now() < await_deadline,
+            "expected AwaitingCredentials after conn_a dropped, got {:?}",
+            detail.summary.status
+        );
+        tokio::time::sleep(Duration::from_millis(40)).await;
+    }
+    assert!(
+        !repo.path().join("sc.txt").exists(),
+        "conn_b must never inherit conn_a's Worker snapshot after conn_a disconnected"
+    );
+    let seq_await_1: i64 = {
+        let conn = rusqlite::Connection::open(host.directory.path().join("state.sqlite")).unwrap();
+        conn.query_row(
+            "SELECT state_seq FROM assistants WHERE id = ?1",
+            [&assistant_id],
+            |r| r.get(0),
+        )
+        .unwrap()
+    };
+    tokio::time::sleep(Duration::from_millis(180)).await;
+    let seq_await_2: i64 = {
+        let conn = rusqlite::Connection::open(host.directory.path().join("state.sqlite")).unwrap();
+        conn.query_row(
+            "SELECT state_seq FROM assistants WHERE id = ?1",
+            [&assistant_id],
+            |r| r.get(0),
+        )
+        .unwrap()
+    };
+    assert_eq!(
+        seq_await_1, seq_await_2,
+        "AwaitingCredentials status must be idempotent without 25ms DB write spin-loop"
+    );
+
+    // 3. CLI Worker mode MUST preserve Desktop-attached custom `AgentEnvironment` (`TurnProvider::Configured`)!
+    let cli_asst_id = match ask(
+        &mut conn_b,
+        Request::CreateAssistant {
+            input: base_assistant_input("CLI 环境变量管家", vec![project.id.clone()]),
+        },
+    )
+    .await
+    {
+        Response::AssistantDetail { detail } => detail.summary.id,
+        other => panic!("unexpected: {other:?}"),
+    };
+    let _ = ask(
+        &mut conn_b,
+        Request::SendAssistantMessage {
+            assistant_id: cli_asst_id.clone(),
+            request_id: "r-cli-env".into(),
+            text: "PLAN_CLI_ENV".into(),
+            control_provider: Some(snap.clone()),
+        },
+    )
+    .await;
+    let env_dec_id = {
+        let deadline = Instant::now() + Duration::from_secs(6);
+        loop {
+            let Response::AssistantDetail { detail } = ask(
+                &mut conn_b,
+                Request::GetAssistant {
+                    assistant_id: cli_asst_id.clone(),
+                    control_provider: None,
+                    worker_provider: None,
+                },
+            )
+            .await
+            else {
+                panic!("detail");
+            };
+            if let Some(AssistantDecisionItem::TaskPlan { decision_id, .. }) =
+                detail.pending_decisions.first()
+            {
+                break decision_id.clone();
+            }
+            assert!(Instant::now() < deadline, "waiting for cli env plan");
+            tokio::time::sleep(Duration::from_millis(40)).await;
+        }
+    };
+    let sid_env = uuid::Uuid::new_v4().to_string();
+    let mut env_map = BTreeMap::new();
+    env_map.insert(
+        "CUSTOM_ASST_WORKER_ENV".to_owned(),
+        "desktop-env-applied-42".to_owned(),
+    );
+    let _ = ask(
+        &mut conn_b,
+        Request::DecideAssistantPlan {
+            assistant_id: cli_asst_id.clone(),
+            decision_id: env_dec_id,
+            approved: true,
+            approved_launches: vec![ApprovedPlanTaskLaunch {
+                item_id: "env-1".into(),
+                session_id: sid_env.clone(),
+            }],
+            control_provider: Some(snap),
+            worker_provider: Some(TurnProvider::Configured {
+                provider: None,
+                environment: continue_protocol::AgentEnvironment(env_map),
+            }),
+        },
+    )
+    .await;
+    let env_deadline = Instant::now() + Duration::from_secs(8);
+    loop {
+        let Response::AssistantTasks { tasks, .. } = ask(
+            &mut conn_b,
+            Request::ListAssistantTasks {
+                assistant_id: cli_asst_id.clone(),
+                filter: ManagedTaskFilter::All,
+                limit: Some(10),
+                before: None,
+            },
+        )
+        .await
+        else {
+            panic!("tasks");
+        };
+        if let Some(t) = tasks.iter().find(|t| t.session_id == sid_env)
+            && t.status == ManagedTaskStatus::Accepted
+        {
+            assert_eq!(
+                t.last_verdict.as_deref(),
+                Some("CUSTOM_ASST_WORKER_ENV=desktop-env-applied-42"),
+                "CLI mode Worker must receive Desktop-configured AgentEnvironment"
+            );
+            break;
+        }
+        assert!(Instant::now() < env_deadline, "waiting for CLI env worker");
+        tokio::time::sleep(Duration::from_millis(40)).await;
+    }
+}
+
+#[tokio::test]
+async fn private_sibling_dirs_in_git_and_snapshots_reverse_long_turn_summaries_and_2mib_event_pagination()
+ {
+    // Build a synthetic `$HOME` Git repository whose `.latte/continue/data` is the live server `state_dir`,
+    // with sibling `.latte/continue/{config,cache,workspaces}` containing tracked & dirty secrets!
+    let fake_home = tempfile::Builder::new()
+        .prefix("ct-home-")
+        .tempdir_in("/tmp")
+        .unwrap();
+    let state_data_dir = fake_home.path().join(".latte/continue/data");
+    let state_cfg_dir = fake_home.path().join(".latte/continue/config");
+    let state_cache_dir = fake_home.path().join(".latte/continue/cache");
+    let state_ws_dir = fake_home.path().join(".latte/continue/workspaces");
+    std::fs::create_dir_all(&state_data_dir).unwrap();
+    std::fs::create_dir_all(&state_cfg_dir).unwrap();
+    std::fs::create_dir_all(&state_cache_dir).unwrap();
+    std::fs::create_dir_all(&state_ws_dir).unwrap();
+    std::fs::create_dir_all(fake_home.path().join("src")).unwrap();
+
+    Command::new("git")
+        .args(["init", "-q"])
+        .current_dir(fake_home.path())
+        .status()
+        .unwrap();
+    Command::new("git")
+        .args(["config", "user.email", "test@example.com"])
+        .current_dir(fake_home.path())
+        .status()
+        .unwrap();
+    Command::new("git")
+        .args(["config", "user.name", "Test"])
+        .current_dir(fake_home.path())
+        .status()
+        .unwrap();
+
+    std::fs::write(fake_home.path().join("src/public.txt"), "v1\n").unwrap();
+    std::fs::write(
+        state_cfg_dir.join("providers.json"),
+        "{\"apiKey\":\"v1\"}\n",
+    )
+    .unwrap();
+    std::fs::write(state_cache_dir.join("oauth.json"), "{\"token\":\"v1\"}\n").unwrap();
+    std::fs::write(fake_home.path().join("lease.json"), "{\"lease\":\"v1\"}\n").unwrap();
+    Command::new("git")
+        .args([
+            "add",
+            "-f",
+            "src/public.txt",
+            ".latte/continue/config/providers.json",
+            ".latte/continue/cache/oauth.json",
+            "lease.json",
+        ])
+        .current_dir(fake_home.path())
+        .status()
+        .unwrap();
+    Command::new("git")
+        .args(["commit", "-q", "-m", "init"])
+        .current_dir(fake_home.path())
+        .status()
+        .unwrap();
+
+    // Modify both public and protected files before starting the server inside `state_data_dir`.
+    std::fs::write(fake_home.path().join("src/public.txt"), "v2-public\n").unwrap();
+    std::fs::write(
+        state_cfg_dir.join("providers.json"),
+        "{\"apiKey\":\"SUPER_SECRET_CFG_KEY\"}\n",
+    )
+    .unwrap();
+    std::fs::write(
+        state_cache_dir.join("oauth.json"),
+        "{\"token\":\"SUPER_SECRET_CACHE_TOKEN\"}\n",
+    )
+    .unwrap();
+    std::fs::write(
+        state_ws_dir.join("scratch.txt"),
+        "SUPER_SECRET_WORKSPACE_NOTE\n",
+    )
+    .unwrap();
+    std::fs::write(
+        fake_home.path().join("lease.json"),
+        "{\"lease\":\"SUPER_SECRET_LEASE\"}\n",
+    )
+    .unwrap();
+
+    let server_child = Host::spawn(&state_data_dir, &[]);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !state_data_dir.join("control.sock").exists() {
+        assert!(
+            Instant::now() < deadline,
+            "custom state_dir readiness timeout"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    struct ChildGuard(Child);
+    impl Drop for ChildGuard {
+        fn drop(&mut self) {
+            let _ = kill(Pid::from_raw(self.0.id() as i32), Signal::SIGINT);
+            let _ = self.0.wait();
+        }
+    }
+    let _guard = ChildGuard(server_child);
+
+    let bridge = common::fixture_bridge::prepare(
+        &state_data_dir,
+        &[],
+        Path::new(env!("CARGO_BIN_EXE_latte-continue-server")),
+    );
+    let mut client = Client::local(&bridge, Some(&state_data_dir)).await.unwrap();
+
+    let home_proj = match ask(
+        &mut client,
+        Request::AddProject {
+            path: fake_home.path().to_string_lossy().into_owned(),
+            name: Some("HomeProject".into()),
+        },
+    )
+    .await
+    {
+        Response::Project { project } => project,
+        other => panic!("unexpected: {other:?}"),
+    };
+
+    // 1. Verify `GitReview`, `GitReviewDiff`, and `Diff` exclude `.latte/continue/{data,config,cache,workspaces}`, `lease.json`, and `*.sock`!
+    let Response::GitReview { review } = ask(
+        &mut client,
+        Request::GitReview {
+            project_id: home_proj.id.clone(),
+            scope: continue_protocol::GitReviewScope::Worktree,
+            base: None,
+            repo_path: None,
+            ack_rev: None,
+        },
+    )
+    .await
+    else {
+        panic!("expected GitReview");
+    };
+    let review_paths: Vec<&str> = review.entries.iter().map(|e| e.path.as_str()).collect();
+    assert_eq!(
+        review_paths,
+        vec!["src/public.txt"],
+        "GitReview must exclude protected sibling directories, lease.json, and *.sock: {review_paths:?}"
+    );
+
+    assert!(
+        matches!(
+            ask(
+                &mut client,
+                Request::GitReviewDiff {
+                    project_id: home_proj.id.clone(),
+                    scope: continue_protocol::GitReviewScope::Worktree,
+                    base: None,
+                    head: review.head.clone(),
+                    path: ".latte/continue/config/providers.json".into(),
+                    full_context: false,
+                    repo_path: None,
+                }
+            )
+            .await,
+            Response::Error { .. }
+        ),
+        "GitReviewDiff must reject protected .latte/continue/config paths"
+    );
+
+    let Response::Content {
+        text: full_diff, ..
+    } = ask(
+        &mut client,
+        Request::Diff {
+            project_id: home_proj.id.clone(),
+        },
+    )
+    .await
+    else {
+        panic!("expected Diff Content");
+    };
+    assert!(full_diff.contains("src/public.txt") && full_diff.contains("v2-public"));
+    for forbidden in [
+        "providers.json",
+        "SUPER_SECRET_CFG_KEY",
+        "oauth.json",
+        "SUPER_SECRET_CACHE_TOKEN",
+        "SUPER_SECRET_WORKSPACE_NOTE",
+        "lease.json",
+        "SUPER_SECRET_LEASE",
+        "control.sock",
+    ] {
+        assert!(
+            !full_diff.contains(forbidden),
+            "Request::Diff leaked protected artifact `{forbidden}`: {full_diff}"
+        );
+    }
+
+    // Also verify `task_changes` snapshot across a Worker turn in `HomeProject` excludes sibling secrets!
+    let sess = match ask(
+        &mut client,
+        Request::CreateSession {
+            project_id: Some(home_proj.id.clone()),
+            agent: "claude".into(),
+            provider_selection: None,
+            provider_name: None,
+        },
+    )
+    .await
+    {
+        Response::Session { session } => session,
+        other => panic!("unexpected: {other:?}"),
+    };
+    let _ = send(
+        &mut client,
+        &sess.id,
+        "turn-1-long",
+        "multi-event:130:EARLY_TURN_ONE_PROGRESS",
+    )
+    .await;
+    let _ = wait(&mut client, &sess.id, Status::Completed).await;
+
+    // Mutate a sibling config file AND write a public file in turn 2 so >260 total events exist in `sess.id`!
+    std::fs::write(
+        state_cfg_dir.join("providers.json"),
+        "{\"apiKey\":\"ROTATED_SECRET_DURING_TASK\"}\n",
+    )
+    .unwrap();
+    let _ = send(
+        &mut client,
+        &sess.id,
+        "turn-2-final",
+        "write-file:src/turn2.txt:FINAL_PUBLIC_OUTPUT",
+    )
+    .await;
+    let _ = wait(&mut client, &sess.id, Status::Completed).await;
+
+    let Response::ChangeSummary { summary } = ask(
+        &mut client,
+        Request::ChangeSummary {
+            project_id: home_proj.id.clone(),
+            session_id: Some(sess.id.clone()),
+            path: None,
+            offset: None,
+            ack_rev: None,
+        },
+    )
+    .await
+    else {
+        panic!("expected ChangeSummary");
+    };
+    let snap_paths: Vec<&str> = summary.entries.iter().map(|e| e.path.as_str()).collect();
+    assert!(
+        snap_paths.contains(&"src/turn2.txt")
+            && !snap_paths
+                .iter()
+                .any(|p| p.contains(".latte") || p.contains("lease.json") || p.ends_with(".sock")),
+        "task_changes ChangeSummary must exclude sibling config/cache/workspaces and lease.json: {snap_paths:?}"
+    );
+
+    // 2. Verify >260-event session `task_inspect` and `last_verdict` report Turn 2 (`wrote:src/turn2.txt`), NEVER Turn 1 (`EARLY_TURN_ONE_PROGRESS`)!
+    let sess_id_for_inspect = sess.id.clone();
+    let brain = ProgrammableBrainServer::start(move |body, idx| {
+        let messages = body["messages"].as_array().cloned().unwrap_or_default();
+        let last_str = serde_json::to_string(messages.last().unwrap_or(&Value::Null)).unwrap();
+        if last_str.contains("INSPECT_LONG_SESSION") {
+            return json!({
+                "id": format!("m_{idx}"),
+                "type": "message",
+                "role": "assistant",
+                "content": [{
+                    "type": "tool_use",
+                    "id": format!("t_long_{idx}"),
+                    "name": "task_inspect",
+                    "input": { "session_id": sess_id_for_inspect }
+                }],
+                "stop_reason": "tool_use"
+            });
+        }
+        if last_str.contains("tool_result") {
+            return json!({
+                "id": format!("m_{idx}"),
+                "type": "message",
+                "role": "assistant",
+                "content": [{ "type": "text", "text": format!("TOOL_RESULT_ECHO:{last_str}") }],
+                "stop_reason": "end_turn"
+            });
+        }
+        json!({
+            "id": format!("m_{idx}"),
+            "type": "message",
+            "role": "assistant",
+            "content": [{ "type": "text", "text": "已核对。" }],
+            "stop_reason": "end_turn"
+        })
+    })
+    .await;
+
+    let assistant_id = match ask(
+        &mut client,
+        Request::CreateAssistant {
+            input: base_assistant_input("长会话与分页管家", vec![home_proj.id.clone()]),
+        },
+    )
+    .await
+    {
+        Response::AssistantDetail { detail } => detail.summary.id,
+        other => panic!("unexpected: {other:?}"),
+    };
+    let _ = ask(
+        &mut client,
+        Request::AdoptManagedSession {
+            assistant_id: assistant_id.clone(),
+            session_id: sess.id.clone(),
+            done_when: Some("核对最终输出".into()),
+        },
+    )
+    .await;
+
+    let _ = ask(
+        &mut client,
+        Request::SendAssistantMessage {
+            assistant_id: assistant_id.clone(),
+            request_id: "r-long-inspect".into(),
+            text: "INSPECT_LONG_SESSION".into(),
+            control_provider: Some(brain.snapshot_with_id("prov-brain-1")),
+        },
+    )
+    .await;
+    let long_deadline = Instant::now() + Duration::from_secs(6);
+    loop {
+        let Response::AssistantEvents { events, .. } = ask(
+            &mut client,
+            Request::AssistantHistory {
+                assistant_id: assistant_id.clone(),
+                before_seq: None,
+                limit: Some(24),
+            },
+        )
+        .await
+        else {
+            panic!("history");
+        };
+        if let Some(out) = events.iter().rev().find_map(|ev| match &ev.event {
+            continue_protocol::AssistantEventKind::AssistantText { text, .. }
+                if text.starts_with("TOOL_RESULT_ECHO:") =>
+            {
+                Some(text.clone())
+            }
+            _ => None,
+        }) {
+            let echoed_json = out.strip_prefix("TOOL_RESULT_ECHO:").unwrap();
+            let parsed_msg: Value = serde_json::from_str(echoed_json).unwrap();
+            let tool_payload_str = parsed_msg["content"][0]["content"].as_str().unwrap();
+            let inspect_json: Value = serde_json::from_str(tool_payload_str).unwrap();
+            let recent_msgs = inspect_json["recent_assistant_messages"]
+                .as_array()
+                .unwrap();
+            assert_eq!(
+                recent_msgs,
+                &vec![json!("wrote:src/turn2.txt")],
+                "task_inspect on >260-event session must read the latest turn in reverse, got: {inspect_json}"
+            );
+            break;
+        }
+        assert!(
+            Instant::now() < long_deadline,
+            "waiting for long session task_inspect"
+        );
+        tokio::time::sleep(Duration::from_millis(40)).await;
+    }
+
+    // 3. Send 16 × 124 KiB user messages (~2.03 MiB raw > 2 MiB MAX_FRAME if unpaginated)
+    // and verify both `AssistantHistory(limit: 64)` and `PollAssistantSync` succeed under `MAX_FRAME` with `has_more = true`!
+    let _ = ask(
+        &mut client,
+        Request::SetAssistantPaused {
+            assistant_id: assistant_id.clone(),
+            paused: true,
+        },
+    )
+    .await;
+    for i in 0..16 {
+        let payload_124k = format!("MSG-{i:02}:{}", "X".repeat(124 * 1024));
+        assert!(matches!(
+            ask(
+                &mut client,
+                Request::SendAssistantMessage {
+                    assistant_id: assistant_id.clone(),
+                    request_id: format!("bulk-124k-{i}"),
+                    text: payload_124k,
+                    control_provider: None,
+                }
+            )
+            .await,
+            Response::Accepted { duplicate: false }
+        ));
+    }
+
+    let hist_page = ask(
+        &mut client,
+        Request::AssistantHistory {
+            assistant_id: assistant_id.clone(),
+            before_seq: None,
+            limit: Some(64),
+        },
+    )
+    .await;
+    let hist_bytes = serde_json::to_vec(&hist_page).unwrap();
+    assert!(
+        hist_bytes.len() < continue_protocol::MAX_FRAME,
+        "AssistantHistory frame must stay strictly below 2 MiB MAX_FRAME, got {}",
+        hist_bytes.len()
+    );
+    let Response::AssistantEvents {
+        events: page1,
+        has_more,
+        ..
+    } = hist_page
+    else {
+        panic!("expected AssistantEvents");
+    };
+    assert!(
+        has_more && !page1.is_empty() && page1.len() < 16,
+        "16 x 124 KiB history must byte-paginate with has_more=true, got len={}",
+        page1.len()
+    );
+
+    let mut cursor = 0u64;
+    let mut sync_pages = 0usize;
+    let mut seen_bulk = 0usize;
+    loop {
+        let sync_page = ask(
+            &mut client,
+            Request::PollAssistantSync {
+                assistant_id: assistant_id.clone(),
+                after_seq: cursor,
+                wait_ms: Some(0),
+            },
+        )
+        .await;
+        let sync_bytes = serde_json::to_vec(&sync_page).unwrap();
+        assert!(
+            sync_bytes.len() < continue_protocol::MAX_FRAME,
+            "PollAssistantSync frame must stay strictly below 2 MiB MAX_FRAME, got {}",
+            sync_bytes.len()
+        );
+        let Response::AssistantEvents {
+            events: sync_events,
+            has_more: sync_more,
+            ..
+        } = sync_page
+        else {
+            panic!("expected AssistantEvents from PollAssistantSync");
+        };
+        assert!(!sync_events.is_empty());
+        sync_pages += 1;
+        seen_bulk += sync_events
+            .iter()
+            .filter(|ev| {
+                matches!(
+                    &ev.event,
+                    continue_protocol::AssistantEventKind::UserMessage { request_id, .. }
+                        if request_id.starts_with("bulk-124k-")
+                )
+            })
+            .count();
+        cursor = sync_events.last().unwrap().seq;
+        if !sync_more {
+            break;
+        }
+    }
+    assert!(
+        sync_pages >= 4 && seen_bulk == 16,
+        "expected >=4 byte-bounded sync pages delivering all 16 x 124 KiB messages, got pages={sync_pages}, seen={seen_bulk}"
+    );
+}

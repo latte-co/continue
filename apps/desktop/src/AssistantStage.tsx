@@ -24,6 +24,7 @@ import ReactMarkdown from "react-markdown";
 import { message, providerRequest, request, type Host } from "./api";
 import {
   AssistantEditorForm,
+  assistantConfigToDraft,
   assistantSummaryToDraft,
   createDefaultAssistantDraft,
   draftToConfigInput,
@@ -208,10 +209,36 @@ function TaskPlanApprovalCard({
                   </span>
                 }
                 onChange={(checked) =>
-                  setSelected((prev) => ({
-                    ...prev,
-                    [item.item_id]: checked,
-                  }))
+                  setSelected((prev) => {
+                    const next = { ...prev, [item.item_id]: checked };
+                    if (checked) {
+                      let curDep = item.depends_on_item_id;
+                      const visited = new Set<string>([item.item_id]);
+                      while (curDep && !visited.has(curDep)) {
+                        visited.add(curDep);
+                        next[curDep] = true;
+                        curDep = items.find(
+                          (candidate) => candidate.item_id === curDep,
+                        )?.depends_on_item_id;
+                      }
+                    } else {
+                      let changed = true;
+                      while (changed) {
+                        changed = false;
+                        for (const candidate of items) {
+                          if (
+                            next[candidate.item_id] &&
+                            candidate.depends_on_item_id &&
+                            !next[candidate.depends_on_item_id]
+                          ) {
+                            next[candidate.item_id] = false;
+                            changed = true;
+                          }
+                        }
+                      }
+                    }
+                    return next;
+                  })
                 }
               />
             </div>
@@ -298,11 +325,25 @@ export function AssistantStage({
   const [formBusy, setFormBusy] = useState(false);
   const [detail, setDetail] = useState<AssistantDetailPayload | null>(null);
   const [events, setEvents] = useState<AssistantEvent[]>([]);
+  const [hasEarlierEvents, setHasEarlierEvents] = useState(false);
+  const [loadingEarlier, setLoadingEarlier] = useState(false);
   const [composerText, setComposerText] = useState("");
   const [actionBusy, setActionBusy] = useState(false);
   const [error, setError] = useState("");
   const afterSeqRef = useRef(0);
+  const requestGenRef = useRef(0);
   const timelineEndRef = useRef<HTMLDivElement>(null);
+
+  const selectionKey =
+    selection.mode === "view"
+      ? `view:${selection.hostId}:${selection.assistantId}`
+      : `create:${selection.hostId}`;
+  const prevSelectionKeyRef = useRef(selectionKey);
+  if (prevSelectionKeyRef.current !== selectionKey) {
+    prevSelectionKeyRef.current = selectionKey;
+    requestGenRef.current += 1;
+    afterSeqRef.current = 0;
+  }
 
   useEffect(() => {
     void providerRequest({ method: "providers" })
@@ -327,12 +368,16 @@ export function AssistantStage({
   }, [selection.mode, selection.hostId]);
 
   useEffect(() => {
+    setEditingConfig(false);
+    setDetail(null);
+    onDetailLoaded?.(null);
+    setEvents([]);
+    setHasEarlierEvents(false);
+    setLoadingEarlier(false);
+    setComposerText("");
+    setActionBusy(false);
+    setError("");
     if (selection.mode === "create") {
-      setEditingConfig(false);
-      setDetail(null);
-      onDetailLoaded?.(null);
-      setEvents([]);
-      setError("");
       setDraft(
         createDefaultAssistantDraft(
           selection.hostId,
@@ -341,20 +386,14 @@ export function AssistantStage({
           projects.filter((p) => p.hostId === selection.hostId),
         ),
       );
-    } else {
-      setEditingConfig(false);
-      setError("");
     }
-  }, [
-    selection.mode,
-    selection.hostId,
-    selection.mode === "view" ? selection.assistantId : "",
-  ]);
+  }, [selectionKey]);
 
   const loadSnapshot = useCallback(async () => {
     if (selection.mode !== "view") return;
     const { hostId, assistantId } = selection;
     if (!(isHostConnected?.(hostId) ?? true)) return;
+    const gen = requestGenRef.current;
     try {
       const [detailResp, histResp] = await Promise.all([
         request(hostId, {
@@ -364,10 +403,14 @@ export function AssistantStage({
         request(hostId, {
           method: "assistant_history",
           assistant_id: assistantId,
-          limit: 120,
+          limit: 24,
         }),
       ]);
-      if (detailResp.kind === "assistant_detail") {
+      if (gen !== requestGenRef.current) return;
+      if (
+        detailResp.kind === "assistant_detail" &&
+        detailResp.detail.summary.id === assistantId
+      ) {
         setDetail(detailResp.detail);
         onDetailLoaded?.(detailResp.detail);
         if (detailResp.detail.summary.unread) {
@@ -376,8 +419,12 @@ export function AssistantStage({
             .catch(() => undefined);
         }
       }
-      if (histResp.kind === "assistant_events") {
+      if (
+        histResp.kind === "assistant_events" &&
+        histResp.summary.id === assistantId
+      ) {
         setEvents(histResp.events);
+        setHasEarlierEvents(histResp.has_more);
         const maxSeq = histResp.events.reduce(
           (acc, ev) => Math.max(acc, ev.seq),
           0,
@@ -385,31 +432,84 @@ export function AssistantStage({
         afterSeqRef.current = maxSeq;
       }
     } catch (err) {
-      setError(message(err));
+      if (gen === requestGenRef.current) {
+        setError(message(err));
+      }
     }
   }, [selection, isHostConnected, assistants, onDetailLoaded]);
+
+  const loadEarlierEvents = useCallback(async () => {
+    if (
+      selection.mode !== "view" ||
+      loadingEarlier ||
+      !hasEarlierEvents ||
+      events.length === 0
+    ) {
+      return;
+    }
+    const { hostId, assistantId } = selection;
+    const oldestSeq = events[0].seq;
+    const gen = requestGenRef.current;
+    setLoadingEarlier(true);
+    try {
+      const histResp = await request(hostId, {
+        method: "assistant_history",
+        assistant_id: assistantId,
+        before_seq: oldestSeq,
+        limit: 24,
+      });
+      if (gen !== requestGenRef.current) return;
+      if (
+        histResp.kind === "assistant_events" &&
+        histResp.summary.id === assistantId
+      ) {
+        setHasEarlierEvents(histResp.has_more);
+        if (histResp.events.length > 0) {
+          setEvents((prev) => {
+            const seen = new Set(prev.map((e) => e.seq));
+            const prepended = histResp.events.filter((e) => !seen.has(e.seq));
+            return prepended.length > 0 ? [...prepended, ...prev] : prev;
+          });
+        }
+      }
+    } catch (err) {
+      if (gen === requestGenRef.current) {
+        setError(message(err));
+      }
+    } finally {
+      if (gen === requestGenRef.current) {
+        setLoadingEarlier(false);
+      }
+    }
+  }, [selection, loadingEarlier, hasEarlierEvents, events]);
 
   useEffect(() => {
     if (selection.mode !== "view") return;
     let disposed = false;
+    const loopGen = requestGenRef.current;
+    const targetHostId = selection.hostId;
+    const targetAssistantId = selection.assistantId;
     afterSeqRef.current = 0;
 
     const runLoop = async () => {
       await loadSnapshot();
-      while (!disposed) {
-        if (!(isHostConnected?.(selection.hostId) ?? true)) {
+      while (!disposed && loopGen === requestGenRef.current) {
+        if (!(isHostConnected?.(targetHostId) ?? true)) {
           await new Promise((r) => setTimeout(r, 1500));
           continue;
         }
         try {
-          const syncResp = await request(selection.hostId, {
+          const syncResp = await request(targetHostId, {
             method: "poll_assistant_sync",
-            assistant_id: selection.assistantId,
+            assistant_id: targetAssistantId,
             after_seq: afterSeqRef.current,
             wait_ms: 6000,
           });
-          if (disposed) break;
-          if (syncResp.kind === "assistant_events") {
+          if (disposed || loopGen !== requestGenRef.current) break;
+          if (
+            syncResp.kind === "assistant_events" &&
+            syncResp.summary.id === targetAssistantId
+          ) {
             if (syncResp.events.length > 0) {
               setEvents((prev) => {
                 const seen = new Set(prev.map((e) => e.seq));
@@ -421,23 +521,28 @@ export function AssistantStage({
               for (const ev of syncResp.events) {
                 if (ev.seq > afterSeqRef.current) afterSeqRef.current = ev.seq;
               }
-              const freshDetail = await request(selection.hostId, {
+              const freshDetail = await request(targetHostId, {
                 method: "get_assistant",
-                assistant_id: selection.assistantId,
+                assistant_id: targetAssistantId,
               });
-              if (!disposed && freshDetail.kind === "assistant_detail") {
+              if (
+                !disposed &&
+                loopGen === requestGenRef.current &&
+                freshDetail.kind === "assistant_detail" &&
+                freshDetail.detail.summary.id === targetAssistantId
+              ) {
                 setDetail(freshDetail.detail);
                 onDetailLoaded?.(freshDetail.detail);
                 if (freshDetail.detail.summary.unread) {
                   void assistants
-                    .markUnread(selection.hostId, selection.assistantId, false)
+                    .markUnread(targetHostId, targetAssistantId, false)
                     .catch(() => undefined);
                 }
               }
-              emitAssistantsUpdated(selection.hostId);
+              emitAssistantsUpdated(targetHostId);
             } else {
               setDetail((prev) =>
-                prev
+                prev && prev.summary.id === targetAssistantId
                   ? {
                       ...prev,
                       summary: syncResp.summary,
@@ -447,7 +552,7 @@ export function AssistantStage({
             }
           }
         } catch {
-          if (disposed) break;
+          if (disposed || loopGen !== requestGenRef.current) break;
           await new Promise((r) => setTimeout(r, 1500));
         }
       }
@@ -458,7 +563,7 @@ export function AssistantStage({
     const onUpdated = (ev: Event) => {
       const targetHost = (ev as CustomEvent<{ hostId?: string }>).detail
         ?.hostId;
-      if (!targetHost || targetHost === selection.hostId) {
+      if (!targetHost || targetHost === targetHostId) {
         void loadSnapshot();
       }
     };
@@ -467,11 +572,7 @@ export function AssistantStage({
       disposed = true;
       window.removeEventListener(ASSISTANTS_UPDATED_EVENT, onUpdated);
     };
-  }, [
-    selection.mode,
-    selection.hostId,
-    selection.mode === "view" ? selection.assistantId : "",
-  ]);
+  }, [selectionKey]);
 
   useEffect(() => {
     timelineEndRef.current?.scrollIntoView?.({ block: "end" });
@@ -500,15 +601,22 @@ export function AssistantStage({
     setError("");
     let input;
     try {
-      input = draftToConfigInput(draft, providers, selection.mode === "create");
+      input = draftToConfigInput(
+        draft,
+        providers,
+        selection.mode === "create",
+        selection.mode === "view" ? detail?.config : null,
+      );
     } catch (err) {
       setError(message(err));
       return;
     }
+    const gen = requestGenRef.current;
     setFormBusy(true);
     try {
       if (selection.mode === "create") {
         const created = await assistants.createAssistant(draft.hostId, input);
+        if (gen !== requestGenRef.current) return;
         onSelectAssistant(draft.hostId, created.summary.id);
       } else if (detail) {
         const updated = await assistants.updateAssistant(
@@ -516,37 +624,49 @@ export function AssistantStage({
           detail.summary.id,
           input,
         );
+        if (gen !== requestGenRef.current) return;
         setDetail(updated);
         onDetailLoaded?.(updated);
         setEditingConfig(false);
       }
     } catch (err) {
-      setError(message(err));
+      if (gen === requestGenRef.current) {
+        setError(message(err));
+      }
     } finally {
-      setFormBusy(false);
+      if (gen === requestGenRef.current) {
+        setFormBusy(false);
+      }
     }
   };
 
   const handleSendMessage = async () => {
     if (selection.mode !== "view" || !composerText.trim() || actionBusy) return;
     const text = composerText.trim();
+    const { hostId, assistantId } = selection;
+    const gen = requestGenRef.current;
     setComposerText("");
     setError("");
     setActionBusy(true);
     try {
-      await request(selection.hostId, {
+      await request(hostId, {
         method: "send_assistant_message",
-        assistant_id: selection.assistantId,
+        assistant_id: assistantId,
         request_id: globalThis.crypto.randomUUID(),
         text,
       });
+      if (gen !== requestGenRef.current) return;
       await loadSnapshot();
-      emitAssistantsUpdated(selection.hostId);
+      emitAssistantsUpdated(hostId);
     } catch (err) {
-      setComposerText(text);
-      setError(message(err));
+      if (gen === requestGenRef.current) {
+        setComposerText(text);
+        setError(message(err));
+      }
     } finally {
-      setActionBusy(false);
+      if (gen === requestGenRef.current) {
+        setActionBusy(false);
+      }
     }
   };
 
@@ -556,6 +676,8 @@ export function AssistantStage({
     checkedItems: ProposedTaskItem[],
   ) => {
     if (selection.mode !== "view" || actionBusy) return;
+    const { hostId, assistantId } = selection;
+    const gen = requestGenRef.current;
     setError("");
     setActionBusy(true);
     try {
@@ -565,23 +687,31 @@ export function AssistantStage({
             session_id: globalThis.crypto.randomUUID(),
           }))
         : [];
-      const resp = await request(selection.hostId, {
+      const resp = await request(hostId, {
         method: "decide_assistant_plan",
-        assistant_id: selection.assistantId,
+        assistant_id: assistantId,
         decision_id: decisionId,
         approved,
         approved_launches: approvedLaunches,
       });
-      if (resp.kind === "assistant_detail") {
+      if (gen !== requestGenRef.current) return;
+      if (
+        resp.kind === "assistant_detail" &&
+        resp.detail.summary.id === assistantId
+      ) {
         setDetail(resp.detail);
         onDetailLoaded?.(resp.detail);
       }
       await loadSnapshot();
-      emitAssistantsUpdated(selection.hostId);
+      emitAssistantsUpdated(hostId);
     } catch (err) {
-      setError(message(err));
+      if (gen === requestGenRef.current) {
+        setError(message(err));
+      }
     } finally {
-      setActionBusy(false);
+      if (gen === requestGenRef.current) {
+        setActionBusy(false);
+      }
     }
   };
 
@@ -767,11 +897,11 @@ export function AssistantStage({
                 label="助理配置"
                 title="编辑助理模型与授权范围"
                 onClick={() => {
-                  setDraft({
-                    ...assistantSummaryToDraft(selection.hostId, assistant),
-                    allowGeneralWorkspace:
-                      detail?.config.allow_general_workspace ?? true,
-                  });
+                  setDraft(
+                    detail
+                      ? assistantConfigToDraft(selection.hostId, detail.config)
+                      : assistantSummaryToDraft(selection.hostId, assistant),
+                  );
                   setEditingConfig(true);
                 }}
               >
@@ -865,6 +995,18 @@ export function AssistantStage({
 
       <div className="assistant-timeline">
         <div className="assistant-timeline-inner">
+          {hasEarlierEvents && (
+            <div className="assistant-segment-divider">
+              <Button
+                size="xs"
+                variant="subtle"
+                busy={loadingEarlier}
+                onClick={() => void loadEarlierEvents()}
+              >
+                加载更早记录
+              </Button>
+            </div>
+          )}
           {events.length === 0 && extraActiveTasks.length === 0 ? (
             <EmptyState
               icon={<Bot size={24} />}

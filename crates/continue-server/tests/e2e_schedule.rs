@@ -904,7 +904,7 @@ async fn concurrent_triggers_atomically_enforce_skip_and_allow_limits() {
     let mut ctl = host.client().await;
 
     let mut skip_input = base_task_input(
-        "sleep-echo:900:skip-run-ok",
+        "sleep-echo:2500:skip-run-ok",
         ScheduleSpec::Interval { every_secs: 3600 },
     );
     skip_input.name = "Concurrent Skip".into();
@@ -914,9 +914,12 @@ async fn concurrent_triggers_atomically_enforce_skip_and_allow_limits() {
         other => panic!("{other:?}"),
     };
 
-    let mut handles = Vec::new();
+    let mut skip_clients = Vec::with_capacity(4);
     for _ in 0..4 {
-        let mut c = host.client().await;
+        skip_clients.push(host.client().await);
+    }
+    let mut handles = Vec::new();
+    for mut c in skip_clients {
         let tid = skip_task.id.clone();
         handles.push(tokio::spawn(async move {
             match ask(&mut c, Request::RunScheduledTaskNow { task_id: tid }).await {
@@ -944,7 +947,7 @@ async fn concurrent_triggers_atomically_enforce_skip_and_allow_limits() {
     assert_eq!(skipped_count, 3);
 
     let mut allow_input = base_task_input(
-        "sleep-echo:900:allow-run-ok",
+        "sleep-echo:2500:allow-run-ok",
         ScheduleSpec::Interval { every_secs: 3600 },
     );
     allow_input.name = "Concurrent Allow".into();
@@ -959,9 +962,12 @@ async fn concurrent_triggers_atomically_enforce_skip_and_allow_limits() {
         other => panic!("{other:?}"),
     };
 
-    let mut allow_handles = Vec::new();
+    let mut allow_clients = Vec::with_capacity(4);
     for _ in 0..4 {
-        let mut c = host.client().await;
+        allow_clients.push(host.client().await);
+    }
+    let mut allow_handles = Vec::new();
+    for mut c in allow_clients {
         let tid = allow_task.id.clone();
         allow_handles.push(tokio::spawn(async move {
             match ask(&mut c, Request::RunScheduledTaskNow { task_id: tid }).await {
