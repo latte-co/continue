@@ -418,8 +418,12 @@ export function DiagramWhiteboard({
   // Synchronous ASCII diagram computation
   const asciiData = useMemo<SvgDiagramData | null>(() => {
     if (kind !== "ascii") return null;
-    const res = renderAsciiDiagramSvg(raw);
-    return { svg: res.svg, width: res.width, height: res.height };
+    try {
+      const res = renderAsciiDiagramSvg(raw);
+      return { svg: res.svg, width: res.width, height: res.height };
+    } catch {
+      return null;
+    }
   }, [kind, raw]);
 
   // Asynchronous lazy Mermaid computation (preserves previous valid frame during streaming)
@@ -464,10 +468,11 @@ export function DiagramWhiteboard({
 
   const diagram = kind === "ascii" ? asciiData : mermaidState.data;
   const fallbackToCode =
-    kind === "mermaid" &&
-    !diagram &&
-    !mermaidState.loading &&
-    Boolean(mermaidState.error);
+    (kind === "ascii" && !diagram) ||
+    (kind === "mermaid" &&
+      !diagram &&
+      !mermaidState.loading &&
+      Boolean(mermaidState.error));
   const effectiveMode = fallbackToCode ? "code" : mode;
 
   const inlineViewport = useDiagramViewport(

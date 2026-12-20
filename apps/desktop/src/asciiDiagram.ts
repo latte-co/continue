@@ -769,7 +769,7 @@ function extractConnectorsAndLabels(
   const chips: ParsedChip[] = [];
   const labels: ParsedLabel[] = [];
 
-  const isAsciiWire = (r: number, c: number): boolean => {
+  const isDirectNonPlusWire = (r: number, c: number): boolean => {
     if (r < 0 || r >= rows || c < 0 || c >= cols) return false;
     const cell = grid[r][c];
     if (cell.consumed || cell.continuation) return false;
@@ -805,14 +805,6 @@ function extractConnectorsAndLabels(
         isBoxAt(boxes, r + 1, c) !== null
       );
     }
-    if (ch === "+") {
-      return (
-        isAsciiWire(r - 1, c) ||
-        isAsciiWire(r + 1, c) ||
-        isAsciiWire(r, c - 1) ||
-        isAsciiWire(r, c + 1)
-      );
-    }
     if (ch === ">" && c > 0) {
       const left = grid[r][c - 1].ch;
       return left === "-" || left === "=" || left === "─" || left === "═";
@@ -820,6 +812,42 @@ function extractConnectorsAndLabels(
     if (ch === "<" && c + 1 < cols) {
       const right = grid[r][c + 1].ch;
       return right === "-" || right === "=" || right === "─" || right === "═";
+    }
+    return false;
+  };
+
+  const isAsciiWire = (r: number, c: number): boolean => {
+    if (r < 0 || r >= rows || c < 0 || c >= cols) return false;
+    const cell = grid[r][c];
+    if (cell.consumed || cell.continuation) return false;
+    if (cell.ch !== "+") return isDirectNonPlusWire(r, c);
+    // Iteratively search the connected `+` component so adjacent `+` cells
+    // (e.g. `++` or vertically stacked `+` operators in prose) never recurse
+    // infinitely, while genuine `+` wire junctions still resolve transitively.
+    const visited = new Set<number>([r * cols + c]);
+    const stack: Array<[number, number]> = [[r, c]];
+    while (stack.length > 0) {
+      const [cr, cc] = stack.pop()!;
+      const neighbors: Array<[number, number]> = [
+        [cr - 1, cc],
+        [cr + 1, cc],
+        [cr, cc - 1],
+        [cr, cc + 1],
+      ];
+      for (const [nr, nc] of neighbors) {
+        if (nr < 0 || nr >= rows || nc < 0 || nc >= cols) continue;
+        const neighbor = grid[nr][nc];
+        if (neighbor.consumed || neighbor.continuation) continue;
+        if (neighbor.ch === "+") {
+          const key = nr * cols + nc;
+          if (!visited.has(key)) {
+            visited.add(key);
+            stack.push([nr, nc]);
+          }
+        } else if (isDirectNonPlusWire(nr, nc)) {
+          return true;
+        }
+      }
     }
     return false;
   };

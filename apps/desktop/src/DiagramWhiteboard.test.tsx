@@ -296,4 +296,36 @@ describe("DiagramWhiteboard in MessageContent", () => {
     });
     expect(container.querySelector("pre")?.hidden).toBe(false);
   });
+
+  it("renders ASCII diagrams with adjacent horizontal and vertical '+' operators without overflowing the call stack", () => {
+    const diagramWithAdjacentPlus = [
+      "┌────────────────────┐",
+      "│  Architecture      │",
+      "└────────────────────┘",
+      "          │",
+      "          ▼",
+      "   Layer A ++ Layer B",
+      "          +",
+      "          +",
+      "   Layer C +++ Layer D",
+      "          │",
+      "          +--+--+",
+      "             │",
+      "┌────────────────────┐",
+      "│  Output            │",
+      "└────────────────────┘",
+    ].join("\n");
+
+    expect(isAsciiDiagram(diagramWithAdjacentPlus, "")).toBe(true);
+    const rendered = renderAsciiDiagramSvg(diagramWithAdjacentPlus);
+    expect(rendered.svg).toContain("<svg");
+    expect(rendered.svg).toContain("Architecture");
+    expect(rendered.svg).toContain("Output");
+
+    const { container } = render(
+      <MessageContent text={`\`\`\`\n${diagramWithAdjacentPlus}\n\`\`\``} />,
+    );
+    const host = container.querySelector(".diagram-svg-shadow-host");
+    expect(host?.shadowRoot?.innerHTML).toContain("Architecture");
+  });
 });
