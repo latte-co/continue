@@ -87,7 +87,7 @@ pub(crate) async fn validate_selection(
 /// Codex persists this key with the thread. Keep it stable across cold
 /// launches and derive it only from public metadata for the selected Provider
 /// revision. The App changes the opaque revision on edits, including rotation.
-pub(super) fn side_provider_id(provider: &continue_protocol::Provider) -> Result<String> {
+fn stable_provider_id(prefix: &str, provider: &continue_protocol::Provider) -> Result<String> {
     use sha2::{Digest, Sha256};
     let identity = (
         &provider.id,
@@ -96,7 +96,15 @@ pub(super) fn side_provider_id(provider: &continue_protocol::Provider) -> Result
         &provider.auth,
     );
     let digest = Sha256::digest(serde_json::to_vec(&identity)?);
-    Ok(format!("latte-work-side-{digest:x}"))
+    Ok(format!("{prefix}{digest:x}"))
+}
+
+pub(super) fn side_provider_id(provider: &continue_protocol::Provider) -> Result<String> {
+    stable_provider_id("latte-work-side-", provider)
+}
+
+pub(super) fn main_provider_id(provider: &continue_protocol::Provider) -> Result<String> {
+    stable_provider_id("continue-", provider)
 }
 
 /// Native Responses providers only. No secrets in argv, RPC, or user config.
@@ -188,6 +196,13 @@ mod tests {
         assert!(
             id.starts_with("latte-work-side-"),
             "side_provider_id must preserve the persisted prefix so Codex side chats do not fork on upgrade: {id}"
+        );
+        let main_a = main_provider_id(&provider).unwrap();
+        let main_b = main_provider_id(&provider).unwrap();
+        assert_eq!(main_a, main_b);
+        assert!(
+            main_a.starts_with("continue-"),
+            "main_provider_id must be deterministic across cold launches: {main_a}"
         );
     }
 }

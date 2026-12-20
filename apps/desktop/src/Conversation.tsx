@@ -106,7 +106,7 @@ import { ToolGroup, ToolRow } from "./ToolActivity";
 import { ToolImages } from "./ToolImages";
 import { TurnErrorRow, type TurnErrorRecoveryAction } from "./TurnErrorRow";
 import { parseTurnError } from "./turnError";
-import { Button, FloatingPill } from "./ui";
+import { Button, FloatingPill, NoticeBanner } from "./ui";
 export const statusNames = {
   ready: "就绪",
   running: "执行中",
@@ -165,6 +165,8 @@ interface Props {
   connectionError?: string;
   connectionLost?: boolean;
   reconnect?: () => void;
+  reopenAgentSession?: () => void;
+  openEnvironmentSettings?: () => void;
   agentSessionState?: AgentSessionState;
   agentSessionError?: string;
   onModelReady?: () => void;
@@ -217,8 +219,23 @@ type Submission = {
   draft: Draft;
   hostId: string;
   projectId?: string;
+  projectPath?: string;
+  agentId: string;
   preserveDraft?: boolean;
 };
+
+function buildSubmissionScope(
+  hostId: string,
+  projectId: string | undefined,
+  projectPath: string | undefined,
+  agentId: string,
+) {
+  return JSON.stringify(
+    projectPath === undefined
+      ? [hostId, projectId, agentId]
+      : [hostId, projectId, projectPath, agentId],
+  );
+}
 
 function clearSubmittedDraft(
   drafts: DraftStore,
@@ -259,15 +276,38 @@ function submissionCallbacks(
 ): SendCallbacks | undefined {
   if (submitted.preserveDraft) return undefined;
   return {
-    onSessionCreated(sessionId) {
+    onSessionCreated(sessionId, created) {
       if (submitted.key !== "new-task") return;
       const scopedSubmittedCanvas = readScopedCanvasTask(
         submitted.draft,
         submitted.hostId,
         submitted.projectId,
       );
+      const nextProjectId = created?.projectId ?? submitted.projectId;
+      const nextProjectPath = created?.projectPath ?? submitted.projectPath;
+      const nextAgentId = created?.agent ?? submitted.agentId;
+      const nextReferenceScope = composerReferenceScope(
+        hostId,
+        nextProjectId,
+        nextAgentId,
+        nextProjectPath,
+      );
+      const nextReferences =
+        submitted.draft.references.scope === nextReferenceScope
+          ? submitted.draft.references
+          : {
+              scope: nextReferenceScope,
+              entries: resolveComposerReferences(
+                submitted.draft.references,
+                hostId,
+                nextProjectId,
+                nextAgentId,
+                nextProjectPath,
+              ),
+            };
       const adoptedDraft: Draft = {
         ...submitted.draft,
+        references: nextReferences,
         canvasTask: scopedSubmittedCanvas,
         canvasTasksByScope: undefined,
       };
@@ -281,6 +321,15 @@ function submissionCallbacks(
         submitted.projectId,
       );
       submitted.key = nextKey;
+      submitted.projectId = nextProjectId;
+      submitted.projectPath = nextProjectPath;
+      submitted.agentId = nextAgentId;
+      submitted.scope = buildSubmissionScope(
+        hostId,
+        nextProjectId,
+        nextProjectPath,
+        nextAgentId,
+      );
       submitted.draft = adoptedDraft;
     },
     onLateAdmission() {
@@ -366,6 +415,8 @@ export function Conversation({
   connectionError,
   connectionLost = false,
   reconnect,
+  reopenAgentSession,
+  openEnvironmentSettings,
   agentSessionState: liveSessionState,
   agentSessionError,
   onModelReady,
@@ -394,15 +445,12 @@ export function Conversation({
 }: Props) {
   const projectPath = project?.path;
   const draftKey = session ? JSON.stringify([hostId, session.id]) : "new-task";
-  const submissionScope = JSON.stringify(
-    projectPath === undefined
-      ? [hostId, projectId, session?.agent ?? agent?.id ?? "claude"]
-      : [
-          hostId,
-          projectId,
-          projectPath,
-          session?.agent ?? agent?.id ?? "claude",
-        ],
+  const agentId = session?.agent ?? agent?.id ?? "claude";
+  const submissionScope = buildSubmissionScope(
+    hostId,
+    projectId,
+    projectPath,
+    agentId,
   );
   const draft = useDraft(drafts, draftKey);
   const editingScope = useRef(draftKey);
@@ -509,14 +557,14 @@ export function Conversation({
   const sendingInCurrentScope =
     sending &&
     !!currentSubmission &&
-    currentSubmission.scope === submissionScope &&
-    currentSubmission.key === draftKey;
+    currentSubmission.key === draftKey &&
+    (currentSubmission.key !== "new-task" ||
+      currentSubmission.scope === submissionScope);
   const concealSubmitted =
     sendingInCurrentScope &&
     connected &&
     !currentSubmission.preserveDraft &&
     drafts.isCurrent(draftKey, currentSubmission.draft);
-  const agentId = session?.agent ?? agent?.id ?? "claude";
   const agentName =
     agent?.id === agentId
       ? agent.name
@@ -651,9 +699,7 @@ export function Conversation({
     return { dispatchedReceipts: receipts, latestEventSeq: latestSeq };
   }, [events, session]);
   const turnEntries = useMemo(() => turnNavigationEntries(turns), [turns]);
-  const showTurnNavigation =
-    !preparingHistory &&
-    (turnEntries.length > 1 || (hasEarlierHistory && turnEntries.length > 0));
+  const showTurnNavigation = !preparingHistory && turnEntries.length > 0;
   const [stopping, setStopping] = useState(false);
   const [inlineRefError, setInlineRefError] = useState("");
   const messageActions = useSessionMessageActions({
@@ -1003,6 +1049,8 @@ export function Conversation({
       draft,
       hostId,
       projectId,
+      projectPath,
+      agentId,
       preserveDraft: options?.preserveDraft,
     };
     submission.current = submitted;
@@ -1119,12 +1167,17 @@ export function Conversation({
         ["error", "unknown"].includes(liveSessionState)
           ? agentSessionError || agentSessionLabels[liveSessionState]
           : "",
-      action: reconnect
-        ? {
-            label: liveSessionState === "unknown" ? "重新连接" : "重新打开",
-            run: reconnect,
-          }
-        : undefined,
+      action:
+        liveSessionState === "unknown"
+          ? reconnect
+            ? { label: "重新连接", run: reconnect }
+            : undefined
+          : (reopenAgentSession ?? reconnect)
+            ? {
+                label: !available ? "重新检测并打开" : "重新打开",
+                run: (reopenAgentSession ?? reconnect)!,
+              }
+            : undefined,
     },
     {
       id: `preferences:${hostId}:${agentId}:${projectId}`,
@@ -1949,6 +2002,55 @@ export function Conversation({
             </span>
           )}
         </div>
+        {session &&
+          connected &&
+          !session.archived &&
+          !session.agent_close_pending &&
+          ((liveSessionState &&
+            ["error", "unknown"].includes(liveSessionState)) ||
+            !available) && (
+            <NoticeBanner
+              className="agent-session-recovery-banner"
+              tone={liveSessionState === "error" ? "danger" : "warning"}
+              action={
+                <div className="agent-session-recovery-actions">
+                  {(liveSessionState === "unknown"
+                    ? reconnect
+                    : (reopenAgentSession ?? reconnect)) && (
+                    <Button
+                      variant="subtle"
+                      size="xs"
+                      onClick={() =>
+                        (liveSessionState === "unknown"
+                          ? reconnect
+                          : (reopenAgentSession ?? reconnect))?.()
+                      }
+                    >
+                      {liveSessionState === "unknown"
+                        ? "重新连接"
+                        : !available
+                          ? "重新检测并打开"
+                          : "重新打开"}
+                    </Button>
+                  )}
+                  {!available && openEnvironmentSettings && (
+                    <Button
+                      variant="ghost"
+                      size="xs"
+                      onClick={openEnvironmentSettings}
+                    >
+                      环境设置
+                    </Button>
+                  )}
+                </div>
+              }
+            >
+              {liveSessionState &&
+              ["error", "unknown"].includes(liveSessionState)
+                ? agentSessionError || agentSessionLabels[liveSessionState]
+                : `${agentName} 暂不可用${agent?.detail ? `：${agent.detail}` : ""}`}
+            </NoticeBanner>
+          )}
         <MessageQueue
           confirmQueuedSend={confirmQueuedSend}
           key={`${hostId}:${session?.id}`}

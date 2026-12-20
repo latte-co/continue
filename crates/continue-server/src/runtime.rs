@@ -4361,6 +4361,7 @@ async fn actor(
                 Ok(())
             },
         };
+        let mut open_failure: Option<String> = None;
         if let Err(error) = result {
             let redacted_chain = process
                 .as_ref()
@@ -4426,6 +4427,7 @@ async fn actor(
             } else {
                 error.to_string()
             };
+            open_failure = Some(message.clone());
             process = None;
             if let Err(error) =
                 finish_turn(&database, &session.id, &path, true, background_pending).await
@@ -4586,8 +4588,9 @@ async fn actor(
                 let _ = reply.send(Ok(()));
             }
         } else if process.is_none() {
+            let reason = open_failure.unwrap_or_else(|| "Agent 会话未能打开，请重试".into());
             for reply in opening.drain(..) {
-                let _ = reply.send(Err("Agent 会话未能打开，请重试".into()));
+                let _ = reply.send(Err(reason.clone()));
             }
         }
         let mut queue_mutated = false;

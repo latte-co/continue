@@ -1645,6 +1645,7 @@ export const ComposerRichInput = forwardRef<InlineReferenceInputHandle, Props>(
       ComposerKeyboard,
     ]);
     const mountedRef = useRef(true);
+    const pendingExternalClearRef = useRef(false);
     const initialContentRef = useRef<JSONContent | null>(null);
     if (initialContentRef.current === null) {
       initialContentRef.current = parseMarkdownToDoc(
@@ -1822,7 +1823,18 @@ export const ComposerRichInput = forwardRef<InlineReferenceInputHandle, Props>(
     ]);
 
     useLayoutEffect(() => {
-      if (!editor || composingRef.current) return;
+      if (!editor) return;
+      if (composingRef.current) {
+        if (
+          incomingSig !== lastSerializedSig.current &&
+          props.value === "" &&
+          props.references.length === 0
+        ) {
+          pendingExternalClearRef.current = true;
+        }
+        return;
+      }
+      pendingExternalClearRef.current = false;
       if (incomingSig === lastSerializedSig.current) return;
       syncingExternalRef.current = true;
       try {
@@ -2089,6 +2101,37 @@ export const ComposerRichInput = forwardRef<InlineReferenceInputHandle, Props>(
             composingRef.current = false;
             if (!mountedRef.current || !editor || editor.isDestroyed) return;
             const current = propsRef.current;
+            if (
+              pendingExternalClearRef.current &&
+              current.value === "" &&
+              current.references.length === 0
+            ) {
+              pendingExternalClearRef.current = false;
+              syncingExternalRef.current = true;
+              try {
+                const emptyDoc = parseMarkdownToDoc(
+                  "",
+                  [],
+                  current.recognizedCommands,
+                  null,
+                );
+                editor.commands.setContent(emptyDoc, { emitUpdate: false });
+                editor.view.dispatch(closeHistory(editor.state.tr));
+                lastSerializedSig.current = signature(
+                  "",
+                  [],
+                  current.recognizedCommands,
+                  null,
+                );
+                lastSelectionRef.current = { start: 0, end: 0 };
+                collectImageTargets();
+              } finally {
+                syncingExternalRef.current = false;
+              }
+              current.onCompositionEnd("", 0);
+              return;
+            }
+            pendingExternalClearRef.current = false;
             const { from, to } = editor.state.selection;
             const serialized = serializeDocWithSelection(
               editor.state.doc,

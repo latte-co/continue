@@ -850,7 +850,9 @@ it("suppresses welcome effect during historical session backfill and halts reque
       resolveSend(true);
       await sendPromise;
     });
-    for (let step = 0; step < 2; step++) {
+    // Frames 0-1 finish Conversation's 2-frame history reveal (preparingHistory -> false);
+    // frame 2 flushes the single-turn TurnNavigator's one-shot mount measurement rAF.
+    for (let step = 0; step < 3; step++) {
       const pending = Array.from(rafCallbacks.entries());
       rafCallbacks.clear();
       act(() => {

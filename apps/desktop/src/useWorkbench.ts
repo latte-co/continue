@@ -148,8 +148,14 @@ type HostInitialization = {
   reused: boolean;
 };
 
+export type CreatedSessionMeta = {
+  projectId?: string;
+  projectPath?: string;
+  agent?: string;
+};
+
 export type SendCallbacks = {
-  onSessionCreated?: (sessionId: string) => void;
+  onSessionCreated?: (sessionId: string, created?: CreatedSessionMeta) => void;
   onLateAdmission?: (sessionId: string) => void;
   readSubmittedDraft?: () => Draft | undefined;
   isDraftCurrent?: (candidate: Draft) => boolean;
@@ -5472,7 +5478,10 @@ export function useWorkbench(options?: WorkbenchOptions) {
     revision: number,
     providerSelection?: ProviderSelection | null,
     providerName?: string | null,
-    onSessionCreated?: (sessionId: string) => void,
+    onSessionCreated?: (
+      sessionId: string,
+      created?: CreatedSessionMeta,
+    ) => void,
   ): Promise<Session | undefined> {
     const originHostId = hostId;
     const originHost = host;
@@ -5490,7 +5499,12 @@ export function useWorkbench(options?: WorkbenchOptions) {
       ...(providerName ? { provider_name: providerName } : {}),
     });
     if (r.kind === "session") {
-      onSessionCreated?.(r.session.id);
+      onSessionCreated?.(r.session.id, {
+        projectId: r.session.project_id,
+        projectPath:
+          originProject?.path ?? r.session.workspace_path ?? undefined,
+        agent: r.session.agent,
+      });
       const nextWorkspaceId = workspaceKey(r.session.id);
       // Resource and detached-window ownership must always migrate from the originating
       // `draft:*` workspace to the created session, even if the user switched tasks while
@@ -5676,7 +5690,7 @@ export function useWorkbench(options?: WorkbenchOptions) {
           : crypto.randomUUID();
       const sendScope = JSON.stringify([
         hostId,
-        projectId,
+        target.project_id || projectId,
         target.id,
         hostHellos.current.get(hostId)?.server_id,
       ]);
@@ -6264,6 +6278,42 @@ export function useWorkbench(options?: WorkbenchOptions) {
         target.hostId === hostId && target.id === sessionId,
       ),
     retryAgentSession: () => setRetry((v) => v + 1),
+    reopenAgentSession: (target?: HostedSession) => {
+      const targetHost = target?.hostId ?? hostId;
+      const targetId = target?.id ?? sessionId;
+      const targetSession =
+        target ??
+        (targetHost === hostId && targetId === sessionId ? session : undefined);
+      const targetHostConnected =
+        (targetHost === hostId
+          ? connected
+          : liveHosts.current.has(targetHost)) && !hostErrors[targetHost];
+      const hostInfo = hosts.find((item) => item.id === targetHost);
+      const targetAgents =
+        targetHost === hostId
+          ? agents
+          : ((hostInfo ? cachedHello(hostInfo)?.agents : undefined) ?? []);
+      const targetAgent = targetSession
+        ? targetAgents.find((item) => item.id === targetSession.agent)
+        : agent;
+      if (target && (target.hostId !== hostId || target.id !== sessionId)) {
+        openSession(target);
+      }
+      if (!targetHostConnected || targetAgent?.available === false) {
+        setRetry((v) => v + 1);
+        return;
+      }
+      if (!targetId) {
+        setRetry((v) => v + 1);
+        return;
+      }
+      const key = agentSessionKey(targetHost, targetId);
+      openedEvidence.current.delete(key);
+      preparedEvidence.current.delete(key);
+      inFlightAgentOpens.current.delete(key);
+      clearAgentSessionTransition(key);
+      setOpenCheckTick((v) => v + 1);
+    },
     isHostConnected: (id: string) =>
       (id === hostId ? connected : liveHosts.current.has(id)) &&
       !hostErrors[id],

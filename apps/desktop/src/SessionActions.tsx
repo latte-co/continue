@@ -12,6 +12,7 @@ import {
   Pencil,
   Pin,
   PinOff,
+  RotateCw,
   Square,
   SquareArrowDownLeft,
   SquareArrowOutUpRight,
@@ -378,6 +379,22 @@ export function SessionActions({
                 停止任务
               </MenuRow>
             )}
+            {agentState === "error" &&
+              !session.archived &&
+              !session.agent_close_pending &&
+              hostConnected && (
+                <MenuRow
+                  role="menuitem"
+                  disabled={busy}
+                  leading={<RotateCw size={15} />}
+                  onClick={() => {
+                    state.reopenAgentSession(session);
+                    close();
+                  }}
+                >
+                  重新打开
+                </MenuRow>
+              )}
             <MenuRow
               role="menuitem"
               disabled={busy || !canClose}

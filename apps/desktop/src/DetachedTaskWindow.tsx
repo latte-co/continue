@@ -1340,6 +1340,7 @@ export function DetachedTaskWindow({
                 connectionError={error}
                 connectionLost={workbench.connectionLost}
                 reconnect={() => setRetry((v) => v + 1)}
+                reopenAgentSession={() => workbench.reopenAgentSession()}
                 available={agent?.available ?? false}
                 projectName={project?.name}
                 projectId={

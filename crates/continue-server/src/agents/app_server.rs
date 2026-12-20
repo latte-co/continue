@@ -39,7 +39,7 @@ pub struct AppServer {
     cwd: String,
     resume: Option<String>,
     side_parent: Option<String>,
-    side_provider_fork: bool,
+    provider_fork: bool,
     side_config: Value,
     thread: Option<String>,
     turn: Option<String>,
@@ -531,7 +531,7 @@ impl AppServer {
             if self.codex || self.side_parent.is_some() {
                 params["excludeTurns"] = json!(true);
             }
-            if self.side_provider_fork {
+            if self.provider_fork {
                 "thread/fork"
             } else {
                 "thread/resume"
@@ -565,9 +565,9 @@ impl AppServer {
         let method = request.method;
         if let Some(error) = message.get("error") {
             if self.codex
-                && self.side_parent.is_some()
                 && self.phase == Phase::Opening
-                && self.pending_prompt.is_some()
+                && !self.provider_fork
+                && self.resume.is_some()
                 && method == "thread/resume"
                 && error["code"] == -32600
                 && matches!(
@@ -575,9 +575,9 @@ impl AppServer {
                     Some("modelProviderMismatch" | "modelProviderNotConfigured")
                 )
             {
-                // Newer Codex requires a fork to select a different provider.
-                // Copy the child history before sending the pending prompt.
-                self.side_provider_fork = true;
+                // Newer Codex requires a fork to resume under a changed provider ID
+                // (e.g. legacy random main-session IDs or rotated App providers).
+                self.provider_fork = true;
                 return self.open_thread();
             }
             if let Some((request_id, _)) = request.queued_input {
@@ -793,12 +793,19 @@ impl AppServer {
                 }
                 let mut actions = Vec::new();
                 if method == "thread/fork" {
-                    if self.side_provider_fork {
+                    if self.provider_fork && self.side_parent.is_some() {
                         let source = self.resume.clone().context("侧边聊天的续接来源缺失")?;
                         actions.push(Action::InheritSideChatTitleCredentials {
                             source,
                             target: thread.clone(),
                         });
+                    } else if self.provider_fork {
+                        let source = self.resume.as_deref().context("会话续接来源缺失")?;
+                        if source == thread
+                            || result["thread"]["forkedFromId"].as_str() != Some(source)
+                        {
+                            bail!("Agent 未从原会话创建续接线程");
+                        }
                     }
                     actions.push(Action::NativeSession(thread.clone()));
                 }
@@ -1593,8 +1600,12 @@ impl AgentAdapter for AppServer {
             .provider
             .as_ref()
             .map(|provider| {
-                if self.codex && self.side_parent.is_some() {
-                    super::codex::side_provider_id(&provider.metadata)
+                if self.codex {
+                    if self.side_parent.is_some() {
+                        super::codex::side_provider_id(&provider.metadata)
+                    } else {
+                        super::codex::main_provider_id(&provider.metadata)
+                    }
                 } else {
                     Ok(provider::id())
                 }
@@ -2054,6 +2065,49 @@ mod tests {
             assert_eq!(writes[0]["method"], "turn/start");
             assert_eq!(writes[0]["params"]["threadId"], "new-child");
             assert_eq!(writes[0]["params"]["input"][0]["text"], "continue here");
+        }
+    }
+
+    #[test]
+    fn codex_main_reopen_forks_once_on_model_provider_mismatch() {
+        let config = LaunchConfig {
+            permission_mode: None,
+            ..config()
+        };
+        for error_type in ["modelProviderNotConfigured", "modelProviderMismatch"] {
+            let mut agent = AppServer {
+                codex: true,
+                phase: Phase::Opening,
+                side_parent: None,
+                resume: Some("legacy-main".into()),
+                pending_prompt: None,
+                config: Some(config.clone()),
+                model_provider: Some("continue-stable".into()),
+                ..Default::default()
+            };
+            assert_eq!(
+                encoded(&agent.open_thread().unwrap())[0]["method"],
+                "thread/resume"
+            );
+            let error = json!({"id":"latte-1", "error":{
+                "code":-32600, "message":"provider mismatch",
+                "data":{"type":error_type}
+            }});
+            let writes = encoded(&agent.response(&error).unwrap());
+            assert_eq!(writes.len(), 1);
+            assert_eq!(writes[0]["method"], "thread/fork");
+            assert_eq!(writes[0]["params"]["threadId"], "legacy-main");
+            assert_eq!(writes[0]["params"]["modelProvider"], "continue-stable");
+
+            let actions = message(
+                &mut agent,
+                json!({"id":"latte-2", "result":{
+                    "thread":{"id":"migrated-main", "forkedFromId":"legacy-main"}
+                }}),
+            );
+            assert!(matches!(&actions[0], Action::NativeSession(id) if id == "migrated-main"));
+            assert!(matches!(&actions[1], Action::Ready));
+            assert!(encoded(&actions).is_empty());
         }
     }
 

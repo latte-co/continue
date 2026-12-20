@@ -1353,6 +1353,15 @@ button.recent-notice {
   margin-bottom: 6px;
   padding-right: 4px;
 }
+.agent-session-recovery-banner {
+  margin-bottom: var(--space-2);
+}
+.agent-session-recovery-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-1);
+  flex-shrink: 0;
+}
 .composer-context > .working {
   padding: 0;
   margin: 0;

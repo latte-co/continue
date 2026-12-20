@@ -4794,3 +4794,239 @@ it("rejects inserting an inline quote while the caret is inside a Markdown fence
     Range.prototype.getClientRects = origRects;
   }
 });
+
+it("shows the left turn navigation rail even when a conversation has only one turn", async () => {
+  const p = props();
+  const singleTurnSession = {
+    id: "single-turn",
+    project_id: "p1",
+    title: "单轮对话",
+    custom_title: false,
+    title_requested: false,
+    agent: "claude",
+    native_id: null,
+    status: "completed" as const,
+    status_message: null,
+    unread: false,
+    pinned: false,
+    pinned_at: null,
+    archived: false,
+    model: "claude-sonnet",
+    effort: null,
+    permission_mode: null,
+    provider_selection: undefined,
+    provider_name: undefined,
+    created_at: 1,
+    updated_at: 2,
+    agent_session_open: true,
+    agent_close_pending: undefined,
+  };
+  const view = renderWithStatus(
+    <Conversation
+      {...p}
+      session={singleTurnSession}
+      hasEarlierHistory={false}
+      events={[
+        {
+          seq: 1,
+          at: 1,
+          session_id: "single-turn",
+          event: { kind: "user", text: "第一轮提问", request_id: "req-1" },
+        },
+        {
+          seq: 2,
+          at: 2,
+          session_id: "single-turn",
+          event: { kind: "text", text: "第一轮回复" },
+        },
+      ]}
+    />,
+  );
+  const rail = await screen.findByRole("navigation", { name: "对话轮次" });
+  expect(within(rail).getAllByRole("button")).toHaveLength(1);
+
+  // Zero turns still keeps the rail hidden.
+  view.rerender(
+    <Conversation
+      {...p}
+      session={singleTurnSession}
+      hasEarlierHistory={false}
+      events={[]}
+    />,
+  );
+  expect(screen.queryByRole("navigation", { name: "对话轮次" })).toBeNull();
+});
+
+it("clears the submitted draft when a project-less new task creates a managed workspace session mid-send", async () => {
+  const p = props();
+  let resolveSend!: (accepted: boolean) => void;
+  p.send.mockImplementation(
+    () =>
+      new Promise<boolean>((resolve) => {
+        resolveSend = resolve;
+      }),
+  );
+  const view = renderWithStatus(
+    <Conversation
+      {...p}
+      session={undefined}
+      project={undefined}
+      projectId={undefined}
+      projectName={undefined}
+      supportsManagedWorkspaces={true}
+    />,
+  );
+  const input = screen.getByRole("textbox", {
+    name: "任务输入",
+  }) as HTMLTextAreaElement;
+  fireEvent.change(input, { target: { value: "项目外的新任务消息" } });
+  fireEvent.click(screen.getByRole("button", { name: "发送任务" }));
+  await waitFor(() => expect(p.send).toHaveBeenCalledTimes(1));
+
+  // Simulate persistSession creating a managed workspace session with a brand-new
+  // project_id + workspace_path and re-rendering Conversation while send_queued is in flight.
+  const callbacks = p.send.mock.calls[0][6];
+  const createdSession = {
+    id: "managed-s1",
+    project_id: "managed-p1",
+    workspace_kind: "general" as const,
+    workspace_path: "/tmp/managed-ws",
+    title: "新任务",
+    custom_title: false,
+    title_requested: false,
+    agent: "claude",
+    native_id: null,
+    status: "running" as const,
+    status_message: null,
+    unread: false,
+    pinned: false,
+    pinned_at: null,
+    archived: false,
+    model: "claude-sonnet",
+    effort: null,
+    permission_mode: null,
+    provider_selection: undefined,
+    provider_name: undefined,
+    created_at: 1,
+    updated_at: 2,
+    agent_session_open: true,
+    agent_close_pending: undefined,
+  };
+  act(() =>
+    callbacks.onSessionCreated(createdSession.id, {
+      projectId: createdSession.project_id,
+      projectPath: createdSession.workspace_path,
+      agent: createdSession.agent,
+    }),
+  );
+  view.rerender(
+    <Conversation
+      {...p}
+      session={createdSession}
+      project={{
+        id: createdSession.project_id,
+        name: "临时工作区",
+        path: createdSession.workspace_path,
+        hostId: p.hostId,
+      }}
+      projectId={createdSession.project_id}
+      projectName="临时工作区"
+      supportsManagedWorkspaces={true}
+    />,
+  );
+  await act(async () => {
+    resolveSend(true);
+  });
+
+  const sessionKey = JSON.stringify([p.hostId, createdSession.id]);
+  expect(p.drafts.get("new-task").text).toBe("");
+  expect(p.drafts.get(sessionKey).text).toBe("");
+  expect(
+    (screen.getByRole("textbox", { name: "任务输入" }) as HTMLTextAreaElement)
+      .value,
+  ).toBe("");
+});
+
+it("renders an inline recovery banner with reopen and environment actions when reopening an agent session fails", () => {
+  const p = props();
+  const reopenAgentSession = vi.fn();
+  const openEnvironmentSettings = vi.fn();
+  const codexSession = {
+    id: "codex-s1",
+    project_id: "p1",
+    title: "设计 skill-optimizer 盲测方案",
+    custom_title: false,
+    title_requested: false,
+    agent: "codex",
+    native_id: "thread-1",
+    status: "stopped" as const,
+    status_message: null,
+    unread: false,
+    pinned: false,
+    pinned_at: null,
+    archived: false,
+    model: "gpt-5.4",
+    effort: null,
+    permission_mode: null,
+    provider_selection: undefined,
+    provider_name: undefined,
+    created_at: 1,
+    updated_at: 2,
+    agent_session_open: false,
+    agent_close_pending: undefined,
+  };
+  const view = renderWithStatus(
+    <Conversation
+      {...p}
+      agent={{
+        id: "codex",
+        name: "Codex",
+        available: false,
+        detail: "未找到 Codex",
+        provider_protocols: ["openai_responses"],
+      }}
+      available={false}
+      session={codexSession}
+      agentSessionState="error"
+      agentSessionError="Codex CLI 不可用；请确认已安装并登录"
+      reopenAgentSession={reopenAgentSession}
+      openEnvironmentSettings={openEnvironmentSettings}
+    />,
+  );
+  const banner = screen.getByRole("alert");
+  expect(banner.textContent).toContain("Codex CLI 不可用；请确认已安装并登录");
+  fireEvent.click(
+    within(banner).getByRole("button", { name: "重新检测并打开" }),
+  );
+  expect(reopenAgentSession).toHaveBeenCalledTimes(1);
+  fireEvent.click(within(banner).getByRole("button", { name: "环境设置" }));
+  expect(openEnvironmentSettings).toHaveBeenCalledTimes(1);
+
+  // When agent is available but reopen failed (e.g. thread/resume error), shows direct "重新打开".
+  view.rerender(
+    <Conversation
+      {...p}
+      agent={{
+        id: "codex",
+        name: "Codex",
+        available: true,
+        detail: "codex-cli 0.177.3",
+        provider_protocols: ["openai_responses"],
+      }}
+      available={true}
+      session={codexSession}
+      agentSessionState="error"
+      agentSessionError="Agent thread/resume 失败：session not found"
+      reopenAgentSession={reopenAgentSession}
+      openEnvironmentSettings={openEnvironmentSettings}
+    />,
+  );
+  const reopenBanner = screen.getByRole("alert");
+  expect(reopenBanner.textContent).toContain(
+    "Agent thread/resume 失败：session not found",
+  );
+  fireEvent.click(
+    within(reopenBanner).getByRole("button", { name: "重新打开" }),
+  );
+  expect(reopenAgentSession).toHaveBeenCalledTimes(2);
+});
