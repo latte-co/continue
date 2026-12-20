@@ -3093,11 +3093,11 @@ it("preserves the separating space when inserting an inline quote immediately af
   });
 
   await waitFor(() => {
-    expect(
-      screen
-        .getByRole("textbox", { name: "任务输入" })
-        .querySelector(".composer-inline-reference--quote"),
-    ).toBeTruthy();
+    const chip = screen
+      .getByRole("textbox", { name: "任务输入" })
+      .querySelector(".composer-inline-reference--quote");
+    expect(chip).toBeTruthy();
+    expect(chip?.querySelector(".composer-inline-quote-icon")).toBeNull();
   });
 
   fireEvent.click(screen.getByText("发送"));

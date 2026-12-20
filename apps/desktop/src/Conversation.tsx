@@ -595,6 +595,33 @@ export function Conversation({
     scope: string;
     ready: boolean;
   }>();
+  const resolvedProviderSelection =
+    activeProviderSelection ?? resolvedProvider.selection ?? null;
+  const resolvedProviderName =
+    session?.provider_name ?? resolvedProvider.name ?? undefined;
+  const scheduleUserMessage = useMemo(
+    () =>
+      supportsScheduledTasks && onOpenScheduleDialog
+        ? (promptText: string) =>
+            onOpenScheduleDialog({
+              prompt: promptText,
+              model: model || undefined,
+              effort: effort || undefined,
+              permissionMode: permissionMode || undefined,
+              providerSelection: resolvedProviderSelection,
+              providerName: resolvedProviderName,
+            })
+        : undefined,
+    [
+      supportsScheduledTasks,
+      onOpenScheduleDialog,
+      model,
+      effort,
+      permissionMode,
+      resolvedProviderSelection,
+      resolvedProviderName,
+    ],
+  );
   const modelScope = modelSelectionScope(
     hostId,
     projectId,
@@ -1519,25 +1546,7 @@ export function Conversation({
                           quoteSource="side"
                           scheduledTrigger={item.scheduledTrigger}
                           onInspectSchedule={onInspectSchedule}
-                          onScheduleMessage={
-                            supportsScheduledTasks && onOpenScheduleDialog
-                              ? (promptText) =>
-                                  onOpenScheduleDialog({
-                                    prompt: promptText,
-                                    model: model || undefined,
-                                    effort: effort || undefined,
-                                    permissionMode: permissionMode || undefined,
-                                    providerSelection:
-                                      activeProviderSelection ??
-                                      resolvedProvider.selection ??
-                                      null,
-                                    providerName:
-                                      session?.provider_name ??
-                                      resolvedProvider.name ??
-                                      undefined,
-                                  })
-                              : undefined
-                          }
+                          onScheduleMessage={scheduleUserMessage}
                         />
                       ) : item.type === "assistant" ? (
                         <AnnotatedMessage

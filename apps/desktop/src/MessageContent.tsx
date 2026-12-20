@@ -10,6 +10,7 @@ import {
   useContext,
   useEffect,
   useId,
+  useMemo,
   useRef,
   useState,
   type ComponentPropsWithoutRef,
@@ -45,11 +46,7 @@ import { message } from "./api";
 import { hasRichComposerMarkdown } from "./composerMarkdown";
 import type { ComposerReference } from "./pasteAttachments";
 import { SessionChipTooltip, useSessionMentions } from "./SessionMentions";
-import {
-  QuoteChipTooltip,
-  QuoteDetailPopover,
-  QuoteMarkIcon,
-} from "./QuoteChipTooltip";
+import { QuoteChipTooltip, QuoteDetailPopover } from "./QuoteChipTooltip";
 import {
   classifyInlineCode,
   classifyLinkHref,
@@ -1156,7 +1153,6 @@ export function UserInlineReferenceChip({
             setDetailOpen(true);
           }}
         >
-          <QuoteMarkIcon />
           <span className="composer-inline-reference-name">
             {reference.name}
           </span>
@@ -1905,7 +1901,55 @@ export const MessageContent = memo(function MessageContent({
 
 const EMPTY_INLINE_REFS: readonly ComposerReference[] = [];
 
-export function UserMessageMarkdown({
+interface UserInlineRefContextValue {
+  inlineReferences: readonly ComposerReference[];
+  renderInlineReference?: (
+    reference: ComposerReference,
+    index: number,
+  ) => ReactNode;
+}
+
+const UserInlineRefContext = createContext<UserInlineRefContextValue>({
+  inlineReferences: EMPTY_INLINE_REFS,
+});
+
+// Stable module-level component so React never unmounts/remounts inline chips
+// inside user paragraphs across re-renders (which shrinks scrollHeight mid-commit
+// and causes WebKit to clamp scrollTop backwards, triggering vertical flicker).
+function UserMarkdownSpan({
+  node: _node,
+  children,
+  ...props
+}: ComponentPropsWithoutRef<"span"> & ExtraProps) {
+  const { inlineReferences, renderInlineReference } =
+    useContext(UserInlineRefContext);
+  const refIdx = (props as Record<string, unknown>)["data-user-inline-ref"];
+  if (typeof refIdx === "string" || typeof refIdx === "number") {
+    const index = Number(refIdx);
+    const reference = inlineReferences[index];
+    if (reference) {
+      return renderInlineReference ? (
+        <>{renderInlineReference(reference, index)}</>
+      ) : (
+        <UserInlineReferenceChip reference={reference} />
+      );
+    }
+  }
+  return <span {...props}>{children}</span>;
+}
+
+const USER_MARKDOWN_COMPONENTS = {
+  pre: UserCodeBlock,
+  a: UserMarkdownLink,
+  code: InlineCodeRef,
+  img: MarkdownImage,
+  table: MarkdownTable,
+  th: MarkdownTableHeaderCell,
+  td: MarkdownTableCell,
+  span: UserMarkdownSpan,
+};
+
+export const UserMessageMarkdown = memo(function UserMessageMarkdown({
   text,
   inlineReferences = EMPTY_INLINE_REFS,
   renderInlineReference,
@@ -1917,47 +1961,35 @@ export function UserMessageMarkdown({
     index: number,
   ) => ReactNode;
 }) {
-  const source = injectUserReferenceSentinels(text, inlineReferences);
-  return (
-    <ReactMarkdown
-      remarkPlugins={[
-        REMARK_GFM_PLUGIN,
-        remarkCjkFriendlyAttention,
-        remarkBreakTags,
-        createRemarkUserLinksAndBreaks(source, inlineReferences),
-      ]}
-      urlTransform={preserveLocalTargets}
-      components={{
-        pre: UserCodeBlock,
-        a: UserMarkdownLink,
-        code: InlineCodeRef,
-        img: MarkdownImage,
-        table: MarkdownTable,
-        th: MarkdownTableHeaderCell,
-        td: MarkdownTableCell,
-        span: ({ node: _node, children, ...props }) => {
-          const refIdx = (props as Record<string, unknown>)[
-            "data-user-inline-ref"
-          ];
-          if (typeof refIdx === "string" || typeof refIdx === "number") {
-            const index = Number(refIdx);
-            const reference = inlineReferences[index];
-            if (reference) {
-              return renderInlineReference ? (
-                renderInlineReference(reference, index)
-              ) : (
-                <UserInlineReferenceChip reference={reference} />
-              );
-            }
-          }
-          return <span {...props}>{children}</span>;
-        },
-      }}
-    >
-      {source}
-    </ReactMarkdown>
+  const source = useMemo(
+    () => injectUserReferenceSentinels(text, inlineReferences),
+    [text, inlineReferences],
   );
-}
+  const remarkPlugins = useMemo(
+    () => [
+      REMARK_GFM_PLUGIN,
+      remarkCjkFriendlyAttention,
+      remarkBreakTags,
+      createRemarkUserLinksAndBreaks(source, inlineReferences),
+    ],
+    [source, inlineReferences],
+  );
+  const inlineRefContext = useMemo(
+    () => ({ inlineReferences, renderInlineReference }),
+    [inlineReferences, renderInlineReference],
+  );
+  return (
+    <UserInlineRefContext.Provider value={inlineRefContext}>
+      <ReactMarkdown
+        remarkPlugins={remarkPlugins}
+        urlTransform={preserveLocalTargets}
+        components={USER_MARKDOWN_COMPONENTS}
+      >
+        {source}
+      </ReactMarkdown>
+    </UserInlineRefContext.Provider>
+  );
+});
 export function MessageActionsProvider({
   value,
   children,

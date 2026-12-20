@@ -22,21 +22,6 @@ export function QuoteMarkIcon() {
   );
 }
 
-export function createQuoteMarkSvg(): SVGSVGElement {
-  const ns = "http://www.w3.org/2000/svg";
-  const svg = document.createElementNS(ns, "svg");
-  svg.setAttribute("class", "composer-inline-quote-icon");
-  svg.setAttribute("viewBox", "0 0 16 16");
-  svg.setAttribute("width", "13");
-  svg.setAttribute("height", "13");
-  svg.setAttribute("aria-hidden", "true");
-  svg.setAttribute("fill", "currentColor");
-  const path = document.createElementNS(ns, "path");
-  path.setAttribute("d", QUOTE_MARK_PATH);
-  svg.append(path);
-  return svg;
-}
-
 /** Anchored hover card showing a quick preview for inline quote chips. */
 export function QuoteChipTooltip({
   anchor,

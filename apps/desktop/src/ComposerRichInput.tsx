@@ -57,7 +57,6 @@ import type {
 } from "./InlineReferenceInput";
 import type { ComposerReference } from "./pasteAttachments";
 import { referenceKind } from "./referenceMessage";
-import { createQuoteMarkSvg } from "./QuoteChipTooltip";
 
 // jsdom does not implement Range client-rect geometry expected by ProseMirror.
 if (typeof Range !== "undefined") {
@@ -471,7 +470,6 @@ const ReferenceChip = TiptapNode.create({
           chip.dataset.quoteReferencePath = path;
           delete chip.dataset.sessionReferencePath;
           chip.removeAttribute("title");
-          chip.append(createQuoteMarkSvg());
           const nameEl = document.createElement("span");
           nameEl.className = "composer-inline-reference-name";
           nameEl.textContent = entry.name || name;
