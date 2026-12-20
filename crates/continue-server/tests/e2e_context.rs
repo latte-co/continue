@@ -2537,3 +2537,840 @@ argv = ["./merlin.sh", "{job_id}"]
         other => panic!("oversized snapshot must NOT return Ok, got: {other:?}"),
     }
 }
+
+#[tokio::test]
+async fn note_rename_collision_isolation_db_revocation_fault_abort_and_rebound_ssh_peer_stability_e2e()
+ {
+    let local_host = Host::start().await;
+    let devbox_host = Host::start().await;
+
+    // Install private global connector `"merlin"` on `local_host` (excluded from env defaults).
+    let plugin_dir = local_host.directory.path().join("connectors/merlin");
+    std::fs::create_dir_all(&plugin_dir).unwrap();
+    let script_path = plugin_dir.join("merlin.sh");
+    std::fs::write(
+        &script_path,
+        "#!/bin/sh\necho '{\"title\":\"Merlin Private\",\"summary\":\"confidential\",\"body\":\"MERLIN_PRIVATE_SECRET\"}'\n",
+    )
+    .unwrap();
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&script_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    std::fs::write(
+        plugin_dir.join("connector.toml"),
+        r#"
+[connector]
+id = "merlin"
+name = "Merlin Private"
+scope = "global"
+runtime = "command"
+capabilities = ["resolve"]
+
+[sandbox]
+binary = "./merlin.sh"
+allow_env = ["PATH"]
+timeout_ms = 5000
+max_output_bytes = 65536
+
+[[match_urls]]
+pattern = '^https://merlin\.internal\.test/jobs/(?P<job_id>[0-9]+)$'
+target_uri = "ctx://global/merlin/job/{job_id}"
+
+[commands.resolve]
+argv = ["./merlin.sh", "{job_id}"]
+"#,
+    )
+    .unwrap();
+
+    // Wire full-duplex `StaticPeerHub` connecting `local` (Hub) and `devbox` (SSH host).
+    let hub = StaticPeerHub::new();
+    let mut local_bridge = local_host.client().await;
+    let mut devbox_bridge = devbox_host.client().await;
+    let local_rpc = Arc::new(Mutex::new(local_host.client().await));
+    let devbox_rpc = Arc::new(Mutex::new(devbox_host.client().await));
+    hub.upsert(PeerHostDescriptor {
+        host_id: "local".into(),
+        host_name: "本机".into(),
+        client: Some(local_rpc),
+        launch_config: None,
+    });
+    hub.upsert(PeerHostDescriptor {
+        host_id: "devbox".into(),
+        host_name: "Devbox".into(),
+        client: Some(devbox_rpc),
+        launch_config: None,
+    });
+    local_bridge
+        .enable_peer_bridge(
+            "local".into(),
+            "本机".into(),
+            hub.handler_for("local".into()),
+        )
+        .await
+        .unwrap();
+    devbox_bridge
+        .enable_peer_bridge(
+            "devbox".into(),
+            "Devbox".into(),
+            hub.handler_for("devbox".into()),
+        )
+        .await
+        .unwrap();
+
+    let mut local_ui = local_host.client().await;
+    let mut devbox_ui = devbox_host.client().await;
+
+    ask(
+        &mut local_ui,
+        Request::ContextSaveEnvDefaults {
+            default_global_connectors: vec!["builtin:notes".into()],
+        },
+    )
+    .await;
+
+    // =========================================================================
+    // 1. Project rename + name collision note ownership isolation (same-host & cross-host):
+    // =========================================================================
+    let dir_p1 = devbox_host.directory.path().join("p1-dir");
+    let dir_p2 = devbox_host.directory.path().join("p2-dir");
+    std::fs::create_dir_all(dir_p1.join("docs")).unwrap();
+    std::fs::create_dir_all(dir_p2.join("docs")).unwrap();
+
+    let proj_p1 = match ask(
+        &mut devbox_ui,
+        Request::AddProject {
+            path: dir_p1.to_string_lossy().into_owned(),
+            name: Some("shared-svc".into()),
+        },
+    )
+    .await
+    {
+        Response::Project { project } => project,
+        other => panic!("unexpected {other:?}"),
+    };
+
+    // Create a canonical `<slug>-<id8>` note AND a bare-slug `<slug>` note owned by `proj_p1`!
+    let p1_note = match ask(
+        &mut devbox_ui,
+        Request::ContextUpsertNote {
+            scope: ContextScopeKind::Project,
+            project_id: Some(proj_p1.id.clone()),
+            note_id: None,
+            existing_uri: None,
+            title: "P1 Confidential Note".into(),
+            body: "P1_ONLY_NOTE_SECRET".into(),
+        },
+    )
+    .await
+    {
+        Response::ContextItem { detail } => *detail,
+        other => panic!("unexpected {other:?}"),
+    };
+    let legacy_bare_uri = "ctx://devbox/shared-svc/note/legacy-p1-secret";
+    {
+        let conn = rusqlite::Connection::open(devbox_host.directory.path().join("context.db"))
+            .expect("open devbox context.db");
+        conn.execute(
+            "INSERT INTO context_items(
+                uri, scope_kind, scope_id, connector_id, connector_name, kind, title, breadcrumb,
+                summary, body, sections_json, symbols_and_paths, related_uris_json,
+                trust_tier, token_estimate, source_updated_at, ingested_at,
+                origin_host_id, origin_host_name, origin_project_id, origin_project_name, origin_project_path,
+                editable, deletable
+             ) VALUES (
+                ?1, 'project', ?2, 'builtin:notes', '自定义笔记', 'note', 'Legacy Bare Note', 'shared-svc',
+                'legacy', 'LEGACY_BARE_P1_SECRET', '[]', 'legacy', '[]',
+                'user_authored', 16, 100.0, 100.0,
+                'devbox', 'Devbox', ?2, 'shared-svc', ?3, 1, 1
+             )",
+            rusqlite::params![legacy_bare_uri, proj_p1.id, proj_p1.path],
+        )
+        .unwrap();
+    }
+
+    // Rename `proj_p1` from `"shared-svc"` -> `"renamed-svc"`, then create UNLINKED `proj_p2` named `"shared-svc"`!
+    ask(
+        &mut devbox_ui,
+        Request::RenameProject {
+            project_id: proj_p1.id.clone(),
+            name: "renamed-svc".into(),
+        },
+    )
+    .await;
+    let proj_p2 = match ask(
+        &mut devbox_ui,
+        Request::AddProject {
+            path: dir_p2.to_string_lossy().into_owned(),
+            name: Some("shared-svc".into()),
+        },
+    )
+    .await
+    {
+        Response::Project { project } => project,
+        other => panic!("unexpected {other:?}"),
+    };
+
+    let sess_p1 = match ask(
+        &mut devbox_ui,
+        Request::CreateSession {
+            project_id: Some(proj_p1.id.clone()),
+            agent: "claude".into(),
+            provider_selection: None,
+            provider_name: None,
+        },
+    )
+    .await
+    {
+        Response::Session { session } => session,
+        other => panic!("unexpected {other:?}"),
+    };
+    let sess_p2 = match ask(
+        &mut devbox_ui,
+        Request::CreateSession {
+            project_id: Some(proj_p2.id.clone()),
+            agent: "claude".into(),
+            provider_selection: None,
+            provider_name: None,
+        },
+    )
+    .await
+    {
+        Response::Session { session } => session,
+        other => panic!("unexpected {other:?}"),
+    };
+
+    // Owning project `proj_p1` (now `"renamed-svc"`) MUST still read both pre-rename URIs!
+    for (idx, (uri, secret)) in [
+        (p1_note.item.uri.as_str(), "P1_ONLY_NOTE_SECRET"),
+        (legacy_bare_uri, "LEGACY_BARE_P1_SECRET"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let out_p1 = run_turn(
+            &mut devbox_ui,
+            &sess_p1.id,
+            &format!("req-p1-own-{idx}"),
+            &format!("latte-context:read '{uri}'"),
+        )
+        .await;
+        assert!(
+            out_p1.contains(secret),
+            "owning renamed project P1 must still read its pre-rename note `{uri}`, got: {out_p1}"
+        );
+
+        // Colliding project `proj_p2` (named `"shared-svc"`) MUST be denied across BOTH CLI session and direct RPC!
+        let out_p2 = run_turn(
+            &mut devbox_ui,
+            &sess_p2.id,
+            &format!("req-p2-collide-{idx}"),
+            &format!("latte-context:read '{uri}'"),
+        )
+        .await;
+        assert!(
+            out_p2.contains("ERR(")
+                && out_p2.contains("authorization_denied")
+                && !out_p2.contains(secret),
+            "colliding-name project P2 must NOT read P1's note `{uri}`, got: {out_p2}"
+        );
+        assert!(matches!(
+            ask(
+                &mut devbox_ui,
+                Request::ContextRead {
+                    uri: uri.to_owned(),
+                    project_id: Some(proj_p2.id.clone()),
+                    session_id: None,
+                    section: None,
+                    offset: None,
+                    full_body: None,
+                    peer_caller: None,
+                },
+            )
+            .await,
+            Response::Error { .. }
+        ));
+    }
+
+    // Cross-host check: `local_caller_p2` linked ONLY to `proj_p2` (`"shared-svc"`) MUST NOT read `proj_p1`'s note,
+    // whereas `local_caller_p1` linked to `proj_p1` (`"renamed-svc"`) MUST read `proj_p1`'s pre-rename note!
+    let dir_local_c1 = local_host.directory.path().join("caller-for-p1");
+    let dir_local_c2 = local_host.directory.path().join("caller-for-p2");
+    std::fs::create_dir_all(&dir_local_c1).unwrap();
+    std::fs::create_dir_all(&dir_local_c2).unwrap();
+    let local_c1 = match ask(
+        &mut local_ui,
+        Request::AddProject {
+            path: dir_local_c1.to_string_lossy().into_owned(),
+            name: Some("caller-p1".into()),
+        },
+    )
+    .await
+    {
+        Response::Project { project } => project,
+        other => panic!("unexpected {other:?}"),
+    };
+    let local_c2 = match ask(
+        &mut local_ui,
+        Request::AddProject {
+            path: dir_local_c2.to_string_lossy().into_owned(),
+            name: Some("caller-p2".into()),
+        },
+    )
+    .await
+    {
+        Response::Project { project } => project,
+        other => panic!("unexpected {other:?}"),
+    };
+
+    let p1_fp = match ask(
+        &mut devbox_ui,
+        Request::ContextCatalog {
+            scope: ContextScopeKind::Project,
+            project_id: Some(proj_p1.id.clone()),
+            connector_id: None,
+            query: None,
+            limit: Some(0),
+        },
+    )
+    .await
+    {
+        Response::ContextCatalog {
+            project_config: Some(cfg),
+            ..
+        } => cfg.path_fingerprint,
+        other => panic!("unexpected {other:?}"),
+    };
+    let p2_fp = match ask(
+        &mut devbox_ui,
+        Request::ContextCatalog {
+            scope: ContextScopeKind::Project,
+            project_id: Some(proj_p2.id.clone()),
+            connector_id: None,
+            query: None,
+            limit: Some(0),
+        },
+    )
+    .await
+    {
+        Response::ContextCatalog {
+            project_config: Some(cfg),
+            ..
+        } => cfg.path_fingerprint,
+        other => panic!("unexpected {other:?}"),
+    };
+
+    for (caller_proj, target_proj, target_fp) in
+        [(&local_c1, &proj_p1, &p1_fp), (&local_c2, &proj_p2, &p2_fp)]
+    {
+        let caller_cfg = match ask(
+            &mut local_ui,
+            Request::ContextBindPeer {
+                project_id: caller_proj.id.clone(),
+                peer_host_id: "devbox".into(),
+                peer_host_name: "Devbox".into(),
+                peer_project_id: target_proj.id.clone(),
+                peer_project_name: target_proj.name.clone(),
+                peer_project_path: target_proj.path.clone(),
+                peer_path_fingerprint: target_fp.clone(),
+            },
+        )
+        .await
+        {
+            Response::ContextProjectConfig { config } => *config,
+            other => panic!("unexpected {other:?}"),
+        };
+        for client in [&mut local_ui, &mut devbox_ui] {
+            ask(
+                client,
+                Request::ContextHubSyncGrant {
+                    origin_host_id: "local".into(),
+                    origin_project_id: caller_proj.id.clone(),
+                    origin_path_fingerprint: caller_cfg.path_fingerprint.clone(),
+                    target_host_id: "devbox".into(),
+                    target_project_id: target_proj.id.clone(),
+                    target_path_fingerprint: target_fp.clone(),
+                    revoke: false,
+                },
+            )
+            .await;
+        }
+    }
+
+    let sess_c1 = match ask(
+        &mut local_ui,
+        Request::CreateSession {
+            project_id: Some(local_c1.id.clone()),
+            agent: "claude".into(),
+            provider_selection: None,
+            provider_name: None,
+        },
+    )
+    .await
+    {
+        Response::Session { session } => session,
+        other => panic!("unexpected {other:?}"),
+    };
+    let sess_c2 = match ask(
+        &mut local_ui,
+        Request::CreateSession {
+            project_id: Some(local_c2.id.clone()),
+            agent: "claude".into(),
+            provider_selection: None,
+            provider_name: None,
+        },
+    )
+    .await
+    {
+        Response::Session { session } => session,
+        other => panic!("unexpected {other:?}"),
+    };
+
+    // `local_c2` (linked to `proj_p2` `"shared-svc"`) MUST be rejected on BOTH `p1_note` and `legacy_bare_uri`!
+    for (idx, uri) in [p1_note.item.uri.as_str(), legacy_bare_uri]
+        .into_iter()
+        .enumerate()
+    {
+        let c2_out = run_turn(
+            &mut local_ui,
+            &sess_c2.id,
+            &format!("req-c2-cross-collide-{idx}"),
+            &format!("latte-context:read '{uri}'"),
+        )
+        .await;
+        assert!(
+            c2_out.contains("ERR(")
+                && c2_out.contains("authorization_denied")
+                && !c2_out.contains("SECRET"),
+            "cross-host caller linked only to colliding-name P2 must NOT read P1's note `{uri}`, got: {c2_out}"
+        );
+    }
+    // `local_c1` (linked to `proj_p1` `"renamed-svc"`) MUST succeed on BOTH pre-rename URIs!
+    for (idx, (uri, secret)) in [
+        (p1_note.item.uri.as_str(), "P1_ONLY_NOTE_SECRET"),
+        (legacy_bare_uri, "LEGACY_BARE_P1_SECRET"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let c1_out = run_turn(
+            &mut local_ui,
+            &sess_c1.id,
+            &format!("req-c1-cross-ok-{idx}"),
+            &format!("latte-context:read '{uri}'"),
+        )
+        .await;
+        assert!(
+            c1_out.contains(secret),
+            "cross-host caller linked to renamed P1 must read P1's pre-rename note `{uri}`, got: {c1_out}"
+        );
+    }
+
+    // =========================================================================
+    // 2. SQLite fault-injection test: `context.db` revocation failure MUST abort `UpdateProject`,
+    //    `RemoveProject`, and `AddProject` (never silently succeeding or reviving old grants!):
+    // =========================================================================
+    let dir_fault_v1 = local_host.directory.path().join("fault-proj-v1");
+    let dir_fault_v2 = local_host.directory.path().join("fault-proj-v2");
+    std::fs::create_dir_all(&dir_fault_v1).unwrap();
+    std::fs::create_dir_all(&dir_fault_v2).unwrap();
+    let proj_fault = match ask(
+        &mut local_ui,
+        Request::AddProject {
+            path: dir_fault_v1.to_string_lossy().into_owned(),
+            name: Some("fault-proj".into()),
+        },
+    )
+    .await
+    {
+        Response::Project { project } => project,
+        other => panic!("unexpected {other:?}"),
+    };
+    ask(
+        &mut local_ui,
+        Request::ContextSaveProjectConfig {
+            input: continue_protocol::ProjectContextConfigInput {
+                project_id: proj_fault.id.clone(),
+                watched_dirs: None,
+                include_globs: None,
+                exclude_globs: None,
+                respect_gitignore: None,
+                clear_host_override: false,
+                inherit_env_defaults: Some(false),
+                enabled_global_connectors: Some(vec!["merlin".into()]),
+                disabled_global_connectors: None,
+            },
+        },
+    )
+    .await;
+
+    // Inject deterministic write failure on `project_context_settings` in `local_host/context.db`.
+    let local_ctx_db_path = local_host.directory.path().join("context.db");
+    {
+        let conn = rusqlite::Connection::open(&local_ctx_db_path).unwrap();
+        conn.execute_batch(
+            "CREATE TRIGGER abort_settings_update BEFORE UPDATE ON project_context_settings
+             BEGIN
+                 SELECT RAISE(ABORT, 'injected_context_db_write_failure');
+             END;
+             CREATE TRIGGER abort_settings_insert BEFORE INSERT ON project_context_settings
+             BEGIN
+                 SELECT RAISE(ABORT, 'injected_context_db_write_failure');
+             END;",
+        )
+        .unwrap();
+    }
+
+    // 2a. `UpdateProject` changing directory MUST fail explicitly and keep `proj_fault.path` unchanged!
+    assert!(
+        matches!(
+            ask(
+                &mut local_ui,
+                Request::UpdateProject {
+                    project_id: proj_fault.id.clone(),
+                    name: "fault-proj".into(),
+                    path: dir_fault_v2.to_string_lossy().into_owned(),
+                },
+            )
+            .await,
+            Response::Error { .. }
+        ),
+        "UpdateProject must fail when context.db grant quarantine fails"
+    );
+    match ask(&mut local_ui, Request::Projects).await {
+        Response::Projects { projects } => {
+            let current = projects.iter().find(|p| p.id == proj_fault.id).unwrap();
+            assert_eq!(
+                current.path, proj_fault.path,
+                "state.sqlite project path must NOT mutate when context.db quarantine fails"
+            );
+        }
+        other => panic!("unexpected {other:?}"),
+    }
+
+    // 2b. `RemoveProject` MUST fail explicitly and keep `proj_fault` visible in `state.sqlite`!
+    assert!(
+        matches!(
+            ask(
+                &mut local_ui,
+                Request::RemoveProject {
+                    project_id: proj_fault.id.clone(),
+                },
+            )
+            .await,
+            Response::Error { .. }
+        ),
+        "RemoveProject must fail when context.db grant revocation fails"
+    );
+    match ask(&mut local_ui, Request::Projects).await {
+        Response::Projects { projects } => {
+            assert!(
+                projects.iter().any(|p| p.id == proj_fault.id),
+                "project must remain visible when RemoveProject fails to revoke grants"
+            );
+        }
+        other => panic!("unexpected {other:?}"),
+    }
+
+    // 2c. Even if `state.sqlite` already had a hidden project row (e.g. legacy state) with unrevoked
+    //     `context.db` grants, `AddProject` fails while `context.db` is broken, and once `context.db`
+    //     recovers, `AddProject` revokes the stale grants (`reauth_required = true`) before un-hiding!
+    {
+        let state_conn =
+            rusqlite::Connection::open(local_host.directory.path().join("state.sqlite")).unwrap();
+        state_conn
+            .execute(
+                "INSERT OR IGNORE INTO hidden_projects(project_id) VALUES (?1)",
+                rusqlite::params![proj_fault.id],
+            )
+            .unwrap();
+    }
+    assert!(
+        matches!(
+            ask(
+                &mut local_ui,
+                Request::AddProject {
+                    path: dir_fault_v1.to_string_lossy().into_owned(),
+                    name: Some("fault-proj".into()),
+                },
+            )
+            .await,
+            Response::Error { .. }
+        ),
+        "AddProject must refuse to un-hide a project when context.db revocation fails"
+    );
+    {
+        let conn = rusqlite::Connection::open(&local_ctx_db_path).unwrap();
+        conn.execute_batch(
+            "DROP TRIGGER abort_settings_update;
+             DROP TRIGGER abort_settings_insert;",
+        )
+        .unwrap();
+    }
+    let recovered_proj = match ask(
+        &mut local_ui,
+        Request::AddProject {
+            path: dir_fault_v1.to_string_lossy().into_owned(),
+            name: Some("fault-proj".into()),
+        },
+    )
+    .await
+    {
+        Response::Project { project } => project,
+        other => panic!("unexpected {other:?}"),
+    };
+    assert_eq!(recovered_proj.id, proj_fault.id);
+    match ask(
+        &mut local_ui,
+        Request::ContextCatalog {
+            scope: ContextScopeKind::Project,
+            project_id: Some(recovered_proj.id),
+            connector_id: None,
+            query: None,
+            limit: Some(0),
+        },
+    )
+    .await
+    {
+        Response::ContextCatalog {
+            project_config: Some(cfg),
+            ..
+        } => {
+            assert!(cfg.path_changed_reauth_required);
+            assert!(cfg.enabled_global_connectors.is_empty());
+        }
+        other => panic!("unexpected {other:?}"),
+    }
+
+    // =========================================================================
+    // 3. Re-bound SSH peer link stability when opening SSH Project B's ContextPage repeatedly
+    //    before B re-confirms its own global connectors:
+    // =========================================================================
+    let dir_ssh_b1 = devbox_host.directory.path().join("ssh-b-v1");
+    let dir_ssh_b2 = devbox_host.directory.path().join("ssh-b-v2");
+    std::fs::create_dir_all(dir_ssh_b1.join("docs")).unwrap();
+    std::fs::create_dir_all(dir_ssh_b2.join("docs")).unwrap();
+    std::fs::write(dir_ssh_b1.join("docs/b.md"), "# B v1\nOLD_B_V1").unwrap();
+    std::fs::write(dir_ssh_b2.join("docs/b.md"), "# B v2\nREBOUND_B_V2_OK").unwrap();
+
+    let ssh_b = match ask(
+        &mut devbox_ui,
+        Request::AddProject {
+            path: dir_ssh_b1.to_string_lossy().into_owned(),
+            name: Some("ssh-target-b".into()),
+        },
+    )
+    .await
+    {
+        Response::Project { project } => project,
+        other => panic!("unexpected {other:?}"),
+    };
+    let fp_b1 = match ask(
+        &mut devbox_ui,
+        Request::ContextCatalog {
+            scope: ContextScopeKind::Project,
+            project_id: Some(ssh_b.id.clone()),
+            connector_id: None,
+            query: None,
+            limit: Some(10),
+        },
+    )
+    .await
+    {
+        Response::ContextCatalog {
+            project_config: Some(cfg),
+            ..
+        } => cfg.path_fingerprint,
+        other => panic!("unexpected {other:?}"),
+    };
+    // Bootstrap B's initial global policy on Desktop Hub.
+    ask(
+        &mut local_ui,
+        Request::ContextHubSyncProjectPolicy {
+            host_id: "devbox".into(),
+            project_id: ssh_b.id.clone(),
+            path_fingerprint: fp_b1.clone(),
+            inherit_env_defaults: true,
+            enabled_global_connectors: vec![],
+            disabled_global_connectors: vec![],
+            bootstrap_only: true,
+        },
+    )
+    .await;
+
+    // Bind `local_c1 -> devbox/ssh_b` under `fp_b1`.
+    let c1_cfg = match ask(
+        &mut local_ui,
+        Request::ContextBindPeer {
+            project_id: local_c1.id.clone(),
+            peer_host_id: "devbox".into(),
+            peer_host_name: "Devbox".into(),
+            peer_project_id: ssh_b.id.clone(),
+            peer_project_name: ssh_b.name.clone(),
+            peer_project_path: ssh_b.path.clone(),
+            peer_path_fingerprint: fp_b1.clone(),
+        },
+    )
+    .await
+    {
+        Response::ContextProjectConfig { config } => *config,
+        other => panic!("unexpected {other:?}"),
+    };
+    for client in [&mut local_ui, &mut devbox_ui] {
+        ask(
+            client,
+            Request::ContextHubSyncGrant {
+                origin_host_id: "local".into(),
+                origin_project_id: local_c1.id.clone(),
+                origin_path_fingerprint: c1_cfg.path_fingerprint.clone(),
+                target_host_id: "devbox".into(),
+                target_project_id: ssh_b.id.clone(),
+                target_path_fingerprint: fp_b1.clone(),
+                revoke: false,
+            },
+        )
+        .await;
+    }
+
+    // Step 1: SSH Project B changes directory `dir_ssh_b1 -> dir_ssh_b2`!
+    assert!(matches!(
+        ask(
+            &mut devbox_ui,
+            Request::UpdateProject {
+                project_id: ssh_b.id.clone(),
+                name: "ssh-target-b".into(),
+                path: dir_ssh_b2.to_string_lossy().into_owned(),
+            },
+        )
+        .await,
+        Response::ProjectUpdated { .. }
+    ));
+    ask(
+        &mut local_ui,
+        Request::ContextHubSyncProjectPolicy {
+            host_id: "devbox".into(),
+            project_id: ssh_b.id.clone(),
+            path_fingerprint: "invalidated:path_changed".into(),
+            inherit_env_defaults: false,
+            enabled_global_connectors: vec![],
+            disabled_global_connectors: vec![],
+            bootstrap_only: false,
+        },
+    )
+    .await;
+
+    let (fp_b2, b2_doc_uri) = match ask(
+        &mut devbox_ui,
+        Request::ContextCatalog {
+            scope: ContextScopeKind::Project,
+            project_id: Some(ssh_b.id.clone()),
+            connector_id: None,
+            query: None,
+            limit: Some(10),
+        },
+    )
+    .await
+    {
+        Response::ContextCatalog {
+            items,
+            project_config: Some(cfg),
+            ..
+        } => {
+            assert!(cfg.path_changed_reauth_required);
+            let doc_uri = items
+                .iter()
+                .find(|i| i.kind == "project_doc")
+                .expect("b2 doc")
+                .uri
+                .clone();
+            (cfg.path_fingerprint, doc_uri)
+        }
+        other => panic!("unexpected {other:?}"),
+    };
+
+    // Step 2: Project A (`local_c1`) explicitly re-binds to SSH Project B using `fp_b2`!
+    let c1_rebound_cfg = match ask(
+        &mut local_ui,
+        Request::ContextBindPeer {
+            project_id: local_c1.id.clone(),
+            peer_host_id: "devbox".into(),
+            peer_host_name: "Devbox".into(),
+            peer_project_id: ssh_b.id.clone(),
+            peer_project_name: "ssh-target-b".into(),
+            peer_project_path: dir_ssh_b2.to_string_lossy().into_owned(),
+            peer_path_fingerprint: fp_b2.clone(),
+        },
+    )
+    .await
+    {
+        Response::ContextProjectConfig { config } => *config,
+        other => panic!("unexpected {other:?}"),
+    };
+    for client in [&mut local_ui, &mut devbox_ui] {
+        ask(
+            client,
+            Request::ContextHubSyncGrant {
+                origin_host_id: "local".into(),
+                origin_project_id: local_c1.id.clone(),
+                origin_path_fingerprint: c1_rebound_cfg.path_fingerprint.clone(),
+                target_host_id: "devbox".into(),
+                target_project_id: ssh_b.id.clone(),
+                target_path_fingerprint: fp_b2.clone(),
+                revoke: false,
+            },
+        )
+        .await;
+    }
+
+    // Step 3: Open SSH Project B's ContextPage / Composer repeatedly BEFORE B re-confirms global connectors!
+    for _ in 0..3 {
+        ask(
+            &mut local_ui,
+            Request::ContextHubSyncProjectPolicy {
+                host_id: "devbox".into(),
+                project_id: ssh_b.id.clone(),
+                path_fingerprint: format!("invalidated:reauth_required:{fp_b2}"),
+                inherit_env_defaults: false,
+                enabled_global_connectors: vec![],
+                disabled_global_connectors: vec![],
+                bootstrap_only: false,
+            },
+        )
+        .await;
+    }
+
+    // Step 4: Verify B's global connectors remain quarantined while `local_c1 -> ssh_b` remains 100% valid!
+    match ask(
+        &mut local_ui,
+        Request::ContextHubVerifyAccess {
+            origin_host_id: "devbox".into(),
+            origin_project_id: ssh_b.id.clone(),
+            origin_path_fingerprint: fp_b2.clone(),
+            target_host_id: None,
+            target_project_id: None,
+        },
+    )
+    .await
+    {
+        Response::ContextHubAccess {
+            allowed_global_connectors,
+            ..
+        } => assert!(
+            allowed_global_connectors.is_empty(),
+            "B's global connectors must remain quarantined until explicitly re-authorized"
+        ),
+        other => panic!("unexpected {other:?}"),
+    }
+
+    let rebound_out = run_turn(
+        &mut local_ui,
+        &sess_c1.id,
+        "req-rebound-ssh-b-after-sync",
+        &format!("latte-context:read '{b2_doc_uri}'"),
+    )
+    .await;
+    assert!(
+        rebound_out.contains("REBOUND_B_V2_OK"),
+        "newly re-bound A -> B peer link must survive repeated B ContextPage syncs, got: {rebound_out}"
+    );
+}

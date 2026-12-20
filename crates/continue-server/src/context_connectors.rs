@@ -2618,24 +2618,41 @@ pub fn read_local_context_uri(
 
     let is_session_turn = trimmed.contains("/session/");
     let lookup_uri = if is_session_turn { trimmed } else { base_uri };
+    // Authoritative ownership resolution: persisted `scope_id` / `origin_project_id` in SQLite ALWAYS
+    // takes precedence over the mutable `<proj_sel>` slug in `lookup_uri`. If an item exists in SQLite
+    // under project A (`scope_id == A.id`), renaming A and creating another project B with A's former
+    // name must NEVER authorize reads against B!
     let resolve_non_doc_project = || -> Result<Option<&Project>> {
-        if let Some(p) = resolve_unique_project_by_selector(projects, proj_sel)? {
-            return Ok(Some(p));
+        if let Some(owned) = store.get_item_ownership(lookup_uri)? {
+            return match owned.scope_kind {
+                ContextScopeKind::Project => Ok(projects.iter().find(|p| p.id == owned.scope_id)),
+                ContextScopeKind::Repo => {
+                    if let Some(opid) = owned.origin_project_id.as_deref()
+                        && let Some(found) = projects.iter().find(|p| p.id == opid)
+                    {
+                        return Ok(Some(found));
+                    }
+                    Ok(projects.iter().find(|p| {
+                        derive_repo_key_and_common_git_dir(Path::new(&p.path))
+                            .0
+                            .as_deref()
+                            == Some(owned.scope_id.as_str())
+                    }))
+                }
+                _ => Ok(None),
+            };
         }
-        if let Some(owned) = store.get_item_ownership(lookup_uri)?
-            && owned.scope_kind == ContextScopeKind::Project
-        {
-            return Ok(projects.iter().find(|p| p.id == owned.scope_id));
-        }
-        Ok(None)
+        resolve_unique_project_by_selector(projects, proj_sel)
     };
     let mut cross_project = false;
+    let resolved_owner: Option<&Project>;
     if let Some(caller) = peer_caller {
         let Some(project) = resolve_non_doc_project()? else {
             bail!("authorization_denied: 未找到目标项目 `{proj_sel}`");
         };
         verify_target_peer_caller(store, project, caller)?;
         cross_project = true;
+        resolved_owner = Some(project);
     } else if let Some(caller_opt) = session_bound_project {
         let Some(project) = resolve_non_doc_project()? else {
             bail!("authorization_denied: 未找到目标可见项目 `{proj_sel}`");
@@ -2648,8 +2665,16 @@ pub fn read_local_context_uri(
             project,
             is_session_turn,
         )?;
-    } else if !proj_sel.is_empty() && resolve_non_doc_project()?.is_none() {
-        return Ok(None);
+        resolved_owner = Some(project);
+    } else {
+        resolved_owner = if !proj_sel.is_empty() {
+            let Some(project) = resolve_non_doc_project()? else {
+                return Ok(None);
+            };
+            Some(project)
+        } else {
+            None
+        };
     }
     let viewer_host = peer_caller
         .map(|c| c.origin_host_id.as_str())
@@ -2663,6 +2688,11 @@ pub fn read_local_context_uri(
         current_target_label,
     )?;
     if let Some(d) = &mut detail {
+        if let Some(owner) = resolved_owner {
+            d.item.origin_project_id = Some(owner.id.clone());
+            d.item.origin_project_name = Some(owner.name.clone());
+            d.item.origin_project_path = Some(owner.path.clone());
+        }
         if cross_project {
             d.item.trust_tier = ContextTrustTier::CrossProjectReference;
         }

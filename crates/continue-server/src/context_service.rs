@@ -1084,9 +1084,8 @@ impl Service {
             }
         }
 
-        let is_session_bound = (session_id.filter(|s| !s.is_empty()).is_some()
-            || (policy.has_project_or_session_scope && resolved_project.is_none()))
-            && peer_caller.is_none();
+        let is_project_or_session_bound =
+            policy.has_project_or_session_scope && peer_caller.is_none();
         let enabled_global = self.enabled_global_connector_ids()?;
         let global_read_filter = if peer_caller.is_some() {
             GlobalReadFilter::Exact(enabled_global.clone())
@@ -1108,7 +1107,8 @@ impl Service {
                 full_body,
                 current_target_label: current_target_label.as_deref(),
                 peer_caller,
-                session_bound_project: is_session_bound.then_some(resolved_project.as_ref()),
+                session_bound_project: is_project_or_session_bound
+                    .then_some(resolved_project.as_ref()),
                 global_read_filter: Some(&global_read_filter),
             },
         )? {
@@ -1154,37 +1154,66 @@ impl Service {
                 bail!("authorization_denied: 跨主机读取 `{uri}` 需要源项目关联授权");
             };
             let target_proj_sel = without_scheme.split('/').nth(1).unwrap_or("");
+            let is_non_doc_uri = uri.contains("/note/") || uri.contains("/session/");
             let links =
                 self.context_store
                     .list_peer_links(&src.id, &src.path, &self_host_id, |_| None)?;
-            let matched = links
-                .iter()
-                .find(|l| {
-                    l.peer_host_id == target_host && {
-                        let fake_proj = Project {
-                            id: l.peer_project_id.clone(),
-                            name: l.peer_project_name.clone(),
-                            path: l.peer_project_path.clone(),
-                        };
-                        project_matches_uri_selector(&fake_proj, target_proj_sel)
-                    }
-                })
-                .with_context(|| {
-                    format!(
-                        "authorization_denied: 当前项目未关联主机 `{target_host}` 上的目标项目，无法读取 `{uri}`"
-                    )
-                })?;
-            if !matched.valid {
+            let selector_match = links.iter().find(|l| {
+                l.peer_host_id == target_host && {
+                    let fake_proj = Project {
+                        id: l.peer_project_id.clone(),
+                        name: l.peer_project_name.clone(),
+                        path: l.peer_project_path.clone(),
+                    };
+                    project_matches_uri_selector(&fake_proj, target_proj_sel)
+                }
+            });
+            let id8_match = if selector_match.is_none() && is_non_doc_uri {
+                let sel_lower = target_proj_sel.to_ascii_lowercase();
+                let candidates: Vec<_> = links
+                    .iter()
+                    .filter(|l| {
+                        l.peer_host_id == target_host && {
+                            let id8 = l.peer_project_id[..l.peer_project_id.len().min(8)]
+                                .to_ascii_lowercase();
+                            !id8.is_empty() && sel_lower.ends_with(&format!("-{id8}"))
+                        }
+                    })
+                    .collect();
+                (candidates.len() == 1).then(|| candidates[0])
+            } else {
+                None
+            };
+            if let Some(matched) = selector_match.or(id8_match) {
+                if !matched.valid {
+                    bail!(
+                        "{}",
+                        matched
+                            .invalidation_reason
+                            .as_deref()
+                            .unwrap_or("authorization_invalidated_path_changed")
+                    );
+                }
+                if !is_non_doc_uri || id8_match.is_some() {
+                    expected_target_fp = Some(matched.peer_path_fingerprint.clone());
+                    expected_target_project_id = Some(matched.peer_project_id.clone());
+                }
+                // For non-doc URIs matched only by mutable name slug, leave `expected_target_project_id = None`
+                // so Desktop Hub `peer_router` resolves the persisted `scope_id` on `target_host` and verifies
+                // the exact `(src.id -> actual_owner_id)` grant without being fooled by name collisions!
+            } else if is_non_doc_uri
+                && links
+                    .iter()
+                    .any(|l| l.peer_host_id == target_host && l.valid)
+            {
+                // Pre-rename note/session URI whose `<old-slug>` no longer matches `peer_project_name`:
+                // delegate authoritative `scope_id` resolution and `(src.id -> actual_owner_id)` grant check
+                // to Desktop Hub `peer_router` + `target_host`!
+            } else {
                 bail!(
-                    "{}",
-                    matched
-                        .invalidation_reason
-                        .as_deref()
-                        .unwrap_or("authorization_invalidated_path_changed")
+                    "authorization_denied: 当前项目未关联主机 `{target_host}` 上的目标项目，无法读取 `{uri}`"
                 );
             }
-            expected_target_fp = Some(matched.peer_path_fingerprint.clone());
-            expected_target_project_id = Some(matched.peer_project_id.clone());
         }
 
         if self.peer_hub.has_bridge() {
@@ -1945,11 +1974,6 @@ impl Service {
             Some(&session.project_id),
             Some(sid),
         )?;
-        if policy.path_changed_reauth_required {
-            bail!(
-                "authorization_invalidated_path_changed: 当前项目目录已变更，请重新确认上下文授权后再发送跨主机引用"
-            );
-        }
         let Some(project) = &policy.resolved_project else {
             bail!("authorization_denied: 无项目归属的会话不允许接收跨主机上下文快照");
         };
@@ -1978,6 +2002,11 @@ impl Service {
             }
             let trimmed_uri = item.item.uri.trim();
             if trimmed_uri.starts_with("ctx://global/") {
+                if policy.path_changed_reauth_required {
+                    bail!(
+                        "authorization_invalidated_path_changed: 当前项目目录已变更，请重新确认全局连接器授权后再发送全局引用"
+                    );
+                }
                 let cid = crate::context_docs::infer_connector_id_from_uri(trimmed_uri);
                 if !policy.global_read_filter.allows_candidate(&cid) {
                     bail!(
@@ -1992,15 +2021,54 @@ impl Service {
                 let mut segs = without.split('/');
                 let uri_host = segs.next().unwrap_or("");
                 let proj_sel = segs.next().unwrap_or("");
-                let same_project = (uri_host == self_host_id || uri_host == "self")
-                    && project_matches_uri_selector(project, proj_sel);
+                let is_local_uri_host = uri_host == self_host_id || uri_host == "self";
+                let persisted_owner_id = if is_local_uri_host {
+                    let base_lookup = match trimmed_uri.split_once('#') {
+                        Some((b, _)) if !trimmed_uri.contains("/session/") => b,
+                        _ => trimmed_uri,
+                    };
+                    self.context_store
+                        .get_item_ownership(base_lookup)?
+                        .and_then(|o| {
+                            if o.scope_kind == ContextScopeKind::Project {
+                                Some(o.scope_id)
+                            } else {
+                                o.origin_project_id
+                            }
+                        })
+                } else if item.item.scope_kind == ContextScopeKind::Project
+                    && !item.item.scope_id.trim().is_empty()
+                {
+                    Some(item.item.scope_id.clone())
+                } else {
+                    item.item
+                        .origin_project_id
+                        .clone()
+                        .filter(|s| !s.trim().is_empty())
+                };
+
+                let same_project = if is_local_uri_host {
+                    if let Some(owner_id) = persisted_owner_id.as_deref() {
+                        owner_id == project.id
+                    } else {
+                        project_matches_uri_selector(project, proj_sel)
+                    }
+                } else {
+                    false
+                };
                 if !same_project {
+                    let target_peer_host = if is_local_uri_host {
+                        self_host_id.as_str()
+                    } else {
+                        uri_host
+                    };
                     let matched = links
                         .iter()
                         .find(|l| {
-                            (l.peer_host_id == uri_host
-                                || (uri_host == "self" && l.peer_host_id == self_host_id))
-                                && {
+                            l.peer_host_id == target_peer_host
+                                && if let Some(owner_id) = persisted_owner_id.as_deref() {
+                                    l.peer_project_id == owner_id
+                                } else {
                                     let fake_proj = Project {
                                         id: l.peer_project_id.clone(),
                                         name: l.peer_project_name.clone(),
@@ -2130,10 +2198,25 @@ impl Service {
         {
             bail!("项目全局连接器策略同步缺少主机、项目或路径指纹");
         }
-        if !bootstrap_only && path_fingerprint.starts_with("invalidated:") {
-            self.context_store
-                .quarantine_hub_project_policy(&host_id, &project_id)?;
-            return Ok(Response::Ok);
+        if !bootstrap_only {
+            if let Some(live_fp) = path_fingerprint.strip_prefix("invalidated:reauth_required:") {
+                self.context_store.sync_hub_reauth_required_for_live_fp(
+                    &host_id,
+                    &project_id,
+                    live_fp,
+                )?;
+                return Ok(Response::Ok);
+            }
+            if path_fingerprint == "invalidated:project_removed" {
+                self.context_store
+                    .quarantine_hub_project_policy_on_remove(&host_id, &project_id)?;
+                return Ok(Response::Ok);
+            }
+            if path_fingerprint.starts_with("invalidated:") {
+                self.context_store
+                    .quarantine_hub_project_policy(&host_id, &project_id)?;
+                return Ok(Response::Ok);
+            }
         }
         if bootstrap_only {
             self.context_store.bootstrap_hub_project_policy(
@@ -2194,18 +2277,33 @@ impl Service {
             .context_store
             .get_hub_project_policy(&origin_host_id, &origin_project_id)?
         {
-            if !policy.path_fingerprint.is_empty()
-                && (origin_path_fingerprint.trim().is_empty()
-                    || policy.path_fingerprint != origin_path_fingerprint)
-            {
-                let _ = self
-                    .context_store
-                    .quarantine_hub_project_policy(&origin_host_id, &origin_project_id);
-                bail!(
-                    "authorization_invalidated_path_changed: 远端项目目录已变更，桌面端全局连接器授权已失效"
-                );
+            let checking_peer_grant = target_host_id
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty());
+            if !policy.path_fingerprint.is_empty() {
+                if origin_path_fingerprint.trim().is_empty() {
+                    if !checking_peer_grant {
+                        bail!(
+                            "authorization_invalidated_path_changed: 远端项目目录已变更，桌面端全局连接器授权已失效"
+                        );
+                    }
+                } else if policy.path_fingerprint != origin_path_fingerprint {
+                    self.context_store.sync_hub_reauth_required_for_live_fp(
+                        &origin_host_id,
+                        &origin_project_id,
+                        &origin_path_fingerprint,
+                    )?;
+                    if !checking_peer_grant {
+                        bail!(
+                            "authorization_invalidated_path_changed: 远端项目目录已变更，桌面端全局连接器授权已失效"
+                        );
+                    }
+                }
             }
-            if policy.reauth_required {
+            if policy.reauth_required
+                || (!policy.path_fingerprint.is_empty()
+                    && policy.path_fingerprint != origin_path_fingerprint)
+            {
                 Vec::new()
             } else {
                 let mut set: BTreeSet<String> = if policy.inherit_env_defaults {

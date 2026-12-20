@@ -3387,12 +3387,22 @@ async fn dispatch_admitted(
         Request::Projects => Response::Projects {
             projects: s.read_pool.read(|d| d.projects()).await?,
         },
-        Request::AddProject { path, name } => Response::Project {
-            project: runtime::db_async(&s.database, move |d| {
-                d.add_named_project(Path::new(&path), name.as_deref())
-            })
-            .await?,
-        },
+        Request::AddProject { path, name } => {
+            if let Ok(Some(hidden_id)) = db(&s.database, |d| {
+                d.find_hidden_project_by_path(Path::new(&path))
+            }) {
+                let (self_host_id, _) = s.peer_hub.self_identity();
+                s.context_store
+                    .revoke_project_grants(&self_host_id, &hidden_id)
+                    .context("清理历史移除项目的上下文授权失败，无法重新添加该目录")?;
+            }
+            Response::Project {
+                project: runtime::db_async(&s.database, move |d| {
+                    d.add_named_project(Path::new(&path), name.as_deref())
+                })
+                .await?,
+            }
+        }
         Request::RenameProject { project_id, name } => Response::Project {
             project: runtime::db_async(&s.database, move |d| d.rename_project(&project_id, &name))
                 .await?,
@@ -3490,17 +3500,20 @@ async fn dispatch_admitted(
                 }
                 let (self_host_id, _) = s.peer_hub.self_identity();
                 if let Some(reclaim_id) = prepared.reclaim_hidden_project_id.as_deref() {
-                    let _ = s
-                        .context_store
-                        .revoke_project_grants(&self_host_id, reclaim_id);
+                    s.context_store
+                        .revoke_project_grants(&self_host_id, reclaim_id)
+                        .context("清理被回收目录的历史上下文授权失败，已取消修改项目目录")?;
                 }
+                let new_path_fingerprint =
+                    context_store::canonical_path_fingerprint(&prepared.project.path);
+                s.context_store
+                    .quarantine_project_on_path_change(
+                        &self_host_id,
+                        &prepared.project.id,
+                        &new_path_fingerprint,
+                    )
+                    .context("隔离旧目录的上下文授权失败，已取消修改项目目录")?;
                 let project = db(&s.database, |d| d.commit_project_update(&prepared))?;
-                let new_path_fingerprint = context_store::canonical_path_fingerprint(&project.path);
-                let _ = s.context_store.quarantine_project_on_path_change(
-                    &self_host_id,
-                    &project.id,
-                    &new_path_fingerprint,
-                );
                 Response::ProjectUpdated {
                     project,
                     closed_session_ids,
@@ -3516,11 +3529,12 @@ async fn dispatch_admitted(
             }
         }
         Request::RemoveProject { project_id } => {
-            db(&s.database, |d| d.remove_project(&project_id))?;
+            db(&s.database, |d| d.validate_remove_project(&project_id))?;
             let (self_host_id, _) = s.peer_hub.self_identity();
-            let _ = s
-                .context_store
-                .revoke_project_grants(&self_host_id, &project_id);
+            s.context_store
+                .revoke_project_grants(&self_host_id, &project_id)
+                .context("撤销项目上下文授权失败，已取消移除项目")?;
+            db(&s.database, |d| d.remove_project(&project_id))?;
             s.scheduler.notify();
             Response::Projects {
                 projects: db(&s.database, |d| d.projects())?,

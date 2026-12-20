@@ -335,7 +335,7 @@ export default function App() {
           host_id: hostId,
           project_id: cfg.project_id,
           path_fingerprint: cfg.path_changed_reauth_required
-            ? "invalidated:reauth_required"
+            ? `invalidated:reauth_required:${cfg.path_fingerprint}`
             : cfg.path_fingerprint,
           inherit_env_defaults: !cfg.path_changed_reauth_required,
           enabled_global_connectors: [],
@@ -2111,7 +2111,11 @@ export default function App() {
                                   connectorId: item.connector_id,
                                   connectorName: item.connector_name,
                                   hostId: item.origin_host_id,
-                                  projectId: item.origin_project_id,
+                                  projectId:
+                                    item.origin_project_id ??
+                                    (item.scope_kind === "project"
+                                      ? item.scope_id
+                                      : undefined),
                                 },
                               },
                             ],

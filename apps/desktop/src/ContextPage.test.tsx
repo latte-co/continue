@@ -1295,4 +1295,277 @@ describe("ContextPage", () => {
     expect(stagedBatches).toHaveLength(0);
     expect(submittedPrompts).toHaveLength(0);
   });
+
+  it("allows sending pre-rename project notes in the renamed owning project, blocks colliding-name projects, and preserves live fingerprint when syncing SSH reauth_required", async () => {
+    const submitted: string[] = [];
+    const policySyncs: string[] = [];
+
+    mockRequest.mockImplementation(async (hostId, req): Promise<Response> => {
+      if (req.method === "files") return { kind: "files", entries: [] };
+      if (req.method === "agent_commands") {
+        return { kind: "agent_commands", commands: [] };
+      }
+      if (req.method === "skills") {
+        return { kind: "skills", skills: [], warnings: [], truncated: false };
+      }
+      if (req.method === "context_hub_sync_project_policy") {
+        policySyncs.push(
+          `${req.host_id}:${req.project_id}:${req.path_fingerprint}`,
+        );
+        return { kind: "ok" };
+      }
+      if (req.method === "context_catalog") {
+        if (hostId === "ssh-devbox" && req.project_id === "p-ssh-rebound") {
+          return {
+            kind: "context_catalog",
+            connectors: [],
+            items: [],
+            env_config: { default_global_connectors: ["builtin:notes"] },
+            project_config: {
+              project_id: "p-ssh-rebound",
+              project_name: "ssh-b",
+              project_path: "/srv/b-v2",
+              path_fingerprint: "fp-ssh-b-v2",
+              watched_dirs: ["docs"],
+              include_globs: ["*.md"],
+              exclude_globs: [],
+              respect_gitignore: true,
+              has_repo_toml: false,
+              has_host_override: false,
+              filter_digest: "fd",
+              indexed_doc_count: 1,
+              indexed_turn_count: 0,
+              inherit_env_defaults: false,
+              enabled_global_connectors: [],
+              disabled_global_connectors: [],
+              path_changed_reauth_required: true,
+              peers: [],
+            },
+            pending_auth_count: 0,
+            invalid_peer_count: 0,
+            warnings: [],
+          };
+        }
+        const isRenamedOwner =
+          req.project_id === "11111111-aaaa-bbbb-cccc-000000000001";
+        return {
+          kind: "context_catalog",
+          connectors: [],
+          items: [],
+          env_config: { default_global_connectors: ["builtin:notes"] },
+          project_config: {
+            project_id: req.project_id ?? "",
+            project_name: isRenamedOwner ? "omega-renamed" : "alpha",
+            project_path: isRenamedOwner ? "/Users/dev/p1" : "/Users/dev/p2",
+            path_fingerprint: isRenamedOwner ? "fp-p1" : "fp-p2",
+            watched_dirs: ["docs"],
+            include_globs: ["*.md"],
+            exclude_globs: [],
+            respect_gitignore: true,
+            has_repo_toml: false,
+            has_host_override: false,
+            filter_digest: "fd",
+            indexed_doc_count: 0,
+            indexed_turn_count: 0,
+            inherit_env_defaults: true,
+            enabled_global_connectors: [],
+            disabled_global_connectors: [],
+            path_changed_reauth_required: false,
+            peers: [],
+          },
+          pending_auth_count: 0,
+          invalid_peer_count: 0,
+          warnings: [],
+        };
+      }
+      if (req.method === "context_read") {
+        // Server enforces persisted `scope_id == 11111111-...` on `ctx://local/alpha-11111111/note/n1`!
+        if (req.project_id !== "11111111-aaaa-bbbb-cccc-000000000001") {
+          throw new Error(
+            "authorization_denied: 当前项目未关联同主机项目 `omega-renamed`，无法跨项目读取上下文",
+          );
+        }
+        return {
+          kind: "context_item",
+          detail: {
+            item: {
+              uri: req.uri,
+              scope_kind: "project",
+              scope_id: "11111111-aaaa-bbbb-cccc-000000000001",
+              connector_id: "builtin:notes",
+              connector_name: "自定义笔记",
+              kind: "note",
+              title: "Pre-Rename Note",
+              breadcrumb: "omega-renamed · 项目笔记",
+              summary: "Note",
+              trust_tier: "user_authored",
+              token_estimate: 12,
+              source_updated_at: 1000,
+              ingested_at: 1000,
+              origin_host_id: "local",
+              origin_project_id: "11111111-aaaa-bbbb-cccc-000000000001",
+              origin_project_name: "omega-renamed",
+              editable: true,
+              deletable: true,
+              cached_fallback: false,
+            },
+            body: "NOTE_BODY",
+            envelope: "<continue-context>NOTE_BODY</continue-context>",
+            sections: [],
+            related_uris: [],
+            truncated: false,
+          },
+        };
+      }
+      return { kind: "ok" };
+    });
+
+    // 1. Opening ContextPage on SSH Project B (`path_changed_reauth_required: true`) MUST sync
+    //    `invalidated:reauth_required:fp-ssh-b-v2` (carrying live `fp-ssh-b-v2` so rebound peer grants survive!).
+    const sshState: Workbench = {
+      hostId: "ssh-devbox",
+      projectId: "p-ssh-rebound",
+      hosts: [
+        { id: "local", name: "本机", ssh: null, server_path: null },
+        { id: "ssh-devbox", name: "Devbox", ssh: "devbox", server_path: null },
+      ],
+      projects: [
+        {
+          id: "p-ssh-rebound",
+          hostId: "ssh-devbox",
+          name: "ssh-b",
+          path: "/srv/b-v2",
+        },
+      ],
+      isHostConnected: () => true,
+    } as unknown as Workbench;
+    const pageView = render(
+      <ContextPage state={sshState} active onClose={() => {}} />,
+    );
+    await waitFor(() =>
+      expect(policySyncs).toContain(
+        "ssh-devbox:p-ssh-rebound:invalidated:reauth_required:fp-ssh-b-v2",
+      ),
+    );
+    pageView.unmount();
+
+    // 2. Legacy draft reference WITHOUT `contextRef.projectId` pointing to `ctx://local/alpha-11111111/note/n1`:
+    //    - In renamed owner P1 (`"omega-renamed"`): succeeds!
+    //    - In colliding-name P2 (`"alpha"`): blocked with `authorization_denied`!
+    const preRenameNoteRef: ComposerReference = {
+      path: "ctx://local/alpha-11111111/note/n1",
+      name: "Pre-Rename Note",
+      directory: false,
+      contextRef: {
+        uri: "ctx://local/alpha-11111111/note/n1",
+        connectorId: "builtin:notes",
+        connectorName: "自定义笔记",
+      },
+    };
+
+    function NoteRenameHarness({ projectId }: { projectId: string }) {
+      const [val, setVal] = useState("检查历史笔记");
+      const [refs, setRefs] = useState({
+        scope: `local:${projectId}:draft`,
+        entries: [preRenameNoteRef],
+      });
+      return (
+        <Composer
+          agent="claude"
+          hostId="local"
+          projectId={projectId}
+          connected
+          disabled={false}
+          sending={false}
+          sideChat={false}
+          hidden={false}
+          enableContextMentions
+          value={val}
+          onChange={setVal}
+          referenceState={refs}
+          onReferencesChange={setRefs}
+          onSubmit={async (prompt) => {
+            submitted.push(prompt);
+            return true;
+          }}
+          onOpenSubagents={() => {}}
+          placeholder="任务"
+          toolbar={(submit) => <button onClick={submit}>发送笔记引用</button>}
+        />
+      );
+    }
+
+    const compView = render(
+      <NoteRenameHarness projectId="11111111-aaaa-bbbb-cccc-000000000001" />,
+    );
+    fireEvent.click(screen.getByText("发送笔记引用"));
+    await waitFor(() => expect(submitted).toHaveLength(1));
+
+    submitted.length = 0;
+    compView.rerender(
+      <NoteRenameHarness projectId="22222222-dddd-eeee-ffff-000000000002" />,
+    );
+    fireEvent.click(screen.getByText("发送笔记引用"));
+    await waitFor(() =>
+      expect(screen.getByText(/authorization_denied/)).toBeTruthy(),
+    );
+    expect(submitted).toHaveLength(0);
+    compView.unmount();
+
+    // 3. Reference WITH persisted `contextRef.projectId` also sends in renamed owner without extra RPC
+    //    and blocks in colliding-name P2 without misclassifying by name!
+    const typedNoteRef: ComposerReference = {
+      ...preRenameNoteRef,
+      contextRef: {
+        ...preRenameNoteRef.contextRef!,
+        projectId: "11111111-aaaa-bbbb-cccc-000000000001",
+      },
+    };
+    function TypedNoteHarness({ projectId }: { projectId: string }) {
+      const [val, setVal] = useState("检查带项目ID的历史笔记");
+      const [refs, setRefs] = useState({
+        scope: `local:${projectId}:typed`,
+        entries: [typedNoteRef],
+      });
+      return (
+        <Composer
+          agent="claude"
+          hostId="local"
+          projectId={projectId}
+          connected
+          disabled={false}
+          sending={false}
+          sideChat={false}
+          hidden={false}
+          enableContextMentions
+          value={val}
+          onChange={setVal}
+          referenceState={refs}
+          onReferencesChange={setRefs}
+          onSubmit={async (prompt) => {
+            submitted.push(prompt);
+            return true;
+          }}
+          onOpenSubagents={() => {}}
+          placeholder="任务"
+          toolbar={(submit) => <button onClick={submit}>发送带ID笔记</button>}
+        />
+      );
+    }
+    const typedView = render(
+      <TypedNoteHarness projectId="11111111-aaaa-bbbb-cccc-000000000001" />,
+    );
+    fireEvent.click(screen.getByText("发送带ID笔记"));
+    await waitFor(() => expect(submitted).toHaveLength(1));
+
+    submitted.length = 0;
+    typedView.rerender(
+      <TypedNoteHarness projectId="22222222-dddd-eeee-ffff-000000000002" />,
+    );
+    fireEvent.click(screen.getByText("发送带ID笔记"));
+    await waitFor(() =>
+      expect(screen.getByText(/未关联来源项目/)).toBeTruthy(),
+    );
+    expect(submitted).toHaveLength(0);
+  });
 });

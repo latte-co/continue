@@ -215,6 +215,44 @@ async fn resolve_target_project_id_from_uri(
             });
         }
     };
+    // For persisted non-doc items (`/note/` and `/session/`), resolve the authoritative owning
+    // `project_id` (`scope_id` / `origin_project_id`) stored on the target host BEFORE consulting
+    // mutable project display names so project renames and name collisions never misroute ACL checks.
+    if (uri.contains("/note/") || uri.contains("/session/"))
+        && let Ok(Response::ContextItem { detail }) = host_rpc(
+            client,
+            Request::ContextRead {
+                uri: uri.trim().to_owned(),
+                project_id: None,
+                session_id: None,
+                section: None,
+                offset: Some(0),
+                full_body: Some(false),
+                peer_caller: None,
+            },
+        )
+        .await
+    {
+        let persisted_pid = if detail.item.scope_kind == ContextScopeKind::Project
+            && !detail.item.scope_id.trim().is_empty()
+        {
+            Some(detail.item.scope_id)
+        } else {
+            detail
+                .item
+                .origin_project_id
+                .filter(|s| !s.trim().is_empty())
+        };
+        if let Some(pid) = persisted_pid {
+            if projects.iter().any(|p| p.id == pid) {
+                return Ok(pid);
+            }
+            return Err(QueryResult::Error {
+                code: "authorization_denied".into(),
+                message: "authorization_denied: 目标上下文条目所属项目不存在或已移除".into(),
+            });
+        }
+    }
     if let Some(exact) = projects.iter().find(|p| {
         p.id == proj_sel || {
             let slug = slugify_project_segment(&p.name);

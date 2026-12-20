@@ -947,7 +947,7 @@ function ComposerInner(props: Props, handle: ForwardedRef<ComposerHandle>) {
                 method: "context_hub_sync_project_policy",
                 host_id: hostId,
                 project_id: remoteProjCfg.project_id,
-                path_fingerprint: "invalidated:reauth_required",
+                path_fingerprint: `invalidated:reauth_required:${remoteProjCfg.path_fingerprint}`,
                 inherit_env_defaults: false,
                 enabled_global_connectors: [],
                 disabled_global_connectors: [],
@@ -1208,7 +1208,9 @@ function ComposerInner(props: Props, handle: ForwardedRef<ComposerHandle>) {
         connectorId: item.connector_id,
         connectorName: item.connector_name,
         hostId: item.origin_host_id,
-        projectId: item.origin_project_id,
+        projectId:
+          item.origin_project_id ??
+          (item.scope_kind === "project" ? item.scope_id : undefined),
       },
     });
   }
@@ -2023,7 +2025,7 @@ function ComposerInner(props: Props, handle: ForwardedRef<ComposerHandle>) {
               host_id: hostId,
               project_id: projCfg.project_id,
               path_fingerprint: projCfg.path_changed_reauth_required
-                ? "invalidated:reauth_required"
+                ? `invalidated:reauth_required:${projCfg.path_fingerprint}`
                 : projCfg.path_fingerprint,
               inherit_env_defaults: projCfg.path_changed_reauth_required
                 ? false
@@ -2097,35 +2099,73 @@ function ComposerInner(props: Props, handle: ForwardedRef<ComposerHandle>) {
             const [rawUriHost = "", projSel = ""] = withoutScheme.split("/");
             const effectiveSrcHost =
               !rawUriHost || rawUriHost === "self" ? hostId : rawUriHost;
+            const isNonDocProjectItem =
+              ref.uri.includes("/note/") || ref.uri.includes("/session/");
+            const refProjectId = ref.projectId?.trim() || undefined;
+
+            if (
+              effectiveSrcHost === hostId &&
+              isNonDocProjectItem &&
+              !refProjectId
+            ) {
+              // Resolve authoritative persisted ownership on the execution host (immune to project
+              // renames AND rejecting same-host name collisions against unlinked projects).
+              await request(hostId, {
+                method: "context_read",
+                uri: ref.uri,
+                project_id: projCfg.project_id,
+                offset: 0,
+                full_body: false,
+              });
+              continue;
+            }
+
             const isSameProject =
               effectiveSrcHost === hostId &&
-              (await matchesProjectSelector(
-                projCfg.project_id,
-                projCfg.project_name,
-                projSel,
-              ));
+              (refProjectId
+                ? refProjectId === projCfg.project_id
+                : await matchesProjectSelector(
+                    projCfg.project_id,
+                    projCfg.project_name,
+                    projSel,
+                  ));
             if (isSameProject) {
               continue;
             }
 
-            if (projCfg.path_changed_reauth_required) {
-              throw new Error(
-                `当前项目目录已变更，跨项目引用「${label}」需重新确认授权后再发送。`,
-              );
-            }
-
             let matchedLink: import("./protocol").ContextPeerLink | undefined;
-            for (const link of projCfg.peers) {
-              if (
-                link.peer_host_id === effectiveSrcHost &&
-                (await matchesProjectSelector(
-                  link.peer_project_id,
-                  link.peer_project_name,
-                  projSel,
-                ))
-              ) {
-                matchedLink = link;
-                break;
+            if (refProjectId) {
+              matchedLink = projCfg.peers.find(
+                (link) =>
+                  link.peer_host_id === effectiveSrcHost &&
+                  link.peer_project_id === refProjectId,
+              );
+            } else {
+              if (isNonDocProjectItem) {
+                const selLower = projSel.toLowerCase();
+                const id8Matches = projCfg.peers.filter((link) => {
+                  if (link.peer_host_id !== effectiveSrcHost) return false;
+                  const id8 = link.peer_project_id.slice(0, 8).toLowerCase();
+                  return Boolean(id8) && selLower.endsWith(`-${id8}`);
+                });
+                if (id8Matches.length === 1) {
+                  matchedLink = id8Matches[0];
+                }
+              }
+              if (!matchedLink) {
+                for (const link of projCfg.peers) {
+                  if (
+                    link.peer_host_id === effectiveSrcHost &&
+                    (await matchesProjectSelector(
+                      link.peer_project_id,
+                      link.peer_project_name,
+                      projSel,
+                    ))
+                  ) {
+                    matchedLink = link;
+                    break;
+                  }
+                }
               }
             }
             if (!matchedLink) {

@@ -368,7 +368,7 @@ export function ContextPage({
               method: "context_hub_sync_project_policy",
               host_id: effectiveRpcHostId,
               project_id: projCfg.project_id,
-              path_fingerprint: "invalidated:reauth_required",
+              path_fingerprint: `invalidated:reauth_required:${projCfg.path_fingerprint}`,
               inherit_env_defaults: false,
               enabled_global_connectors: [],
               disabled_global_connectors: [],

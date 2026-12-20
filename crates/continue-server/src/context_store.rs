@@ -368,6 +368,7 @@ pub struct StoredItemOwnership {
     pub connector_id: String,
     pub kind: String,
     pub editable: bool,
+    pub origin_project_id: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -879,7 +880,7 @@ impl ContextStore {
             self.lock_host()?
         };
         conn.query_row(
-            "SELECT scope_kind, scope_id, connector_id, kind, editable
+            "SELECT scope_kind, scope_id, connector_id, kind, editable, origin_project_id
              FROM context_items
              WHERE uri = ?1",
             params![uri],
@@ -891,6 +892,7 @@ impl ContextStore {
                     connector_id: r.get(2)?,
                     kind: r.get(3)?,
                     editable: r.get::<_, i64>(4)? != 0,
+                    origin_project_id: r.get(5)?,
                 })
             },
         )
@@ -2056,6 +2058,59 @@ impl ContextStore {
 
     pub fn quarantine_hub_project_policy(&self, host_id: &str, project_id: &str) -> Result<()> {
         self.quarantine_hub_project_policy_inner(host_id, project_id, "", false)
+    }
+
+    pub fn quarantine_hub_project_policy_on_remove(
+        &self,
+        host_id: &str,
+        project_id: &str,
+    ) -> Result<()> {
+        self.quarantine_hub_project_policy_inner(host_id, project_id, "", true)
+    }
+
+    /// Synchronize a remote project's latched global-connector `reauth_required` state onto Desktop Hub
+    /// WITH its current `live_path_fingerprint`, preserving any `hub_peer_grants` that the user has
+    /// ALREADY explicitly re-bound to `live_path_fingerprint` while invalidating older fingerprints.
+    pub fn sync_hub_reauth_required_for_live_fp(
+        &self,
+        host_id: &str,
+        project_id: &str,
+        live_path_fingerprint: &str,
+    ) -> Result<()> {
+        let clean_fp = live_path_fingerprint.trim();
+        if clean_fp.is_empty() {
+            return self.quarantine_hub_project_policy_inner(host_id, project_id, "", false);
+        }
+        let gconn = self.lock_global()?;
+        gconn.execute(
+            "UPDATE hub_peer_grants
+             SET origin_path_fingerprint = 'invalidated:path_changed'
+             WHERE origin_host_id = ?1 AND origin_project_id = ?2
+               AND origin_path_fingerprint != ?3",
+            params![host_id, project_id, clean_fp],
+        )?;
+        gconn.execute(
+            "UPDATE hub_peer_grants
+             SET target_path_fingerprint = 'invalidated:path_changed'
+             WHERE target_host_id = ?1 AND target_project_id = ?2
+               AND target_path_fingerprint != ?3",
+            params![host_id, project_id, clean_fp],
+        )?;
+        gconn.execute(
+            "INSERT INTO hub_project_policies(
+                host_id, project_id, path_fingerprint, reauth_required, inherit_env_defaults,
+                enabled_global_json, disabled_global_json, updated_at
+             ) VALUES (?1, ?2, ?3, 1, 0, '[]', '[]', ?4)
+             ON CONFLICT(host_id, project_id) DO UPDATE SET
+                path_fingerprint = excluded.path_fingerprint,
+                reauth_required = 1,
+                inherit_env_defaults = 0,
+                enabled_global_json = '[]',
+                disabled_global_json = '[]',
+                updated_at = excluded.updated_at",
+            params![host_id, project_id, clean_fp, now_epoch_secs()],
+        )?;
+        Ok(())
     }
 
     fn quarantine_hub_project_policy_inner(
