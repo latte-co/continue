@@ -5525,7 +5525,8 @@ async fn dispatch_admitted(
                 });
                 baseline.summary(Path::new(&p.path)).await?
             } else {
-                task_changes::workspace_summary(Path::new(&p.path)).await?
+                task_changes::workspace_summary_in_state(Path::new(&p.path), Some(&s.state_dir))
+                    .await?
             };
             let mut page = task_changes::summary_page(
                 &summary,
@@ -6657,6 +6658,153 @@ mod send_admission_tests {
             admission::active(&service.database, "same-provider-model-id"),
             0
         );
+    }
+
+    #[tokio::test]
+    async fn assistant_steward_final_admission_rejects_post_claim_project_path_rebind() {
+        let state_root = tempfile::tempdir().unwrap();
+        let repo_a = tempfile::tempdir().unwrap();
+        let repo_b = tempfile::tempdir().unwrap();
+        std::fs::write(repo_a.path().join("README.md"), "# Repo A\n").unwrap();
+        std::fs::write(repo_b.path().join("README.md"), "# Repo B\n").unwrap();
+
+        let service = super::send_admission_tests::service(state_root.path());
+        let project = db(&service.database, |d| d.add_project(repo_a.path())).unwrap();
+        let task_sid = uuid::Uuid::new_v4().to_string();
+
+        let (assistant_id, goal_prompt, epoch) = db(&service.database, |d| {
+            let created = d.create_assistant(
+                state_root.path(),
+                &continue_protocol::AssistantConfigInput {
+                    name: "并发路径复核管家".into(),
+                    authorized_projects: vec![continue_protocol::AssistantProjectScope {
+                        project_id: project.id.clone(),
+                        auth_state: continue_protocol::ProjectAuthorizationState::Valid,
+                        watch_git: continue_protocol::AssistantWatchMode::Off,
+                        watch_doc_globs: Vec::new(),
+                    }],
+                    allow_general_workspace: false,
+                    provider_id: "prov-1".into(),
+                    provider_name: "Fixture Provider".into(),
+                    provider_protocol: continue_protocol::ProviderProtocol::OpenaiResponses,
+                    interactive_model: "gpt-4.1".into(),
+                    patrol_model: None,
+                    effort: None,
+                    default_worker_agent: "codex".into(),
+                    default_worker_permission_mode: None,
+                    worker_credential_mode: continue_protocol::AssistantWorkerCredentialMode::Cli,
+                    autonomy_mode: continue_protocol::AssistantAutonomyMode::PlanConfirm,
+                    budget_policy: continue_protocol::AssistantBudgetPolicy::default(),
+                    patrol_schedule: None,
+                    timezone: "UTC".into(),
+                    quiet_hours: None,
+                    instructions_markdown: None,
+                },
+            )?;
+            let aid = created.summary.id;
+            let dec = d.record_task_plan_decision(
+                &aid,
+                "turn-race-1",
+                "修改 Repo A",
+                vec![continue_protocol::ProposedTaskItem {
+                    item_id: "item-1".into(),
+                    title: "在原目录执行".into(),
+                    project_id: Some(project.id.clone()),
+                    project_name: Some(project.name.clone()),
+                    agent: "codex".into(),
+                    goal_prompt: "never execute in repo_b".into(),
+                    done_when: "done".into(),
+                    depends_on_item_id: None,
+                }],
+            )?;
+            let continue_protocol::AssistantDecisionItem::TaskPlan { decision_id, .. } = dec else {
+                unreachable!();
+            };
+            d.decide_assistant_plan_atomic(
+                state_root.path(),
+                &aid,
+                &decision_id,
+                true,
+                &[continue_protocol::ApprovedPlanTaskLaunch {
+                    item_id: "item-1".into(),
+                    session_id: task_sid.clone(),
+                }],
+            )?;
+            // Step 1 of race: Supervisor claims the queued task (`ManagedTask = Running`),
+            // while Worker `Session` is still `Ready` before `dispatch_reserved_at(Request::Send)`.
+            let (_rec, prompt, ep) = d
+                .try_claim_queued_managed_task_for_launch(&task_sid)?
+                .expect("queued task must be claimable before rebind");
+            Ok((aid, prompt, ep))
+        })
+        .unwrap();
+
+        // Step 2 of race: Concurrent `UpdateProject` rebinds `project.id` from `/repo/a` to `/repo/b`
+        // while `Session` is still `Ready`!
+        let rebind_resp = dispatch(
+            &service,
+            Request::UpdateProject {
+                project_id: project.id.clone(),
+                name: "MovedRepoB".into(),
+                path: repo_b.path().to_string_lossy().into_owned(),
+            },
+            &mut upgrade::ConnectionClaims::default(),
+        )
+        .await
+        .unwrap();
+        assert!(matches!(rebind_resp, Response::ProjectUpdated { .. }));
+
+        // Step 3 of race: In-flight `dispatch_reserved_at(Request::Send)` arrives with `AssistantSteward` origin.
+        // Final SQLite admission (`apply_admission_provenance_in_tx`) MUST reject it before spawning any Worker!
+        let req_id = format!("asst-launch:{task_sid}:{epoch}");
+        let guard = admission::Guard::reserve(&service.database, &req_id).unwrap();
+        let claims = Mutex::new(upgrade::ConnectionClaims::default());
+        let liveness = peer_sessions::CallerLiveness::none();
+        let origin = assistant_store::SubmissionOrigin::AssistantSteward {
+            assistant_id: assistant_id.clone(),
+            expected_epoch: epoch,
+        };
+        let err = dispatch_reserved_at(
+            &service,
+            Request::Send {
+                provider: Some(continue_protocol::TurnProvider::Cli),
+                session_id: task_sid.clone(),
+                request_id: req_id.clone(),
+                text: goal_prompt,
+                model: None,
+                effort: None,
+                permission_mode: None,
+            },
+            &claims,
+            Some(guard),
+            DispatchFrameContext {
+                allow_queue: false,
+                received_at: tokio::time::Instant::now(),
+                hello_anchor: None,
+                send_start_deadline: None,
+                caller_liveness: &liveness,
+                origin: &origin,
+                connection_id: 0,
+            },
+        )
+        .await
+        .expect_err("final admission must reject Steward Send after project path rebind");
+        let err_msg = err.to_string();
+        assert!(
+            err_msg.contains("项目") && (err_msg.contains("失效") || err_msg.contains("变更")),
+            "unexpected rejection message: {err_msg}"
+        );
+        assert!(
+            !repo_b.path().join("codex-inputs").exists()
+                && !repo_b.path().join("codex-opens").exists(),
+            "zero Worker processes or inputs may touch rebound /repo/b"
+        );
+        let (sess_after, absent) = db(&service.database, |d| {
+            Ok((d.session(&task_sid)?, d.request_identity_absent(&req_id)?))
+        })
+        .unwrap();
+        assert_eq!(sess_after.status, continue_protocol::Status::Ready);
+        assert!(absent, "rejected launch request must not be persisted");
     }
 
     #[tokio::test]

@@ -618,6 +618,13 @@ export function AssistantSettings({
   const editLoadGenRef = useRef(0);
 
   useEffect(() => {
+    return () => {
+      genRef.current += 1;
+      editLoadGenRef.current += 1;
+    };
+  }, []);
+
+  useEffect(() => {
     if (!active) {
       setBusy(false);
       return;

@@ -7,15 +7,20 @@ import {
   fireEvent,
   render,
   screen,
+  waitFor,
   within,
 } from "@testing-library/react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import App from "./App";
+import * as api from "./api";
+import type { AssistantDetailPayload } from "./protocol";
 import type { Workbench } from "./useWorkbench";
 const mocks = vi.hoisted(() => ({
   state: {} as Workbench,
   drafts: undefined as DraftStore | undefined,
   openConversationFile: undefined as ((path: string) => void) | undefined,
+  selectAssistant: undefined as
+    ((hostId: string, assistantId: string) => void) | undefined,
   workspaceSideChat: vi.fn(),
   queuedPredictionCapture: undefined as
     Workbench["captureQueuedPredictionRetirement"] | undefined,
@@ -26,12 +31,21 @@ vi.mock("./useSubagents", () => ({
   useSubagents: () => ({ tasks: [], loading: false, error: "" }),
 }));
 vi.mock("./Sidebar", () => ({
-  Sidebar: ({ statusCenter }: { statusCenter: ReactNode }) => (
-    <aside id="project-sidebar" hidden={!mocks.state.sidebarOpen}>
-      <div className="window-drag">{statusCenter}</div>
-      <button>侧栏项目</button>
-    </aside>
-  ),
+  Sidebar: ({
+    statusCenter,
+    onSelectAssistant,
+  }: {
+    statusCenter: ReactNode;
+    onSelectAssistant?: (hostId: string, assistantId: string) => void;
+  }) => {
+    mocks.selectAssistant = onSelectAssistant;
+    return (
+      <aside id="project-sidebar" hidden={!mocks.state.sidebarOpen}>
+        <div className="window-drag">{statusCenter}</div>
+        <button>侧栏项目</button>
+      </aside>
+    );
+  },
 }));
 vi.mock("./Conversation", () => ({
   Conversation: ({
@@ -135,6 +149,7 @@ beforeEach(() => {
 });
 afterEach(() => {
   cleanup();
+  vi.restoreAllMocks();
   vi.useRealTimers();
 });
 it("routes the Workbench queue retirement capture factory to Conversation", () => {
@@ -356,4 +371,179 @@ it("hides the main topbar workspace toggle when the right workspace panel is ope
   expect(document.querySelectorAll(".topbar .titlebar-divider")).toHaveLength(
     0,
   );
+});
+
+it("discards late get_assistant responses from an unmounted AssistantStage without clearing current workspace memory edits", async () => {
+  mocks.state = {
+    ...mocks.state,
+    isHostConnected: (id: string) => id === "local",
+    hostSupportsAssistants: () => true,
+    hostAgents: () => [
+      {
+        id: "claude",
+        name: "Claude Code",
+        detail: "2.0",
+        available: true,
+        provider_protocols: ["anthropic_messages"],
+      },
+    ],
+    hostConnectionVersions: { local: 1 },
+  } as unknown as Workbench;
+
+  const makeTestDetail = (
+    id: string,
+    name: string,
+  ): AssistantDetailPayload => ({
+    summary: {
+      id,
+      name,
+      status: "armed_idle",
+      autonomy_mode: "plan_confirm",
+      provider_id: "prov-1",
+      provider_name: "Anthropic",
+      provider_protocol: "anthropic_messages",
+      interactive_model: "claude-sonnet-4-5-20250929",
+      default_worker_agent: "claude",
+      worker_credential_mode: "cli",
+      allow_general_workspace: true,
+      lease_state: "unprovisioned",
+      lease_epoch: 0,
+      authorized_project_ids: [],
+      invalidated_project_ids: [],
+      running_task_count: 0,
+      queued_task_count: 0,
+      waiting_decision_count: 0,
+      unread: false,
+      created_at: 1700000000,
+      updated_at: 1700000001,
+    },
+    config: {
+      name,
+      authorized_projects: [],
+      allow_general_workspace: true,
+      provider_id: "prov-1",
+      provider_name: "Anthropic",
+      provider_protocol: "anthropic_messages",
+      interactive_model: "claude-sonnet-4-5-20250929",
+      default_worker_agent: "claude",
+      worker_credential_mode: "cli",
+      autonomy_mode: "plan_confirm",
+      budget_policy: {
+        max_autonomous_wakes_per_hour: 20,
+        max_autonomous_tasks_per_day: 12,
+      },
+      timezone: "Asia/Shanghai",
+    },
+    active_tasks: [],
+    pending_decisions: [],
+    total_task_count: 0,
+    memory_workspace_path: `/tmp/ws-${id}`,
+    memory_files: ["INSTRUCTIONS.md", "MEMORY.md"],
+  });
+
+  const detailA = makeTestDetail("asst-a", "旧助理 A");
+  const detailB = makeTestDetail("asst-b", "新助理 B");
+
+  let resolveSlowA: (() => void) | null = null;
+  const slowGateA = new Promise<void>((resolve) => {
+    resolveSlowA = resolve;
+  });
+
+  vi.spyOn(api, "providerRequest").mockResolvedValue({
+    kind: "providers",
+    providers: [],
+    bindings: [],
+  });
+  vi.spyOn(api, "request").mockImplementation(async (_hostId, req) => {
+    if (req.method === "list_assistants") {
+      return {
+        kind: "assistants",
+        assistants: [detailA.summary, detailB.summary],
+      };
+    }
+    if (req.method === "get_assistant") {
+      if (req.assistant_id === "asst-a") {
+        await slowGateA;
+        return { kind: "assistant_detail", detail: detailA };
+      }
+      return { kind: "assistant_detail", detail: detailB };
+    }
+    if (req.method === "assistant_history") {
+      if (req.assistant_id === "asst-a") {
+        await slowGateA;
+        return {
+          kind: "assistant_events",
+          summary: detailA.summary,
+          events: [],
+          has_more: false,
+        };
+      }
+      return {
+        kind: "assistant_events",
+        summary: detailB.summary,
+        events: [],
+        has_more: false,
+      };
+    }
+    if (req.method === "list_assistant_tasks") {
+      return { kind: "assistant_tasks", tasks: [] };
+    }
+    if (req.method === "read_assistant_memory") {
+      return {
+        kind: "assistant_memory_file",
+        rel_path: req.rel_path,
+        content: `# ${req.assistant_id} 初始指令`,
+        sha256: "sha-initial-b",
+        read_only: false,
+      };
+    }
+    if (req.method === "poll_assistant_sync") {
+      await new Promise((r) => setTimeout(r, 80));
+      return {
+        kind: "assistant_events",
+        summary:
+          req.assistant_id === "asst-a" ? detailA.summary : detailB.summary,
+        events: [],
+        has_more: false,
+      };
+    }
+    return { kind: "ok" };
+  });
+
+  render(<App />);
+
+  // 1. Select Assistant A (whose `get_assistant` stays in flight).
+  act(() => {
+    mocks.selectAssistant?.("local", "asst-a");
+  });
+
+  // 2. Switch to Assistant B — React unmounts AssistantStage(A) by key and mounts AssistantStage(B) + AssistantWorkspace(B).
+  act(() => {
+    mocks.selectAssistant?.("local", "asst-b");
+  });
+  await waitFor(() => expect(screen.getByText("新助理 B")).toBeTruthy());
+
+  // 3. Open Assistant B's Memory tab and begin an unsaved edit.
+  fireEvent.click(screen.getByText(/记忆/));
+  await waitFor(() => expect(screen.getByText(/asst-b 初始指令/)).toBeTruthy());
+  fireEvent.click(screen.getByText("编辑"));
+  const editor = screen.getByLabelText(
+    "编辑记忆文档内容",
+  ) as HTMLTextAreaElement;
+  fireEvent.change(editor, {
+    target: { value: "B 正在编辑且尚未保存的草稿内容" },
+  });
+  expect(editor.value).toBe("B 正在编辑且尚未保存的草稿内容");
+
+  // 4. Resolve Assistant A's slow `get_assistant` response; B's detail and unsaved memory draft MUST remain intact!
+  await act(async () => {
+    resolveSlowA!();
+    await new Promise((r) => setTimeout(r, 40));
+  });
+
+  expect(screen.queryByText("旧助理 A")).toBeNull();
+  expect(screen.getByText("新助理 B")).toBeTruthy();
+  expect(
+    (screen.getByLabelText("编辑记忆文档内容") as HTMLTextAreaElement).value,
+  ).toBe("B 正在编辑且尚未保存的草稿内容");
 });

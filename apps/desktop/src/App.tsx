@@ -151,6 +151,8 @@ export default function App() {
   });
   const [selectedAssistant, setSelectedAssistant] =
     useState<SelectedAssistantState | null>(null);
+  const latestSelectedAssistantRef = useRef(selectedAssistant);
+  latestSelectedAssistantRef.current = selectedAssistant;
   const [scopedAssistantDetail, setScopedAssistantDetail] = useState<{
     hostId: string;
     assistantId: string;
@@ -1723,15 +1725,30 @@ export default function App() {
                     workbench.setSettingsTab("providers");
                     workbench.setModal("settings");
                   }}
-                  onDetailLoaded={(loaded) => {
-                    if (!loaded || selectedAssistant.mode !== "view") {
-                      setScopedAssistantDetail(null);
+                  onDetailLoaded={(targetHostId, targetAssistantId, loaded) => {
+                    const live = latestSelectedAssistantRef.current;
+                    if (
+                      !live ||
+                      live.mode !== "view" ||
+                      live.hostId !== targetHostId ||
+                      live.assistantId !== targetAssistantId
+                    ) {
                       return;
                     }
-                    if (loaded.summary.id === selectedAssistant.assistantId) {
+                    if (!loaded) {
+                      setScopedAssistantDetail((prev) =>
+                        prev &&
+                        prev.hostId === targetHostId &&
+                        prev.assistantId === targetAssistantId
+                          ? null
+                          : prev,
+                      );
+                      return;
+                    }
+                    if (loaded.summary.id === targetAssistantId) {
                       setScopedAssistantDetail({
-                        hostId: selectedAssistant.hostId,
-                        assistantId: selectedAssistant.assistantId,
+                        hostId: targetHostId,
+                        assistantId: targetAssistantId,
                         detail: loaded,
                       });
                     }
@@ -1759,6 +1776,7 @@ export default function App() {
                     <AssistantWorkspace
                       key={`${selectedAssistant.hostId}:${selectedAssistant.assistantId}`}
                       hostId={selectedAssistant.hostId}
+                      assistantId={selectedAssistant.assistantId}
                       detail={assistantDetail}
                       projects={workbench.projects}
                       visible={assistantWorkspaceVisible}

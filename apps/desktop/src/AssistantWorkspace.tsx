@@ -49,6 +49,7 @@ export type AssistantWorkspaceTabId = "tasks" | "changes" | "memory";
 
 export function AssistantWorkspace({
   hostId,
+  assistantId: assistantIdProp,
   detail,
   projects,
   visible,
@@ -60,6 +61,7 @@ export function AssistantWorkspace({
   onClose,
 }: {
   hostId: string;
+  assistantId?: string | null;
   detail: AssistantDetailPayload | null;
   projects: HostedProject[];
   visible: boolean;
@@ -87,7 +89,7 @@ export function AssistantWorkspace({
   const [creatingNote, setCreatingNote] = useState(false);
   const [newNoteName, setNewNoteName] = useState("");
 
-  const assistantId = detail?.summary.id ?? null;
+  const assistantId = assistantIdProp ?? detail?.summary.id ?? null;
   const scopeKey = `${hostId}:${assistantId ?? ""}`;
   const tasksGenRef = useRef(0);
   const memoryGenRef = useRef(0);
@@ -97,6 +99,13 @@ export function AssistantWorkspace({
     tasksGenRef.current += 1;
     memoryGenRef.current += 1;
   }
+
+  useEffect(() => {
+    return () => {
+      tasksGenRef.current += 1;
+      memoryGenRef.current += 1;
+    };
+  }, []);
 
   useEffect(() => {
     setPagedTasks([]);

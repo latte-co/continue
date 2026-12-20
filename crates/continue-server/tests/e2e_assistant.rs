@@ -2222,7 +2222,7 @@ async fn human_takeover_settles_and_unblocks_project_queue_and_restart_reconcile
         };
         let r1 = tasks.iter().find(|t| t.session_id == sid_t1).unwrap();
         let r2 = tasks.iter().find(|t| t.session_id == sid_t2).unwrap();
-        if r1.status == ManagedTaskStatus::Accepted && r2.status == ManagedTaskStatus::Accepted {
+        if r1.status == ManagedTaskStatus::Stopped && r2.status == ManagedTaskStatus::Accepted {
             assert_eq!(r1.stewardship_mode, StewardshipMode::HumanTakeover);
             assert_eq!(
                 r1.attribution_state,
@@ -2839,11 +2839,29 @@ async fn private_sibling_dirs_in_git_and_snapshots_reverse_long_turn_summaries_a
         .current_dir(fake_home.path())
         .status()
         .unwrap();
+    // Enable `diff.noprefix=true` and `core.quotePath=true` to verify structured pre-diff path
+    // filtering defeats prefixless headers AND C-escaped/quoted filenames (tabs, quotes, CJK).
+    Command::new("git")
+        .args(["config", "diff.noprefix", "true"])
+        .current_dir(fake_home.path())
+        .status()
+        .unwrap();
+    Command::new("git")
+        .args(["config", "core.quotePath", "true"])
+        .current_dir(fake_home.path())
+        .status()
+        .unwrap();
 
+    let escaped_secret_rel = ".latte/continue/config/凭据\t\"noprefix\".json";
     std::fs::write(fake_home.path().join("src/public.txt"), "v1\n").unwrap();
     std::fs::write(
         state_cfg_dir.join("providers.json"),
         "{\"apiKey\":\"v1\"}\n",
+    )
+    .unwrap();
+    std::fs::write(
+        fake_home.path().join(escaped_secret_rel),
+        "{\"secret\":\"v1\"}\n",
     )
     .unwrap();
     std::fs::write(state_cache_dir.join("oauth.json"), "{\"token\":\"v1\"}\n").unwrap();
@@ -2854,6 +2872,7 @@ async fn private_sibling_dirs_in_git_and_snapshots_reverse_long_turn_summaries_a
             "-f",
             "src/public.txt",
             ".latte/continue/config/providers.json",
+            escaped_secret_rel,
             ".latte/continue/cache/oauth.json",
             "lease.json",
         ])
@@ -2865,6 +2884,28 @@ async fn private_sibling_dirs_in_git_and_snapshots_reverse_long_turn_summaries_a
         .current_dir(fake_home.path())
         .status()
         .unwrap();
+
+    // Stage a secret change AND leave another secret + public change unstaged under `diff.noprefix=true`!
+    std::fs::write(
+        fake_home.path().join(escaped_secret_rel),
+        "{\"secret\":\"STAGED_NOPREFIX_ESCAPED_SECRET\"}\n",
+    )
+    .unwrap();
+    Command::new("git")
+        .args(["add", "-f", escaped_secret_rel])
+        .current_dir(fake_home.path())
+        .status()
+        .unwrap();
+    std::fs::write(
+        fake_home.path().join(escaped_secret_rel),
+        "{\"secret\":\"UNSTAGED_NOPREFIX_ESCAPED_SECRET\"}\n",
+    )
+    .unwrap();
+    std::fs::write(
+        state_cfg_dir.join("untracked 凭据\tsecret.json"),
+        "UNTRACKED_QUOTED_SECRET_BODY\n",
+    )
+    .unwrap();
 
     // Modify both public and protected files before starting the server inside `state_data_dir`.
     std::fs::write(fake_home.path().join("src/public.txt"), "v2-public\n").unwrap();
@@ -2991,12 +3032,41 @@ async fn private_sibling_dirs_in_git_and_snapshots_reverse_long_turn_summaries_a
         "lease.json",
         "SUPER_SECRET_LEASE",
         "control.sock",
+        "STAGED_NOPREFIX_ESCAPED_SECRET",
+        "UNSTAGED_NOPREFIX_ESCAPED_SECRET",
+        "UNTRACKED_QUOTED_SECRET_BODY",
+        "noprefix",
+        "凭据",
+        "\\345\\207\\255",
     ] {
         assert!(
             !full_diff.contains(forbidden),
-            "Request::Diff leaked protected artifact `{forbidden}`: {full_diff}"
+            "Request::Diff leaked protected artifact `{forbidden}` under diff.noprefix=true: {full_diff}"
         );
     }
+
+    let Response::ChangeSummary {
+        summary: ws_summary,
+    } = ask(
+        &mut client,
+        Request::ChangeSummary {
+            project_id: home_proj.id.clone(),
+            session_id: None,
+            path: None,
+            offset: None,
+            ack_rev: None,
+        },
+    )
+    .await
+    else {
+        panic!("expected workspace ChangeSummary");
+    };
+    let ws_paths: Vec<&str> = ws_summary.entries.iter().map(|e| e.path.as_str()).collect();
+    assert_eq!(
+        ws_paths,
+        vec!["src/public.txt"],
+        "workspace ChangeSummary must exclude all protected sibling paths: {ws_paths:?}"
+    );
 
     // Also verify `task_changes` snapshot across a Worker turn in `HomeProject` excludes sibling secrets!
     let sess = match ask(
@@ -3276,4 +3346,859 @@ async fn private_sibling_dirs_in_git_and_snapshots_reverse_long_turn_summaries_a
         sync_pages >= 4 && seen_bulk == 16,
         "expected >=4 byte-bounded sync pages delivering all 16 x 124 KiB messages, got pages={sync_pages}, seen={seen_bulk}"
     );
+}
+
+#[tokio::test]
+async fn paused_waking_blocks_launch_config_mismatch_stays_idle_and_unstarted_takeover_never_releases_dependents()
+ {
+    let repo = tempfile::tempdir().unwrap();
+    std::fs::write(repo.path().join("README.md"), "# Review Round 2 Repo\n").unwrap();
+
+    let mut host = Host::start().await;
+    let mut client = host.client().await;
+    let project = match ask(
+        &mut client,
+        Request::AddProject {
+            path: repo.path().to_string_lossy().into_owned(),
+            name: Some("Round2Repo".into()),
+        },
+    )
+    .await
+    {
+        Response::Project { project } => project,
+        other => panic!("unexpected: {other:?}"),
+    };
+    let pid = project.id.clone();
+
+    let slow_brain_entered = Arc::new(tokio::sync::Notify::new());
+    let slow_brain_release = Arc::new(tokio::sync::Notify::new());
+    let entered_clone = slow_brain_entered.clone();
+    let release_clone = slow_brain_release.clone();
+
+    let (brain_addr, _brain_handle) = {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let counter = Arc::new(AtomicUsize::new(0));
+        let pid_outer = pid.clone();
+        let handle = tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let entered = entered_clone.clone();
+                let release = release_clone.clone();
+                let pid = pid_outer.clone();
+                let idx = counter.fetch_add(1, Ordering::SeqCst);
+                tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    let mut tmp = [0u8; 4096];
+                    let mut header_end = None;
+                    let mut content_len = 0usize;
+                    loop {
+                        let Ok(n) = stream.read(&mut tmp).await else {
+                            return;
+                        };
+                        if n == 0 {
+                            break;
+                        }
+                        buf.extend_from_slice(&tmp[..n]);
+                        if header_end.is_none()
+                            && let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n")
+                        {
+                            let end = pos + 4;
+                            header_end = Some(end);
+                            let headers_str = String::from_utf8_lossy(&buf[..end]);
+                            for line in headers_str.lines() {
+                                if let Some((k, v)) = line.split_once(':')
+                                    && k.trim().eq_ignore_ascii_case("content-length")
+                                {
+                                    content_len = v.trim().parse().unwrap_or(0);
+                                }
+                            }
+                        }
+                        if let Some(end) = header_end
+                            && buf.len() >= end + content_len
+                        {
+                            break;
+                        }
+                    }
+                    let Some(end) = header_end else {
+                        return;
+                    };
+                    let body: Value =
+                        serde_json::from_slice(&buf[end..end + content_len]).unwrap_or(Value::Null);
+                    let messages = body["messages"].as_array().cloned().unwrap_or_default();
+                    let last_str =
+                        serde_json::to_string(messages.last().unwrap_or(&Value::Null)).unwrap();
+
+                    let reply_json = if last_str.contains("HOLD_PAUSED_WAKING") {
+                        entered.notify_waiters();
+                        release.notified().await;
+                        json!({
+                            "id": format!("m_{idx}"),
+                            "type": "message",
+                            "role": "assistant",
+                            "content": [{ "type": "text", "text": "暂停态下的普通回复已完成。" }],
+                            "stop_reason": "end_turn"
+                        })
+                    } else if last_str.contains("PLAN_PAUSE_GUARD") {
+                        json!({
+                            "id": format!("m_{idx}"),
+                            "type": "message",
+                            "role": "assistant",
+                            "content": [{
+                                "type": "tool_use",
+                                "id": format!("t_pg_{idx}"),
+                                "name": "propose_task_plan",
+                                "input": {
+                                    "title": "暂停守卫任务",
+                                    "items": [{
+                                        "item_id": "pg-1",
+                                        "title": "暂停期禁止启动",
+                                        "project_id": pid,
+                                        "agent": "claude",
+                                        "goal_prompt": "write-file:paused-leak.txt:BUG",
+                                        "done_when": "done"
+                                    }]
+                                }
+                            }],
+                            "stop_reason": "tool_use"
+                        })
+                    } else if last_str.contains("PLAN_CONFIG_MISMATCH") {
+                        json!({
+                            "id": format!("m_{idx}"),
+                            "type": "message",
+                            "role": "assistant",
+                            "content": [{
+                                "type": "tool_use",
+                                "id": format!("t_cm_{idx}"),
+                                "name": "propose_task_plan",
+                                "input": {
+                                    "title": "配置变更兼容性测试",
+                                    "items": [{
+                                        "item_id": "cm-1",
+                                        "title": "锁定 SharedProvider 任务",
+                                        "project_id": pid,
+                                        "agent": "claude",
+                                        "goal_prompt": "write-file:cm-leak.txt:BUG",
+                                        "done_when": "done"
+                                    }]
+                                }
+                            }],
+                            "stop_reason": "tool_use"
+                        })
+                    } else if last_str.contains("PLAN_AGENT_ENV_DRIFT") {
+                        json!({
+                            "id": format!("m_{idx}"),
+                            "type": "message",
+                            "role": "assistant",
+                            "content": [{
+                                "type": "tool_use",
+                                "id": format!("t_ae_{idx}"),
+                                "name": "propose_task_plan",
+                                "input": {
+                                    "title": "执行器环境隔离测试",
+                                    "items": [{
+                                        "item_id": "ae-1",
+                                        "title": "锁定 Claude 执行器任务",
+                                        "project_id": pid,
+                                        "agent": "claude",
+                                        "goal_prompt": "echo-env:CODEX_ONLY_SECRET_ENV",
+                                        "done_when": "done"
+                                    }]
+                                }
+                            }],
+                            "stop_reason": "tool_use"
+                        })
+                    } else if last_str.contains("PLAN_TAKEOVER_CHAIN") {
+                        json!({
+                            "id": format!("m_{idx}"),
+                            "type": "message",
+                            "role": "assistant",
+                            "content": [{
+                                "type": "tool_use",
+                                "id": format!("t_tc_{idx}"),
+                                "name": "propose_task_plan",
+                                "input": {
+                                    "title": "依赖链路 A -> B",
+                                    "items": [
+                                        {
+                                            "item_id": "step-a",
+                                            "title": "迁移数据库结构 A",
+                                            "project_id": pid,
+                                            "agent": "claude",
+                                            "goal_prompt": "write-file:migrated-a.txt:SCHEMA_V2",
+                                            "done_when": "迁移完成"
+                                        },
+                                        {
+                                            "item_id": "step-b",
+                                            "title": "部署依赖新结构的服务 B",
+                                            "project_id": pid,
+                                            "agent": "claude",
+                                            "goal_prompt": "write-file:deployed-b.txt:SHOULD_NEVER_RUN",
+                                            "done_when": "部署完成",
+                                            "depends_on_item_id": "step-a"
+                                        }
+                                    ]
+                                }
+                            }],
+                            "stop_reason": "tool_use"
+                        })
+                    } else {
+                        json!({
+                            "id": format!("m_{idx}"),
+                            "type": "message",
+                            "role": "assistant",
+                            "content": [{ "type": "text", "text": "已就绪。" }],
+                            "stop_reason": "end_turn"
+                        })
+                    };
+                    let out = serde_json::to_vec(&reply_json).unwrap();
+                    let header = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        out.len()
+                    );
+                    let _ = stream.write_all(header.as_bytes()).await;
+                    let _ = stream.write_all(&out).await;
+                });
+            }
+        });
+        (addr, handle)
+    };
+
+    let snap = Box::new(ProviderSnapshot {
+        provider: Provider {
+            id: "prov-brain-1".into(),
+            name: "Mock Brain".into(),
+            protocol: ProviderProtocol::AnthropicMessages,
+            base_url: format!("http://{brain_addr}"),
+            model: "claude-sonnet-4-5-20250929".into(),
+            models: vec!["claude-sonnet-4-5-20250929".into()],
+            model_labels: BTreeMap::new(),
+            models_1m: Vec::new(),
+            auth: ProviderAuth::ApiKey,
+            has_credential: true,
+            revision: "rev-1".into(),
+        },
+        credential: "sk-round2-test".into(),
+    });
+
+    // -------------------------------------------------------------------------
+    // 1. Paused Assistant temporarily entering `Waking` on manual `SendAssistantMessage`
+    //    MUST launch ZERO queued tasks during `Waking` and return to `Paused`.
+    // -------------------------------------------------------------------------
+    let pause_asst_id = match ask(
+        &mut client,
+        Request::CreateAssistant {
+            input: base_assistant_input("暂停期零启动管家", vec![project.id.clone()]),
+        },
+    )
+    .await
+    {
+        Response::AssistantDetail { detail } => detail.summary.id,
+        other => panic!("unexpected: {other:?}"),
+    };
+
+    let _ = ask(
+        &mut client,
+        Request::SendAssistantMessage {
+            assistant_id: pause_asst_id.clone(),
+            request_id: "r-pg-plan".into(),
+            text: "PLAN_PAUSE_GUARD".into(),
+            control_provider: Some(snap.clone()),
+        },
+    )
+    .await;
+    let pg_dec_id = {
+        let deadline = Instant::now() + Duration::from_secs(6);
+        loop {
+            let Response::AssistantDetail { detail } = ask(
+                &mut client,
+                Request::GetAssistant {
+                    assistant_id: pause_asst_id.clone(),
+                    control_provider: None,
+                    worker_provider: None,
+                },
+            )
+            .await
+            else {
+                panic!("detail");
+            };
+            if let Some(AssistantDecisionItem::TaskPlan { decision_id, .. }) =
+                detail.pending_decisions.first()
+            {
+                break decision_id.clone();
+            }
+            assert!(Instant::now() < deadline, "waiting for pg plan");
+            tokio::time::sleep(Duration::from_millis(40)).await;
+        }
+    };
+
+    let _ = ask(
+        &mut client,
+        Request::SetAssistantPaused {
+            assistant_id: pause_asst_id.clone(),
+            paused: true,
+        },
+    )
+    .await;
+    let sid_pg = uuid::Uuid::new_v4().to_string();
+    let _ = ask(
+        &mut client,
+        Request::DecideAssistantPlan {
+            assistant_id: pause_asst_id.clone(),
+            decision_id: pg_dec_id,
+            approved: true,
+            approved_launches: vec![ApprovedPlanTaskLaunch {
+                item_id: "pg-1".into(),
+                session_id: sid_pg.clone(),
+            }],
+            control_provider: Some(snap.clone()),
+            worker_provider: Some(TurnProvider::Cli),
+        },
+    )
+    .await;
+
+    let entered_wait = slow_brain_entered.notified();
+    let _ = ask(
+        &mut client,
+        Request::SendAssistantMessage {
+            assistant_id: pause_asst_id.clone(),
+            request_id: "r-hold-waking".into(),
+            text: "HOLD_PAUSED_WAKING".into(),
+            control_provider: Some(snap.clone()),
+        },
+    )
+    .await;
+    tokio::time::timeout(Duration::from_secs(5), entered_wait)
+        .await
+        .expect("Brain HTTP turn must enter Waking");
+
+    let Response::AssistantDetail {
+        detail: waking_detail,
+    } = ask(
+        &mut client,
+        Request::GetAssistant {
+            assistant_id: pause_asst_id.clone(),
+            control_provider: None,
+            worker_provider: None,
+        },
+    )
+    .await
+    else {
+        panic!("detail");
+    };
+    assert_eq!(waking_detail.summary.status, AssistantStatus::Waking);
+    assert!(waking_detail.summary.pause_reason.is_some());
+
+    // Let multiple supervisor cycles run while `status == Waking`!
+    tokio::time::sleep(Duration::from_millis(260)).await;
+    let Response::AssistantTasks {
+        tasks: pg_tasks, ..
+    } = ask(
+        &mut client,
+        Request::ListAssistantTasks {
+            assistant_id: pause_asst_id.clone(),
+            filter: ManagedTaskFilter::All,
+            limit: Some(10),
+            before: None,
+        },
+    )
+    .await
+    else {
+        panic!("tasks");
+    };
+    assert_eq!(
+        pg_tasks
+            .iter()
+            .find(|t| t.session_id == sid_pg)
+            .unwrap()
+            .status,
+        ManagedTaskStatus::Queued,
+        "Queued task MUST NOT launch while paused Assistant is temporarily Waking"
+    );
+    assert!(!repo.path().join("paused-leak.txt").exists());
+
+    slow_brain_release.notify_waiters();
+    let return_paused_deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let Response::AssistantDetail { detail } = ask(
+            &mut client,
+            Request::GetAssistant {
+                assistant_id: pause_asst_id.clone(),
+                control_provider: None,
+                worker_provider: None,
+            },
+        )
+        .await
+        else {
+            panic!("detail");
+        };
+        if detail.summary.status == AssistantStatus::Paused {
+            break;
+        }
+        assert!(
+            Instant::now() < return_paused_deadline,
+            "Assistant must return to Paused after manual Waking turn"
+        );
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    }
+    assert!(!repo.path().join("paused-leak.txt").exists());
+
+    // -------------------------------------------------------------------------
+    // 2. Post-approval config mismatch (`SharedProvider -> Cli` AND `claude -> codex` env)
+    //    must fail closed before claiming without spinning `state_seq` or leaking wrong env!
+    // -------------------------------------------------------------------------
+    let mut shared_cfg = base_assistant_input("凭据切换防空转管家", vec![project.id.clone()]);
+    shared_cfg.worker_credential_mode = AssistantWorkerCredentialMode::SharedProvider;
+    let cm_asst_id = match ask(
+        &mut client,
+        Request::CreateAssistant {
+            input: shared_cfg.clone(),
+        },
+    )
+    .await
+    {
+        Response::AssistantDetail { detail } => detail.summary.id,
+        other => panic!("unexpected: {other:?}"),
+    };
+    let _ = ask(
+        &mut client,
+        Request::SendAssistantMessage {
+            assistant_id: cm_asst_id.clone(),
+            request_id: "r-cm-plan".into(),
+            text: "PLAN_CONFIG_MISMATCH".into(),
+            control_provider: Some(snap.clone()),
+        },
+    )
+    .await;
+    let cm_dec_id = {
+        let deadline = Instant::now() + Duration::from_secs(6);
+        loop {
+            let Response::AssistantDetail { detail } = ask(
+                &mut client,
+                Request::GetAssistant {
+                    assistant_id: cm_asst_id.clone(),
+                    control_provider: None,
+                    worker_provider: None,
+                },
+            )
+            .await
+            else {
+                panic!("detail");
+            };
+            if let Some(AssistantDecisionItem::TaskPlan { decision_id, .. }) =
+                detail.pending_decisions.first()
+            {
+                break decision_id.clone();
+            }
+            assert!(Instant::now() < deadline, "waiting for cm plan");
+            tokio::time::sleep(Duration::from_millis(40)).await;
+        }
+    };
+    let _ = ask(
+        &mut client,
+        Request::SetAssistantPaused {
+            assistant_id: cm_asst_id.clone(),
+            paused: true,
+        },
+    )
+    .await;
+    let sid_cm = uuid::Uuid::new_v4().to_string();
+    let _ = ask(
+        &mut client,
+        Request::DecideAssistantPlan {
+            assistant_id: cm_asst_id.clone(),
+            decision_id: cm_dec_id,
+            approved: true,
+            approved_launches: vec![ApprovedPlanTaskLaunch {
+                item_id: "cm-1".into(),
+                session_id: sid_cm.clone(),
+            }],
+            control_provider: Some(snap.clone()),
+            worker_provider: Some(TurnProvider::Snapshot(snap.clone())),
+        },
+    )
+    .await;
+
+    // Switch `SharedProvider -> Cli` while `sid_cm` is Queued, then unpause and verify `state_seq` stays flat!
+    let mut cli_switched_cfg = shared_cfg;
+    cli_switched_cfg.worker_credential_mode = AssistantWorkerCredentialMode::Cli;
+    let _ = ask(
+        &mut client,
+        Request::UpdateAssistant {
+            assistant_id: cm_asst_id.clone(),
+            input: cli_switched_cfg,
+        },
+    )
+    .await;
+    let _ = ask(
+        &mut client,
+        Request::SetAssistantPaused {
+            assistant_id: cm_asst_id.clone(),
+            paused: false,
+        },
+    )
+    .await;
+    let read_state_seq = |aid: &str| -> i64 {
+        let conn = rusqlite::Connection::open(host.directory.path().join("state.sqlite")).unwrap();
+        conn.query_row(
+            "SELECT state_seq FROM assistants WHERE id = ?1",
+            [aid],
+            |r| r.get(0),
+        )
+        .unwrap()
+    };
+    let seq_after_unpause = read_state_seq(&cm_asst_id);
+    tokio::time::sleep(Duration::from_millis(260)).await;
+    assert_eq!(
+        read_state_seq(&cm_asst_id),
+        seq_after_unpause,
+        "SharedProvider -> Cli mismatch must never spin state_seq"
+    );
+    let Response::AssistantTasks {
+        tasks: cm_tasks, ..
+    } = ask(
+        &mut client,
+        Request::ListAssistantTasks {
+            assistant_id: cm_asst_id.clone(),
+            filter: ManagedTaskFilter::All,
+            limit: Some(10),
+            before: None,
+        },
+    )
+    .await
+    else {
+        panic!("tasks");
+    };
+    assert_eq!(
+        cm_tasks
+            .iter()
+            .find(|t| t.session_id == sid_cm)
+            .unwrap()
+            .status,
+        ManagedTaskStatus::Failed
+    );
+    assert!(!repo.path().join("cm-leak.txt").exists());
+
+    // Also test post-approval `default_worker_agent` drift (`claude -> codex` with codex env):
+    let ae_cfg = base_assistant_input("执行器环境防串管家", vec![project.id.clone()]);
+    let ae_asst_id = match ask(
+        &mut client,
+        Request::CreateAssistant {
+            input: ae_cfg.clone(),
+        },
+    )
+    .await
+    {
+        Response::AssistantDetail { detail } => detail.summary.id,
+        other => panic!("unexpected: {other:?}"),
+    };
+    let _ = ask(
+        &mut client,
+        Request::SendAssistantMessage {
+            assistant_id: ae_asst_id.clone(),
+            request_id: "r-ae-plan".into(),
+            text: "PLAN_AGENT_ENV_DRIFT".into(),
+            control_provider: Some(snap.clone()),
+        },
+    )
+    .await;
+    let ae_dec_id = {
+        let deadline = Instant::now() + Duration::from_secs(6);
+        loop {
+            let Response::AssistantDetail { detail } = ask(
+                &mut client,
+                Request::GetAssistant {
+                    assistant_id: ae_asst_id.clone(),
+                    control_provider: None,
+                    worker_provider: None,
+                },
+            )
+            .await
+            else {
+                panic!("detail");
+            };
+            if let Some(AssistantDecisionItem::TaskPlan { decision_id, .. }) =
+                detail.pending_decisions.first()
+            {
+                break decision_id.clone();
+            }
+            assert!(Instant::now() < deadline, "waiting for ae plan");
+            tokio::time::sleep(Duration::from_millis(40)).await;
+        }
+    };
+    let _ = ask(
+        &mut client,
+        Request::SetAssistantPaused {
+            assistant_id: ae_asst_id.clone(),
+            paused: true,
+        },
+    )
+    .await;
+    let sid_ae = uuid::Uuid::new_v4().to_string();
+    let _ = ask(
+        &mut client,
+        Request::DecideAssistantPlan {
+            assistant_id: ae_asst_id.clone(),
+            decision_id: ae_dec_id,
+            approved: true,
+            approved_launches: vec![ApprovedPlanTaskLaunch {
+                item_id: "ae-1".into(),
+                session_id: sid_ae.clone(),
+            }],
+            control_provider: Some(snap.clone()),
+            worker_provider: Some(TurnProvider::Cli),
+        },
+    )
+    .await;
+    let mut codex_switched_cfg = ae_cfg;
+    codex_switched_cfg.default_worker_agent = "codex".into();
+    let _ = ask(
+        &mut client,
+        Request::UpdateAssistant {
+            assistant_id: ae_asst_id.clone(),
+            input: codex_switched_cfg,
+        },
+    )
+    .await;
+    let mut codex_env = BTreeMap::new();
+    codex_env.insert(
+        "CODEX_ONLY_SECRET_ENV".to_owned(),
+        "MUST_NEVER_REACH_CLAUDE".to_owned(),
+    );
+    let _ = ask(
+        &mut client,
+        Request::GetAssistant {
+            assistant_id: ae_asst_id.clone(),
+            control_provider: Some(snap.clone()),
+            worker_provider: Some(TurnProvider::Configured {
+                provider: None,
+                environment: continue_protocol::AgentEnvironment(codex_env),
+            }),
+        },
+    )
+    .await;
+    let _ = ask(
+        &mut client,
+        Request::SetAssistantPaused {
+            assistant_id: ae_asst_id.clone(),
+            paused: false,
+        },
+    )
+    .await;
+    let ae_seq_0 = read_state_seq(&ae_asst_id);
+    tokio::time::sleep(Duration::from_millis(220)).await;
+    assert_eq!(read_state_seq(&ae_asst_id), ae_seq_0);
+    let Response::Session { session: ae_sess } = ask(
+        &mut client,
+        Request::Session {
+            session_id: sid_ae.clone(),
+        },
+    )
+    .await
+    else {
+        panic!("session");
+    };
+    assert_eq!(
+        ae_sess.status,
+        Status::Ready,
+        "claude session must never execute with codex environment"
+    );
+
+    // -------------------------------------------------------------------------
+    // 3. Human takeover of unstarted planned task A in `A -> B` MUST NEVER mark A `Accepted`
+    //    or release dependent task B (across human Q&A completion, hand-back attempt, and restart).
+    // -------------------------------------------------------------------------
+    let tc_asst_id = match ask(
+        &mut client,
+        Request::CreateAssistant {
+            input: base_assistant_input("依赖门禁防误放行管家", vec![project.id.clone()]),
+        },
+    )
+    .await
+    {
+        Response::AssistantDetail { detail } => detail.summary.id,
+        other => panic!("unexpected: {other:?}"),
+    };
+    let _ = ask(
+        &mut client,
+        Request::SendAssistantMessage {
+            assistant_id: tc_asst_id.clone(),
+            request_id: "r-tc-plan".into(),
+            text: "PLAN_TAKEOVER_CHAIN".into(),
+            control_provider: Some(snap.clone()),
+        },
+    )
+    .await;
+    let tc_dec_id = {
+        let deadline = Instant::now() + Duration::from_secs(6);
+        loop {
+            let Response::AssistantDetail { detail } = ask(
+                &mut client,
+                Request::GetAssistant {
+                    assistant_id: tc_asst_id.clone(),
+                    control_provider: None,
+                    worker_provider: None,
+                },
+            )
+            .await
+            else {
+                panic!("detail");
+            };
+            if let Some(AssistantDecisionItem::TaskPlan { decision_id, .. }) =
+                detail.pending_decisions.first()
+            {
+                break decision_id.clone();
+            }
+            assert!(Instant::now() < deadline, "waiting for tc plan");
+            tokio::time::sleep(Duration::from_millis(40)).await;
+        }
+    };
+
+    // Pause briefly only to create `A -> B` in `Queued`, then immediately send a human Q&A turn to `A`
+    // and unpause so supervisor runs freely while/after `A`'s human Q&A completes!
+    let _ = ask(
+        &mut client,
+        Request::SetAssistantPaused {
+            assistant_id: tc_asst_id.clone(),
+            paused: true,
+        },
+    )
+    .await;
+    let sid_a = uuid::Uuid::new_v4().to_string();
+    let sid_b = uuid::Uuid::new_v4().to_string();
+    let _ = ask(
+        &mut client,
+        Request::DecideAssistantPlan {
+            assistant_id: tc_asst_id.clone(),
+            decision_id: tc_dec_id,
+            approved: true,
+            approved_launches: vec![
+                ApprovedPlanTaskLaunch {
+                    item_id: "step-a".into(),
+                    session_id: sid_a.clone(),
+                },
+                ApprovedPlanTaskLaunch {
+                    item_id: "step-b".into(),
+                    session_id: sid_b.clone(),
+                },
+            ],
+            control_provider: Some(snap.clone()),
+            worker_provider: Some(TurnProvider::Cli),
+        },
+    )
+    .await;
+
+    // Human opens unstarted `sid_a` and asks a read-only question ("先解释一下方案，不要修改代码")!
+    assert!(matches!(
+        send(
+            &mut client,
+            &sid_a,
+            "human-qa-before-launch",
+            "echo-reply:先解释一下方案，不要修改代码"
+        )
+        .await,
+        Response::Accepted { duplicate: false }
+    ));
+
+    // Unpause immediately so the supervisor evaluates `sid_a` and `sid_b`!
+    let _ = ask(
+        &mut client,
+        Request::SetAssistantPaused {
+            assistant_id: tc_asst_id.clone(),
+            paused: false,
+        },
+    )
+    .await;
+    let _ = wait(&mut client, &sid_a, Status::Completed).await;
+    tokio::time::sleep(Duration::from_millis(260)).await;
+
+    let Response::AssistantTasks {
+        tasks: tc_tasks, ..
+    } = ask(
+        &mut client,
+        Request::ListAssistantTasks {
+            assistant_id: tc_asst_id.clone(),
+            filter: ManagedTaskFilter::All,
+            limit: Some(10),
+            before: None,
+        },
+    )
+    .await
+    else {
+        panic!("tasks");
+    };
+    let task_a = tc_tasks.iter().find(|t| t.session_id == sid_a).unwrap();
+    let task_b = tc_tasks.iter().find(|t| t.session_id == sid_b).unwrap();
+    assert_eq!(task_a.stewardship_mode, StewardshipMode::HumanTakeover);
+    assert_eq!(
+        task_a.status,
+        ManagedTaskStatus::Stopped,
+        "unstarted task A taken over for human Q&A must NEVER become Accepted"
+    );
+    assert_eq!(
+        task_b.status,
+        ManagedTaskStatus::Stopped,
+        "dependent task B must NEVER launch after human Q&A on unstarted A"
+    );
+    assert!(!repo.path().join("migrated-a.txt").exists());
+    assert!(!repo.path().join("deployed-b.txt").exists());
+
+    // Handing `sid_a` back via `SetSessionStewardship(AssistantManaged)` MUST fail closed!
+    assert!(
+        matches!(
+            ask(
+                &mut client,
+                Request::SetSessionStewardship {
+                    session_id: sid_a.clone(),
+                    mode: StewardshipMode::AssistantManaged,
+                }
+            )
+            .await,
+            Response::Error { .. }
+        ),
+        "SetSessionStewardship(AssistantManaged) must reject unstarted human-taken-over planned task"
+    );
+
+    // Even if a row in SQLite were active + `human_takeover` + `Session=Completed` across daemon restart,
+    // `recover_after_restart` MUST settle it to `Stopped` (never `Accepted`)!
+    drop(client);
+    let _ = kill(Pid::from_raw(host.process.id() as i32), Signal::SIGINT);
+    let _ = host.process.wait();
+    {
+        let conn = rusqlite::Connection::open(host.directory.path().join("state.sqlite")).unwrap();
+        conn.execute(
+            "UPDATE assistant_managed_tasks SET status = 'running' WHERE session_id = ?1",
+            [&sid_a],
+        )
+        .unwrap();
+    }
+    host.process = Host::spawn(host.directory.path(), &[]);
+    host.wait_ready().await;
+    let mut client2 = host.client().await;
+    let Response::AssistantTasks {
+        tasks: post_restart_tasks,
+        ..
+    } = ask(
+        &mut client2,
+        Request::ListAssistantTasks {
+            assistant_id: tc_asst_id,
+            filter: ManagedTaskFilter::All,
+            limit: Some(10),
+            before: None,
+        },
+    )
+    .await
+    else {
+        panic!("tasks");
+    };
+    let post_a = post_restart_tasks
+        .iter()
+        .find(|t| t.session_id == sid_a)
+        .unwrap();
+    let post_b = post_restart_tasks
+        .iter()
+        .find(|t| t.session_id == sid_b)
+        .unwrap();
+    assert_eq!(post_a.status, ManagedTaskStatus::Stopped);
+    assert_eq!(post_b.status, ManagedTaskStatus::Stopped);
+    assert!(!repo.path().join("deployed-b.txt").exists());
 }

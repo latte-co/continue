@@ -310,7 +310,11 @@ export function AssistantStage({
   onCancelCreate: () => void;
   onOpenWorkerSession: (hostId: string, sessionId: string) => void;
   onOpenProviderSettings: () => void;
-  onDetailLoaded?: (detail: AssistantDetailPayload | null) => void;
+  onDetailLoaded?: (
+    hostId: string,
+    assistantId: string,
+    detail: AssistantDetailPayload | null,
+  ) => void;
 }) {
   const [providers, setProviders] = useState<Provider[]>([]);
   const [editingConfig, setEditingConfig] = useState(false);
@@ -332,7 +336,16 @@ export function AssistantStage({
   const [error, setError] = useState("");
   const afterSeqRef = useRef(0);
   const requestGenRef = useRef(0);
+  const mountedRef = useRef(true);
   const timelineEndRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      requestGenRef.current += 1;
+    };
+  }, []);
 
   const selectionKey =
     selection.mode === "view"
@@ -346,8 +359,10 @@ export function AssistantStage({
   }
 
   useEffect(() => {
+    const gen = requestGenRef.current;
     void providerRequest({ method: "providers" })
       .then((res) => {
+        if (!mountedRef.current || gen !== requestGenRef.current) return;
         if (res.kind === "providers") {
           setProviders(res.providers);
           if (selection.mode === "create") {
@@ -370,7 +385,9 @@ export function AssistantStage({
   useEffect(() => {
     setEditingConfig(false);
     setDetail(null);
-    onDetailLoaded?.(null);
+    if (selection.mode === "view") {
+      onDetailLoaded?.(selection.hostId, selection.assistantId, null);
+    }
     setEvents([]);
     setHasEarlierEvents(false);
     setLoadingEarlier(false);
@@ -406,13 +423,13 @@ export function AssistantStage({
           limit: 24,
         }),
       ]);
-      if (gen !== requestGenRef.current) return;
+      if (!mountedRef.current || gen !== requestGenRef.current) return;
       if (
         detailResp.kind === "assistant_detail" &&
         detailResp.detail.summary.id === assistantId
       ) {
         setDetail(detailResp.detail);
-        onDetailLoaded?.(detailResp.detail);
+        onDetailLoaded?.(hostId, assistantId, detailResp.detail);
         if (detailResp.detail.summary.unread) {
           void assistants
             .markUnread(hostId, assistantId, false)
@@ -432,7 +449,7 @@ export function AssistantStage({
         afterSeqRef.current = maxSeq;
       }
     } catch (err) {
-      if (gen === requestGenRef.current) {
+      if (mountedRef.current && gen === requestGenRef.current) {
         setError(message(err));
       }
     }
@@ -458,7 +475,7 @@ export function AssistantStage({
         before_seq: oldestSeq,
         limit: 24,
       });
-      if (gen !== requestGenRef.current) return;
+      if (!mountedRef.current || gen !== requestGenRef.current) return;
       if (
         histResp.kind === "assistant_events" &&
         histResp.summary.id === assistantId
@@ -473,11 +490,11 @@ export function AssistantStage({
         }
       }
     } catch (err) {
-      if (gen === requestGenRef.current) {
+      if (mountedRef.current && gen === requestGenRef.current) {
         setError(message(err));
       }
     } finally {
-      if (gen === requestGenRef.current) {
+      if (mountedRef.current && gen === requestGenRef.current) {
         setLoadingEarlier(false);
       }
     }
@@ -527,12 +544,17 @@ export function AssistantStage({
               });
               if (
                 !disposed &&
+                mountedRef.current &&
                 loopGen === requestGenRef.current &&
                 freshDetail.kind === "assistant_detail" &&
                 freshDetail.detail.summary.id === targetAssistantId
               ) {
                 setDetail(freshDetail.detail);
-                onDetailLoaded?.(freshDetail.detail);
+                onDetailLoaded?.(
+                  targetHostId,
+                  targetAssistantId,
+                  freshDetail.detail,
+                );
                 if (freshDetail.detail.summary.unread) {
                   void assistants
                     .markUnread(targetHostId, targetAssistantId, false)
@@ -616,25 +638,27 @@ export function AssistantStage({
     try {
       if (selection.mode === "create") {
         const created = await assistants.createAssistant(draft.hostId, input);
-        if (gen !== requestGenRef.current) return;
+        if (!mountedRef.current || gen !== requestGenRef.current) return;
         onSelectAssistant(draft.hostId, created.summary.id);
       } else if (detail) {
+        const targetHostId = selection.hostId;
+        const targetAssistantId = detail.summary.id;
         const updated = await assistants.updateAssistant(
-          selection.hostId,
-          detail.summary.id,
+          targetHostId,
+          targetAssistantId,
           input,
         );
-        if (gen !== requestGenRef.current) return;
+        if (!mountedRef.current || gen !== requestGenRef.current) return;
         setDetail(updated);
-        onDetailLoaded?.(updated);
+        onDetailLoaded?.(targetHostId, targetAssistantId, updated);
         setEditingConfig(false);
       }
     } catch (err) {
-      if (gen === requestGenRef.current) {
+      if (mountedRef.current && gen === requestGenRef.current) {
         setError(message(err));
       }
     } finally {
-      if (gen === requestGenRef.current) {
+      if (mountedRef.current && gen === requestGenRef.current) {
         setFormBusy(false);
       }
     }
@@ -694,22 +718,22 @@ export function AssistantStage({
         approved,
         approved_launches: approvedLaunches,
       });
-      if (gen !== requestGenRef.current) return;
+      if (!mountedRef.current || gen !== requestGenRef.current) return;
       if (
         resp.kind === "assistant_detail" &&
         resp.detail.summary.id === assistantId
       ) {
         setDetail(resp.detail);
-        onDetailLoaded?.(resp.detail);
+        onDetailLoaded?.(hostId, assistantId, resp.detail);
       }
       await loadSnapshot();
       emitAssistantsUpdated(hostId);
     } catch (err) {
-      if (gen === requestGenRef.current) {
+      if (mountedRef.current && gen === requestGenRef.current) {
         setError(message(err));
       }
     } finally {
-      if (gen === requestGenRef.current) {
+      if (mountedRef.current && gen === requestGenRef.current) {
         setActionBusy(false);
       }
     }
@@ -779,17 +803,37 @@ export function AssistantStage({
               onReauthorizeProject={
                 !isCreate && detail
                   ? (projectId) => {
+                      const gen = requestGenRef.current;
+                      const targetHostId = selection.hostId;
+                      const targetAssistantId = detail.summary.id;
                       void assistants
                         .reauthorizeProject(
-                          selection.hostId,
-                          detail.summary.id,
+                          targetHostId,
+                          targetAssistantId,
                           projectId,
                         )
                         .then((updated) => {
+                          if (
+                            !mountedRef.current ||
+                            gen !== requestGenRef.current
+                          ) {
+                            return;
+                          }
                           setDetail(updated);
-                          onDetailLoaded?.(updated);
+                          onDetailLoaded?.(
+                            targetHostId,
+                            targetAssistantId,
+                            updated,
+                          );
                         })
-                        .catch((err) => setError(message(err)));
+                        .catch((err) => {
+                          if (
+                            mountedRef.current &&
+                            gen === requestGenRef.current
+                          ) {
+                            setError(message(err));
+                          }
+                        });
                     }
                   : undefined
               }
@@ -863,13 +907,30 @@ export function AssistantStage({
                 disabled={actionBusy}
                 leading={isPaused ? <Play size={13} /> : <Pause size={13} />}
                 onClick={() => {
+                  const gen = requestGenRef.current;
+                  const targetHostId = selection.hostId;
+                  const targetAssistantId = assistant.id;
                   void assistants
-                    .setPaused(selection.hostId, assistant.id, !isPaused)
+                    .setPaused(targetHostId, targetAssistantId, !isPaused)
                     .then((updated) => {
+                      if (
+                        !mountedRef.current ||
+                        gen !== requestGenRef.current
+                      ) {
+                        return;
+                      }
                       setDetail(updated);
-                      onDetailLoaded?.(updated);
+                      onDetailLoaded?.(
+                        targetHostId,
+                        targetAssistantId,
+                        updated,
+                      );
                     })
-                    .catch((err) => setError(message(err)));
+                    .catch((err) => {
+                      if (mountedRef.current && gen === requestGenRef.current) {
+                        setError(message(err));
+                      }
+                    });
                 }}
               >
                 {isPaused ? "恢复" : "暂停"}
@@ -972,13 +1033,37 @@ export function AssistantStage({
                     variant="subtle"
                     onClick={() => {
                       if (!assistant) return;
+                      const gen = requestGenRef.current;
+                      const targetHostId = selection.hostId;
+                      const targetAssistantId = assistant.id;
                       void assistants
-                        .reauthorizeProject(selection.hostId, assistant.id, pid)
+                        .reauthorizeProject(
+                          targetHostId,
+                          targetAssistantId,
+                          pid,
+                        )
                         .then((updated) => {
+                          if (
+                            !mountedRef.current ||
+                            gen !== requestGenRef.current
+                          ) {
+                            return;
+                          }
                           setDetail(updated);
-                          onDetailLoaded?.(updated);
+                          onDetailLoaded?.(
+                            targetHostId,
+                            targetAssistantId,
+                            updated,
+                          );
                         })
-                        .catch((err) => setError(message(err)));
+                        .catch((err) => {
+                          if (
+                            mountedRef.current &&
+                            gen === requestGenRef.current
+                          ) {
+                            setError(message(err));
+                          }
+                        });
                     }}
                   >
                     重新授权当前路径

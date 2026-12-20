@@ -3423,8 +3423,17 @@ async fn no_index_with_mode(
     }
     Ok((String::from_utf8_lossy(&bytes).into(), truncated))
 }
+#[cfg(test)]
 pub async fn workspace_summary(root: &Path) -> Result<ChangeSummary> {
-    let (entries, truncated) = files::changes(root).await?;
+    workspace_summary_in_state(root, None).await
+}
+
+pub async fn workspace_summary_in_state(
+    root: &Path,
+    state_dir: Option<&Path>,
+) -> Result<ChangeSummary> {
+    let canonical_root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+    let (entries, truncated) = files::changes_in_state(root, state_dir).await?;
     let mut result = ChangeSummary {
         total_files: None,
         next_offset: None,
@@ -3446,7 +3455,9 @@ pub async fn workspace_summary(root: &Path) -> Result<ChangeSummary> {
         &[
             "diff",
             "HEAD",
+            "--relative",
             "--numstat",
+            "-z",
             "--no-ext-diff",
             "--no-textconv",
             "--",
@@ -3464,7 +3475,9 @@ pub async fn workspace_summary(root: &Path) -> Result<ChangeSummary> {
                     &[
                         "diff",
                         "--cached",
+                        "--relative",
                         "--numstat",
+                        "-z",
                         "--no-ext-diff",
                         "--no-textconv",
                         "--",
@@ -3476,7 +3489,9 @@ pub async fn workspace_summary(root: &Path) -> Result<ChangeSummary> {
                     root,
                     &[
                         "diff",
+                        "--relative",
                         "--numstat",
+                        "-z",
                         "--no-ext-diff",
                         "--no-textconv",
                         "--",
@@ -3487,13 +3502,51 @@ pub async fn workspace_summary(root: &Path) -> Result<ChangeSummary> {
             ]
         }
     };
-    for (stats, partial) in stats {
+    for (stats_raw, partial) in stats {
         result.truncated |= partial;
-        for line in stats.lines() {
-            let mut columns = line.splitn(3, '\t');
+        let complete = if partial {
+            stats_raw
+                .rfind('\0')
+                .map(|end| &stats_raw[..=end])
+                .unwrap_or("")
+        } else {
+            stats_raw.as_str()
+        };
+        let mut records = complete.split('\0');
+        while let Some(record) = records.next() {
+            if record.is_empty() {
+                continue;
+            }
+            let mut parts = record.splitn(3, '\t');
+            let (Some(added_str), Some(removed_str), Some(path_part)) =
+                (parts.next(), parts.next(), parts.next())
+            else {
+                result.truncated = true;
+                break;
+            };
+            let (path, orig_path) = if path_part.is_empty() {
+                let Some(orig) = records.next() else {
+                    result.truncated = true;
+                    break;
+                };
+                let Some(new_p) = records.next() else {
+                    result.truncated = true;
+                    break;
+                };
+                (new_p, Some(orig))
+            } else {
+                (path_part, None)
+            };
+            if files::is_relative_path_protected(&canonical_root, path, state_dir)
+                || orig_path.is_some_and(|p| {
+                    files::is_relative_path_protected(&canonical_root, p, state_dir)
+                })
+            {
+                continue;
+            }
             match (
-                columns.next().and_then(|v| v.parse::<u32>().ok()),
-                columns.next().and_then(|v| v.parse::<u32>().ok()),
+                added_str.parse::<u32>().ok(),
+                removed_str.parse::<u32>().ok(),
             ) {
                 (Some(a), Some(r)) => {
                     result.added += a;
@@ -3509,7 +3562,7 @@ pub async fn workspace_summary(root: &Path) -> Result<ChangeSummary> {
             break;
         }
         if entry.section == continue_protocol::ChangeSection::Untracked {
-            match files::read(root, &entry.path).await {
+            match files::read_in_state(root, &entry.path, state_dir).await {
                 Ok((text, partial)) => {
                     result.added += text.lines().count() as u32;
                     result.truncated |= partial;

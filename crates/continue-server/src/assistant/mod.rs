@@ -394,7 +394,22 @@ impl AssistantHub {
                 d.get_assistant_config(&service.state_dir, assistant_id)?,
             ))
         })?;
-        let expected = AssistantCredentialConfigStamp::from_config(&cfg);
+        self.resolve_worker_provider_with_loaded_config(
+            &service.state_dir,
+            assistant_id,
+            &summary,
+            &cfg,
+        )
+    }
+
+    fn resolve_worker_provider_with_loaded_config(
+        &self,
+        state_dir: &Path,
+        assistant_id: &str,
+        summary: &continue_protocol::AssistantSummary,
+        cfg: &AssistantConfigInput,
+    ) -> Result<Option<TurnProvider>> {
+        let expected = AssistantCredentialConfigStamp::from_config(cfg);
         if let Ok(guard) = self.ephemeral_creds.lock()
             && let Some(by_conn) = guard.get(assistant_id)
         {
@@ -404,7 +419,7 @@ impl AssistantHub {
                 if let Some(entry) = by_conn.get(&cid)
                     && entry.config_stamp == expected
                     && let Some(wp) = &entry.worker_provider
-                    && turn_provider_matches_config(wp, &cfg)
+                    && turn_provider_matches_config(wp, cfg)
                 {
                     return Ok(Some(wp.clone()));
                 }
@@ -412,14 +427,14 @@ impl AssistantHub {
         }
         if summary.lease_state == AssistantLeaseState::Active
             && let Ok(disk) = Self::read_lease_file(
-                &service.state_dir,
+                state_dir,
                 assistant_id,
                 summary.lease_epoch,
                 &cfg.provider_id,
             )
         {
             if let Some(wp) = disk.worker_launch
-                && turn_provider_matches_config(&wp, &cfg)
+                && turn_provider_matches_config(&wp, cfg)
             {
                 return Ok(Some(wp));
             }
@@ -436,6 +451,82 @@ impl AssistantHub {
         Ok(None)
     }
 
+    fn resolve_worker_provider_for_session(
+        &self,
+        service: &Service,
+        assistant_id: &str,
+        session: &continue_protocol::Session,
+    ) -> Result<std::result::Result<Option<TurnProvider>, String>> {
+        let (summary, (cfg, _)) = db(&service.database, |d| {
+            Ok((
+                d.get_assistant_summary(assistant_id)?,
+                d.get_assistant_config(&service.state_dir, assistant_id)?,
+            ))
+        })?;
+        if session.agent != cfg.default_worker_agent {
+            return Ok(Err(format!(
+                "助理默认托管执行器已变更为「{}」，与该排队任务锁定的「{}」会话不兼容；请重新生成计划",
+                cfg.default_worker_agent, session.agent
+            )));
+        }
+        match (cfg.worker_credential_mode, &session.provider_selection) {
+            (AssistantWorkerCredentialMode::Cli, None | Some(ProviderSelection::Cli)) => {}
+            (AssistantWorkerCredentialMode::Cli, Some(ProviderSelection::Provider { .. })) => {
+                return Ok(Err(
+                    "助理已切换为沿用 CLI 凭据，与该排队任务锁定的共享提供商会话不兼容；请重新生成计划"
+                        .into(),
+                ));
+            }
+            (AssistantWorkerCredentialMode::SharedProvider, None) => {}
+            (
+                AssistantWorkerCredentialMode::SharedProvider,
+                Some(ProviderSelection::Provider { provider_id }),
+            ) if provider_id == &cfg.provider_id => {}
+            (
+                AssistantWorkerCredentialMode::SharedProvider,
+                Some(ProviderSelection::Provider { .. }),
+            ) => {
+                return Ok(Err(
+                    "助理绑定的提供商已变更，与该排队任务锁定的提供商不兼容；请重新生成计划".into(),
+                ));
+            }
+            (AssistantWorkerCredentialMode::SharedProvider, Some(ProviderSelection::Cli)) => {
+                return Ok(Err(
+                    "助理已切换为共享提供商凭据，与该排队任务锁定的 CLI 会话不兼容；请重新生成计划"
+                        .into(),
+                ));
+            }
+        }
+        let Some(wp) = self.resolve_worker_provider_with_loaded_config(
+            &service.state_dir,
+            assistant_id,
+            &summary,
+            &cfg,
+        )?
+        else {
+            return Ok(Ok(None));
+        };
+        let wp_compatible_with_session = match &session.provider_selection {
+            None => true,
+            Some(ProviderSelection::Cli) => matches!(
+                wp,
+                TurnProvider::Cli | TurnProvider::Configured { provider: None, .. }
+            ),
+            Some(ProviderSelection::Provider { provider_id }) => match &wp {
+                TurnProvider::Snapshot(snap) => &snap.provider.id == provider_id,
+                TurnProvider::Configured {
+                    provider: Some(snap),
+                    ..
+                } => &snap.provider.id == provider_id,
+                _ => false,
+            },
+        };
+        if !wp_compatible_with_session {
+            return Ok(Ok(None));
+        }
+        Ok(Ok(Some(wp)))
+    }
+
     pub(crate) fn trigger_wake(
         &self,
         service: &Service,
@@ -445,7 +536,7 @@ impl AssistantHub {
         let summary = db(&service.database, |d| {
             d.get_assistant_summary(&assistant_id)
         })?;
-        if summary.status == AssistantStatus::Paused
+        if (summary.status == AssistantStatus::Paused || summary.pause_reason.is_some())
             && !matches!(source, AssistantWakeSource::UserMessage { .. })
         {
             return Ok(());
@@ -1565,10 +1656,15 @@ async fn reconcile_active_managed_tasks(service: &Service) -> Result<()> {
                     Status::Failed | Status::Unknown => ManagedTaskStatus::Failed,
                     _ => unreachable!(),
                 };
-                let verdict = extract_latest_session_summary(service, &sid, session.status);
+                let verdict = extract_latest_session_summary(service, &sid, session.status.clone());
                 if mode == "human_takeover" {
+                    let takeover_status = match session.status {
+                        Status::Failed | Status::Unknown => ManagedTaskStatus::Failed,
+                        Status::Completed | Status::Stopped => ManagedTaskStatus::Stopped,
+                        _ => unreachable!(),
+                    };
                     if let Ok(Some(record)) = db(&service.database, |d| {
-                        d.settle_human_takeover_task(&sid, target_status, verdict.as_deref())
+                        d.settle_human_takeover_task(&sid, takeover_status, verdict.as_deref())
                     }) {
                         let _ = db(&service.database, |d| {
                             d.append_assistant_event(
@@ -1733,19 +1829,40 @@ async fn pump_queued_managed_tasks(service: &Service) -> Result<()> {
             | QueuedTaskReadiness::Aborted => continue,
         };
 
-        let Some(worker_provider) = service
-            .assistants
-            .resolve_worker_provider(service, &assistant_id)?
-        else {
-            let _ = db(&service.database, |d| {
-                d.set_assistant_status(
-                    &assistant_id,
-                    AssistantStatus::AwaitingCredentials,
-                    None,
-                    true,
-                )
-            });
-            continue;
+        let session = match db(&service.database, |d| d.session(&sid)) {
+            Ok(s) => s,
+            Err(err) => {
+                let msg = err.to_string();
+                let _ = db(&service.database, |d| {
+                    d.abort_queued_task_and_dependents(&sid, ManagedTaskStatus::Failed, &msg)
+                });
+                continue;
+            }
+        };
+
+        let worker_provider = match service.assistants.resolve_worker_provider_for_session(
+            service,
+            &assistant_id,
+            &session,
+        )? {
+            Ok(Some(wp)) => wp,
+            Ok(None) => {
+                let _ = db(&service.database, |d| {
+                    d.set_assistant_status(
+                        &assistant_id,
+                        AssistantStatus::AwaitingCredentials,
+                        None,
+                        true,
+                    )
+                });
+                continue;
+            }
+            Err(reason) => {
+                let _ = db(&service.database, |d| {
+                    d.abort_queued_task_and_dependents(&sid, ManagedTaskStatus::Failed, &reason)
+                });
+                continue;
+            }
         };
 
         // Mark session as in-flight launch before transitioning `ManagedTask -> running` so the
@@ -1761,42 +1878,6 @@ async fn pump_queued_managed_tasks(service: &Service) -> Result<()> {
         let _ = service
             .lifecycle
             .bind_assistant_owner(&sid, &record.assistant_id);
-
-        let session = match db(&service.database, |d| d.session(&sid)) {
-            Ok(s) => s,
-            Err(err) => {
-                let _ = service.lifecycle.release_assistant_owner(&sid);
-                let _ = db(&service.database, |d| {
-                    d.revert_managed_task_to_queued_or_failed(
-                        &sid,
-                        ManagedTaskStatus::Failed,
-                        Some(&err.to_string()),
-                    )
-                });
-                continue;
-            }
-        };
-
-        // Sanity-check locked session provider matches resolved worker_provider.
-        if matches!(
-            session.provider_selection,
-            Some(ProviderSelection::Provider { .. })
-        ) && matches!(
-            worker_provider,
-            TurnProvider::Cli | TurnProvider::Configured { provider: None, .. }
-        ) {
-            let _ = service.lifecycle.release_assistant_owner(&sid);
-            let _ = db(&service.database, |d| {
-                d.revert_managed_task_to_queued_or_failed(&sid, ManagedTaskStatus::Queued, None)?;
-                d.set_assistant_status(
-                    &assistant_id,
-                    AssistantStatus::AwaitingCredentials,
-                    None,
-                    true,
-                )
-            });
-            continue;
-        }
 
         let req_id = format!("asst-launch:{sid}:{epoch}");
         let guard = match admission::Guard::reserve(&service.database, &req_id) {

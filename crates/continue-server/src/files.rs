@@ -392,6 +392,7 @@ pub fn list_in_state(root: &Path, path: &str, state_dir: Option<&Path>) -> Resul
     });
     Ok(entries)
 }
+#[cfg(test)]
 pub async fn read(root: &Path, path: &str) -> Result<(String, bool)> {
     read_in_state(root, path, None).await
 }
@@ -426,40 +427,13 @@ pub async fn diff_in_state(root: &Path, state_dir: Option<&Path>) -> Result<(Str
     if is_protected_internal_path(&canonical_root, Some(&canonical_root), state_dir) {
         bail!("拒绝访问内部状态或凭据路径");
     }
-    let ((prefix, _), (unstaged, a), (staged, b), (status, c)) = tokio::try_join!(
-        git(root, &["rev-parse", "--show-prefix"]),
-        git(
-            root,
-            &[
-                "diff",
-                "--relative",
-                "--no-ext-diff",
-                "--no-textconv",
-                "--",
-                ".",
-            ],
-        ),
-        git(
-            root,
-            &[
-                "diff",
-                "--cached",
-                "--relative",
-                "--no-ext-diff",
-                "--no-textconv",
-                "--",
-                ".",
-            ],
-        ),
-        git(
-            root,
-            &["status", "--short", "--untracked-files=normal", "--", "."],
-        ),
+    let (prefix_raw, _) = git(root, &["rev-parse", "--show-prefix"]).await?;
+    let prefix = prefix_raw.strip_suffix('\n').unwrap_or(&prefix_raw);
+    let ((filtered_unstaged, a), (filtered_staged, b), (filtered_status, c)) = tokio::try_join!(
+        git_structured_filtered_diff(root, &canonical_root, state_dir, false),
+        git_structured_filtered_diff(root, &canonical_root, state_dir, true),
+        git_structured_short_status(root, &canonical_root, prefix, state_dir),
     )?;
-    let prefix = prefix.strip_suffix('\n').unwrap_or(&prefix);
-    let filtered_status = filter_git_short_status(&status, prefix, &canonical_root, state_dir);
-    let filtered_unstaged = filter_unified_git_diff(&unstaged, &canonical_root, state_dir);
-    let filtered_staged = filter_unified_git_diff(&staged, &canonical_root, state_dir);
     Ok((
         format!(
             "# 工作区状态\n{filtered_status}\n# 未暂存改动\n{filtered_unstaged}\n# 已暂存改动\n{filtered_staged}"
@@ -468,90 +442,188 @@ pub async fn diff_in_state(root: &Path, state_dir: Option<&Path>) -> Result<(Str
     ))
 }
 
-fn filter_git_short_status(
-    status_text: &str,
-    repo_prefix: &str,
+async fn git_structured_short_status(
+    root: &Path,
     canonical_root: &Path,
+    repo_prefix: &str,
     state_dir: Option<&Path>,
-) -> String {
+) -> Result<(String, bool)> {
+    let (status, mut truncated) = git(
+        root,
+        &[
+            "status",
+            "--porcelain=v1",
+            "-z",
+            "--untracked-files=all",
+            "--",
+            ".",
+        ],
+    )
+    .await?;
+    let complete = status.rfind('\0').map(|end| &status[..=end]).unwrap_or("");
+    let mut records = complete.split('\0');
     let mut out = String::new();
-    for line in status_text.lines() {
-        if line.len() < 4 {
+    while let Some(record) = records.next() {
+        if record.is_empty() {
             continue;
         }
-        let raw_paths = &line[3..];
-        let blocked = if let Some((old_p, new_p)) = raw_paths.split_once(" -> ") {
-            let old_rel = old_p.strip_prefix(repo_prefix).unwrap_or(old_p);
-            let new_rel = new_p.strip_prefix(repo_prefix).unwrap_or(new_p);
-            is_relative_path_protected(canonical_root, old_rel, state_dir)
-                || is_relative_path_protected(canonical_root, new_rel, state_dir)
-        } else {
-            let rel = raw_paths.strip_prefix(repo_prefix).unwrap_or(raw_paths);
-            is_relative_path_protected(canonical_root, rel, state_dir)
-        };
-        if !blocked {
-            out.push_str(line);
-            out.push('\n');
+        if record.len() < 4 || record.as_bytes()[2] != b' ' {
+            truncated = true;
+            break;
         }
+        let flags = &record[..2];
+        let renamed = flags.as_bytes().iter().any(|b| matches!(b, b'R' | b'C'));
+        let previous = if renamed {
+            let Some(prev) = records.next() else {
+                truncated = true;
+                break;
+            };
+            Some(prev)
+        } else {
+            None
+        };
+        let Some(rel_path) = record[3..].strip_prefix(repo_prefix) else {
+            continue;
+        };
+        if rel_path.is_empty() || is_relative_path_protected(canonical_root, rel_path, state_dir) {
+            continue;
+        }
+        let orig_rel = previous.map(|p| p.strip_prefix(repo_prefix).unwrap_or(p));
+        if orig_rel.is_some_and(|p| is_relative_path_protected(canonical_root, p, state_dir)) {
+            continue;
+        }
+        let line = match orig_rel {
+            Some(orig) => format!("{flags} {orig} -> {rel_path}\n"),
+            None => format!("{flags} {rel_path}\n"),
+        };
+        if out.len().saturating_add(line.len()) > LIMIT {
+            truncated = true;
+            break;
+        }
+        out.push_str(&line);
     }
-    out
+    Ok((out, truncated))
 }
 
-fn filter_unified_git_diff(
-    diff_text: &str,
+async fn git_structured_filtered_diff(
+    root: &Path,
     canonical_root: &Path,
     state_dir: Option<&Path>,
-) -> String {
-    if diff_text.is_empty() {
-        return String::new();
+    cached: bool,
+) -> Result<(String, bool)> {
+    let mut list_args = vec![
+        "diff",
+        "--relative",
+        "--no-color",
+        "--no-ext-diff",
+        "--no-textconv",
+        "--name-status",
+        "-z",
+    ];
+    if cached {
+        list_args.push("--cached");
     }
-    let mut out = String::with_capacity(diff_text.len());
-    let mut lines = diff_text.split_inclusive('\n').peekable();
-    while let Some(line) = lines.next() {
-        if let Some(rest) = line.strip_prefix("diff --git ") {
-            let header = rest.trim_end_matches(['\r', '\n']);
-            let mut blocked = false;
-            if let Some((a_side, b_side)) = header.split_once(" b/") {
-                let a_rel = a_side.strip_prefix("a/").unwrap_or(a_side);
-                blocked = is_relative_path_protected(canonical_root, a_rel, state_dir)
-                    || is_relative_path_protected(canonical_root, b_side, state_dir);
-            }
-            let mut block = String::from(line);
-            while let Some(next_line) = lines.peek() {
-                if next_line.starts_with("diff --git ") {
-                    break;
-                }
-                if let Some(l) = lines.next() {
-                    if !blocked {
-                        if let Some(a_rel) = l
-                            .strip_prefix("--- a/")
-                            .map(|s| s.trim_end_matches(['\r', '\n']))
-                            && is_relative_path_protected(canonical_root, a_rel, state_dir)
-                        {
-                            blocked = true;
-                        }
-                        if let Some(b_rel) = l
-                            .strip_prefix("+++ b/")
-                            .map(|s| s.trim_end_matches(['\r', '\n']))
-                            && is_relative_path_protected(canonical_root, b_rel, state_dir)
-                        {
-                            blocked = true;
-                        }
-                    }
-                    block.push_str(l);
-                }
-            }
-            if !blocked {
-                out.push_str(&block);
-            }
+    list_args.extend(["--", "."]);
+    let (listing, mut truncated) = git(root, &list_args).await?;
+    let complete = if truncated {
+        listing
+            .rfind('\0')
+            .map(|end| &listing[..=end])
+            .unwrap_or("")
+    } else {
+        listing.as_str()
+    };
+
+    let mut records = complete.split('\0');
+    let mut saw_protected = false;
+    let mut seen = std::collections::HashSet::new();
+    let mut allowed_paths = Vec::new();
+    while let Some(status) = records.next() {
+        if status.is_empty() {
+            continue;
+        }
+        let Some(first) = records.next() else {
+            truncated = true;
+            break;
+        };
+        let (path, orig_path) = if status.starts_with(['R', 'C']) {
+            let Some(second) = records.next() else {
+                truncated = true;
+                break;
+            };
+            (second, Some(first))
         } else {
-            out.push_str(line);
+            (first, None)
+        };
+        if is_relative_path_protected(canonical_root, path, state_dir)
+            || orig_path.is_some_and(|p| is_relative_path_protected(canonical_root, p, state_dir))
+        {
+            saw_protected = true;
+            continue;
+        }
+        if !path.is_empty() && seen.insert(path.to_owned()) {
+            allowed_paths.push(path.to_owned());
         }
     }
-    out
+
+    if allowed_paths.is_empty() {
+        return Ok((String::new(), truncated));
+    }
+
+    if !saw_protected && !truncated {
+        let mut diff_args = vec![
+            "diff",
+            "--relative",
+            "--no-color",
+            "--no-ext-diff",
+            "--no-textconv",
+        ];
+        if cached {
+            diff_args.push("--cached");
+        }
+        diff_args.extend(["--", "."]);
+        return git(root, &diff_args).await;
+    }
+
+    let mut out = String::new();
+    for chunk in allowed_paths.chunks(128) {
+        let mut diff_args = vec![
+            "diff",
+            "--relative",
+            "--no-color",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--no-renames",
+        ];
+        if cached {
+            diff_args.push("--cached");
+        }
+        diff_args.push("--");
+        for p in chunk {
+            diff_args.push(p.as_str());
+        }
+        let (chunk_text, chunk_truncated) = git(root, &diff_args).await?;
+        let remaining = LIMIT.saturating_sub(out.len());
+        if chunk_text.len() > remaining {
+            let mut cut = remaining;
+            while cut > 0 && !chunk_text.is_char_boundary(cut) {
+                cut -= 1;
+            }
+            out.push_str(&chunk_text[..cut]);
+            truncated = true;
+            break;
+        }
+        out.push_str(&chunk_text);
+        if chunk_truncated {
+            truncated = true;
+            break;
+        }
+    }
+    Ok((out, truncated))
 }
 /// Porcelain -z always reports repository-relative paths, including in subprojects.
 /// Read one bounded snapshot, and keep project paths literal throughout Git calls.
+#[cfg(test)]
 pub async fn changes(root: &Path) -> Result<(Vec<GitChange>, bool)> {
     changes_in_state(root, None).await
 }
@@ -600,6 +672,12 @@ pub async fn changes_in_state(
         let previous_path = previous
             .and_then(|path| path.strip_prefix(prefix))
             .map(str::to_owned);
+        if previous_path
+            .as_deref()
+            .is_some_and(|prev| is_relative_path_protected(&canonical_root, prev, state_dir))
+        {
+            continue;
+        }
         for (flag, section) in if flags == b"??" {
             vec![(b'?', ChangeSection::Untracked)]
         } else {
