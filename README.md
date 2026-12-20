@@ -85,7 +85,7 @@ The desktop's OpenSSH `connect` bridge starts the remote daemon on demand. See [
 ## Documentation
 
 - **Guides & Configuration** — [SSH Host Setup](docs/remote.md) · [Providers & Agent ENV](docs/providers.md) · [Cursor Agent Contract](docs/cursor-agent.md) · [Theme JSON Format](docs/themes.md)
-- **Architecture & Design** — [System Architecture](docs/architecture.md) · [UI Design System](DESIGN.md) · [Workbench Interaction Rules](docs/design-system.md) · [Context Management RFC](docs/context-management.md)
+- **Architecture & Design** — [System Architecture](docs/architecture.md) · [UI Design System](DESIGN.md) · [Workbench Interaction Rules](docs/design-system.md) · [Context Management RFC](docs/context-management.md) · [Assistant Agents RFC](docs/assistant-agents.md)
 - **Contributing** — [Development & Verification Guide](DEVELOPMENT.md) · [Agent & Contributor Rules](AGENTS.md)
 
 Licensed under the [Apache License 2.0](LICENSE).
