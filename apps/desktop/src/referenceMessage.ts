@@ -3,7 +3,7 @@ import type {
   ContextReferenceMeta,
   SessionReferenceMeta,
 } from "./pasteAttachments";
-import type { Status } from "./protocol";
+import type { ContextItemSummary, Status } from "./protocol";
 import {
   attachmentKind,
   quoteReferenceLabel,
@@ -125,6 +125,29 @@ function encodeSessionReferenceUri(s: SessionReferenceMeta): string {
   params.set("cli", `latte-continue show ${s.hostId}/${s.sessionId}`);
   const qs = params.toString();
   return `${sessionReferencePath(s.hostId, s.sessionId)}${qs ? `?${qs}` : ""}`;
+}
+
+export function contextItemToReferenceMeta(
+  item: ContextItemSummary,
+): ContextReferenceMeta {
+  const isPeerSummary =
+    item.kind === "peer_link" || item.uri.includes("/peer/");
+  const uriOwnerHost = item.uri.startsWith("ctx://")
+    ? item.uri.slice("ctx://".length).split("/")[0] || undefined
+    : undefined;
+  return {
+    uri: item.uri,
+    connectorId: item.connector_id,
+    connectorName: item.connector_name,
+    hostId: isPeerSummary ? uriOwnerHost : (item.origin_host_id ?? undefined),
+    projectId:
+      item.scope_kind === "project"
+        ? item.scope_id ||
+          (!isPeerSummary ? (item.origin_project_id ?? undefined) : undefined)
+        : isPeerSummary
+          ? undefined
+          : (item.origin_project_id ?? undefined),
+  };
 }
 
 function encodeContextReferenceUri(c: ContextReferenceMeta): string {

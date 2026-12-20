@@ -1034,53 +1034,92 @@ impl Service {
             && uri.contains("/peer/")
             && let Some(proj) = &resolved_project
         {
-            let links = self.context_store.list_peer_links(
-                &proj.id,
-                &proj.path,
-                &self_host_id,
-                |tpid| {
-                    all_projects
+            let without = uri.trim().strip_prefix("ctx://").unwrap_or("");
+            let segs: Vec<&str> = without.split('/').collect();
+            if segs.len() >= 5 && segs[2] == "peer" {
+                let u_host = segs[0];
+                let u_proj_sel = segs[1];
+                let p_host = segs[3];
+                let p_proj_id = segs[4].split('#').next().unwrap_or("");
+                let id8 = proj.id[..proj.id.len().min(8)].to_ascii_lowercase();
+                let owns_summary = (u_host == self_host_id || u_host == "self")
+                    && (project_matches_uri_selector(proj, u_proj_sel)
+                        || (!id8.is_empty()
+                            && u_proj_sel
+                                .to_ascii_lowercase()
+                                .ends_with(&format!("-{id8}"))));
+                if owns_summary {
+                    let links = self.context_store.list_peer_links(
+                        &proj.id,
+                        &proj.path,
+                        &self_host_id,
+                        |tpid| {
+                            all_projects
+                                .iter()
+                                .find(|p| p.id == tpid)
+                                .map(|p| p.path.clone())
+                        },
+                    )?;
+                    if let Some(matched_link) = links
                         .iter()
-                        .find(|p| p.id == tpid)
-                        .map(|p| p.path.clone())
-                },
-            )?;
-            if let Some(summary_item) = summarize_peer_links_as_items(&self_host_id, proj, &links)
-                .into_iter()
-                .find(|i| i.uri == uri)
-            {
-                let body = format!(
-                    "# {}\n\n- Host: `{}`\n- Path: `{}`\n- Status: {}\n\nRun `latte-context search \"<query>\" --in {}/{}` to retrieve slices from this linked peer.",
-                    summary_item.title,
-                    summary_item.origin_host_id.as_deref().unwrap_or(""),
-                    summary_item.origin_project_path.as_deref().unwrap_or(""),
-                    summary_item.summary,
-                    summary_item.origin_host_id.as_deref().unwrap_or(""),
-                    summary_item.origin_project_name.as_deref().unwrap_or(""),
-                );
-                let envelope = crate::context_toml::format_context_envelope(
-                    &crate::context_toml::EnvelopeProvenance {
-                        uri: &summary_item.uri,
-                        connector_id: &summary_item.connector_id,
-                        trust: ContextTrustTier::CrossProjectReference,
-                        origin_host_id: summary_item.origin_host_id.as_deref(),
-                        origin_host_name: summary_item.origin_host_name.as_deref(),
-                        origin_project_name: summary_item.origin_project_name.as_deref(),
-                        origin_project_path: summary_item.origin_project_path.as_deref(),
-                        current_host_id: &self_host_id,
-                        current_target_label: current_target_label.as_deref(),
-                    },
-                    &body,
-                );
-                return Ok(ContextItemDetail {
-                    item: summary_item,
-                    body,
-                    envelope,
-                    sections: Vec::new(),
-                    related_uris: Vec::new(),
-                    truncated: false,
-                    next_offset: None,
-                });
+                        .find(|l| l.peer_host_id == p_host && l.peer_project_id == p_proj_id)
+                    {
+                        if session_id.filter(|s| !s.is_empty()).is_some() && !matched_link.valid {
+                            bail!(
+                                "{}",
+                                matched_link
+                                    .invalidation_reason
+                                    .as_deref()
+                                    .unwrap_or("authorization_invalidated_path_changed")
+                            );
+                        }
+                        if let Some(summary_item) = summarize_peer_links_as_items(
+                            &self_host_id,
+                            proj,
+                            std::slice::from_ref(matched_link),
+                        )
+                        .into_iter()
+                        .next()
+                        {
+                            let body = format!(
+                                "# {}\n\n- Host: `{}`\n- Path: `{}`\n- Status: {}\n\nRun `latte-context search \"<query>\" --in {}/{}` to retrieve slices from this linked peer.",
+                                summary_item.title,
+                                summary_item.origin_host_id.as_deref().unwrap_or(""),
+                                summary_item.origin_project_path.as_deref().unwrap_or(""),
+                                summary_item.summary,
+                                summary_item.origin_host_id.as_deref().unwrap_or(""),
+                                summary_item.origin_project_name.as_deref().unwrap_or(""),
+                            );
+                            let envelope = crate::context_toml::format_context_envelope(
+                                &crate::context_toml::EnvelopeProvenance {
+                                    uri: &summary_item.uri,
+                                    connector_id: &summary_item.connector_id,
+                                    trust: ContextTrustTier::CrossProjectReference,
+                                    origin_host_id: summary_item.origin_host_id.as_deref(),
+                                    origin_host_name: summary_item.origin_host_name.as_deref(),
+                                    origin_project_name: summary_item
+                                        .origin_project_name
+                                        .as_deref(),
+                                    origin_project_path: summary_item
+                                        .origin_project_path
+                                        .as_deref(),
+                                    current_host_id: &self_host_id,
+                                    current_target_label: current_target_label.as_deref(),
+                                },
+                                &body,
+                            );
+                            return Ok(ContextItemDetail {
+                                item: summary_item,
+                                body,
+                                envelope,
+                                sections: Vec::new(),
+                                related_uris: Vec::new(),
+                                truncated: false,
+                                next_offset: None,
+                            });
+                        }
+                    }
+                }
             }
         }
 
@@ -1142,6 +1181,7 @@ impl Service {
 
         let mut expected_target_fp: Option<String> = None;
         let mut expected_target_project_id: Option<String> = None;
+        let mut caller_peer_links: Vec<ContextPeerLink> = Vec::new();
         if uri_host == "global" {
             let cid = crate::context_docs::infer_connector_id_from_uri(uri);
             if !global_read_filter.allows_candidate(&cid) {
@@ -1157,7 +1197,12 @@ impl Service {
             let is_non_doc_uri = uri.contains("/note/") || uri.contains("/session/");
             let links =
                 self.context_store
-                    .list_peer_links(&src.id, &src.path, &self_host_id, |_| None)?;
+                    .list_peer_links(&src.id, &src.path, &self_host_id, |tpid| {
+                        all_projects
+                            .iter()
+                            .find(|p| p.id == tpid)
+                            .map(|p| p.path.clone())
+                    })?;
             let selector_match = links.iter().find(|l| {
                 l.peer_host_id == target_host && {
                     let fake_proj = Project {
@@ -1214,6 +1259,7 @@ impl Service {
                     "authorization_denied: 当前项目未关联主机 `{target_host}` 上的目标项目，无法读取 `{uri}`"
                 );
             }
+            caller_peer_links = links;
         }
 
         if self.peer_hub.has_bridge() {
@@ -1275,7 +1321,8 @@ impl Service {
             }
         }
 
-        // Offline disconnect fallback: check slice-accurate session-isolated staged snapshots!
+        // Offline disconnect fallback: check slice-accurate session-isolated staged snapshots,
+        // AND re-verify live authorization against the cached item's persisted owning project!
         if let Some(mut cached) = self.context_store.get_staged_snapshot(
             session_id,
             uri,
@@ -1284,6 +1331,53 @@ impl Service {
             &self_host_id,
             current_target_label.as_deref(),
         )? {
+            if uri_host == "global" {
+                let cached_cid = if !cached.item.connector_id.trim().is_empty() {
+                    cached.item.connector_id.clone()
+                } else {
+                    crate::context_docs::infer_connector_id_from_uri(&cached.item.uri)
+                };
+                if !global_read_filter.allows_candidate(&cached_cid) {
+                    bail!(
+                        "authorization_denied: 当前项目未启用或已隔离全局连接器 `{cached_cid}`，无法读取离线快照 `{uri}`"
+                    );
+                }
+            } else {
+                let cached_owner_pid = if cached.item.scope_kind == ContextScopeKind::Project
+                    && !cached.item.scope_id.trim().is_empty()
+                {
+                    Some(cached.item.scope_id.as_str())
+                } else {
+                    cached
+                        .item
+                        .origin_project_id
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                };
+                let Some(owner_pid) = cached_owner_pid else {
+                    bail!(
+                        "authorization_denied: 离线快照 `{uri}` 缺少持久化源项目归属标识，已拒绝读取"
+                    );
+                };
+                let matched = caller_peer_links
+                    .iter()
+                    .find(|l| l.peer_host_id == target_host && l.peer_project_id == owner_pid)
+                    .with_context(|| {
+                        format!(
+                            "authorization_denied: 当前项目已解除与 `{target_host}/{owner_pid}` 的关联，无法读取离线快照 `{uri}`"
+                        )
+                    })?;
+                if !matched.valid {
+                    bail!(
+                        "{}",
+                        matched
+                            .invalidation_reason
+                            .as_deref()
+                            .unwrap_or("authorization_invalidated_path_changed")
+                    );
+                }
+            }
             redact_item_detail(
                 &redactor,
                 &mut cached,

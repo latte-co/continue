@@ -58,6 +58,7 @@ import { Sidebar } from "./Sidebar";
 import { findVisibleSidebarButton, SidebarToggle } from "./SidebarToggle";
 import { SessionMenuButton } from "./SessionMenuButton";
 import { SkillsPage } from "./SkillsPage";
+import { contextItemToReferenceMeta } from "./referenceMessage";
 import { ContextPage, type ContextFocusRequest } from "./ContextPage";
 import { SchedulesPage, type SchedulePageNavigation } from "./SchedulesPage";
 import { ScheduleEditorDialog } from "./ScheduleEditorDialog";
@@ -2106,17 +2107,7 @@ export default function App() {
                                 name: item.title || item.uri,
                                 directory: false,
                                 inlineOffset: nextText.length,
-                                contextRef: {
-                                  uri: item.uri,
-                                  connectorId: item.connector_id,
-                                  connectorName: item.connector_name,
-                                  hostId: item.origin_host_id,
-                                  projectId:
-                                    item.origin_project_id ??
-                                    (item.scope_kind === "project"
-                                      ? item.scope_id
-                                      : undefined),
-                                },
+                                contextRef: contextItemToReferenceMeta(item),
                               },
                             ],
                           },

@@ -7,9 +7,10 @@ import {
   waitFor,
 } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { useState } from "react";
+import { useRef, useState } from "react";
 import { ContextPage } from "./ContextPage";
-import { Composer } from "./Composer";
+import { Composer, type ComposerHandle } from "./Composer";
+import { contextItemToReferenceMeta } from "./referenceMessage";
 import type { ComposerReference } from "./pasteAttachments";
 import { sanitizeSplitFlowAuthUrl } from "./ContextDialogs";
 import type { Workbench } from "./useWorkbench";
@@ -1565,6 +1566,255 @@ describe("ContextPage", () => {
     fireEvent.click(screen.getByText("发送带ID笔记"));
     await waitFor(() =>
       expect(screen.getByText(/未关联来源项目/)).toBeTruthy(),
+    );
+    expect(submitted).toHaveLength(0);
+  });
+
+  it("references a cross-host peer_link item from ContextPage into Composer and submits cleanly while blocking unbound or foreign-project peer chips", async () => {
+    const ownerProjectId = "proj-11111111-owner";
+    const remotePeerProjectId = "proj-remote-b-2222";
+    const peerSummaryUri = `ctx://local/continue-proj-111/peer/ssh-devbox/${remotePeerProjectId}`;
+    let peerLinksActive = true;
+    const submitted: string[] = [];
+
+    const peerSummaryItem: import("./protocol").ContextItemSummary = {
+      uri: peerSummaryUri,
+      scope_kind: "project",
+      scope_id: ownerProjectId,
+      connector_id: "builtin:peers",
+      connector_name: "跨项目关联",
+      kind: "peer_link",
+      title: "@Devbox/inference-srv",
+      breadcrumb: "ssh-devbox · /srv/inference-srv",
+      summary: "路径指纹有效 · /srv/inference-srv",
+      trust_tier: "cross_project_reference",
+      staleness_anchor: "fp-remote-b1",
+      token_estimate: 48,
+      source_updated_at: 1000,
+      ingested_at: 1000,
+      origin_host_id: "ssh-devbox",
+      origin_host_name: "Devbox",
+      origin_project_id: remotePeerProjectId,
+      origin_project_name: "inference-srv",
+      origin_project_path: "/srv/inference-srv",
+      editable: false,
+      deletable: true,
+      cached_fallback: false,
+    };
+
+    mockRequest.mockImplementation(async (_hostId, req) => {
+      if (req.method === "context_catalog") {
+        const currentPid = req.project_id ?? ownerProjectId;
+        const isOwner = currentPid === ownerProjectId;
+        return {
+          kind: "context_catalog",
+          connectors: [
+            {
+              id: "builtin:peers",
+              name: "跨项目关联",
+              description: "关联项目",
+              origin: "builtin",
+              runtime: "builtin",
+              scope: "project",
+              capabilities: ["search", "read"],
+              enabled: true,
+              status: "connected",
+              item_count: isOwner && peerLinksActive ? 1 : 0,
+              match_urls: [],
+            },
+          ],
+          items: isOwner && peerLinksActive ? [peerSummaryItem] : [],
+          env_config: { default_global_connectors: [] },
+          pending_auth_count: 0,
+          invalid_peer_count: 0,
+          project_config:
+            req.scope === "project"
+              ? {
+                  project_id: currentPid,
+                  project_name: isOwner ? "continue" : "other-proj",
+                  project_path: isOwner
+                    ? "/Users/dev/continue"
+                    : "/Users/dev/other",
+                  path_fingerprint: isOwner ? "fp-owner-1" : "fp-other-2",
+                  watched_dirs: ["docs"],
+                  include_globs: ["**/*.md"],
+                  exclude_globs: [],
+                  respect_gitignore: true,
+                  has_repo_toml: false,
+                  has_host_override: false,
+                  filter_digest: "fd",
+                  indexed_doc_count: 0,
+                  indexed_turn_count: 0,
+                  inherit_env_defaults: true,
+                  enabled_global_connectors: [],
+                  disabled_global_connectors: [],
+                  path_changed_reauth_required: false,
+                  peers:
+                    isOwner && peerLinksActive
+                      ? [
+                          {
+                            path_fingerprint: "fp-owner-1",
+                            peer_host_id: "ssh-devbox",
+                            peer_host_name: "Devbox",
+                            peer_project_id: remotePeerProjectId,
+                            peer_project_name: "inference-srv",
+                            peer_project_path: "/srv/inference-srv",
+                            peer_path_fingerprint: "fp-remote-b123456",
+                            created_at: 1000,
+                            valid: true,
+                          },
+                        ]
+                      : [],
+                }
+              : undefined,
+          warnings: [],
+        };
+      }
+      if (req.method === "context_read" && req.uri === peerSummaryUri) {
+        return {
+          kind: "context_item",
+          detail: {
+            item: peerSummaryItem,
+            body: "# @Devbox/inference-srv\n- Status: 路径指纹有效",
+            envelope: `<continue-context uri="${peerSummaryUri}">peer summary</continue-context>`,
+            sections: [],
+            related_uris: [],
+            truncated: false,
+          },
+        };
+      }
+      return { kind: "ok" };
+    });
+
+    // Verify `contextItemToReferenceMeta` binds `peer_link` ownership to `(local, ownerProjectId)`
+    // instead of the pointed-to remote target `(ssh-devbox, remotePeerProjectId)`.
+    const meta = contextItemToReferenceMeta(peerSummaryItem);
+    expect(meta.hostId).toBe("local");
+    expect(meta.projectId).toBe(ownerProjectId);
+
+    const state: Workbench = {
+      hostId: "local",
+      projectId: ownerProjectId,
+      hosts: [
+        { id: "local", name: "本机", ssh: null, server_path: null },
+        { id: "ssh-devbox", name: "Devbox", ssh: "devbox", server_path: null },
+      ],
+      projects: [
+        {
+          id: ownerProjectId,
+          hostId: "local",
+          name: "continue",
+          path: "/Users/dev/continue",
+        },
+      ],
+      isHostConnected: () => true,
+    } as unknown as Workbench;
+
+    function StageToComposerHarness({ projectId }: { projectId: string }) {
+      const [pageOpen, setPageOpen] = useState(true);
+      const [val, setVal] = useState("结合跨主机关联项目排查");
+      const [refs, setRefs] = useState<{
+        scope: string;
+        entries: ComposerReference[];
+      }>({
+        scope: `local:${ownerProjectId}:claude:/Users/dev/continue`,
+        entries: [],
+      });
+      const composerRef = useRef<ComposerHandle | null>(null);
+      return (
+        <div>
+          {pageOpen && (
+            <ContextPage
+              state={state}
+              active
+              onClose={() => setPageOpen(false)}
+              onReferenceToChat={(item) => {
+                setRefs((prev) => ({
+                  scope: prev.scope,
+                  entries: [
+                    ...prev.entries,
+                    {
+                      path: item.uri,
+                      name: item.title || item.uri,
+                      directory: false,
+                      contextRef: contextItemToReferenceMeta(item),
+                    },
+                  ],
+                }));
+              }}
+            />
+          )}
+          <Composer
+            ref={composerRef}
+            agent="claude"
+            hostId="local"
+            projectId={projectId}
+            projectPath="/Users/dev/continue"
+            connected
+            disabled={false}
+            sending={false}
+            sideChat={false}
+            hidden={false}
+            enableContextMentions
+            value={val}
+            onChange={setVal}
+            referenceState={refs}
+            onReferencesChange={setRefs}
+            onSubmit={async (prompt) => {
+              submitted.push(prompt);
+              return true;
+            }}
+            onOpenSubagents={() => {}}
+            placeholder="任务"
+            toolbar={(submit) => (
+              <>
+                <button
+                  onClick={() =>
+                    composerRef.current?.insertContextItem?.(peerSummaryItem)
+                  }
+                >
+                  直接插入关联芯片
+                </button>
+                <button onClick={submit}>发送关联引用</button>
+              </>
+            )}
+          />
+        </div>
+      );
+    }
+
+    const view = render(<StageToComposerHarness projectId={ownerProjectId} />);
+
+    // 1. Click "引用到对话" on the cross-host `peer_link` item in ContextPage, then submit in Composer!
+    await waitFor(() =>
+      expect(
+        screen.getAllByText("@Devbox/inference-srv").length,
+      ).toBeGreaterThan(0),
+    );
+    fireEvent.click(screen.getByText("引用到对话"));
+    fireEvent.click(screen.getByText("发送关联引用"));
+    await waitFor(() => expect(submitted).toHaveLength(1));
+    expect(submitted[0]).toContain(peerSummaryUri);
+    expect(submitted[0]).toContain(`p=${encodeURIComponent(ownerProjectId)}`);
+
+    // 2. Re-attach via Composer's `insertContextItem` handle (`@` mention attachment path), then switch
+    //    to another project (`remotePeerProjectId`): Composer MUST reject foreign-project peer summary!
+    fireEvent.click(screen.getByText("直接插入关联芯片"));
+    submitted.length = 0;
+    view.rerender(<StageToComposerHarness projectId={remotePeerProjectId} />);
+    fireEvent.click(screen.getByText("发送关联引用"));
+    await waitFor(() =>
+      expect(screen.getByText(/不属于当前项目/)).toBeTruthy(),
+    );
+    expect(submitted).toHaveLength(0);
+
+    // 3. Switch back to `ownerProjectId` after unbinding `ssh-devbox / proj-remote-b-2222`:
+    //    Composer MUST block sending the stale unbound peer_link chip!
+    peerLinksActive = false;
+    view.rerender(<StageToComposerHarness projectId={ownerProjectId} />);
+    fireEvent.click(screen.getByText("发送关联引用"));
+    await waitFor(() =>
+      expect(screen.getByText(/当前项目未关联目标项目/)).toBeTruthy(),
     );
     expect(submitted).toHaveLength(0);
   });

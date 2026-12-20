@@ -79,7 +79,11 @@ import { QuoteChipTooltip, QuoteDetailPopover } from "./QuoteChipTooltip";
 import { skillCreatorPrompt } from "./skillCreator";
 import { dragHasFiles } from "./fileDrag";
 import { AttachmentImage } from "./AttachmentImage";
-import { MAX_INLINE_QUOTES, referenceKind } from "./referenceMessage";
+import {
+  contextItemToReferenceMeta,
+  MAX_INLINE_QUOTES,
+  referenceKind,
+} from "./referenceMessage";
 import { MAX_QUOTE, composeUserPrompt, type Annotation } from "./annotations";
 import {
   canvasTaskMatchesScope,
@@ -1203,15 +1207,7 @@ function ComposerInner(props: Props, handle: ForwardedRef<ComposerHandle>) {
       path: item.uri,
       name: item.title || item.uri,
       directory: false,
-      contextRef: {
-        uri: item.uri,
-        connectorId: item.connector_id,
-        connectorName: item.connector_name,
-        hostId: item.origin_host_id,
-        projectId:
-          item.origin_project_id ??
-          (item.scope_kind === "project" ? item.scope_id : undefined),
-      },
+      contextRef: contextItemToReferenceMeta(item),
     });
   }
   const attachContextItemRef = useRef(attachContextItem);
@@ -2096,12 +2092,56 @@ function ComposerInner(props: Props, handle: ForwardedRef<ComposerHandle>) {
             const withoutScheme = ref.uri.startsWith("ctx://")
               ? ref.uri.slice("ctx://".length)
               : "";
-            const [rawUriHost = "", projSel = ""] = withoutScheme.split("/");
+            const uriSegs = withoutScheme.split("/");
+            const rawUriHost = uriSegs[0] ?? "";
+            const projSel = uriSegs[1] ?? "";
+            const kindSeg = uriSegs[2] ?? "";
             const effectiveSrcHost =
               !rawUriHost || rawUriHost === "self" ? hostId : rawUriHost;
             const isNonDocProjectItem =
               ref.uri.includes("/note/") || ref.uri.includes("/session/");
             const refProjectId = ref.projectId?.trim() || undefined;
+
+            if (kindSeg === "peer") {
+              const peerTargetHost = uriSegs[3] ?? "";
+              const peerTargetProjId = (uriSegs[4] ?? "").split("#")[0] ?? "";
+              const hasAuthoritativeOwnerId =
+                Boolean(refProjectId) && refProjectId !== peerTargetProjId;
+              const projId8 = projCfg.project_id.slice(0, 8).toLowerCase();
+              const belongsToCurrentProject =
+                effectiveSrcHost === hostId &&
+                (hasAuthoritativeOwnerId
+                  ? refProjectId === projCfg.project_id
+                  : (await matchesProjectSelector(
+                      projCfg.project_id,
+                      projCfg.project_name,
+                      projSel,
+                    )) ||
+                    (Boolean(projId8) &&
+                      projSel.toLowerCase().endsWith(`-${projId8}`)));
+              if (!belongsToCurrentProject) {
+                throw new Error(
+                  `关联项目引用「${label}」不属于当前项目，已阻止发送。`,
+                );
+              }
+              const activePeerLink = projCfg.peers.find(
+                (link) =>
+                  link.peer_host_id === peerTargetHost &&
+                  link.peer_project_id === peerTargetProjId,
+              );
+              if (!activePeerLink) {
+                throw new Error(
+                  `当前项目未关联目标项目（${peerTargetHost}/${peerTargetProjId}），无法发送引用「${label}」。`,
+                );
+              }
+              if (!activePeerLink.valid) {
+                throw new Error(
+                  activePeerLink.invalidation_reason ||
+                    `关联项目「${activePeerLink.peer_project_name}」目录指纹已变更，请重新授权后再发送。`,
+                );
+              }
+              continue;
+            }
 
             if (
               effectiveSrcHost === hostId &&

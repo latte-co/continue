@@ -3374,3 +3374,356 @@ argv = ["./merlin.sh", "{job_id}"]
         "newly re-bound A -> B peer link must survive repeated B ContextPage syncs, got: {rebound_out}"
     );
 }
+
+#[tokio::test]
+async fn dual_peer_partial_unbind_blocks_offline_cached_snapshot_while_retaining_bound_peer_e2e() {
+    let local_host = Host::start().await;
+    let devbox_host = Host::start().await;
+
+    let hub = StaticPeerHub::new();
+    let mut local_bridge = local_host.client().await;
+    let mut devbox_bridge = devbox_host.client().await;
+    let local_rpc = Arc::new(Mutex::new(local_host.client().await));
+    let devbox_rpc = Arc::new(Mutex::new(devbox_host.client().await));
+
+    hub.upsert(PeerHostDescriptor {
+        host_id: "local".into(),
+        host_name: "本机".into(),
+        client: Some(local_rpc),
+        launch_config: None,
+    });
+    hub.upsert(PeerHostDescriptor {
+        host_id: "devbox".into(),
+        host_name: "Devbox".into(),
+        client: Some(devbox_rpc),
+        launch_config: None,
+    });
+    local_bridge
+        .enable_peer_bridge(
+            "local".into(),
+            "本机".into(),
+            hub.handler_for("local".into()),
+        )
+        .await
+        .unwrap();
+    devbox_bridge
+        .enable_peer_bridge(
+            "devbox".into(),
+            "Devbox".into(),
+            hub.handler_for("devbox".into()),
+        )
+        .await
+        .unwrap();
+
+    let mut local_ui = local_host.client().await;
+    let mut devbox_ui = devbox_host.client().await;
+
+    let dir_a_v1 = local_host.directory.path().join("proj-a-v1");
+    let dir_a_v2 = local_host.directory.path().join("proj-a-v2");
+    let dir_b = devbox_host.directory.path().join("proj-b");
+    let dir_c = devbox_host.directory.path().join("proj-c");
+    for d in [&dir_a_v1, &dir_a_v2, &dir_b, &dir_c] {
+        std::fs::create_dir_all(d.join("docs")).unwrap();
+    }
+
+    let proj_a = match ask(
+        &mut local_ui,
+        Request::AddProject {
+            path: dir_a_v1.to_string_lossy().into_owned(),
+            name: Some("caller-a".into()),
+        },
+    )
+    .await
+    {
+        Response::Project { project } => project,
+        other => panic!("unexpected {other:?}"),
+    };
+    let proj_b = match ask(
+        &mut devbox_ui,
+        Request::AddProject {
+            path: dir_b.to_string_lossy().into_owned(),
+            name: Some("peer-b".into()),
+        },
+    )
+    .await
+    {
+        Response::Project { project } => project,
+        other => panic!("unexpected {other:?}"),
+    };
+    let proj_c = match ask(
+        &mut devbox_ui,
+        Request::AddProject {
+            path: dir_c.to_string_lossy().into_owned(),
+            name: Some("peer-c".into()),
+        },
+    )
+    .await
+    {
+        Response::Project { project } => project,
+        other => panic!("unexpected {other:?}"),
+    };
+
+    // Create two notes in Project B (one for read-through caching, one for pre-staged snapshot caching),
+    // then rename Project B so its note URIs carry a pre-rename slug!
+    let b_note = match ask(
+        &mut devbox_ui,
+        Request::ContextUpsertNote {
+            scope: ContextScopeKind::Project,
+            project_id: Some(proj_b.id.clone()),
+            note_id: None,
+            existing_uri: None,
+            title: "B Read-Through Note".into(),
+            body: "B_OFFLINE_CACHED_NOTE_SECRET".into(),
+        },
+    )
+    .await
+    {
+        Response::ContextItem { detail } => *detail,
+        other => panic!("unexpected {other:?}"),
+    };
+    let b_prestaged = match ask(
+        &mut devbox_ui,
+        Request::ContextUpsertNote {
+            scope: ContextScopeKind::Project,
+            project_id: Some(proj_b.id.clone()),
+            note_id: None,
+            existing_uri: None,
+            title: "B Prestaged Note".into(),
+            body: "B_PRESTAGED_SNAPSHOT_SECRET".into(),
+        },
+    )
+    .await
+    {
+        Response::ContextItem { detail } => *detail,
+        other => panic!("unexpected {other:?}"),
+    };
+    ask(
+        &mut devbox_ui,
+        Request::RenameProject {
+            project_id: proj_b.id.clone(),
+            name: "peer-b-renamed".into(),
+        },
+    )
+    .await;
+
+    let c_note = match ask(
+        &mut devbox_ui,
+        Request::ContextUpsertNote {
+            scope: ContextScopeKind::Project,
+            project_id: Some(proj_c.id.clone()),
+            note_id: None,
+            existing_uri: None,
+            title: "C Retained Note".into(),
+            body: "C_OFFLINE_CACHED_NOTE_ALLOWED".into(),
+        },
+    )
+    .await
+    {
+        Response::ContextItem { detail } => *detail,
+        other => panic!("unexpected {other:?}"),
+    };
+
+    let fp_of = |cfg_res: Response| match cfg_res {
+        Response::ContextCatalog {
+            project_config: Some(cfg),
+            ..
+        } => cfg.path_fingerprint,
+        other => panic!("unexpected {other:?}"),
+    };
+    let fp_b = fp_of(
+        ask(
+            &mut devbox_ui,
+            Request::ContextCatalog {
+                scope: ContextScopeKind::Project,
+                project_id: Some(proj_b.id.clone()),
+                connector_id: None,
+                query: None,
+                limit: Some(5),
+            },
+        )
+        .await,
+    );
+    let fp_c = fp_of(
+        ask(
+            &mut devbox_ui,
+            Request::ContextCatalog {
+                scope: ContextScopeKind::Project,
+                project_id: Some(proj_c.id.clone()),
+                connector_id: None,
+                query: None,
+                limit: Some(5),
+            },
+        )
+        .await,
+    );
+
+    // Bind Project A to BOTH Project B ("peer-b-renamed") and Project C ("peer-c") on `devbox`.
+    for (peer_id, peer_name, peer_path, peer_fp) in [
+        (&proj_b.id, "peer-b-renamed", &proj_b.path, &fp_b),
+        (&proj_c.id, "peer-c", &proj_c.path, &fp_c),
+    ] {
+        let a_cfg = match ask(
+            &mut local_ui,
+            Request::ContextBindPeer {
+                project_id: proj_a.id.clone(),
+                peer_host_id: "devbox".into(),
+                peer_host_name: "Devbox".into(),
+                peer_project_id: peer_id.clone(),
+                peer_project_name: peer_name.into(),
+                peer_project_path: peer_path.clone(),
+                peer_path_fingerprint: peer_fp.clone(),
+            },
+        )
+        .await
+        {
+            Response::ContextProjectConfig { config } => *config,
+            other => panic!("unexpected {other:?}"),
+        };
+        for client in [&mut local_ui, &mut devbox_ui] {
+            ask(
+                client,
+                Request::ContextHubSyncGrant {
+                    origin_host_id: "local".into(),
+                    origin_project_id: proj_a.id.clone(),
+                    origin_path_fingerprint: a_cfg.path_fingerprint.clone(),
+                    target_host_id: "devbox".into(),
+                    target_project_id: peer_id.clone(),
+                    target_path_fingerprint: peer_fp.clone(),
+                    revoke: false,
+                },
+            )
+            .await;
+        }
+    }
+
+    let sess_a = match ask(
+        &mut local_ui,
+        Request::CreateSession {
+            project_id: Some(proj_a.id.clone()),
+            agent: "claude".into(),
+            provider_selection: None,
+            provider_name: None,
+        },
+    )
+    .await
+    {
+        Response::Session { session } => session,
+        other => panic!("unexpected {other:?}"),
+    };
+
+    // Populate `sess_a`'s offline snapshot cache for BOTH B (read-through + pre-staged) and C (read-through).
+    let online_b = run_turn(
+        &mut local_ui,
+        &sess_a.id,
+        "req-online-cache-b",
+        &format!("latte-context:read '{}'", b_note.item.uri),
+    )
+    .await;
+    assert!(
+        online_b.contains("B_OFFLINE_CACHED_NOTE_SECRET"),
+        "expected online read of B note to succeed, got: {online_b}"
+    );
+    assert!(matches!(
+        ask(
+            &mut local_ui,
+            Request::StageContextSnapshots {
+                session_id: sess_a.id.clone(),
+                items: vec![b_prestaged.clone()],
+            },
+        )
+        .await,
+        Response::Ok
+    ));
+    let online_c = run_turn(
+        &mut local_ui,
+        &sess_a.id,
+        "req-online-cache-c",
+        &format!("latte-context:read '{}'", c_note.item.uri),
+    )
+    .await;
+    assert!(
+        online_c.contains("C_OFFLINE_CACHED_NOTE_ALLOWED"),
+        "expected online read of C note to succeed, got: {online_c}"
+    );
+
+    // Unbind Project B from Project A (`ContextUnbindPeer`), while keeping Project C bound!
+    assert!(matches!(
+        ask(
+            &mut local_ui,
+            Request::ContextUnbindPeer {
+                project_id: proj_a.id.clone(),
+                peer_host_id: "devbox".into(),
+                peer_project_id: proj_b.id.clone(),
+            },
+        )
+        .await,
+        Response::ContextProjectConfig { .. }
+    ));
+
+    // Take `devbox` offline so `federated_context_read` enters the offline snapshot fallback path.
+    hub.set_offline("devbox");
+
+    // 1. Offline reads of unbound Project B's read-through AND pre-staged snapshots MUST fail with `authorization_denied`!
+    for (idx, (uri, secret)) in [
+        (b_note.item.uri.as_str(), "B_OFFLINE_CACHED_NOTE_SECRET"),
+        (b_prestaged.item.uri.as_str(), "B_PRESTAGED_SNAPSHOT_SECRET"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let offline_b = run_turn(
+            &mut local_ui,
+            &sess_a.id,
+            &format!("req-offline-unbound-b-{idx}"),
+            &format!("latte-context:read '{uri}'"),
+        )
+        .await;
+        assert!(
+            offline_b.contains("ERR(")
+                && offline_b.contains("authorization_denied")
+                && !offline_b.contains(secret),
+            "unbound peer B's cached offline snapshot `{uri}` must NOT remain readable when C is still bound, got: {offline_b}"
+        );
+    }
+
+    // 2. Offline read of still-bound Project C's cached snapshot MUST continue to succeed!
+    let offline_c = run_turn(
+        &mut local_ui,
+        &sess_a.id,
+        "req-offline-retained-c",
+        &format!("latte-context:read '{}'", c_note.item.uri),
+    )
+    .await;
+    assert!(
+        offline_c.contains("C_OFFLINE_CACHED_NOTE_ALLOWED"),
+        "retained peer C's cached offline snapshot must remain readable while devbox is offline, got: {offline_c}"
+    );
+
+    // 3. Relocating Project A's directory invalidates A's remaining peer links (`valid == false`),
+    //    which MUST also block C's offline snapshot with `authorization_invalidated_path_changed`!
+    assert!(matches!(
+        ask(
+            &mut local_ui,
+            Request::UpdateProject {
+                project_id: proj_a.id.clone(),
+                name: "caller-a".into(),
+                path: dir_a_v2.to_string_lossy().into_owned(),
+            },
+        )
+        .await,
+        Response::ProjectUpdated { .. }
+    ));
+    let offline_c_after_relocate = run_turn(
+        &mut local_ui,
+        &sess_a.id,
+        "req-offline-invalidated-c",
+        &format!("latte-context:read '{}'", c_note.item.uri),
+    )
+    .await;
+    assert!(
+        offline_c_after_relocate.contains("ERR(")
+            && offline_c_after_relocate.contains("authorization_invalidated_path_changed")
+            && !offline_c_after_relocate.contains("C_OFFLINE_CACHED_NOTE_ALLOWED"),
+        "invalidated peer link must also block offline cached snapshot read, got: {offline_c_after_relocate}"
+    );
+}

@@ -2599,6 +2599,7 @@ pub fn read_local_context_uri(
                 d.item.trust_tier = ContextTrustTier::CrossProjectReference;
                 d.item.origin_host_id = Some(self_host_id.to_owned());
                 d.item.origin_host_name = Some(self_host_name.to_owned());
+                d.item.origin_project_id = Some(project.id.clone());
                 d.item.origin_project_name = Some(project.name.clone());
                 d.item.origin_project_path = Some(project.path.clone());
             }
@@ -2627,6 +2628,19 @@ pub fn read_local_context_uri(
             return match owned.scope_kind {
                 ContextScopeKind::Project => Ok(projects.iter().find(|p| p.id == owned.scope_id)),
                 ContextScopeKind::Repo => {
+                    if let Some(auth_tp) = peer_caller
+                        .and_then(|c| c.authorized_target_project_id.as_deref())
+                        .filter(|s| !s.is_empty())
+                        && let Some(found) = projects.iter().find(|p| {
+                            p.id == auth_tp
+                                && derive_repo_key_and_common_git_dir(Path::new(&p.path))
+                                    .0
+                                    .as_deref()
+                                    == Some(owned.scope_id.as_str())
+                        })
+                    {
+                        return Ok(Some(found));
+                    }
                     if let Some(opid) = owned.origin_project_id.as_deref()
                         && let Some(found) = projects.iter().find(|p| p.id == opid)
                     {

@@ -233,7 +233,7 @@ Currently, `continue-client` runs a half-duplex lockstep loop over `ssh -T <host
 
 ### 6.3 Offline & Disconnect Caching
 
-- **Pre-Staged & Read-Through Session Snapshots**: Explicitly `@`-mounted cross-host/global `ctx://` references are pre-staged onto the execution host via `StageContextSnapshots` before `Send` submission, and slices fetched via `latte-context read` or `latte-context resolve` cache read-through snapshots inside `staged_context_snapshots` so running remote SSH turns survive laptop sleep; uncached ad-hoc cross-host queries return fast `host_offline` errors when disconnected (proactive `peer_catalog_cache` background mirroring is reserved as a future extension).
+- **Pre-Staged & Read-Through Session Snapshots**: Explicitly `@`-mounted cross-host/global `ctx://` references are pre-staged onto the execution host via `StageContextSnapshots` before `Send` submission, and slices fetched via `latte-context read` or `latte-context resolve` cache read-through snapshots inside `staged_context_snapshots` so running remote SSH turns survive laptop sleep. Before returning any offline snapshot, the execution host re-verifies the cached item's persisted owning project ID or global connector ID against the calling project's live valid peer links and global connector policy so unbinding a peer or invalidating a directory revokes cached offline access immediately; uncached ad-hoc cross-host queries return fast `host_offline` errors when disconnected (proactive `peer_catalog_cache` background mirroring is reserved as a future extension).
 
 ---
 
