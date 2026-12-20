@@ -518,9 +518,6 @@ async fn serve(dir: &Path) -> Result<()> {
     let (cli_listener, cli_socket) = cli_tools::provision_and_bind(dir)?;
     let bound_cli_socket = socket_identity(&cli_socket);
     let canonical_dir = dir.canonicalize()?;
-    if db(&service.database, peer_sessions::has_any_watchers).unwrap_or(false) {
-        service.peer_hub.activate_watchers();
-    }
     let watcher_task = tokio::spawn(cli_tools::run_watcher_loop(service.clone()));
     let scheduler_task = tokio::spawn(scheduler::run_scheduler_loop(service.clone()));
     snapshot_storage::begin_startup_gc_window();
@@ -796,12 +793,34 @@ struct MultiplexedEventEnvelope<'a> {
 
 #[derive(Clone)]
 struct FocusSub {
+    // An outstanding write can finish after a new subscription to the same session.
+    generation: Arc<()>,
+    changes: tokio::sync::watch::Receiver<()>,
     session_id: String,
     last_sent_seq: f64,
     last_session_rev: String,
     last_prediction_key: Option<String>,
     prediction_pending: bool,
     resync_emitted: bool,
+}
+
+impl FocusSub {
+    fn new(hub: &store::StateHub, session_id: String, after: f64) -> Self {
+        Self {
+            generation: Arc::new(()),
+            changes: hub.subscribe_content(&session_id),
+            session_id,
+            last_sent_seq: after,
+            last_session_rev: String::new(),
+            last_prediction_key: None,
+            prediction_pending: false,
+            resync_emitted: false,
+        }
+    }
+
+    fn same_subscription(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.generation, &other.generation)
+    }
 }
 
 #[derive(Default)]
@@ -1019,7 +1038,7 @@ fn spawn_connection_push_task(
                 }
             }
 
-            let (host_pending, focus_pending_pred, has_sub) = {
+            let (host_pending, focus_pending_pred, focus_changed, has_sub) = {
                 let guard = match subs.lock() {
                     Ok(g) => g,
                     Err(poisoned) => poisoned.into_inner(),
@@ -1034,10 +1053,16 @@ fn spawn_connection_push_task(
                     .as_ref()
                     .is_some_and(|f| !f.resync_emitted && f.prediction_pending);
                 let has_sub = guard.host_subscribed || guard.focus.is_some();
-                (host_pending, pred, has_sub)
+                let changed = guard.focus.as_ref().is_some_and(|f| {
+                    !f.resync_emitted
+                        && (f.last_session_rev.is_empty()
+                            || f.changes.has_changed().unwrap_or(false))
+                });
+                (host_pending, pred, changed, has_sub)
             };
 
-            if !host_pending && !immediate_focus_poll {
+            let mut read_focus = immediate_focus_poll || focus_changed;
+            if !host_pending && !read_focus {
                 tokio::select! {
                     _ = state_notified => {
                         if has_sub {
@@ -1052,7 +1077,7 @@ fn spawn_connection_push_task(
                             return;
                         }
                     }
-                    _ = tokio::time::sleep(Duration::from_millis(650)), if focus_pending_pred => {}
+                    _ = tokio::time::sleep(Duration::from_millis(650)), if focus_pending_pred => read_focus = true,
                 }
             }
             immediate_focus_poll = false;
@@ -1111,7 +1136,7 @@ fn spawn_connection_push_task(
                     .await
                 {
                     Ok(mut resp) => {
-                        let _ = runtime::project_session_state(&service.runs, &mut resp);
+                        runtime::project_session_state(&service.state_hub, &mut resp);
                         if let Response::SessionStates {
                             server_id,
                             state_seq,
@@ -1173,16 +1198,24 @@ fn spawn_connection_push_task(
 
             // Layer 2 (Focused conversation ONLY): live events + session/prediction updates.
             let focus_snapshot = {
-                let guard = match subs.lock() {
-                    Ok(g) => g,
-                    Err(poisoned) => poisoned.into_inner(),
-                };
-                guard.focus.clone()
+                let mut guard = subs.lock().unwrap_or_else(|e| e.into_inner());
+                guard
+                    .focus
+                    .as_mut()
+                    .filter(|f| {
+                        read_focus
+                            || f.last_session_rev.is_empty()
+                            || f.changes.has_changed().unwrap_or(false)
+                    })
+                    .map(|f| {
+                        f.changes.borrow_and_update();
+                        f.clone()
+                    })
             };
             if let Some(cur) = focus_snapshot
                 && !cur.resync_emitted
             {
-                runtime::touch_session(&service.runs, &cur.session_id);
+                service.state_hub.touch(&cur.session_id);
                 let sid = cur.session_id.clone();
                 let after = cur.last_sent_seq;
                 let read_res = service
@@ -1207,7 +1240,7 @@ fn spawn_connection_push_task(
                     .await;
                 match read_res {
                     Ok(mut resp) => {
-                        let _ = runtime::project_session_state(&service.runs, &mut resp);
+                        runtime::project_session_state(&service.state_hub, &mut resp);
                         if let Response::Events {
                             session,
                             mut events,
@@ -1239,16 +1272,14 @@ fn spawn_connection_push_task(
                                     Ok(true) => {
                                         if let Ok(mut guard) = subs.lock()
                                             && let Some(active) = guard.focus.as_mut()
-                                            && active.session_id == cur.session_id
+                                            && active.same_subscription(&cur)
                                         {
                                             active.last_sent_seq =
                                                 active.last_sent_seq.max(next_seq);
                                             active.last_session_rev = s_rev;
                                             active.last_prediction_key = p_key;
                                             active.prediction_pending = p_pending;
-                                        }
-                                        if has_more {
-                                            immediate_focus_poll = true;
+                                            immediate_focus_poll = has_more;
                                         }
                                     }
                                     Ok(false) => {
@@ -1264,7 +1295,7 @@ fn spawn_connection_push_task(
                                         }
                                         if let Ok(mut guard) = subs.lock()
                                             && let Some(active) = guard.focus.as_mut()
-                                            && active.session_id == cur.session_id
+                                            && active.same_subscription(&cur)
                                         {
                                             active.resync_emitted = true;
                                         }
@@ -1273,7 +1304,7 @@ fn spawn_connection_push_task(
                                 }
                             } else if let Ok(mut guard) = subs.lock()
                                 && let Some(active) = guard.focus.as_mut()
-                                && active.session_id == cur.session_id
+                                && active.same_subscription(&cur)
                             {
                                 active.prediction_pending = p_pending;
                             }
@@ -1284,8 +1315,9 @@ fn spawn_connection_push_task(
                             && guard
                                 .focus
                                 .as_ref()
-                                .is_some_and(|f| f.session_id == cur.session_id)
+                                .is_some_and(|f| f.same_subscription(&cur))
                         {
+                            service.state_hub.release_focus(&cur.session_id);
                             guard.focus = None;
                         }
                     }
@@ -1534,7 +1566,7 @@ async fn execute_decoded_request(
                         .read_pool
                         .read(move |d| d.sync_session_states(&srv_id, effective_after, after_rt))
                         .await?;
-                    runtime::project_session_state(&service.runs, &mut resp)?;
+                    runtime::project_session_state(&service.state_hub, &mut resp);
                     Ok::<Response, anyhow::Error>(resp)
                 }
                 .await;
@@ -1566,17 +1598,10 @@ async fn execute_decoded_request(
                 after_seq,
             }) if ready.load(std::sync::atomic::Ordering::SeqCst) => {
                 if let Some(sid) = session_id.as_deref() {
-                    runtime::touch_session(&service.runs, sid);
+                    service.state_hub.touch(sid);
                 }
                 post_action = Some(PostSendSubAction::SetFocus(session_id.map(|sid| {
-                    FocusSub {
-                        session_id: sid,
-                        last_sent_seq: after_seq.unwrap_or(0.0),
-                        last_session_rev: String::new(),
-                        last_prediction_key: None,
-                        prediction_pending: false,
-                        resync_emitted: false,
-                    }
+                    FocusSub::new(&service.state_hub, sid, after_seq.unwrap_or(0.0))
                 })));
                 Response::Ok
             }
@@ -3462,17 +3487,20 @@ async fn dispatch_admitted(
         } => {
             let (host_id, host_name) = s.peer_hub.self_identity();
             let redactor = peer_sessions::host_redactor(&s.providers);
-            let (sessions, warnings) = db(&s.database, |d| {
-                peer_sessions::local_catalog(
-                    d,
-                    &redactor,
-                    (&host_id, &host_name),
-                    query.as_deref(),
-                    limit,
-                    include_archived,
-                    session_ids.as_deref(),
-                )
-            })?;
+            let (sessions, warnings) = s
+                .read_pool
+                .read(move |d| {
+                    peer_sessions::local_catalog(
+                        d,
+                        &redactor,
+                        (&host_id, &host_name),
+                        query.as_deref(),
+                        limit,
+                        include_archived,
+                        session_ids.as_deref(),
+                    )
+                })
+                .await?;
             Response::SessionCatalog { sessions, warnings }
         }
         Request::LocalSessionOverview {
@@ -3482,17 +3510,20 @@ async fn dispatch_admitted(
         } => {
             let (host_id, host_name) = s.peer_hub.self_identity();
             let redactor = peer_sessions::host_redactor(&s.providers);
-            let overview = db(&s.database, |d| {
-                peer_sessions::local_overview(
-                    d,
-                    &redactor,
-                    &host_id,
-                    &host_name,
-                    &session_id,
-                    turn_offset,
-                    turn_limit,
-                )
-            })?;
+            let overview = s
+                .read_pool
+                .read(move |d| {
+                    peer_sessions::local_overview(
+                        d,
+                        &redactor,
+                        &host_id,
+                        &host_name,
+                        &session_id,
+                        turn_offset,
+                        turn_limit,
+                    )
+                })
+                .await?;
             Response::SessionOverview {
                 overview: Box::new(overview),
             }
@@ -3503,16 +3534,19 @@ async fn dispatch_admitted(
         } => {
             let (host_id, host_name) = s.peer_hub.self_identity();
             let redactor = peer_sessions::host_redactor(&s.providers);
-            let turn = db(&s.database, |d| {
-                peer_sessions::local_turn_detail(
-                    d,
-                    &redactor,
-                    &host_id,
-                    &host_name,
-                    &session_id,
-                    turn_index,
-                )
-            })?;
+            let turn = s
+                .read_pool
+                .read(move |d| {
+                    peer_sessions::local_turn_detail(
+                        d,
+                        &redactor,
+                        &host_id,
+                        &host_name,
+                        &session_id,
+                        turn_index,
+                    )
+                })
+                .await?;
             Response::SessionTurnDetail {
                 turn: Box::new(turn),
             }
@@ -3525,49 +3559,58 @@ async fn dispatch_admitted(
         } => {
             let (host_id, host_name) = s.peer_hub.self_identity();
             let redactor = peer_sessions::host_redactor(&s.providers);
-            let (hits, warnings) = db(&s.database, |d| {
-                peer_sessions::local_search(
-                    d,
-                    &redactor,
-                    (&host_id, &host_name),
-                    &query,
-                    session_id.as_deref(),
-                    session_ids.as_deref(),
-                    limit,
-                )
-            })?;
+            let (hits, warnings) = s
+                .read_pool
+                .read(move |d| {
+                    peer_sessions::local_search(
+                        d,
+                        &redactor,
+                        (&host_id, &host_name),
+                        &query,
+                        session_id.as_deref(),
+                        session_ids.as_deref(),
+                        limit,
+                    )
+                })
+                .await?;
             Response::SessionSearch { hits, warnings }
         }
         Request::LocalSessionSnapshot { session_id } => {
             let (host_id, host_name) = s.peer_hub.self_identity();
             let redactor = peer_sessions::host_redactor(&s.providers);
-            let snapshot = db(&s.database, |d| {
-                peer_sessions::local_snapshot(d, &redactor, &host_id, &host_name, &session_id)
-            })?;
+            let snapshot = s
+                .read_pool
+                .read(move |d| {
+                    peer_sessions::local_snapshot(d, &redactor, &host_id, &host_name, &session_id)
+                })
+                .await?;
             Response::SessionSnapshot {
                 snapshot: Box::new(snapshot),
             }
         }
         Request::StagePeerSessionSnapshots { snapshots } => {
             let redactor = peer_sessions::host_redactor(&s.providers);
-            db(&s.database, |d| {
+            runtime::db_async(&s.database, move |d| {
                 peer_sessions::stage_snapshots(d, &redactor, &snapshots)
-            })?;
+            })
+            .await?;
             Response::Ok
         }
         Request::LocalSessionLiveStatus { session_id } => {
             let (host_id, host_name) = s.peer_hub.self_identity();
             let redactor = peer_sessions::host_redactor(&s.providers);
-            let status = db(&s.database, |d| {
-                peer_sessions::local_live_status(
-                    d,
-                    &s.runs,
-                    &redactor,
-                    &host_id,
-                    &host_name,
-                    &session_id,
-                )
-            })?;
+            let status = s
+                .read_pool
+                .read(move |d| {
+                    peer_sessions::local_live_status(
+                        d,
+                        &redactor,
+                        &host_id,
+                        &host_name,
+                        &session_id,
+                    )
+                })
+                .await?;
             Response::SessionLiveStatus {
                 status: Box::new(status),
             }
@@ -3646,7 +3689,6 @@ async fn dispatch_admitted(
                     |d| {
                         peer_sessions::register_local_watcher(
                             d,
-                            &s.runs,
                             &redactor,
                             (&host_id, &host_name),
                             &session_id,
@@ -3657,7 +3699,7 @@ async fn dispatch_admitted(
                 )
             })?;
             if !outcome.already_settled {
-                s.peer_hub.activate_watchers();
+                s.peer_hub.activate_watchers(&session_id);
             }
             Response::PeerSessionWatched {
                 outcome: Box::new(outcome),
@@ -3672,7 +3714,7 @@ async fn dispatch_admitted(
             wait_ms,
         } => {
             if let Some(active_id) = active_session_id.as_deref() {
-                runtime::touch_session(&s.runs, active_id);
+                s.state_hub.touch(active_id);
             }
             let after_rt = after_runtime_seq.unwrap_or(0);
             let effective_after = if server_id == s.server_id {
@@ -3699,7 +3741,7 @@ async fn dispatch_admitted(
                             _ = drain_woken => {}
                         }
                         if let Some(active_id) = active_session_id.as_deref() {
-                            runtime::touch_session(&s.runs, active_id);
+                            s.state_hub.touch(active_id);
                         }
                     }
                 }
@@ -3738,7 +3780,7 @@ async fn dispatch_admitted(
         }
         Request::SetFocusSession { session_id, .. } => {
             if let Some(sid) = session_id.as_deref() {
-                runtime::touch_session(&s.runs, sid);
+                s.state_hub.touch(sid);
             }
             Response::Ok
         }
@@ -4606,7 +4648,7 @@ async fn dispatch_admitted(
             Response::SubagentTranscript { events, truncated }
         }
         Request::Poll { session_id, after } => {
-            runtime::touch_session(&s.runs, &session_id);
+            s.state_hub.touch(&session_id);
             s.read_pool
                 .read(move |d| {
                     let session = d.session(&session_id)?;
@@ -4633,10 +4675,10 @@ async fn dispatch_admitted(
             ack_prediction_id,
             wait_ms,
         } => {
-            runtime::touch_session(&s.runs, &session_id);
+            s.state_hub.touch(&session_id);
             let read_once = |sid: String| {
                 let pool = Arc::clone(&s.read_pool);
-                let runs = s.runs.clone();
+                let hub = s.state_hub.clone();
                 async move {
                     let mut resp = pool
                         .read(move |d| {
@@ -4656,42 +4698,20 @@ async fn dispatch_admitted(
                             })
                         })
                         .await?;
-                    runtime::project_session_state(&runs, &mut resp)?;
+                    runtime::project_session_state(&hub, &mut resp);
                     Ok::<Response, anyhow::Error>(resp)
                 }
             };
+            // Register before reading. A commit during the read remains visible to changed().
+            let mut changes = s.state_hub.subscribe_content(&session_id);
             let mut resp = read_once(session_id.clone()).await?;
-            let compute_revs = |r: &Response| -> (String, Option<String>, bool) {
-                use sha2::{Digest, Sha256};
-                let Response::Events {
+            let compute_revs = |r: &Response| match r {
+                Response::Events {
                     session,
                     composer_prediction,
                     ..
-                } = r
-                else {
-                    return (String::new(), None, false);
-                };
-                let s_rev = serde_json::to_vec(session)
-                    .map(|b| format!("{:x}", Sha256::digest(b)))
-                    .unwrap_or_default();
-                let (p_key, p_pending) = match composer_prediction {
-                    Some(p) => {
-                        let status_str = serde_json::to_value(&p.status)
-                            .ok()
-                            .and_then(|v| v.as_str().map(str::to_owned))
-                            .unwrap_or_default();
-                        (
-                            Some(format!(
-                                "{status_str}:{}:{}",
-                                p.source_request_id.as_deref().unwrap_or(""),
-                                p.generation_id.as_deref().unwrap_or("")
-                            )),
-                            p.status == continue_protocol::ComposerPredictionStatus::Pending,
-                        )
-                    }
-                    None => (None, false),
-                };
-                (s_rev, p_key, p_pending)
+                } => compute_events_revisions(session, composer_prediction),
+                _ => (String::new(), None, false),
             };
             let (mut s_rev, mut p_key, p_pending) = compute_revs(&resp);
             if let Response::Events {
@@ -4708,18 +4728,15 @@ async fn dispatch_admitted(
                 } else {
                     ms.min(10_000)
                 };
-                let notified = s.state_hub.notify.notified();
                 let drain_woken = s.lifecycle.drain_wake.notified();
-                tokio::pin!(notified);
                 tokio::pin!(drain_woken);
-                notified.as_mut().enable();
                 drain_woken.as_mut().enable();
                 if !*s.lifecycle.draining.read().await {
                     let woken = tokio::select! {
-                        res = tokio::time::timeout(Duration::from_millis(max_ms), notified) => res.is_ok(),
+                        res = tokio::time::timeout(Duration::from_millis(max_ms), changes.changed()) => res.is_ok(),
                         _ = drain_woken => false,
                     };
-                    runtime::touch_session(&s.runs, &session_id);
+                    s.state_hub.touch(&session_id);
                     if woken || p_pending {
                         resp = read_once(session_id).await?;
                         let next_revs = compute_revs(&resp);
@@ -5671,7 +5688,7 @@ async fn dispatch_admitted(
             })
             .await?;
     }
-    runtime::project_session_state(&s.runs, &mut response)?;
+    runtime::project_session_state(&s.state_hub, &mut response);
     Ok(response)
 }
 
@@ -5718,6 +5735,41 @@ mod send_admission_tests {
             peer_hub: peer_sessions::PeerHub::default(),
             scheduler: scheduler::SchedulerHandle::new(),
         }
+    }
+
+    #[tokio::test]
+    async fn providers_and_peer_reads_do_not_wait_for_writer_or_actor_registry() {
+        let root = tempfile::tempdir().unwrap();
+        let service = service(root.path());
+        let blocked = service.clone();
+        let (ready, started) = std::sync::mpsc::channel();
+        let (done, released) = std::sync::mpsc::channel();
+        let holder = std::thread::spawn(move || {
+            let _writer = blocked.database.lock().unwrap();
+            let _actors = blocked.runs.lock().unwrap();
+            ready.send(()).unwrap();
+            released.recv_timeout(Duration::from_secs(5))
+        });
+        started.recv().unwrap();
+        let mut claims = upgrade::ConnectionClaims::default();
+        assert!(matches!(
+            dispatch(&service, Request::Providers, &mut claims)
+                .await
+                .unwrap(),
+            Response::Providers { .. }
+        ));
+        let request = Request::LocalSessionCatalog {
+            query: None,
+            limit: None,
+            include_archived: false,
+            session_ids: None,
+        };
+        assert!(matches!(
+            dispatch(&service, request, &mut claims).await.unwrap(),
+            Response::SessionCatalog { .. }
+        ));
+        done.send(()).unwrap();
+        holder.join().unwrap().unwrap();
     }
 
     fn unsupported(request_id: &str, session_id: &str) -> Request {
@@ -7635,6 +7687,59 @@ mod skill_admission_tests {
         drop(writer_2);
         drop(lines_2);
         server_task_2.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn concurrent_refocus_ignores_old_write_ack_for_same_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let service = crate::send_admission_tests::service(dir.path());
+        let sid = runtime::db(&service.database, |s| {
+            let project = s.add_project(dir.path())?;
+            Ok(s.create_session(project.id, "claude".into())?.id)
+        })
+        .unwrap();
+        let handle: ConnectionSubHandle = Default::default();
+        let focus = || {
+            let sub = FocusSub::new(&service.state_hub, sid.clone(), 0.0);
+            PostSendSubAction::SetFocus(Some(sub)).apply(&handle, &service.state_hub);
+        };
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let task = spawn_connection_push_task(
+            service.clone(),
+            handle.0.clone(),
+            handle.1.clone(),
+            tx,
+            Arc::new(std::sync::atomic::AtomicBool::new(true)),
+        );
+        focus();
+        let (_, ack) = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        runtime::db(&service.database, |s| {
+            s.event(
+                &sid,
+                continue_protocol::EventKind::Text {
+                    text: "between subscriptions".into(),
+                },
+            )
+        })
+        .unwrap();
+        // The new receiver has already seen this commit. It needs its own initial read.
+        focus();
+        ack.unwrap().send(Ok(())).unwrap();
+        let (frame, ack) = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .expect("old acknowledgement suppressed initial read")
+            .unwrap();
+        assert!(
+            String::from_utf8(frame)
+                .unwrap()
+                .contains("between subscriptions")
+        );
+        ack.unwrap().send(Ok(())).unwrap();
+        PostSendSubAction::SetFocus(None).apply(&handle, &service.state_hub);
+        task.abort();
     }
 
     #[tokio::test]

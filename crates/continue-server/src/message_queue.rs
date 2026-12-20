@@ -49,6 +49,12 @@ pub fn initialize(db: &Connection) -> Result<()> {
     Ok(())
 }
 impl Store {
+    pub fn has_pending_queue(&self, id: &str) -> Result<bool> {
+        Ok(self.db.prepare_cached(
+            "SELECT EXISTS(SELECT 1 FROM message_queue WHERE session_id=?1 AND status='pending')",
+        )?.query_row([id], |row| row.get(0))?)
+    }
+
     pub fn queued(&self, id: &str) -> Result<Vec<(QueuedMessage, Option<String>)>> {
         self.session(id)?;
         self.db.prepare("SELECT data,fingerprint FROM message_queue WHERE session_id=?1 AND status='pending' ORDER BY sort_order,position LIMIT 16")?
@@ -81,6 +87,7 @@ impl Store {
     }
     pub fn pause_queue(&self, id: &str, reason: Option<&str>) -> Result<()> {
         self.db.execute("INSERT INTO message_queue_state(session_id,paused,reason) VALUES (?1,?2,?3) ON CONFLICT(session_id) DO UPDATE SET paused=excluded.paused,reason=excluded.reason",params![id,reason.is_some(),reason])?;
+        self.publish_execution(id);
         Ok(())
     }
     /// Reconcile the original admission even if an explicitly edited message later ran.
@@ -124,6 +131,7 @@ impl Store {
             Self::promote_unconfirmed_close_in_tx(&tx, id)?;
         }
         tx.commit()?;
+        self.publish_execution(id);
         Ok(())
     }
     #[cfg(test)]
@@ -201,6 +209,7 @@ impl Store {
         }
         pre_commit_check()?;
         tx.commit()?;
+        self.publish_execution(id);
         Ok(())
     }
     pub fn edit_queued(
@@ -238,6 +247,7 @@ impl Store {
             self.db.execute("UPDATE message_queue SET data=?3 WHERE session_id=?1 AND request_id=?2 AND status='pending'",params![id,request_id,data])?;
         } else {
             self.db.execute("UPDATE message_queue SET status='cancelled' WHERE session_id=?1 AND request_id=?2 AND status='pending'",params![id,request_id])?;
+            self.publish_execution(id);
         }
         Ok(())
     }
@@ -308,6 +318,7 @@ impl Store {
             params![id, serde_json::to_string(&unavailable)?],
         )?;
         tx.commit()?;
+        self.publish_execution(id);
         Ok(())
     }
     /// Only a definitive native rejection permits returning a handed-off input.
@@ -331,6 +342,7 @@ impl Store {
             params![id, now(), serde_json::to_string(&notice)?],
         )?;
         tx.commit()?;
+        self.publish_execution(id);
         Ok(())
     }
     /// Retire only native-confirmed inputs, without admitting or writing a new turn.
@@ -340,12 +352,14 @@ impl Store {
             tx.execute("UPDATE message_queue SET status='dispatched' WHERE session_id=?1 AND request_id=?2 AND status='forwarded'",params![id,request])?;
         }
         tx.commit()?;
+        self.publish_execution(id);
         Ok(())
     }
     pub fn uncertain_forwarded(&self, id: &str) -> Result<()> {
         let tx = self.db.unchecked_transaction()?;
         let count=tx.execute("UPDATE message_queue SET status='uncertain' WHERE session_id=?1 AND status='forwarded'",[id])?;
         tx.commit()?;
+        self.publish_execution(id);
         if count > 0 {
             self.event(id,continue_protocol::EventKind::Notice {text:format!("{count} 条已发送给 Agent 的消息处理状态待确认，请核对原生会话记录；不会自动重发。")})?;
         }
@@ -364,6 +378,7 @@ impl Store {
             )?;
         }
         tx.commit()?;
+        self.publish_execution(id);
         if count > 0 {
             self.event(
                 id,
@@ -393,6 +408,7 @@ impl Store {
             params![id, request_id],
         )?;
         tx.commit()?;
+        self.publish_execution(id);
         Ok(Response::QueuedMessageTaken { entry })
     }
     pub fn clear_queue(&self, id: &str) -> Result<()> {
@@ -404,6 +420,7 @@ impl Store {
         )?;
         tx.execute("DELETE FROM message_queue_state WHERE session_id=?1", [id])?;
         tx.commit()?;
+        self.publish_execution(id);
         Ok(())
     }
 }

@@ -2,7 +2,7 @@
 use crate::{
     providers::ProviderStore,
     redaction::Redactor,
-    runtime::{Database, Runs, db},
+    runtime::{Database, db},
     store::{Store, now},
 };
 use anyhow::{Context, Result, bail};
@@ -55,7 +55,6 @@ const GRANT_EVENT_ROW_CAP: i64 = 2 * 1024 * 1024;
 const UNSCOPED_SEARCH_SESSION_LIMIT: usize = 500;
 const AUTHORIZED_SEARCH_SESSION_LIMIT: usize = 500;
 const MAX_SCOPED_SESSION_IDS: usize = 4_096;
-const WATCHER_SCAN_BATCH: i64 = 32;
 const WATCHER_TTL_MS: f64 = 24.0 * 3_600.0 * 1_000.0;
 
 const REF_MARKERS: [&str; 3] = [
@@ -108,7 +107,7 @@ impl Default for ReconnectWatch {
 pub struct PeerHub {
     inner: Arc<Mutex<HubState>>,
     reconnect: Arc<ReconnectWatch>,
-    watchers_active: Arc<AtomicBool>,
+    pending_targets: Arc<Mutex<HashSet<String>>>,
     watcher_wake: Arc<Notify>,
 }
 
@@ -207,26 +206,22 @@ impl PeerHub {
             .is_some_and(|guard| !guard.links.is_empty())
     }
 
-    pub fn activate_watchers(&self) {
-        self.watchers_active.store(true, Ordering::SeqCst);
+    pub fn activate_watchers(&self, target: &str) {
+        self.pending_targets
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(target.into());
         self.watcher_wake.notify_one();
     }
 
-    pub fn set_watchers_active(&self, active: bool) {
-        self.watchers_active.store(active, Ordering::SeqCst);
-        if active {
-            self.watcher_wake.notify_one();
-        }
-    }
-
-    pub fn has_active_watchers(&self) -> bool {
-        self.watchers_active.load(Ordering::SeqCst)
-    }
-
-    pub async fn wait_watchers_activated(&self) {
-        while !self.has_active_watchers() {
-            self.watcher_wake.notified().await;
-        }
+    pub async fn new_targets(&self) -> HashSet<String> {
+        self.watcher_wake.notified().await;
+        std::mem::take(
+            &mut *self
+                .pending_targets
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()),
+        )
     }
 
     pub fn complete_reply(&self, reply: WireReply) {
@@ -1024,16 +1019,7 @@ fn verify_visible_session(store: &Store, session_id: &str) -> Result<(Session, P
         bail!("会话所属项目已隐藏或不可访问");
     }
     let project = store.project(&session.project_id)?;
-    let updated_at: f64 = store
-        .db
-        .query_row(
-            "SELECT COALESCE((SELECT e.at FROM events e WHERE e.session_id=?1
-                AND json_extract(e.data,'$.kind') IN ('user','queued_message_sent','text','tool','tool_result','approval','approval_resolved','subagent')
-                ORDER BY e.seq DESC LIMIT 1), ?2)",
-            params![session_id, session.created_at],
-            |row| row.get(0),
-        )
-        .unwrap_or(session.created_at);
+    let updated_at = store.session_updated_at(session_id, session.created_at)?;
     Ok((session, project, updated_at))
 }
 
@@ -1540,9 +1526,7 @@ pub fn local_catalog(
     let mut stmt = store.db.prepare(
         "WITH catalog AS (
             SELECT s.id, s.data, p.id AS pid, p.name AS pname, p.path AS ppath,
-                COALESCE((SELECT e.at FROM events e WHERE e.session_id = s.id
-                    AND json_extract(e.data,'$.kind') IN ('user','queued_message_sent','text','tool','tool_result','approval','approval_resolved','subagent')
-                    ORDER BY e.seq DESC LIMIT 1), json_extract(s.data,'$.created_at')) AS updated_at
+                COALESCE((SELECT updated_at FROM session_activity WHERE session_id = s.id), json_extract(s.data,'$.created_at')) AS updated_at
             FROM sessions s
             JOIN projects p ON p.id = s.project_id
             WHERE (?1 != 0 OR COALESCE(json_extract(s.data,'$.archived'), 0) = 0)
@@ -1796,9 +1780,7 @@ pub fn local_search(
             .prepare(
                 "WITH catalog AS (
                     SELECT s.id, s.data, p.id AS pid, p.name AS pname, p.path AS ppath,
-                        COALESCE((SELECT e.at FROM events e WHERE e.session_id = s.id
-                            AND json_extract(e.data,'$.kind') IN ('user','queued_message_sent','text','tool','tool_result','approval','approval_resolved','subagent')
-                            ORDER BY e.seq DESC LIMIT 1), json_extract(s.data,'$.created_at')) AS updated_at
+                        COALESCE((SELECT updated_at FROM session_activity WHERE session_id = s.id), json_extract(s.data,'$.created_at')) AS updated_at
                     FROM sessions s
                     JOIN projects p ON p.id = s.project_id
                     WHERE COALESCE(json_extract(s.data,'$.archived'), 0) = 0
@@ -3000,9 +2982,66 @@ fn read_turn_assistant_text(
     Ok(out)
 }
 
+pub(crate) fn pending_input(
+    store: &Store,
+    session_id: &str,
+    active_epoch_seq: i64,
+) -> Result<(bool, bool)> {
+    Ok(store.db.query_row(
+            "SELECT
+                EXISTS(
+                    SELECT 1 FROM events a
+                    WHERE a.session_id = ?1
+                      AND a.seq >= ?2
+                      AND json_extract(a.data,'$.kind') IN ('progress','approval','approval_resolved','question','question_resolved','state')
+                      AND json_extract(a.data,'$.kind') = 'approval'
+                      AND NOT EXISTS (
+                          SELECT 1 FROM events e
+                          WHERE e.session_id = a.session_id
+                            AND e.seq > a.seq
+                            AND json_extract(e.data,'$.kind') IN ('progress','approval','approval_resolved','question','question_resolved','state')
+                            AND json_extract(e.data,'$.kind') = 'state'
+                            AND json_extract(e.data,'$.status') NOT IN ('running', 'waiting')
+                      )
+                      AND NOT EXISTS (
+                          SELECT 1 FROM events r
+                          WHERE r.session_id = a.session_id
+                            AND r.seq > a.seq
+                            AND json_extract(r.data,'$.kind') IN ('progress','approval','approval_resolved','question','question_resolved','state')
+                            AND json_extract(r.data,'$.kind') = 'approval_resolved'
+                            AND json_extract(r.data,'$.request_id') = json_extract(a.data,'$.request_id')
+                      )
+                ),
+                EXISTS(
+                    SELECT 1 FROM events q
+                    WHERE q.session_id = ?1
+                      AND q.seq >= ?2
+                      AND json_extract(q.data,'$.kind') IN ('progress','approval','approval_resolved','question','question_resolved','state')
+                      AND json_extract(q.data,'$.kind') = 'question'
+                      AND NOT EXISTS (
+                          SELECT 1 FROM events e
+                          WHERE e.session_id = q.session_id
+                            AND e.seq > q.seq
+                            AND json_extract(e.data,'$.kind') IN ('progress','approval','approval_resolved','question','question_resolved','state')
+                            AND json_extract(e.data,'$.kind') = 'state'
+                            AND json_extract(e.data,'$.status') NOT IN ('running', 'waiting')
+                      )
+                      AND NOT EXISTS (
+                          SELECT 1 FROM events r
+                          WHERE r.session_id = q.session_id
+                            AND r.seq > q.seq
+                            AND json_extract(r.data,'$.kind') IN ('progress','approval','approval_resolved','question','question_resolved','state')
+                            AND json_extract(r.data,'$.kind') = 'question_resolved'
+                            AND json_extract(r.data,'$.request_id') = json_extract(q.data,'$.request_id')
+                      )
+                )",
+            params![session_id, active_epoch_seq],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?)
+}
+
 pub fn local_live_status(
     store: &Store,
-    runs: &Runs,
     redactor: &Redactor,
     host_id: &str,
     host_name: &str,
@@ -3010,14 +3049,9 @@ pub fn local_live_status(
 ) -> Result<SessionLiveStatus> {
     let (session, project, updated_at) = verify_visible_session(store, session_id)?;
     let meta = build_meta(host_id, host_name, &session, &project, updated_at, redactor);
-    let (agent_session_open, agent_session_busy) = {
-        let map = runs.lock().map_err(|_| anyhow::anyhow!("执行状态锁异常"))?;
-        let run = map.get(session_id).filter(|run| !run.control.is_closed());
-        let open = run.is_some_and(|run| run.session_open.load(Ordering::SeqCst));
-        let busy = run.is_some_and(|run| !run.safe_to_close.load(Ordering::SeqCst))
-            || session.status.active();
-        (open, busy)
-    };
+    let (agent_session_open, agent_session_busy) = store
+        .state_hub()
+        .runtime_status(session_id, &session.status);
     let queued_messages = store.queued(session_id)?.len() as u32;
     let (queue_paused, queue_pause_reason) = store.queue_state(session_id)?;
 
@@ -3160,60 +3194,8 @@ pub fn local_live_status(
         .optional()?
         .filter(|m| !m.trim().is_empty());
 
-    let (raw_pending_approval, raw_pending_question): (bool, bool) = if session.status.active()
-        || agent_session_busy
-    {
-        store.db.query_row(
-            "SELECT
-                EXISTS(
-                    SELECT 1 FROM events a
-                    WHERE a.session_id = ?1
-                      AND a.seq >= ?2
-                      AND json_extract(a.data,'$.kind') IN ('progress','approval','approval_resolved','question','question_resolved','state')
-                      AND json_extract(a.data,'$.kind') = 'approval'
-                      AND NOT EXISTS (
-                          SELECT 1 FROM events e
-                          WHERE e.session_id = a.session_id
-                            AND e.seq > a.seq
-                            AND json_extract(e.data,'$.kind') IN ('progress','approval','approval_resolved','question','question_resolved','state')
-                            AND json_extract(e.data,'$.kind') = 'state'
-                            AND json_extract(e.data,'$.status') NOT IN ('running', 'waiting')
-                      )
-                      AND NOT EXISTS (
-                          SELECT 1 FROM events r
-                          WHERE r.session_id = a.session_id
-                            AND r.seq > a.seq
-                            AND json_extract(r.data,'$.kind') IN ('progress','approval','approval_resolved','question','question_resolved','state')
-                            AND json_extract(r.data,'$.kind') = 'approval_resolved'
-                            AND json_extract(r.data,'$.request_id') = json_extract(a.data,'$.request_id')
-                      )
-                ),
-                EXISTS(
-                    SELECT 1 FROM events q
-                    WHERE q.session_id = ?1
-                      AND q.seq >= ?2
-                      AND json_extract(q.data,'$.kind') IN ('progress','approval','approval_resolved','question','question_resolved','state')
-                      AND json_extract(q.data,'$.kind') = 'question'
-                      AND NOT EXISTS (
-                          SELECT 1 FROM events e
-                          WHERE e.session_id = q.session_id
-                            AND e.seq > q.seq
-                            AND json_extract(e.data,'$.kind') IN ('progress','approval','approval_resolved','question','question_resolved','state')
-                            AND json_extract(e.data,'$.kind') = 'state'
-                            AND json_extract(e.data,'$.status') NOT IN ('running', 'waiting')
-                      )
-                      AND NOT EXISTS (
-                          SELECT 1 FROM events r
-                          WHERE r.session_id = q.session_id
-                            AND r.seq > q.seq
-                            AND json_extract(r.data,'$.kind') IN ('progress','approval','approval_resolved','question','question_resolved','state')
-                            AND json_extract(r.data,'$.kind') = 'question_resolved'
-                            AND json_extract(r.data,'$.request_id') = json_extract(q.data,'$.request_id')
-                      )
-                )",
-            params![session_id, active_epoch_seq],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )?
+    let (raw_pending_approval, raw_pending_question) = if agent_session_busy {
+        pending_input(store, session_id, active_epoch_seq)?
     } else {
         (false, false)
     };
@@ -3472,7 +3454,7 @@ fn max_session_event_seq(store: &Store, session_id: &str) -> Result<i64> {
     )?)
 }
 
-fn latest_user_event_seq(store: &Store, session_id: &str) -> Result<Option<i64>> {
+pub(crate) fn latest_user_event_seq(store: &Store, session_id: &str) -> Result<Option<i64>> {
     Ok(store
         .db
         .query_row(
@@ -3583,14 +3565,13 @@ fn read_bounded_turn_settlement(
 
 pub fn register_local_watcher(
     store: &Store,
-    runs: &Runs,
     redactor: &Redactor,
     (self_id, self_name): (&str, &str),
     session_id: &str,
     caller: &PeerSessionCaller,
     (requested_mode, note): (PeerWatchMode, Option<&str>),
 ) -> Result<SessionWatchOutcome> {
-    let status = local_live_status(store, runs, redactor, self_id, self_name, session_id)?;
+    let status = local_live_status(store, redactor, self_id, self_name, session_id)?;
     if status.meta.archived {
         bail!("目标对话已归档，无法订阅完成通知");
     }
@@ -3771,20 +3752,16 @@ struct WatcherScanRow {
     created_at: f64,
 }
 
-pub fn has_any_watchers(store: &mut Store) -> Result<bool> {
-    Ok(store.db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM peer_session_watchers)",
-        [],
-        |row| row.get(0),
-    )?)
+pub fn watcher_targets(store: &Store) -> Result<HashSet<String>> {
+    Ok(store
+        .db
+        .prepare("SELECT DISTINCT target_session_id FROM peer_session_watchers")?
+        .query_map([], |row| row.get(0))?
+        .collect::<rusqlite::Result<_>>()?)
 }
 
-fn query_watcher_page(
-    store: &Store,
-    cursor_at: f64,
-    cursor_id: &str,
-    limit: i64,
-) -> Result<Vec<WatcherScanRow>> {
+// Registration limits a target to 16 subscriptions. One indexed lookup covers them all.
+fn target_watchers(store: &Store, target: &str) -> Result<Vec<WatcherScanRow>> {
     let rows = store
         .db
         .prepare(
@@ -3792,11 +3769,9 @@ fn query_watcher_page(
                     mode, note, hop, baseline_turns, target_user_seq, after_event_seq,
                     retries, next_retry_at, settled_at, settled_summary, settled_title, created_at
              FROM peer_session_watchers
-             WHERE (created_at > ?1 OR (created_at = ?1 AND id > ?2))
-             ORDER BY created_at ASC, id ASC
-             LIMIT ?3",
+             WHERE target_session_id=?1 ORDER BY created_at, id",
         )?
-        .query_map(params![cursor_at, cursor_id, limit], |row| {
+        .query_map([target], |row| {
             Ok(WatcherScanRow {
                 id: row.get(0)?,
                 target_session_id: row.get(1)?,
@@ -3835,71 +3810,93 @@ fn watcher_settlement_cache() -> &'static Mutex<HashMap<String, FrozenWatcherSet
     PENDING_WATCHER_SETTLEMENTS.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
+pub struct WatchTarget {
+    changes: watch::Receiver<Option<crate::store::Execution>>,
+    user_seq: i64,
+    deadline: tokio::time::Instant,
+}
+
+impl WatchTarget {
+    pub async fn wait(&mut self, hub: &crate::store::StateHub, id: &str) -> String {
+        while let Ok(Ok(())) = tokio::time::timeout_at(self.deadline, self.changes.changed()).await
+        {
+            let state = self.changes.borrow_and_update().clone();
+            // A later user boundary also settles the previous turn, even if still busy.
+            if state
+                .is_none_or(|s| s.user_seq > self.user_seq || !hub.runtime_status(id, &s.status).1)
+            {
+                break;
+            }
+        }
+        id.to_owned()
+    }
+}
+
 pub fn collect_ready_watchers(
     store: &Store,
-    runs: &Runs,
+    target: &str,
     redactor: &Redactor,
     (self_id, self_name): (&str, &str),
-    cursor: &mut (f64, String),
-) -> Result<(Vec<ReadyWatcherNotification>, bool)> {
+) -> Result<(Vec<ReadyWatcherNotification>, Option<WatchTarget>)> {
     let now_ts = now();
-    let expiry_cutoff = now_ts - WATCHER_TTL_MS;
-    let has_expired: bool = store
-        .db
-        .query_row(
-            "SELECT EXISTS(SELECT 1 FROM peer_session_watchers WHERE COALESCE(settled_at, created_at) < ?1)",
-            [expiry_cutoff],
-            |row| row.get(0),
-        )
-        .unwrap_or(false);
-    if has_expired {
-        let _ = store.db.execute(
-            "DELETE FROM peer_session_watchers WHERE COALESCE(settled_at, created_at) < ?1",
-            [expiry_cutoff],
-        );
-    }
-
-    let mut rows = query_watcher_page(store, cursor.0, &cursor.1, WATCHER_SCAN_BATCH)?;
-    if rows.is_empty() && (cursor.0 > 0.0 || !cursor.1.is_empty()) {
-        *cursor = (0.0, String::new());
-        rows = query_watcher_page(store, 0.0, "", WATCHER_SCAN_BATCH)?;
-    }
-
+    let rows = target_watchers(store, target)?;
     if rows.is_empty() {
-        *cursor = (0.0, String::new());
-        return Ok((Vec::new(), false));
+        return Ok((Vec::new(), None));
     }
-
-    if rows.len() == WATCHER_SCAN_BATCH as usize
-        && let Some(last) = rows.last()
-    {
-        *cursor = (last.created_at, last.id.clone());
-    } else {
-        *cursor = (0.0, String::new());
-    }
-
+    let changes = store.subscribe_execution(target);
+    let state = changes.borrow().clone();
+    let mut wake_at = f64::INFINITY;
     let mut ready = Vec::new();
     for row in rows {
+        let expiry = row.settled_at.unwrap_or(row.created_at) + WATCHER_TTL_MS;
+        if expiry <= now_ts {
+            store
+                .db
+                .execute("DELETE FROM peer_session_watchers WHERE id=?1", [&row.id])?;
+            continue;
+        }
+        wake_at = wake_at.min(expiry);
+        if row.next_retry_at > now_ts {
+            wake_at = wake_at.min(row.next_retry_at);
+            continue;
+        }
+        let cached_frozen = watcher_settlement_cache()
+            .lock()
+            .ok()
+            .and_then(|cache| cache.get(&row.id).cloned())
+            .filter(|entry| (entry.created_at - row.created_at).abs() < f64::EPSILON);
+
+        if row.settled_at.is_none()
+            && cached_frozen.is_none()
+            && let Some(s) = &state
+            && s.user_seq
+                <= row
+                    .target_user_seq
+                    .or(row.after_event_seq)
+                    .unwrap_or_default()
+            && (store.state_hub().runtime_status(target, &s.status).1
+                || (row.target_user_seq.is_none() && !s.queue_idle))
+        {
+            continue;
+        }
+        let (target_sess, _, _) = match verify_visible_session(store, target) {
+            Ok(v) => v,
+            Err(err) => {
+                let msg = err.to_string();
+                if !msg.contains("会话不存在") && !msg.contains("所属项目已隐藏") {
+                    return Err(err);
+                }
+                store
+                    .db
+                    .execute("DELETE FROM peer_session_watchers WHERE id=?1", [&row.id])?;
+                continue;
+            }
+        };
         if row.settled_at.is_some()
             && let Some(frozen_summary) = row.settled_summary.as_ref()
         {
             if let Ok(mut cache) = watcher_settlement_cache().lock() {
                 cache.remove(&row.id);
-            }
-            let (target_sess, _, _) = match verify_visible_session(store, &row.target_session_id) {
-                Ok(v) => v,
-                Err(err) => {
-                    let msg = err.to_string();
-                    if msg.contains("会话不存在") || msg.contains("所属项目已隐藏") {
-                        let _ = store
-                            .db
-                            .execute("DELETE FROM peer_session_watchers WHERE id = ?1", [&row.id]);
-                    }
-                    continue;
-                }
-            };
-            if row.next_retry_at > now_ts {
-                continue;
             }
             let frozen_title = row
                 .settled_title
@@ -3928,50 +3925,14 @@ pub fn collect_ready_watchers(
             continue;
         }
 
-        let cached_frozen = watcher_settlement_cache()
-            .lock()
-            .ok()
-            .and_then(|cache| cache.get(&row.id).cloned())
-            .filter(|entry| (entry.created_at - row.created_at).abs() < f64::EPSILON);
-
         let (settled_at, summary_text, safe_title) = if let Some(frozen) = cached_frozen {
-            if let Err(err) = verify_visible_session(store, &row.target_session_id) {
-                let msg = err.to_string();
-                if msg.contains("会话不存在") || msg.contains("所属项目已隐藏") {
-                    if let Ok(mut cache) = watcher_settlement_cache().lock() {
-                        cache.remove(&row.id);
-                    }
-                    let _ = store
-                        .db
-                        .execute("DELETE FROM peer_session_watchers WHERE id = ?1", [&row.id]);
-                }
-                continue;
-            }
             (
                 frozen.settled_at,
                 redact_outbound_text(redactor, &frozen.summary_text),
                 clean_text(redactor, &frozen.safe_title, 128),
             )
         } else {
-            let live = match local_live_status(
-                store,
-                runs,
-                redactor,
-                self_id,
-                self_name,
-                &row.target_session_id,
-            ) {
-                Ok(v) => v,
-                Err(err) => {
-                    let msg = err.to_string();
-                    if msg.contains("会话不存在") || msg.contains("所属项目已隐藏") {
-                        let _ = store
-                            .db
-                            .execute("DELETE FROM peer_session_watchers WHERE id = ?1", [&row.id]);
-                    }
-                    continue;
-                }
-            };
+            let live = local_live_status(store, redactor, self_id, self_name, target)?;
             let resolved_turn_a_seq = match row.target_user_seq {
                 Some(seq) => Some(seq),
                 None => match row.after_event_seq {
@@ -4095,16 +4056,14 @@ pub fn collect_ready_watchers(
             (now_ts, summary_text, safe_title)
         };
 
-        let Ok(changed) = store.db.execute(
+        let changed = store.db.execute(
             "UPDATE peer_session_watchers
              SET settled_at = COALESCE(settled_at, ?2),
                  settled_summary = COALESCE(settled_summary, ?3),
                  settled_title = COALESCE(settled_title, ?4)
              WHERE id = ?1",
             params![row.id, settled_at, &summary_text, &safe_title],
-        ) else {
-            continue;
-        };
+        )?;
         if let Ok(mut cache) = watcher_settlement_cache().lock() {
             cache.remove(&row.id);
         }
@@ -4131,7 +4090,13 @@ pub fn collect_ready_watchers(
             retries: row.retries,
         });
     }
-    Ok((ready, true))
+    let next = wake_at.is_finite().then(|| WatchTarget {
+        changes,
+        user_seq: state.map_or(0, |s| s.user_seq),
+        deadline: tokio::time::Instant::now()
+            + Duration::from_millis((wake_at - now()).max(0.0) as u64),
+    });
+    Ok((ready, next))
 }
 
 pub fn record_watcher_delivery(
@@ -4139,69 +4104,71 @@ pub fn record_watcher_delivery(
     watcher_id: &str,
     previous_retries: u32,
     outcome: WatcherDelivery,
-) {
+) -> Result<()> {
     match outcome {
         WatcherDelivery::Delivered | WatcherDelivery::PermanentFailure => {
-            let _ = store.db.execute(
+            store.db.execute(
                 "DELETE FROM peer_session_watchers WHERE id = ?1",
                 [watcher_id],
-            );
+            )?;
         }
         WatcherDelivery::TransientFailure => {
             let shift = previous_retries.min(6);
             let backoff_ms = (1_000u64 << shift).min(60_000) as f64;
             let next_at = now() + backoff_ms;
-            let _ = store.db.execute(
+            store.db.execute(
                 "UPDATE peer_session_watchers
                  SET retries = retries + 1, next_retry_at = ?2
                  WHERE id = ?1",
                 params![watcher_id, next_at],
-            );
+            )?;
         }
     }
+    Ok(())
 }
 
-pub fn reset_watcher_backoffs(store: &Store) {
-    let has_backed_off: bool = store
-        .db
-        .query_row(
-            "SELECT EXISTS(SELECT 1 FROM peer_session_watchers WHERE next_retry_at > 0)",
-            [],
-            |row| row.get(0),
-        )
-        .unwrap_or(false);
+pub fn reset_watcher_backoffs(store: &Store) -> Result<()> {
+    let has_backed_off: bool = store.db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM peer_session_watchers WHERE next_retry_at > 0)",
+        [],
+        |row| row.get(0),
+    )?;
     if has_backed_off {
-        let _ = store.db.execute(
+        store.db.execute(
             "UPDATE peer_session_watchers SET next_retry_at = 0 WHERE next_retry_at > 0",
             [],
-        );
+        )?;
     }
+    Ok(())
 }
 
-fn is_self_selector(selector: &str, self_id: &str, self_name: &str) -> bool {
+pub(crate) fn is_self_selector(selector: &str, self_id: &str, self_name: &str) -> bool {
     selector.eq_ignore_ascii_case("self")
         || selector == self_id
         || (!self_name.is_empty() && selector.eq_ignore_ascii_case(self_name))
         || (self_id == "local" && (selector.eq_ignore_ascii_case("local") || selector == "本机"))
 }
 
-pub async fn federated_hosts(database: &Database, peer_hub: &PeerHub) -> Result<Vec<PeerHostInfo>> {
+pub async fn federated_hosts(s: &crate::Service) -> Result<Vec<PeerHostInfo>> {
+    let peer_hub = &s.peer_hub;
     if peer_hub.has_bridge()
         && let Ok(QueryResult::Hosts { hosts }) = peer_hub.query(Query::Hosts).await
     {
         return Ok(hosts);
     }
     let (self_id, self_name) = peer_hub.self_identity();
-    db(database, |store| {
-        let mut hosts = vec![PeerHostInfo {
-            host_id: self_id.clone(),
-            host_name: self_name.clone(),
-            connected: true,
-            is_self: true,
-        }];
-        hosts.extend(cached_peer_hosts(store, &self_id)?);
-        Ok(hosts)
-    })
+    s.read_pool
+        .read(move |store| {
+            let mut hosts = vec![PeerHostInfo {
+                host_id: self_id.clone(),
+                host_name: self_name.clone(),
+                connected: true,
+                is_self: true,
+            }];
+            hosts.extend(cached_peer_hosts(store, &self_id)?);
+            Ok(hosts)
+        })
+        .await
 }
 
 fn filter_sessions_by_grants(
@@ -4358,17 +4325,21 @@ pub(crate) async fn federated_list(
     if let Some(ref sel) = host_selector
         && is_self_selector(sel, &self_id, &self_name)
     {
-        let (items, mut warnings) = db(database, |store| {
-            local_catalog(
-                store,
-                &redactor,
-                (&self_id, &self_name),
-                query.as_deref(),
-                Some(fetch_cap),
-                include_archived,
-                scoped_ids.as_deref(),
-            )
-        })?;
+        let (host_id, host_name) = (self_id.clone(), self_name.clone());
+        let (items, mut warnings) = s
+            .read_pool
+            .read(move |store| {
+                local_catalog(
+                    store,
+                    &redactor,
+                    (&host_id, &host_name),
+                    query.as_deref(),
+                    Some(fetch_cap),
+                    include_archived,
+                    scoped_ids.as_deref(),
+                )
+            })
+            .await?;
         warnings.splice(0..0, pre_warnings);
         let mut filtered = filter_sessions_by_grants(
             database,
@@ -4422,16 +4393,20 @@ pub(crate) async fn federated_list(
                 return Ok((filtered, warnings));
             }
             Ok(QueryResult::Error { code, message }) if code == "host_offline" => {
-                let cached = db(database, |store| {
-                    list_cached_snapshots(
-                        store,
-                        Some(&self_id),
-                        host_selector.as_deref(),
-                        query.as_deref(),
-                        scoped_ids.as_deref(),
-                        fetch_cap as usize,
-                    )
-                })?;
+                let self_id_for_read = self_id.clone();
+                let cached = s
+                    .read_pool
+                    .read(move |store| {
+                        list_cached_snapshots(
+                            store,
+                            Some(&self_id_for_read),
+                            host_selector.as_deref(),
+                            query.as_deref(),
+                            scoped_ids.as_deref(),
+                            fetch_cap as usize,
+                        )
+                    })
+                    .await?;
                 if !cached.is_empty() {
                     let mut warnings = pre_warnings;
                     warnings.push(format!("{message}；以下结果来自本机缓存快照"));
@@ -4459,45 +4434,50 @@ pub(crate) async fn federated_list(
         }
     }
 
-    let (items, local_warnings, cached_count) = db(database, |store| {
-        let (mut merged, local_warnings) = if host_selector.is_none()
-            || host_selector
-                .as_deref()
-                .is_some_and(|s| s.eq_ignore_ascii_case("all") || s == "*")
-        {
-            local_catalog(
+    let (host_id, host_name) = (self_id.clone(), self_name.clone());
+    let explicit_empty = host_selector.is_some() && scoped_ids.is_none();
+    let (items, local_warnings, cached_count) = s
+        .read_pool
+        .read(move |store| {
+            let (mut merged, local_warnings) = if host_selector.is_none()
+                || host_selector
+                    .as_deref()
+                    .is_some_and(|s| s.eq_ignore_ascii_case("all") || s == "*")
+            {
+                local_catalog(
+                    store,
+                    &redactor,
+                    (&host_id, &host_name),
+                    query.as_deref(),
+                    Some(fetch_cap),
+                    include_archived,
+                    scoped_ids.as_deref(),
+                )?
+            } else {
+                (Vec::new(), Vec::new())
+            };
+            let cached = list_cached_snapshots(
                 store,
-                &redactor,
-                (&self_id, &self_name),
+                Some(&host_id),
+                host_selector.as_deref(),
                 query.as_deref(),
-                Some(fetch_cap),
-                include_archived,
                 scoped_ids.as_deref(),
-            )?
-        } else {
-            (Vec::new(), Vec::new())
-        };
-        let cached = list_cached_snapshots(
-            store,
-            Some(&self_id),
-            host_selector.as_deref(),
-            query.as_deref(),
-            scoped_ids.as_deref(),
-            fetch_cap as usize,
-        )?;
-        let count = cached.len();
-        merged.extend(cached);
-        merged.sort_by(|a, b| {
-            b.updated_at
-                .total_cmp(&a.updated_at)
-                .then_with(|| b.session_id.cmp(&a.session_id))
-        });
-        merged.truncate(fetch_cap as usize);
-        Ok((merged, local_warnings, count))
-    })?;
+                fetch_cap as usize,
+            )?;
+            let count = cached.len();
+            merged.extend(cached);
+            merged.sort_by(|a, b| {
+                b.updated_at
+                    .total_cmp(&a.updated_at)
+                    .then_with(|| b.session_id.cmp(&a.session_id))
+            });
+            merged.truncate(fetch_cap as usize);
+            Ok((merged, local_warnings, count))
+        })
+        .await?;
     let mut warnings = pre_warnings;
     warnings.extend(local_warnings);
-    if host_selector.is_some() && items.is_empty() && scoped_ids.is_none() {
+    if explicit_empty && items.is_empty() {
         bail!("当前未建立桌面端 SSH 桥接，且未找到目标主机的本地缓存对话");
     }
     if cached_count > 0 {
@@ -4571,17 +4551,21 @@ pub(crate) async fn federated_search(
     if let Some(ref sel) = host_selector
         && is_self_selector(sel, &self_id, &self_name)
     {
-        let (hits, mut warnings) = db(database, |store| {
-            local_search(
-                store,
-                &redactor,
-                (&self_id, &self_name),
-                &query,
-                session_id.as_deref(),
-                scoped_ids.as_deref(),
-                Some(fetch_cap),
-            )
-        })?;
+        let (host_id, host_name) = (self_id.clone(), self_name.clone());
+        let (hits, mut warnings) = s
+            .read_pool
+            .read(move |store| {
+                local_search(
+                    store,
+                    &redactor,
+                    (&host_id, &host_name),
+                    &query,
+                    session_id.as_deref(),
+                    scoped_ids.as_deref(),
+                    Some(fetch_cap),
+                )
+            })
+            .await?;
         warnings.splice(0..0, pre_warnings);
         let mut filtered = filter_hits_by_grants(
             database,
@@ -4630,17 +4614,21 @@ pub(crate) async fn federated_search(
                 return Ok((filtered, warnings));
             }
             Ok(QueryResult::Error { code, message }) if code == "host_offline" => {
-                let cached = db(database, |store| {
-                    search_cached_snapshots(
-                        store,
-                        Some(&self_id),
-                        host_selector.as_deref(),
-                        session_id.as_deref(),
-                        scoped_ids.as_deref(),
-                        &query,
-                        fetch_cap as usize,
-                    )
-                })?;
+                let self_id_for_read = self_id.clone();
+                let cached = s
+                    .read_pool
+                    .read(move |store| {
+                        search_cached_snapshots(
+                            store,
+                            Some(&self_id_for_read),
+                            host_selector.as_deref(),
+                            session_id.as_deref(),
+                            scoped_ids.as_deref(),
+                            &query,
+                            fetch_cap as usize,
+                        )
+                    })
+                    .await?;
                 if !cached.is_empty() {
                     let mut warnings = pre_warnings;
                     warnings.push(format!("{message}；以下结果来自缓存快照"));
@@ -4663,38 +4651,42 @@ pub(crate) async fn federated_search(
         }
     }
 
-    let (hits, local_warnings, had_cached) = db(database, |store| {
-        let (mut merged, warnings) = if host_selector.is_none()
-            || host_selector
-                .as_deref()
-                .is_some_and(|s| s.eq_ignore_ascii_case("all") || s == "*")
-        {
-            local_search(
+    let (host_id, host_name) = (self_id.clone(), self_name.clone());
+    let (hits, local_warnings, had_cached) = s
+        .read_pool
+        .read(move |store| {
+            let (mut merged, warnings) = if host_selector.is_none()
+                || host_selector
+                    .as_deref()
+                    .is_some_and(|s| s.eq_ignore_ascii_case("all") || s == "*")
+            {
+                local_search(
+                    store,
+                    &redactor,
+                    (&host_id, &host_name),
+                    &query,
+                    session_id.as_deref(),
+                    scoped_ids.as_deref(),
+                    Some(fetch_cap),
+                )?
+            } else {
+                (Vec::new(), Vec::new())
+            };
+            let cached = search_cached_snapshots(
                 store,
-                &redactor,
-                (&self_id, &self_name),
-                &query,
+                Some(&host_id),
+                host_selector.as_deref(),
                 session_id.as_deref(),
                 scoped_ids.as_deref(),
-                Some(fetch_cap),
-            )?
-        } else {
-            (Vec::new(), Vec::new())
-        };
-        let cached = search_cached_snapshots(
-            store,
-            Some(&self_id),
-            host_selector.as_deref(),
-            session_id.as_deref(),
-            scoped_ids.as_deref(),
-            &query,
-            fetch_cap as usize,
-        )?;
-        let had = !cached.is_empty();
-        merged.extend(cached);
-        merged.truncate(fetch_cap as usize);
-        Ok((merged, warnings, had))
-    })?;
+                &query,
+                fetch_cap as usize,
+            )?;
+            let had = !cached.is_empty();
+            merged.extend(cached);
+            merged.truncate(fetch_cap as usize);
+            Ok((merged, warnings, had))
+        })
+        .await?;
     let mut warnings = pre_warnings;
     warnings.extend(local_warnings);
     if had_cached {
@@ -4717,48 +4709,53 @@ pub(crate) async fn federated_search(
     Ok((filtered, warnings))
 }
 
+// Authorize both local and remote paths before reading. Only an absent session
+// with an implicit host can fall through from local storage to a cached snapshot.
+async fn read_local_peer<T: Send + 'static>(
+    service: &crate::Service,
+    caller: Option<&str>,
+    host: Option<&str>,
+    id: &str,
+    read: impl FnOnce(&Store, &Redactor, &str, &str, &str) -> Result<T> + Send + 'static,
+) -> Result<Option<T>> {
+    require_session_grant(&service.database, &service.peer_hub, caller, host, id)?;
+    let (self_id, name) = service.peer_hub.self_identity();
+    if host.is_some_and(|h| !is_self_selector(h, &self_id, &name)) {
+        return Ok(None);
+    }
+    let implicit = host.is_none();
+    let redactor = host_redactor(&service.providers);
+    let id = id.to_owned();
+    service
+        .read_pool
+        .read(
+            move |store| match read(store, &redactor, &self_id, &name, &id) {
+                Err(_) if implicit && store.session(&id).is_err() => Ok(None),
+                result => result.map(Some),
+            },
+        )
+        .await
+}
+
 pub async fn federated_overview(
-    database: &Database,
-    providers: &Arc<Mutex<ProviderStore>>,
-    peer_hub: &PeerHub,
+    s: &crate::Service,
     caller_session_id: Option<&str>,
     reference: &str,
     turn_offset: Option<u32>,
     turn_limit: Option<u32>,
 ) -> Result<SessionOverview> {
+    let peer_hub = &s.peer_hub;
     let (host_sel, session_id) = parse_session_ref(reference)?;
-    require_session_grant(
-        database,
-        peer_hub,
+    if let Some(value) = read_local_peer(
+        s,
         caller_session_id,
         host_sel.as_deref(),
         &session_id,
-    )?;
-    let (self_id, self_name) = peer_hub.self_identity();
-    let redactor = host_redactor(providers);
-
-    if host_sel
-        .as_deref()
-        .is_none_or(|sel| is_self_selector(sel, &self_id, &self_name))
+        move |d, r, h, n, id| local_overview(d, r, h, n, id, turn_offset, turn_limit),
+    )
+    .await?
     {
-        let (local_exists, local_try) = db(database, |store| {
-            let exists = store.session(&session_id).is_ok();
-            Ok((
-                exists,
-                local_overview(
-                    store,
-                    &redactor,
-                    &self_id,
-                    &self_name,
-                    &session_id,
-                    turn_offset,
-                    turn_limit,
-                ),
-            ))
-        })?;
-        if local_try.is_ok() || host_sel.is_some() || local_exists {
-            return local_try;
-        }
+        return Ok(value);
     }
 
     if let Some(ref target_host) = host_sel
@@ -4782,9 +4779,11 @@ pub async fn federated_overview(
                     })
                     .await
                 {
-                    let _ = db(database, |store| {
+                    let redactor = host_redactor(&s.providers);
+                    let _ = crate::runtime::db_async(&s.database, move |store| {
                         stage_snapshots(store, &redactor, &[*snapshot])
-                    });
+                    })
+                    .await;
                 }
                 return Ok(*overview);
             }
@@ -4795,9 +4794,12 @@ pub async fn federated_overview(
         }
     }
 
-    if let Some(snapshot) = db(database, |store| {
-        load_cached_snapshot(store, host_sel.as_deref(), &session_id)
-    })? {
+    let (host, sid) = (host_sel.clone(), session_id.clone());
+    if let Some(snapshot) = s
+        .read_pool
+        .read(move |store| load_cached_snapshot(store, host.as_deref(), &sid))
+        .await?
+    {
         return cached_overview_from_snapshot(snapshot, turn_offset, turn_limit);
     }
 
@@ -4812,45 +4814,23 @@ pub async fn federated_overview(
 }
 
 pub async fn federated_turn(
-    database: &Database,
-    providers: &Arc<Mutex<ProviderStore>>,
-    peer_hub: &PeerHub,
+    s: &crate::Service,
     caller_session_id: Option<&str>,
     reference: &str,
     turn_index: u32,
 ) -> Result<SessionTurnDetail> {
+    let peer_hub = &s.peer_hub;
     let (host_sel, session_id) = parse_session_ref(reference)?;
-    require_session_grant(
-        database,
-        peer_hub,
+    if let Some(value) = read_local_peer(
+        s,
         caller_session_id,
         host_sel.as_deref(),
         &session_id,
-    )?;
-    let (self_id, self_name) = peer_hub.self_identity();
-    let redactor = host_redactor(providers);
-
-    if host_sel
-        .as_deref()
-        .is_none_or(|sel| is_self_selector(sel, &self_id, &self_name))
+        move |d, r, h, n, id| local_turn_detail(d, r, h, n, id, turn_index),
+    )
+    .await?
     {
-        let (local_exists, local_try) = db(database, |store| {
-            let exists = store.session(&session_id).is_ok();
-            Ok((
-                exists,
-                local_turn_detail(
-                    store,
-                    &redactor,
-                    &self_id,
-                    &self_name,
-                    &session_id,
-                    turn_index,
-                ),
-            ))
-        })?;
-        if local_try.is_ok() || host_sel.is_some() || local_exists {
-            return local_try;
-        }
+        return Ok(value);
     }
 
     if let Some(ref target_host) = host_sel
@@ -4872,9 +4852,12 @@ pub async fn federated_turn(
         }
     }
 
-    if let Some(snapshot) = db(database, |store| {
-        load_cached_snapshot(store, host_sel.as_deref(), &session_id)
-    })? {
+    let (host, sid) = (host_sel.clone(), session_id.clone());
+    if let Some(snapshot) = s
+        .read_pool
+        .read(move |store| load_cached_snapshot(store, host.as_deref(), &sid))
+        .await?
+    {
         return cached_turn_from_snapshot(snapshot, turn_index);
     }
 
@@ -4889,38 +4872,22 @@ pub async fn federated_turn(
 }
 
 pub async fn federated_status(
-    database: &Database,
-    runs: &Runs,
-    providers: &Arc<Mutex<ProviderStore>>,
-    peer_hub: &PeerHub,
+    s: &crate::Service,
     caller_session_id: Option<&str>,
     reference: &str,
 ) -> Result<SessionLiveStatus> {
+    let peer_hub = &s.peer_hub;
     let (host_sel, session_id) = parse_session_ref(reference)?;
-    require_session_grant(
-        database,
-        peer_hub,
+    if let Some(value) = read_local_peer(
+        s,
         caller_session_id,
         host_sel.as_deref(),
         &session_id,
-    )?;
-    let (self_id, self_name) = peer_hub.self_identity();
-    let redactor = host_redactor(providers);
-
-    if host_sel
-        .as_deref()
-        .is_none_or(|sel| is_self_selector(sel, &self_id, &self_name))
+        local_live_status,
+    )
+    .await?
     {
-        let (local_exists, local_try) = db(database, |store| {
-            let exists = store.session(&session_id).is_ok();
-            Ok((
-                exists,
-                local_live_status(store, runs, &redactor, &self_id, &self_name, &session_id),
-            ))
-        })?;
-        if local_try.is_ok() || host_sel.is_some() || local_exists {
-            return local_try;
-        }
+        return Ok(value);
     }
 
     if let Some(ref target_host) = host_sel
@@ -5052,7 +5019,6 @@ pub(crate) async fn federated_watch(
     let effective_deadline = start_deadline
         .unwrap_or_else(|| tokio::time::Instant::now() + PeerHub::MUTATION_START_BUDGET);
     let database = &s.database;
-    let runs = &s.runs;
     let providers = &s.providers;
     let peer_hub = &s.peer_hub;
     let (host_sel, session_id) = parse_session_ref(reference)?;
@@ -5099,7 +5065,6 @@ pub(crate) async fn federated_watch(
                     |store| {
                         register_local_watcher(
                             store,
-                            runs,
                             &redactor,
                             (&self_id, &self_name),
                             &session_id,
@@ -5114,7 +5079,7 @@ pub(crate) async fn federated_watch(
             if let Ok(ref outcome) = local_try
                 && !outcome.already_settled
             {
-                peer_hub.activate_watchers();
+                peer_hub.activate_watchers(&session_id);
             }
             return local_try;
         }
@@ -5310,38 +5275,38 @@ mod tests {
         // Stage snapshot onto a second host's store and verify offline fallback
         let snap = local_snapshot(&store, &redactor, "devbox", "Devbox", &session.id).unwrap();
         let remote_dir = tempfile::tempdir().unwrap();
-        let remote_db: Database = Arc::new(Mutex::new(
-            Store::open(&remote_dir.path().join("state.sqlite")).unwrap(),
-        ));
-        let providers = Arc::new(Mutex::new(ProviderStore::open(remote_dir.path()).unwrap()));
-        db(&remote_db, |s| stage_snapshots(s, &redactor, &[snap])).unwrap();
-
-        let offline_hub = PeerHub::default();
-        let fallback_overview = federated_overview(
-            &remote_db,
-            &providers,
-            &offline_hub,
-            None,
-            &format!("devbox/{}", session.id),
-            None,
-            None,
+        let remote = crate::send_admission_tests::service(remote_dir.path());
+        let response = crate::dispatch(
+            &remote,
+            continue_protocol::Request::StagePeerSessionSnapshots {
+                snapshots: vec![snap],
+            },
+            &mut crate::upgrade::ConnectionClaims::default(),
         )
         .await
         .unwrap();
+        assert!(matches!(response, continue_protocol::Response::Ok));
+        let implicit = federated_overview(&remote, None, &session.id, None, None)
+            .await
+            .unwrap();
+        assert!(implicit.cached_fallback);
+        assert!(
+            federated_turn(&remote, None, &session.id, 1)
+                .await
+                .unwrap()
+                .cached_fallback
+        );
+        let fallback_overview =
+            federated_overview(&remote, None, &format!("devbox/{}", session.id), None, None)
+                .await
+                .unwrap();
         assert!(fallback_overview.cached_fallback);
         assert_eq!(fallback_overview.meta.host_id, "devbox");
         assert_eq!(fallback_overview.turns.len(), 1);
 
-        let fallback_turn = federated_turn(
-            &remote_db,
-            &providers,
-            &offline_hub,
-            None,
-            &format!("Devbox/{}", session.id),
-            1,
-        )
-        .await
-        .unwrap();
+        let fallback_turn = federated_turn(&remote, None, &format!("Devbox/{}", session.id), 1)
+            .await
+            .unwrap();
         assert!(fallback_turn.cached_fallback);
         assert_eq!(fallback_turn.changed_files[0].path, "src/lib.rs");
     }
@@ -5606,8 +5571,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn watcher_cursor_rotates_past_running_sessions_and_retains_transient_failures_with_backoff() {
+    #[tokio::test]
+    async fn watchers_restore_by_target_and_retain_transient_failures_with_backoff() {
         let dir = tempfile::tempdir().unwrap();
         let proj_dir = dir.path().join("repo");
         std::fs::create_dir_all(&proj_dir).unwrap();
@@ -5615,7 +5580,6 @@ mod tests {
         let project = store
             .add_named_project(&proj_dir, Some("Watchers"))
             .unwrap();
-        let runs: Runs = Arc::default();
         let redactor = Redactor::new(std::iter::empty::<String>());
 
         let subscriber = store
@@ -5629,7 +5593,7 @@ mod tests {
             hop: 0,
         };
 
-        // Register 35 running targets (exceeding the 32-row scan batch) so oldest rows stay unsettled.
+        // Leave 35 older subscriptions active while the newest target finishes.
         for idx in 0..35 {
             let mut running = store
                 .create_session(project.id.clone(), "claude".into())
@@ -5638,7 +5602,6 @@ mod tests {
             store.save(&running).unwrap();
             let outcome = register_local_watcher(
                 &store,
-                &runs,
                 &redactor,
                 ("local", "本机"),
                 &running.id,
@@ -5657,7 +5620,6 @@ mod tests {
         store.save(&target_done).unwrap();
         let watched = register_local_watcher(
             &store,
-            &runs,
             &redactor,
             ("local", "本机"),
             &target_done.id,
@@ -5666,6 +5628,10 @@ mod tests {
         )
         .unwrap();
         assert!(!watched.already_settled);
+        let (ready, pending) =
+            collect_ready_watchers(&store, &target_done.id, &redactor, ("local", "本机")).unwrap();
+        assert!(ready.is_empty());
+        let mut pending = pending.unwrap();
 
         store
             .event(
@@ -5687,24 +5653,21 @@ mod tests {
         target_done.status = Status::Completed;
         store.save(&target_done).unwrap();
 
-        let mut cursor = (0.0f64, String::new());
-        let (sweep_1, has_more_1) =
-            collect_ready_watchers(&store, &runs, &redactor, ("local", "本机"), &mut cursor)
-                .unwrap();
-        assert!(has_more_1);
-        assert!(sweep_1.is_empty(), "first 32 rows are still running");
-        assert!(cursor.0 > 0.0, "cursor must advance past unfinished rows");
-
-        let (sweep_2, _) =
-            collect_ready_watchers(&store, &runs, &redactor, ("local", "本机"), &mut cursor)
-                .unwrap();
-        assert_eq!(
-            sweep_2.len(),
-            1,
-            "second sweep must reach settled watcher #36"
-        );
-        assert_eq!(sweep_2[0].id, watched.watcher_id);
-        assert_eq!(cursor, (0.0, String::new()), "cursor wraps at table end");
+        // A completion published before the dispatcher starts waiting must be retained.
+        let fired = tokio::time::timeout(
+            Duration::from_secs(1),
+            pending.wait(&store.state_hub(), &target_done.id),
+        )
+        .await
+        .unwrap();
+        assert_eq!(fired, target_done.id);
+        let targets = watcher_targets(&store).unwrap();
+        assert_eq!(targets.len(), 36);
+        assert!(targets.contains(&target_done.id));
+        let (tail, _) =
+            collect_ready_watchers(&store, &target_done.id, &redactor, ("local", "本机")).unwrap();
+        assert_eq!(tail.len(), 1);
+        assert_eq!(tail[0].id, watched.watcher_id);
 
         // Simulate 20 transient bridge disconnects (> old 12-retry deletion threshold).
         for retry in 0..20 {
@@ -5713,7 +5676,8 @@ mod tests {
                 &watched.watcher_id,
                 retry,
                 WatcherDelivery::TransientFailure,
-            );
+            )
+            .unwrap();
         }
         let (retries, next_retry_at): (u32, f64) = store
             .db
@@ -5748,21 +5712,14 @@ mod tests {
         target_done.status = Status::Running;
         store.save(&target_done).unwrap();
 
-        // While in backoff, sweeps skip the watcher without deleting it; reconnect resets backoff immediately.
-        let _ = collect_ready_watchers(&store, &runs, &redactor, ("local", "本机"), &mut cursor)
-            .unwrap();
-        let (backed_off, _) =
-            collect_ready_watchers(&store, &runs, &redactor, ("local", "本机"), &mut cursor)
-                .unwrap();
+        let (backed_off, next) =
+            collect_ready_watchers(&store, &target_done.id, &redactor, ("local", "本机")).unwrap();
         assert!(backed_off.is_empty());
+        assert!(next.is_some());
 
-        reset_watcher_backoffs(&store);
-        cursor = (0.0, String::new());
-        let _ = collect_ready_watchers(&store, &runs, &redactor, ("local", "本机"), &mut cursor)
-            .unwrap();
+        reset_watcher_backoffs(&store).unwrap();
         let (after_reconnect, _) =
-            collect_ready_watchers(&store, &runs, &redactor, ("local", "本机"), &mut cursor)
-                .unwrap();
+            collect_ready_watchers(&store, &target_done.id, &redactor, ("local", "本机")).unwrap();
         assert_eq!(after_reconnect.len(), 1);
         assert_eq!(after_reconnect[0].id, watched.watcher_id);
         assert!(
@@ -5781,7 +5738,8 @@ mod tests {
             &watched.watcher_id,
             after_reconnect[0].retries,
             WatcherDelivery::Delivered,
-        );
+        )
+        .unwrap();
         let remaining: u32 = store
             .db
             .query_row(
@@ -5850,7 +5808,6 @@ mod tests {
 
         let immediate = register_local_watcher(
             &store,
-            &runs,
             &redactor,
             ("local", "本机"),
             &failed_paused.id,
@@ -5883,17 +5840,23 @@ mod tests {
         let writer_conn = rusqlite::Connection::open(dir.path().join("state.sqlite")).unwrap();
         writer_conn.execute_batch("BEGIN IMMEDIATE;").unwrap();
         let (idle_ready, idle_has_more) =
-            collect_ready_watchers(&store, &runs, &redactor, ("local", "本机"), &mut cursor)
-                .unwrap();
+            collect_ready_watchers(&store, &target_done.id, &redactor, ("local", "本机")).unwrap();
         assert!(idle_ready.is_empty());
-        assert!(!idle_has_more);
-        reset_watcher_backoffs(&store);
+        assert!(idle_has_more.is_none());
+        reset_watcher_backoffs(&store).unwrap();
         writer_conn.execute_batch("ROLLBACK;").unwrap();
     }
 
     #[tokio::test]
     async fn peer_hub_reconnect_watch_retains_signal_emitted_outside_await() {
         let hub = PeerHub::default();
+        hub.activate_watchers("one");
+        hub.activate_watchers("one");
+        hub.activate_watchers("two");
+        assert_eq!(
+            hub.new_targets().await,
+            HashSet::from(["one".into(), "two".into()])
+        );
         let mut rx = hub.subscribe_reconnect();
         assert_eq!(*rx.borrow_and_update(), 0);
         assert!(!rx.has_changed().unwrap());
@@ -6019,7 +5982,6 @@ mod tests {
         let project = store
             .add_named_project(&proj_dir, Some("DeepEvents"))
             .unwrap();
-        let runs: Runs = Arc::default();
         let redactor = Redactor::new(std::iter::empty::<String>());
 
         let mut deep = store
@@ -6135,7 +6097,7 @@ mod tests {
         assert_eq!(turn_2.total_turns, 2);
         assert!(turn_2.assistant_text.contains("post_16384_late_turn_fact"));
 
-        let live = local_live_status(&store, &runs, &redactor, "local", "本机", &deep.id).unwrap();
+        let live = local_live_status(&store, &redactor, "local", "本机", &deep.id).unwrap();
         assert_eq!(live.total_turns, 2);
         assert!(
             live.last_assistant_text
@@ -6187,7 +6149,6 @@ mod tests {
         let project = store
             .add_named_project(&proj_dir, Some("BoundaryChecks"))
             .unwrap();
-        let runs: Runs = Arc::default();
         let redactor = Redactor::new(std::iter::empty::<String>());
 
         // 1. LiveStatus: >33,000 text chunks in a single active turn must NOT hide a subsequent Approval,
@@ -6262,7 +6223,7 @@ mod tests {
             tx.commit().unwrap();
         }
 
-        let live = local_live_status(&store, &runs, &redactor, "local", "本机", &busy.id).unwrap();
+        let live = local_live_status(&store, &redactor, "local", "本机", &busy.id).unwrap();
         assert!(
             live.pending_approval,
             "Approval after >33,000 text chunks must still be reported"
@@ -6316,7 +6277,7 @@ mod tests {
             tx.commit().unwrap();
         }
         let after_8k_progress =
-            local_live_status(&store, &runs, &redactor, "local", "本机", &busy.id).unwrap();
+            local_live_status(&store, &redactor, "local", "本机", &busy.id).unwrap();
         assert_eq!(after_8k_progress.phase, Some(ExecutionPhase::Replying));
         assert!(
             after_8k_progress.pending_approval,
@@ -6339,7 +6300,7 @@ mod tests {
             )
             .unwrap();
         let after_first_handoff =
-            local_live_status(&store, &runs, &redactor, "local", "本机", &busy.id).unwrap();
+            local_live_status(&store, &redactor, "local", "本机", &busy.id).unwrap();
         assert_eq!(after_first_handoff.total_turns, 2);
         assert!(
             after_first_handoff.pending_approval,
@@ -6376,7 +6337,7 @@ mod tests {
             )
             .unwrap();
         let after_second_handoff =
-            local_live_status(&store, &runs, &redactor, "local", "本机", &busy.id).unwrap();
+            local_live_status(&store, &redactor, "local", "本机", &busy.id).unwrap();
         assert_eq!(after_second_handoff.total_turns, 3);
         assert!(after_second_handoff.pending_approval);
         assert!(after_second_handoff.pending_question);
@@ -6399,7 +6360,7 @@ mod tests {
             )
             .unwrap();
         let after_approval_resolved =
-            local_live_status(&store, &runs, &redactor, "local", "本机", &busy.id).unwrap();
+            local_live_status(&store, &redactor, "local", "本机", &busy.id).unwrap();
         assert!(!after_approval_resolved.pending_approval);
         assert!(after_approval_resolved.pending_question);
 
@@ -6407,7 +6368,7 @@ mod tests {
             .state(&busy.id, Status::Stopped, Some("用户已停止".into()))
             .unwrap();
         let after_stopped =
-            local_live_status(&store, &runs, &redactor, "local", "本机", &busy.id).unwrap();
+            local_live_status(&store, &redactor, "local", "本机", &busy.id).unwrap();
         assert!(!after_stopped.pending_approval);
         assert!(!after_stopped.pending_question);
         assert_eq!(after_stopped.status_message.as_deref(), Some("用户已停止"));
@@ -6416,7 +6377,7 @@ mod tests {
         // must not leak pre-terminal phase/interactions, while still tracking new interactions.
         store.state(&busy.id, Status::Running, None).unwrap();
         let followup_started =
-            local_live_status(&store, &runs, &redactor, "local", "本机", &busy.id).unwrap();
+            local_live_status(&store, &redactor, "local", "本机", &busy.id).unwrap();
         assert!(!followup_started.pending_approval);
         assert!(!followup_started.pending_question);
         assert_eq!(followup_started.phase, None);
@@ -6437,7 +6398,7 @@ mod tests {
             )
             .unwrap();
         let followup_approval =
-            local_live_status(&store, &runs, &redactor, "local", "本机", &busy.id).unwrap();
+            local_live_status(&store, &redactor, "local", "本机", &busy.id).unwrap();
         assert!(
             followup_approval.pending_approval,
             "approval inside a native follow-up turn after QueuedMessageSent + terminal State must be detected"
@@ -6555,7 +6516,6 @@ mod tests {
         let db_path = dir.path().join("watcher_persist.sqlite");
         let mut store = Store::open(&db_path).unwrap();
         store.db.busy_timeout(Duration::from_millis(0)).unwrap();
-        let runs: Runs = Arc::default();
         let project = store.add_project(dir.path()).unwrap();
         let target = store
             .create_session(project.id.clone(), "claude".into())
@@ -6580,7 +6540,6 @@ mod tests {
         };
         let watched = register_local_watcher(
             &store,
-            &runs,
             &redactor_right_after_close,
             ("local", "本机"),
             &target.id,
@@ -6602,18 +6561,14 @@ mod tests {
 
         let locker = rusqlite::Connection::open(&db_path).unwrap();
         locker.execute_batch("BEGIN IMMEDIATE;").unwrap();
-        let mut cursor = (0.0, String::new());
-        let (ready_while_locked, still_has_watchers) = collect_ready_watchers(
-            &store,
-            &runs,
-            &redactor_right_after_close,
-            ("local", "本机"),
-            &mut cursor,
-        )
-        .unwrap();
-        assert!(still_has_watchers);
         assert!(
-            ready_while_locked.is_empty(),
+            collect_ready_watchers(
+                &store,
+                &target.id,
+                &redactor_right_after_close,
+                ("local", "本机")
+            )
+            .is_err(),
             "watcher must not emit notification before settled_summary is durably persisted"
         );
         locker.execute_batch("ROLLBACK;").unwrap();
@@ -6641,10 +6596,9 @@ mod tests {
 
         let (ready_after_unlock, _) = collect_ready_watchers(
             &store,
-            &runs,
+            &target.id,
             &redactor_right_after_close,
             ("local", "本机"),
-            &mut cursor,
         )
         .unwrap();
         assert_eq!(ready_after_unlock.len(), 1);
@@ -6664,7 +6618,6 @@ mod tests {
     fn watch_settles_subscribed_turn_a_even_when_turn_b_starts_or_completes_before_poll() {
         let dir = tempfile::tempdir().unwrap();
         let mut store = Store::open(&dir.path().join("state.sqlite")).unwrap();
-        let runs: Runs = Arc::default();
         let redactor = Redactor::new(std::iter::empty::<String>());
         let project = store.add_project(dir.path()).unwrap();
         let subscriber = store
@@ -6697,7 +6650,6 @@ mod tests {
             .unwrap();
         let w1 = register_local_watcher(
             &store,
-            &runs,
             &redactor,
             ("local", "本机"),
             &target_ab_running.id,
@@ -6739,9 +6691,8 @@ mod tests {
             )
             .unwrap();
 
-        let mut cursor = (0.0, String::new());
         let (ready_1, _) =
-            collect_ready_watchers(&store, &runs, &redactor, ("local", "本机"), &mut cursor)
+            collect_ready_watchers(&store, &target_ab_running.id, &redactor, ("local", "本机"))
                 .unwrap();
         assert_eq!(ready_1.len(), 1);
         assert!(
@@ -6754,7 +6705,7 @@ mod tests {
             "watcher subscribed to Turn A must settle immediately with Turn A reply even while Turn B is running: {}",
             ready_1[0].summary_text
         );
-        record_watcher_delivery(&store, &ready_1[0].id, 0, WatcherDelivery::Delivered);
+        record_watcher_delivery(&store, &ready_1[0].id, 0, WatcherDelivery::Delivered).unwrap();
 
         // Case 2: Subscribed while Turn A is Running; BOTH Turn A and Turn B complete before first sweep!
         let target_ab_done = store
@@ -6774,7 +6725,6 @@ mod tests {
             .unwrap();
         let w2 = register_local_watcher(
             &store,
-            &runs,
             &redactor,
             ("local", "本机"),
             &target_ab_done.id,
@@ -6818,9 +6768,8 @@ mod tests {
             .state(&target_ab_done.id, Status::Completed, None)
             .unwrap();
 
-        cursor = (0.0, String::new());
         let (ready_2, _) =
-            collect_ready_watchers(&store, &runs, &redactor, ("local", "本机"), &mut cursor)
+            collect_ready_watchers(&store, &target_ab_done.id, &redactor, ("local", "本机"))
                 .unwrap();
         assert_eq!(ready_2.len(), 1);
         assert!(
@@ -6829,14 +6778,13 @@ mod tests {
             "watcher subscribed to Turn A must never deliver Turn B reply: {}",
             ready_2[0].summary_text
         );
-        record_watcher_delivery(&store, &ready_2[0].id, 0, WatcherDelivery::Delivered);
+        record_watcher_delivery(&store, &ready_2[0].id, 0, WatcherDelivery::Delivered).unwrap();
 
         // Case 3: Subscribed on a draft session before Turn A starts; both Turn A and Turn B complete
         // before the first watcher sweep!
         let target_draft = store.create_session(project.id, "claude".into()).unwrap();
         let w3 = register_local_watcher(
             &store,
-            &runs,
             &redactor,
             ("local", "本机"),
             &target_draft.id,
@@ -6892,10 +6840,8 @@ mod tests {
             .state(&target_draft.id, Status::Completed, None)
             .unwrap();
 
-        cursor = (0.0, String::new());
         let (ready_3, _) =
-            collect_ready_watchers(&store, &runs, &redactor, ("local", "本机"), &mut cursor)
-                .unwrap();
+            collect_ready_watchers(&store, &target_draft.id, &redactor, ("local", "本机")).unwrap();
         assert_eq!(ready_3.len(), 1);
         assert!(
             ready_3[0].summary_text.contains("First Turn A Result")
@@ -6962,7 +6908,6 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let db_path = dir.path().join("state.sqlite");
         let mut store = Store::open(&db_path).unwrap();
-        let runs: Runs = Arc::default();
         let redactor = Redactor::new(std::iter::empty::<String>());
         let project = store.add_project(dir.path()).unwrap();
         let subscriber = store
@@ -6993,7 +6938,6 @@ mod tests {
             .unwrap();
         let w = register_local_watcher(
             &store,
-            &runs,
             &redactor,
             ("local", "本机"),
             &target.id,
@@ -7014,7 +6958,7 @@ mod tests {
             local_turn_detail(&store, &redactor, "local", "本机", &target.id, 1).unwrap();
         assert_eq!(detail_after_fail.status, Some(Status::Failed));
         let live_after_fail =
-            local_live_status(&store, &runs, &redactor, "local", "本机", &target.id).unwrap();
+            local_live_status(&store, &redactor, "local", "本机", &target.id).unwrap();
         assert!(
             live_after_fail
                 .status_message
@@ -7035,10 +6979,8 @@ mod tests {
             )
             .unwrap();
 
-        let mut cursor = (0.0, String::new());
         let (ready, _) =
-            collect_ready_watchers(&store, &runs, &redactor, ("local", "本机"), &mut cursor)
-                .unwrap();
+            collect_ready_watchers(&store, &target.id, &redactor, ("local", "本机")).unwrap();
         assert_eq!(ready.len(), 1);
         assert!(
             ready[0].summary_text.contains("当前轮次执行失败")
