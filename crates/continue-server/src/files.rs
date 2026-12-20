@@ -8,6 +8,126 @@ use std::{
 };
 use tokio::{io::AsyncReadExt, process::Command};
 const LIMIT: usize = 512 * 1024;
+
+fn is_explicit_managed_workspace_root(workspaces_root: &Path, canonical_root: &Path) -> bool {
+    for subdir in ["sessions", "schedules", "assistants"] {
+        let base = workspaces_root.join(subdir);
+        if let Ok(rel) = canonical_root.strip_prefix(&base)
+            && rel.components().next().is_some()
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Unified server-side private-directory & secret-file denylist enforced across `files.rs`,
+/// `sources.rs`, `task_changes.rs`, and Assistant Brain tools (`project_inspect`).
+pub fn is_protected_internal_path(
+    canonical_target: &Path,
+    canonical_project_root: Option<&Path>,
+    state_dir: Option<&Path>,
+) -> bool {
+    if canonical_target
+        .file_name()
+        .is_some_and(|name| name == "lease.json")
+        || canonical_target
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("sock"))
+    {
+        return true;
+    }
+
+    // Always guard `<any>/.latte/continue/{data,config,cache,workspaces}` even when `state_dir` is omitted.
+    let components: Vec<_> = canonical_target
+        .components()
+        .filter_map(|c| match c {
+            Component::Normal(os) => os.to_str(),
+            _ => None,
+        })
+        .collect();
+    for idx in 0..components.len().saturating_sub(2) {
+        if components[idx] == ".latte" && components[idx + 1] == "continue" {
+            match components[idx + 2] {
+                "data" | "config" | "cache" => return true,
+                "workspaces" => {
+                    // Find the concrete `<ancestor>/.latte/continue/workspaces` prefix on disk.
+                    let mut prefix = std::path::PathBuf::new();
+                    let mut normal_seen = 0usize;
+                    for comp in canonical_target.components() {
+                        prefix.push(comp.as_os_str());
+                        if matches!(comp, Component::Normal(_)) {
+                            if normal_seen == idx + 2 {
+                                break;
+                            }
+                            normal_seen += 1;
+                        }
+                    }
+                    if !canonical_project_root.is_some_and(|root| {
+                        is_explicit_managed_workspace_root(&prefix, root)
+                            && canonical_target.starts_with(root)
+                    }) {
+                        return true;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    if let Some(sd) = state_dir {
+        let canonical_sd = sd.canonicalize().unwrap_or_else(|_| sd.to_path_buf());
+        let workspaces_root = if canonical_sd.file_name().is_some_and(|n| n == "data")
+            && let Some(parent) = canonical_sd.parent()
+        {
+            for sibling in ["config", "cache"] {
+                if canonical_target.starts_with(parent.join(sibling)) {
+                    return true;
+                }
+            }
+            parent.join("workspaces")
+        } else {
+            canonical_sd.join("workspaces")
+        };
+
+        let allowed_managed = canonical_project_root.is_some_and(|root| {
+            is_explicit_managed_workspace_root(&workspaces_root, root)
+                && canonical_target.starts_with(root)
+        });
+
+        if canonical_target.starts_with(&workspaces_root) && !allowed_managed {
+            return true;
+        }
+        if canonical_target.starts_with(&canonical_sd) && !allowed_managed {
+            if canonical_project_root == Some(canonical_sd.as_path()) {
+                // Synthetic in-process unit tests sometimes share one TempDir for `Service`
+                // and `store.add_project(dir)`; still guard every internal state artifact inside it.
+                if let Ok(rel) = canonical_target.strip_prefix(&canonical_sd)
+                    && let Some(Component::Normal(first)) = rel.components().next()
+                {
+                    let name = first.to_string_lossy();
+                    if matches!(
+                        name.as_ref(),
+                        "assistants"
+                            | "attachments"
+                            | "skills"
+                            | "snapshots"
+                            | "workspaces"
+                            | "server.json"
+                    ) || name.starts_with("state.sqlite")
+                    {
+                        return true;
+                    }
+                }
+            } else {
+                return true;
+            }
+        }
+    }
+
+    false
+}
+
 #[derive(Debug)]
 pub(crate) struct NotGitRepository;
 impl std::fmt::Display for NotGitRepository {
@@ -39,11 +159,21 @@ async fn missing_repository(root: &Path, diagnostic: &[u8]) -> bool {
 }
 /// Resolve an explicitly chosen host path for a prompt reference only. This does
 /// not grant access, read contents, or relax project browsing/read containment.
+#[cfg(test)]
 pub async fn reference(root: &Path, path: &str) -> Result<FileEntry> {
+    reference_in_state(root, path, None).await
+}
+
+pub async fn reference_in_state(
+    root: &Path,
+    path: &str,
+    state_dir: Option<&Path>,
+) -> Result<FileEntry> {
     if path.len() > 4096 || path.contains('\0') || !Path::new(path).is_absolute() {
         bail!("请输入不超过 4096 字节的绝对路径");
     }
-    tokio::time::timeout(crate::timeouts::current().server_fast, async {
+    let state_dir_owned = state_dir.map(Path::to_path_buf);
+    tokio::time::timeout(crate::timeouts::current().server_fast, async move {
         let target = tokio::fs::canonicalize(path)
             .await
             .context("路径不存在或无法访问")?;
@@ -52,6 +182,9 @@ pub async fn reference(root: &Path, path: &str) -> Result<FileEntry> {
             bail!("只能引用普通文件或目录");
         }
         let root = tokio::fs::canonicalize(root).await?;
+        if is_protected_internal_path(&target, Some(&root), state_dir_owned.as_deref()) {
+            bail!("拒绝访问内部状态或凭据路径");
+        }
         let reference = target.strip_prefix(&root).unwrap_or(&target);
         let path = reference.to_str().context("路径不是 UTF-8")?;
         Ok(FileEntry {
@@ -125,6 +258,13 @@ pub fn browse_directories(path: Option<&str>) -> Result<continue_protocol::Respo
     })
 }
 pub fn resolve(root: &Path, relative: &str) -> Result<std::path::PathBuf> {
+    resolve_in_state(root, relative, None)
+}
+pub fn resolve_in_state(
+    root: &Path,
+    relative: &str,
+    state_dir: Option<&Path>,
+) -> Result<std::path::PathBuf> {
     let path = Path::new(relative);
     if path.is_absolute()
         || path
@@ -138,11 +278,18 @@ pub fn resolve(root: &Path, relative: &str) -> Result<std::path::PathBuf> {
     if !target.starts_with(&root) {
         bail!("拒绝访问指向项目外部的路径");
     }
+    if is_protected_internal_path(&target, Some(&root), state_dir) {
+        bail!("拒绝访问内部状态或凭据路径");
+    }
     Ok(target)
 }
+#[cfg(test)]
 pub fn list(root: &Path, path: &str) -> Result<Vec<FileEntry>> {
+    list_in_state(root, path, None)
+}
+pub fn list_in_state(root: &Path, path: &str, state_dir: Option<&Path>) -> Result<Vec<FileEntry>> {
     let canonical_root = root.canonicalize()?;
-    let folder = resolve(root, path)?;
+    let folder = resolve_in_state(root, path, state_dir)?;
     let mut entries = Vec::new();
     for entry in folder.read_dir()?.take(1001) {
         let entry = entry?;
@@ -156,17 +303,28 @@ pub fn list(root: &Path, path: &str) -> Result<Vec<FileEntry>> {
         let Ok(ft) = entry.file_type() else {
             continue;
         };
-        let is_directory = if ft.is_symlink() {
+        let (canonical_entry, is_directory) = if ft.is_symlink() {
             let Ok(target) = entry.path().canonicalize() else {
                 continue;
             };
             if !target.starts_with(&canonical_root) {
                 continue;
             }
-            target.is_dir()
+            let is_dir = target.is_dir();
+            (target, is_dir)
         } else {
-            ft.is_dir()
+            if !ft.is_dir() && !ft.is_file() {
+                continue;
+            }
+            let target = entry
+                .path()
+                .canonicalize()
+                .unwrap_or_else(|_| folder.join(&name));
+            (target, ft.is_dir())
         };
+        if is_protected_internal_path(&canonical_entry, Some(&canonical_root), state_dir) {
+            continue;
+        }
         let relative = if path.is_empty() {
             name.clone()
         } else {
@@ -186,7 +344,14 @@ pub fn list(root: &Path, path: &str) -> Result<Vec<FileEntry>> {
     Ok(entries)
 }
 pub async fn read(root: &Path, path: &str) -> Result<(String, bool)> {
-    let target = resolve(root, path)?;
+    read_in_state(root, path, None).await
+}
+pub async fn read_in_state(
+    root: &Path,
+    path: &str,
+    state_dir: Option<&Path>,
+) -> Result<(String, bool)> {
+    let target = resolve_in_state(root, path, state_dir)?;
     if !target.is_file() {
         bail!("不是普通文件");
     }
@@ -229,6 +394,13 @@ pub async fn diff(root: &Path) -> Result<(String, bool)> {
 /// Porcelain -z always reports repository-relative paths, including in subprojects.
 /// Read one bounded snapshot, and keep project paths literal throughout Git calls.
 pub async fn changes(root: &Path) -> Result<(Vec<GitChange>, bool)> {
+    changes_in_state(root, None).await
+}
+pub async fn changes_in_state(
+    root: &Path,
+    state_dir: Option<&Path>,
+) -> Result<(Vec<GitChange>, bool)> {
+    let canonical_root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
     let (prefix, _) = git(root, &["rev-parse", "--show-prefix"]).await?;
     let prefix = prefix.strip_suffix('\n').unwrap_or(&prefix);
     let (status, mut truncated) = git(
@@ -261,6 +433,11 @@ pub async fn changes(root: &Path) -> Result<(Vec<GitChange>, bool)> {
             continue;
         };
         if path.is_empty() {
+            continue;
+        }
+        let joined = canonical_root.join(path);
+        let candidate = joined.canonicalize().unwrap_or(joined);
+        if is_protected_internal_path(&candidate, Some(&canonical_root), state_dir) {
             continue;
         }
         let previous_path = previous
@@ -299,10 +476,19 @@ pub async fn changes(root: &Path) -> Result<(Vec<GitChange>, bool)> {
     }
     Ok((entries, truncated))
 }
+#[cfg(test)]
 pub async fn change_diff(
     root: &Path,
     path: &str,
     section: ChangeSection,
+) -> Result<(String, bool)> {
+    change_diff_in_state(root, path, section, None).await
+}
+pub async fn change_diff_in_state(
+    root: &Path,
+    path: &str,
+    section: ChangeSection,
+    state_dir: Option<&Path>,
 ) -> Result<(String, bool)> {
     if path.is_empty()
         || path.len() > 4096
@@ -314,8 +500,14 @@ pub async fn change_diff(
     {
         bail!("路径必须位于项目目录内");
     }
+    let canonical_root = root.canonicalize()?;
+    let joined = canonical_root.join(path);
+    let candidate = joined.canonicalize().unwrap_or(joined);
+    if is_protected_internal_path(&candidate, Some(&canonical_root), state_dir) {
+        bail!("拒绝访问内部状态或凭据路径");
+    }
     if section == ChangeSection::Untracked {
-        let (text, truncated) = read(root, path).await?;
+        let (text, truncated) = read_in_state(root, path, state_dir).await?;
         // Plain contents, not a synthetic patch: binary and symlink checks stay in read().
         return Ok((text, truncated));
     }

@@ -3,6 +3,8 @@ mod admission;
 mod agent_environment;
 mod agent_workdir;
 mod agents;
+mod assistant;
+mod assistant_store;
 mod attachments;
 mod cli_tools;
 mod context_connectors;
@@ -221,6 +223,7 @@ pub(crate) struct Service {
     pub(crate) peer_hub: peer_sessions::PeerHub,
     pub(crate) scheduler: scheduler::SchedulerHandle,
     pub(crate) context_store: Arc<context_store::ContextStore>,
+    pub(crate) assistants: assistant::AssistantHub,
 }
 impl Service {
     async fn agents_list(&self) -> Vec<(String, AgentInfo)> {
@@ -665,6 +668,7 @@ async fn serve(dir: &Path) -> Result<()> {
         peer_hub: peer_sessions::PeerHub::default(),
         scheduler: scheduler::SchedulerHandle::new(),
         context_store: context_service::open_service_context_store(dir)?,
+        assistants: assistant::AssistantHub::new()?,
     };
     context_service::register_runtime_context_bridge(
         dir,
@@ -677,6 +681,7 @@ async fn serve(dir: &Path) -> Result<()> {
     let canonical_dir = dir.canonicalize()?;
     let watcher_task = tokio::spawn(cli_tools::run_watcher_loop(service.clone()));
     let scheduler_task = tokio::spawn(scheduler::run_scheduler_loop(service.clone()));
+    let assistant_task = tokio::spawn(assistant::run_supervisor_loop(service.clone()));
     snapshot_storage::begin_startup_gc_window();
     let listener = UnixListener::bind(&socket)?;
     std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o600))?;
@@ -793,6 +798,8 @@ async fn serve(dir: &Path) -> Result<()> {
     }
     watcher_task.abort();
     scheduler_task.abort();
+    assistant_task.abort();
+    service.assistants.cancel_all_turns();
     drain_service(&service, &active_connections, &active_connections_done).await?;
     if upgrade_shutdown {
         // Give already-connected local bridges (`connect-local`) a bounded window
@@ -984,9 +991,11 @@ impl FocusSub {
 struct ConnectionSubscriptions {
     host_subscribed: bool,
     schedules_subscribed: bool,
+    assistants_subscribed: bool,
     sent_state_seq: u64,
     sent_runtime_seq: u64,
     sent_schedules_seq: u64,
+    sent_assistants_seq: u64,
     focus: Option<FocusSub>,
 }
 
@@ -1029,6 +1038,8 @@ enum PostSendSubAction {
         runtime_seq: u64,
         subscribe_schedules: bool,
         schedules_seq: u64,
+        subscribe_assistants: bool,
+        assistants_seq: u64,
     },
     SetFocus(Option<FocusSub>),
 }
@@ -1043,12 +1054,16 @@ impl PostSendSubAction {
                     runtime_seq,
                     subscribe_schedules,
                     schedules_seq,
+                    subscribe_assistants,
+                    assistants_seq,
                 } => {
                     guard.host_subscribed = true;
                     guard.schedules_subscribed = subscribe_schedules;
+                    guard.assistants_subscribed = subscribe_assistants;
                     guard.sent_state_seq = guard.sent_state_seq.max(state_seq);
                     guard.sent_runtime_seq = guard.sent_runtime_seq.max(runtime_seq);
                     guard.sent_schedules_seq = guard.sent_schedules_seq.max(schedules_seq);
+                    guard.sent_assistants_seq = guard.sent_assistants_seq.max(assistants_seq);
                 }
                 Self::SetFocus(focus) => {
                     if let Some(prev) = guard.focus.as_ref() {
@@ -1204,7 +1219,9 @@ fn spawn_connection_push_task(
                     && (service.state_hub.current_watermarks()
                         != (guard.sent_state_seq, guard.sent_runtime_seq)
                         || (guard.schedules_subscribed
-                            && service.state_hub.schedules_seq() != guard.sent_schedules_seq));
+                            && service.state_hub.schedules_seq() != guard.sent_schedules_seq)
+                        || (guard.assistants_subscribed
+                            && service.state_hub.assistants_seq() != guard.sent_assistants_seq));
                 let pred = guard
                     .focus
                     .as_ref()
@@ -1267,6 +1284,33 @@ fn spawn_connection_push_task(
                 }
                 if let Ok(mut guard) = subs.lock() {
                     guard.sent_schedules_seq = guard.sent_schedules_seq.max(next_sched_seq);
+                }
+            }
+
+            let assistants_pending = {
+                let guard = match subs.lock() {
+                    Ok(g) => g,
+                    Err(poisoned) => poisoned.into_inner(),
+                };
+                if guard.host_subscribed && guard.assistants_subscribed {
+                    let current = service.state_hub.assistants_seq();
+                    (current != guard.sent_assistants_seq).then_some(current)
+                } else {
+                    None
+                }
+            };
+            if let Some(next_asst_seq) = assistants_pending {
+                let ev = continue_protocol::ServerEvent::AssistantsUpdated {
+                    server_id: service.server_id.clone(),
+                };
+                if send_pushed_event(&out_tx, &service.lifecycle, &ev)
+                    .await
+                    .is_err()
+                {
+                    return;
+                }
+                if let Ok(mut guard) = subs.lock() {
+                    guard.sent_assistants_seq = guard.sent_assistants_seq.max(next_asst_seq);
                 }
             }
 
@@ -1539,6 +1583,16 @@ fn resolve_request_provider_cache(
         | Request::SkillInfo { provider, .. }
         | Request::RenameSession { provider, .. }
         | Request::SubagentHistory { provider, .. } => resolve_connection_provider(cache, provider),
+        Request::GetAssistant {
+            worker_provider, ..
+        }
+        | Request::DecideAssistantPlan {
+            worker_provider, ..
+        } => resolve_connection_provider(cache, worker_provider),
+        Request::GrantAssistantLease { lease, .. }
+        | Request::RefreshAssistantLease { lease, .. } => {
+            resolve_connection_provider(cache, &mut lease.worker_launch)
+        }
         _ => Ok(()),
     }
 }
@@ -1592,6 +1646,7 @@ fn bridge_writer_adapter(
 #[allow(clippy::too_many_arguments)]
 async fn execute_decoded_request(
     service: &Service,
+    connection_id: u64,
     ready: &std::sync::atomic::AtomicBool,
     schedule_events_supported: &std::sync::atomic::AtomicBool,
     hello_anchor_slot: &HelloAnchorSlot,
@@ -1615,7 +1670,9 @@ async fn execute_decoded_request(
     // to acquire draining.write().
     let holds_admission_fence = !matches!(
         &decoded,
-        Ok(Request::SyncSessionStates { .. } | Request::PollSync { .. })
+        Ok(Request::SyncSessionStates { .. }
+            | Request::PollSync { .. }
+            | Request::PollAssistantSync { .. })
     );
     let (is_draining, draining_guard) = if holds_admission_fence {
         let guard = service.lifecycle.draining.read().await;
@@ -1692,6 +1749,7 @@ async fn execute_decoded_request(
                         managed_workspaces: true,
                         scheduled_tasks: true,
                         duplex_context: true,
+                        assistant_agents: true,
                     }
                 } else {
                     tracing::error!(
@@ -1712,6 +1770,7 @@ async fn execute_decoded_request(
                 after_state_seq,
                 after_runtime_seq,
                 subscribe_schedules,
+                subscribe_assistants,
             }) if ready.load(std::sync::atomic::Ordering::SeqCst) => {
                 let after_rt = after_runtime_seq.unwrap_or(0);
                 let effective_after = if server_id == service.server_id {
@@ -1724,6 +1783,7 @@ async fn execute_decoded_request(
                     schedule_events_supported.store(true, std::sync::atomic::Ordering::Release);
                 }
                 let schedules_seq = service.state_hub.schedules_seq();
+                let assistants_seq = service.state_hub.assistants_seq();
                 let result = async {
                     let mut resp = service
                         .read_pool
@@ -1746,6 +1806,8 @@ async fn execute_decoded_request(
                                 runtime_seq: *runtime_seq,
                                 subscribe_schedules: subscribe_schedules.unwrap_or(false),
                                 schedules_seq,
+                                subscribe_assistants: subscribe_assistants.unwrap_or(false),
+                                assistants_seq,
                             });
                         }
                         resp
@@ -1790,6 +1852,8 @@ async fn execute_decoded_request(
                                     hello_anchor,
                                     send_start_deadline: None,
                                     caller_liveness,
+                                    origin: &assistant_store::SubmissionOrigin::HumanInteractive,
+                                    connection_id,
                                 },
                             ),
                         )
@@ -1897,6 +1961,8 @@ async fn connection_tracked(
     service: Service,
     in_flight_frames: Arc<std::sync::atomic::AtomicUsize>,
 ) -> Result<()> {
+    let _assistant_conn_guard = service.assistants.register_connection();
+    let connection_id = _assistant_conn_guard.connection_id;
     let std_stream = stream.into_std()?;
     let caller_liveness =
         peer_sessions::CallerLiveness::from_std_clone(std_stream.try_clone().ok());
@@ -2018,6 +2084,7 @@ async fn connection_tracked(
             };
             let (mut bytes, _) = execute_decoded_request(
                 &seq_service,
+                connection_id,
                 &seq_ready,
                 &seq_schedule_events,
                 &seq_anchor,
@@ -2244,6 +2311,7 @@ async fn connection_tracked(
                         let _frame = frame_guard;
                         if let Ok((payload_bytes, post_action)) = execute_decoded_request(
                             &svc,
+                            connection_id,
                             &ready_ref,
                             &sched_events_ref,
                             &anchor_ref,
@@ -2620,6 +2688,81 @@ fn request_telemetry(request: &Request) -> (&'static str, Option<String>, Option
         Request::ResumeMessageQueue { session_id, .. } => {
             ("resume_message_queue", Some(session_id.clone()), None)
         }
+        Request::ListAssistants => ("list_assistants", None, None),
+        Request::GetAssistant { assistant_id, .. } => {
+            ("get_assistant", Some(assistant_id.clone()), None)
+        }
+        Request::ListAssistantTasks { assistant_id, .. } => {
+            ("list_assistant_tasks", Some(assistant_id.clone()), None)
+        }
+        Request::CreateAssistant { .. } => ("create_assistant", None, None),
+        Request::UpdateAssistant { assistant_id, .. } => {
+            ("update_assistant", Some(assistant_id.clone()), None)
+        }
+        Request::GrantAssistantLease { assistant_id, .. } => {
+            ("grant_assistant_lease", Some(assistant_id.clone()), None)
+        }
+        Request::RefreshAssistantLease { assistant_id, .. } => {
+            ("refresh_assistant_lease", Some(assistant_id.clone()), None)
+        }
+        Request::RevokeAssistantLease { assistant_id } => {
+            ("revoke_assistant_lease", Some(assistant_id.clone()), None)
+        }
+        Request::ReauthorizeAssistantProject { assistant_id, .. } => (
+            "reauthorize_assistant_project",
+            Some(assistant_id.clone()),
+            None,
+        ),
+        Request::SetAssistantPaused { assistant_id, .. } => {
+            ("set_assistant_paused", Some(assistant_id.clone()), None)
+        }
+        Request::WakeAssistantNow { assistant_id, .. } => {
+            ("wake_assistant_now", Some(assistant_id.clone()), None)
+        }
+        Request::DeleteAssistant { assistant_id } => {
+            ("delete_assistant", Some(assistant_id.clone()), None)
+        }
+        Request::SendAssistantMessage {
+            assistant_id,
+            request_id,
+            ..
+        } => (
+            "send_assistant_message",
+            Some(assistant_id.clone()),
+            Some(request_id.clone()),
+        ),
+        Request::CancelAssistantTurn { assistant_id } => {
+            ("cancel_assistant_turn", Some(assistant_id.clone()), None)
+        }
+        Request::MarkAssistantUnread { assistant_id, .. } => {
+            ("mark_assistant_unread", Some(assistant_id.clone()), None)
+        }
+        Request::AssistantHistory { assistant_id, .. } => {
+            ("assistant_history", Some(assistant_id.clone()), None)
+        }
+        Request::PollAssistantSync { assistant_id, .. } => {
+            ("poll_assistant_sync", Some(assistant_id.clone()), None)
+        }
+        Request::DecideAssistantPlan { assistant_id, .. } => {
+            ("decide_assistant_plan", Some(assistant_id.clone()), None)
+        }
+        Request::AdoptManagedSession { session_id, .. } => {
+            ("adopt_managed_session", Some(session_id.clone()), None)
+        }
+        Request::SetSessionStewardship { session_id, .. } => {
+            ("set_session_stewardship", Some(session_id.clone()), None)
+        }
+        Request::CompactAssistantSegment { assistant_id, .. } => (
+            "compact_assistant_segment",
+            Some(assistant_id.clone()),
+            None,
+        ),
+        Request::ReadAssistantMemory { assistant_id, .. } => {
+            ("read_assistant_memory", Some(assistant_id.clone()), None)
+        }
+        Request::WriteAssistantMemory { assistant_id, .. } => {
+            ("write_assistant_memory", Some(assistant_id.clone()), None)
+        }
         _ => ("other", None, None),
     }
 }
@@ -2736,6 +2879,10 @@ pub(crate) async fn deliver_local_peer_message(
             Ok(())
         });
     };
+    let peer_origin = assistant_store::SubmissionOrigin::PeerSession {
+        caller_host_id: caller.host_id.clone(),
+        caller_session_id: caller.session_id.clone(),
+    };
     let resp = match Box::pin(dispatch_reserved_at(
         s,
         Request::SendQueued {
@@ -2755,6 +2902,8 @@ pub(crate) async fn deliver_local_peer_message(
             hello_anchor: None,
             send_start_deadline: start_deadline,
             caller_liveness,
+            origin: &peer_origin,
+            connection_id: 0,
         },
     ))
     .await
@@ -2930,12 +3079,14 @@ fn compute_peer_mutation_deadline(
 }
 
 #[derive(Clone, Copy)]
-struct DispatchFrameContext<'a> {
-    allow_queue: bool,
-    received_at: tokio::time::Instant,
-    hello_anchor: Option<(tokio::time::Instant, std::time::SystemTime)>,
-    send_start_deadline: Option<tokio::time::Instant>,
-    caller_liveness: &'a peer_sessions::CallerLiveness,
+pub(crate) struct DispatchFrameContext<'a> {
+    pub allow_queue: bool,
+    pub received_at: tokio::time::Instant,
+    pub hello_anchor: Option<(tokio::time::Instant, std::time::SystemTime)>,
+    pub send_start_deadline: Option<tokio::time::Instant>,
+    pub caller_liveness: &'a peer_sessions::CallerLiveness,
+    pub origin: &'a assistant_store::SubmissionOrigin,
+    pub connection_id: u64,
 }
 
 #[cfg(test)]
@@ -2959,6 +3110,8 @@ async fn dispatch(
             hello_anchor: None,
             send_start_deadline: None,
             caller_liveness: &liveness,
+            origin: &assistant_store::SubmissionOrigin::HumanInteractive,
+            connection_id: 0,
         },
     )
     .await;
@@ -3172,6 +3325,8 @@ async fn dispatch_admitted(
         hello_anchor,
         send_start_deadline,
         caller_liveness,
+        origin,
+        connection_id,
     } = ctx;
     let mut response = match request {
         Request::Hello { .. } => unreachable!(),
@@ -3999,6 +4154,7 @@ async fn dispatch_admitted(
             after_state_seq,
             after_runtime_seq,
             subscribe_schedules: _,
+            subscribe_assistants: _,
         } => {
             let after_rt = after_runtime_seq.unwrap_or(0);
             let effective_after = if server_id == s.server_id {
@@ -4547,6 +4703,7 @@ async fn dispatch_admitted(
                     } else {
                         peer_sessions::CallerLiveness::none()
                     },
+                    origin: origin.clone(),
                 },
             )
             .await?
@@ -4616,6 +4773,18 @@ async fn dispatch_admitted(
                     config.permission_mode = entry.permission_mode;
                     s.resolve_native_model(&session.agent, &path, &mut config)
                         .await?;
+                    if matches!(origin, assistant_store::SubmissionOrigin::HumanInteractive) {
+                        let _ = db(&s.database, |d| {
+                            if d.is_assistant_managed_session(&id)? {
+                                let _ = d.set_session_stewardship(
+                                    &id,
+                                    continue_protocol::StewardshipMode::HumanTakeover,
+                                )?;
+                            }
+                            Ok(())
+                        });
+                        let _ = s.lifecycle.release_assistant_owner(&id);
+                    }
                     runtime::QueueAction::Dispatch {
                         interrupt,
                         request_id,
@@ -5128,9 +5297,11 @@ async fn dispatch_admitted(
         }
         Request::Files { project_id, path } => {
             let p = s.read_pool.read(move |d| d.project(&project_id)).await?;
-            let entries =
-                tokio::task::spawn_blocking(move || files::list(Path::new(&p.path), &path))
-                    .await??;
+            let state_dir = s.state_dir.clone();
+            let entries = tokio::task::spawn_blocking(move || {
+                files::list_in_state(Path::new(&p.path), &path, Some(&state_dir))
+            })
+            .await??;
             Response::Files { entries }
         }
         Request::BeginAttachment { name, size } => Response::AttachmentUpload {
@@ -5178,7 +5349,8 @@ async fn dispatch_admitted(
         }
         Request::ResolveReference { project_id, path } => {
             let p = db(&s.database, |d| d.project(&project_id))?;
-            let entry = files::reference(Path::new(&p.path), &path).await?;
+            let entry =
+                files::reference_in_state(Path::new(&p.path), &path, Some(&s.state_dir)).await?;
             if Path::new(&entry.path).is_absolute() {
                 db(&s.database, |d| {
                     d.grant_reference(&project_id, &entry.path, entry.directory)
@@ -5556,9 +5728,14 @@ async fn dispatch_admitted(
                                     "符号链接不支持图片预览"
                                 );
                             }
-                            image_preview::file(&files::resolve(root, &path)?, offset, None, None)
-                                .await
-                                .map(Some)
+                            image_preview::file(
+                                &files::resolve_in_state(root, &path, Some(&s.state_dir))?,
+                                offset,
+                                None,
+                                None,
+                            )
+                            .await
+                            .map(Some)
                         }
                     }
                     ChangePreviewTarget::Git {
@@ -5604,7 +5781,7 @@ async fn dispatch_admitted(
             let requested = if Path::new(&path).is_absolute() {
                 std::path::PathBuf::from(&path)
             } else {
-                files::resolve(Path::new(&p.path), &path)?
+                files::resolve_in_state(Path::new(&p.path), &path, Some(&s.state_dir))?
             };
             let target = tokio::fs::canonicalize(&requested).await?;
             let canonical_project = tokio::fs::canonicalize(&p.path).await.ok();
@@ -5646,7 +5823,13 @@ async fn dispatch_admitted(
             if !allowed {
                 bail!("请先将项目外文件或目录添加为此项目的来源");
             }
-            sources::preview(&target, offset).await?
+            sources::preview_in_state(
+                &target,
+                offset,
+                Some(Path::new(&p.path)),
+                Some(&s.state_dir),
+            )
+            .await?
         }
         Request::PreviewMessageImage {
             project_id,
@@ -5672,7 +5855,14 @@ async fn dispatch_admitted(
             // so a reply can neither gain nor resurrect persisted access by
             // rendering an image. The image-only gate plus the bounded
             // preview pipeline keeps the exposure to decodable raster data.
-            let data = sources::preview(&target, offset).await?;
+            let proj = db(&s.database, |d| d.project(&project_id))?;
+            let data = sources::preview_in_state(
+                &target,
+                offset,
+                Some(Path::new(&proj.path)),
+                Some(&s.state_dir),
+            )
+            .await?;
             let Response::SourcePreview { mime_type, .. } = &data else {
                 bail!("消息图片需要指向具体文件");
             };
@@ -5683,12 +5873,14 @@ async fn dispatch_admitted(
         }
         Request::ReadFile { project_id, path } => {
             let p = s.read_pool.read(move |d| d.project(&project_id)).await?;
-            let (text, truncated) = files::read(Path::new(&p.path), &path).await?;
+            let (text, truncated) =
+                files::read_in_state(Path::new(&p.path), &path, Some(&s.state_dir)).await?;
             Response::Content { text, truncated }
         }
         Request::Changes { project_id } => {
             let p = s.read_pool.read(move |d| d.project(&project_id)).await?;
-            let (entries, truncated) = files::changes(Path::new(&p.path)).await?;
+            let (entries, truncated) =
+                files::changes_in_state(Path::new(&p.path), Some(&s.state_dir)).await?;
             Response::Changes { entries, truncated }
         }
         Request::GitRepositories { project_id } => {
@@ -5773,7 +5965,9 @@ async fn dispatch_admitted(
             section,
         } => {
             let p = s.read_pool.read(move |d| d.project(&project_id)).await?;
-            let (text, truncated) = files::change_diff(Path::new(&p.path), &path, section).await?;
+            let (text, truncated) =
+                files::change_diff_in_state(Path::new(&p.path), &path, section, Some(&s.state_dir))
+                    .await?;
             Response::Content { text, truncated }
         }
         Request::Diff { project_id } => {
@@ -5785,6 +5979,7 @@ async fn dispatch_admitted(
             project_id,
             session_id,
             include_disabled,
+            include_assistant_schedules,
         } => {
             let tasks = s
                 .read_pool
@@ -5793,10 +5988,36 @@ async fn dispatch_admitted(
                         project_id.as_deref(),
                         session_id.as_deref(),
                         include_disabled,
+                        include_assistant_schedules,
                     )
                 })
                 .await?;
             Response::ScheduledTasks { tasks }
+        }
+        request @ (Request::ListAssistants
+        | Request::GetAssistant { .. }
+        | Request::ListAssistantTasks { .. }
+        | Request::CreateAssistant { .. }
+        | Request::UpdateAssistant { .. }
+        | Request::GrantAssistantLease { .. }
+        | Request::RefreshAssistantLease { .. }
+        | Request::RevokeAssistantLease { .. }
+        | Request::ReauthorizeAssistantProject { .. }
+        | Request::SetAssistantPaused { .. }
+        | Request::WakeAssistantNow { .. }
+        | Request::DeleteAssistant { .. }
+        | Request::SendAssistantMessage { .. }
+        | Request::CancelAssistantTurn { .. }
+        | Request::MarkAssistantUnread { .. }
+        | Request::AssistantHistory { .. }
+        | Request::PollAssistantSync { .. }
+        | Request::DecideAssistantPlan { .. }
+        | Request::AdoptManagedSession { .. }
+        | Request::SetSessionStewardship { .. }
+        | Request::CompactAssistantSegment { .. }
+        | Request::ReadAssistantMemory { .. }
+        | Request::WriteAssistantMemory { .. }) => {
+            assistant::handle_request(s, connection_id, request).await?
         }
         Request::GetScheduledTask {
             task_id,
@@ -6193,6 +6414,7 @@ mod send_admission_tests {
             peer_hub: peer_sessions::PeerHub::default(),
             scheduler: scheduler::SchedulerHandle::new(),
             context_store: context_service::open_service_context_store(dir).unwrap(),
+            assistants: assistant::AssistantHub::new().unwrap(),
         }
     }
 
@@ -6888,6 +7110,7 @@ mod skill_admission_tests {
             peer_hub: peer_sessions::PeerHub::default(),
             scheduler: scheduler::SchedulerHandle::new(),
             context_store: context_service::open_service_context_store(dir).unwrap(),
+            assistants: assistant::AssistantHub::new().unwrap(),
         };
         let mut config = service
             .providers
@@ -6963,6 +7186,7 @@ mod skill_admission_tests {
             peer_hub: peer_sessions::PeerHub::default(),
             scheduler: scheduler::SchedulerHandle::new(),
             context_store: context_service::open_service_context_store(dir).unwrap(),
+            assistants: assistant::AssistantHub::new().unwrap(),
         };
         let (started, start) = tokio::sync::oneshot::channel();
         let (release, wait) = tokio::sync::oneshot::channel();
@@ -7055,6 +7279,7 @@ mod skill_admission_tests {
             peer_hub: peer_sessions::PeerHub::default(),
             scheduler: scheduler::SchedulerHandle::new(),
             context_store: context_service::open_service_context_store(dir).unwrap(),
+            assistants: assistant::AssistantHub::new().unwrap(),
         }
     }
 
@@ -8264,6 +8489,7 @@ mod skill_admission_tests {
         let claims_1 = Mutex::new(upgrade::ConnectionClaims::default());
         execute_decoded_request(
             &service,
+            1,
             &ready_1,
             &sched_1,
             &anchor_1,
@@ -8296,6 +8522,7 @@ mod skill_admission_tests {
         let claims_2 = Mutex::new(upgrade::ConnectionClaims::default());
         execute_decoded_request(
             &service,
+            2,
             &ready_2,
             &sched_2,
             &anchor_2,
@@ -8321,6 +8548,7 @@ mod skill_admission_tests {
         // Re-handshaking Connection 1 with omitted timeout_profile also resets to host_base_policy.
         execute_decoded_request(
             &service,
+            1,
             &ready_1,
             &sched_1,
             &anchor_1,

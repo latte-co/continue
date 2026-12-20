@@ -129,6 +129,7 @@ export function useSchedules({
       const resp = await request(hostId, {
         method: "list_scheduled_tasks",
         include_disabled: true,
+        include_assistant_schedules: false,
       });
       if (reqGen.current.get(hostId) !== gen) return;
       if (resp.kind === "scheduled_tasks") {

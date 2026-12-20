@@ -1,9 +1,11 @@
 //! Versioned, agent-independent desktop/host wire contract.
+pub mod assistant;
 pub mod context;
 pub mod lifecycle;
 pub mod peer;
 pub mod schedule;
 pub mod timeout;
+pub use assistant::*;
 pub use context::*;
 pub use schedule::*;
 use serde::{Deserialize, Serialize};
@@ -145,6 +147,18 @@ pub struct Session {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub scheduled_run_id: Option<String>,
+    /// Owning Assistant ID when this conversation is supervised by an Assistant Agent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub assistant_id: Option<String>,
+    /// Current stewardship lease (`assistant_managed` vs. `human_takeover`) when `assistant_id` is set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub stewardship_mode: Option<StewardshipMode>,
+    /// Autonomous review round counter when supervised by an Assistant.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub acceptance_round: Option<u32>,
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "snake_case")]
@@ -408,6 +422,15 @@ pub struct SessionStatePatch {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub idle_ms: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub assistant_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub stewardship_mode: Option<StewardshipMode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub acceptance_round: Option<u32>,
 }
 /// Full session snapshot paired with its latest activity watermark for incremental upserts.
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
@@ -1202,6 +1225,10 @@ pub enum Request {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[ts(optional)]
         subscribe_schedules: Option<bool>,
+        /// Opt in to receive pushed `ServerEvent::AssistantsUpdated` notifications on this stream.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        subscribe_assistants: Option<bool>,
     },
     /// Select or clear the single foreground conversation that receives pushed
     /// `ServerEvent::SessionEvents` on this multiplexed connection. Unfocused conversations
@@ -1635,6 +1662,8 @@ pub enum Request {
         session_id: Option<String>,
         #[serde(default)]
         include_disabled: bool,
+        #[serde(default)]
+        include_assistant_schedules: bool,
     },
     GetScheduledTask {
         task_id: String,
@@ -1851,6 +1880,146 @@ pub enum Request {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[ts(optional)]
         target_project_id: Option<String>,
+    },
+    ListAssistants,
+    GetAssistant {
+        assistant_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        control_provider: Option<Box<ProviderSnapshot>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        worker_provider: Option<TurnProvider>,
+    },
+    ListAssistantTasks {
+        assistant_id: String,
+        #[serde(default)]
+        filter: ManagedTaskFilter,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        limit: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        before: Option<ManagedTaskCursor>,
+    },
+    CreateAssistant {
+        input: AssistantConfigInput,
+    },
+    UpdateAssistant {
+        assistant_id: String,
+        input: AssistantConfigInput,
+    },
+    GrantAssistantLease {
+        assistant_id: String,
+        lease: AssistantLeasePayload,
+    },
+    RefreshAssistantLease {
+        assistant_id: String,
+        #[ts(type = "number")]
+        expected_lease_epoch: u64,
+        lease: AssistantLeasePayload,
+    },
+    RevokeAssistantLease {
+        assistant_id: String,
+    },
+    ReauthorizeAssistantProject {
+        assistant_id: String,
+        project_id: String,
+    },
+    SetAssistantPaused {
+        assistant_id: String,
+        paused: bool,
+    },
+    WakeAssistantNow {
+        assistant_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        note: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        control_provider: Option<Box<ProviderSnapshot>>,
+    },
+    DeleteAssistant {
+        assistant_id: String,
+    },
+    SendAssistantMessage {
+        assistant_id: String,
+        request_id: String,
+        text: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        control_provider: Option<Box<ProviderSnapshot>>,
+    },
+    CancelAssistantTurn {
+        assistant_id: String,
+    },
+    MarkAssistantUnread {
+        assistant_id: String,
+        unread: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        #[ts(type = "number")]
+        expected_last_event_seq: Option<u64>,
+    },
+    AssistantHistory {
+        assistant_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        #[ts(type = "number")]
+        before_seq: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        limit: Option<u32>,
+    },
+    PollAssistantSync {
+        assistant_id: String,
+        #[ts(type = "number")]
+        after_seq: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        #[ts(type = "number")]
+        wait_ms: Option<u64>,
+    },
+    DecideAssistantPlan {
+        assistant_id: String,
+        decision_id: String,
+        approved: bool,
+        approved_launches: Vec<ApprovedPlanTaskLaunch>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        control_provider: Option<Box<ProviderSnapshot>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        worker_provider: Option<TurnProvider>,
+    },
+    AdoptManagedSession {
+        assistant_id: String,
+        session_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        done_when: Option<String>,
+    },
+    SetSessionStewardship {
+        session_id: String,
+        mode: StewardshipMode,
+    },
+    CompactAssistantSegment {
+        assistant_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        control_provider: Option<Box<ProviderSnapshot>>,
+    },
+    ReadAssistantMemory {
+        assistant_id: String,
+        rel_path: String,
+    },
+    WriteAssistantMemory {
+        assistant_id: String,
+        rel_path: String,
+        content: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        expected_sha256: Option<String>,
     },
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
@@ -2334,6 +2503,8 @@ pub enum Response {
         scheduled_tasks: bool,
         #[serde(default)]
         duplex_context: bool,
+        #[serde(default)]
+        assistant_agents: bool,
     },
     Projects {
         projects: Vec<Project>,
@@ -2491,6 +2662,29 @@ pub enum Response {
         #[serde(default)]
         project_policy_registered: bool,
     },
+    Assistants {
+        assistants: Vec<AssistantSummary>,
+    },
+    AssistantDetail {
+        detail: Box<AssistantDetailPayload>,
+    },
+    AssistantTasks {
+        tasks: Vec<ManagedTaskRecord>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        next: Option<ManagedTaskCursor>,
+    },
+    AssistantEvents {
+        summary: Box<AssistantSummary>,
+        events: Vec<AssistantEvent>,
+        has_more: bool,
+    },
+    AssistantMemoryFile {
+        rel_path: String,
+        content: String,
+        sha256: String,
+        read_only: bool,
+    },
     SideChatClosed,
     Ok,
     Error {
@@ -2588,6 +2782,8 @@ pub enum ServerEvent {
     SessionResyncRequired { session_id: String },
     /// Lightweight notification that scheduled tasks or runs changed on this host.
     SchedulesUpdated { server_id: String },
+    /// Lightweight notification that Assistant summaries, tasks, or decisions changed on this host.
+    AssistantsUpdated { server_id: String },
 }
 
 #[cfg(test)]
@@ -2941,9 +3137,11 @@ mod session_projection_compatibility {
             after_state_seq: 42,
             after_runtime_seq: Some(7),
             subscribe_schedules: None,
+            subscribe_assistants: None,
         };
         let sub_val = serde_json::to_value(&sub_req).unwrap();
         assert!(sub_val.get("subscribe_schedules").is_none());
+        assert!(sub_val.get("subscribe_assistants").is_none());
         let sub_parsed: Request = serde_json::from_value(sub_val).unwrap();
         assert!(matches!(
             sub_parsed,
@@ -2952,6 +3150,7 @@ mod session_projection_compatibility {
                 after_state_seq: 42,
                 after_runtime_seq: Some(7),
                 subscribe_schedules: None,
+                subscribe_assistants: None,
             } if server_id == "srv-1"
         ));
         let sub_sched: Request = serde_json::from_value(serde_json::json!({

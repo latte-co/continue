@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { MoreHorizontal } from "lucide-react";
 import { SessionActions } from "./SessionActions";
+import type { AssistantsState } from "./useAssistants";
 import type { Workbench } from "./useWorkbench";
 import { IconButton } from "./ui";
 
@@ -8,16 +9,20 @@ import type { HostedSession } from "./sessionNavigation";
 
 export function SessionMenuButton({
   state,
+  assistants,
   isDetachedTaskWindow = false,
   onDetachTask,
   onDockTaskBack,
   onCreateSchedule,
+  onOpenAssistant,
 }: {
   state: Workbench;
+  assistants?: AssistantsState;
   isDetachedTaskWindow?: boolean;
   onDetachTask?: () => void;
   onDockTaskBack?: () => void;
   onCreateSchedule?: (session: HostedSession) => void;
+  onOpenAssistant?: (hostId: string, assistantId: string) => void;
 }) {
   const trigger = useRef<HTMLButtonElement>(null);
   const scope = JSON.stringify([state.hostId, state.session?.id]);
@@ -68,7 +73,9 @@ export function SessionMenuButton({
           onDetachTask={onDetachTask}
           onDockTaskBack={onDockTaskBack}
           close={() => setAnchor(null)}
+          assistants={assistants}
           onCreateSchedule={onCreateSchedule}
+          onOpenAssistant={onOpenAssistant}
         />
       )}
     </>

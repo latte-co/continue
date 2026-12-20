@@ -326,6 +326,7 @@ pub struct StateHub {
     latest_db_seq: std::sync::atomic::AtomicU64,
     runtime_seq: std::sync::atomic::AtomicU64,
     schedules_seq: std::sync::atomic::AtomicU64,
+    assistants_seq: std::sync::atomic::AtomicU64,
     runtime_dirty: std::sync::Mutex<RuntimeDirtyLog>,
     focused_sessions: std::sync::Mutex<std::collections::HashMap<String, usize>>,
     pub notify: tokio::sync::Notify,
@@ -375,6 +376,17 @@ impl StateHub {
 
     pub fn bump_schedules(&self) {
         self.schedules_seq
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        self.notify.notify_waiters();
+    }
+
+    pub fn assistants_seq(&self) -> u64 {
+        self.assistants_seq
+            .load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    pub fn bump_assistants(&self) {
+        self.assistants_seq
             .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
         self.notify.notify_waiters();
     }
@@ -473,7 +485,7 @@ pub struct Store {
     pub(crate) snapshot_dir: std::path::PathBuf,
     content_cache: std::sync::Arc<std::sync::Mutex<PayloadCache>>,
     subagent_pages: std::sync::Arc<std::sync::Mutex<SubagentPageCache>>,
-    state_hub: std::sync::Arc<StateHub>,
+    pub(crate) state_hub: std::sync::Arc<StateHub>,
     shared_read_pool: std::sync::Mutex<std::sync::Weak<ReadPool>>,
     published_content: std::cell::Cell<i64>,
 }
@@ -1242,6 +1254,7 @@ impl Store {
                 WHERE session_id = NEW.session_id;
             END;",
         )?;
+        crate::assistant_store::initialize_in_migration(&migration)?;
         migration.commit()?;
         crate::message_queue::initialize(&db)?;
         let snapshot_dir = crate::snapshot_storage::prepare(&path.with_extension("snapshots"))?;
@@ -1351,6 +1364,7 @@ impl Store {
              WHERE last_run_status IN ('running', 'waiting')",
             [],
         )?;
+        crate::assistant_store::recover_after_restart(&store)?;
         if !defer_gc && let Err(error) = store.collect_snapshot_garbage(None) {
             tracing::warn!(
                 target: "continue_server::store",
@@ -1549,6 +1563,9 @@ impl Store {
                             side_write_pending: session.side_write_pending,
                             agent_close_pending: session.agent_close_pending,
                             idle_ms: session.idle_ms,
+                            assistant_id: session.assistant_id,
+                            stewardship_mode: session.stewardship_mode,
+                            acceptance_round: session.acceptance_round,
                         });
                     }
                 }
@@ -1805,6 +1822,7 @@ impl Store {
         Ok(match raw.as_str() {
             "general" => WorkspaceKind::General,
             "schedule" => WorkspaceKind::Schedule,
+            "assistant" => WorkspaceKind::Assistant,
             _ => WorkspaceKind::Project,
         })
     }
@@ -1819,6 +1837,7 @@ impl Store {
             WorkspaceKind::Project => "user",
             WorkspaceKind::General => "general",
             WorkspaceKind::Schedule => "schedule",
+            WorkspaceKind::Assistant => "assistant",
         };
         let canonical = path.canonicalize().context("托管工作区目录不存在")?;
         let path_str = canonical
@@ -2043,6 +2062,7 @@ impl Store {
                     )",
                     [&project.id],
                 )?;
+                self.sync_assistant_project_path_change(&project.id, &project.path)?;
             }
             Ok(project.clone())
         })();
@@ -2391,6 +2411,9 @@ impl Store {
             workspace_path,
             scheduled_task_id: None,
             scheduled_run_id: None,
+            assistant_id: None,
+            stewardship_mode: None,
+            acceptance_round: None,
         };
         self.db.execute(
             "INSERT INTO sessions VALUES (?1,?2,?3)",
@@ -4697,6 +4720,7 @@ impl Store {
                 .query_row([&session.id], |row| row.get(0))
                 .optional()?,
         };
+        self.project_session_stewardship(session)?;
         Ok(())
     }
 
@@ -4814,6 +4838,8 @@ impl Store {
             }
         }
 
+        let stewardship = self.load_session_stewardship_map()?;
+
         for session in sessions {
             session.parent_session_id = parent_by_child.get(&session.id).cloned();
             session.side_chat_status = if session.parent_session_id.is_none() {
@@ -4825,6 +4851,15 @@ impl Store {
                 .get(&session.id)
                 .map(|(_, _, req_id)| req_id.clone());
             session.agent_close_pending = close_pending.get(&session.id).cloned();
+            if let Some((aid, mode, round)) = stewardship.get(&session.id) {
+                session.assistant_id = Some(aid.clone());
+                session.stewardship_mode = Some(*mode);
+                session.acceptance_round = Some(*round);
+            } else {
+                session.assistant_id = None;
+                session.stewardship_mode = None;
+                session.acceptance_round = None;
+            }
         }
         Ok(())
     }
@@ -5502,6 +5537,33 @@ impl Store {
             &|| Ok(()),
         )
     }
+    #[cfg(test)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn begin_with_source_and_promote(
+        &mut self,
+        id: &str,
+        request_id: &str,
+        text: &str,
+        model: Option<&str>,
+        effort: Option<Effort>,
+        provider_fingerprint: Option<&str>,
+        permission_mode: Option<&str>,
+        promote_unconfirmed_close: bool,
+    ) -> Result<Option<f64>> {
+        self.begin_with_source_and_promote_checked(
+            id,
+            request_id,
+            text,
+            model,
+            effort,
+            provider_fingerprint,
+            permission_mode,
+            promote_unconfirmed_close,
+            None,
+            &|| Ok(()),
+        )
+    }
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub fn begin_with_source_and_promote_checked(
         &mut self,
@@ -5514,6 +5576,64 @@ impl Store {
         permission_mode: Option<&str>,
         promote_unconfirmed_close: bool,
         queued_revision: Option<u32>,
+        pre_commit_check: &dyn Fn() -> Result<()>,
+    ) -> Result<Option<f64>> {
+        self.begin_with_origin_and_promote_checked(
+            id,
+            request_id,
+            text,
+            model,
+            effort,
+            provider_fingerprint,
+            permission_mode,
+            promote_unconfirmed_close,
+            queued_revision,
+            &crate::assistant_store::SubmissionOrigin::HumanInteractive,
+            pre_commit_check,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn begin_with_origin_and_promote(
+        &mut self,
+        id: &str,
+        request_id: &str,
+        text: &str,
+        model: Option<&str>,
+        effort: Option<Effort>,
+        provider_fingerprint: Option<&str>,
+        permission_mode: Option<&str>,
+        promote_unconfirmed_close: bool,
+        origin: &crate::assistant_store::SubmissionOrigin,
+    ) -> Result<Option<f64>> {
+        self.begin_with_origin_and_promote_checked(
+            id,
+            request_id,
+            text,
+            model,
+            effort,
+            provider_fingerprint,
+            permission_mode,
+            promote_unconfirmed_close,
+            None,
+            origin,
+            &|| Ok(()),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn begin_with_origin_and_promote_checked(
+        &mut self,
+        id: &str,
+        request_id: &str,
+        text: &str,
+        model: Option<&str>,
+        effort: Option<Effort>,
+        provider_fingerprint: Option<&str>,
+        permission_mode: Option<&str>,
+        promote_unconfirmed_close: bool,
+        queued_revision: Option<u32>,
+        origin: &crate::assistant_store::SubmissionOrigin,
         pre_commit_check: &dyn Fn() -> Result<()>,
     ) -> Result<Option<f64>> {
         if self.already_accepted(
@@ -5548,6 +5668,7 @@ impl Store {
         {
             session.title = initial_prompt_title(text, true);
         }
+        let (origin_kind, origin_actor_id) = origin.to_db();
         let tx = self.db.transaction()?;
         // The scheduler can cancel a queued turn after the actor reads it.
         // Claim the exact revision in the same transaction as admission.
@@ -5561,9 +5682,11 @@ impl Store {
         {
             return Ok(None);
         }
+        let affected_assistants =
+            crate::assistant_store::apply_admission_provenance_in_tx(&tx, id, origin, true)?;
         tx.execute(
-            "INSERT INTO requests(id,session_id,text,model,effort,provider_fingerprint,permission_mode) VALUES (?1,?2,?3,?4,?5,?6,?7)",
-            params![request_id, id, text, model, effort.map(Effort::as_str), provider_fingerprint, permission_mode],
+            "INSERT INTO requests(id,session_id,text,model,effort,provider_fingerprint,permission_mode,origin_kind,origin_actor_id) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)",
+            params![request_id, id, text, model, effort.map(Effort::as_str), provider_fingerprint, permission_mode, origin_kind, origin_actor_id],
         )?;
         tx.execute(
             "UPDATE sessions SET data=?2 WHERE id=?1",
@@ -5603,6 +5726,10 @@ impl Store {
         pre_commit_check()?;
         tx.commit()?;
         self.publish_execution(id);
+        if !affected_assistants.is_empty() {
+            self.publish_state_seq();
+            self.state_hub.bump_assistants();
+        }
         Ok(source_user_seq)
     }
     fn presentation_event(&self, id: &str, data: &str) -> Result<EventKind> {

@@ -357,9 +357,15 @@ async fn execute_claimed_trigger_inner(
     };
 
     let dispatch_service = service.clone();
+    let sched_task_id = task.id.clone();
+    let sched_run_id = run_id.clone();
     let dispatch_res = tokio::spawn(async move {
         let claims = Mutex::new(upgrade::ConnectionClaims::default());
         let liveness = peer_sessions::CallerLiveness::none();
+        let origin = crate::assistant_store::SubmissionOrigin::ScheduledRun {
+            task_id: sched_task_id,
+            run_id: sched_run_id,
+        };
         dispatch_reserved_at(
             &dispatch_service,
             send_request,
@@ -371,6 +377,8 @@ async fn execute_claimed_trigger_inner(
                 hello_anchor: None,
                 send_start_deadline: None,
                 caller_liveness: &liveness,
+                origin: &origin,
+                connection_id: 0,
             },
         )
         .await

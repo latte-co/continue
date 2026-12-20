@@ -31,8 +31,16 @@ fn is_managed_workspace_in_state(state_dir: &Path, canonical_root: &Path) -> boo
     let Ok(canonical_state) = state_dir.canonicalize() else {
         return false;
     };
-    let workspaces = canonical_state.join("workspaces");
-    for subdir in ["sessions", "schedules"] {
+    let workspaces = if canonical_state
+        .file_name()
+        .is_some_and(|name| name == "data")
+        && let Some(parent) = canonical_state.parent()
+    {
+        parent.join("workspaces")
+    } else {
+        canonical_state.join("workspaces")
+    };
+    for subdir in ["sessions", "schedules", "assistants"] {
         let base = workspaces.join(subdir);
         if let Ok(rel) = canonical_root.strip_prefix(&base)
             && rel.components().next().is_some()
@@ -45,7 +53,8 @@ fn is_managed_workspace_in_state(state_dir: &Path, canonical_root: &Path) -> boo
 
 fn is_forbidden_state_dir(excluded: Option<&Path>, canonical_root: &Path) -> bool {
     excluded.is_some_and(|state| {
-        canonical_root.starts_with(state) && !is_managed_workspace_in_state(state, canonical_root)
+        (canonical_root.starts_with(state) && !is_managed_workspace_in_state(state, canonical_root))
+            || files::is_protected_internal_path(canonical_root, Some(canonical_root), Some(state))
     })
 }
 

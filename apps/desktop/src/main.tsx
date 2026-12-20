@@ -12,6 +12,7 @@ import "./settings.css";
 import "./browser.css";
 import "./designCanvas.css";
 import "./schedules.css";
+import "./assistants.css";
 import "./ui/ui.css";
 
 migrateLegacyStorage();

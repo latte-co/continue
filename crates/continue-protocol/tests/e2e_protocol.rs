@@ -352,3 +352,111 @@ fn timeout_policy_profiles_enforce_non_inversion_invariants_and_hello_wire_compa
     assert!(overridden.server_heavy < overridden.client_heavy);
     assert!(overridden.snapshot_sync_max < overridden.server_heavy);
 }
+
+#[test]
+fn assistant_protocol_redacts_secrets_bounds_payloads_and_classifies_rpc_tiers() {
+    use continue_protocol::{
+        ApprovedPlanTaskLaunch, AssistantLeasePayload, ChangeAttributionState, ManagedTaskCursor,
+        ManagedTaskRecord, ManagedTaskStatus, StewardshipMode,
+    };
+    let snapshot = Box::new(ProviderSnapshot {
+        provider: serde_json::from_value(serde_json::json!({
+            "id": "p-asst",
+            "name": "Anthropic Relay",
+            "protocol": ProviderProtocol::AnthropicMessages,
+            "base_url": "https://api.example.test",
+            "model": "claude-sonnet-4-6",
+            "auth": ProviderAuth::ApiKey,
+            "has_credential": true
+        }))
+        .unwrap(),
+        credential: "sk-assistant-super-secret-lease-key".into(),
+    });
+    let lease = AssistantLeasePayload {
+        control_provider: snapshot.clone(),
+        worker_launch: Some(TurnProvider::Snapshot(snapshot.clone())),
+    };
+    let lease_debug = format!("{lease:?}");
+    assert!(
+        !lease_debug.contains("sk-assistant-super-secret-lease-key"),
+        "AssistantLeasePayload Debug output must redact raw credential"
+    );
+
+    let send_msg = Request::SendAssistantMessage {
+        assistant_id: "asst-1".into(),
+        request_id: "req-1".into(),
+        text: "规划多仓库改造".into(),
+        control_provider: Some(snapshot.clone()),
+    };
+    assert!(!format!("{send_msg:?}").contains("sk-assistant-super-secret-lease-key"));
+    assert_eq!(rpc_tier(&send_msg), RpcTier::Control);
+
+    let poll_asst = Request::PollAssistantSync {
+        assistant_id: "asst-1".into(),
+        after_seq: 12,
+        wait_ms: Some(15_000),
+    };
+    assert_eq!(rpc_tier(&poll_asst), RpcTier::LongPoll { wait_ms: 10_000 });
+
+    let decide = Request::DecideAssistantPlan {
+        assistant_id: "asst-1".into(),
+        decision_id: "dec-1".into(),
+        approved: true,
+        approved_launches: vec![ApprovedPlanTaskLaunch {
+            item_id: "item-1".into(),
+            session_id: "sess-pregranted-1".into(),
+        }],
+        control_provider: None,
+        worker_provider: None,
+    };
+    assert_eq!(rpc_tier(&decide), RpcTier::Control);
+    let wire = serde_json::to_string(&decide).unwrap();
+    let decoded: Request = serde_json::from_str(&wire).unwrap();
+    assert!(matches!(
+        decoded,
+        Request::DecideAssistantPlan {
+            approved: true,
+            ref approved_launches,
+            ..
+        } if approved_launches.len() == 1 && approved_launches[0].session_id == "sess-pregranted-1"
+    ));
+
+    // Simulate 500 historical ManagedTaskRecords in keyset pages of 100 and verify frame bounds.
+    let page_tasks: Vec<ManagedTaskRecord> = (0..100)
+        .map(|idx| ManagedTaskRecord {
+            session_id: format!("00000000-0000-4000-8000-{idx:012}"),
+            assistant_id: "asst-1".into(),
+            project_id: Some("proj-1".into()),
+            project_name: Some("continue".into()),
+            title: format!("托管任务 #{idx}: 补齐协议与权限回归验证"),
+            agent: "claude".into(),
+            done_when: "make ci 全部通过且无缓存残留".into(),
+            status: ManagedTaskStatus::Accepted,
+            stewardship_mode: StewardshipMode::AssistantManaged,
+            stewardship_epoch: 1,
+            acceptance_round: 1,
+            max_acceptance_rounds: 2,
+            attribution_state: ChangeAttributionState::IsolatedRoot,
+            changed_files: Some(12),
+            added_lines: Some(340),
+            removed_lines: Some(28),
+            depends_on_session_id: None,
+            last_verdict: Some("测试与构建全部通过".into()),
+            created_at: 1_700_000_000_000.0 + idx as f64,
+            updated_at: 1_700_000_100_000.0 + idx as f64,
+        })
+        .collect();
+    let page_resp = Response::AssistantTasks {
+        tasks: page_tasks,
+        next: Some(ManagedTaskCursor {
+            updated_at: 1_700_000_100_099.0,
+            session_id: "00000000-0000-4000-8000-000000000099".into(),
+        }),
+    };
+    let page_bytes = serde_json::to_vec(&page_resp).unwrap();
+    assert!(
+        page_bytes.len() < 256 * 1024 && page_bytes.len() < MAX_FRAME,
+        "100-item AssistantTasks page must stay well below 256 KiB and MAX_FRAME, got {} bytes",
+        page_bytes.len()
+    );
+}

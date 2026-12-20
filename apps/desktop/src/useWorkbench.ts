@@ -123,6 +123,7 @@ import {
   type HostedSession,
 } from "./sessionNavigation";
 import { emitSchedulesUpdated } from "./useSchedules";
+import { emitAssistantsUpdated } from "./useAssistants";
 
 import {
   beginPredictionSend,
@@ -1725,6 +1726,9 @@ export function useWorkbench(options?: WorkbenchOptions) {
       if (event.kind === "schedules_updated") {
         emitSchedulesUpdated(targetHostId);
       }
+      if (event.kind === "assistants_updated") {
+        emitAssistantsUpdated(targetHostId);
+      }
     });
   }, []);
   const [pinCache, setPinCache] = useState(readPinnedCache);
@@ -1926,6 +1930,9 @@ export function useWorkbench(options?: WorkbenchOptions) {
                     after_runtime_seq: after.runtimeSeq,
                     ...(hello.scheduled_tasks
                       ? { subscribe_schedules: true }
+                      : {}),
+                    ...(hello.assistant_agents
+                      ? { subscribe_assistants: true }
                       : {}),
                   },
             );
@@ -3020,6 +3027,7 @@ export function useWorkbench(options?: WorkbenchOptions) {
     | "environments"
     | "agents"
     | "providers"
+    | "assistants"
     | "skills"
     | "browser"
     | "ssh"
@@ -6553,6 +6561,10 @@ export function useWorkbench(options?: WorkbenchOptions) {
     hostSupportsSchedules: (id: string) => {
       const target = hosts.find((host) => host.id === id);
       return !!target && cachedHello(target)?.scheduled_tasks === true;
+    },
+    hostSupportsAssistants: (id: string) => {
+      const target = hosts.find((host) => host.id === id);
+      return !!target && cachedHello(target)?.assistant_agents === true;
     },
     hostAgents: (id: string) => {
       const target = hosts.find((host) => host.id === id);

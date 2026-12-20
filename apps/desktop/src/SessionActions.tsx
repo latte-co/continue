@@ -3,6 +3,7 @@ import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import {
   Archive,
   ArchiveRestore,
+  Bot,
   Check,
   ArrowLeft,
   ChevronRight,
@@ -26,6 +27,7 @@ import {
   focusDetachedWindow,
   useDetachedWindows,
 } from "./detachedWindows";
+import type { AssistantsState } from "./useAssistants";
 import type { Workbench } from "./useWorkbench";
 import type { HostedSession } from "./sessionNavigation";
 import {
@@ -65,7 +67,9 @@ export function SessionActions({
   onDockTaskBack,
   close,
   state,
+  assistants,
   onCreateSchedule,
+  onOpenAssistant,
 }: {
   session: HostedSession;
   agentState: AgentSessionState;
@@ -77,7 +81,9 @@ export function SessionActions({
   onDockTaskBack?: () => void;
   close: () => void;
   state: Workbench;
+  assistants?: AssistantsState;
   onCreateSchedule?: (session: HostedSession) => void;
+  onOpenAssistant?: (hostId: string, assistantId: string) => void;
 }) {
   const detachedWindows = useDetachedWindows();
   const detachedTaskWin = findDetachedTaskWindow(
@@ -89,6 +95,7 @@ export function SessionActions({
     | "menu"
     | "rename"
     | "copy"
+    | "adopt"
     | "transcript"
     | "confirm-close"
     | "confirm-delete"
@@ -110,7 +117,8 @@ export function SessionActions({
     [],
   );
 
-  const menuView = view === "menu" || view === "copy";
+  const hostAssistants = assistants?.assistantsByHost[session.hostId] ?? [];
+  const menuView = view === "menu" || view === "copy" || view === "adopt";
   const active = ["running", "waiting"].includes(session.status);
   const hostConnected =
     (session.hostId !== state.hostId || state.connected !== false) &&
@@ -209,14 +217,48 @@ export function SessionActions({
         }}
         onClose={(fromEscape) => {
           if (busy) return;
-          if (fromEscape && view === "copy") {
+          if (fromEscape && (view === "copy" || view === "adopt")) {
             setView("menu");
             return;
           }
           close();
         }}
       >
-        {view === "copy" ? (
+        {view === "adopt" ? (
+          <>
+            <MenuRow
+              role="menuitem"
+              disabled={busy}
+              leading={<ArrowLeft size={15} />}
+              onClick={() => setView("menu")}
+            >
+              返回
+            </MenuRow>
+            <MenuSeparator />
+            {hostAssistants.map((asst) => (
+              <MenuRow
+                key={asst.id}
+                role="menuitem"
+                disabled={busy}
+                leading={<Bot size={15} />}
+                onClick={() =>
+                  void perform(async () => {
+                    if (!assistants) return;
+                    await assistants.adoptSession(
+                      session.hostId,
+                      asst.id,
+                      session.id,
+                      session.title,
+                    );
+                    onOpenAssistant?.(session.hostId, asst.id);
+                  })
+                }
+              >
+                {asst.name}
+              </MenuRow>
+            ))}
+          </>
+        ) : view === "copy" ? (
           <>
             <MenuRow
               role="menuitem"
@@ -368,6 +410,20 @@ export function SessionActions({
                   }}
                 >
                   设为定时任务…
+                </MenuRow>
+              )}
+            {hostAssistants.length > 0 &&
+              !session.archived &&
+              !session.assistant_id &&
+              session.workspace_kind !== "assistant" && (
+                <MenuRow
+                  role="menuitem"
+                  disabled={busy}
+                  leading={<Bot size={15} />}
+                  trailing={<ChevronRight size={13.5} />}
+                  onClick={() => setView("adopt")}
+                >
+                  交由助理托管…
                 </MenuRow>
               )}
             <MenuSeparator />

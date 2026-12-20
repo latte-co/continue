@@ -513,6 +513,114 @@ pub async fn fetch_provider_models(
         .map_err(|e| e.to_string())
 }
 
+pub async fn prepare_assistant_config(
+    app: tauri::AppHandle,
+    state: &Connections,
+    host_id: String,
+    mut input: continue_protocol::AssistantConfigInput,
+) -> Result<
+    (
+        continue_protocol::AssistantConfigInput,
+        continue_config::AssistantProviderGrant,
+    ),
+    String,
+> {
+    let worker_protocols = if input.worker_credential_mode
+        == continue_protocol::AssistantWorkerCredentialMode::SharedProvider
+    {
+        Some(host_agent_protocols(state, &host_id, &input.default_worker_agent).await?)
+    } else {
+        let _ = host_agent_protocols(state, &host_id, &input.default_worker_agent).await?;
+        None
+    };
+    with_readonly_store(app, move |store| {
+        let grant = store.prepare_assistant_config(&host_id, &mut input)?;
+        if let Some(protocols) = worker_protocols
+            && !protocols.contains(&input.provider_protocol)
+        {
+            anyhow::bail!(
+                "托管执行器「{}」不支持所选提供商协议，请将任务凭据切换为「沿用目标环境 CLI 配置」或更换兼容执行器",
+                input.default_worker_agent
+            );
+        }
+        Ok((input, grant))
+    })
+    .await
+}
+
+pub async fn record_assistant_grant(
+    app: tauri::AppHandle,
+    host_id: String,
+    assistant_id: String,
+    grant: continue_config::AssistantProviderGrant,
+) -> Result<(), String> {
+    with_store(app, move |store| {
+        store.record_assistant_grant(&host_id, &assistant_id, grant)
+    })
+    .await
+}
+
+pub async fn remove_assistant_grant(
+    app: tauri::AppHandle,
+    host_id: String,
+    assistant_id: String,
+) -> Result<(), String> {
+    with_store(app, move |store| {
+        store.remove_assistant_grant(&host_id, &assistant_id)
+    })
+    .await
+}
+
+pub async fn assistant_snapshots(
+    app: tauri::AppHandle,
+    host_id: String,
+    assistant_id: String,
+) -> Result<
+    (
+        Box<continue_protocol::ProviderSnapshot>,
+        Option<continue_protocol::TurnProvider>,
+    ),
+    String,
+> {
+    with_readonly_store(app, move |store| {
+        store.assistant_snapshots(&host_id, &assistant_id)
+    })
+    .await
+}
+
+pub async fn preauthorize_assistant_plan_launches(
+    app: tauri::AppHandle,
+    host_id: String,
+    assistant_id: String,
+    launches: &[continue_protocol::ApprovedPlanTaskLaunch],
+) -> Result<
+    (
+        Box<continue_protocol::ProviderSnapshot>,
+        Option<continue_protocol::TurnProvider>,
+    ),
+    String,
+> {
+    let session_ids: Vec<String> = launches.iter().map(|l| l.session_id.clone()).collect();
+    with_store(app, move |store| {
+        let view = store.view();
+        let (control, worker) = view.assistant_snapshots(&host_id, &assistant_id)?;
+        let selection = match view
+            .assistant_grant(&host_id, &assistant_id)
+            .and_then(|g| g.worker_provider_id.clone())
+        {
+            Some(provider_id) => continue_protocol::ProviderSelection::Provider { provider_id },
+            None => continue_protocol::ProviderSelection::Cli,
+        };
+        if host_id != "local" {
+            for sid in &session_ids {
+                store.record_host_session_provider(&host_id, sid, selection.clone())?;
+            }
+        }
+        Ok((control, worker))
+    })
+    .await
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -933,7 +933,8 @@ async fn remember_server_event_agents(
             );
         }
         continue_protocol::ServerEvent::SessionResyncRequired { .. }
-        | continue_protocol::ServerEvent::SchedulesUpdated { .. } => {}
+        | continue_protocol::ServerEvent::SchedulesUpdated { .. }
+        | continue_protocol::ServerEvent::AssistantsUpdated { .. } => {}
     }
 }
 async fn spawn_host_event_bridge(
@@ -1267,6 +1268,29 @@ fn request_method_name(request: &Request) -> &'static str {
         Request::ContextHubSyncGrant { .. } => "context_hub_sync_grant",
         Request::ContextHubSyncProjectPolicy { .. } => "context_hub_sync_project_policy",
         Request::ContextHubVerifyAccess { .. } => "context_hub_verify_access",
+        Request::ListAssistants => "list_assistants",
+        Request::GetAssistant { .. } => "get_assistant",
+        Request::ListAssistantTasks { .. } => "list_assistant_tasks",
+        Request::CreateAssistant { .. } => "create_assistant",
+        Request::UpdateAssistant { .. } => "update_assistant",
+        Request::GrantAssistantLease { .. } => "grant_assistant_lease",
+        Request::RefreshAssistantLease { .. } => "refresh_assistant_lease",
+        Request::RevokeAssistantLease { .. } => "revoke_assistant_lease",
+        Request::ReauthorizeAssistantProject { .. } => "reauthorize_assistant_project",
+        Request::SetAssistantPaused { .. } => "set_assistant_paused",
+        Request::WakeAssistantNow { .. } => "wake_assistant_now",
+        Request::DeleteAssistant { .. } => "delete_assistant",
+        Request::SendAssistantMessage { .. } => "send_assistant_message",
+        Request::CancelAssistantTurn { .. } => "cancel_assistant_turn",
+        Request::MarkAssistantUnread { .. } => "mark_assistant_unread",
+        Request::AssistantHistory { .. } => "assistant_history",
+        Request::PollAssistantSync { .. } => "poll_assistant_sync",
+        Request::DecideAssistantPlan { .. } => "decide_assistant_plan",
+        Request::AdoptManagedSession { .. } => "adopt_managed_session",
+        Request::SetSessionStewardship { .. } => "set_session_stewardship",
+        Request::CompactAssistantSegment { .. } => "compact_assistant_segment",
+        Request::ReadAssistantMemory { .. } => "read_assistant_memory",
+        Request::WriteAssistantMemory { .. } => "write_assistant_memory",
         Request::Providers
         | Request::SaveProvider { .. }
         | Request::DeleteProvider { .. }
@@ -1767,6 +1791,237 @@ async fn host_request(
             .await
             .request(Request::UpdateScheduledTask { task_id, input })
             .await
+    } else if let Request::CreateAssistant { input } = request {
+        let (prepared_input, grant) =
+            providers::prepare_assistant_config(app.clone(), &state, host_id.clone(), input)
+                .await?;
+        let expected_provider_id = grant.control_provider_id.clone();
+        let created = client
+            .lock()
+            .await
+            .request(Request::CreateAssistant {
+                input: prepared_input,
+            })
+            .await;
+        match created {
+            Ok(Response::AssistantDetail { detail }) => {
+                if detail.summary.provider_id != expected_provider_id {
+                    return Err("远端主机返回的助理提供商与请求不一致".into());
+                }
+                providers::record_assistant_grant(
+                    app.clone(),
+                    host_id.clone(),
+                    detail.summary.id.clone(),
+                    grant,
+                )
+                .await?;
+                Ok(Response::AssistantDetail { detail })
+            }
+            other => other,
+        }
+    } else if let Request::UpdateAssistant {
+        assistant_id,
+        input,
+    } = request
+    {
+        let (prepared_input, grant) =
+            providers::prepare_assistant_config(app.clone(), &state, host_id.clone(), input)
+                .await?;
+        let expected_provider_id = grant.control_provider_id.clone();
+        let updated = client
+            .lock()
+            .await
+            .request(Request::UpdateAssistant {
+                assistant_id: assistant_id.clone(),
+                input: prepared_input,
+            })
+            .await;
+        match updated {
+            Ok(Response::AssistantDetail { detail }) => {
+                if detail.summary.id != assistant_id
+                    || detail.summary.provider_id != expected_provider_id
+                {
+                    return Err("远端主机返回的助理标识或提供商与请求不一致".into());
+                }
+                providers::record_assistant_grant(
+                    app.clone(),
+                    host_id.clone(),
+                    assistant_id,
+                    grant,
+                )
+                .await?;
+                Ok(Response::AssistantDetail { detail })
+            }
+            other => other,
+        }
+    } else if let Request::DeleteAssistant { assistant_id } = request {
+        let deleted = client
+            .lock()
+            .await
+            .request(Request::DeleteAssistant {
+                assistant_id: assistant_id.clone(),
+            })
+            .await;
+        if matches!(deleted, Ok(Response::Ok)) {
+            let _ =
+                providers::remove_assistant_grant(app.clone(), host_id.clone(), assistant_id).await;
+        }
+        deleted
+    } else if let Request::GetAssistant { assistant_id, .. } = request {
+        // Opportunistically attach authorized snapshots on connect/open if locally granted;
+        // never fail read-only inspection if the grant is absent on another desktop machine.
+        let attached =
+            providers::assistant_snapshots(app.clone(), host_id.clone(), assistant_id.clone())
+                .await
+                .ok();
+        let (control_provider, worker_provider) = match attached {
+            Some((ctrl, worker)) => (Some(ctrl), worker),
+            None => (None, None),
+        };
+        client
+            .lock()
+            .await
+            .request(Request::GetAssistant {
+                assistant_id,
+                control_provider,
+                worker_provider,
+            })
+            .await
+    } else if let Request::SendAssistantMessage {
+        assistant_id,
+        request_id,
+        text,
+        ..
+    } = request
+    {
+        let (control_provider, _) =
+            providers::assistant_snapshots(app.clone(), host_id.clone(), assistant_id.clone())
+                .await?;
+        client
+            .lock()
+            .await
+            .request(Request::SendAssistantMessage {
+                assistant_id,
+                request_id,
+                text,
+                control_provider: Some(control_provider),
+            })
+            .await
+    } else if let Request::WakeAssistantNow {
+        assistant_id, note, ..
+    } = request
+    {
+        let (control_provider, _) =
+            providers::assistant_snapshots(app.clone(), host_id.clone(), assistant_id.clone())
+                .await?;
+        client
+            .lock()
+            .await
+            .request(Request::WakeAssistantNow {
+                assistant_id,
+                note,
+                control_provider: Some(control_provider),
+            })
+            .await
+    } else if let Request::CompactAssistantSegment { assistant_id, .. } = request {
+        let (control_provider, _) =
+            providers::assistant_snapshots(app.clone(), host_id.clone(), assistant_id.clone())
+                .await?;
+        client
+            .lock()
+            .await
+            .request(Request::CompactAssistantSegment {
+                assistant_id,
+                control_provider: Some(control_provider),
+            })
+            .await
+    } else if let Request::DecideAssistantPlan {
+        assistant_id,
+        decision_id,
+        approved,
+        approved_launches,
+        ..
+    } = request
+    {
+        let (control_provider, worker_provider) = if approved {
+            let (ctrl, worker) = providers::preauthorize_assistant_plan_launches(
+                app.clone(),
+                host_id.clone(),
+                assistant_id.clone(),
+                &approved_launches,
+            )
+            .await?;
+            (Some(ctrl), worker)
+        } else {
+            match providers::assistant_snapshots(app.clone(), host_id.clone(), assistant_id.clone())
+                .await
+            {
+                Ok((ctrl, worker)) => (Some(ctrl), worker),
+                Err(_) => (None, None),
+            }
+        };
+        client
+            .lock()
+            .await
+            .request(Request::DecideAssistantPlan {
+                assistant_id,
+                decision_id,
+                approved,
+                approved_launches,
+                control_provider,
+                worker_provider,
+            })
+            .await
+    } else if let Request::AdoptManagedSession {
+        assistant_id,
+        session_id,
+        done_when,
+    } = request
+    {
+        let adopted = client
+            .lock()
+            .await
+            .request(Request::AdoptManagedSession {
+                assistant_id,
+                session_id: session_id.clone(),
+                done_when,
+            })
+            .await;
+        if matches!(adopted, Ok(Response::AssistantDetail { .. } | Response::Ok)) {
+            state
+                .turns
+                .lock()
+                .await
+                .remove(&(host_id.clone(), session_id.clone()));
+            state.owned_instances.lock().await.remove(&(
+                host_id.clone(),
+                continue_protocol::lifecycle::Resource::AgentSession(session_id),
+            ));
+        }
+        adopted
+    } else if let Request::SetSessionStewardship { session_id, mode } = request {
+        let updated = client
+            .lock()
+            .await
+            .request(Request::SetSessionStewardship {
+                session_id: session_id.clone(),
+                mode,
+            })
+            .await;
+        if mode == continue_protocol::StewardshipMode::AssistantManaged
+            && matches!(updated, Ok(Response::Session { .. } | Response::Ok))
+        {
+            state
+                .turns
+                .lock()
+                .await
+                .remove(&(host_id.clone(), session_id.clone()));
+            state.owned_instances.lock().await.remove(&(
+                host_id.clone(),
+                continue_protocol::lifecycle::Resource::AgentSession(session_id),
+            ));
+        }
+        updated
     } else {
         client.lock().await.request(request).await
     };

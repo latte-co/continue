@@ -2969,6 +2969,7 @@ for line in sys.stdin:
                 after_state_seq: 0,
                 after_runtime_seq: None,
                 subscribe_schedules: None,
+                subscribe_assistants: None,
             })
             .await
             .unwrap();

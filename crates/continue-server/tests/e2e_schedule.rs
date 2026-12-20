@@ -235,6 +235,7 @@ async fn scheduled_task_manual_once_dedicated_session_and_claude_cron_disable() 
                 after_state_seq: 0,
                 after_runtime_seq: Some(0),
                 subscribe_schedules: Some(true),
+                subscribe_assistants: None,
             }
         )
         .await,
@@ -1202,6 +1203,7 @@ async fn legacy_client_without_schedule_subscription_never_receives_schedules_up
                 after_state_seq: 0,
                 after_runtime_seq: Some(0),
                 subscribe_schedules: None,
+                subscribe_assistants: None,
             }
         )
         .await,
@@ -1215,6 +1217,7 @@ async fn legacy_client_without_schedule_subscription_never_receives_schedules_up
                 after_state_seq: 0,
                 after_runtime_seq: Some(0),
                 subscribe_schedules: Some(true),
+                subscribe_assistants: None,
             }
         )
         .await,
@@ -1308,6 +1311,7 @@ async fn list_scales_with_large_prompts_and_rejects_new_session_queue() {
             project_id: None,
             session_id: None,
             include_disabled: true,
+            include_assistant_schedules: false,
         },
     )
     .await

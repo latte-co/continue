@@ -2589,12 +2589,14 @@ fn sync_session_at_grants(store: &Store, caller_session_id: &str) -> Result<()> 
             let Ok(ev) = serde_json::from_str::<EventKind>(&raw) else {
                 continue;
             };
-            let (text, req_id) = match ev {
-                EventKind::User { text, request_id }
-                | EventKind::QueuedMessageSent { text, request_id } => (text, request_id),
+            let (text, req_id, is_queued_event) = match ev {
+                EventKind::User { text, request_id } => (text, request_id, false),
+                EventKind::QueuedMessageSent { text, request_id } => (text, request_id, true),
                 _ => continue,
             };
-            if skip_ids.contains(&req_id) {
+            if skip_ids.contains(&req_id)
+                || !store.is_human_interactive_turn(&req_id, is_queued_event)?
+            {
                 continue;
             }
             for (host_opt, target_sid) in extract_manifest_session_refs(&text) {
@@ -5369,6 +5371,13 @@ mod tests {
             REF_MARKERS[1], sess_b.id
         );
         store
+            .db
+            .execute(
+                "INSERT INTO requests(id, session_id, text, origin_kind) VALUES (?1, ?2, ?3, 'human_interactive')",
+                params!["human-1", sess_a.id, human_prompt],
+            )
+            .unwrap();
+        store
             .event(
                 &sess_a.id,
                 EventKind::User {
@@ -5380,6 +5389,40 @@ mod tests {
         let after_at = authorized_grants(&store, "local", "本机", &sess_a.id).unwrap();
         assert!(grant_matches(&after_at, "local", "本机", None, &sess_b.id));
         assert!(!grant_matches(&after_at, "local", "本机", None, &sess_c.id));
+
+        // Automated / migrated (`legacy_unknown`, `scheduled_run`, `assistant_steward`) turns
+        // carrying `@` session mentions must fail closed and NEVER mint cross-session grants.
+        for (req_id, origin_kind) in [
+            ("legacy-1", "legacy_unknown"),
+            ("sched-1", "scheduled_run"),
+            ("asst-1", "assistant_steward"),
+        ] {
+            let auto_prompt = format!(
+                "automated{}\n[{{\"path\":\"session://local/{}\",\"type\":\"file\",\"name\":\"C\",\"offset\":0}}]",
+                REF_MARKERS[1], sess_c.id
+            );
+            store
+                .db
+                .execute(
+                    "INSERT INTO requests(id, session_id, text, origin_kind) VALUES (?1, ?2, ?3, ?4)",
+                    params![req_id, sess_a.id, auto_prompt, origin_kind],
+                )
+                .unwrap();
+            store
+                .event(
+                    &sess_a.id,
+                    EventKind::User {
+                        text: auto_prompt,
+                        request_id: req_id.into(),
+                    },
+                )
+                .unwrap();
+            let check = authorized_grants(&store, "local", "本机", &sess_a.id).unwrap();
+            assert!(
+                !grant_matches(&check, "local", "本机", None, &sess_c.id),
+                "origin_kind={origin_kind} must never mint peer_session_grants"
+            );
+        }
 
         // Inbound inter-session turn from sess_b trying to smuggle a session:// reference to sess_c
         // MUST NOT grant sess_a access to sess_c!
@@ -5446,6 +5489,13 @@ mod tests {
             REF_MARKERS[1], target_late.id, target_late.id
         );
         store
+            .db
+            .execute(
+                "INSERT INTO requests(id, session_id, text, origin_kind) VALUES (?1, ?2, ?3, 'human_interactive')",
+                params!["req-1051", caller.id, late_mention],
+            )
+            .unwrap();
+        store
             .event(
                 &caller.id,
                 EventKind::User {
@@ -5475,6 +5525,13 @@ mod tests {
             "inspect follow-up{}\n[{{\"path\":\"session://local/{}\",\"type\":\"file\",\"name\":\"Next\",\"offset\":0}}]",
             REF_MARKERS[1], target_incremental.id
         );
+        store
+            .db
+            .execute(
+                "INSERT INTO message_queue(request_id, session_id, admission, data, origin_kind) VALUES (?1, ?2, '{}', '{}', 'human_interactive')",
+                params!["req-1052", caller.id],
+            )
+            .unwrap();
         store
             .event(
                 &caller.id,

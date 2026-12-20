@@ -470,6 +470,14 @@ for line in sys.stdin:
             emit({'type':'assistant','message':{'content':[{'type':'text','text':reply_body}]}})
             emit({'type':'result','subtype':'success','is_error':False})
             continue
+        if stripped_prompt.startswith('write-file:'):
+            _,rel_path,file_body=stripped_prompt.split(':',2)
+            target=pathlib.Path(os.getcwd())/rel_path
+            target.parent.mkdir(parents=True,exist_ok=True)
+            target.write_text(file_body)
+            emit({'type':'assistant','message':{'content':[{'type':'text','text':f'wrote:{rel_path}'}]}})
+            emit({'type':'result','subtype':'success','is_error':False})
+            continue
         if stripped_prompt.startswith('sleep-echo:'):
             _,delay_ms,reply_body=stripped_prompt.split(':',2)
             time.sleep(int(delay_ms)/1000.0)

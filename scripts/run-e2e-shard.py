@@ -19,6 +19,7 @@ DEFAULT_TARGETS = (
     "e2e_peer",
     "e2e_schedule",
     "e2e_context",
+    "e2e_assistant",
 )
 
 

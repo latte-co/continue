@@ -14,6 +14,7 @@ import {
   type Draft,
 } from "./drafts";
 import {
+  Bot,
   Clock,
   Folder,
   PanelRight,
@@ -66,12 +67,18 @@ import {
   createInitialFormState,
   type ScheduleFormState,
 } from "./scheduleFormHelpers";
+import { AssistantStage, type SelectedAssistantState } from "./AssistantStage";
+import {
+  AssistantWorkspace,
+  type AssistantWorkspaceTabId,
+} from "./AssistantWorkspace";
+import { useAssistants } from "./useAssistants";
 import { useSchedules } from "./useSchedules";
 import {
   isManagedWorkspaceProjectId,
   type HostedSession,
 } from "./sessionNavigation";
-import type { Effort } from "./protocol";
+import type { AssistantDetailPayload, Effort } from "./protocol";
 import { SettingsPage } from "./SettingsPage";
 import { HostDialogs } from "./HostDialogs";
 import { SideChatRecoveryDialog } from "./SideChatRecoveryDialog";
@@ -79,7 +86,7 @@ import { SshPasswordDialog } from "./SshPasswordDialog";
 import { useWorkbench } from "./useWorkbench";
 import { wakeSessionPoll } from "./sessionEquality";
 import { useSubagents } from "./useSubagents";
-import { IconButton, SplitHandle, StageIsland, Topbar } from "./ui";
+import { Button, IconButton, SplitHandle, StageIsland, Topbar } from "./ui";
 import { latestTurnChanges } from "./transcript";
 import {
   buildCanvasTaskMessage,
@@ -136,6 +143,31 @@ export default function App() {
     hostSupportsSchedules: workbench.hostSupportsSchedules,
     hostConnectionVersions: workbench.hostConnectionVersions,
   });
+  const assistants = useAssistants({
+    hosts: workbench.hosts,
+    isHostConnected: workbench.isHostConnected,
+    hostSupportsAssistants: workbench.hostSupportsAssistants,
+    hostConnectionVersions: workbench.hostConnectionVersions,
+  });
+  const [selectedAssistant, setSelectedAssistant] =
+    useState<SelectedAssistantState | null>(null);
+  const [assistantDetail, setAssistantDetail] =
+    useState<AssistantDetailPayload | null>(null);
+  const [assistantWorkspaceVisible, setAssistantWorkspaceVisible] =
+    useState(true);
+  const [assistantWorkspaceTab, setAssistantWorkspaceTab] =
+    useState<AssistantWorkspaceTabId>("tasks");
+  const [assistantTaskSessionId, setAssistantTaskSessionId] = useState<
+    string | null
+  >(null);
+  const prevViewRevisionRef = useRef(workbench.viewRevision);
+  useEffect(() => {
+    if (prevViewRevisionRef.current !== workbench.viewRevision) {
+      prevViewRevisionRef.current = workbench.viewRevision;
+      setSelectedAssistant(null);
+    }
+  }, [workbench.viewRevision]);
+  const assistantStageActive = selectedAssistant !== null && !stageOverlayOpen;
   const [mainComposerFocus, setMainComposerFocus] = useState(0);
   const routeOrOpenSingletonTab = useCallback(
     (
@@ -190,10 +222,12 @@ export default function App() {
         hostId: detail.hostId,
         projectId: detail.projectId,
       });
+      setSelectedAssistant(null);
       workbench.setSettingsReturnToProject(false);
       workbench.setModal("context");
     };
     const onOpenPage = () => {
+      setSelectedAssistant(null);
       workbench.setSettingsReturnToProject(false);
       workbench.setModal("context");
     };
@@ -1520,7 +1554,15 @@ export default function App() {
     !workbench.modal && !dialogOpen ? (
       <SessionMenuButton
         state={workbench}
+        assistants={assistants}
         onCreateSchedule={openScheduleForSession}
+        onOpenAssistant={(targetHostId, targetAssistantId) =>
+          setSelectedAssistant({
+            mode: "view",
+            hostId: targetHostId,
+            assistantId: targetAssistantId,
+          })
+        }
         onDetachTask={
           session && !session.archived
             ? () => void detachTaskSession({ ...session, hostId })
@@ -1577,13 +1619,32 @@ export default function App() {
             subagents={subagents}
             schedules={schedules}
             contextAlertCount={contextAlertCount}
+            assistants={assistants}
+            selectedAssistant={selectedAssistant}
             historyPending={historyPending}
             statusCenter={sidebarOpen ? statusCenter : null}
             onOpenSchedules={() => {
+              setSelectedAssistant(null);
               setScheduleNav({ view: "list" });
               workbench.setModal("schedules");
             }}
             onCreateSchedule={openScheduleForSession}
+            onSelectAssistant={(targetHostId, targetAssistantId) => {
+              workbench.setModal(null);
+              setSelectedAssistant({
+                mode: "view",
+                hostId: targetHostId,
+                assistantId: targetAssistantId,
+              });
+            }}
+            onStartCreateAssistant={(defaultHostId) => {
+              workbench.setModal(null);
+              setSelectedAssistant({
+                mode: "create",
+                hostId: defaultHostId,
+              });
+            }}
+            onClearAssistantSelection={() => setSelectedAssistant(null)}
             onDetachSession={(target) => void detachTaskSession(target)}
           />
           <SplitHandle
@@ -1593,16 +1654,108 @@ export default function App() {
             onPointerDown={(e) => resize(e, "left")}
           />
           <StageIsland>
+            {assistantStageActive && selectedAssistant && (
+              <>
+                <AssistantStage
+                  selection={selectedAssistant}
+                  hosts={workbench.hosts}
+                  projects={workbench.projects}
+                  hostAgents={workbench.hostAgents}
+                  isHostConnected={workbench.isHostConnected}
+                  hostSupportsAssistants={workbench.hostSupportsAssistants}
+                  assistants={assistants}
+                  workspaceVisible={
+                    assistantWorkspaceVisible &&
+                    selectedAssistant.mode === "view"
+                  }
+                  onToggleWorkspace={() =>
+                    setAssistantWorkspaceVisible((v) => !v)
+                  }
+                  onInspectWorkspaceTab={(tab, taskSessionId) => {
+                    setAssistantWorkspaceTab(tab);
+                    if (taskSessionId) {
+                      setAssistantTaskSessionId(taskSessionId);
+                    }
+                    setAssistantWorkspaceVisible(true);
+                  }}
+                  onSelectAssistant={(targetHostId, targetAssistantId) =>
+                    setSelectedAssistant({
+                      mode: "view",
+                      hostId: targetHostId,
+                      assistantId: targetAssistantId,
+                    })
+                  }
+                  onCancelCreate={() => setSelectedAssistant(null)}
+                  onOpenWorkerSession={(targetHostId, targetSessionId) => {
+                    setSelectedAssistant(null);
+                    void workbench
+                      .openSessionById(targetHostId, targetSessionId)
+                      .catch((cause) => setError(message(cause)));
+                  }}
+                  onOpenProviderSettings={() => {
+                    workbench.setSettingsReturnToProject(false);
+                    workbench.setSettingsTab("providers");
+                    workbench.setModal("settings");
+                  }}
+                  onDetailLoaded={setAssistantDetail}
+                  sidebarControls={
+                    !sidebarOpen ? (
+                      <>
+                        <div className="topbar-controls">
+                          {statusCenter}
+                          <SidebarToggle toggle={toggleSidebar} />
+                        </div>
+                        <span className="titlebar-divider" aria-hidden="true" />
+                      </>
+                    ) : null
+                  }
+                />
+                {selectedAssistant.mode === "view" && (
+                  <>
+                    <SplitHandle
+                      label="调整助理工作区宽度"
+                      className="resize-handle workspace-resize"
+                      hidden={!assistantWorkspaceVisible}
+                      onPointerDown={(e) => resize(e, "right")}
+                    />
+                    <AssistantWorkspace
+                      hostId={selectedAssistant.hostId}
+                      detail={assistantDetail}
+                      projects={workbench.projects}
+                      visible={assistantWorkspaceVisible}
+                      activeTab={assistantWorkspaceTab}
+                      onTabChange={setAssistantWorkspaceTab}
+                      selectedTaskSessionId={assistantTaskSessionId}
+                      onSelectTaskSessionId={setAssistantTaskSessionId}
+                      onOpenWorkerSession={(targetHostId, targetSessionId) => {
+                        setSelectedAssistant(null);
+                        void workbench
+                          .openSessionById(targetHostId, targetSessionId)
+                          .catch((cause) => setError(message(cause)));
+                      }}
+                      onClose={() => setAssistantWorkspaceVisible(false)}
+                    />
+                  </>
+                )}
+              </>
+            )}
             <main
               id="conversation-panel"
-              hidden={stageOverlayOpen}
+              hidden={stageOverlayOpen || assistantStageActive}
               className={`main${conversationHidden ? " conversation-hidden" : ""}`}
               role={merged ? "tabpanel" : undefined}
               aria-labelledby={
                 merged ? "conversation-workspace-tab" : undefined
               }
-              aria-hidden={conversationHidden || stageOverlayOpen || undefined}
-              inert={conversationHidden || stageOverlayOpen}
+              aria-hidden={
+                conversationHidden ||
+                stageOverlayOpen ||
+                assistantStageActive ||
+                undefined
+              }
+              inert={
+                conversationHidden || stageOverlayOpen || assistantStageActive
+              }
             >
               <Topbar
                 className="topbar"
@@ -1681,6 +1834,74 @@ export default function App() {
                   )}
                 </div>
               </Topbar>
+              {session?.assistant_id && (
+                <div
+                  className="stewardship-banner"
+                  role="region"
+                  aria-label="助理托管状态"
+                >
+                  <div className="stewardship-banner-info">
+                    <Bot size={14} />
+                    {session.stewardship_mode === "human_takeover" ? (
+                      <span>
+                        已人工接管（助理{" "}
+                        <strong>
+                          {assistants.assistantsByHost[hostId]?.find(
+                            (a) => a.id === session.assistant_id,
+                          )?.name ?? "助理"}
+                        </strong>{" "}
+                        暂停自动干预）
+                      </span>
+                    ) : (
+                      <span>
+                        由助理{" "}
+                        <strong>
+                          {assistants.assistantsByHost[hostId]?.find(
+                            (a) => a.id === session.assistant_id,
+                          )?.name ?? "助理"}
+                        </strong>{" "}
+                        托管中
+                      </span>
+                    )}
+                  </div>
+                  <div className="stewardship-banner-actions">
+                    <Button
+                      size="xs"
+                      variant="ghost"
+                      onClick={() => {
+                        if (!session.assistant_id) return;
+                        setSelectedAssistant({
+                          mode: "view",
+                          hostId,
+                          assistantId: session.assistant_id,
+                        });
+                      }}
+                    >
+                      返回助理对话
+                    </Button>
+                    <Button
+                      size="xs"
+                      variant="subtle"
+                      onClick={() => {
+                        const nextMode =
+                          session.stewardship_mode === "human_takeover"
+                            ? "assistant_managed"
+                            : "human_takeover";
+                        void assistants
+                          .setStewardship(hostId, session.id, nextMode)
+                          .then(() => {
+                            wakeSessionPoll(hostId, session.id);
+                          })
+                          .catch((cause) => setError(message(cause)));
+                      }}
+                    >
+                      {session.stewardship_mode === "human_takeover"
+                        ? "交回助理继续托管"
+                        : "暂停托管并接管"}
+                    </Button>
+                  </div>
+                </div>
+              )}
               <Conversation
                 confirmQueuedSend={workbench.confirmQueuedSend}
                 composerPrediction={workbench.composerPrediction}
@@ -1872,7 +2093,9 @@ export default function App() {
             <SplitHandle
               label="调整工作区宽度"
               className="resize-handle workspace-resize"
-              hidden={!panel || merged || stageOverlayOpen}
+              hidden={
+                !panel || merged || stageOverlayOpen || assistantStageActive
+              }
               onPointerDown={(e) => resize(e, "right")}
             />
             <Workspace
@@ -1981,7 +2204,10 @@ export default function App() {
               hostName={host.name}
               project={workspaceProject}
               visible={
-                panel && workbench.modal !== "settings" && !stageOverlayOpen
+                panel &&
+                workbench.modal !== "settings" &&
+                !stageOverlayOpen &&
+                !assistantStageActive
               }
               connected={connected}
               close={() => {
@@ -2178,6 +2404,14 @@ export default function App() {
         <SettingsPage
           state={workbench}
           active={workbench.modal === "settings"}
+          assistants={assistants}
+          onSelectAssistant={(targetHostId, targetAssistantId) =>
+            setSelectedAssistant({
+              mode: "view",
+              hostId: targetHostId,
+              assistantId: targetAssistantId,
+            })
+          }
           onCreateSkill={(targetHostId) => {
             if (!workbench.hosts.some((target) => target.id === targetHostId)) {
               setError("技能所在主机已移除");

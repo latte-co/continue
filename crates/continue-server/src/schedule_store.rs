@@ -364,6 +364,7 @@ impl Store {
         project_id: Option<&str>,
         session_id: Option<&str>,
         include_disabled: bool,
+        include_assistant_schedules: bool,
     ) -> Result<Vec<ScheduledTask>> {
         let mut stmt = self.db.prepare_cached(
             "SELECT
@@ -382,13 +383,19 @@ impl Store {
              WHERE (?1 IS NULL OR t.project_id = ?1)
                AND (?2 IS NULL OR t.target_session_id = ?2 OR t.created_by_session_id = ?2)
                AND (?3 = 1 OR t.status = 'enabled')
+               AND (?4 = 1 OR t.owner_assistant_id IS NULL)
              ORDER BY
                 CASE t.status WHEN 'enabled' THEN 0 WHEN 'auto_paused' THEN 1 WHEN 'paused' THEN 2 ELSE 3 END,
                 COALESCE(t.next_run_at, 9e18) ASC,
                 t.updated_at DESC",
         )?;
         let rows = stmt.query_map(
-            params![project_id, session_id, if include_disabled { 1 } else { 0 }],
+            params![
+                project_id,
+                session_id,
+                i32::from(include_disabled),
+                i32::from(include_assistant_schedules)
+            ],
             |row| Ok(self.map_scheduled_task_row(row, true)),
         )?;
         let mut out = Vec::new();

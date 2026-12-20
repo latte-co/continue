@@ -14,6 +14,8 @@ pub enum WorkspaceKind {
     General,
     /// Host-managed isolated directory for a project-less scheduled task.
     Schedule,
+    /// Host-managed memory directory for a persistent Assistant (`workspaces/assistants/<id>`).
+    Assistant,
 }
 
 /// Trigger specification for a scheduled task.

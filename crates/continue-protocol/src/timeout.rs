@@ -85,12 +85,14 @@ impl RpcTier {
 /// Exhaustive match (no wildcard) guarantees every future RPC chooses a deliberate tier.
 pub fn rpc_tier(request: &Request) -> RpcTier {
     match request {
-        Request::PollSync { wait_ms, .. } => match *wait_ms {
-            Some(ms) if ms > 0 => RpcTier::LongPoll {
-                wait_ms: ms.min(MAX_LONG_POLL_WAIT_MS),
-            },
-            _ => RpcTier::Fast,
-        },
+        Request::PollSync { wait_ms, .. } | Request::PollAssistantSync { wait_ms, .. } => {
+            match *wait_ms {
+                Some(ms) if ms > 0 => RpcTier::LongPoll {
+                    wait_ms: ms.min(MAX_LONG_POLL_WAIT_MS),
+                },
+                _ => RpcTier::Fast,
+            }
+        }
         Request::Diff { .. }
         | Request::Changes { .. }
         | Request::ChangeSummary { .. }
@@ -116,7 +118,9 @@ pub fn rpc_tier(request: &Request) -> RpcTier {
         | Request::SetSkillState { .. }
         | Request::InstallSkill { .. }
         | Request::ImportSkillFiles { .. }
-        | Request::ContextRefresh { .. } => RpcTier::HeavyIo,
+        | Request::ContextRefresh { .. }
+        | Request::ReadAssistantMemory { .. }
+        | Request::WriteAssistantMemory { .. } => RpcTier::HeavyIo,
         Request::Hello { .. }
         | Request::Send { .. }
         | Request::SendQueued { .. }
@@ -171,7 +175,22 @@ pub fn rpc_tier(request: &Request) -> RpcTier {
         | Request::ContextSaveProjectConfig { .. }
         | Request::ContextBindPeer { .. }
         | Request::ContextSetConnectorEnabled { .. }
-        | Request::ContextTestConnector { .. } => RpcTier::Control,
+        | Request::ContextTestConnector { .. }
+        | Request::CreateAssistant { .. }
+        | Request::UpdateAssistant { .. }
+        | Request::GrantAssistantLease { .. }
+        | Request::RefreshAssistantLease { .. }
+        | Request::RevokeAssistantLease { .. }
+        | Request::ReauthorizeAssistantProject { .. }
+        | Request::SetAssistantPaused { .. }
+        | Request::WakeAssistantNow { .. }
+        | Request::DeleteAssistant { .. }
+        | Request::SendAssistantMessage { .. }
+        | Request::CancelAssistantTurn { .. }
+        | Request::DecideAssistantPlan { .. }
+        | Request::AdoptManagedSession { .. }
+        | Request::SetSessionStewardship { .. }
+        | Request::CompactAssistantSegment { .. } => RpcTier::Control,
         Request::ComposerPrediction { .. }
         | Request::Projects
         | Request::Terminals { .. }
@@ -230,14 +249,19 @@ pub fn rpc_tier(request: &Request) -> RpcTier {
         | Request::StageContextSnapshots { .. }
         | Request::ContextHubSyncGrant { .. }
         | Request::ContextHubSyncProjectPolicy { .. }
-        | Request::ContextHubVerifyAccess { .. } => RpcTier::Fast,
+        | Request::ContextHubVerifyAccess { .. }
+        | Request::ListAssistants
+        | Request::GetAssistant { .. }
+        | Request::ListAssistantTasks { .. }
+        | Request::MarkAssistantUnread { .. }
+        | Request::AssistantHistory { .. } => RpcTier::Fast,
     }
 }
 
 /// Classify a serialized wire method name (including private lifecycle & peer requests).
 pub fn rpc_tier_for_method(method: &str, wait_ms: Option<u64>) -> RpcTier {
     match method {
-        "poll_sync" => match wait_ms {
+        "poll_sync" | "poll_assistant_sync" => match wait_ms {
             Some(ms) if ms > 0 => RpcTier::LongPoll {
                 wait_ms: ms.min(MAX_LONG_POLL_WAIT_MS),
             },
@@ -268,7 +292,9 @@ pub fn rpc_tier_for_method(method: &str, wait_ms: Option<u64>) -> RpcTier {
         | "set_skill_state"
         | "install_skill"
         | "import_skill_files"
-        | "context_refresh" => RpcTier::HeavyIo,
+        | "context_refresh"
+        | "read_assistant_memory"
+        | "write_assistant_memory" => RpcTier::HeavyIo,
         "hello"
         | "prepare_upgrade"
         | "claim_resources"
@@ -326,7 +352,22 @@ pub fn rpc_tier_for_method(method: &str, wait_ms: Option<u64>) -> RpcTier {
         | "context_save_project_config"
         | "context_bind_peer"
         | "context_set_connector_enabled"
-        | "context_test_connector" => RpcTier::Control,
+        | "context_test_connector"
+        | "create_assistant"
+        | "update_assistant"
+        | "grant_assistant_lease"
+        | "refresh_assistant_lease"
+        | "revoke_assistant_lease"
+        | "reauthorize_assistant_project"
+        | "set_assistant_paused"
+        | "wake_assistant_now"
+        | "delete_assistant"
+        | "send_assistant_message"
+        | "cancel_assistant_turn"
+        | "decide_assistant_plan"
+        | "adopt_managed_session"
+        | "set_session_stewardship"
+        | "compact_assistant_segment" => RpcTier::Control,
         "server_status"
         | "register_peer_bridge"
         | "enable_multiplexing"
@@ -388,7 +429,12 @@ pub fn rpc_tier_for_method(method: &str, wait_ms: Option<u64>) -> RpcTier {
         | "stage_context_snapshots"
         | "context_hub_sync_grant"
         | "context_hub_sync_project_policy"
-        | "context_hub_verify_access" => RpcTier::Fast,
+        | "context_hub_verify_access"
+        | "list_assistants"
+        | "get_assistant"
+        | "list_assistant_tasks"
+        | "mark_assistant_unread"
+        | "assistant_history" => RpcTier::Fast,
         // Unknown future methods default safely to Control rather than Fast.
         _ => RpcTier::Control,
     }
