@@ -1549,12 +1549,48 @@ impl Store {
         self.get_assistant_detail(state_dir, assistant_id)
     }
 
+    /// Removes `assistant_projects` bindings and aborts queued tasks when a user removes a project from Continue.
+    pub(crate) fn revoke_assistant_grants_for_removed_project(
+        &self,
+        project_id: &str,
+    ) -> Result<()> {
+        let affected_assistants: Vec<String> = self
+            .db
+            .prepare("SELECT assistant_id FROM assistant_projects WHERE project_id = ?1")?
+            .query_map([project_id], |r| r.get(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        self.db.execute(
+            "DELETE FROM assistant_projects WHERE project_id = ?1",
+            [project_id],
+        )?;
+        let ts = now();
+        for aid in &affected_assistants {
+            self.db.execute(
+                "UPDATE assistants SET state_seq = state_seq + 1, updated_at = ?2 WHERE id = ?1",
+                params![aid, ts],
+            )?;
+            self.abort_incompatible_queued_tasks_for_assistant(aid)?;
+        }
+        if !affected_assistants.is_empty() {
+            self.state_hub.bump_assistants();
+        }
+        Ok(())
+    }
+
     /// Re-verify a project's live canonical path fingerprint before any Assistant inspection or dispatch.
     pub fn verify_assistant_project_access(
         &self,
         assistant_id: &str,
         project_id: &str,
     ) -> Result<(continue_protocol::Project, String)> {
+        let is_hidden: bool = self.db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM hidden_projects WHERE project_id = ?1)",
+            [project_id],
+            |r| r.get(0),
+        )?;
+        if is_hidden {
+            bail!("关联项目已被移除，助理无权访问");
+        }
         let row: Option<(String, String)> = self
             .db
             .prepare_cached(
@@ -1903,6 +1939,7 @@ impl Store {
                  FROM assistant_projects ap
                  LEFT JOIN projects p ON p.id = ap.project_id
                  WHERE ap.assistant_id = ?1
+                   AND NOT EXISTS(SELECT 1 FROM hidden_projects hp WHERE hp.project_id = ap.project_id)
                  ORDER BY ap.rowid ASC",
             )?
             .query_map([assistant_id], |r| {
@@ -2000,6 +2037,7 @@ impl Store {
                  FROM assistant_projects ap
                  LEFT JOIN projects p ON p.id = ap.project_id
                  WHERE ap.assistant_id = ?1
+                   AND NOT EXISTS(SELECT 1 FROM hidden_projects hp WHERE hp.project_id = ap.project_id)
                  ORDER BY ap.rowid ASC",
             )?
             .query_map([assistant_id], |r| {
@@ -2385,6 +2423,35 @@ impl Store {
             .query_row(params![assistant_id, request_id], |r| r.get(0))?)
     }
 
+    /// Look up the original user message body by `(assistant_id, request_id)` directly from
+    /// `assistant_events`, independent of the 48-event prompt history window or segment rotations.
+    pub fn assistant_user_message_text(
+        &self,
+        assistant_id: &str,
+        request_id: &str,
+    ) -> Result<Option<String>> {
+        let raw: Option<String> = self
+            .db
+            .prepare_cached(
+                "SELECT payload_json
+                 FROM assistant_events
+                 WHERE assistant_id = ?1
+                   AND kind = 'user_message'
+                   AND json_extract(payload_json, '$.request_id') = ?2
+                 ORDER BY seq DESC
+                 LIMIT 1",
+            )?
+            .query_row(params![assistant_id, request_id], |r| r.get(0))
+            .optional()?;
+        let Some(raw) = raw else {
+            return Ok(None);
+        };
+        match serde_json::from_str::<AssistantEventKind>(&raw)? {
+            AssistantEventKind::UserMessage { text, .. } => Ok(Some(text)),
+            _ => Ok(None),
+        }
+    }
+
     pub fn assistant_history(
         &self,
         assistant_id: &str,
@@ -2492,6 +2559,18 @@ impl Store {
         assistant_id: &str,
         max_events: usize,
     ) -> Result<(Option<String>, Vec<AssistantEvent>)> {
+        self.active_segment_history_for_prompt(assistant_id, max_events, None)
+    }
+
+    /// Reads up to `max_events` historical events in `active_segment_id` while excluding both the
+    /// active turn's triggering `UserMessage` (fetched independently by `request_id`) and any
+    /// unstarted future `UserMessage` rows still waiting in the serial wake queue.
+    pub fn active_segment_history_for_prompt(
+        &self,
+        assistant_id: &str,
+        max_events: usize,
+        active_user_req_id: Option<&str>,
+    ) -> Result<(Option<String>, Vec<AssistantEvent>)> {
         let (segment_id, handoff_json): (String, Option<String>) = self
             .db
             .query_row(
@@ -2504,32 +2583,48 @@ impl Store {
             )
             .optional()?
             .context("助理不存在")?;
-        let fetch_limit = i64::try_from(max_events.clamp(1, 200)).unwrap_or(64);
+        let target_len = max_events.clamp(1, 200);
         let mut stmt = self.db.prepare_cached(
             "SELECT seq, at, payload_json
              FROM assistant_events
              WHERE assistant_id = ?1 AND segment_id = ?2
-             ORDER BY seq DESC
-             LIMIT ?3",
+             ORDER BY seq DESC",
         )?;
-        let rows = stmt
-            .query_map(params![assistant_id, segment_id, fetch_limit], |r| {
-                Ok((
-                    r.get::<_, i64>(0)?,
-                    r.get::<_, f64>(1)?,
-                    r.get::<_, String>(2)?,
-                ))
-            })?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        let mut events = Vec::with_capacity(rows.len());
-        for (seq, at, raw) in rows {
+        let rows = stmt.query_map(params![assistant_id, segment_id], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, f64>(1)?,
+                r.get::<_, String>(2)?,
+            ))
+        })?;
+        let mut started_user_reqs: HashSet<String> = HashSet::new();
+        let mut events = Vec::with_capacity(target_len);
+        for row in rows {
+            let (seq, at, raw) = row?;
+            let parsed: AssistantEventKind = serde_json::from_str(&raw)?;
+            if let AssistantEventKind::WakeStarted {
+                source: AssistantWakeSource::UserMessage { request_id },
+                ..
+            } = &parsed
+            {
+                started_user_reqs.insert(request_id.clone());
+            }
+            if let AssistantEventKind::UserMessage { request_id, .. } = &parsed
+                && (active_user_req_id == Some(request_id.as_str())
+                    || !started_user_reqs.contains(request_id))
+            {
+                continue;
+            }
             events.push(AssistantEvent {
                 seq: u64::try_from(seq.max(0)).unwrap_or(0),
                 assistant_id: assistant_id.to_owned(),
                 segment_id: segment_id.clone(),
                 at,
-                event: serde_json::from_str(&raw)?,
+                event: parsed,
             });
+            if events.len() >= target_len {
+                break;
+            }
         }
         events.reverse();
         Ok((handoff_json, events))
@@ -4180,6 +4275,96 @@ impl Store {
             }
         }
         Ok(self.get_managed_task(&session.id).ok())
+    }
+
+    /// Unified read-authorization gate for whether `assistant_id`'s Brain is currently permitted to
+    /// extract summaries, dispatch automatic task wakes, or include `session_id` in LLM prompts.
+    pub fn is_session_authorized_for_assistant_brain(
+        &self,
+        assistant_id: &str,
+        session_id: &str,
+    ) -> Result<bool> {
+        let Ok(session) = self.session(session_id) else {
+            return Ok(false);
+        };
+        Ok(self
+            .verify_assistant_session_inspect_access(assistant_id, &session)
+            .is_ok())
+    }
+
+    /// Lists up to `max_items` recently settled managed tasks whose underlying project/workspace
+    /// authorization and original canonical path fingerprint are currently valid for `assistant_id`.
+    pub fn list_authorized_settled_tasks_for_brain(
+        &self,
+        assistant_id: &str,
+        max_items: usize,
+    ) -> Result<Vec<ManagedTaskRecord>> {
+        let mut out = Vec::with_capacity(max_items);
+        let mut cursor: Option<ManagedTaskCursor> = None;
+        for _ in 0..4 {
+            let (page, next) = self.list_assistant_tasks(
+                assistant_id,
+                ManagedTaskFilter::Settled,
+                Some(32),
+                cursor.as_ref(),
+            )?;
+            for task in page {
+                if self.is_session_authorized_for_assistant_brain(assistant_id, &task.session_id)? {
+                    out.push(task);
+                    if out.len() >= max_items {
+                        return Ok(out);
+                    }
+                }
+            }
+            if next.is_none() {
+                break;
+            }
+            cursor = next;
+        }
+        Ok(out)
+    }
+
+    /// Finds an authorized settled sibling task in the same `plan_id` when a newly settled task's
+    /// own project authorization was revoked mid-run, so remaining authorized tasks in the batch
+    /// can still be summarized without leaking anything from the revoked task.
+    pub fn find_authorized_settled_sibling_in_plan(
+        &self,
+        assistant_id: &str,
+        settled_session_id: &str,
+    ) -> Result<Option<ManagedTaskRecord>> {
+        let plan_id: Option<String> = self
+            .db
+            .query_row(
+                "SELECT plan_id FROM assistant_managed_tasks
+                 WHERE session_id = ?1 AND assistant_id = ?2",
+                params![settled_session_id, assistant_id],
+                |r| r.get(0),
+            )
+            .optional()?
+            .flatten();
+        let Some(pid) = plan_id else {
+            return Ok(None);
+        };
+        let sibling_sids: Vec<String> = self
+            .db
+            .prepare(
+                "SELECT session_id FROM assistant_managed_tasks
+                 WHERE assistant_id = ?1
+                   AND plan_id = ?2
+                   AND session_id <> ?3
+                   AND status IN ('accepted', 'failed', 'stopped')
+                 ORDER BY updated_at DESC, session_id DESC",
+            )?
+            .query_map(params![assistant_id, pid, settled_session_id], |r| r.get(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        for sid in sibling_sids {
+            if self.is_session_authorized_for_assistant_brain(assistant_id, &sid)?
+                && let Ok(rec) = self.get_managed_task(&sid)
+            {
+                return Ok(Some(rec));
+            }
+        }
+        Ok(None)
     }
 
     /// Reads the latest turn of a `Session` in reverse (`ORDER BY seq DESC`), coalescing streaming

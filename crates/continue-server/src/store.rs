@@ -2157,6 +2157,7 @@ impl Store {
         if paused > 0 {
             self.state_hub.bump_schedules();
         }
+        self.revoke_assistant_grants_for_removed_project(id)?;
         Ok(())
     }
     pub fn has_active_sessions(&self) -> Result<bool> {

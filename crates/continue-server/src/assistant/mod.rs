@@ -17,7 +17,7 @@ use continue_config::reqwest;
 use continue_protocol::{
     AssistantConfigInput, AssistantDecisionItem, AssistantEventKind, AssistantLeasePayload,
     AssistantLeaseState, AssistantStatus, AssistantWakeSource, AssistantWorkerCredentialMode,
-    ChangeAttributionState, ManagedTaskFilter, ManagedTaskStatus, ProviderProtocol,
+    ChangeAttributionState, ManagedTaskStatus, ProjectAuthorizationState, ProviderProtocol,
     ProviderSelection, ProviderSnapshot, Request, Response, Status, TurnProvider,
 };
 use http_llm::{BrainTurnMessage, HttpAuthFailed, complete_control_step};
@@ -595,6 +595,11 @@ impl AssistantHub {
             if is_paused && !matches!(source, AssistantWakeSource::UserMessage { .. }) {
                 return Ok(None);
             }
+            if let AssistantWakeSource::ManagedTaskEvent { session_id, .. } = &source
+                && !d.is_session_authorized_for_assistant_brain(&assistant_id, session_id)?
+            {
+                return Ok(None);
+            }
 
             // Lock hierarchy: `service.database` -> `wake_slots` / `deferred_wakes` / `ephemeral_creds`.
             // Neither `wake_slots` nor `deferred_wakes` ever acquires `service.database`.
@@ -685,10 +690,19 @@ impl AssistantHub {
         } else {
             Vec::new()
         };
-        let has_unserved_deferred = self
+        if !deferred_list.is_empty() {
+            for src in deferred_list {
+                let _ = self.trigger_wake(service, assistant_id.to_owned(), src);
+            }
+        }
+        let still_has_deferred = self
             .deferred_wakes
             .lock()
             .is_ok_and(|map| map.get(assistant_id).is_some_and(|q| !q.is_empty()));
+        let has_active_wake = self
+            .wake_slots
+            .lock()
+            .is_ok_and(|slots| slots.contains_key(assistant_id));
         let has_ready_queued_worker = db(&service.database, |d| {
             let sids = d.queued_managed_task_session_ids()?;
             for sid in sids {
@@ -702,20 +716,15 @@ impl AssistantHub {
             Ok(false)
         })
         .unwrap_or(false);
-
-        let needs_status_heal = deferred_list.is_empty()
-            && !has_unserved_deferred
+        let needs_status_heal = !has_active_wake
+            && !still_has_deferred
             && (!has_ready_queued_worker || can_worker)
             && db(&service.database, |d| {
                 Ok(d.get_assistant_summary(assistant_id)
                     .is_ok_and(|s| s.status == AssistantStatus::AwaitingCredentials))
             })
             .unwrap_or(false);
-        if !deferred_list.is_empty() {
-            for src in deferred_list {
-                let _ = self.trigger_wake(service, assistant_id.to_owned(), src);
-            }
-        } else if needs_status_heal {
+        if needs_status_heal {
             let _ = db(&service.database, |d| {
                 let open_decisions = !d.list_open_assistant_decisions(assistant_id, 1)?.is_empty();
                 d.set_assistant_status(
@@ -940,6 +949,13 @@ async fn run_brain_wake_worker(
                     if is_paused && !matches!(candidate, AssistantWakeSource::UserMessage { .. }) {
                         continue;
                     }
+                    if let AssistantWakeSource::ManagedTaskEvent { session_id, .. } = &candidate
+                        && !d
+                            .is_session_authorized_for_assistant_brain(&assistant_id, session_id)
+                            .unwrap_or(false)
+                    {
+                        continue;
+                    }
                     break Some(candidate);
                 }
             } else {
@@ -1093,10 +1109,17 @@ fn build_brain_prompt_context(
 
         let mut projects_desc = Vec::new();
         for scope in &detail.config.authorized_projects {
-            if let Ok(p) = d.project(&scope.project_id) {
+            if scope.auth_state == ProjectAuthorizationState::Valid {
+                if let Ok(p) = d.project(&scope.project_id) {
+                    projects_desc.push(format!(
+                        "- `{}` (project_id: `{}`, path: `{}`, auth_state: `Valid`)",
+                        p.name, p.id, p.path
+                    ));
+                }
+            } else {
                 projects_desc.push(format!(
-                    "- `{}` (project_id: `{}`, path: `{}`, auth_state: `{:?}`)",
-                    p.name, p.id, p.path, scope.auth_state
+                    "- (project_id: `{}`, auth_state: `{:?}`，目录授权已失效，待用户重新确认)",
+                    scope.project_id, scope.auth_state
                 ));
             }
         }
@@ -1120,6 +1143,9 @@ fn build_brain_prompt_context(
 
         let mut active_lines = Vec::new();
         for t in &detail.active_tasks {
+            if !d.is_session_authorized_for_assistant_brain(assistant_id, &t.session_id)? {
+                continue;
+            }
             active_lines.push(format!(
                 "- [{:?}] `{}` (session_id: `{}`, agent: `{}`, stewardship: `{:?}`, attribution: `{:?}`)",
                 t.status,
@@ -1130,8 +1156,7 @@ fn build_brain_prompt_context(
                 t.attribution_state
             ));
         }
-        let (recent_settled, _) =
-            d.list_assistant_tasks(assistant_id, ManagedTaskFilter::Settled, Some(8), None)?;
+        let recent_settled = d.list_authorized_settled_tasks_for_brain(assistant_id, 8)?;
         for t in &recent_settled {
             active_lines.push(format!(
                 "- [已结束 {:?}] `{}` (session_id: `{}`, files: {:?}, +{:0}/-{:0}, attribution: `{:?}`, verdict: {})",
@@ -1149,18 +1174,34 @@ fn build_brain_prompt_context(
         let dynamic_system = format!(
             "## 已授权项目列表\n{}\n\n## 当前与最近托管任务\n{}",
             if projects_desc.is_empty() {
-                "（未绑定特定项目，允许通用工作区：true）".to_owned()
+                format!(
+                    "（当前无已授权项目，允许通用工作区：{}）",
+                    detail.config.allow_general_workspace
+                )
             } else {
                 projects_desc.join("\n")
             },
             if active_lines.is_empty() {
-                "（暂无托管任务）".to_owned()
+                "（暂无已授权范围内的托管任务）".to_owned()
             } else {
                 active_lines.join("\n")
             }
         );
 
-        let (handoff_opt, seg_events) = d.active_segment_events_for_prompt(assistant_id, 48)?;
+        let active_user_req_id = match source {
+            AssistantWakeSource::UserMessage { request_id } => Some(request_id.as_str()),
+            _ => None,
+        };
+        let trailing_active_user_text = match active_user_req_id {
+            Some(req_id) => Some(
+                d.assistant_user_message_text(assistant_id, req_id)?
+                    .with_context(|| format!("未找到请求 {req_id} 对应的用户消息记录"))?,
+            ),
+            None => None,
+        };
+
+        let (handoff_opt, seg_events) =
+            d.active_segment_history_for_prompt(assistant_id, 48, active_user_req_id)?;
         let mut messages = Vec::new();
         if let Some(handoff) = handoff_opt {
             messages.push(BrainTurnMessage::User {
@@ -1172,35 +1213,10 @@ fn build_brain_prompt_context(
             });
         }
 
-        let active_user_req_id = match source {
-            AssistantWakeSource::UserMessage { request_id } => Some(request_id.as_str()),
-            _ => None,
-        };
-        let mut started_user_reqs = HashSet::new();
-        for ev in &seg_events {
-            if let AssistantEventKind::WakeStarted {
-                source: AssistantWakeSource::UserMessage { request_id },
-                ..
-            } = &ev.event
-            {
-                started_user_reqs.insert(request_id.clone());
-            }
-        }
-        let mut trailing_active_user_text: Option<String> = None;
-
         for ev in seg_events {
             match ev.event {
-                AssistantEventKind::UserMessage { request_id, text } => {
-                    if active_user_req_id == Some(request_id.as_str()) {
-                        trailing_active_user_text = Some(text);
-                    } else if active_user_req_id.is_some()
-                        && !started_user_reqs.contains(&request_id)
-                    {
-                        // Deferred to its own queued `UserMessage` turn in `wake_slots.pending`.
-                        continue;
-                    } else {
-                        messages.push(BrainTurnMessage::User { text });
-                    }
+                AssistantEventKind::UserMessage { text, .. } => {
+                    messages.push(BrainTurnMessage::User { text });
                 }
                 AssistantEventKind::AssistantText { text, .. } => {
                     messages.push(BrainTurnMessage::Assistant {
@@ -1239,10 +1255,15 @@ fn build_brain_prompt_context(
                 session_id,
                 task_title,
                 detail,
-            } => Some(format!(
-                "【托管任务状态更新】任务「{task_title}」（session_id: `{session_id}`）已结束：{detail}\n\
-                 请调用 `task_inspect` 核对结果（注意检查 `attribution_state`），并调用 `post_to_user` 向用户汇总进展与下一步建议。"
-            )),
+            } => {
+                if !d.is_session_authorized_for_assistant_brain(assistant_id, session_id)? {
+                    bail!("关联项目或工作区授权已撤销，已中止自动任务汇总唤醒");
+                }
+                Some(format!(
+                    "【托管任务状态更新】任务「{task_title}」（session_id: `{session_id}`）已结束：{detail}\n\
+                     请调用 `task_inspect` 核对结果（注意检查 `attribution_state`），并调用 `post_to_user` 向用户汇总进展与下一步建议。"
+                ))
+            }
             AssistantWakeSource::ManualPatrol => Some(
                 "【手动巡检触发】请检查当前已授权项目与托管任务状态，并用 `post_to_user` 汇报简明进展。".into(),
             ),
@@ -1880,7 +1901,20 @@ async fn reconcile_active_managed_tasks(service: &Service) -> Result<()> {
                     Status::Failed | Status::Unknown => ManagedTaskStatus::Failed,
                     _ => unreachable!(),
                 };
-                let verdict = extract_latest_session_summary(service, &sid, session.status.clone());
+                let can_read_session = db(&service.database, |d| {
+                    d.is_session_authorized_for_assistant_brain(&assistant_id, &sid)
+                })
+                .unwrap_or(false);
+                let verdict = if can_read_session {
+                    extract_latest_session_summary(
+                        service,
+                        &assistant_id,
+                        &sid,
+                        session.status.clone(),
+                    )
+                } else {
+                    Some("关联项目或工作区授权已变更或撤销，未读取会话输出".into())
+                };
                 if mode == "human_takeover" {
                     let takeover_status = match session.status {
                         Status::Failed | Status::Unknown => ManagedTaskStatus::Failed,
@@ -1904,8 +1938,11 @@ async fn reconcile_active_managed_tasks(service: &Service) -> Result<()> {
                     continue;
                 }
 
-                let attribution =
-                    compute_task_attribution(service, &sid, user_project_id.as_deref()).await;
+                let attribution = if can_read_session {
+                    compute_task_attribution(service, &sid, user_project_id.as_deref()).await
+                } else {
+                    ChangeAttributionState::SharedOrIncomplete
+                };
                 let settled = db(&service.database, |d| {
                     d.settle_managed_task_from_worker(
                         &sid,
@@ -1947,19 +1984,41 @@ async fn reconcile_active_managed_tasks(service: &Service) -> Result<()> {
                 })
                 .unwrap_or(0);
 
-                if remaining_active == 0 || target_status == ManagedTaskStatus::Failed {
+                if can_read_session {
+                    if remaining_active == 0 || target_status == ManagedTaskStatus::Failed {
+                        let detail = format!(
+                            "状态={:?}, 归属={:?}, 摘要={}",
+                            record.status,
+                            record.attribution_state,
+                            record.last_verdict.as_deref().unwrap_or("无")
+                        );
+                        let _ = service.assistants.trigger_wake(
+                            service,
+                            assistant_id,
+                            AssistantWakeSource::ManagedTaskEvent {
+                                session_id: sid,
+                                task_title: record.title,
+                                detail,
+                            },
+                        );
+                    }
+                } else if remaining_active == 0
+                    && let Ok(Some(sibling)) = db(&service.database, |d| {
+                        d.find_authorized_settled_sibling_in_plan(&assistant_id, &sid)
+                    })
+                {
                     let detail = format!(
                         "状态={:?}, 归属={:?}, 摘要={}",
-                        record.status,
-                        record.attribution_state,
-                        record.last_verdict.as_deref().unwrap_or("无")
+                        sibling.status,
+                        sibling.attribution_state,
+                        sibling.last_verdict.as_deref().unwrap_or("无")
                     );
                     let _ = service.assistants.trigger_wake(
                         service,
                         assistant_id,
                         AssistantWakeSource::ManagedTaskEvent {
-                            session_id: sid,
-                            task_title: record.title,
+                            session_id: sibling.session_id,
+                            task_title: sibling.title,
                             detail,
                         },
                     );
@@ -2026,10 +2085,14 @@ async fn compute_task_attribution(
 
 fn extract_latest_session_summary(
     service: &Service,
+    assistant_id: &str,
     session_id: &str,
     session_status: Status,
 ) -> Option<String> {
     db(&service.database, |d| {
+        if !d.is_session_authorized_for_assistant_brain(assistant_id, session_id)? {
+            return Ok(None);
+        }
         Ok(d.latest_session_turn_digest(session_id, session_status)?
             .summary_verdict)
     })

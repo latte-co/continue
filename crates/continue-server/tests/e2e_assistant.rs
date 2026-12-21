@@ -4231,3 +4231,421 @@ async fn paused_waking_blocks_launch_config_mismatch_stays_idle_and_unstarted_ta
     assert_eq!(post_b.status, ManagedTaskStatus::Stopped);
     assert!(!repo.path().join("deployed-b.txt").exists());
 }
+
+#[tokio::test]
+async fn queued_20_messages_preserve_exact_prompts_beyond_48_events_and_mid_run_project_revocation_isolates_brain_context()
+ {
+    let keep_repo = tempfile::tempdir().unwrap();
+    let revoke_repo = tempfile::tempdir().unwrap();
+    std::fs::write(keep_repo.path().join("README.md"), "# Keep Project\n").unwrap();
+    std::fs::write(revoke_repo.path().join("README.md"), "# Revoke Project\n").unwrap();
+    let revoke_repo_canonical = revoke_repo
+        .path()
+        .canonicalize()
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+
+    let host = Host::start().await;
+    let mut client = host.client().await;
+    let keep_proj = match ask(
+        &mut client,
+        Request::AddProject {
+            path: keep_repo.path().to_string_lossy().into_owned(),
+            name: Some("KeepProj".into()),
+        },
+    )
+    .await
+    {
+        Response::Project { project } => project,
+        other => panic!("unexpected: {other:?}"),
+    };
+    let revoke_proj = match ask(
+        &mut client,
+        Request::AddProject {
+            path: revoke_repo.path().to_string_lossy().into_owned(),
+            name: Some("SecretRevokedProj".into()),
+        },
+    )
+    .await
+    {
+        Response::Project { project } => project,
+        other => panic!("unexpected: {other:?}"),
+    };
+
+    // Part A: Queue 20 consecutive messages while Turn 1 is slowed down, with each turn emitting
+    // `WakeStarted` + `ControlTool(memory_read)` + `AssistantText` + `TurnState` (4 events/turn,
+    // >75 events after `UserMessage #20`), and verify the Brain receives every single exact prompt
+    // `QUEUED_EXACT_PROMPT_01`..=`QUEUED_EXACT_PROMPT_20` in order with zero fallback prompts!
+    let turn1_entered = Arc::new(AtomicUsize::new(0));
+    let turn1_entered_clone = turn1_entered.clone();
+    let release_turn1 = Arc::new(AtomicUsize::new(0));
+    let release_turn1_clone = release_turn1.clone();
+    let observed_user_prompts: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let observed_prompts_clone = observed_user_prompts.clone();
+    let raw_request_bodies: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let raw_bodies_clone = raw_request_bodies.clone();
+    let revoke_pid_for_brain = revoke_proj.id.clone();
+
+    let brain = ProgrammableBrainServer::start(move |body, idx| {
+        let raw_body = serde_json::to_string(body).unwrap();
+        raw_bodies_clone.lock().unwrap().push(raw_body);
+
+        let messages = body["messages"].as_array().cloned().unwrap_or_default();
+        let last_msg = messages.last().cloned().unwrap_or(Value::Null);
+        let last_str = serde_json::to_string(&last_msg).unwrap();
+
+        if last_str.contains("tool_result") {
+            return json!({
+                "id": format!("m_done_{idx}"),
+                "type": "message",
+                "role": "assistant",
+                "content": [{ "type": "text", "text": format!("已完成工具步骤 #{idx}") }],
+                "stop_reason": "end_turn"
+            });
+        }
+
+        // Extract the exact final user text string delivered to the model on step 1 of this turn.
+        let user_text = if let Some(s) = last_msg["content"].as_str() {
+            s.to_owned()
+        } else if let Some(arr) = last_msg["content"].as_array() {
+            arr.iter()
+                .filter_map(|b| b["text"].as_str())
+                .collect::<Vec<_>>()
+                .join("")
+        } else {
+            String::new()
+        };
+
+        if user_text.starts_with("QUEUED_EXACT_PROMPT_") {
+            observed_prompts_clone
+                .lock()
+                .unwrap()
+                .push(user_text.clone());
+            if user_text == "QUEUED_EXACT_PROMPT_01" {
+                turn1_entered_clone.store(1, Ordering::SeqCst);
+                let wait_until = Instant::now() + Duration::from_secs(5);
+                while release_turn1_clone.load(Ordering::SeqCst) == 0 && Instant::now() < wait_until
+                {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+            }
+            // Invoke `memory_read` so every turn generates 4 events (`WakeStarted`, `ControlTool`,
+            // `AssistantText`, `TurnState`), pushing messages 13..=20 well past the 48-event window.
+            return json!({
+                "id": format!("m_tool_{idx}"),
+                "type": "message",
+                "role": "assistant",
+                "content": [{
+                    "type": "tool_use",
+                    "id": format!("t_mem_{idx}"),
+                    "name": "memory_read",
+                    "input": { "rel_path": "MEMORY.md" }
+                }],
+                "stop_reason": "tool_use"
+            });
+        }
+
+        if user_text.contains("PLAN_ON_REVOKED_PROJ") {
+            return json!({
+                "id": format!("m_plan_{idx}"),
+                "type": "message",
+                "role": "assistant",
+                "content": [{
+                    "type": "tool_use",
+                    "id": format!("t_plan_{idx}"),
+                    "name": "propose_task_plan",
+                    "input": {
+                        "title": "待撤权项目慢任务",
+                        "items": [{
+                            "item_id": "rev-item-1",
+                            "project_id": revoke_pid_for_brain,
+                            "title": "秘密撤权目录执行项",
+                            "goal_prompt": "queue-slow",
+                            "done_when": "完成慢任务"
+                        }]
+                    }
+                }],
+                "stop_reason": "tool_use"
+            });
+        }
+
+        json!({
+            "id": format!("m_plain_{idx}"),
+            "type": "message",
+            "role": "assistant",
+            "content": [{ "type": "text", "text": "已汇总当前仍受权的项目状态。" }],
+            "stop_reason": "end_turn"
+        })
+    })
+    .await;
+
+    let snap = brain.snapshot_with_id("prov-brain-1");
+    let mut cfg_input = base_assistant_input(
+        "二十条排队与撤权隔离管家",
+        vec![keep_proj.id.clone(), revoke_proj.id.clone()],
+    );
+    cfg_input.provider_name = snap.provider.name.clone();
+    let assistant_id = match ask(
+        &mut client,
+        Request::CreateAssistant {
+            input: cfg_input.clone(),
+        },
+    )
+    .await
+    {
+        Response::AssistantDetail { detail } => detail.summary.id,
+        other => panic!("unexpected: {other:?}"),
+    };
+
+    // Submit message #01, wait until Turn 1 is actively inside HTTP step 1, then queue #02..=#20!
+    assert!(matches!(
+        ask(
+            &mut client,
+            Request::SendAssistantMessage {
+                assistant_id: assistant_id.clone(),
+                request_id: "q-req-01".into(),
+                text: "QUEUED_EXACT_PROMPT_01".into(),
+                control_provider: Some(snap.clone()),
+            },
+        )
+        .await,
+        Response::Accepted { duplicate: false }
+    ));
+    let enter_deadline = Instant::now() + Duration::from_secs(5);
+    while turn1_entered.load(Ordering::SeqCst) == 0 {
+        assert!(
+            Instant::now() < enter_deadline,
+            "timed out waiting for Turn 1 HTTP request"
+        );
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+
+    for n in 2..=20 {
+        let resp = ask(
+            &mut client,
+            Request::SendAssistantMessage {
+                assistant_id: assistant_id.clone(),
+                request_id: format!("q-req-{n:02}"),
+                text: format!("QUEUED_EXACT_PROMPT_{n:02}"),
+                control_provider: Some(snap.clone()),
+            },
+        )
+        .await;
+        assert!(
+            matches!(resp, Response::Accepted { duplicate: false }),
+            "message #{n} must be accepted: {resp:?}"
+        );
+    }
+
+    // Release Turn 1 and wait for all 20 queued turns to drain and return to `ArmedIdle`.
+    release_turn1.store(1, Ordering::SeqCst);
+    let drain_deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        let Response::AssistantDetail { detail } = ask(
+            &mut client,
+            Request::GetAssistant {
+                assistant_id: assistant_id.clone(),
+                control_provider: None,
+                worker_provider: None,
+            },
+        )
+        .await
+        else {
+            panic!("detail");
+        };
+        if detail.summary.status == AssistantStatus::ArmedIdle {
+            break;
+        }
+        assert!(
+            Instant::now() < drain_deadline,
+            "timed out draining 20 queued messages; status={:?}, observed={}",
+            detail.summary.status,
+            observed_user_prompts.lock().unwrap().len()
+        );
+        tokio::time::sleep(Duration::from_millis(40)).await;
+    }
+
+    let expected_prompts: Vec<String> = (1..=20)
+        .map(|n| format!("QUEUED_EXACT_PROMPT_{n:02}"))
+        .collect();
+    let actual_prompts = observed_user_prompts.lock().unwrap().clone();
+    assert_eq!(
+        actual_prompts, expected_prompts,
+        "every single one of the 20 queued messages must reach the Brain verbatim in order"
+    );
+
+    // Part B: Mid-run project revocation!
+    // 1. Propose and approve a slow Worker task on `revoke_proj`.
+    let _ = ask(
+        &mut client,
+        Request::SendAssistantMessage {
+            assistant_id: assistant_id.clone(),
+            request_id: "req-plan-revoke".into(),
+            text: "PLAN_ON_REVOKED_PROJ".into(),
+            control_provider: Some(snap.clone()),
+        },
+    )
+    .await;
+    let revoke_decision_id = {
+        let dl = Instant::now() + Duration::from_secs(6);
+        loop {
+            let Response::AssistantDetail { detail } = ask(
+                &mut client,
+                Request::GetAssistant {
+                    assistant_id: assistant_id.clone(),
+                    control_provider: None,
+                    worker_provider: None,
+                },
+            )
+            .await
+            else {
+                panic!("detail");
+            };
+            if let Some(AssistantDecisionItem::TaskPlan { decision_id, .. }) =
+                detail.pending_decisions.first()
+            {
+                break decision_id.clone();
+            }
+            assert!(Instant::now() < dl, "waiting for revoke plan decision");
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+    };
+
+    let revoked_worker_sid = uuid::Uuid::new_v4().to_string();
+    let _ = ask(
+        &mut client,
+        Request::DecideAssistantPlan {
+            assistant_id: assistant_id.clone(),
+            decision_id: revoke_decision_id,
+            approved: true,
+            approved_launches: vec![ApprovedPlanTaskLaunch {
+                item_id: "rev-item-1".into(),
+                session_id: revoked_worker_sid.clone(),
+            }],
+            control_provider: Some(snap.clone()),
+            worker_provider: Some(TurnProvider::Cli),
+        },
+    )
+    .await;
+    let _ = wait(&mut client, &revoked_worker_sid, Status::Running).await;
+
+    // 2. While Worker is actively Running, remove `revoke_proj` from the Assistant's authorized_projects!
+    let mut reduced_cfg = cfg_input.clone();
+    reduced_cfg.authorized_projects = vec![AssistantProjectScope {
+        project_id: keep_proj.id.clone(),
+        auth_state: ProjectAuthorizationState::Valid,
+        watch_git: continue_protocol::AssistantWatchMode::Off,
+        watch_doc_globs: Vec::new(),
+    }];
+    assert!(matches!(
+        ask(
+            &mut client,
+            Request::UpdateAssistant {
+                assistant_id: assistant_id.clone(),
+                input: reduced_cfg,
+            },
+        )
+        .await,
+        Response::AssistantDetail { .. }
+    ));
+
+    // Clear recorded Brain request bodies right after revocation so we inspect EVERY post-revocation Brain request!
+    raw_request_bodies.lock().unwrap().clear();
+
+    // 3. Release the Worker on `revoke_repo` so it emits `QUEUE_HEAD_COMPLETE` AFTER revocation and finishes!
+    std::fs::write(revoke_repo.path().join("queue-release"), "go").unwrap();
+    let _ = wait(&mut client, &revoked_worker_sid, Status::Completed).await;
+
+    // Wait until Supervisor settles the managed task record.
+    let settle_dl = Instant::now() + Duration::from_secs(6);
+    let settled_revoked_task = loop {
+        let Response::AssistantTasks { tasks, .. } = ask(
+            &mut client,
+            Request::ListAssistantTasks {
+                assistant_id: assistant_id.clone(),
+                filter: ManagedTaskFilter::Settled,
+                limit: Some(10),
+                before: None,
+            },
+        )
+        .await
+        else {
+            panic!("tasks");
+        };
+        if let Some(found) = tasks
+            .into_iter()
+            .find(|t| t.session_id == revoked_worker_sid)
+        {
+            break found;
+        }
+        assert!(
+            Instant::now() < settle_dl,
+            "waiting for revoked task settlement"
+        );
+        tokio::time::sleep(Duration::from_millis(35)).await;
+    };
+    let verdict_text = settled_revoked_task.last_verdict.unwrap_or_default();
+    assert!(
+        !verdict_text.contains("QUEUE_HEAD_COMPLETE")
+            && !verdict_text.contains("QUEUE_HEAD_WAITING"),
+        "Supervisor must NOT extract post-revocation Worker output into last_verdict: {verdict_text}"
+    );
+
+    // Give Supervisor a window to ensure no automatic post-completion wake was fired for the revoked project.
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    assert!(
+        raw_request_bodies.lock().unwrap().is_empty(),
+        "revoked project task completion must not trigger an automatic summary wake to the Brain"
+    );
+
+    // 4. Send an explicit follow-up message to the Assistant so `build_brain_prompt_context` runs and calls the LLM!
+    let _ = ask(
+        &mut client,
+        Request::SendAssistantMessage {
+            assistant_id: assistant_id.clone(),
+            request_id: "req-post-revoke-check".into(),
+            text: "请汇报当前项目与任务进展".into(),
+            control_provider: Some(snap.clone()),
+        },
+    )
+    .await;
+    let post_dl = Instant::now() + Duration::from_secs(6);
+    loop {
+        if !raw_request_bodies.lock().unwrap().is_empty() {
+            let Response::AssistantDetail { detail } = ask(
+                &mut client,
+                Request::GetAssistant {
+                    assistant_id: assistant_id.clone(),
+                    control_provider: None,
+                    worker_provider: None,
+                },
+            )
+            .await
+            else {
+                panic!("detail");
+            };
+            if detail.summary.status == AssistantStatus::ArmedIdle {
+                break;
+            }
+        }
+        assert!(Instant::now() < post_dl, "waiting for post-revocation turn");
+        tokio::time::sleep(Duration::from_millis(35)).await;
+    }
+
+    let post_revoke_bodies = raw_request_bodies.lock().unwrap().clone();
+    assert!(!post_revoke_bodies.is_empty());
+    for (i, raw_req) in post_revoke_bodies.iter().enumerate() {
+        assert!(
+            !raw_req.contains("QUEUE_HEAD_COMPLETE") && !raw_req.contains("QUEUE_HEAD_WAITING"),
+            "post-revocation Brain request #{i} leaked Worker reply: {raw_req}"
+        );
+        assert!(
+            !raw_req.contains(&revoke_repo_canonical)
+                && !raw_req.contains("SecretRevokedProj")
+                && !raw_req.contains(&revoked_worker_sid)
+                && !raw_req.contains("秘密撤权目录执行项"),
+            "post-revocation Brain request #{i} leaked revoked project or task metadata: {raw_req}"
+        );
+    }
+}

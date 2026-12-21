@@ -511,6 +511,19 @@ async fn git_structured_filtered_diff(
     state_dir: Option<&Path>,
     cached: bool,
 ) -> Result<(String, bool)> {
+    git_structured_filtered_diff_inner(root, canonical_root, state_dir, cached, || {}).await
+}
+
+async fn git_structured_filtered_diff_inner<F>(
+    root: &Path,
+    canonical_root: &Path,
+    state_dir: Option<&Path>,
+    cached: bool,
+    between_phases: F,
+) -> Result<(String, bool)>
+where
+    F: FnOnce(),
+{
     let mut list_args = vec![
         "diff",
         "--relative",
@@ -536,7 +549,6 @@ async fn git_structured_filtered_diff(
     };
 
     let mut records = complete.split('\0');
-    let mut saw_protected = false;
     let mut seen = std::collections::HashSet::new();
     let mut allowed_paths = Vec::new();
     while let Some(status) = records.next() {
@@ -559,7 +571,6 @@ async fn git_structured_filtered_diff(
         if is_relative_path_protected(canonical_root, path, state_dir)
             || orig_path.is_some_and(|p| is_relative_path_protected(canonical_root, p, state_dir))
         {
-            saw_protected = true;
             continue;
         }
         if !path.is_empty() && seen.insert(path.to_owned()) {
@@ -567,24 +578,10 @@ async fn git_structured_filtered_diff(
         }
     }
 
+    between_phases();
+
     if allowed_paths.is_empty() {
         return Ok((String::new(), truncated));
-    }
-
-    if !saw_protected && !truncated {
-        let mut diff_args = vec![
-            "diff",
-            "--relative",
-            "--no-color",
-            "--no-ext-diff",
-            "--no-textconv",
-            "--no-renames",
-        ];
-        if cached {
-            diff_args.push("--cached");
-        }
-        diff_args.extend(["--", "."]);
-        return git(root, &diff_args).await;
     }
 
     let mut out = String::new();
@@ -1144,6 +1141,115 @@ mod tests {
                 .await
                 .unwrap()
                 .1
+        );
+    }
+
+    #[tokio::test]
+    async fn diff_never_leaks_protected_file_modified_between_listing_and_patch_render() {
+        let home = tempfile::tempdir().unwrap();
+        let root = home.path();
+        let state_dir = root.join(".latte/continue/data");
+        let config_dir = root.join(".latte/continue/config");
+        std::fs::create_dir_all(&state_dir).unwrap();
+        std::fs::create_dir_all(&config_dir).unwrap();
+
+        git(root, &["init"]).await.unwrap();
+        git(root, &["config", "user.email", "test@latte.local"])
+            .await
+            .unwrap();
+        git(root, &["config", "user.name", "Latte Test"])
+            .await
+            .unwrap();
+
+        let public_file = root.join("README.md");
+        let protected_cfg = config_dir.join("providers.json");
+        let protected_lease = state_dir.join("lease.json");
+        std::fs::write(&public_file, "initial public\n").unwrap();
+        std::fs::write(&protected_cfg, "{\"token\":\"initial\"}\n").unwrap();
+        std::fs::write(&protected_lease, "{\"lease\":\"initial\"}\n").unwrap();
+        git(
+            root,
+            &[
+                "add",
+                "-f",
+                "README.md",
+                ".latte/continue/config/providers.json",
+                ".latte/continue/data/lease.json",
+            ],
+        )
+        .await
+        .unwrap();
+        git(root, &["commit", "-m", "seed"]).await.unwrap();
+
+        // Phase 1 (`--name-status -z`) sees ONLY `README.md` modified (zero protected files dirty!).
+        std::fs::write(&public_file, "updated public line\n").unwrap();
+
+        let canonical_root = root.canonicalize().unwrap();
+        let cfg_for_hook = protected_cfg.clone();
+        let (unstaged_diff, _) = git_structured_filtered_diff_inner(
+            root,
+            &canonical_root,
+            Some(&state_dir),
+            false,
+            move || {
+                // Concurrently modify a tracked protected file AFTER Phase 1 listing and BEFORE Phase 2 diff!
+                std::fs::write(
+                    &cfg_for_hook,
+                    "{\"token\":\"TOCTOU_UNSTAGED_SECRET_8812\"}\n",
+                )
+                .unwrap();
+            },
+        )
+        .await
+        .unwrap();
+
+        assert!(
+            unstaged_diff.contains("+updated public line"),
+            "expected allowed public diff, got: {unstaged_diff}"
+        );
+        assert!(
+            !unstaged_diff.contains("TOCTOU_UNSTAGED_SECRET_8812")
+                && !unstaged_diff.contains("providers.json"),
+            "protected file modified between Phase 1 and Phase 2 leaked into unstaged diff: {unstaged_diff}"
+        );
+
+        // Also verify staged (`--cached`) two-phase race where a tracked protected file is staged mid-flight.
+        git(
+            root,
+            &["checkout", "--", ".latte/continue/config/providers.json"],
+        )
+        .await
+        .unwrap();
+        git(root, &["add", "README.md"]).await.unwrap();
+        let root_for_hook = root.to_path_buf();
+        let lease_for_hook = protected_lease.clone();
+        let (staged_diff, _) = git_structured_filtered_diff_inner(
+            root,
+            &canonical_root,
+            Some(&state_dir),
+            true,
+            move || {
+                std::fs::write(
+                    &lease_for_hook,
+                    "{\"lease\":\"TOCTOU_STAGED_SECRET_9923\"}\n",
+                )
+                .unwrap();
+                let status = std::process::Command::new("git")
+                    .args(["add", "-f", ".latte/continue/data/lease.json"])
+                    .current_dir(&root_for_hook)
+                    .status()
+                    .unwrap();
+                assert!(status.success());
+            },
+        )
+        .await
+        .unwrap();
+
+        assert!(staged_diff.contains("+updated public line"));
+        assert!(
+            !staged_diff.contains("TOCTOU_STAGED_SECRET_9923")
+                && !staged_diff.contains("lease.json"),
+            "protected file staged between Phase 1 and Phase 2 leaked into staged diff: {staged_diff}"
         );
     }
 }
