@@ -586,6 +586,31 @@ fn peer_query_selector(query: &continue_protocol::peer::Query) -> (Option<&str>,
         Query::DeliverNotice { host_id, .. }
         | Query::DeliverMessage { host_id, .. }
         | Query::Watch { host_id, .. } => (Some(host_id.as_str()), true, false),
+        Query::ContextPeers { .. } => (None, false, false),
+        Query::ContextSearch {
+            target_host_id,
+            include_global,
+            ..
+        } => {
+            if *include_global && target_host_id.is_none() {
+                (Some("local"), false, false)
+            } else {
+                (target_host_id.as_deref(), false, false)
+            }
+        }
+        Query::ContextRead {
+            target_host_id,
+            uri,
+            ..
+        } => {
+            let sel = target_host_id.as_deref().or_else(|| {
+                uri.strip_prefix("ctx://")
+                    .and_then(|rest| rest.split('/').next())
+                    .map(|h| if h == "global" { "local" } else { h })
+            });
+            (sel, false, false)
+        }
+        Query::ContextResolve { .. } => (Some("local"), false, false),
     }
 }
 
@@ -701,9 +726,18 @@ fn peer_handler_for_host(
                 .map(|h| h.name.trim().to_owned())
                 .filter(|name| !name.is_empty())
                 .unwrap_or_else(|| "本机".to_owned());
+            let is_context_query = matches!(
+                query,
+                continue_protocol::peer::Query::ContextPeers { .. }
+                    | continue_protocol::peer::Query::ContextSearch { .. }
+                    | continue_protocol::peer::Query::ContextRead { .. }
+                    | continue_protocol::peer::Query::ContextResolve { .. }
+            );
             let need_local = !hosts_only
-                && target_selector
-                    .is_none_or(|sel| selector_matches_host(sel, &origin, "local", &local_name));
+                && (is_context_query
+                    || target_selector.is_none_or(|sel| {
+                        selector_matches_host(sel, &origin, "local", &local_name)
+                    }));
             let local_primary = state.clients.lock().await.get("local").cloned();
             let local_lane = if hosts_only {
                 local_primary
@@ -783,9 +817,10 @@ fn peer_handler_for_host(
                     host_name
                 };
                 let need_this_host = !hosts_only
-                    && target_selector.is_none_or(|sel| {
-                        selector_matches_host(sel, &origin, &host_id, &effective_name)
-                    });
+                    && ((is_context_query && host_id == origin)
+                        || target_selector.is_none_or(|sel| {
+                            selector_matches_host(sel, &origin, &host_id, &effective_name)
+                        }));
                 let primary = state.clients.lock().await.get(&host_id).cloned();
                 let lane = if hosts_only {
                     primary
@@ -1213,6 +1248,25 @@ fn request_method_name(request: &Request) -> &'static str {
         Request::RunScheduledTaskNow { .. } => "run_scheduled_task_now",
         Request::ListScheduledRuns { .. } => "list_scheduled_runs",
         Request::PreviewSchedule { .. } => "preview_schedule",
+        Request::ContextCatalog { .. } => "context_catalog",
+        Request::ContextSearch { .. } => "context_search",
+        Request::ContextRead { .. } => "context_read",
+        Request::ContextResolveUrl { .. } => "context_resolve_url",
+        Request::ContextUpsertNote { .. } => "context_upsert_note",
+        Request::ContextDeleteItem { .. } => "context_delete_item",
+        Request::ContextRefresh { .. } => "context_refresh",
+        Request::ContextSaveProjectConfig { .. } => "context_save_project_config",
+        Request::ContextSaveEnvDefaults { .. } => "context_save_env_defaults",
+        Request::ContextBindPeer { .. } => "context_bind_peer",
+        Request::ContextUnbindPeer { .. } => "context_unbind_peer",
+        Request::ContextSetConnectorEnabled { .. } => "context_set_connector_enabled",
+        Request::ContextTestConnector { .. } => "context_test_connector",
+        Request::ContextGetTaskState { .. } => "context_get_task_state",
+        Request::ContextUpdateTaskState { .. } => "context_update_task_state",
+        Request::StageContextSnapshots { .. } => "stage_context_snapshots",
+        Request::ContextHubSyncGrant { .. } => "context_hub_sync_grant",
+        Request::ContextHubSyncProjectPolicy { .. } => "context_hub_sync_project_policy",
+        Request::ContextHubVerifyAccess { .. } => "context_hub_verify_access",
         Request::Providers
         | Request::SaveProvider { .. }
         | Request::DeleteProvider { .. }

@@ -119,8 +119,10 @@ function collector(projectPath?: string, state = newState()) {
       for (const entry of parsed.references) {
         if (
           !entry.sessionRef &&
+          !entry.contextRef &&
           !entry.quoteRef &&
           !entry.path.startsWith("session://") &&
+          !entry.path.startsWith("ctx://") &&
           !entry.path.startsWith("quote://")
         ) {
           file(entry.path, entry.name, false, entry.directory, entry.name);

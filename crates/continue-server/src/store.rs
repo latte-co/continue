@@ -2018,7 +2018,26 @@ impl Store {
             self.project_former_paths(project_id)?,
         ))
     }
-    pub fn remove_project(&self, id: &str) -> Result<()> {
+    pub fn find_hidden_project_by_path(&self, path: &Path) -> Result<Option<String>> {
+        let (_, canonical_path) = Self::canonical_project_path(path)?;
+        let Some(existing) = self
+            .all_projects()?
+            .into_iter()
+            .find(|p| p.path == canonical_path)
+        else {
+            return Ok(None);
+        };
+        if self.project_kind(&existing.id)? != WorkspaceKind::Project {
+            return Ok(None);
+        }
+        let is_hidden: bool = self.db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM hidden_projects WHERE project_id=?1)",
+            [&existing.id],
+            |row| row.get(0),
+        )?;
+        Ok(is_hidden.then_some(existing.id))
+    }
+    pub fn validate_remove_project(&self, id: &str) -> Result<()> {
         if self.project_kind(id)? != WorkspaceKind::Project {
             bail!("系统托管工作区不支持移除");
         }
@@ -2030,6 +2049,10 @@ impl Store {
         {
             bail!("项目中还有运行中的任务，请等待完成或停止后再移除");
         }
+        Ok(())
+    }
+    pub fn remove_project(&self, id: &str) -> Result<()> {
+        self.validate_remove_project(id)?;
         self.db.execute(
             "INSERT OR IGNORE INTO hidden_projects(project_id) VALUES(?1)",
             [id],

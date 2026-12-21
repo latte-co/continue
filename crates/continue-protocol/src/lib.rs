@@ -1,8 +1,10 @@
 //! Versioned, agent-independent desktop/host wire contract.
+pub mod context;
 pub mod lifecycle;
 pub mod peer;
 pub mod schedule;
 pub mod timeout;
+pub use context::*;
 pub use schedule::*;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -1673,6 +1675,183 @@ pub enum Request {
         #[ts(optional)]
         count: Option<u32>,
     },
+    ContextCatalog {
+        scope: ContextScopeKind,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        project_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        connector_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        query: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        limit: Option<u32>,
+    },
+    ContextSearch {
+        query: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        scope: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        project_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        session_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        connector_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        kind: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        limit: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        peer_caller: Option<ContextPeerGrantCaller>,
+    },
+    ContextRead {
+        uri: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        project_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        session_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        section: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        offset: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        full_body: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        peer_caller: Option<ContextPeerGrantCaller>,
+    },
+    ContextResolveUrl {
+        url_or_uri: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        project_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        session_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        connector_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        peer_caller: Option<ContextPeerGrantCaller>,
+    },
+    ContextUpsertNote {
+        scope: ContextScopeKind,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        project_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        note_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        existing_uri: Option<String>,
+        title: String,
+        body: String,
+    },
+    ContextDeleteItem {
+        uri: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        project_id: Option<String>,
+    },
+    ContextRefresh {
+        scope: ContextScopeKind,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        project_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        uri: Option<String>,
+    },
+    ContextSaveProjectConfig {
+        input: ProjectContextConfigInput,
+    },
+    ContextSaveEnvDefaults {
+        default_global_connectors: Vec<String>,
+    },
+    ContextBindPeer {
+        project_id: String,
+        peer_host_id: String,
+        peer_host_name: String,
+        peer_project_id: String,
+        peer_project_name: String,
+        peer_project_path: String,
+        peer_path_fingerprint: String,
+    },
+    ContextUnbindPeer {
+        project_id: String,
+        peer_host_id: String,
+        peer_project_id: String,
+    },
+    ContextSetConnectorEnabled {
+        connector_id: String,
+        enabled: bool,
+    },
+    ContextTestConnector {
+        connector_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        resolve_target: Option<String>,
+    },
+    ContextGetTaskState {
+        session_id: String,
+    },
+    ContextUpdateTaskState {
+        patch: TaskContextPatch,
+    },
+    StageContextSnapshots {
+        session_id: String,
+        items: Vec<ContextItemDetail>,
+    },
+    ContextHubSyncGrant {
+        origin_host_id: String,
+        origin_project_id: String,
+        origin_path_fingerprint: String,
+        target_host_id: String,
+        target_project_id: String,
+        target_path_fingerprint: String,
+        #[serde(default)]
+        revoke: bool,
+    },
+    ContextHubSyncProjectPolicy {
+        host_id: String,
+        project_id: String,
+        path_fingerprint: String,
+        inherit_env_defaults: bool,
+        #[serde(default)]
+        enabled_global_connectors: Vec<String>,
+        #[serde(default)]
+        disabled_global_connectors: Vec<String>,
+        #[serde(default)]
+        bootstrap_only: bool,
+    },
+    ContextHubVerifyAccess {
+        origin_host_id: String,
+        origin_project_id: String,
+        origin_path_fingerprint: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        target_host_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        target_project_id: Option<String>,
+    },
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "snake_case")]
@@ -2153,6 +2332,8 @@ pub enum Response {
         managed_workspaces: bool,
         #[serde(default)]
         scheduled_tasks: bool,
+        #[serde(default)]
+        duplex_context: bool,
     },
     Projects {
         projects: Vec<Project>,
@@ -2264,6 +2445,51 @@ pub enum Response {
     },
     SchedulePreview {
         preview: SchedulePreview,
+    },
+    ContextCatalog {
+        connectors: Vec<ConnectorSummary>,
+        items: Vec<ContextItemSummary>,
+        env_config: EnvironmentContextConfig,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        project_config: Option<Box<ProjectContextConfig>>,
+        pending_auth_count: u32,
+        invalid_peer_count: u32,
+        #[serde(default)]
+        warnings: Vec<String>,
+    },
+    ContextSearchResults {
+        items: Vec<ContextItemSummary>,
+        #[serde(default)]
+        warnings: Vec<String>,
+    },
+    ContextItem {
+        detail: Box<ContextItemDetail>,
+    },
+    ContextProjectConfig {
+        config: Box<ProjectContextConfig>,
+    },
+    ContextEnvConfig {
+        config: EnvironmentContextConfig,
+    },
+    ContextConnectorUpdated {
+        connector: Box<ConnectorSummary>,
+    },
+    ContextConnectorTested {
+        result: Box<ConnectorTestResult>,
+    },
+    ContextTaskState {
+        state: Box<TaskContextState>,
+    },
+    ContextHubAccess {
+        allowed_global_connectors: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        expected_target_path_fingerprint: Option<String>,
+        #[serde(default)]
+        authorized_target_project_ids: Vec<String>,
+        #[serde(default)]
+        project_policy_registered: bool,
     },
     SideChatClosed,
     Ok,

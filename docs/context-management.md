@@ -1,6 +1,6 @@
 # Context Management & Pluggable Connector Architecture
 
-> Status: Architecture RFC (design specification for phased implementation; current shipped behavior is defined in `docs/architecture.md`, `docs/remote.md`, and `docs/providers.md`).
+> Status: Shipped architecture specification (alongside `docs/architecture.md`, `docs/remote.md`, and `docs/providers.md`).
 
 ## 1. Motivation & Design Goals
 
@@ -34,11 +34,11 @@ Connector (out-of-tree ingestion & domain denoising)
 
 Responsibilities across workspace members:
 
-- `continue-config`: Parses and validates `connector.toml` plugin manifests, `connectors.toml` user settings, in-repo declarative `.latte/context.toml` watched-doc rules, `Linked Peers` edges, and path containment.
-- `continue-protocol`: Defines `ContextUri`, `ContextUnit` summaries, project watched-directory configs, mount manifests, `Hello` `duplex_context` negotiation, and read-only `ReverseRequest / ReverseResponse` frames.
-- `continue-client`: Splits reader/writer loops for frame-multiplexed full-duplex RPC over a single SSH or local pipe while preserving forward-request timeout invalidation and no-auto-replay guarantees.
-- `continue-server`: Owns host-local `context.db` (FTS5), TCB state, scoped project-doc watching and indexing, sandboxed connector subprocess scheduling, non-blocking `hook` ingestion, `latte-context` CLI handlers, and adapter launch `ENV`/allowlist injection.
-- `apps/desktop`: Presentation and user intent only — watched-directory settings, Composer `@` cross-project/global picker, pasted-URL unfurl chips, right-pane context drawer, and Split-Flow connector auth prompts.
+- `continue-config`: Owns the App Provider and per-host/agent `AgentEnvironment` credential store (feeding secret values into context redaction).
+- `continue-protocol`: Defines `ContextScopeKind`, `ConnectorSummary`, `ContextItemSummary` / `ContextItemDetail`, project watched-directory configs, Hub grant sync RPCs, `Hello` `duplex_context` negotiation, and read-only reverse `peer::Query` / `peer::QueryResult` frames.
+- `continue-client`: Splits reader/writer loops for frame-multiplexed full-duplex RPC over a single SSH or local pipe and runs the Desktop Hub `peer_router` (enforcing Hub-side grant verification, concurrent `ContextPeers` fan-out, and `≤ 256 KiB` reverse-frame caps) while preserving forward-request timeout invalidation and no-auto-replay guarantees.
+- `continue-server`: Owns `context_toml.rs` (bounded TOML parsing for `connector.toml` and `.latte/context.toml`, `.gitignore` + glob matching, `[[match_urls]]` extraction, and `<continue-context>` envelope escaping), `context_store.rs` (`context.db` and `global_context.db` WAL SQLite + FTS5), `context_docs.rs` (on-demand watched-doc reconciliation, retroactive eviction, and settled-turn / live TCB consolidation), `context_connectors.rs` (sandboxed `command / stdio / mcp` runtimes and Split-Flow auth), `context_service.rs`, `latte-context` CLI handlers, and adapter launch `ENV`/allowlist injection.
+- `apps/desktop`: Presentation and user intent only — primary `ContextPage` workbench, Connectors subview, Composer `@` inline `ctx://` references with pre-send snapshot staging, lightweight right-pane `任务上下文` section, and validated Split-Flow connector auth dialogs.
 
 ---
 
@@ -48,9 +48,9 @@ Responsibilities across workspace members:
 
 | Tier | Binding & Physical Location | Stored Content | Retrieval Strategy |
 | --- | --- | --- | --- |
-| **Global Tier**<br>*(User-bound, host-independent)* | Desktop local singleton<br>`~/.latte/continue/data/global_context.db` | • Normalized slices from `merlin`, `lark`, `group`, `email`, etc.<br>• Cross-project personal engineering conventions and notes | **SQLite FTS5 + Optional Embedding Vectors (RRF fusion)**; degrades gracefully to pure FTS5 when no embedding provider is configured. |
-| **Project Tier**<br>*(Environment-bound)* | Execution host `latte-continue-server`<br>`~/.latte/continue/data/context.db` | • **Watched internal doc directories** (`docs/`, `specs/`) indexed by heading & line range<br>• Agent session history, conclusions & `TaskSummaryCard`s<br>• `turn_changes` paths, co-change coupling, and error-to-fix pairs | **Pure bundled SQLite FTS5 lexical index** (`project_doc` ranked above chat turns); zero external model dependencies on isolated Linux Devboxes. |
-| **Task Tier**<br>*(Session-bound)* | Session state tables inside the execution host's `context.db` | • Active Task Control Block (goal, hard constraints, open loops, active files)<br>• Redacted snapshots staged from Global or peer hosts (`Working Mounts`) | **Deterministic state projection + direct `uri` lookup**, bypassing probabilistic ranking. |
+| **Global Tier**<br>*(User-bound, host-independent)* | Desktop local singleton<br>`~/.latte/continue/global_context.db` | • Normalized slices from `merlin`, `lark`, `group`, `email`, etc.<br>• Cross-project personal engineering conventions and notes | **Bundled SQLite FTS5 lexical index** (CJK unigram/bigram + code-identifier tokenization; optional embedding-vector RRF fusion reserved as a future extension). |
+| **Project Tier**<br>*(Environment-bound)* | Execution host `latte-continue-server`<br>`~/.latte/continue/context.db` | • **Watched internal doc directories** (`docs/`, `specs/`) indexed by heading & line range<br>• Settled Agent turn conclusions & `turn_changes` file paths | **Pure bundled SQLite FTS5 lexical index** (`project_doc` ranked above `session_turn`); zero external model dependencies on isolated Linux Devboxes. |
+| **Task Tier**<br>*(Session-bound)* | Session state tables inside the execution host's `context.db` | • Active Task Control Block (goal, hard constraints, open loops, active files)<br>• Redacted snapshots staged from Global or peer hosts (`staged_context_snapshots`) | **Deterministic state projection + direct `uri` lookup**, bypassing probabilistic ranking. |
 
 **Multi-Worktree Sharing vs. Isolation on One Host**: On each execution host, `git rev-parse --path-format=absolute --git-common-dir` derives a logical `repo_key`:
 - **Settled Session History (Shared across sibling worktrees)**: Archived/completed session takeaways, `TaskSummaryCard`s, and file co-change statistics bind to `repo_key` for read-only inheritance so newly created feature worktrees never start with Day-Zero amnesia.
@@ -75,17 +75,16 @@ ctx://global/<connector_id>/<resource_kind>/<external_id>[#<section_or_msg>]
 # ctx://global/lark-mail/thread/th_9981
 ```
 
-### 3.3 Dedicated SQLite Schema (`context.db`)
+### 3.3 Dedicated SQLite Schema (`context.db` & `global_context.db`)
 
-To keep indexing and sync off the single-connection write lock of `state.sqlite` (`store.rs`), context tables live in a dedicated WAL database (`busy_timeout = 5000`), offloading redacted bodies `> 16 KiB` into `snapshot_storage`:
+To keep indexing and sync off the single-connection write lock of `state.sqlite` (`store.rs`), context tables live in dedicated WAL databases (`busy_timeout = 5000`, `0600` permissions) with bounded `≤ 256 KiB` redacted bodies (external blob offloading and vector tables are deferred future extensions):
 
-- `context_items`: `uri PRIMARY KEY`, `scope_kind` (`global | repo | project | task`), `scope_id`, `kind` (`project_doc` boosted over `session_turn`), `title_breadcrumb`, `summary`, `symbols_and_paths`, `related_uris_json`, `trust_tier`, `staleness_anchor` (`content_hash`/`revision` or Git `HEAD`), `snapshot_hash`, `source_updated_at`, `ingested_at`.
-- `project_doc_manifests`: `(project_id, rel_path, mtime_ns, byte_len, content_hash, PRIMARY KEY(project_id, rel_path))` paired with a per-project `filter_digest` over active ignore/config files (`.latte/context.toml`, host override, worktree `.gitignore` chain, and `.git/info/exclude`) for millisecond `stat` short-circuiting, rule-change eviction, and branch-isolated worktree views over deduplicated chunks.
-- `context_fts`: FTS5 virtual table with column-weighted BM25 (`symbols_and_paths` > `title_breadcrumb` > `summary` > body slice; CJK + code-identifier tokenization).
-- `context_vectors` (local `global_context.db` only): `(uri, chunk_seq, model_id, content_hash, embedding_blob)`, reusing vectors across unchanged `content_hash` values.
-- `task_context_state`: Keyed by `session_id` (`goal`, `constraints_json`, `plan_items_json`, `open_loops_json`, `pinned_uris_json`, `active_files_json`), paired with `native_session_contexts` digests so persistent processes never receive duplicate context blocks.
-- `connector_cursors`: `(connector_id, subscription_id, cursor_blob, last_sync_at, last_error)`, advancing atomically inside the same transaction as item + FTS commits.
-- `project_links`: Stores authorized peer edges `(project_id, path_fingerprint, peer_host_id, peer_project_id, peer_path_fingerprint)` and `linked_global_scopes` filters so company chats/emails never bleed into unrelated or open-source projects. Because editing a project's directory (`store.rs` `UPDATE projects SET name=?1, path=?2 WHERE id=?3`) preserves `project_id`, every peer link and active session `@` grant binds to the SHA-256 `path_fingerprint` of the canonicalized `project.path`; changing either project's directory invalidates existing links and grants until the user explicitly re-authorizes the new path.
+- `context_items`: `uri PRIMARY KEY`, `scope_kind` (`global | repo | project | task`), `scope_id`, `connector_id`, `connector_name`, `kind` (`project_doc` boosted over `session_turn`), `title`, `breadcrumb`, `summary`, `body`, `sections_json`, `symbols_and_paths`, `related_uris_json`, `trust_tier`, `staleness_anchor`, `token_estimate`, `source_updated_at`, `ingested_at`, and origin provenance fields.
+- `project_doc_manifests`: `(project_id, rel_path, mtime_ns, byte_len, content_hash, uri, PRIMARY KEY(project_id, rel_path))` paired with `project_context_settings.filter_digest` over active ignore/config files (`.latte/context.toml`, host override, worktree `.gitignore` chain, and `.git/info/exclude`) for millisecond `stat` short-circuiting, retroactive rule-change eviction, and branch-isolated worktree views.
+- `context_fts`: FTS5 virtual table with column-weighted BM25 (`symbols_tokens` > `title_tokens` > `summary_tokens` > `body_tokens`; CJK + code-identifier tokenization).
+- `task_context_state` & `staged_context_snapshots`: Keyed by concrete `session_id` (`project_id`, `goal`, `constraints_json`, `plan_items_json`, `open_loops_json`, `active_files_json`, `mounts_json`), paired with pre-staged and slice-keyed read-through `staged_context_snapshots` (storing a single `≤ 256 KiB` copy of `body`, reconstructing `<continue-context>` envelopes on read, staging cross-host attachments in byte-bounded `≤ 1 MiB` RPC batches, and failing explicitly on oversized payloads) for offline SSH disconnect resilience.
+- `connector_prefs` & `connector_cursors` (Desktop `global_context.db`): Persist connector enablement, Split-Flow auth diagnostics, and incremental sync cursors.
+- `project_links`, `inbound_peer_grants`, `hub_peer_grants`, & `hub_project_policies`: Store authorized peer edges and per-project global-connector policies across both the Desktop Hub (`global_context.db`) and target hosts (`context.db`) so internal knowledge sources never bleed into isolated or open-source projects and shared Devboxes cannot self-assert unauthorized access. Persisted non-doc project items (`note`, `session_turn`) resolve ownership from their stored `scope_id` / `origin_project_id` rather than mutable display-name slugs so project renames and name collisions never misroute ACL checks. Because editing a project's directory (`store.rs` `UPDATE projects SET name=?1, path=?2 WHERE id=?3`) or re-adding a removed project directory preserves `project_id`, `UpdateProject`, `RemoveProject`, and `AddProject` enforce fail-closed grant revocation in `context.db` / `global_context.db` before mutating `state.sqlite`; global-connector policies latch `reauth_required` independently of pairwise peer grants so re-binding a peer link to a relocated project's new `path_fingerprint` remains stable before global connectors are re-authorized.
 
 ---
 
@@ -172,7 +171,7 @@ Every connector implements `health` plus any subset of `resolve`, `sync`, and `s
 
 ### 5.2 T-1 Async Consolidation: Session History Collector
 
-Upon turn settlement (`Action::Finished` + `turn_changes` commit), session idle, or `Archive`, a background collector indexes user intent, final conclusions, `confirmed_child_report` summaries, and exact modified file paths into `context_fts`, distilling a high-weight `TaskSummaryCard` upon archive (and optionally scanning external `.claude` / `.codex` transcripts via byte-offset + header-hash cursors).
+Upon main-session turn completion (`Action::Finished` with `Status::Completed`), a background task indexes the redacted user intent, final assistant conclusion, and `turn_changes` modified file paths into `context_fts` under the host's canonical `host_id` and shared worktree `repo_key` (side chats are excluded; `Archive`-time LLM `TaskSummaryCard` distillation and external `.claude` / `.codex` JSONL file tailing are reserved as future extensions).
 
 ### 5.3 Project Watched Document Directories
 
@@ -188,7 +187,7 @@ Projects can designate internal subdirectories (such as `docs/`, `specs/`, `adr/
      respect_gitignore = true
      ```
    - **Host-local project override**: Configurable in Continue's project settings inside `context.db` for external repositories where committing `.latte/context.toml` is undesirable.
-2. **Scoped Watcher + Rule-File Tracking + `stat` Reconciliation**: Registers OS watchers (macOS `FSEvents` / Linux `inotify`) strictly on declared doc subdirectories plus the project's root `.gitignore`, `.git/info/exclude`, and `.latte/context.toml` (avoiding full-tree Linux `inotify` handle exhaustion), coalesces editor atomic saves and `git switch / pull / rebase` bursts within a `300–500 ms` debounce window, and performs millisecond `(rel_path, mtime_ns, byte_len)` plus `filter_digest` checks on project open, `search`, `read`, and daemon restart so NFS/network mounts and out-of-band rule edits stay consistent.
+2. **Rule-File `filter_digest` Tracking + On-Demand `stat` Reconciliation**: Performs millisecond `(rel_path, mtime_ns, byte_len)` plus `filter_digest` reconciliation over declared doc subdirectories, the project's root and nested `.gitignore` chain, `.git/info/exclude`, and `.latte/context.toml` on catalog open, `search`, `read`, and explicit refresh (avoiding full-tree Linux `inotify` handle exhaustion and keeping NFS/network mounts and out-of-band rule edits consistent; background OS `FSEvents` / `inotify` watchers remain an optional future optimization).
 3. **Heading AST Slices & Dual Local/Cross-Host Resolution**: Splits Markdown along `H1 > H2 > H3` headings with `[rel_path > breadcrumb]` prefixes and exact line spans. Same-host `latte-context search` returns both the `ctx://` URI and `rel_path:start-end` line numbers; cross-host queries read slices transparently over the §6 duplex channel.
 4. **`.gitignore` Semantics, Retroactive Eviction, & Resource Caps**:
    - **Deterministic `.gitignore` evaluation**: In Git repositories and linked worktrees (`respect_gitignore = true` by default), traversal evaluates worktree-scoped `.gitignore` files and `.git/info/exclude` from the worktree root down to each declared `dirs` subtree (deliberately ignoring the host user's global `~/.config/git/ignore` so indexed document sets remain reproducible across machines) before applying `include` and `exclude` globs (`exclude` always wins over `include`). Non-Git project directories skip `.gitignore` evaluation and apply `include`/`exclude` directly.
@@ -234,8 +233,7 @@ Currently, `continue-client` runs a half-duplex lockstep loop over `ssh -T <host
 
 ### 6.3 Offline & Disconnect Caching
 
-- **Peer Catalog Mirror**: While connected, lightweight project summaries (`TaskSummaryCard`s and session title/conclusion digests, ~hundreds of KB) sync incrementally into local `peer_catalog_cache` for offline local search of remote work.
-- **Pin & Read-Through Cache**: Explicitly `@`-mounted cross-host/global items and already-read slices cache locally inside the target host's task store so running turns survive laptop sleep; only uncached ad-hoc cross-host queries return fast `host_offline` errors when disconnected.
+- **Pre-Staged & Read-Through Session Snapshots**: Explicitly `@`-mounted cross-host/global `ctx://` references are pre-staged onto the execution host via `StageContextSnapshots` before `Send` submission, and slices fetched via `latte-context read` or `latte-context resolve` cache read-through snapshots inside `staged_context_snapshots` so running remote SSH turns survive laptop sleep. Before returning any offline snapshot, the execution host re-verifies the cached item's persisted owning project ID or global connector ID against the calling project's live valid peer links and global connector policy so unbinding a peer or invalidating a directory revokes cached offline access immediately; uncached ad-hoc cross-host queries return fast `host_offline` errors when disconnected (proactive `peer_catalog_cache` background mirroring is reserved as a future extension).
 
 ---
 
@@ -264,7 +262,7 @@ latte-context resolve "<url>"
 
 1. **Read-Only Subcommand Allowlist & Capability Separation**: When spawning supervised Agents, `latte-continue-server` injects `LATTE_CONTEXT_SOCKET` plus a short-lived `(session_id, project_id, path_fingerprint, perm="read")` capability token and pre-authorizes **only the five explicit read-only subcommands** (`latte-context task`, `latte-context peers`, `latte-context search`, `latte-context read`, `latte-context resolve`) in private launch settings (e.g., Claude temporary `_settings` allowlists) — **never** a broad `latte-context *` prefix that would cover write-capable `latte-context hook`. In addition, the server's socket handler enforces `perm == "read"` on session tokens and rejects any `hook` or mutation frame sent using an agent's read token (`hook` ingestion uses a separate hook-scoped socket endpoint/token injected only into host-configured lifecycle hooks).
 2. **Built-in Platform Skill**: Extends `skills/continue-context/SKILL.md` with concise guidance on when to invoke `latte-context` and how to drill down progressively.
-3. **Admission-Time URI Pointer Manifest**: Following `sources.rs`, prompts never inline full documents; only newly attached `@` mounts/URLs or post-interruption resumes append a ~100-byte `[Mounted Context URI + Title]` trailer fixed atomically inside the `Send` admission transaction (bound to `request_id`, respecting Cursor's `< 128 KiB` limit, and collapsed into clean UI pills).
+3. **Admission-Time URI Pointer Manifest**: Following `referenceMessage.ts`, prompts never inline full documents; `@`-mounted `ctx://` items serialize into the v1-compatible reference manifest trailer (`type: "file"`, `path: "ctx://..."`, `name: "<title>"`) fixed atomically with the submitted prompt (respecting Cursor's `< 128 KiB` limit, recording mounts in `task_context_state`, and rendering as clickable inline pills in `UserMessage`).
 
 ### 7.3 Prompt-Injection Isolation & Cross-Host Provenance Envelopes
 
@@ -285,17 +283,15 @@ latte-context resolve "<url>"
 
 ---
 
-## 8. Phased Implementation & Verification Plan
+## 8. Desktop Workbench & UI Topology
 
-1. **Phase 1: Project/Task Core, Watched Internal Docs, & `latte-context` CLI**
-   - Implement dedicated host `context.db` (FTS5), `task_context_state`, and `project_doc_manifests`.
-   - Wire both endogenous pipelines: (a) project watched-doc indexing, scoped watcher, and `stat` reconciliation (`.latte/context.toml`); (b) async `state.sqlite` (`store.rs`) turn settlement and `turn_changes` indexing.
-   - Ship `latte-context` (`task / peers / search / read / resolve`), Fail-Open `hook` ingestion, and narrow read-only subcommand allowlists; cover worktree `.gitignore` / `.git/info/exclude` filtering, retroactive eviction of already-indexed documents from both `search` and direct `ctx://` `read` after root/nested ignore or `context.toml` edits (even when document `mtime` and size are unchanged), symlink-escape rejection, branch-switch refresh, truncation, ACL denial, `latte-context hook` exclusion from auto-allowlists + read-token rejection, and hook-timeout Fail-Open in UT and final-binary E2E suites.
-2. **Phase 2: Out-of-Tree Connector Engine & Local Global Tier**
-   - Implement `connector.toml` validation, `command / stdio / mcp` sandboxed runtimes, transactional cursors, and `connector list/doctor/test` subcommands.
-   - Ship `global_context.db` (FTS5 + optional vector RRF) and external reference connectors (`merlin`, `lark-doc`, `lark-group`, `lark-mail`) with denoising and Split-Flow auth handoff.
-3. **Phase 3: Single-Pipe Full-Duplex SSH Federation**
-   - Upgrade `continue-protocol` and `continue-client` with `Hello` `duplex_context` negotiation and `rev_req / rev_res` multiplexing (`ListAuthorizedPeers`, `ContextSearch`, `ContextRead`, `ContextResolve`).
-   - Implement path-fingerprint-bound `project_links` Hub/target ACLs, staged mount snapshots, peer catalog mirroring, and provenance envelopes; verify over loopback `sshd` E2E tests including remote `latte-context resolve`, disconnect degradation, and mandatory grant invalidation + re-authorization after editing a source or target project's directory.
-4. **Phase 4: Desktop Workbench Integration**
-   - Compose `DESIGN.md` `ui/` primitives for Composer `@` cross-project/global mounting, pasted-URL unfurl chips, watched-directory settings, right-pane TCB/mount inspection, and connector Split-Flow authorization modals.
+Following `DESIGN.md`, Context Management owns a dedicated primary sidebar entry (`上下文`, placed between `新任务` and `技能`) while keeping the active conversation's right workspace rail lightweight:
+
+1. **Full-Stage `ContextPage` (`44px Topbar` + Orthogonal `1px` Split Stage)**:
+   - **`Topbar`**: Renders the main `SidebarToggle` only when the left navigation sidebar is collapsed (avoiding duplicate collapse controls), a `返回对话` (`ArrowLeft` / `Esc`) action, a recessed `全局 | 项目` `Segmented` switch, and separated `环境` / `项目` `Select` menus in Project mode. Top-right actions follow `SkillsPage`: `连接器` (with pending-auth count badge), `刷新`, and `添加 ▾` (`Popover` menu for notes, external URL unfurling, watched-doc directories, cross-project peer links, and environment/project global-source overrides).
+   - **Collapsible Left List Rail (`268px`, `--workspace-bg`)**: Houses a compact `SearchInput`, monochrome dynamic connector filter pills (derived strictly from active connectors without hardcoded categories), and matte `NavRow`-style items split into `项目自有` (watched docs, turn history, peer links, project notes) and `已接入全局` (external connectors enabled for the project). Automatically collapses on zero-data scopes so the stage renders a centered `EmptyState`.
+   - **Editorial Content Reader (`--color-canvas`, centered `760px`)**: Features a `38px Subbar` with the `List` (`☰`) toggle button, `ctx://` URI copy action, contextual `编辑` / `同步` / `重新授权路径`, `引用到对话`, `···` (`MoreHorizontal`) delete/unbind menu, and a `阅读 | 信封` `Segmented` switch comparing rendered Markdown against the exact `<continue-context>` XML envelope delivered to Agents.
+   - **Connectors Subview (`< 连接器`)**: Centered `PageContainer` listing out-of-tree plugins (`~/.latte/continue/connectors/`) and built-in connectors inside `CardList` / `ItemRow` rows with non-blocking Split-Flow authorization dialogs, sandbox contract inspection, and interactive `health` / `resolve` diagnostics.
+2. **Borderless Inline `ctx://` Composer References & Lightweight Right Rail**:
+   - `@` mentions and `引用到对话` insert borderless `.composer-inline-reference--context` tokens encoded in the v1-compatible `type: "file"` + `ctx://...` manifest trailer; clicking a chip in `UserMessage` opens `ContextPage` focused on that URI.
+   - The conversation's right `TaskInfo` pane displays a compact `任务上下文` section (active TCB goal, mounted `ctx://` pointers, and a shortcut button to `ContextPage`).

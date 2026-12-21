@@ -1233,7 +1233,7 @@ it("includes pinned and unselected conversations once in project hover counts an
   expect(within(info).getByText("3 个任务 · 会话状态待确认")).toBeTruthy();
 });
 
-it("places Skills directly below New task as a primary navigation entry", () => {
+it("places Context and Skills directly below New task as primary navigation entries", () => {
   const value = {
     ...state([session("completed")]),
     setModal: vi.fn(),
@@ -1242,8 +1242,14 @@ it("places Skills directly below New task as a primary navigation entry", () => 
   };
   const view = render(<Sidebar state={value} />);
   const newTask = screen.getByRole("button", { name: /新任务/ });
+  const contextEntry = screen.getByRole("button", { name: /上下文/ });
   const skills = screen.getByRole("button", { name: "技能" });
-  expect(newTask.nextElementSibling).toBe(skills);
+  expect(newTask.nextElementSibling).toBe(contextEntry);
+  expect(contextEntry.nextElementSibling).toBe(skills);
+  fireEvent.click(contextEntry);
+  expect(value.setModal).toHaveBeenCalledWith("context");
+  view.rerender(<Sidebar state={{ ...value, modal: "context" }} />);
+  expect(contextEntry.getAttribute("aria-current")).toBe("page");
   fireEvent.click(skills);
   expect(value.setModal).toHaveBeenCalledWith("skills");
   expect(value.createSession).not.toHaveBeenCalled();

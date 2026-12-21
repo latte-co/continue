@@ -155,6 +155,7 @@ export type CreatedSessionMeta = {
 };
 
 export type SendCallbacks = {
+  beforeSend?: (sessionId: string) => Promise<void>;
   onSessionCreated?: (sessionId: string, created?: CreatedSessionMeta) => void;
   onLateAdmission?: (sessionId: string) => void;
   readSubmittedDraft?: () => Draft | undefined;
@@ -2924,7 +2925,7 @@ export function useWorkbench(options?: WorkbenchOptions) {
   const currentRestoreVersions = useRef(restoreVersions);
   currentRestoreVersions.current = restoreVersions;
   const [modal, setModal] = useState<
-    "project" | "settings" | "skills" | "schedules" | null
+    "project" | "settings" | "skills" | "schedules" | "context" | null
   >(null);
   const projectlessDraft = useRef(false);
   const [settingsTab, setSettingsTab] = useState<
@@ -3597,6 +3598,7 @@ export function useWorkbench(options?: WorkbenchOptions) {
         !predictionVisibility.current ||
         foregroundPage.current === "settings" ||
         foregroundPage.current === "skills" ||
+        foregroundPage.current === "context" ||
         document.visibilityState === "hidden"
       ) {
         setPrediction((old) => (old?.scope === predictionScope ? null : old));
@@ -5164,7 +5166,8 @@ export function useWorkbench(options?: WorkbenchOptions) {
       }).catch((cause) => setError(message(cause)));
       return;
     }
-    if (modal === "skills" || modal === "schedules") setModal(null);
+    if (modal === "skills" || modal === "schedules" || modal === "context")
+      setModal(null);
     setStandaloneSideChat(null);
     const targetWorkspaceKey = workspaceKey(target.id);
     if (!options?.preserveWorkspaceFocus) {
@@ -5180,7 +5183,10 @@ export function useWorkbench(options?: WorkbenchOptions) {
     const targetKey = JSON.stringify([target.hostId, target.id]);
     const revealMain =
       !options?.preserveWorkspaceFocus &&
-      (modal === null || modal === "skills" || modal === "schedules") &&
+      (modal === null ||
+        modal === "skills" ||
+        modal === "schedules" ||
+        modal === "context") &&
       !passwordPromptRef.current;
     if (revealMain) {
       // Opening the main conversation consumes only the manual/hidden-main
@@ -5461,7 +5467,8 @@ export function useWorkbench(options?: WorkbenchOptions) {
     const targetHostId = target?.hostId ?? draftHostId ?? hostId;
     if (!hosts.some((h) => h.id === targetHostId))
       throw new Error("项目所在主机已移除");
-    if (modal === "skills" || modal === "schedules") setModal(null);
+    if (modal === "skills" || modal === "schedules" || modal === "context")
+      setModal(null);
     setStandaloneSideChat(null);
     pendingSession.current = null;
     draft.current = true;
@@ -5672,7 +5679,7 @@ export function useWorkbench(options?: WorkbenchOptions) {
       if (
         (event.metaKey || event.ctrlKey) &&
         event.key === "," &&
-        (!modal || modal === "skills") &&
+        (!modal || modal === "skills" || modal === "context") &&
         !document.querySelector('[role="dialog"]')
       ) {
         event.preventDefault();
@@ -5684,7 +5691,7 @@ export function useWorkbench(options?: WorkbenchOptions) {
         !isSecondaryWindow &&
         (event.metaKey || event.ctrlKey) &&
         event.key.toLowerCase() === "n" &&
-        (!modal || modal === "skills") &&
+        (!modal || modal === "skills" || modal === "context") &&
         !document.querySelector('[role="dialog"]')
       ) {
         event.preventDefault();
@@ -5756,6 +5763,9 @@ export function useWorkbench(options?: WorkbenchOptions) {
           callbacks?.onSessionCreated,
         ));
       if (!target) return false;
+      if (callbacks?.beforeSend) {
+        await callbacks.beforeSend(target.id);
+      }
       // Retry identity belongs to the persisted session, even across reconnects.
       const sessionKey = agentSessionKey(hostId, target.id);
       resolvedInFlightKey = sessionKey;
@@ -6038,7 +6048,8 @@ export function useWorkbench(options?: WorkbenchOptions) {
   }
   function selectProject(targetHostId: string, id: string) {
     if (pinnedDetachedTask) return;
-    if (modal === "skills" || modal === "schedules") setModal(null);
+    if (modal === "skills" || modal === "schedules" || modal === "context")
+      setModal(null);
     projectlessDraft.current = false;
     pendingSession.current = null;
     const current = selection.current;
@@ -6115,6 +6126,18 @@ export function useWorkbench(options?: WorkbenchOptions) {
       ),
     }));
     const pathChanged = !current || current.path !== result.project.path;
+    if (pathChanged && targetHostId !== "local") {
+      void request("local", {
+        method: "context_hub_sync_project_policy",
+        host_id: targetHostId,
+        project_id: id,
+        path_fingerprint: "invalidated:path_changed",
+        inherit_env_defaults: false,
+        enabled_global_connectors: [],
+        disabled_global_connectors: [],
+        bootstrap_only: false,
+      }).catch(() => undefined);
+    }
     const closedSessionIds = result.closed_session_ids ?? [];
     const ownedWorkspaceKeys = new Set<string>(
       closedSessionIds.map((sid) => workspaceKey(sid)),
@@ -6194,6 +6217,18 @@ export function useWorkbench(options?: WorkbenchOptions) {
       project_id: id,
     });
     if (result.kind !== "projects") throw new Error("项目移除失败");
+    if (targetHostId !== "local") {
+      void request("local", {
+        method: "context_hub_sync_project_policy",
+        host_id: targetHostId,
+        project_id: id,
+        path_fingerprint: "invalidated:project_removed",
+        inherit_env_defaults: false,
+        enabled_global_connectors: [],
+        disabled_global_connectors: [],
+        bootstrap_only: false,
+      }).catch(() => undefined);
+    }
     updateProjects(targetHostId, result.projects);
     if (
       selection.current.hostId === targetHostId &&
@@ -6323,6 +6358,7 @@ export function useWorkbench(options?: WorkbenchOptions) {
       predictionVisible &&
       modal !== "settings" &&
       modal !== "skills" &&
+      modal !== "context" &&
       session?.status === "completed" &&
       !session.archived &&
       prediction?.epoch === predictionEpoch.current &&

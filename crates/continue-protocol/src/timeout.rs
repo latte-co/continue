@@ -115,7 +115,8 @@ pub fn rpc_tier(request: &Request) -> RpcTier {
         | Request::SkillDetail { .. }
         | Request::SetSkillState { .. }
         | Request::InstallSkill { .. }
-        | Request::ImportSkillFiles { .. } => RpcTier::HeavyIo,
+        | Request::ImportSkillFiles { .. }
+        | Request::ContextRefresh { .. } => RpcTier::HeavyIo,
         Request::Hello { .. }
         | Request::Send { .. }
         | Request::SendQueued { .. }
@@ -162,7 +163,15 @@ pub fn rpc_tier(request: &Request) -> RpcTier {
         | Request::UpdateScheduledTask { .. }
         | Request::SetScheduledTaskEnabled { .. }
         | Request::DeleteScheduledTask { .. }
-        | Request::RunScheduledTaskNow { .. } => RpcTier::Control,
+        | Request::RunScheduledTaskNow { .. }
+        | Request::ContextCatalog { .. }
+        | Request::ContextSearch { .. }
+        | Request::ContextRead { .. }
+        | Request::ContextResolveUrl { .. }
+        | Request::ContextSaveProjectConfig { .. }
+        | Request::ContextBindPeer { .. }
+        | Request::ContextSetConnectorEnabled { .. }
+        | Request::ContextTestConnector { .. } => RpcTier::Control,
         Request::ComposerPrediction { .. }
         | Request::Projects
         | Request::Terminals { .. }
@@ -211,7 +220,17 @@ pub fn rpc_tier(request: &Request) -> RpcTier {
         | Request::ListScheduledTasks { .. }
         | Request::GetScheduledTask { .. }
         | Request::ListScheduledRuns { .. }
-        | Request::PreviewSchedule { .. } => RpcTier::Fast,
+        | Request::PreviewSchedule { .. }
+        | Request::ContextUpsertNote { .. }
+        | Request::ContextDeleteItem { .. }
+        | Request::ContextSaveEnvDefaults { .. }
+        | Request::ContextUnbindPeer { .. }
+        | Request::ContextGetTaskState { .. }
+        | Request::ContextUpdateTaskState { .. }
+        | Request::StageContextSnapshots { .. }
+        | Request::ContextHubSyncGrant { .. }
+        | Request::ContextHubSyncProjectPolicy { .. }
+        | Request::ContextHubVerifyAccess { .. } => RpcTier::Fast,
     }
 }
 
@@ -248,7 +267,8 @@ pub fn rpc_tier_for_method(method: &str, wait_ms: Option<u64>) -> RpcTier {
         | "skill_detail"
         | "set_skill_state"
         | "install_skill"
-        | "import_skill_files" => RpcTier::HeavyIo,
+        | "import_skill_files"
+        | "context_refresh" => RpcTier::HeavyIo,
         "hello"
         | "prepare_upgrade"
         | "claim_resources"
@@ -298,7 +318,15 @@ pub fn rpc_tier_for_method(method: &str, wait_ms: Option<u64>) -> RpcTier {
         | "update_scheduled_task"
         | "set_scheduled_task_enabled"
         | "delete_scheduled_task"
-        | "run_scheduled_task_now" => RpcTier::Control,
+        | "run_scheduled_task_now"
+        | "context_catalog"
+        | "context_search"
+        | "context_read"
+        | "context_resolve_url"
+        | "context_save_project_config"
+        | "context_bind_peer"
+        | "context_set_connector_enabled"
+        | "context_test_connector" => RpcTier::Control,
         "server_status"
         | "register_peer_bridge"
         | "enable_multiplexing"
@@ -350,7 +378,17 @@ pub fn rpc_tier_for_method(method: &str, wait_ms: Option<u64>) -> RpcTier {
         | "list_scheduled_tasks"
         | "get_scheduled_task"
         | "list_scheduled_runs"
-        | "preview_schedule" => RpcTier::Fast,
+        | "preview_schedule"
+        | "context_upsert_note"
+        | "context_delete_item"
+        | "context_save_env_defaults"
+        | "context_unbind_peer"
+        | "context_get_task_state"
+        | "context_update_task_state"
+        | "stage_context_snapshots"
+        | "context_hub_sync_grant"
+        | "context_hub_sync_project_policy"
+        | "context_hub_verify_access" => RpcTier::Fast,
         // Unknown future methods default safely to Control rather than Fast.
         _ => RpcTier::Control,
     }
