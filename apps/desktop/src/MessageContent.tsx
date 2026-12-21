@@ -698,6 +698,20 @@ function inlineRefMenuItems(
   }
   return items;
 }
+function clearContextMenuSelection(target: HTMLElement) {
+  const sel = window.getSelection();
+  if (
+    sel &&
+    !sel.isCollapsed &&
+    sel.anchorNode &&
+    sel.focusNode &&
+    target.contains(sel.anchorNode) &&
+    target.contains(sel.focusNode)
+  ) {
+    sel.removeAllRanges();
+  }
+}
+
 function InlineCodeRef({ children }: { children?: ReactNode }) {
   const actions = useContext(MessageActionsContext);
   const raw = codeText(children);
@@ -849,6 +863,7 @@ function InlineCodeRef({ children }: { children?: ReactNode }) {
         onBlur={cancelHover}
         onContextMenu={(event) => {
           event.preventDefault();
+          clearContextMenuSelection(event.currentTarget);
           cancelHover();
           triggerResolve();
           setPoint({ x: event.clientX, y: event.clientY });
@@ -978,6 +993,7 @@ function MarkdownLink({
         }}
         onContextMenu={(event) => {
           event.preventDefault();
+          clearContextMenuSelection(event.currentTarget);
           triggerResolve();
           setPoint({ x: event.clientX, y: event.clientY });
         }}
@@ -1200,6 +1216,7 @@ export function UserInlineReferenceChip({
     menuItems.length > 0
       ? (event: ReactMouseEvent<HTMLElement>) => {
           event.preventDefault();
+          clearContextMenuSelection(event.currentTarget);
           setPoint({ x: event.clientX, y: event.clientY });
         }
       : undefined;

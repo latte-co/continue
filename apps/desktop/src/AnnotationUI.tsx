@@ -1575,6 +1575,7 @@ export const AnnotatedMessage = memo(function AnnotatedMessage({
     window.addEventListener("scroll", dismiss, true);
     window.addEventListener("resize", dismiss);
     window.addEventListener("blur", dismiss);
+    window.addEventListener("contextmenu", dismiss, true);
     document.addEventListener("keydown", key);
     document.addEventListener("selectionchange", changed);
     document.addEventListener("pointerdown", outside);
@@ -1582,6 +1583,7 @@ export const AnnotatedMessage = memo(function AnnotatedMessage({
       window.removeEventListener("scroll", dismiss, true);
       window.removeEventListener("resize", dismiss);
       window.removeEventListener("blur", dismiss);
+      window.removeEventListener("contextmenu", dismiss, true);
       document.removeEventListener("keydown", key);
       document.removeEventListener("selectionchange", changed);
       document.removeEventListener("pointerdown", outside);
@@ -1874,6 +1876,7 @@ export const AnnotatedMessage = memo(function AnnotatedMessage({
     document.addEventListener("keydown", cancelOnEscape);
     window.addEventListener("scroll", cancel, true);
     window.addEventListener("blur", cancel);
+    window.addEventListener("contextmenu", cancel, true);
     cleanupSettleRef.current = () => {
       cancelAnimationFrame(frame);
       clearTimeout(timer);
@@ -1882,12 +1885,23 @@ export const AnnotatedMessage = memo(function AnnotatedMessage({
       document.removeEventListener("keydown", cancelOnEscape);
       window.removeEventListener("scroll", cancel, true);
       window.removeEventListener("blur", cancel);
+      window.removeEventListener("contextmenu", cancel, true);
     };
   }
   function select(event?: MouseEvent) {
     if (event) {
       if (lastMouseUpEventRef.current === event) return;
       lastMouseUpEventRef.current = event;
+      // Secondary clicks and macOS Ctrl+click open context menus and may cause
+      // WebKit to auto-select the word under the cursor; never open the
+      // selection toolbar for them.
+      if (event.button !== 0 || event.ctrlKey) {
+        stopWindowMouseUp();
+        stopSettling();
+        gesture.current = null;
+        releaseClick.current = null;
+        return;
+      }
     }
     stopWindowMouseUp();
     const started = gesture.current;
@@ -1974,7 +1988,7 @@ export const AnnotatedMessage = memo(function AnnotatedMessage({
           releaseClick.current = null;
           stopSettling();
           stopWindowMouseUp();
-          if (event.button !== 0) {
+          if (event.button !== 0 || event.ctrlKey) {
             gesture.current = null;
             return;
           }
@@ -1994,6 +2008,13 @@ export const AnnotatedMessage = memo(function AnnotatedMessage({
           cleanupWindowUpRef.current = () => {
             window.removeEventListener("mouseup", onWindowMouseUp);
           };
+        }}
+        onContextMenuCapture={() => {
+          releaseClick.current = null;
+          gesture.current = null;
+          stopSettling();
+          stopWindowMouseUp();
+          if (!editing) setSelection(null);
         }}
         onKeyDownCapture={() => {
           releaseClick.current = null;
