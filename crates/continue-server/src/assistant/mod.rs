@@ -23,7 +23,7 @@ use continue_protocol::{
 use http_llm::{BrainTurnMessage, HttpAuthFailed, complete_control_step};
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{HashMap, HashSet, VecDeque},
     os::unix::fs::PermissionsExt,
     path::Path,
     sync::{
@@ -97,6 +97,30 @@ struct PersistedLeaseDisk {
     control_provider: Box<ProviderSnapshot>,
     #[serde(default)]
     worker_launch: Option<TurnProvider>,
+    #[serde(default)]
+    worker_agent: Option<String>,
+}
+
+struct AssistantWakeSlot {
+    cancel_tx: watch::Sender<bool>,
+    pending: VecDeque<AssistantWakeSource>,
+}
+
+fn push_or_coalesce_wake_source(
+    queue: &mut VecDeque<AssistantWakeSource>,
+    source: AssistantWakeSource,
+) {
+    if matches!(source, AssistantWakeSource::UserMessage { .. }) {
+        queue.push_back(source);
+        return;
+    }
+    if let Some(back) = queue.back_mut()
+        && !matches!(back, AssistantWakeSource::UserMessage { .. })
+    {
+        *back = source;
+        return;
+    }
+    queue.push_back(source);
 }
 
 #[derive(Clone)]
@@ -105,8 +129,8 @@ pub(crate) struct AssistantHub {
     next_conn_id: Arc<AtomicU64>,
     ephemeral_creds: Arc<Mutex<HashMap<String, HashMap<u64, ConnectionAssistantCredentials>>>>,
     launching_sessions: Arc<Mutex<HashSet<String>>>,
-    active_wakes: Arc<Mutex<HashMap<String, watch::Sender<bool>>>>,
-    pending_wakes: Arc<Mutex<HashMap<String, AssistantWakeSource>>>,
+    wake_slots: Arc<Mutex<HashMap<String, AssistantWakeSlot>>>,
+    deferred_wakes: Arc<Mutex<HashMap<String, VecDeque<AssistantWakeSource>>>>,
     pub(crate) supervisor_notify: Arc<Notify>,
 }
 
@@ -146,8 +170,8 @@ impl AssistantHub {
             next_conn_id: Arc::new(AtomicU64::new(1)),
             ephemeral_creds: Arc::default(),
             launching_sessions: Arc::default(),
-            active_wakes: Arc::default(),
-            pending_wakes: Arc::default(),
+            wake_slots: Arc::default(),
+            deferred_wakes: Arc::default(),
             supervisor_notify: Arc::new(Notify::new()),
         })
     }
@@ -264,19 +288,20 @@ impl AssistantHub {
     }
 
     pub(crate) fn cancel_turn(&self, assistant_id: &str) -> bool {
-        if let Ok(guard) = self.active_wakes.lock()
-            && let Some(tx) = guard.get(assistant_id)
+        if let Ok(guard) = self.wake_slots.lock()
+            && let Some(slot) = guard.get(assistant_id)
         {
-            let _ = tx.send(true);
+            let _ = slot.cancel_tx.send(true);
             return true;
         }
         false
     }
 
     pub(crate) fn cancel_all_turns(&self) {
-        if let Ok(guard) = self.active_wakes.lock() {
-            for tx in guard.values() {
-                let _ = tx.send(true);
+        if let Ok(mut guard) = self.wake_slots.lock() {
+            for slot in guard.values_mut() {
+                slot.pending.clear();
+                let _ = slot.cancel_tx.send(true);
             }
         }
     }
@@ -285,6 +310,7 @@ impl AssistantHub {
         state_dir: &Path,
         assistant_id: &str,
         lease_epoch: u64,
+        worker_agent: Option<String>,
         payload: &AssistantLeasePayload,
     ) -> Result<()> {
         let dir = workspaces::assistant_private_state_dir(state_dir, assistant_id)?;
@@ -292,6 +318,7 @@ impl AssistantHub {
             lease_epoch,
             control_provider: payload.control_provider.clone(),
             worker_launch: payload.worker_launch.clone(),
+            worker_agent,
         };
         let bytes = serde_json::to_vec(&disk)?;
         if bytes.len() > MAX_LEASE_BYTES {
@@ -336,13 +363,28 @@ impl AssistantHub {
         service: &Service,
         assistant_id: &str,
     ) -> Result<Option<(Box<ProviderSnapshot>, bool)>> {
-        let (summary, (cfg, _)) = db(&service.database, |d| {
-            Ok((
-                d.get_assistant_summary(assistant_id)?,
-                d.get_assistant_config(&service.state_dir, assistant_id)?,
-            ))
-        })?;
-        let expected = AssistantCredentialConfigStamp::from_config(&cfg);
+        db(&service.database, |d| {
+            let summary = d.get_assistant_summary(assistant_id)?;
+            let (cfg, _) = d.get_assistant_config(&service.state_dir, assistant_id)?;
+            self.resolve_brain_snapshot_in_store(
+                &service.state_dir,
+                d,
+                assistant_id,
+                &summary,
+                &cfg,
+            )
+        })
+    }
+
+    fn resolve_brain_snapshot_in_store(
+        &self,
+        state_dir: &Path,
+        store: &crate::store::Store,
+        assistant_id: &str,
+        summary: &continue_protocol::AssistantSummary,
+        cfg: &AssistantConfigInput,
+    ) -> Result<Option<(Box<ProviderSnapshot>, bool)>> {
+        let expected = AssistantCredentialConfigStamp::from_config(cfg);
         if let Ok(guard) = self.ephemeral_creds.lock()
             && let Some(by_conn) = guard.get(assistant_id)
         {
@@ -361,21 +403,22 @@ impl AssistantHub {
         }
         if summary.lease_state == AssistantLeaseState::Active {
             match Self::read_lease_file(
-                &service.state_dir,
+                state_dir,
                 assistant_id,
                 summary.lease_epoch,
                 &cfg.provider_id,
             ) {
                 Ok(disk) => return Ok(Some((disk.control_provider, true))),
                 Err(err) => {
-                    let _ = db(&service.database, |d| {
-                        d.db.execute(
-                            "UPDATE assistants SET lease_state = 'auth_failed', status = 'lease_error', state_seq = state_seq + 1 WHERE id = ?1",
-                            [assistant_id],
-                        )?;
-                        d.state_hub().bump_assistants();
-                        Ok(())
-                    });
+                    let _ = store.db.execute(
+                        "UPDATE assistants
+                         SET lease_state = 'auth_failed',
+                             status = CASE WHEN pause_reason IS NOT NULL THEN 'paused' ELSE 'lease_error' END,
+                             state_seq = state_seq + 1
+                         WHERE id = ?1",
+                        [assistant_id],
+                    );
+                    store.state_hub().bump_assistants();
                     return Err(err);
                 }
             }
@@ -433,7 +476,12 @@ impl AssistantHub {
                 &cfg.provider_id,
             )
         {
-            if let Some(wp) = disk.worker_launch
+            let agent_matches = disk
+                .worker_agent
+                .as_deref()
+                .is_none_or(|a| a == cfg.default_worker_agent);
+            if agent_matches
+                && let Some(wp) = disk.worker_launch
                 && turn_provider_matches_config(&wp, cfg)
             {
                 return Ok(Some(wp));
@@ -533,58 +581,85 @@ impl AssistantHub {
         assistant_id: String,
         source: AssistantWakeSource,
     ) -> Result<()> {
-        let summary = db(&service.database, |d| {
-            d.get_assistant_summary(&assistant_id)
+        type SpawnArgs = (
+            AssistantConfigInput,
+            AssistantWakeSource,
+            Box<ProviderSnapshot>,
+            bool,
+            watch::Receiver<bool>,
+        );
+        let spawn_args: Option<SpawnArgs> = db(&service.database, |d| {
+            let summary = d.get_assistant_summary(&assistant_id)?;
+            let is_paused =
+                summary.status == AssistantStatus::Paused || summary.pause_reason.is_some();
+            if is_paused && !matches!(source, AssistantWakeSource::UserMessage { .. }) {
+                return Ok(None);
+            }
+
+            // Lock hierarchy: `service.database` -> `wake_slots` / `deferred_wakes` / `ephemeral_creds`.
+            // Neither `wake_slots` nor `deferred_wakes` ever acquires `service.database`.
+            let mut slots = self
+                .wake_slots
+                .lock()
+                .map_err(|_| anyhow::anyhow!("助理唤醒调度锁异常"))?;
+            if let Some(slot) = slots.get_mut(&assistant_id) {
+                push_or_coalesce_wake_source(&mut slot.pending, source);
+                let _ = d.set_assistant_status(&assistant_id, AssistantStatus::Waking, None, false);
+                return Ok(None);
+            }
+
+            let (cfg, _) = d.get_assistant_config(&service.state_dir, &assistant_id)?;
+            let Some((snapshot, from_lease)) = self.resolve_brain_snapshot_in_store(
+                &service.state_dir,
+                d,
+                &assistant_id,
+                &summary,
+                &cfg,
+            )?
+            else {
+                if let Ok(mut deferred) = self.deferred_wakes.lock() {
+                    let queue = deferred.entry(assistant_id.clone()).or_default();
+                    push_or_coalesce_wake_source(queue, source);
+                }
+                let _ = d.set_assistant_status(
+                    &assistant_id,
+                    AssistantStatus::AwaitingCredentials,
+                    None,
+                    true,
+                );
+                return Ok(None);
+            };
+
+            let mark_unread = !matches!(source, AssistantWakeSource::UserMessage { .. });
+            // Commit `AssistantStatus::Waking` synchronously before releasing `service.database`
+            // so callers observing `Response::Accepted` never read a stale `ArmedIdle` snapshot.
+            d.set_assistant_status(&assistant_id, AssistantStatus::Waking, None, mark_unread)?;
+            let (cancel_tx, cancel_rx) = watch::channel(false);
+            slots.insert(
+                assistant_id.clone(),
+                AssistantWakeSlot {
+                    cancel_tx,
+                    pending: VecDeque::new(),
+                },
+            );
+            Ok(Some((cfg, source, snapshot, from_lease, cancel_rx)))
         })?;
-        if (summary.status == AssistantStatus::Paused || summary.pause_reason.is_some())
-            && !matches!(source, AssistantWakeSource::UserMessage { .. })
-        {
-            return Ok(());
+
+        if let Some((cfg, first_source, snapshot, from_lease, cancel_rx)) = spawn_args {
+            let srv = service.clone();
+            tokio::spawn(async move {
+                run_brain_wake_worker(
+                    srv,
+                    assistant_id,
+                    cfg,
+                    first_source,
+                    snapshot,
+                    from_lease,
+                    cancel_rx,
+                )
+                .await;
+            });
         }
-
-        // Coalesce if a wake is already running for this Assistant.
-        if let Ok(active) = self.active_wakes.lock()
-            && active.contains_key(&assistant_id)
-        {
-            if let Ok(mut pending) = self.pending_wakes.lock() {
-                pending.insert(assistant_id, source);
-            }
-            return Ok(());
-        }
-
-        let (snapshot, from_lease) = match self.resolve_brain_snapshot(service, &assistant_id)? {
-            Some(pair) => pair,
-            None => {
-                if let Ok(mut pending) = self.pending_wakes.lock() {
-                    pending.insert(assistant_id.clone(), source);
-                }
-                let _ = db(&service.database, |d| {
-                    d.set_assistant_status(
-                        &assistant_id,
-                        AssistantStatus::AwaitingCredentials,
-                        None,
-                        true,
-                    )
-                });
-                return Ok(());
-            }
-        };
-
-        let (cancel_tx, cancel_rx) = watch::channel(false);
-        if let Ok(mut active) = self.active_wakes.lock() {
-            if active.contains_key(&assistant_id) {
-                if let Ok(mut pending) = self.pending_wakes.lock() {
-                    pending.insert(assistant_id, source);
-                }
-                return Ok(());
-            }
-            active.insert(assistant_id.clone(), cancel_tx);
-        }
-
-        let srv = service.clone();
-        tokio::spawn(async move {
-            run_brain_wake_turn(srv, assistant_id, source, snapshot, from_lease, cancel_rx).await;
-        });
         Ok(())
     }
 
@@ -600,18 +675,20 @@ impl AssistantHub {
             .flatten()
             .is_some();
 
-        let pending = if can_brain {
-            self.pending_wakes
+        let deferred_list: Vec<AssistantWakeSource> = if can_brain {
+            self.deferred_wakes
                 .lock()
                 .ok()
                 .and_then(|mut map| map.remove(assistant_id))
+                .map(Vec::from)
+                .unwrap_or_default()
         } else {
-            None
+            Vec::new()
         };
-        let has_unserved_pending = self
-            .pending_wakes
+        let has_unserved_deferred = self
+            .deferred_wakes
             .lock()
-            .is_ok_and(|map| map.contains_key(assistant_id));
+            .is_ok_and(|map| map.get(assistant_id).is_some_and(|q| !q.is_empty()));
         let has_ready_queued_worker = db(&service.database, |d| {
             let sids = d.queued_managed_task_session_ids()?;
             for sid in sids {
@@ -626,15 +703,18 @@ impl AssistantHub {
         })
         .unwrap_or(false);
 
-        let needs_status_heal = !has_unserved_pending
+        let needs_status_heal = deferred_list.is_empty()
+            && !has_unserved_deferred
             && (!has_ready_queued_worker || can_worker)
             && db(&service.database, |d| {
                 Ok(d.get_assistant_summary(assistant_id)
                     .is_ok_and(|s| s.status == AssistantStatus::AwaitingCredentials))
             })
             .unwrap_or(false);
-        if let Some(source) = pending {
-            let _ = self.trigger_wake(service, assistant_id.to_owned(), source);
+        if !deferred_list.is_empty() {
+            for src in deferred_list {
+                let _ = self.trigger_wake(service, assistant_id.to_owned(), src);
+            }
         } else if needs_status_heal {
             let _ = db(&service.database, |d| {
                 let open_decisions = !d.list_open_assistant_decisions(assistant_id, 1)?.is_empty();
@@ -656,145 +736,289 @@ impl AssistantHub {
     }
 }
 
-async fn run_brain_wake_turn(
+enum NextWakeStep {
+    RunNext {
+        cfg: Box<AssistantConfigInput>,
+        source: AssistantWakeSource,
+        snapshot: Box<ProviderSnapshot>,
+        from_lease: bool,
+        cancel_rx: watch::Receiver<bool>,
+    },
+    Finish,
+}
+
+async fn run_brain_wake_worker(
     service: Service,
     assistant_id: String,
-    source: AssistantWakeSource,
-    snapshot: Box<ProviderSnapshot>,
-    from_lease: bool,
+    mut cfg: AssistantConfigInput,
+    mut source: AssistantWakeSource,
+    mut snapshot: Box<ProviderSnapshot>,
+    mut from_lease: bool,
     mut cancel_rx: watch::Receiver<bool>,
 ) {
-    let turn_id = Uuid::new_v4().to_string();
-    let redactor = Redactor::new([snapshot.credential.clone()]);
-    let mark_unread = !matches!(source, AssistantWakeSource::UserMessage { .. });
+    loop {
+        let turn_id = Uuid::new_v4().to_string();
+        let redactor = Redactor::new([snapshot.credential.clone()]);
+        let mark_unread = !matches!(source, AssistantWakeSource::UserMessage { .. });
 
-    let setup = db(&service.database, |d| {
-        let (cfg, _) = d.get_assistant_config(&service.state_dir, &assistant_id)?;
-        d.set_assistant_status(&assistant_id, AssistantStatus::Waking, None, mark_unread)?;
-        d.append_assistant_event(
-            &assistant_id,
-            Some(&turn_id),
-            &AssistantEventKind::WakeStarted {
-                turn_id: turn_id.clone(),
-                source: source.clone(),
-                model: cfg.interactive_model.clone(),
-            },
-        )?;
-        Ok(cfg)
-    });
+        let wake_logged = db(&service.database, |d| {
+            d.set_assistant_status(&assistant_id, AssistantStatus::Waking, None, mark_unread)?;
+            d.append_assistant_event(
+                &assistant_id,
+                Some(&turn_id),
+                &AssistantEventKind::WakeStarted {
+                    turn_id: turn_id.clone(),
+                    source: source.clone(),
+                    model: cfg.interactive_model.clone(),
+                },
+            )?;
+            Ok(())
+        });
 
-    let outcome: Result<()> = async {
-        let cfg = setup?;
-        let (static_system, dynamic_system, mut messages) =
-            build_brain_prompt_context(&service, &assistant_id, &source)?;
-        let tools = v1_tool_specs();
-        let deadline = Instant::now() + BRAIN_TURN_TIMEOUT;
-        let mut concluded = false;
+        let outcome: Result<()> = async {
+            wake_logged?;
+            let (static_system, dynamic_system, mut messages) =
+                build_brain_prompt_context(&service, &assistant_id, &source)?;
+            let tools = v1_tool_specs();
+            let deadline = Instant::now() + BRAIN_TURN_TIMEOUT;
+            let mut concluded = false;
 
-        for _step in 0..MAX_CONTROL_STEPS {
-            if *cancel_rx.borrow() {
-                bail!("已取消当前助理推理轮次");
-            }
-            let remaining = deadline
-                .checked_duration_since(Instant::now())
-                .context("助理单轮推理超时（180s）")?;
-
-            let step_fut = complete_control_step(
-                &service.assistants.http_client,
-                &snapshot,
-                &cfg.interactive_model,
-                cfg.effort,
-                &static_system,
-                &dynamic_system,
-                &tools,
-                &messages,
-                remaining,
-            );
-            let step_resp = tokio::select! {
-                res = step_fut => res?,
-                _ = cancel_rx.changed() => {
+            for _step in 0..MAX_CONTROL_STEPS {
+                if *cancel_rx.borrow() {
                     bail!("已取消当前助理推理轮次");
                 }
-            };
+                let remaining = deadline
+                    .checked_duration_since(Instant::now())
+                    .context("助理单轮推理超时（180s）")?;
 
-            if step_resp.tool_calls.is_empty() {
-                let text = redactor.text(step_resp.text.trim());
-                if text.is_empty() {
-                    bail!("模型返回了空响应（未包含任何有效回复或控制工具调用）");
+                let step_fut = complete_control_step(
+                    &service.assistants.http_client,
+                    &snapshot,
+                    &cfg.interactive_model,
+                    cfg.effort,
+                    &static_system,
+                    &dynamic_system,
+                    &tools,
+                    &messages,
+                    remaining,
+                );
+                let step_resp = tokio::select! {
+                    res = step_fut => res?,
+                    _ = cancel_rx.changed() => {
+                        bail!("已取消当前助理推理轮次");
+                    }
+                };
+
+                if step_resp.tool_calls.is_empty() {
+                    let text = redactor.text(step_resp.text.trim());
+                    if text.is_empty() {
+                        bail!("模型返回了空响应（未包含任何有效回复或控制工具调用）");
+                    }
+                    db(&service.database, |d| {
+                        d.append_assistant_event(
+                            &assistant_id,
+                            Some(&turn_id),
+                            &AssistantEventKind::AssistantText {
+                                turn_id: turn_id.clone(),
+                                text,
+                            },
+                        )
+                    })?;
+                    concluded = true;
+                    break;
                 }
+
+                let mut results = Vec::with_capacity(step_resp.tool_calls.len());
+                let mut turn_done = false;
+                for call in &step_resp.tool_calls {
+                    let exec =
+                        execute_brain_tool(&service, &assistant_id, &turn_id, call, &redactor)
+                            .await;
+                    let _ = db(&service.database, |d| {
+                        d.append_assistant_event(
+                            &assistant_id,
+                            Some(&turn_id),
+                            &AssistantEventKind::ControlTool {
+                                turn_id: turn_id.clone(),
+                                tool_call_id: call.id.clone(),
+                                name: call.name.clone(),
+                                summary: exec.ui_summary.clone(),
+                                is_error: exec.is_error,
+                            },
+                        )
+                    });
+                    results.push((call.id.clone(), exec.tool_output, exec.is_error));
+                    if exec.concludes_turn {
+                        turn_done = true;
+                        break;
+                    }
+                }
+
+                messages.push(BrainTurnMessage::Assistant {
+                    text: redactor.text(&step_resp.text),
+                    tool_calls: step_resp.tool_calls,
+                });
+                messages.push(BrainTurnMessage::ToolResults { results });
+
+                if turn_done {
+                    concluded = true;
+                    break;
+                }
+            }
+
+            if !concluded {
                 db(&service.database, |d| {
                     d.append_assistant_event(
                         &assistant_id,
                         Some(&turn_id),
                         &AssistantEventKind::AssistantText {
                             turn_id: turn_id.clone(),
-                            text,
+                            text: format!(
+                                "已达到单轮控制步数上限（{MAX_CONTROL_STEPS} 步），已暂停进一步探查；如需继续请发送指令。"
+                            ),
                         },
                     )
                 })?;
-                concluded = true;
-                break;
             }
+            Ok(())
+        }
+        .await;
 
-            let mut results = Vec::with_capacity(step_resp.tool_calls.len());
-            let mut turn_done = false;
-            for call in &step_resp.tool_calls {
-                let exec =
-                    execute_brain_tool(&service, &assistant_id, &turn_id, call, &redactor).await;
-                let _ = db(&service.database, |d| {
+        let step = db(&service.database, |d| {
+            let mut lease_auth_failed = false;
+            match &outcome {
+                Ok(()) => {
+                    d.db.execute(
+                        "UPDATE assistants SET consecutive_failures = 0 WHERE id = ?1",
+                        [&assistant_id],
+                    )?;
                     d.append_assistant_event(
                         &assistant_id,
                         Some(&turn_id),
-                        &AssistantEventKind::ControlTool {
+                        &AssistantEventKind::TurnState {
                             turn_id: turn_id.clone(),
-                            tool_call_id: call.id.clone(),
-                            name: call.name.clone(),
-                            summary: exec.ui_summary.clone(),
-                            is_error: exec.is_error,
+                            failed: false,
+                            message: None,
                         },
-                    )
-                });
-                results.push((call.id.clone(), exec.tool_output, exec.is_error));
-                if exec.concludes_turn {
-                    turn_done = true;
-                    break;
+                    )?;
+                }
+                Err(err) => {
+                    lease_auth_failed = err.is::<HttpAuthFailed>() && from_lease;
+                    let clean_msg = redactor.text(&err.to_string());
+                    if lease_auth_failed {
+                        d.db.execute(
+                            "UPDATE assistants SET lease_state = 'auth_failed' WHERE id = ?1",
+                            [&assistant_id],
+                        )?;
+                    }
+                    d.append_assistant_event(
+                        &assistant_id,
+                        Some(&turn_id),
+                        &AssistantEventKind::TurnState {
+                            turn_id: turn_id.clone(),
+                            failed: true,
+                            message: Some(clean_msg),
+                        },
+                    )?;
                 }
             }
 
-            messages.push(BrainTurnMessage::Assistant {
-                text: redactor.text(&step_resp.text),
-                tool_calls: step_resp.tool_calls,
-            });
-            messages.push(BrainTurnMessage::ToolResults { results });
+            let summary = d.get_assistant_summary(&assistant_id)?;
+            let is_paused =
+                summary.status == AssistantStatus::Paused || summary.pause_reason.is_some();
 
-            if turn_done {
-                concluded = true;
-                break;
-            }
-        }
+            let mut slots = service
+                .assistants
+                .wake_slots
+                .lock()
+                .map_err(|_| anyhow::anyhow!("助理唤醒调度锁异常"))?;
+            let next_queued = if let Some(slot) = slots.get_mut(&assistant_id) {
+                loop {
+                    let Some(candidate) = slot.pending.pop_front() else {
+                        break None;
+                    };
+                    if is_paused && !matches!(candidate, AssistantWakeSource::UserMessage { .. }) {
+                        continue;
+                    }
+                    break Some(candidate);
+                }
+            } else {
+                None
+            };
 
-        if !concluded {
-            db(&service.database, |d| {
-                d.append_assistant_event(
+            if let Some(next_source) = next_queued {
+                let (next_cfg, _) = d.get_assistant_config(&service.state_dir, &assistant_id)?;
+                match service.assistants.resolve_brain_snapshot_in_store(
+                    &service.state_dir,
+                    d,
                     &assistant_id,
-                    Some(&turn_id),
-                    &AssistantEventKind::AssistantText {
-                        turn_id: turn_id.clone(),
-                        text: format!(
-                            "已达到单轮控制步数上限（{MAX_CONTROL_STEPS} 步），已暂停进一步探查；如需继续请发送指令。"
-                        ),
-                    },
-                )
-            })?;
-        }
-        Ok(())
-    }
-    .await;
+                    &summary,
+                    &next_cfg,
+                ) {
+                    Ok(Some((next_snapshot, next_from_lease))) => {
+                        let (new_tx, new_rx) = watch::channel(false);
+                        if let Some(slot) = slots.get_mut(&assistant_id) {
+                            slot.cancel_tx = new_tx;
+                        }
+                        let next_unread =
+                            !matches!(next_source, AssistantWakeSource::UserMessage { .. });
+                        d.set_assistant_status(
+                            &assistant_id,
+                            AssistantStatus::Waking,
+                            None,
+                            next_unread,
+                        )?;
+                        return Ok(NextWakeStep::RunNext {
+                            cfg: Box::new(next_cfg),
+                            source: next_source,
+                            snapshot: next_snapshot,
+                            from_lease: next_from_lease,
+                            cancel_rx: new_rx,
+                        });
+                    }
+                    Ok(None) => {
+                        let mut leftover = VecDeque::new();
+                        leftover.push_back(next_source);
+                        if let Some(removed_slot) = slots.remove(&assistant_id) {
+                            for item in removed_slot.pending {
+                                leftover.push_back(item);
+                            }
+                        }
+                        if let Ok(mut deferred) = service.assistants.deferred_wakes.lock() {
+                            let queue = deferred.entry(assistant_id.clone()).or_default();
+                            for item in leftover {
+                                push_or_coalesce_wake_source(queue, item);
+                            }
+                        }
+                        d.set_assistant_status(
+                            &assistant_id,
+                            AssistantStatus::AwaitingCredentials,
+                            None,
+                            true,
+                        )?;
+                        return Ok(NextWakeStep::Finish);
+                    }
+                    Err(_) => {
+                        slots.remove(&assistant_id);
+                        return Ok(NextWakeStep::Finish);
+                    }
+                }
+            }
 
-    match outcome {
-        Ok(()) => {
-            let _ = db(&service.database, |d| {
-                let summary = d.get_assistant_summary(&assistant_id)?;
+            // No pending wake remains: release `wake_slots` and transition to the resting status
+            // atomically under the same `service.database` lock.
+            slots.remove(&assistant_id);
+            if lease_auth_failed {
+                d.db.execute(
+                    "UPDATE assistants
+                     SET status = CASE WHEN pause_reason IS NOT NULL THEN 'paused' ELSE 'lease_error' END,
+                         unread = 1,
+                         state_seq = state_seq + 1
+                     WHERE id = ?1",
+                    [&assistant_id],
+                )?;
+                d.state_hub().bump_assistants();
+            } else {
                 let has_open_decision = !d
                     .list_open_assistant_decisions(&assistant_id, 1)?
                     .is_empty();
@@ -805,88 +1029,39 @@ async fn run_brain_wake_turn(
                 } else {
                     AssistantStatus::ArmedIdle
                 };
-                d.db.execute(
-                    "UPDATE assistants SET consecutive_failures = 0 WHERE id = ?1",
-                    [&assistant_id],
-                )?;
                 d.set_assistant_status(
                     &assistant_id,
                     next_status,
                     summary.pause_reason.as_deref(),
-                    has_open_decision,
+                    outcome.is_err() || has_open_decision,
                 )?;
-                d.append_assistant_event(
-                    &assistant_id,
-                    Some(&turn_id),
-                    &AssistantEventKind::TurnState {
-                        turn_id: turn_id.clone(),
-                        failed: false,
-                        message: None,
-                    },
-                )
-            });
-        }
-        Err(err) => {
-            let is_auth = err.is::<HttpAuthFailed>();
-            let clean_msg = redactor.text(&err.to_string());
-            let _ = db(&service.database, |d| {
-                let summary = d.get_assistant_summary(&assistant_id)?;
-                if is_auth && from_lease {
-                    d.db.execute(
-                        "UPDATE assistants
-                         SET lease_state = 'auth_failed',
-                             status = CASE WHEN pause_reason IS NOT NULL THEN 'paused' ELSE 'lease_error' END,
-                             unread = 1,
-                             state_seq = state_seq + 1
-                         WHERE id = ?1",
-                        [&assistant_id],
-                    )?;
-                } else {
-                    let has_open_decision = !d
-                        .list_open_assistant_decisions(&assistant_id, 1)?
-                        .is_empty();
-                    let next_status = if summary.pause_reason.is_some() {
-                        AssistantStatus::Paused
-                    } else if has_open_decision {
-                        AssistantStatus::WaitingDecision
-                    } else {
-                        AssistantStatus::ArmedIdle
-                    };
-                    d.set_assistant_status(
-                        &assistant_id,
-                        next_status,
-                        summary.pause_reason.as_deref(),
-                        true,
-                    )?;
+            }
+            Ok(NextWakeStep::Finish)
+        });
+
+        match step {
+            Ok(NextWakeStep::RunNext {
+                cfg: next_cfg,
+                source: next_source,
+                snapshot: next_snapshot,
+                from_lease: next_from_lease,
+                cancel_rx: next_cancel_rx,
+            }) => {
+                cfg = *next_cfg;
+                source = next_source;
+                snapshot = next_snapshot;
+                from_lease = next_from_lease;
+                cancel_rx = next_cancel_rx;
+            }
+            Ok(NextWakeStep::Finish) | Err(_) => {
+                if step.is_err()
+                    && let Ok(mut slots) = service.assistants.wake_slots.lock()
+                {
+                    slots.remove(&assistant_id);
                 }
-                d.append_assistant_event(
-                    &assistant_id,
-                    Some(&turn_id),
-                    &AssistantEventKind::TurnState {
-                        turn_id: turn_id.clone(),
-                        failed: true,
-                        message: Some(clean_msg),
-                    },
-                )
-            });
+                break;
+            }
         }
-    }
-
-    if let Ok(mut active) = service.assistants.active_wakes.lock() {
-        active.remove(&assistant_id);
-    }
-
-    // Drain any coalesced wake that arrived while `Waking` was active.
-    let next_pending = service
-        .assistants
-        .pending_wakes
-        .lock()
-        .ok()
-        .and_then(|mut map| map.remove(&assistant_id));
-    if let Some(next_source) = next_pending {
-        let _ = service
-            .assistants
-            .trigger_wake(&service, assistant_id, next_source);
     }
 }
 
@@ -997,10 +1172,35 @@ fn build_brain_prompt_context(
             });
         }
 
+        let active_user_req_id = match source {
+            AssistantWakeSource::UserMessage { request_id } => Some(request_id.as_str()),
+            _ => None,
+        };
+        let mut started_user_reqs = HashSet::new();
+        for ev in &seg_events {
+            if let AssistantEventKind::WakeStarted {
+                source: AssistantWakeSource::UserMessage { request_id },
+                ..
+            } = &ev.event
+            {
+                started_user_reqs.insert(request_id.clone());
+            }
+        }
+        let mut trailing_active_user_text: Option<String> = None;
+
         for ev in seg_events {
             match ev.event {
-                AssistantEventKind::UserMessage { text, .. } => {
-                    messages.push(BrainTurnMessage::User { text });
+                AssistantEventKind::UserMessage { request_id, text } => {
+                    if active_user_req_id == Some(request_id.as_str()) {
+                        trailing_active_user_text = Some(text);
+                    } else if active_user_req_id.is_some()
+                        && !started_user_reqs.contains(&request_id)
+                    {
+                        // Deferred to its own queued `UserMessage` turn in `wake_slots.pending`.
+                        continue;
+                    } else {
+                        messages.push(BrainTurnMessage::User { text });
+                    }
                 }
                 AssistantEventKind::AssistantText { text, .. } => {
                     messages.push(BrainTurnMessage::Assistant {
@@ -1026,6 +1226,10 @@ fn build_brain_prompt_context(
                 }
                 _ => {}
             }
+        }
+
+        if let Some(active_text) = trailing_active_user_text {
+            messages.push(BrainTurnMessage::User { text: active_text });
         }
 
         // Ensure the turn ends with a concrete user-role prompt describing the wake trigger.
@@ -1137,10 +1341,18 @@ pub(crate) async fn handle_request(
             assistant_id,
             lease,
         } => {
-            let (epoch, _) = db(&service.database, |d| {
-                d.grant_assistant_lease_meta(&assistant_id)
+            let (epoch, worker_agent) = db(&service.database, |d| {
+                let (epoch, _) = d.grant_assistant_lease_meta(&assistant_id)?;
+                let (cfg, _) = d.get_assistant_config(&service.state_dir, &assistant_id)?;
+                Ok((epoch, cfg.default_worker_agent))
             })?;
-            AssistantHub::write_lease_file(&service.state_dir, &assistant_id, epoch, &lease)?;
+            AssistantHub::write_lease_file(
+                &service.state_dir,
+                &assistant_id,
+                epoch,
+                Some(worker_agent),
+                &lease,
+            )?;
             service
                 .assistants
                 .resume_if_awaiting_credentials(service, &assistant_id);
@@ -1156,13 +1368,17 @@ pub(crate) async fn handle_request(
             expected_lease_epoch,
             lease,
         } => {
-            let summary = db(&service.database, |d| {
-                d.refresh_assistant_lease_meta(&assistant_id, expected_lease_epoch)
+            let (summary, worker_agent) = db(&service.database, |d| {
+                let summary =
+                    d.refresh_assistant_lease_meta(&assistant_id, expected_lease_epoch)?;
+                let (cfg, _) = d.get_assistant_config(&service.state_dir, &assistant_id)?;
+                Ok((summary, cfg.default_worker_agent))
             })?;
             AssistantHub::write_lease_file(
                 &service.state_dir,
                 &assistant_id,
                 summary.lease_epoch,
+                Some(worker_agent),
                 &lease,
             )?;
             let detail = db(&service.database, |d| {
@@ -1244,7 +1460,15 @@ pub(crate) async fn handle_request(
             Ok(Response::Accepted { duplicate: false })
         }
         Request::DeleteAssistant { assistant_id } => {
-            let _ = service.assistants.cancel_turn(&assistant_id);
+            if let Ok(mut slots) = service.assistants.wake_slots.lock()
+                && let Some(mut slot) = slots.remove(&assistant_id)
+            {
+                slot.pending.clear();
+                let _ = slot.cancel_tx.send(true);
+            }
+            if let Ok(mut deferred) = service.assistants.deferred_wakes.lock() {
+                deferred.remove(&assistant_id);
+            }
             let managed_sessions = db(&service.database, |d| {
                 d.delete_assistant(&service.state_dir, &assistant_id)
             })?;
@@ -1926,6 +2150,7 @@ async fn pump_queued_managed_tasks(service: &Service) -> Result<()> {
             Ok(Response::Accepted { .. }) => {}
             Ok(Response::Error { message, .. }) => {
                 let _ = service.lifecycle.release_assistant_owner(&sid);
+                let _ = runtime::close(&service.database, &service.runs, &sid, true).await;
                 let _ = db(&service.database, |d| {
                     d.revert_managed_task_to_queued_or_failed(
                         &sid,
@@ -1936,6 +2161,7 @@ async fn pump_queued_managed_tasks(service: &Service) -> Result<()> {
             }
             Err(error) => {
                 let _ = service.lifecycle.release_assistant_owner(&sid);
+                let _ = runtime::close(&service.database, &service.runs, &sid, true).await;
                 let msg = error.to_string();
                 let _ = db(&service.database, |d| {
                     d.revert_managed_task_to_queued_or_failed(

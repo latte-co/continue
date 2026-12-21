@@ -2010,6 +2010,19 @@ impl Store {
         self.db.execute_batch("SAVEPOINT commit_project_update")?;
         let outcome = (|| -> Result<Project> {
             let current = self.project(&project.id)?;
+            if current.path != project.path {
+                let rows = self
+                    .db
+                    .prepare("SELECT data FROM sessions WHERE project_id=?1 ORDER BY rowid DESC")?
+                    .query_map([&project.id], |r| r.get::<_, String>(0))?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                for raw in rows {
+                    let session: Session = serde_json::from_str(&raw)?;
+                    if session.status.active() {
+                        bail!("项目中还有运行中的任务，请等待完成或停止后再修改目录");
+                    }
+                }
+            }
             if current.path != project.path
                 && let Some(reclaim_id) = prepared.reclaim_hidden_project_id.as_deref()
             {
@@ -5589,10 +5602,12 @@ impl Store {
             promote_unconfirmed_close,
             queued_revision,
             &crate::assistant_store::SubmissionOrigin::HumanInteractive,
+            None,
             pre_commit_check,
         )
     }
 
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn begin_with_origin_and_promote(
         &mut self,
@@ -5605,6 +5620,7 @@ impl Store {
         permission_mode: Option<&str>,
         promote_unconfirmed_close: bool,
         origin: &crate::assistant_store::SubmissionOrigin,
+        launch_workdir: Option<&Path>,
     ) -> Result<Option<f64>> {
         self.begin_with_origin_and_promote_checked(
             id,
@@ -5617,6 +5633,7 @@ impl Store {
             promote_unconfirmed_close,
             None,
             origin,
+            launch_workdir,
             &|| Ok(()),
         )
     }
@@ -5634,6 +5651,7 @@ impl Store {
         promote_unconfirmed_close: bool,
         queued_revision: Option<u32>,
         origin: &crate::assistant_store::SubmissionOrigin,
+        launch_workdir: Option<&Path>,
         pre_commit_check: &dyn Fn() -> Result<()>,
     ) -> Result<Option<f64>> {
         if self.already_accepted(
@@ -5682,8 +5700,13 @@ impl Store {
         {
             return Ok(None);
         }
-        let affected_assistants =
-            crate::assistant_store::apply_admission_provenance_in_tx(&tx, id, origin, true)?;
+        let affected_assistants = crate::assistant_store::apply_admission_provenance_in_tx(
+            &tx,
+            id,
+            origin,
+            true,
+            launch_workdir,
+        )?;
         tx.execute(
             "INSERT INTO requests(id,session_id,text,model,effort,provider_fingerprint,permission_mode,origin_kind,origin_actor_id) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)",
             params![request_id, id, text, model, effort.map(Effort::as_str), provider_fingerprint, permission_mode, origin_kind, origin_actor_id],

@@ -624,6 +624,7 @@ fn verify_task_workspace_authorization_in_conn(
     project_id: Option<&str>,
     expected_task_fp: Option<&str>,
     allow_general: bool,
+    launch_workdir: Option<&Path>,
 ) -> Result<std::result::Result<(), String>> {
     if let Some(pid) = project_id {
         let is_hidden: bool = conn.query_row(
@@ -680,7 +681,21 @@ fn verify_task_workspace_authorization_in_conn(
                             "项目目录在计划批准后已发生变更，拒绝在新目录执行原计划任务".into(),
                         ));
                     }
-                    Ok(_) => {}
+                    Ok(live_fp) => {
+                        if let Some(workdir) = launch_workdir {
+                            let Ok(workdir_fp) = canonical_path_fingerprint(workdir) else {
+                                return Ok(Err(
+                                    "实际启动工作目录不存在或无法访问，已中止托管任务派发".into(),
+                                ));
+                            };
+                            if workdir_fp != live_fp {
+                                return Ok(Err(
+                                    "实际启动工作目录与已授权项目目录不一致，已中止托管任务派发"
+                                        .into(),
+                                ));
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -788,6 +803,7 @@ pub(crate) fn apply_admission_provenance_in_tx(
     session_id: &str,
     origin: &SubmissionOrigin,
     is_direct_admission: bool,
+    launch_workdir: Option<&Path>,
 ) -> Result<Vec<String>> {
     let mut affected_assistants = Vec::new();
     let ts = now();
@@ -870,6 +886,7 @@ pub(crate) fn apply_admission_provenance_in_tx(
                 task_project_id.as_deref(),
                 task_fp.as_deref(),
                 allow_general,
+                launch_workdir,
             )? {
                 bail!("{reason}");
             }
@@ -1490,6 +1507,7 @@ impl Store {
                 pid_opt.as_deref(),
                 fp_opt.as_deref(),
                 allow_general,
+                None,
             )? {
                 self.abort_queued_task_and_dependents(&sid, ManagedTaskStatus::Failed, &reason)?;
                 continue;
@@ -2531,20 +2549,26 @@ impl Store {
         if trimmed_plan_title.is_empty() || trimmed_plan_title.len() > 240 {
             bail!("任务计划标题不能为空且不能超过 240 字节");
         }
-        let (allow_general, default_agent, cur_status, segment_id): (bool, String, String, String) =
-            self.db.query_row(
-                "SELECT allow_general_workspace, default_worker_agent, status, active_segment_id
-                 FROM assistants WHERE id = ?1",
-                [assistant_id],
-                |r| {
-                    Ok((
-                        r.get::<_, i32>(0)? != 0,
-                        r.get::<_, String>(1)?,
-                        r.get::<_, String>(2)?,
-                        r.get::<_, String>(3)?,
-                    ))
-                },
-            )?;
+        let (allow_general, default_agent, cur_status, cur_pause_reason, segment_id): (
+            bool,
+            String,
+            String,
+            Option<String>,
+            String,
+        ) = self.db.query_row(
+            "SELECT allow_general_workspace, default_worker_agent, status, pause_reason, active_segment_id
+             FROM assistants WHERE id = ?1",
+            [assistant_id],
+            |r| {
+                Ok((
+                    r.get::<_, i32>(0)? != 0,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, Option<String>>(3)?,
+                    r.get::<_, String>(4)?,
+                ))
+            },
+        )?;
         let mut normalized_items = Vec::with_capacity(items.len());
         for mut item in items {
             item.item_id = item.item_id.trim().to_owned();
@@ -2597,8 +2621,10 @@ impl Store {
         if payload_json.len() > MAX_SINGLE_DECISION_BYTES {
             bail!("单次任务计划体积超过 64 KiB 上限，请精简提示词后重试");
         }
-        let next_status = if cur_status == "paused" {
+        let next_status = if cur_status == "paused" || cur_pause_reason.is_some() {
             "paused"
+        } else if cur_status == "waking" {
+            "waking"
         } else {
             "waiting_decision"
         };
@@ -2687,7 +2713,8 @@ impl Store {
             tx.execute(
                 "UPDATE assistants
                  SET status = CASE
-                         WHEN status = 'paused' THEN 'paused'
+                         WHEN status = 'paused' OR pause_reason IS NOT NULL THEN 'paused'
+                         WHEN status = 'waking' THEN 'waking'
                          WHEN ?2 = 1 THEN 'waiting_decision'
                          ELSE 'armed_idle'
                      END,
@@ -2898,7 +2925,8 @@ impl Store {
         tx.execute(
             "UPDATE assistants
              SET status = CASE
-                     WHEN status = 'paused' THEN 'paused'
+                     WHEN status = 'paused' OR pause_reason IS NOT NULL THEN 'paused'
+                     WHEN status = 'waking' THEN 'waking'
                      WHEN ?2 = 1 THEN 'waiting_decision'
                      ELSE 'armed_idle'
                  END,
@@ -3039,6 +3067,7 @@ impl Store {
             project_id.as_deref(),
             fp_opt.as_deref(),
             allow_general,
+            None,
         )? {
             self.state_hub.bump_assistants();
             self.abort_queued_task_and_dependents(session_id, ManagedTaskStatus::Failed, &reason)?;
@@ -3275,6 +3304,7 @@ impl Store {
             project_id.as_deref(),
             fp_opt.as_deref(),
             allow_general,
+            None,
         )? {
             tx.commit()?;
             self.abort_queued_task_and_dependents(session_id, ManagedTaskStatus::Failed, &reason)?;
@@ -3717,18 +3747,24 @@ impl Store {
             }
         };
 
-        let existing: Option<String> = self
+        let existing: Option<(String, Option<String>)> = self
             .db
             .query_row(
-                "SELECT assistant_id FROM assistant_managed_tasks WHERE session_id = ?1",
+                "SELECT assistant_id, plan_id FROM assistant_managed_tasks WHERE session_id = ?1",
                 [session_id],
-                |r| r.get(0),
+                |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .optional()?;
-        if let Some(other) = existing
-            && other != assistant_id
-        {
-            bail!("该会话已由其他助理托管");
+        if let Some((other, existing_plan_id)) = existing {
+            if other != assistant_id {
+                bail!("该会话已由其他助理托管");
+            }
+            if existing_plan_id.is_some()
+                && session.status == continue_protocol::Status::Ready
+                && !has_assistant_steward_launch_in_conn(&self.db, session_id)?
+            {
+                bail!("该计划任务尚未开始执行任何轮次，不能直接确认为已完成");
+            }
         }
 
         let initial_status = match session.status {

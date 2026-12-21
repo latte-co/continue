@@ -517,6 +517,7 @@ async fn git_structured_filtered_diff(
         "--no-color",
         "--no-ext-diff",
         "--no-textconv",
+        "--no-renames",
         "--name-status",
         "-z",
     ];
@@ -577,6 +578,7 @@ async fn git_structured_filtered_diff(
             "--no-color",
             "--no-ext-diff",
             "--no-textconv",
+            "--no-renames",
         ];
         if cached {
             diff_args.push("--cached");

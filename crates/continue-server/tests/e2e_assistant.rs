@@ -1766,7 +1766,19 @@ async fn post_approval_project_rebinding_revocation_dag_integrity_and_upstream_f
         }
     }
 
-    // 2. Propose valid 2-step plan; verify partial approval omitting prerequisite `step-1` is rejected!
+    // 2. Rapid-fire burst: send an invalid tool-calling message immediately followed (without waiting
+    // for idle) by `PLAN_REBIND_CHAIN`, proving queued `UserMessage` turns preserve chronological
+    // prompt ordering and never dip `status` to `ArmedIdle` mid-handoff.
+    let _ = ask(
+        &mut client,
+        Request::SendAssistantMessage {
+            assistant_id: assistant_id.clone(),
+            request_id: "r-burst-invalid".into(),
+            text: "PLAN_CYCLE".into(),
+            control_provider: Some(brain.snapshot_with_id("prov-brain-1")),
+        },
+    )
+    .await;
     let _ = ask(
         &mut client,
         Request::SendAssistantMessage {
@@ -4086,6 +4098,23 @@ async fn paused_waking_blocks_launch_config_mismatch_stays_idle_and_unstarted_ta
         },
     )
     .await;
+
+    // Attempting `AdoptManagedSession` on unstarted (`Status::Ready`) planned task `sid_a` MUST fail closed!
+    assert!(
+        matches!(
+            ask(
+                &mut client,
+                Request::AdoptManagedSession {
+                    assistant_id: tc_asst_id.clone(),
+                    session_id: sid_a.clone(),
+                    done_when: Some("试图跳过执行直接确认完成".into()),
+                }
+            )
+            .await,
+            Response::Error { .. }
+        ),
+        "AdoptManagedSession must reject unstarted Ready planned task"
+    );
 
     // Human opens unstarted `sid_a` and asks a read-only question ("先解释一下方案，不要修改代码")!
     assert!(matches!(

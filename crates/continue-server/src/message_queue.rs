@@ -235,7 +235,7 @@ impl Store {
         let (origin_kind, origin_actor_id) = origin.to_db();
         let tx = self.db.unchecked_transaction()?;
         let affected_assistants =
-            crate::assistant_store::apply_admission_provenance_in_tx(&tx, id, origin, false)?;
+            crate::assistant_store::apply_admission_provenance_in_tx(&tx, id, origin, false, None)?;
         tx.execute("INSERT INTO message_queue(request_id,session_id,admission,data,fingerprint,sort_order,origin_kind,origin_actor_id) VALUES (?1,?2,?3,?3,?4,(SELECT COALESCE(MAX(sort_order),0)+1 FROM message_queue WHERE session_id=?2 AND status='pending'),?5,?6)",params![turn.request_id,id,data,turn.fingerprint,origin_kind,origin_actor_id])?;
         tx.execute(
             "INSERT OR IGNORE INTO message_queue_state(session_id) VALUES (?1)",

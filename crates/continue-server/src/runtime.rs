@@ -3351,6 +3351,7 @@ async fn accept_turn_with_peer_guard(
             promote_close,
             queued_revision,
             origin,
+            Some(std::path::Path::new(path)),
             check,
         )
     };
