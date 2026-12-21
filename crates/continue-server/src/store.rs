@@ -2160,6 +2160,21 @@ impl Store {
             .context("会话不存在")?;
         Ok(serde_json::from_str(&data)?)
     }
+    pub(crate) fn visible_session(&self, id: &str) -> Result<Session> {
+        let (data, hidden): (String, bool) = self
+            .db
+            .prepare_cached(
+                "SELECT s.data, h.project_id IS NOT NULL FROM sessions s
+                 LEFT JOIN hidden_projects h ON h.project_id = s.project_id WHERE s.id = ?1",
+            )?
+            .query_row([id], |r| Ok((r.get(0)?, r.get(1)?)))
+            .optional()?
+            .context("会话不存在")?;
+        if hidden {
+            bail!("会话所属项目已隐藏或不可访问");
+        }
+        Ok(serde_json::from_str(&data)?)
+    }
     pub fn session_updated_at(&self, id: &str, created_at: f64) -> Result<f64> {
         let fast: Option<f64> = self
             .db

@@ -1519,7 +1519,9 @@ pub(crate) async fn run_watcher_loop(service: crate::Service) {
             }
         };
         for item in ready {
-            if in_flight.len() == MAX_DELIVERIES {
+            if in_flight.len() == MAX_DELIVERIES && !in_flight.contains(&item.id) {
+                // Any delivery can free a slot, even one for a different target.
+                pending.push_back(item.caller.session_id);
                 break;
             }
             if in_flight.insert(item.id.clone()) {
@@ -2854,22 +2856,13 @@ fn format_ts_in_tz(epoch_secs: f64, tz_raw: &str) -> String {
 mod tests {
     use super::*;
 
-    #[tokio::test]
-    async fn concurrent_watcher_delivery_bypasses_slow_peer_without_duplicate() {
-        use continue_protocol::{PeerSessionCaller, Status, peer::WireRequest};
-        let dir = tempfile::tempdir().unwrap();
-        let service = crate::send_admission_tests::service(dir.path());
-        let (tx, mut rx) = tokio::sync::mpsc::channel(4);
-        let _bridge = service
-            .peer_hub
-            .register_bridge("local".into(), "Local".into(), tx)
-            .unwrap();
+    fn completed_target(service: &crate::Service, project: &str, hosts: &[&str]) -> String {
+        use continue_protocol::{PeerSessionCaller, Status};
         let redactor = peer_sessions::host_redactor(&service.providers);
-        let project = db(&service.database, |s| s.add_project(dir.path())).unwrap();
-        let register = |host: &str| {
-            db(&service.database, |s| {
-                let target = s.create_session(project.id.clone(), "claude".into())?;
-                s.state(&target.id, Status::Running, None)?;
+        db(&service.database, |s| {
+            let target = s.create_session(project.into(), "claude".into())?;
+            s.state(&target.id, Status::Running, None)?;
+            for &host in hosts {
                 let caller = PeerSessionCaller {
                     host_id: host.into(),
                     host_name: host.into(),
@@ -2885,11 +2878,25 @@ mod tests {
                     &caller,
                     (PeerWatchMode::Notice, None),
                 )?;
-                s.state(&target.id, Status::Completed, None)?;
-                Ok(target.id)
-            })
-            .unwrap()
-        };
+            }
+            s.state(&target.id, Status::Completed, None)?;
+            Ok(target.id)
+        })
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn concurrent_watcher_delivery_bypasses_slow_peer_without_duplicate() {
+        use continue_protocol::peer::WireRequest;
+        let dir = tempfile::tempdir().unwrap();
+        let service = crate::send_admission_tests::service(dir.path());
+        let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+        let _bridge = service
+            .peer_hub
+            .register_bridge("local".into(), "Local".into(), tx)
+            .unwrap();
+        let project = db(&service.database, |s| s.add_project(dir.path())).unwrap();
+        let register = |host: &str| completed_target(&service, &project.id, &[host]);
         let slow = register("slow");
         let task = tokio::spawn(run_watcher_loop(service.clone()));
         for expected in ["slow", "fast", "another"] {
@@ -2908,6 +2915,115 @@ mod tests {
             );
         }
         task.abort();
+    }
+
+    #[tokio::test]
+    async fn concurrent_watcher_delivery_refills_a_slot_from_another_target() {
+        use continue_protocol::peer::{WireReply, WireRequest};
+        let dir = tempfile::tempdir().unwrap();
+        let service = crate::send_admission_tests::service(dir.path());
+        let project = db(&service.database, |s| s.add_project(dir.path())).unwrap();
+        let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+        let _bridge = service
+            .peer_hub
+            .register_bridge("local".into(), "Local".into(), tx)
+            .unwrap();
+        let mut notice = async || {
+            let (frame, _) = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+                .await
+                .expect("an available delivery slot went unused")
+                .unwrap();
+            let request: WireRequest = serde_json::from_slice(&frame).unwrap();
+            let Query::DeliverNotice { host_id, .. } = request.query else {
+                panic!("expected a watcher notice");
+            };
+            (host_id, request.peer_request_id)
+        };
+        for _ in 0..3 {
+            completed_target(&service, &project.id, &["other"]);
+        }
+        let task = tokio::spawn(run_watcher_loop(service.clone()));
+        let (_, peer_reply_id) = notice().await;
+        assert_eq!(notice().await.0, "other");
+        assert_eq!(notice().await.0, "other");
+
+        let shared = completed_target(&service, &project.id, &["a", "b"]);
+        service.peer_hub.activate_watchers(&shared);
+        let (first, _) = notice().await;
+        // Hold the first subscriber open and release only an unrelated delivery.
+        service.peer_hub.complete_reply(WireReply {
+            peer_reply_id,
+            result: QueryResult::Error {
+                code: "not_found".into(),
+                message: "会话不存在".into(),
+            },
+        });
+        let (second, _) = notice().await;
+        assert!(matches!(
+            (first.as_str(), second.as_str()),
+            ("a", "b") | ("b", "a")
+        ));
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn concurrent_watcher_resubscribe_cannot_hide_project_removal_from_local_wait() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut service = crate::send_admission_tests::service(dir.path());
+        service.read_pool = db(&service.database, |s| s.open_read_pool(1)).unwrap();
+        let project = db(&service.database, |s| s.add_project(dir.path())).unwrap();
+        let id = completed_target(&service, &project.id, &["remote"]);
+        // The turn is complete, but the actor is still busy with background work.
+        let run = crate::runtime::Run {
+            control: tokio::sync::mpsc::channel(1).0,
+            safe_to_close: Default::default(),
+            session_open: Default::default(),
+            last_client_poll: Default::default(),
+            snapshot_cancel: Default::default(),
+        };
+        service.state_hub.attach(&id, &run);
+        let redactor = peer_sessions::host_redactor(&service.providers);
+        let scan = || {
+            db(&service.database, |s| {
+                peer_sessions::collect_ready_watchers(s, &id, &redactor, ("local", "Local"))
+            })
+            .unwrap()
+        };
+        let (ready, watch) = scan();
+        assert!(ready.is_empty());
+        let mut watch = watch.unwrap();
+        let wait = session_status(&service, None, &id, Some(Duration::from_secs(30)));
+        tokio::pin!(wait);
+        assert!(futures_util::poll!(&mut wait).is_pending());
+        // A second read on the only reader must follow the CLI's initial status read.
+        service.read_pool.read(|_| Ok(())).await.unwrap();
+        assert!(futures_util::poll!(&mut wait).is_pending());
+
+        db(&service.database, |s| s.remove_project(&project.id)).unwrap();
+        // Re-arm the watcher before the CLI consumes the same watch notification.
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(2), watch.wait(&service.state_hub, &id))
+                .await
+                .unwrap(),
+            id
+        );
+        let (ready, next) = scan();
+        assert!(
+            ready.is_empty() && next.is_none(),
+            "hidden target stayed armed"
+        );
+        let error = tokio::time::timeout(Duration::from_secs(2), wait)
+            .await
+            .expect("CLI waited for the busy actor")
+            .unwrap_err();
+        assert!(error.to_string().contains("所属项目已隐藏"), "{error:#}");
+        db(&service.database, |s| {
+            assert!(!peer_sessions::watcher_targets(s)?.contains(&id));
+            s.publish_execution(&id);
+            assert!(s.subscribe_execution(&id).borrow().is_none());
+            Ok(())
+        })
+        .unwrap();
     }
 
     #[tokio::test]

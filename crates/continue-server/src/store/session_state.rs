@@ -159,7 +159,8 @@ impl Store {
     }
 
     fn execution(&self, id: &str) -> Result<Execution> {
-        let status = self.session(id)?.status;
+        // Re-subscribing after project removal must preserve the invalidation.
+        let status = self.visible_session(id)?.status;
         let user_seq = crate::peer_sessions::latest_user_event_seq(self, id)?.unwrap_or(0);
         let (approval, question) = crate::peer_sessions::pending_input(self, id, user_seq)?;
         Ok(Execution {

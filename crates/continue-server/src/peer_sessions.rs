@@ -1009,15 +1009,7 @@ fn format_reply_with_truncation(
 }
 
 fn verify_visible_session(store: &Store, session_id: &str) -> Result<(Session, Project, f64)> {
-    let session = store.session(session_id)?;
-    let hidden: bool = store.db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM hidden_projects WHERE project_id=?1)",
-        [&session.project_id],
-        |row| row.get(0),
-    )?;
-    if hidden {
-        bail!("会话所属项目已隐藏或不可访问");
-    }
+    let session = store.visible_session(session_id)?;
     let project = store.project(&session.project_id)?;
     let updated_at = store.session_updated_at(session_id, session.created_at)?;
     Ok((session, project, updated_at))
@@ -3856,10 +3848,6 @@ pub fn collect_ready_watchers(
             continue;
         }
         wake_at = wake_at.min(expiry);
-        if row.next_retry_at > now_ts {
-            wake_at = wake_at.min(row.next_retry_at);
-            continue;
-        }
         let cached_frozen = watcher_settlement_cache()
             .lock()
             .ok()
@@ -3886,12 +3874,18 @@ pub fn collect_ready_watchers(
                 if !msg.contains("会话不存在") && !msg.contains("所属项目已隐藏") {
                     return Err(err);
                 }
-                store
-                    .db
-                    .execute("DELETE FROM peer_session_watchers WHERE id=?1", [&row.id])?;
-                continue;
+                // Visibility applies to the whole target, including subscribers in backoff.
+                store.db.execute(
+                    "DELETE FROM peer_session_watchers WHERE target_session_id=?1",
+                    [target],
+                )?;
+                return Ok((Vec::new(), None));
             }
         };
+        if row.next_retry_at > now_ts {
+            wake_at = wake_at.min(row.next_retry_at);
+            continue;
+        }
         if row.settled_at.is_some()
             && let Some(frozen_summary) = row.settled_summary.as_ref()
         {

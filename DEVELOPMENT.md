@@ -2507,7 +2507,10 @@ without logging prompts, replies, or credentials.
   Settle each run and its task statistics atomically. On rollback, retry only
   the settlement with backoff, without waiting for another session change.
 - Limit watcher delivery to four concurrent notifications and one in-flight
-  attempt per watcher ID.
+  attempt per watcher ID. Requeue a target with unsent notifications when
+  capacity fills so any free slot can resume delivery.
+- Keep hidden sessions out of execution projections. Project removal wakes
+  local waiters and retires the target's watchers, including pending retries.
 
 The server binds `control.sock` before background CLI discovery and `StartupGcGuard`-
 protected deferred snapshot garbage collection, keeps SQLite in WAL mode with
