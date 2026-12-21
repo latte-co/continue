@@ -792,10 +792,18 @@ pub fn remember_ephemeral_secrets(values: &[String]) {
 }
 
 pub fn host_redactor(providers: &Arc<Mutex<ProviderStore>>) -> Redactor {
+    host_redactor_with_extra(providers, std::iter::empty())
+}
+
+pub fn host_redactor_with_extra(
+    providers: &Arc<Mutex<ProviderStore>>,
+    extra: impl IntoIterator<Item = String>,
+) -> Redactor {
     let mut secrets = providers
         .lock()
         .map(|store| store.secret_values())
         .unwrap_or_default();
+    secrets.extend(extra);
     if let Some(store_lock) = EPHEMERAL_SECRETS.get()
         && let Ok(guard) = store_lock.lock()
     {
@@ -857,6 +865,23 @@ fn scrub_inline_tokens(input: &str) -> String {
                 if token_len >= 16 {
                     out.push_str("[redacted]");
                     rest = &after_prefix[token_len..];
+                    continue 'outer;
+                }
+            }
+        }
+        if rest.starts_with("https://") || rest.starts_with("http://") {
+            let scheme_end = rest.find("://").unwrap() + 3;
+            let after_scheme = &rest[scheme_end..];
+            let authority_end = after_scheme
+                .find(|c: char| matches!(c, '/' | '?' | '#') || c.is_whitespace())
+                .unwrap_or(after_scheme.len());
+            let authority = &after_scheme[..authority_end];
+            if let Some(at_pos) = authority.rfind('@') {
+                let userinfo = &authority[..at_pos];
+                if !userinfo.is_empty() && userinfo.contains(':') {
+                    out.push_str(&rest[..scheme_end]);
+                    out.push_str("[redacted]@");
+                    rest = &after_scheme[at_pos + 1..];
                     continue 'outer;
                 }
             }
