@@ -3039,6 +3039,28 @@ impl Store {
                     "具备写权限的侧边聊天（{sid}）的写入结束时间待确认，请先核对并确认写入已结束后再删除"
                 );
             }
+            let managed_active: bool = tx.query_row(
+                "SELECT EXISTS(
+                     SELECT 1 FROM assistant_managed_tasks
+                     WHERE session_id=?1 AND status IN ('queued','running','waiting_approval','reviewing')
+                 )",
+                [sid],
+                |r| r.get(0),
+            )?;
+            if managed_active {
+                bail!("该会话正处于助理托管队列或执行中，请先停止或等待结算后再删除");
+            }
+            let has_active_dependents: bool = tx.query_row(
+                "SELECT EXISTS(
+                     SELECT 1 FROM assistant_managed_tasks
+                     WHERE depends_on_session_id=?1 AND status IN ('queued','running','waiting_approval','reviewing')
+                 )",
+                [sid],
+                |r| r.get(0),
+            )?;
+            if has_active_dependents {
+                bail!("仍有排队或执行中的后续托管任务依赖该会话，请待后续任务结束后再删除");
+            }
         }
         let parent_raw: String = tx
             .query_row("SELECT data FROM sessions WHERE id=?1", [id], |r| r.get(0))
@@ -3100,6 +3122,7 @@ impl Store {
         let now = crate::cron::now_secs();
         let general_project_id = format!("ws-session:{id}");
         let mut schedules_touched = 0usize;
+        let mut assistants_touched = 0usize;
         let mut remove_managed_workspace = false;
 
         let tx = rusqlite::Transaction::new_unchecked(
@@ -3166,6 +3189,16 @@ impl Store {
             )?;
             tx.execute(
                 "UPDATE scheduled_runs SET session_id=NULL WHERE session_id=?1",
+                [sid],
+            )?;
+            assistants_touched += tx.execute(
+                "UPDATE assistants
+                 SET state_seq = state_seq + 1, updated_at = ?2
+                 WHERE id IN (SELECT assistant_id FROM assistant_managed_tasks WHERE session_id = ?1)",
+                params![sid, now],
+            )?;
+            tx.execute(
+                "UPDATE assistant_managed_tasks SET depends_on_session_id = NULL WHERE depends_on_session_id = ?1",
                 [sid],
             )?;
 
@@ -3298,6 +3331,9 @@ impl Store {
         }
         if schedules_touched > 0 {
             self.state_hub.bump_schedules();
+        }
+        if assistants_touched > 0 {
+            self.state_hub.bump_assistants();
         }
         if remove_managed_workspace
             && let Err(error) = crate::workspaces::remove_session_dir(state_dir, id)
@@ -11403,5 +11439,170 @@ mod read_receipt_races {
             store.overlapping_side_chat(&task_a2.id, "a2-req").unwrap(),
             Some((side_b2.id, false))
         );
+    }
+
+    #[test]
+    fn delete_session_guards_active_assistant_tasks_and_cleans_settled_dependencies() {
+        use continue_protocol::{
+            ApprovedPlanTaskLaunch, AssistantAutonomyMode, AssistantBudgetPolicy,
+            AssistantConfigInput, AssistantDecisionItem, AssistantProjectScope, AssistantWatchMode,
+            AssistantWorkerCredentialMode, ManagedTaskFilter, ManagedTaskStatus,
+            ProjectAuthorizationState, ProposedTaskItem, ProviderProtocol,
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        let store = Store::open(&dir.path().join("state.sqlite")).unwrap();
+        let project = store.add_project(&repo).unwrap();
+
+        let created = store
+            .create_assistant(
+                dir.path(),
+                &AssistantConfigInput {
+                    name: "Steward".into(),
+                    autonomy_mode: AssistantAutonomyMode::PlanConfirm,
+                    provider_id: "p1".into(),
+                    provider_name: "Test".into(),
+                    provider_protocol: ProviderProtocol::AnthropicMessages,
+                    interactive_model: "claude-sonnet".into(),
+                    patrol_model: None,
+                    effort: None,
+                    default_worker_agent: "claude".into(),
+                    default_worker_permission_mode: None,
+                    worker_credential_mode: AssistantWorkerCredentialMode::Cli,
+                    authorized_projects: vec![AssistantProjectScope {
+                        project_id: project.id.clone(),
+                        auth_state: ProjectAuthorizationState::Valid,
+                        watch_git: AssistantWatchMode::Off,
+                        watch_doc_globs: Vec::new(),
+                    }],
+                    allow_general_workspace: false,
+                    patrol_schedule: None,
+                    timezone: "UTC".into(),
+                    quiet_hours: None,
+                    budget_policy: AssistantBudgetPolicy::default(),
+                    instructions_markdown: None,
+                },
+            )
+            .unwrap();
+        let assistant_id = created.summary.id;
+
+        let decision = store
+            .record_task_plan_decision(
+                &assistant_id,
+                "turn-1",
+                "Two-step plan",
+                vec![
+                    ProposedTaskItem {
+                        item_id: "step-a".into(),
+                        title: "Step A".into(),
+                        project_id: Some(project.id.clone()),
+                        project_name: Some("Repo".into()),
+                        agent: "claude".into(),
+                        goal_prompt: "run step a".into(),
+                        done_when: "a done".into(),
+                        depends_on_item_id: None,
+                    },
+                    ProposedTaskItem {
+                        item_id: "step-b".into(),
+                        title: "Step B".into(),
+                        project_id: Some(project.id.clone()),
+                        project_name: Some("Repo".into()),
+                        agent: "claude".into(),
+                        goal_prompt: "run step b".into(),
+                        done_when: "b done".into(),
+                        depends_on_item_id: Some("step-a".into()),
+                    },
+                ],
+            )
+            .unwrap();
+        let AssistantDecisionItem::TaskPlan { decision_id, .. } = decision else {
+            panic!("expected TaskPlan decision");
+        };
+
+        let sid_a = uuid::Uuid::new_v4().to_string();
+        let sid_b = uuid::Uuid::new_v4().to_string();
+        store
+            .decide_assistant_plan_atomic(
+                dir.path(),
+                &assistant_id,
+                &decision_id,
+                true,
+                &[
+                    ApprovedPlanTaskLaunch {
+                        item_id: "step-a".into(),
+                        session_id: sid_a.clone(),
+                    },
+                    ApprovedPlanTaskLaunch {
+                        item_id: "step-b".into(),
+                        session_id: sid_b.clone(),
+                    },
+                ],
+            )
+            .unwrap();
+
+        // 1. `sid_a` is Queued (`sessions.status == Ready`): permanent deletion MUST be blocked.
+        let queued_err = store.delete_session(dir.path(), &sid_a).unwrap_err();
+        assert!(
+            queued_err.to_string().contains("助理托管队列或执行中"),
+            "unexpected error: {queued_err}"
+        );
+
+        // 2. Settle `sid_a` as Accepted while `sid_b` remains Queued and depends on `sid_a`:
+        //    deleting `sid_a` MUST still be blocked so `sid_b`'s dependency is not broken.
+        store
+            .settle_managed_task_from_worker(
+                &sid_a,
+                1,
+                ManagedTaskStatus::Accepted,
+                continue_protocol::ChangeAttributionState::IsolatedRoot,
+                Some("ok"),
+            )
+            .unwrap();
+        let dep_err = store.delete_session(dir.path(), &sid_a).unwrap_err();
+        assert!(
+            dep_err.to_string().contains("后续托管任务依赖"),
+            "unexpected error: {dep_err}"
+        );
+
+        // 3. Once `sid_b` also settles, deleting `sid_a` succeeds, removes `sid_a` from managed
+        //    tasks, clears `sid_b.depends_on_session_id`, and bumps `assistants.state_seq`.
+        store
+            .settle_managed_task_from_worker(
+                &sid_b,
+                1,
+                ManagedTaskStatus::Accepted,
+                continue_protocol::ChangeAttributionState::IsolatedRoot,
+                Some("ok b"),
+            )
+            .unwrap();
+        let seq_before: i64 = store
+            .db
+            .query_row(
+                "SELECT state_seq FROM assistants WHERE id=?1",
+                [&assistant_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let deleted = store.delete_session(dir.path(), &sid_a).unwrap();
+        assert_eq!(deleted, vec![sid_a]);
+
+        let seq_after: i64 = store
+            .db
+            .query_row(
+                "SELECT state_seq FROM assistants WHERE id=?1",
+                [&assistant_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(seq_after > seq_before);
+
+        let (remaining_tasks, _) = store
+            .list_assistant_tasks(&assistant_id, ManagedTaskFilter::All, Some(10), None)
+            .unwrap();
+        assert_eq!(remaining_tasks.len(), 1);
+        assert_eq!(remaining_tasks[0].session_id, sid_b);
+        assert_eq!(remaining_tasks[0].depends_on_session_id, None);
     }
 }
