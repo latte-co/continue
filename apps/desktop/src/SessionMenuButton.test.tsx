@@ -254,3 +254,42 @@ it("requires confirmation before permanently deleting a session and disables del
     session_id: "s",
   });
 });
+
+it("only mentions deleting the managed workspace directory for general sessions, not scheduled sessions", () => {
+  const { rerender } = render(
+    <SessionMenuButton
+      state={{
+        ...state,
+        session: {
+          ...session,
+          id: "sched-s",
+          project_id: "ws-schedule:task-1",
+          workspace_kind: "schedule",
+        },
+      }}
+    />,
+  );
+  open();
+  fireEvent.click(screen.getByRole("menuitem", { name: "删除…" }));
+  const scheduleDialog = screen.getByRole("dialog", { name: "永久删除任务" });
+  expect(scheduleDialog.textContent).not.toContain("独立工作区目录");
+  fireEvent.click(screen.getByRole("button", { name: "取消" }));
+
+  rerender(
+    <SessionMenuButton
+      state={{
+        ...state,
+        session: {
+          ...session,
+          id: "gen-s",
+          project_id: "ws-session:gen-s",
+          workspace_kind: "general",
+        },
+      }}
+    />,
+  );
+  open();
+  fireEvent.click(screen.getByRole("menuitem", { name: "删除…" }));
+  const generalDialog = screen.getByRole("dialog", { name: "永久删除任务" });
+  expect(generalDialog.textContent).toContain("独立工作区目录");
+});

@@ -59,6 +59,7 @@ import {
   DEFAULT_OPEN_WITH_APPS,
   openPathWithApp,
   revealLocalPath,
+  supportsRevealInFinder,
   useOpenWithApps,
   type OpenWithApp,
 } from "./openWith";
@@ -684,7 +685,7 @@ function inlineRefMenuItems(
         }),
     });
   }
-  if (localResolvable) {
+  if (localResolvable && supportsRevealInFinder()) {
     items.push(
       { key: "sep-2", separator: true },
       {

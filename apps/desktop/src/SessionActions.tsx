@@ -31,7 +31,7 @@ import type { HostedSession } from "./sessionNavigation";
 import {
   conversationMarkdown,
   hasActiveSideChat,
-  isManagedWorkspaceSession,
+  isGeneralManagedWorkspaceSession,
   loadConversation,
 } from "./sessionNavigation";
 import {
@@ -489,7 +489,7 @@ export function SessionActions({
         : view === "confirm-delete"
           ? "永久删除任务"
           : "复制对话";
-  const isGeneralWorkspace = isManagedWorkspaceSession(session);
+  const isGeneralWorkspace = isGeneralManagedWorkspaceSession(session);
 
   return (
     <Dialog

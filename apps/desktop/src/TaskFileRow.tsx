@@ -17,6 +17,7 @@ import {
   buildOpenWithSubmenuItems,
   openPathWithApp,
   revealLocalPath,
+  supportsRevealInFinder,
   useOpenWithApps,
 } from "./openWith";
 import type { Project } from "./protocol";
@@ -207,12 +208,16 @@ export function TaskFileRow({
           void copyText(file.path).catch((cause) => setError(message(cause)));
         },
       },
-      {
-        key: "reveal",
-        icon: <Folder size={16} />,
-        label: "在 Finder 中显示",
-        run: () => revealLocalPath(localAbsolutePath, setError),
-      },
+      ...(supportsRevealInFinder()
+        ? [
+            {
+              key: "reveal",
+              icon: <Folder size={16} />,
+              label: "在 Finder 中显示",
+              run: () => revealLocalPath(localAbsolutePath, setError),
+            },
+          ]
+        : []),
     );
   }
   return (

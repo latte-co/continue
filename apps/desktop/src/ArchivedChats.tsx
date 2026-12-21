@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 import { Archive, Folder, Trash2 } from "lucide-react";
 import { message, request } from "./api";
-import { isManagedWorkspaceSession } from "./sessionNavigation";
+import { isGeneralManagedWorkspaceSession } from "./sessionNavigation";
 import { SettingsPane } from "./SettingsPane";
 import type { Session } from "./protocol";
 import type { Workbench } from "./useWorkbench";
@@ -283,7 +283,7 @@ export function ArchivedChats({
           <p className="ui-field-hint" style={{ margin: 0 }}>
             将永久物理删除「{pendingDelete.session.title}
             」及其全部对话历史、任务分支和变更快照
-            {isManagedWorkspaceSession(pendingDelete.session)
+            {isGeneralManagedWorkspaceSession(pendingDelete.session)
               ? "，以及该通用对话的独立工作区目录"
               : ""}
             。此操作不可恢复。

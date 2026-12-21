@@ -51,6 +51,22 @@ pub fn session_dir(state_dir: &Path, session_id: &str) -> Result<PathBuf> {
     Ok(dir)
 }
 
+/// Return the expected path of a managed general session workspace without creating it.
+pub fn session_dir_path(state_dir: &Path, session_id: &str) -> Result<PathBuf> {
+    validate_component(session_id, "会话 ID")?;
+    let canonical = state_dir
+        .canonicalize()
+        .with_context(|| format!("无法定位状态目录：{}", state_dir.display()))?;
+    let root = if canonical.file_name().is_some_and(|name| name == "data")
+        && let Some(parent) = canonical.parent()
+    {
+        parent.join(WORKSPACES_DIR_NAME)
+    } else {
+        canonical.join(WORKSPACES_DIR_NAME)
+    };
+    Ok(root.join(SESSIONS_DIR_NAME).join(session_id))
+}
+
 /// Permanently remove the isolated workspace directory for a deleted general conversation,
 /// if it exists and is a regular non-symlink directory under `<workspaces>/sessions/`.
 pub fn remove_session_dir(state_dir: &Path, session_id: &str) -> Result<bool> {

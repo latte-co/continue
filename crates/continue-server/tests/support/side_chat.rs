@@ -1276,6 +1276,104 @@ async fn undo_preserves_full_access_side_writes_in_an_unrelated_project() {
 }
 
 #[tokio::test]
+async fn deleting_writable_side_parent_preserves_other_task_undo_protection() {
+    let host = Host::start().await;
+    let root = tempfile::tempdir().unwrap();
+    let main_dir = root.path().join("main-project");
+    let side_dir = root.path().join("side-project");
+    std::fs::create_dir(&main_dir).unwrap();
+    std::fs::create_dir(&side_dir).unwrap();
+    let file = main_dir.join("shared.txt");
+    std::fs::write(&file, "before\n").unwrap();
+    let mut client = host.client().await;
+    let side_project = terminal_project(&mut client, &side_dir).await;
+    let parent = create_session(&mut client, side_project, "codex").await;
+    send(&mut client, &parent.id, "parent-init", "hello").await;
+    wait(&mut client, &parent.id, Status::Completed).await;
+    let side = open_side(&mut client, &parent).await;
+
+    let main_project = terminal_project(&mut client, &main_dir).await;
+    let main = create_session(&mut client, main_project, "codex").await;
+    send(&mut client, &main.id, "main-write", "approval").await;
+    let pending = permission(&wait(&mut client, &main.id, Status::Waiting).await);
+    send_writable_side(
+        &mut client,
+        &side,
+        "side-cross-project-write",
+        "bypass_permissions",
+        TurnProvider::Cli,
+    )
+    .await;
+    wait(&mut client, &side.id, Status::Completed).await;
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "side edit\n");
+    assert!(matches!(
+        ask(
+            &mut client,
+            Request::Approve {
+                session_id: main.id.clone(),
+                request_id: pending,
+                allow: true,
+            }
+        )
+        .await,
+        Response::Ok
+    ));
+    let events = wait(&mut client, &main.id, Status::Completed).await;
+    assert!(events.iter().any(|event| matches!(&event.event,
+        EventKind::TurnChanges { changes } if changes.summary.entries.iter().any(|entry| entry.path == "shared.txt")
+    )));
+
+    // Deleting parent B while its side chat still has unconfirmed writes must be rejected.
+    let blocked_delete = ask(
+        &mut client,
+        Request::DeleteSession {
+            session_id: parent.id.clone(),
+        },
+    )
+    .await;
+    assert!(
+        matches!(&blocked_delete, Response::Error { message, .. }
+            if message.contains("未确认的后台写入")),
+        "{blocked_delete:?}"
+    );
+
+    // After confirming side writes ended, parent B can be permanently deleted...
+    let confirm = ask(
+        &mut client,
+        Request::ConfirmSideWritesEnded {
+            session_id: side.id.clone(),
+            request_id: "side-write".into(),
+        },
+    )
+    .await;
+    assert!(matches!(confirm, Response::Session { .. }), "{confirm:?}");
+    let deleted = ask(
+        &mut client,
+        Request::DeleteSession {
+            session_id: parent.id.clone(),
+        },
+    )
+    .await;
+    assert!(matches!(deleted, Response::Ok), "{deleted:?}");
+
+    // ...yet undoing main task A must STILL be refused so B's side edit is never overwritten.
+    let undo = ask(
+        &mut client,
+        Request::UndoTurnChanges {
+            session_id: main.id,
+            request_id: "main-write".into(),
+        },
+    )
+    .await;
+    assert!(
+        matches!(&undo, Response::Error { message, .. }
+            if message.contains("具备写权限的侧边聊天")),
+        "{undo:?}"
+    );
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "side edit\n");
+}
+
+#[tokio::test]
 async fn undo_ignores_prelaunch_rejection_and_fences_unconfirmed_native_exit() {
     for launch in [false, true] {
         let host = Host::start().await;

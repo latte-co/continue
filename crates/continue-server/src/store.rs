@@ -903,6 +903,18 @@ impl Store {
             );
             CREATE INDEX IF NOT EXISTS unconfirmed_write_windows_session
                 ON unconfirmed_write_windows(session_id, verified_end);
+            CREATE TABLE IF NOT EXISTS deleted_side_write_windows(
+                id TEXT PRIMARY KEY,
+                session_id TEXT NOT NULL,
+                start_seq INTEGER NOT NULL,
+                verified_end INTEGER NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS deleted_unconfirmed_write_windows(
+                close_id TEXT PRIMARY KEY,
+                session_id TEXT NOT NULL,
+                start_seq INTEGER NOT NULL,
+                verified_end INTEGER NOT NULL
+            );
             INSERT OR IGNORE INTO unconfirmed_write_windows(close_id, session_id, start_seq, verified_end)
                 SELECT close_id, session_id, 0, NULL FROM unconfirmed_agent_closes WHERE close_id IS NOT NULL;
             INSERT OR IGNORE INTO unconfirmed_write_windows(close_id, session_id, start_seq, verified_end)
@@ -2759,6 +2771,199 @@ impl Store {
         }
         Ok(session)
     }
+    /// Canonicalize `path` when possible, falling back to canonicalizing its
+    /// deepest existing ancestor plus remaining components so symlink aliases
+    /// (such as macOS `/var` vs `/private/var`) still compare consistently.
+    fn canonicalize_best_effort(path: &Path) -> std::path::PathBuf {
+        if let Ok(canonical) = path.canonicalize() {
+            return canonical;
+        }
+        let mut remainder = Vec::new();
+        let mut current = path;
+        while let Some(name) = current.file_name() {
+            remainder.push(name.to_os_string());
+            let Some(parent) = current.parent() else {
+                break;
+            };
+            if let Ok(mut canonical) = parent.canonicalize() {
+                for segment in remainder.into_iter().rev() {
+                    canonical.push(segment);
+                }
+                return canonical;
+            }
+            current = parent;
+        }
+        path.to_path_buf()
+    }
+    /// If `id` owns a general managed workspace (`ws-session:<id>`), return its
+    /// project ID and canonicalized directory path for terminal and nested-project checks.
+    pub fn managed_general_workspace_target(
+        &self,
+        state_dir: &Path,
+        id: &str,
+    ) -> Result<Option<(String, std::path::PathBuf)>> {
+        let session = self.session(id)?;
+        let general_project_id = format!("ws-session:{id}");
+        if session.project_id != general_project_id {
+            return Ok(None);
+        }
+        let stored_path: Option<String> = self
+            .db
+            .query_row(
+                "SELECT path FROM projects WHERE id=?1 AND kind='general'",
+                [&general_project_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let Some(stored_path) = stored_path else {
+            return Ok(None);
+        };
+        let target = crate::workspaces::session_dir_path(state_dir, id)
+            .unwrap_or_else(|_| std::path::PathBuf::from(&stored_path));
+        Ok(Some((
+            general_project_id,
+            Self::canonicalize_best_effort(&target),
+        )))
+    }
+    fn ensure_no_nested_projects_in_tx(
+        tx: &Connection,
+        general_project_id: &str,
+        workspace_root: &Path,
+    ) -> Result<()> {
+        let root_canon = Self::canonicalize_best_effort(workspace_root);
+        let mut stmt = tx.prepare(
+            "SELECT p.id, p.name, p.path
+             FROM projects p
+             WHERE p.id != ?1
+               AND (
+                 p.id NOT IN (SELECT project_id FROM hidden_projects)
+                 OR EXISTS(SELECT 1 FROM sessions s WHERE s.project_id = p.id)
+               )",
+        )?;
+        let mut rows = stmt.query([general_project_id])?;
+        while let Some(row) = rows.next()? {
+            let _other_id: String = row.get(0)?;
+            let other_name: String = row.get(1)?;
+            let other_path: String = row.get(2)?;
+            let other_canon = Self::canonicalize_best_effort(Path::new(&other_path));
+            if other_canon.starts_with(&root_canon) || root_canon.starts_with(&other_canon) {
+                bail!("该通用工作区目录下仍关联其他项目（{other_name}），请先移除相关项目后再删除");
+            }
+        }
+        Ok(())
+    }
+    fn pending_side_write_in_tx(tx: &Connection, session_id: &str) -> Result<Option<String>> {
+        Ok(tx
+            .query_row(
+                "SELECT id FROM (
+                 SELECT r.id,COALESCE(r.side_write_start,
+                    (SELECT MIN(seq) FROM events WHERE session_id=r.session_id
+                     AND json_extract(data,'$.kind')='user'
+                     AND json_extract(data,'$.request_id')=r.id),0) AS start_seq,
+                    0 AS launch_order
+                 FROM side_chats c JOIN requests r ON r.session_id=c.session_id
+                 WHERE c.session_id=?1 AND r.permission_mode IS NOT NULL
+                 AND r.side_write_end IS NOT 0 AND r.side_write_verified_end IS NULL
+                 UNION ALL
+                 SELECT id,start_seq,rowid AS launch_order FROM side_launch_writes
+                 WHERE session_id=?1 AND verified_end IS NULL)
+                 ORDER BY start_seq DESC,launch_order DESC LIMIT 1",
+                [session_id],
+                |row| row.get(0),
+            )
+            .optional()?)
+    }
+    fn check_session_deletable_in_tx(
+        tx: &Connection,
+        state_dir: &Path,
+        id: &str,
+        all_ids: &[String],
+    ) -> Result<()> {
+        for sid in all_ids {
+            let raw: String = tx
+                .query_row("SELECT data FROM sessions WHERE id=?1", [sid], |r| r.get(0))
+                .with_context(|| format!("找不到会话：{sid}"))?;
+            let current: Session = serde_json::from_str(&raw)?;
+            if current.status.active() {
+                if sid == id {
+                    bail!("请先停止任务，再删除会话");
+                }
+                bail!("侧边聊天仍在执行，请等待完成或停止后再删除");
+            }
+            if let Some(reason) = tx
+                .query_row(
+                    "SELECT reason FROM unconfirmed_agent_closes WHERE session_id=?1",
+                    [sid],
+                    |r| r.get::<_, String>(0),
+                )
+                .optional()?
+            {
+                bail!(reason);
+            }
+            if let Some(reason) = tx
+                .query_row(
+                    "SELECT reason FROM unconfirmed_background_writes WHERE session_id=?1",
+                    [sid],
+                    |r| r.get::<_, String>(0),
+                )
+                .optional()?
+            {
+                bail!(reason);
+            }
+            let has_unverified_window: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM unconfirmed_write_windows WHERE session_id=?1 AND verified_end IS NULL)",
+                [sid],
+                |r| r.get(0),
+            )?;
+            if has_unverified_window {
+                bail!("该会话存在未确认的后台写入窗口，请先核对确认后再删除");
+            }
+            if Self::pending_side_write_in_tx(tx, sid)?.is_some() {
+                bail!("侧边聊天存在未确认的后台写入，请先确认写入已结束后再删除");
+            }
+        }
+        let parent_raw: String = tx
+            .query_row("SELECT data FROM sessions WHERE id=?1", [id], |r| r.get(0))
+            .with_context(|| format!("找不到会话：{id}"))?;
+        let parent: Session = serde_json::from_str(&parent_raw)?;
+        let general_project_id = format!("ws-session:{id}");
+        if parent.project_id == general_project_id
+            && let Some(stored_path) = tx
+                .query_row(
+                    "SELECT path FROM projects WHERE id=?1 AND kind='general'",
+                    [&general_project_id],
+                    |r| r.get::<_, String>(0),
+                )
+                .optional()?
+        {
+            let still_referenced: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM sessions WHERE project_id=?1 AND id != ?2 AND id NOT IN (SELECT session_id FROM side_chats WHERE parent_id=?2))
+                     OR EXISTS(SELECT 1 FROM scheduled_tasks WHERE project_id=?1 OR managed_project_id=?1)",
+                params![&general_project_id, id],
+                |r| r.get(0),
+            )?;
+            if !still_referenced {
+                let target = crate::workspaces::session_dir_path(state_dir, id)
+                    .unwrap_or_else(|_| std::path::PathBuf::from(&stored_path));
+                Self::ensure_no_nested_projects_in_tx(tx, &general_project_id, &target)?;
+            }
+        }
+        Ok(())
+    }
+    /// Pre-flight check run before closing live agents during session deletion.
+    /// Returns the list of child side-chat IDs when deletion is currently eligible.
+    pub fn check_session_deletable(&self, state_dir: &Path, id: &str) -> Result<Vec<String>> {
+        self.session(id)?;
+        if self.side_parent(id)?.is_some() {
+            bail!("侧边聊天不支持单独删除，请在主任务中操作");
+        }
+        let children = self.side_chat_ids(id)?;
+        let mut all_ids = Vec::with_capacity(1 + children.len());
+        all_ids.push(id.to_owned());
+        all_ids.extend(children.iter().cloned());
+        Self::check_session_deletable_in_tx(&self.db, state_dir, id, &all_ids)?;
+        Ok(children)
+    }
     /// Permanently delete a top-level session, all of its side chats, transcript history,
     /// snapshots, peer coordination records, and any unreferenced general managed workspace.
     /// Returns all deleted session IDs (parent first, followed by side chats).
@@ -2767,24 +2972,11 @@ impl Store {
         if self.side_parent(id)?.is_some() {
             bail!("侧边聊天不支持单独删除，请在主任务中操作");
         }
-        if session.status.active() {
-            bail!("请先停止任务，再删除会话");
-        }
         let children = self.side_chat_ids(id)?;
         let mut all_ids = Vec::with_capacity(1 + children.len());
         all_ids.push(id.to_owned());
         all_ids.extend(children);
-        for sid in &all_ids {
-            if sid != id && self.session(sid)?.status.active() {
-                bail!("侧边聊天仍在执行，请等待完成或停止后再删除");
-            }
-            if let Some(reason) = self.unconfirmed_agent_close(sid)? {
-                bail!(reason);
-            }
-            if let Some(reason) = self.unconfirmed_background_write(sid)? {
-                bail!(reason);
-            }
-        }
+        Self::check_session_deletable_in_tx(&self.db, state_dir, id, &all_ids)?;
 
         let candidate_snapshot_keys = self.collect_session_snapshot_keys(&all_ids)?;
         let now = crate::cron::now_secs();
@@ -2796,18 +2988,45 @@ impl Store {
             &self.db,
             rusqlite::TransactionBehavior::Immediate,
         )?;
-        // Re-verify parent & children inside the write transaction so no concurrent transition slipped in.
+        // Re-verify all deletion invariants inside the write transaction so no concurrent
+        // state transition, side write, or nested project registration slipped in.
+        Self::check_session_deletable_in_tx(&tx, state_dir, id, &all_ids)?;
+
+        // First pass: preserve verified historical write intervals across the entire deletion
+        // set before deleting any `side_chats` / `requests` / `unconfirmed_write_windows` rows,
+        // so deleting a parent before its side chats cannot drop a side chat's `side_chats` row
+        // before its write window is copied.
         for sid in &all_ids {
-            let raw: String = tx
-                .query_row("SELECT data FROM sessions WHERE id=?1", [sid], |r| r.get(0))
-                .with_context(|| format!("找不到会话：{sid}"))?;
-            let current: Session = serde_json::from_str(&raw)?;
-            if current.status.active() {
-                if sid == id {
-                    bail!("请先停止任务，再删除会话");
-                }
-                bail!("侧边聊天仍在执行，请等待完成或停止后再删除");
-            }
+            tx.execute(
+                "INSERT OR IGNORE INTO deleted_side_write_windows(id, session_id, start_seq, verified_end)
+                 SELECT 'req:' || r.id, side.session_id,
+                        COALESCE(r.side_write_start, admitted.seq),
+                        r.side_write_verified_end
+                 FROM side_chats side
+                 JOIN events admitted ON admitted.session_id=side.session_id
+                    AND json_extract(admitted.data,'$.kind')='user'
+                 JOIN requests r ON r.session_id=side.session_id
+                    AND r.id=json_extract(admitted.data,'$.request_id')
+                 WHERE side.session_id=?1
+                   AND r.permission_mode IS NOT NULL
+                   AND r.side_write_end IS NOT 0
+                   AND r.side_write_verified_end IS NOT NULL",
+                [sid],
+            )?;
+            tx.execute(
+                "INSERT OR IGNORE INTO deleted_side_write_windows(id, session_id, start_seq, verified_end)
+                 SELECT 'launch:' || id, session_id, start_seq, verified_end
+                 FROM side_launch_writes
+                 WHERE session_id=?1 AND verified_end IS NOT NULL",
+                [sid],
+            )?;
+            tx.execute(
+                "INSERT OR IGNORE INTO deleted_unconfirmed_write_windows(close_id, session_id, start_seq, verified_end)
+                 SELECT close_id, session_id, start_seq, verified_end
+                 FROM unconfirmed_write_windows
+                 WHERE session_id=?1 AND verified_end IS NOT NULL",
+                [sid],
+            )?;
         }
 
         for sid in &all_ids {
@@ -2910,15 +3129,14 @@ impl Store {
         }
 
         if session.project_id == general_project_id {
-            let is_general: bool = tx
+            let general_path: Option<String> = tx
                 .query_row(
-                    "SELECT kind='general' FROM projects WHERE id=?1",
+                    "SELECT path FROM projects WHERE id=?1 AND kind='general'",
                     [&general_project_id],
                     |r| r.get(0),
                 )
-                .optional()?
-                .unwrap_or(false);
-            if is_general {
+                .optional()?;
+            if let Some(stored_path) = general_path {
                 let still_referenced: bool = tx.query_row(
                     "SELECT EXISTS(SELECT 1 FROM sessions WHERE project_id=?1)
                          OR EXISTS(SELECT 1 FROM scheduled_tasks WHERE project_id=?1 OR managed_project_id=?1)",
@@ -2926,6 +3144,9 @@ impl Store {
                     |r| r.get(0),
                 )?;
                 if !still_referenced {
+                    let target = crate::workspaces::session_dir_path(state_dir, id)
+                        .unwrap_or_else(|_| std::path::PathBuf::from(&stored_path));
+                    Self::ensure_no_nested_projects_in_tx(&tx, &general_project_id, &target)?;
                     tx.execute(
                         "DELETE FROM reference_access WHERE project_id=?1",
                         [&general_project_id],
@@ -2976,6 +3197,33 @@ impl Store {
         }
         Ok(all_ids)
     }
+    fn collect_live_snapshot_keys(&self) -> Result<std::collections::HashSet<String>> {
+        let mut keys = std::collections::HashSet::new();
+        for query in [
+            "SELECT data FROM task_baselines",
+            "SELECT baseline FROM turn_changes WHERE baseline IS NOT NULL",
+        ] {
+            let mut statement = self.db.prepare(query)?;
+            let mut rows = statement.query([])?;
+            while let Some(row) = rows.next()? {
+                let data: String = row.get(0)?;
+                let mut snapshot: crate::task_changes::Snapshot = serde_json::from_str(&data)?;
+                snapshot.attach(&self.snapshot_dir);
+                snapshot.referenced_objects(&mut keys)?;
+            }
+        }
+        let mut statement = self
+            .db
+            .prepare("SELECT data FROM turn_changes WHERE data IS NOT NULL")?;
+        let mut rows = statement.query([])?;
+        while let Some(row) = rows.next()? {
+            let data: String = row.get(0)?;
+            let mut turn: crate::task_changes::FrozenTurn = serde_json::from_str(&data)?;
+            turn.attach(&self.snapshot_dir);
+            turn.referenced_objects(&mut keys)?;
+        }
+        Ok(keys)
+    }
     fn collect_session_snapshot_keys(
         &self,
         session_ids: &[String],
@@ -3025,34 +3273,15 @@ impl Store {
         if candidates.is_empty() {
             return Ok(());
         }
-        let mut live_keys = std::collections::HashSet::new();
-        for query in [
-            "SELECT data FROM task_baselines",
-            "SELECT baseline FROM turn_changes WHERE baseline IS NOT NULL",
-        ] {
-            let mut statement = self.db.prepare(query)?;
-            let mut rows = statement.query([])?;
-            while let Some(row) = rows.next()? {
-                let data: String = row.get(0)?;
-                if let Ok(mut snapshot) =
-                    serde_json::from_str::<crate::task_changes::Snapshot>(&data)
-                {
-                    snapshot.attach(&self.snapshot_dir);
-                    let _ = snapshot.referenced_objects(&mut live_keys);
-                }
-            }
-        }
-        let mut statement = self
-            .db
-            .prepare("SELECT data FROM turn_changes WHERE data IS NOT NULL")?;
-        let mut rows = statement.query([])?;
-        while let Some(row) = rows.next()? {
-            let data: String = row.get(0)?;
-            if let Ok(mut turn) = serde_json::from_str::<crate::task_changes::FrozenTurn>(&data) {
-                turn.attach(&self.snapshot_dir);
-                let _ = turn.referenced_objects(&mut live_keys);
-            }
-        }
+        // Only reclaim orphaned objects when no snapshot capture is currently in flight
+        // and no other GC window is active. Any capture starting after the window opens
+        // registers its reused/created digests in the GC guard.
+        let Some(_gc_window) = crate::snapshot_storage::try_begin_runtime_gc_window() else {
+            return Ok(());
+        };
+        // Propagate every deserialization or manifest read error so an incomplete live
+        // scan aborts reclamation instead of deleting potentially live shared objects.
+        let live_keys = self.collect_live_snapshot_keys()?;
         for key in candidates {
             if key.len() == 64
                 && key.bytes().all(|b| b.is_ascii_hexdigit())
@@ -4104,30 +4333,7 @@ impl Store {
         &self,
         only_older_than: Option<std::time::SystemTime>,
     ) -> Result<()> {
-        let mut keys = std::collections::HashSet::new();
-        for query in [
-            "SELECT data FROM task_baselines",
-            "SELECT baseline FROM turn_changes WHERE baseline IS NOT NULL",
-        ] {
-            let mut statement = self.db.prepare(query)?;
-            let mut rows = statement.query([])?;
-            while let Some(row) = rows.next()? {
-                let data: String = row.get(0)?;
-                let mut snapshot: crate::task_changes::Snapshot = serde_json::from_str(&data)?;
-                snapshot.attach(&self.snapshot_dir);
-                snapshot.referenced_objects(&mut keys)?;
-            }
-        }
-        let mut statement = self
-            .db
-            .prepare("SELECT data FROM turn_changes WHERE data IS NOT NULL")?;
-        let mut rows = statement.query([])?;
-        while let Some(row) = rows.next()? {
-            let data: String = row.get(0)?;
-            let mut turn: crate::task_changes::FrozenTurn = serde_json::from_str(&data)?;
-            turn.attach(&self.snapshot_dir);
-            turn.referenced_objects(&mut keys)?;
-        }
+        let keys = self.collect_live_snapshot_keys()?;
         // Unknown files and the append-only legacy archive are never touched.
         // Deferred background GC additionally ignores any object written at or after
         // `only_older_than` so concurrent in-flight captures are never collected.
@@ -4614,7 +4820,11 @@ impl Store {
                     COALESCE((SELECT MAX(seq) FROM events), 0) AS current_seq
             )
             SELECT EXISTS(
-                SELECT 1 FROM unconfirmed_write_windows w CROSS JOIN turn_bounds t
+                SELECT 1 FROM (
+                    SELECT session_id, start_seq, verified_end FROM unconfirmed_write_windows
+                    UNION ALL
+                    SELECT session_id, start_seq, verified_end FROM deleted_unconfirmed_write_windows
+                ) w CROSS JOIN turn_bounds t
                 WHERE w.verified_end IS NULL
                    OR (w.start_seq <= t.current_seq AND w.verified_end >= t.start_seq)
             )",
@@ -4639,7 +4849,11 @@ impl Store {
                             AND json_extract(data,'$.kind')='turn_changes'
                             AND json_extract(data,'$.changes.request_id')=?2) AS end_seq
                 )
-                SELECT w.session_id FROM unconfirmed_write_windows w CROSS JOIN main_turn t
+                SELECT w.session_id FROM (
+                    SELECT session_id, start_seq, verified_end FROM unconfirmed_write_windows
+                    UNION ALL
+                    SELECT session_id, start_seq, verified_end FROM deleted_unconfirmed_write_windows
+                ) w CROSS JOIN main_turn t
                 WHERE w.verified_end IS NULL
                    OR ((t.end_seq IS NULL OR w.start_seq < t.end_seq) AND w.verified_end >= t.start_seq)
                 LIMIT 1",
@@ -4783,7 +4997,8 @@ impl Store {
                 JOIN events admitted ON admitted.session_id=side.session_id AND json_extract(admitted.data,'$.kind')='user'
                 JOIN requests r ON r.session_id=side.session_id AND r.id=json_extract(admitted.data,'$.request_id')
                 WHERE r.permission_mode IS NOT NULL AND r.side_write_end IS NOT 0
-            UNION ALL SELECT session_id,start_seq,verified_end FROM side_launch_writes)
+            UNION ALL SELECT session_id,start_seq,verified_end FROM side_launch_writes
+            UNION ALL SELECT session_id,start_seq,verified_end FROM deleted_side_write_windows)
             SELECT writes.session_id, writes.verified_end IS NULL FROM writes CROSS JOIN main_turn
                 WHERE writes.session_id!=?1 AND (writes.verified_end IS NULL
                     OR (writes.start_seq < main_turn.end_seq AND writes.verified_end >= main_turn.start_seq))
@@ -10641,6 +10856,218 @@ mod read_receipt_races {
         store.delete_session(dir.path(), &general.id).unwrap();
         assert!(store.session(&general.id).is_err());
         assert!(store.project(&general.project_id).is_err());
+        assert!(!ws_dir.exists());
+    }
+
+    #[test]
+    fn delete_session_rejects_pending_side_writes_and_preserves_verified_overlap_protection() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("state.sqlite");
+        let mut store = Store::open(&db).unwrap();
+        let project = store.add_project(dir.path()).unwrap();
+
+        let task_a = store
+            .create_session(project.id.clone(), "codex".into())
+            .unwrap();
+        let mut task_b = store
+            .create_session(project.id.clone(), "codex".into())
+            .unwrap();
+        task_b.native_id = Some("native-b".into());
+        store.save(&task_b).unwrap();
+        let side_b = store.open_side_chat(&task_b.id, None).unwrap();
+
+        // Task A begins a turn; during that turn, task B's writable side chat runs.
+        store
+            .begin(&task_a.id, "a-req", "edit file", None, None, None, None)
+            .unwrap();
+        store
+            .begin(
+                &side_b.id,
+                "side-b-req",
+                "side write",
+                None,
+                None,
+                None,
+                Some("bypass_permissions"),
+            )
+            .unwrap();
+        store.start_side_write("side-b-req").unwrap();
+        store.state(&side_b.id, Status::Completed, None).unwrap();
+
+        // Task A records turn_changes after side_b wrote.
+        store
+            .event(
+                &task_a.id,
+                EventKind::TurnChanges {
+                    changes: continue_protocol::TurnChanges {
+                        request_id: "a-req".into(),
+                        summary: continue_protocol::ChangeSummary {
+                            entries: Vec::new(),
+                            total_files: Some(0),
+                            next_offset: None,
+                            offset: Some(0),
+                            added: 0,
+                            removed: 0,
+                            binary_files: 0,
+                            truncated: false,
+                            baseline_at: None,
+                            unavailable: None,
+                            rev: None,
+                            unchanged: None,
+                        },
+                        interrupted: false,
+                        background_pending: false,
+                        undo: continue_protocol::TurnUndoStatus::Ready,
+                    },
+                },
+            )
+            .unwrap();
+        store.state(&task_a.id, Status::Completed, None).unwrap();
+
+        // 1. Before confirming side_b's writes ended, deleting task B must be rejected.
+        assert!(store.pending_side_write(&side_b.id).unwrap().is_some());
+        let err = store.delete_session(dir.path(), &task_b.id).unwrap_err();
+        assert!(err.to_string().contains("未确认的后台写入"), "{err}");
+
+        // 2. Confirm side_b's writes ended, then permanently delete task B.
+        store
+            .confirm_side_writes_ended(&side_b.id, "side-b-req")
+            .unwrap();
+        assert!(store.pending_side_write(&side_b.id).unwrap().is_none());
+        store.delete_session(dir.path(), &task_b.id).unwrap();
+        assert!(store.session(&task_b.id).is_err());
+        assert!(store.session(&side_b.id).is_err());
+
+        // 3. Task A's overlapping turn must STILL be protected from unsafe undo.
+        let overlap = store.overlapping_side_chat(&task_a.id, "a-req").unwrap();
+        assert_eq!(overlap, Some((side_b.id, false)));
+    }
+
+    #[test]
+    fn delete_session_snapshot_gc_respects_concurrent_capture_shared_objects_and_corrupted_manifests()
+     {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("state.sqlite");
+        let mut store = Store::open(&db).unwrap();
+        let project = store.add_project(dir.path()).unwrap();
+
+        let snapshot_dir = store.snapshot_dir.clone();
+        let make_snapshot_with_bytes = |bytes: &[u8]| {
+            let obj = crate::snapshot_storage::save_bytes(&snapshot_dir, bytes).unwrap();
+            let key = obj.key().to_owned();
+            let mut snapshot: crate::task_changes::Snapshot =
+                serde_json::from_value(serde_json::json!({
+                    "at": 1.0,
+                    "files": {
+                        "file.txt": crate::snapshot_storage::Contents::Object(obj),
+                    },
+                    "truncated": false,
+                    "unavailable": null
+                }))
+                .unwrap();
+            snapshot.attach(&snapshot_dir);
+            (snapshot, key)
+        };
+
+        // Case 1: Shared object survives while exclusive object of deleted session is reclaimed.
+        let s1 = store
+            .create_session(project.id.clone(), "claude".into())
+            .unwrap();
+        let s2 = store
+            .create_session(project.id.clone(), "claude".into())
+            .unwrap();
+        let (shared_snap, shared_key) = make_snapshot_with_bytes(b"shared-snapshot-payload");
+        let (exclusive_snap, exclusive_key) =
+            make_snapshot_with_bytes(b"exclusive-snapshot-payload");
+        store
+            .begin(&s1.id, "req-shared", "run", None, None, None, None)
+            .unwrap();
+        store.save_baseline(&s1.id, &exclusive_snap).unwrap();
+        store
+            .save_turn_baseline(&s1.id, "req-shared", &shared_snap)
+            .unwrap();
+        store.state(&s1.id, Status::Completed, None).unwrap();
+        store.save_baseline(&s2.id, &shared_snap).unwrap();
+        store.delete_session(dir.path(), &s1.id).unwrap();
+        assert!(
+            store.snapshot_dir.join(&shared_key).is_file(),
+            "shared snapshot object referenced by live session s2 must survive"
+        );
+        assert!(
+            !store.snapshot_dir.join(&exclusive_key).exists(),
+            "unreferenced exclusive object should be reclaimed when idle"
+        );
+
+        // Case 2: In-flight concurrent capture guard prevents deleting candidate objects.
+        let s3 = store
+            .create_session(project.id.clone(), "claude".into())
+            .unwrap();
+        let (inflight_snap, inflight_key) =
+            make_snapshot_with_bytes(b"concurrent-capture-reused-payload");
+        store.save_baseline(&s3.id, &inflight_snap).unwrap();
+        let capture_guard = crate::snapshot_storage::enter_capture();
+        store.delete_session(dir.path(), &s3.id).unwrap();
+        drop(capture_guard);
+        assert!(
+            store.snapshot_dir.join(&inflight_key).is_file(),
+            "object must survive deletion while a concurrent snapshot capture is in flight"
+        );
+
+        // Case 3: Corrupted external manifest object in another live session aborts GC completely.
+        let s4 = store
+            .create_session(project.id.clone(), "claude".into())
+            .unwrap();
+        let s5 = store.create_session(project.id, "claude".into()).unwrap();
+        let (s4_snap, s4_key) = make_snapshot_with_bytes(b"victim-if-corrupt-scan-ignored");
+        store.save_baseline(&s4.id, &s4_snap).unwrap();
+        let corrupt_manifest_obj =
+            crate::snapshot_storage::save_bytes(&store.snapshot_dir, b"not-a-valid-manifest")
+                .unwrap();
+        let s5_corrupt_manifest: crate::task_changes::Snapshot =
+            serde_json::from_value(serde_json::json!({
+                "at": 1.0,
+                "files": {},
+                "manifest": corrupt_manifest_obj,
+                "truncated": false,
+                "unavailable": null
+            }))
+            .unwrap();
+        store.save_baseline(&s5.id, &s5_corrupt_manifest).unwrap();
+        store.delete_session(dir.path(), &s4.id).unwrap();
+        assert!(
+            store.snapshot_dir.join(&s4_key).is_file(),
+            "corrupted live snapshot manifest must abort GC instead of deleting candidate objects"
+        );
+    }
+
+    #[test]
+    fn delete_session_rejects_general_workspace_with_nested_registered_project() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("state.sqlite");
+        let store = Store::open(&db).unwrap();
+        let general = store
+            .create_general_session(dir.path(), "claude".into(), None, None)
+            .unwrap();
+        let ws_dir = crate::workspaces::session_dir(dir.path(), &general.id).unwrap();
+        let nested_project_dir = ws_dir.join("my-project");
+        std::fs::create_dir_all(&nested_project_dir).unwrap();
+        std::fs::write(nested_project_dir.join("README.md"), "important").unwrap();
+        let nested = store
+            .add_named_project(&nested_project_dir, Some("Nested Project"))
+            .unwrap();
+
+        let err = store.delete_session(dir.path(), &general.id).unwrap_err();
+        assert!(
+            err.to_string().contains("仍关联其他项目"),
+            "unexpected error: {err}"
+        );
+        assert!(store.session(&general.id).is_ok());
+        assert!(nested_project_dir.join("README.md").is_file());
+
+        // Removing the nested project allows deleting the general session safely.
+        store.remove_project(&nested.id).unwrap();
+        store.delete_session(dir.path(), &general.id).unwrap();
+        assert!(store.session(&general.id).is_err());
         assert!(!ws_dir.exists());
     }
 }

@@ -207,6 +207,41 @@ describe("MessageContent inline references", () => {
     });
   });
 
+  it("hides Reveal in Finder on non-macOS desktop platforms", () => {
+    const origPlatform = Object.getOwnPropertyDescriptor(navigator, "platform");
+    const origUa = Object.getOwnPropertyDescriptor(navigator, "userAgent");
+    Object.defineProperty(navigator, "platform", {
+      value: "Linux x86_64",
+      configurable: true,
+    });
+    Object.defineProperty(navigator, "userAgent", {
+      value: "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/605.1.15",
+      configurable: true,
+    });
+    try {
+      render(
+        <MessageActionsProvider
+          value={{ openFile: vi.fn(), localHost: true, projectRoot: "/repo" }}
+        >
+          <MessageContent text={"入口 `./scripts/package-dmg.sh`。"} />
+        </MessageActionsProvider>,
+      );
+      fireEvent.contextMenu(screen.getByRole("button"));
+      expect(menuLabels()).toEqual(["打开文件", "打开方式", "复制路径"]);
+    } finally {
+      if (origPlatform) {
+        Object.defineProperty(navigator, "platform", origPlatform);
+      } else {
+        delete (navigator as { platform?: string }).platform;
+      }
+      if (origUa) {
+        Object.defineProperty(navigator, "userAgent", origUa);
+      } else {
+        delete (navigator as { userAgent?: string }).userAgent;
+      }
+    }
+  });
+
   it("saves remote project files through the bounded read and save dialog", async () => {
     render(
       <MessageActionsProvider

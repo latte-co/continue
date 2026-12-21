@@ -17,6 +17,7 @@ import {
   buildOpenWithSubmenuItems,
   openPathWithApp,
   revealLocalPath,
+  supportsRevealInFinder,
   useOpenWithApps,
 } from "./openWith";
 import type { FileEntry } from "./protocol";
@@ -221,12 +222,16 @@ function Entry({ entry, ...props }: TreeProps & { entry: FileEntry }) {
           );
         },
       },
-      {
-        key: "reveal",
-        icon: <Folder size={16} />,
-        label: "在 Finder 中显示",
-        run: () => revealLocalPath(localAbsolutePath, setMenuError),
-      },
+      ...(supportsRevealInFinder()
+        ? [
+            {
+              key: "reveal",
+              icon: <Folder size={16} />,
+              label: "在 Finder 中显示",
+              run: () => revealLocalPath(localAbsolutePath, setMenuError),
+            },
+          ]
+        : []),
     );
   }
   return (

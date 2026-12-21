@@ -4070,9 +4070,23 @@ async fn dispatch_admitted(
                     Ok((resource, version))
                 })
                 .collect::<Result<Vec<_>>>()?;
-            let deleted_ids =
-                runtime::delete(&s.database, &s.runs, &s.state_dir, &session_id).await?;
+            let (deleted_ids, purged_terminals) = runtime::delete(
+                &s.database,
+                &s.runs,
+                &s.terminals,
+                &s.state_dir,
+                &session_id,
+            )
+            .await?;
             for (resource, version) in children {
+                let mut guard = claims
+                    .lock()
+                    .map_err(|_| anyhow::anyhow!("连接归属锁异常"))?;
+                s.lifecycle.forget_claim(&resource, version, &mut guard)?;
+            }
+            for terminal_id in purged_terminals {
+                let resource = upgrade::Resource::Terminal(terminal_id);
+                let version = s.lifecycle.claim_version(&resource)?;
                 let mut guard = claims
                     .lock()
                     .map_err(|_| anyhow::anyhow!("连接归属锁异常"))?;

@@ -142,6 +142,22 @@ export function openPathWithApp(
   );
 }
 
+export function supportsRevealInFinder(): boolean {
+  if (typeof navigator === "undefined") return true;
+  const ua = navigator.userAgent ?? "";
+  if (/jsdom/i.test(ua)) return true;
+  const platform =
+    (
+      navigator as Navigator & {
+        userAgentData?: { platform?: string };
+      }
+    ).userAgentData?.platform ||
+    navigator.platform ||
+    ua;
+  if (!platform) return true;
+  return /mac|darwin/i.test(platform);
+}
+
 export function revealLocalPath(path: string, report: (text: string) => void) {
   void invoke("reveal_path", { path }).catch((e) => report(message(e)));
 }

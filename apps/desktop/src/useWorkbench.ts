@@ -184,6 +184,7 @@ type SessionSyncWatermark = {
   stateSeq: number;
   runtimeSeq: number;
   order?: number;
+  deleted?: boolean;
   archived?: boolean;
   projectId?: string;
   lastEventSeq?: number;
@@ -191,6 +192,13 @@ type SessionSyncWatermark = {
   backgroundUnreadSeq?: number;
   session?: Session;
   patch?: Extract<Response, { kind: "session_states" }>["patches"][number];
+};
+
+type DeletedSessionTombstone = {
+  serverId: string | undefined;
+  localGen: number;
+  stateSeq: number;
+  runtimeSeq: number;
 };
 
 type SessionReadSnapshot = {
@@ -538,6 +546,9 @@ export function useWorkbench(options?: WorkbenchOptions) {
       MAX_SESSION_META_ENTRIES,
     ),
   );
+  const deletedSessionTombstones = useRef(
+    new BoundedMap<string, DeletedSessionTombstone>(MAX_SESSION_META_ENTRIES),
+  );
   const sessionsFetchGen = useRef(new Map<string, number>());
   const knownSessionMeta = useRef(
     new BoundedMap<string, KnownSessionMeta>(MAX_SESSION_META_ENTRIES),
@@ -618,6 +629,7 @@ export function useWorkbench(options?: WorkbenchOptions) {
   function clearHostSessionMeta(
     targetHostId: string,
     clearSyncedVersions = true,
+    clearTombstones = true,
   ) {
     const prefix = `[${JSON.stringify(targetHostId)},`;
     for (const key of Array.from(knownSessionMeta.current.keys())) {
@@ -628,6 +640,12 @@ export function useWorkbench(options?: WorkbenchOptions) {
     }
     for (const key of Array.from(localSessionMutations.current.keys())) {
       if (key.startsWith(prefix)) localSessionMutations.current.delete(key);
+    }
+    if (clearTombstones) {
+      for (const key of Array.from(deletedSessionTombstones.current.keys())) {
+        if (key.startsWith(prefix))
+          deletedSessionTombstones.current.delete(key);
+      }
     }
     for (const key of Array.from(deferredUnreadReasons.current.keys())) {
       if (key.startsWith(prefix)) deferredUnreadReasons.current.delete(key);
@@ -754,6 +772,22 @@ export function useWorkbench(options?: WorkbenchOptions) {
       const key = JSON.stringify([targetHostId, freshSession.id]);
       const existing = oldById.get(freshSession.id);
       const sWm = sessionSyncWatermarks.current.get(key);
+      const tombstone = deletedSessionTombstones.current.get(key);
+      const deletedSameServer =
+        tombstone !== undefined &&
+        (!snap.serverId ||
+          !tombstone.serverId ||
+          tombstone.serverId === snap.serverId);
+      const deletedAfterStart =
+        (sWm?.deleted === true &&
+          (sWm.stateSeq > snap.stateSeq || sWm.runtimeSeq > snap.runtimeSeq)) ||
+        (deletedSameServer &&
+          (tombstone.localGen > snap.localMutationSeq ||
+            tombstone.stateSeq > snap.stateSeq ||
+            tombstone.runtimeSeq > snap.runtimeSeq));
+      if (deletedAfterStart || deletedSameServer) {
+        continue;
+      }
       const syncedAfterStart =
         sWm !== undefined &&
         (sWm.stateSeq > snap.stateSeq || sWm.runtimeSeq > snap.runtimeSeq);
@@ -801,6 +835,7 @@ export function useWorkbench(options?: WorkbenchOptions) {
       if (mergedIds.has(existing.id)) continue;
       const key = JSON.stringify([targetHostId, existing.id]);
       const sWm = sessionSyncWatermarks.current.get(key);
+      if (sWm?.deleted || deletedSessionTombstones.current.has(key)) continue;
       const syncedAfterStart =
         sWm !== undefined &&
         (sWm.stateSeq > snap.stateSeq || sWm.runtimeSeq > snap.runtimeSeq);
@@ -821,6 +856,11 @@ export function useWorkbench(options?: WorkbenchOptions) {
   function purgeDeletedSessionState(
     targetHostId: string,
     deletedSessionId: string,
+    syncWatermark?: {
+      serverId?: string;
+      stateSeq: number;
+      runtimeSeq: number;
+    },
   ) {
     const key = JSON.stringify([targetHostId, deletedSessionId]);
     clearSubagentSessionCache(targetHostId, deletedSessionId);
@@ -831,7 +871,36 @@ export function useWorkbench(options?: WorkbenchOptions) {
     openedEvidence.current.delete(key);
     preparedEvidence.current.delete(key);
     knownSessionMeta.current.delete(key);
-    sessionSyncWatermarks.current.delete(key);
+    const prevWm = sessionSyncWatermarks.current.get(key);
+    const prevTombstone = deletedSessionTombstones.current.get(key);
+    const hostWm = hostSyncWatermarks.current.get(targetHostId);
+    const nextStateSeq = Math.max(
+      prevWm?.stateSeq ?? 0,
+      prevTombstone?.stateSeq ?? 0,
+      syncWatermark?.stateSeq ?? hostWm?.stateSeq ?? 0,
+    );
+    const nextRuntimeSeq = Math.max(
+      prevWm?.runtimeSeq ?? 0,
+      prevTombstone?.runtimeSeq ?? 0,
+      syncWatermark?.runtimeSeq ?? hostWm?.runtimeSeq ?? 0,
+    );
+    appliedSessionOrder.current += 1;
+    localMutationSeq.current += 1;
+    sessionSyncWatermarks.current.set(key, {
+      stateSeq: nextStateSeq,
+      runtimeSeq: nextRuntimeSeq,
+      order: appliedSessionOrder.current,
+      deleted: true,
+    });
+    deletedSessionTombstones.current.set(key, {
+      serverId:
+        syncWatermark?.serverId ??
+        hostWm?.serverId ??
+        hostHellos.current.get(targetHostId)?.server_id,
+      localGen: localMutationSeq.current,
+      stateSeq: nextStateSeq,
+      runtimeSeq: nextRuntimeSeq,
+    });
     localSessionMutations.current.delete(key);
     deferredUnreadReasons.current.delete(key);
     completedReadEpochs.current.delete(key);
@@ -861,7 +930,18 @@ export function useWorkbench(options?: WorkbenchOptions) {
       selection.current.hostId === targetHostId &&
       selectedSessionId.current === deletedSessionId
     ) {
+      const wasManagedWorkspace = isManagedWorkspaceProjectId(
+        selection.current.projectId,
+      );
+      pendingSession.current = null;
+      selectedSessionId.current = "";
       draft.current = true;
+      if (wasManagedWorkspace) {
+        projectlessDraft.current = true;
+        selection.current = { hostId: targetHostId, projectId: "" };
+        setProjectId("");
+        setSessions([]);
+      }
       setDraftWorkspaceId(crypto.randomUUID());
       resetConversationView();
       activeEventsRef.current = { scope: "", events: [] };
@@ -999,7 +1079,7 @@ export function useWorkbench(options?: WorkbenchOptions) {
       if (prev && prev.serverId !== frame.server_id) {
         clearHostHistory(targetHostId);
       }
-      clearHostSessionMeta(targetHostId, prev !== undefined);
+      clearHostSessionMeta(targetHostId, prev !== undefined, !sameServer);
       hostCrossedWatermarks.current.delete(targetHostId);
       hostSyncWatermarks.current.set(targetHostId, {
         serverId: frame.server_id,
@@ -1086,7 +1166,9 @@ export function useWorkbench(options?: WorkbenchOptions) {
         return "apply";
       };
       let sawCrossed = false;
+      const deletedInFrame = new Set(frame.deleted_ids ?? []);
       const keptUpserts = frame.upserts.filter((upsert) => {
+        if (deletedInFrame.has(upsert.session.id)) return false;
         const verdict = classifySession(
           upsert.session.id,
           upsert.last_event_seq,
@@ -1095,6 +1177,7 @@ export function useWorkbench(options?: WorkbenchOptions) {
         return verdict === "apply";
       });
       const keptPatches = frame.patches.filter((patch) => {
+        if (deletedInFrame.has(patch.id)) return false;
         const verdict = classifySession(patch.id, patch.last_event_seq);
         if (verdict === "crossed") sawCrossed = true;
         return verdict === "apply";
@@ -1192,7 +1275,11 @@ export function useWorkbench(options?: WorkbenchOptions) {
     }
     if (effectiveFrame.deleted_ids?.length) {
       for (const deletedId of effectiveFrame.deleted_ids) {
-        purgeDeletedSessionState(targetHostId, deletedId);
+        purgeDeletedSessionState(targetHostId, deletedId, {
+          serverId: effectiveFrame.server_id,
+          stateSeq: effectiveFrame.state_seq,
+          runtimeSeq: effectiveFrame.runtime_seq,
+        });
       }
     }
     reconcileProjectAfterReset();
@@ -1604,6 +1691,7 @@ export function useWorkbench(options?: WorkbenchOptions) {
           reset: event.reset,
           patches: event.patches,
           upserts: event.upserts,
+          deleted_ids: event.deleted_ids,
         });
         return;
       }
@@ -5644,6 +5732,7 @@ export function useWorkbench(options?: WorkbenchOptions) {
           r.session.project_id &&
           navigationRevision.current === revision
         ) {
+          projectlessDraft.current = false;
           selection.current = {
             hostId: originHostId,
             projectId: r.session.project_id,

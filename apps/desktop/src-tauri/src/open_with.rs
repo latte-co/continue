@@ -320,7 +320,7 @@ pub(crate) async fn open_path_with(path: String, app_id: String) -> Result<(), S
         let path_dirs = unix_path_dirs();
         let binary = find_unix_binary(candidate, &path_dirs)
             .ok_or_else(|| format!("未找到 {}，请安装后重试", candidate.label))?;
-        let mut command = tokio::process::Command::new(&binary);
+        let mut command = std::process::Command::new(&binary);
         match candidate.id {
             "kitty" => {
                 command.arg("--directory").arg(&launch_target);
@@ -340,7 +340,15 @@ pub(crate) async fn open_path_with(path: String, app_id: String) -> Result<(), S
                 command.arg(&launch_target);
             }
         }
-        crate::run_bounded(command, &format!("无法使用 {} 打开该路径", candidate.label)).await
+        // Long-lived GUI editors and terminals stay alive after launch, so spawn
+        // detached with null stdio instead of waiting for exit with a kill timeout.
+        command
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .map_err(|_| format!("无法使用 {} 打开该路径", candidate.label))?;
+        Ok(())
     }
 }
 

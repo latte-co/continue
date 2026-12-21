@@ -94,3 +94,26 @@ it("permanently deletes an archived chat only after explicit confirmation", asyn
   );
   await screen.findByText("还没有已归档的聊天");
 });
+
+it("omits the managed workspace directory warning when deleting a scheduled task session", async () => {
+  mocks.request.mockResolvedValue({
+    kind: "sessions",
+    sessions: [
+      {
+        id: "s-sched",
+        project_id: "ws-schedule:sched-1",
+        workspace_kind: "schedule",
+        title: "Daily Digest",
+        archived: true,
+      },
+    ],
+  });
+  const s = state();
+  render(<ArchivedChats state={s} active onBusy={vi.fn()} />);
+  expect(await screen.findByText("Daily Digest")).toBeTruthy();
+  fireEvent.click(
+    screen.getByRole("button", { name: "永久删除 Daily Digest" }),
+  );
+  const dialog = screen.getByRole("dialog", { name: "永久删除已归档任务" });
+  expect(dialog.textContent).not.toContain("独立工作区目录");
+});
