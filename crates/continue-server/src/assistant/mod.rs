@@ -106,16 +106,26 @@ struct AssistantWakeSlot {
     pending: VecDeque<AssistantWakeSource>,
 }
 
+fn wake_source_carries_user_input(source: &AssistantWakeSource) -> bool {
+    matches!(
+        source,
+        AssistantWakeSource::UserMessage { .. }
+            | AssistantWakeSource::ManualPatrol {
+                request_id: Some(_),
+            }
+    )
+}
+
 fn push_or_coalesce_wake_source(
     queue: &mut VecDeque<AssistantWakeSource>,
     source: AssistantWakeSource,
 ) {
-    if matches!(source, AssistantWakeSource::UserMessage { .. }) {
+    if wake_source_carries_user_input(&source) {
         queue.push_back(source);
         return;
     }
     if let Some(back) = queue.back_mut()
-        && !matches!(back, AssistantWakeSource::UserMessage { .. })
+        && !wake_source_carries_user_input(back)
     {
         *back = source;
         return;
@@ -635,7 +645,7 @@ impl AssistantHub {
                 return Ok(None);
             };
 
-            let mark_unread = !matches!(source, AssistantWakeSource::UserMessage { .. });
+            let mark_unread = !wake_source_carries_user_input(&source);
             // Commit `AssistantStatus::Waking` synchronously before releasing `service.database`
             // so callers observing `Response::Accepted` never read a stale `ArmedIdle` snapshot.
             d.set_assistant_status(&assistant_id, AssistantStatus::Waking, None, mark_unread)?;
@@ -768,7 +778,7 @@ async fn run_brain_wake_worker(
     loop {
         let turn_id = Uuid::new_v4().to_string();
         let redactor = Redactor::new([snapshot.credential.clone()]);
-        let mark_unread = !matches!(source, AssistantWakeSource::UserMessage { .. });
+        let mark_unread = !wake_source_carries_user_input(&source);
 
         let wake_logged = db(&service.database, |d| {
             d.set_assistant_status(&assistant_id, AssistantStatus::Waking, None, mark_unread)?;
@@ -976,8 +986,7 @@ async fn run_brain_wake_worker(
                         if let Some(slot) = slots.get_mut(&assistant_id) {
                             slot.cancel_tx = new_tx;
                         }
-                        let next_unread =
-                            !matches!(next_source, AssistantWakeSource::UserMessage { .. });
+                        let next_unread = !wake_source_carries_user_input(&next_source);
                         d.set_assistant_status(
                             &assistant_id,
                             AssistantStatus::Waking,
@@ -1190,9 +1199,12 @@ fn build_brain_prompt_context(
 
         let active_user_req_id = match source {
             AssistantWakeSource::UserMessage { request_id } => Some(request_id.as_str()),
+            AssistantWakeSource::ManualPatrol {
+                request_id: Some(request_id),
+            } => Some(request_id.as_str()),
             _ => None,
         };
-        let trailing_active_user_text = match active_user_req_id {
+        let mut trailing_active_user_text = match active_user_req_id {
             Some(req_id) => Some(
                 d.assistant_user_message_text(assistant_id, req_id)?
                     .with_context(|| format!("未找到请求 {req_id} 对应的用户消息记录"))?,
@@ -1244,7 +1256,9 @@ fn build_brain_prompt_context(
             }
         }
 
-        if let Some(active_text) = trailing_active_user_text {
+        if matches!(source, AssistantWakeSource::UserMessage { .. })
+            && let Some(active_text) = trailing_active_user_text.take()
+        {
             messages.push(BrainTurnMessage::User { text: active_text });
         }
 
@@ -1264,10 +1278,24 @@ fn build_brain_prompt_context(
                      请调用 `task_inspect` 核对结果（注意检查 `attribution_state`），并调用 `post_to_user` 向用户汇总进展与下一步建议。"
                 ))
             }
-            AssistantWakeSource::ManualPatrol => Some(
-                "【手动巡检触发】请检查当前已授权项目与托管任务状态，并用 `post_to_user` 汇报简明进展。".into(),
-            ),
-            other => Some(format!("【后台事件唤醒】触发源：{other:?}，请检查状态并处理。")),
+            AssistantWakeSource::ManualPatrol { request_id } => {
+                if request_id.is_some() {
+                    let note_text = trailing_active_user_text
+                        .take()
+                        .context("未找到手动巡检备注对应的消息记录")?;
+                    Some(format!(
+                        "【手动巡检触发】请严格遵循以下巡检备注与范围约束检查当前已授权项目与托管任务状态，并用 `post_to_user` 汇报简明进展：\n{note_text}"
+                    ))
+                } else {
+                    Some(
+                        "【手动巡检触发】请检查当前已授权项目与托管任务状态，并用 `post_to_user` 汇报简明进展。"
+                            .into(),
+                    )
+                }
+            }
+            other => Some(format!(
+                "【后台事件唤醒】触发源：{other:?}，请检查状态并处理。"
+            )),
         };
         if let Some(prompt) = wake_prompt {
             messages.push(BrainTurnMessage::User { text: prompt });
@@ -1453,6 +1481,12 @@ pub(crate) async fn handle_request(
             note,
             control_provider,
         } => {
+            if let Some(raw) = &note
+                && raw.trim().len() > 128 * 1024
+            {
+                bail!("巡检备注内容不能超过 128 KiB");
+            }
+            let supplied_control = control_provider.is_some();
             service.assistants.cache_connection_credentials(
                 service,
                 connection_id,
@@ -1460,23 +1494,36 @@ pub(crate) async fn handle_request(
                 control_provider,
                 None,
             );
-            if let Some(text) = note.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-                let req_id = format!("patrol:{}", Uuid::new_v4());
-                db(&service.database, |d| {
+            let patrol_req_id = db(&service.database, |d| {
+                let summary = d.get_assistant_summary(&assistant_id)?;
+                if summary.status == AssistantStatus::Paused || summary.pause_reason.is_some() {
+                    bail!("助理当前处于暂停状态，请先恢复运行后再触发手动巡检");
+                }
+                if let Some(text) = note.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                    let req_id = format!("patrol:{}", Uuid::new_v4());
                     d.append_assistant_event(
                         &assistant_id,
                         None,
                         &AssistantEventKind::UserMessage {
-                            request_id: req_id,
+                            request_id: req_id.clone(),
                             text: format!("【手动巡检备注】{text}"),
                         },
-                    )
-                })?;
+                    )?;
+                    return Ok(Some(req_id));
+                }
+                Ok(None)
+            })?;
+            if supplied_control {
+                service
+                    .assistants
+                    .resume_if_awaiting_credentials(service, &assistant_id);
             }
             service.assistants.trigger_wake(
                 service,
                 assistant_id,
-                AssistantWakeSource::ManualPatrol,
+                AssistantWakeSource::ManualPatrol {
+                    request_id: patrol_req_id,
+                },
             )?;
             Ok(Response::Accepted { duplicate: false })
         }

@@ -5786,6 +5786,7 @@ mod tests {
                 admission: Guard::reserve(&database, "expired").unwrap(),
                 start_deadline: Some(tokio::time::Instant::now()),
                 caller_liveness: crate::peer_sessions::CallerLiveness::none(),
+                origin: Box::new(crate::assistant_store::SubmissionOrigin::HumanInteractive),
                 reply,
             })
             .await

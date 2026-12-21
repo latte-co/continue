@@ -368,7 +368,11 @@ pub enum AssistantWakeSource {
         timer_id: String,
         note: String,
     },
-    ManualPatrol,
+    ManualPatrol {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        request_id: Option<String>,
+    },
 }
 
 /// Folded 1-line digest of a background wake that concluded via `finish_silent`.

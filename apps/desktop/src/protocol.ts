@@ -1142,7 +1142,7 @@ export type AssistantWakeSource =
     }
   | { kind: "scheduled_patrol"; schedule_id: string; label: string }
   | { kind: "followup_timer"; timer_id: string; note: string }
-  | { kind: "manual_patrol" };
+  | { kind: "manual_patrol"; request_id?: string };
 export type SilentWakeDigest = {
   turn_id: string;
   at: number;

@@ -882,6 +882,15 @@ async fn v1_closed_loop_plan_confirm_worker_dispatch_retirement_and_credential_l
         );
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
+    {
+        let bodies = mock_llm.seen_bodies.lock().unwrap();
+        assert!(
+            bodies
+                .iter()
+                .any(|b| serde_json::to_string(b).unwrap().contains("离线唤醒测试")),
+            "deferred WakeAssistantNow note must reach the Brain LLM upon credential resume"
+        );
+    }
 
     // V2 Lease contract: RevokeAssistantLease is sticky and rejects RefreshAssistantLease!
     let lease_payload = AssistantLeasePayload {
@@ -4648,4 +4657,83 @@ async fn queued_20_messages_preserve_exact_prompts_beyond_48_events_and_mid_run_
             "post-revocation Brain request #{i} leaked revoked project or task metadata: {raw_req}"
         );
     }
+
+    // Part C: `WakeAssistantNow` with explicit `note` MUST bind and deliver the note verbatim to the
+    // Brain LLM, survive trailing bare `WakeAssistantNow { note: None }` calls without coalescing
+    // loss, and remain visible in subsequent turns' historical prompt context!
+    raw_request_bodies.lock().unwrap().clear();
+    assert!(matches!(
+        ask(
+            &mut client,
+            Request::WakeAssistantNow {
+                assistant_id: assistant_id.clone(),
+                note: Some("只检查项目 KeepProj (PATROL_SCOPE_KEEP_ONLY_4412)".into()),
+                control_provider: Some(snap.clone()),
+            },
+        )
+        .await,
+        Response::Accepted { duplicate: false }
+    ));
+    // Immediately send a bare `WakeAssistantNow` (`note: None`) behind it to verify it never
+    // overwrites the note-bearing `ManualPatrol` in the wake queue.
+    assert!(matches!(
+        ask(
+            &mut client,
+            Request::WakeAssistantNow {
+                assistant_id: assistant_id.clone(),
+                note: None,
+                control_provider: Some(snap.clone()),
+            },
+        )
+        .await,
+        Response::Accepted { duplicate: false }
+    ));
+
+    let patrol_dl = Instant::now() + Duration::from_secs(6);
+    loop {
+        if raw_request_bodies.lock().unwrap().len() >= 2 {
+            let Response::AssistantDetail { detail } = ask(
+                &mut client,
+                Request::GetAssistant {
+                    assistant_id: assistant_id.clone(),
+                    control_provider: None,
+                    worker_provider: None,
+                },
+            )
+            .await
+            else {
+                panic!("detail");
+            };
+            if detail.summary.status == AssistantStatus::ArmedIdle {
+                break;
+            }
+        }
+        assert!(Instant::now() < patrol_dl, "waiting for ManualPatrol turns");
+        tokio::time::sleep(Duration::from_millis(35)).await;
+    }
+
+    let patrol_bodies = raw_request_bodies.lock().unwrap().clone();
+    assert!(
+        patrol_bodies.len() >= 2,
+        "expected both note-bearing and bare ManualPatrol turns to execute, got {}",
+        patrol_bodies.len()
+    );
+    let first_patrol_json: Value = serde_json::from_str(&patrol_bodies[0]).unwrap();
+    let first_patrol_last_msg = first_patrol_json["messages"]
+        .as_array()
+        .and_then(|arr| arr.last())
+        .cloned()
+        .unwrap_or(Value::Null);
+    let first_patrol_prompt = serde_json::to_string(&first_patrol_last_msg).unwrap();
+    assert!(
+        first_patrol_prompt.contains("PATROL_SCOPE_KEEP_ONLY_4412")
+            && first_patrol_prompt.contains("只检查项目 KeepProj"),
+        "ManualPatrol model request must receive the caller's note constraint in the active prompt, got: {first_patrol_prompt}"
+    );
+    // And on the second turn, the completed first patrol's note must ALSO remain in conversation history!
+    assert!(
+        patrol_bodies[1].contains("PATROL_SCOPE_KEEP_ONLY_4412"),
+        "completed ManualPatrol note must be retained in subsequent turns' conversation history: {}",
+        patrol_bodies[1]
+    );
 }

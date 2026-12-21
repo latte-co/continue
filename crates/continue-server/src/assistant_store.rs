@@ -2603,7 +2603,11 @@ impl Store {
             let (seq, at, raw) = row?;
             let parsed: AssistantEventKind = serde_json::from_str(&raw)?;
             if let AssistantEventKind::WakeStarted {
-                source: AssistantWakeSource::UserMessage { request_id },
+                source:
+                    AssistantWakeSource::UserMessage { request_id }
+                    | AssistantWakeSource::ManualPatrol {
+                        request_id: Some(request_id),
+                    },
                 ..
             } = &parsed
             {

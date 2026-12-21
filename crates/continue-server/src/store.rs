@@ -5553,32 +5553,6 @@ impl Store {
     }
     #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
-    pub fn begin_with_source_and_promote(
-        &mut self,
-        id: &str,
-        request_id: &str,
-        text: &str,
-        model: Option<&str>,
-        effort: Option<Effort>,
-        provider_fingerprint: Option<&str>,
-        permission_mode: Option<&str>,
-        promote_unconfirmed_close: bool,
-    ) -> Result<Option<f64>> {
-        self.begin_with_source_and_promote_checked(
-            id,
-            request_id,
-            text,
-            model,
-            effort,
-            provider_fingerprint,
-            permission_mode,
-            promote_unconfirmed_close,
-            None,
-            &|| Ok(()),
-        )
-    }
-    #[cfg(test)]
-    #[allow(clippy::too_many_arguments)]
     pub fn begin_with_source_and_promote_checked(
         &mut self,
         id: &str,
@@ -5605,37 +5579,6 @@ impl Store {
             &crate::assistant_store::SubmissionOrigin::HumanInteractive,
             None,
             pre_commit_check,
-        )
-    }
-
-    #[cfg(test)]
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn begin_with_origin_and_promote(
-        &mut self,
-        id: &str,
-        request_id: &str,
-        text: &str,
-        model: Option<&str>,
-        effort: Option<Effort>,
-        provider_fingerprint: Option<&str>,
-        permission_mode: Option<&str>,
-        promote_unconfirmed_close: bool,
-        origin: &crate::assistant_store::SubmissionOrigin,
-        launch_workdir: Option<&Path>,
-    ) -> Result<Option<f64>> {
-        self.begin_with_origin_and_promote_checked(
-            id,
-            request_id,
-            text,
-            model,
-            effort,
-            provider_fingerprint,
-            permission_mode,
-            promote_unconfirmed_close,
-            None,
-            origin,
-            launch_workdir,
-            &|| Ok(()),
         )
     }
 
