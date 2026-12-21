@@ -479,6 +479,7 @@ export function WorkspaceFiles({
             key={`${hostId}:${project.id}:${project.path}:${reference?.path ?? ""}`}
             hostId={hostId}
             projectId={project.id}
+            projectPath={project.path}
             reference={reference}
             sessionId={sessionId}
             file={file}

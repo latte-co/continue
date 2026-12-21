@@ -350,6 +350,7 @@ it("renders inline quote chips inside user message prose and reveals full text o
     ".composer-inline-reference--quote.user-inline-reference",
   );
   expect(chip).toBeTruthy();
+  expect(chip?.querySelector(".composer-inline-quote-icon")).toBeNull();
   expect(chip?.textContent).toContain("改动保持在工作区未提交");
 
   fireEvent.mouseEnter(chip!);
@@ -517,4 +518,52 @@ it("collapses structured and legacy canvas annotation tasks into an expandable c
     "这里的标注显示的内容太多了，请精简间距",
   );
   expect(legacyDialog.textContent).toContain("--color-accent");
+});
+
+it("keeps inline reference chip DOM nodes mounted across parent re-renders without layout thrash", async () => {
+  const fullQuote = "worktree 里 Flink 的 4 个改动尚未提交到远端";
+  const text = referencePrompt("先提交到远程。 ", [
+    {
+      path: "quote://stable-chip",
+      name: fullQuote,
+      directory: false,
+      inlineOffset: 7,
+      quoteRef: { text: fullQuote },
+    },
+  ]);
+
+  const view = render(
+    <UserMessage
+      text={text}
+      at={10}
+      active
+      connected
+      onScheduleMessage={() => {}}
+    />,
+  );
+  const chipBefore = view.container.querySelector<HTMLButtonElement>(
+    "button.composer-inline-reference--quote.user-inline-reference",
+  );
+  expect(chipBefore).toBeTruthy();
+
+  fireEvent.click(chipBefore!);
+  expect(await screen.findByRole("dialog", { name: "引用原文" })).toBeTruthy();
+
+  // Force UserMessage and its UserMessageMarkdown subtree to re-render with
+  // fresh non-content props (mirroring Conversation updates during live turns).
+  view.rerender(
+    <UserMessage
+      text={text}
+      at={10}
+      active={false}
+      connected={false}
+      onScheduleMessage={() => {}}
+    />,
+  );
+
+  const chipAfter = view.container.querySelector<HTMLButtonElement>(
+    "button.composer-inline-reference--quote.user-inline-reference",
+  );
+  expect(chipAfter).toBe(chipBefore);
+  expect(screen.getByRole("dialog", { name: "引用原文" })).toBeTruthy();
 });

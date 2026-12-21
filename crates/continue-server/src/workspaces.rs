@@ -51,6 +51,64 @@ pub fn session_dir(state_dir: &Path, session_id: &str) -> Result<PathBuf> {
     Ok(dir)
 }
 
+/// Return the expected path of a managed general session workspace without creating it.
+pub fn session_dir_path(state_dir: &Path, session_id: &str) -> Result<PathBuf> {
+    validate_component(session_id, "会话 ID")?;
+    let canonical = state_dir
+        .canonicalize()
+        .with_context(|| format!("无法定位状态目录：{}", state_dir.display()))?;
+    let root = if canonical.file_name().is_some_and(|name| name == "data")
+        && let Some(parent) = canonical.parent()
+    {
+        parent.join(WORKSPACES_DIR_NAME)
+    } else {
+        canonical.join(WORKSPACES_DIR_NAME)
+    };
+    Ok(root.join(SESSIONS_DIR_NAME).join(session_id))
+}
+
+/// Permanently remove the isolated workspace directory for a deleted general conversation,
+/// if it exists and is a regular non-symlink directory under `<workspaces>/sessions/`.
+pub fn remove_session_dir(state_dir: &Path, session_id: &str) -> Result<bool> {
+    validate_component(session_id, "会话 ID")?;
+    let canonical = state_dir
+        .canonicalize()
+        .with_context(|| format!("无法定位状态目录：{}", state_dir.display()))?;
+    let root = if canonical.file_name().is_some_and(|name| name == "data")
+        && let Some(parent) = canonical.parent()
+    {
+        parent.join(WORKSPACES_DIR_NAME)
+    } else {
+        canonical.join(WORKSPACES_DIR_NAME)
+    };
+    let Ok(root_meta) = std::fs::symlink_metadata(&root) else {
+        return Ok(false);
+    };
+    if root_meta.file_type().is_symlink() || !root_meta.is_dir() {
+        bail!("托管工作区路径异常：{}", root.display());
+    }
+    let sessions = root.join(SESSIONS_DIR_NAME);
+    let Ok(sessions_meta) = std::fs::symlink_metadata(&sessions) else {
+        return Ok(false);
+    };
+    if sessions_meta.file_type().is_symlink() || !sessions_meta.is_dir() {
+        bail!("托管工作区路径异常：{}", sessions.display());
+    }
+    let dir = sessions.join(session_id);
+    let Ok(dir_meta) = std::fs::symlink_metadata(&dir) else {
+        return Ok(false);
+    };
+    if dir_meta.file_type().is_symlink() {
+        bail!("托管工作区路径不能是符号链接：{}", dir.display());
+    }
+    if !dir_meta.is_dir() {
+        bail!("托管工作区路径被非目录文件占用：{}", dir.display());
+    }
+    std::fs::remove_dir_all(&dir)
+        .with_context(|| format!("无法删除托管工作区目录：{}", dir.display()))?;
+    Ok(true)
+}
+
 /// Ensure an isolated workspace directory for one project-less scheduled task.
 pub fn schedule_dir(state_dir: &Path, task_id: &str) -> Result<PathBuf> {
     validate_component(task_id, "定时任务 ID")?;

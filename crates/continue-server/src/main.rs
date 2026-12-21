@@ -78,6 +78,114 @@ fn binary_stamp(binary: &str) -> BinaryStamp {
     }
 }
 
+const AGENT_REDISCOVERY_COOLDOWN: Duration = Duration::from_secs(3);
+
+struct AgentDiscoverySnapshot {
+    entries: Vec<(String, AgentInfo)>,
+    refreshed_at: std::time::Instant,
+}
+
+struct AgentDiscoveryCache {
+    state: tokio::sync::RwLock<Option<AgentDiscoverySnapshot>>,
+    refresh_lock: tokio::sync::Mutex<()>,
+    static_override: bool,
+}
+
+impl AgentDiscoveryCache {
+    fn new() -> Self {
+        Self {
+            state: tokio::sync::RwLock::new(None),
+            refresh_lock: tokio::sync::Mutex::new(()),
+            static_override: false,
+        }
+    }
+
+    #[cfg(test)]
+    fn from_static(entries: Vec<(String, AgentInfo)>) -> Self {
+        Self {
+            state: tokio::sync::RwLock::new(Some(AgentDiscoverySnapshot {
+                entries,
+                refreshed_at: std::time::Instant::now(),
+            })),
+            refresh_lock: tokio::sync::Mutex::new(()),
+            static_override: true,
+        }
+    }
+
+    async fn get_or_init_with<F, Fut>(&self, discover: F) -> Vec<(String, AgentInfo)>
+    where
+        F: FnOnce() -> Fut,
+        Fut: std::future::Future<Output = Vec<(String, AgentInfo)>>,
+    {
+        if let Some(snapshot) = self.state.read().await.as_ref() {
+            return snapshot.entries.clone();
+        }
+        let _guard = self.refresh_lock.lock().await;
+        if let Some(snapshot) = self.state.read().await.as_ref() {
+            return snapshot.entries.clone();
+        }
+        let entries = discover().await;
+        *self.state.write().await = Some(AgentDiscoverySnapshot {
+            entries: entries.clone(),
+            refreshed_at: std::time::Instant::now(),
+        });
+        entries
+    }
+
+    async fn get_or_init(&self) -> Vec<(String, AgentInfo)> {
+        self.get_or_init_with(discover_agents_with_env).await
+    }
+
+    async fn refresh_if_unavailable_with<F, Fut>(
+        &self,
+        target_agent: Option<&str>,
+        force: bool,
+        discover: F,
+    ) -> Vec<(String, AgentInfo)>
+    where
+        F: FnOnce() -> Fut,
+        Fut: std::future::Future<Output = Vec<(String, AgentInfo)>>,
+    {
+        let needs_refresh = |entries: &[(String, AgentInfo)]| match target_agent {
+            Some(id) => entries
+                .iter()
+                .find(|(_, info)| info.id == id)
+                .is_none_or(|(_, info)| !info.available),
+            None => entries.iter().any(|(_, info)| !info.available),
+        };
+        if let Some(snapshot) = self.state.read().await.as_ref()
+            && (self.static_override
+                || !needs_refresh(&snapshot.entries)
+                || (!force && snapshot.refreshed_at.elapsed() < AGENT_REDISCOVERY_COOLDOWN))
+        {
+            return snapshot.entries.clone();
+        }
+        let _guard = self.refresh_lock.lock().await;
+        if let Some(snapshot) = self.state.read().await.as_ref()
+            && (self.static_override
+                || !needs_refresh(&snapshot.entries)
+                || (!force && snapshot.refreshed_at.elapsed() < AGENT_REDISCOVERY_COOLDOWN))
+        {
+            return snapshot.entries.clone();
+        }
+        let entries = discover().await;
+        *self.state.write().await = Some(AgentDiscoverySnapshot {
+            entries: entries.clone(),
+            refreshed_at: std::time::Instant::now(),
+        });
+        entries
+    }
+
+    async fn refresh_if_unavailable(
+        &self,
+        target_agent: Option<&str>,
+        force: bool,
+    ) -> Vec<(String, AgentInfo)> {
+        self.refresh_if_unavailable_with(target_agent, force, discover_agents_with_env)
+            .await
+    }
+}
+
 async fn discover_agents_with_env() -> Vec<(String, AgentInfo)> {
     let environment_warning = agent_environment::initialize().await;
     let mut agents = agents::discover().await;
@@ -106,7 +214,7 @@ pub(crate) struct Service {
     admission_probes: Arc<tokio::sync::Semaphore>,
     probe_cache: Arc<Mutex<ProbeCache>>,
     file_admission: Arc<tokio::sync::RwLock<()>>,
-    agents: Arc<tokio::sync::OnceCell<Vec<(String, AgentInfo)>>>,
+    agents: Arc<AgentDiscoveryCache>,
     server_id: String,
     pub(crate) state_dir: PathBuf,
     pub(crate) providers: Arc<Mutex<providers::ProviderStore>>,
@@ -115,11 +223,8 @@ pub(crate) struct Service {
     pub(crate) context_store: Arc<context_store::ContextStore>,
 }
 impl Service {
-    async fn agents_list(&self) -> &[(String, AgentInfo)] {
-        self.agents
-            .get_or_init(discover_agents_with_env)
-            .await
-            .as_slice()
+    async fn agents_list(&self) -> Vec<(String, AgentInfo)> {
+        self.agents.get_or_init().await
     }
     async fn cached_permission_modes(
         &self,
@@ -230,11 +335,22 @@ impl Service {
             .context("此 Agent 尚未实现")
     }
     async fn agent_binary(&self, id: &str) -> Result<String> {
-        let (binary, info) = self.agent_entry(id).await?;
+        let (mut binary, mut info) = self.agent_entry(id).await?;
+        if !info.available {
+            let refreshed = self.agents.refresh_if_unavailable(Some(id), false).await;
+            if let Some((next_binary, next_info)) = refreshed
+                .into_iter()
+                .find(|(_, candidate)| candidate.id == id)
+            {
+                binary = next_binary;
+                info = next_info;
+            }
+        }
         if !info.available {
             bail!(
-                "{} CLI 不可用；请在此 Host 安装并登录后重启 Server",
-                info.name
+                "{} CLI 不可用；请确认已安装并登录，然后点击重新检测或重新打开（{}）",
+                info.name,
+                info.detail
             );
         }
         Ok(binary)
@@ -525,7 +641,7 @@ async fn serve(dir: &Path) -> Result<()> {
     let read_pool = opened_store.open_read_pool(4)?;
     let state_hub = opened_store.state_hub();
     let database = Arc::new(Mutex::new(opened_store));
-    let agents = Arc::new(tokio::sync::OnceCell::new());
+    let agents = Arc::new(AgentDiscoveryCache::new());
     let service = Service {
         skills: Arc::new(skills::Skills::new(dir)?),
         skill_worker: skill_worker::Worker::new(),
@@ -568,7 +684,7 @@ async fn serve(dir: &Path) -> Result<()> {
     {
         let agents_warmup = service.agents.clone();
         tokio::spawn(async move {
-            let _ = agents_warmup.get_or_init(discover_agents_with_env).await;
+            let _ = agents_warmup.get_or_init().await;
         });
         let gc_read_pool = service.read_pool.clone();
         tokio::spawn(async move {
@@ -1185,9 +1301,13 @@ fn spawn_connection_push_task(
                             reset,
                             patches,
                             upserts,
+                            deleted_ids,
                         } = resp
                         {
-                            let non_empty = reset || !patches.is_empty() || !upserts.is_empty();
+                            let non_empty = reset
+                                || !patches.is_empty()
+                                || !upserts.is_empty()
+                                || deleted_ids.as_ref().is_some_and(|ids| !ids.is_empty());
                             if non_empty {
                                 let ev = continue_protocol::ServerEvent::SessionStates {
                                     server_id,
@@ -1196,6 +1316,7 @@ fn spawn_connection_push_task(
                                     reset,
                                     patches,
                                     upserts,
+                                    deleted_ids,
                                 };
                                 match send_pushed_event(&out_tx, &service.lifecycle, &ev).await {
                                     Ok(true) => {}
@@ -1544,7 +1665,7 @@ async fn execute_decoded_request(
                     if let Ok(mut guard) = conn_timeout_policy.lock() {
                         *guard = resolved;
                     }
-                    let discovered_agents = service.agents_list().await;
+                    let discovered_agents = service.agents.refresh_if_unavailable(None, true).await;
                     Response::Hello {
                         version: VERSION,
                         server_id: service.server_id.clone(),
@@ -2317,6 +2438,7 @@ fn request_telemetry(request: &Request) -> (&'static str, Option<String>, Option
         Request::ArchiveSession { session_id, .. } => {
             ("archive_session", Some(session_id.clone()), None)
         }
+        Request::DeleteSession { session_id } => ("delete_session", Some(session_id.clone()), None),
         Request::OpenAgentSession { session_id, .. } => {
             ("open_agent_session", Some(session_id.clone()), None)
         }
@@ -2928,7 +3050,10 @@ async fn dispatch_reserved_at(
         | Request::ArchiveSession {
             session_id,
             archived: true,
-        } => Some(upgrade::Resource::AgentSession(session_id.clone())),
+        }
+        | Request::DeleteSession { session_id } => {
+            Some(upgrade::Resource::AgentSession(session_id.clone()))
+        }
         Request::CloseTerminal { terminal_id } => {
             Some(upgrade::Resource::Terminal(terminal_id.clone()))
         }
@@ -2949,6 +3074,7 @@ async fn dispatch_reserved_at(
             | Request::ConfirmAgentClosed { .. }
             | Request::CloseTerminal { .. }
             | Request::ArchiveSession { archived: true, .. }
+            | Request::DeleteSession { .. }
             | Request::RenameSession { .. }
             | Request::UpdateProject { .. }
     );
@@ -2984,7 +3110,10 @@ async fn dispatch_reserved_at(
         | Request::ArchiveSession {
             session_id,
             archived: true,
-        } => Some(upgrade::Resource::AgentSession(session_id.clone())),
+        }
+        | Request::DeleteSession { session_id } => {
+            Some(upgrade::Resource::AgentSession(session_id.clone()))
+        }
         Request::CloseTerminal { terminal_id } => {
             Some(upgrade::Resource::Terminal(terminal_id.clone()))
         }
@@ -3856,6 +3985,7 @@ async fn dispatch_admitted(
                         reset: false,
                         patches: Vec::new(),
                         upserts: Vec::new(),
+                        deleted_ids: None,
                     });
                 }
             }
@@ -3973,6 +4103,42 @@ async fn dispatch_admitted(
             }
             Response::Session { session }
         }
+        Request::DeleteSession { session_id } => {
+            let children = db(&s.database, |d| d.side_chat_ids(&session_id))?
+                .into_iter()
+                .map(|id| {
+                    let resource = upgrade::Resource::AgentSession(id);
+                    let version = s.lifecycle.claim_version(&resource)?;
+                    Ok((resource, version))
+                })
+                .collect::<Result<Vec<_>>>()?;
+            let (deleted_ids, purged_terminals) = runtime::delete(
+                &s.database,
+                &s.runs,
+                &s.terminals,
+                &s.state_dir,
+                &session_id,
+            )
+            .await?;
+            for (resource, version) in children {
+                let mut guard = claims
+                    .lock()
+                    .map_err(|_| anyhow::anyhow!("连接归属锁异常"))?;
+                s.lifecycle.forget_claim(&resource, version, &mut guard)?;
+            }
+            for terminal_id in purged_terminals {
+                let resource = upgrade::Resource::Terminal(terminal_id);
+                let version = s.lifecycle.claim_version(&resource)?;
+                let mut guard = claims
+                    .lock()
+                    .map_err(|_| anyhow::anyhow!("连接归属锁异常"))?;
+                s.lifecycle.forget_claim(&resource, version, &mut guard)?;
+            }
+            if let Ok(mut cache) = s.title_refresh.lock() {
+                cache.forget_sessions(&deleted_ids);
+            }
+            Response::Ok
+        }
         Request::OpenSideChat {
             session_id,
             side_id,
@@ -4063,6 +4229,10 @@ async fn dispatch_admitted(
                     &config.environment,
                 )
                 .await?;
+            } else if session.agent == "codex" {
+                // Open preserves historical model/native ID even after catalog removal
+                // and avoids spawning an extra codex app-server probe on reopen.
+                // Send still validates current membership before accepting a new turn.
             } else {
                 s.resolve_native_model(&session.agent, &path, &mut config)
                     .await?;
@@ -6004,7 +6174,7 @@ mod send_admission_tests {
             admission_probes: Arc::new(tokio::sync::Semaphore::new(4)),
             probe_cache: Arc::default(),
             file_admission: Arc::new(tokio::sync::RwLock::new(())),
-            agents: Arc::new(tokio::sync::OnceCell::from(vec![(
+            agents: Arc::new(AgentDiscoveryCache::from_static(vec![(
                 PathBuf::from(env!("CARGO_MANIFEST_DIR"))
                     .join("tests/fixtures/codex.py")
                     .to_string_lossy()
@@ -6702,7 +6872,7 @@ mod skill_admission_tests {
             admission_probes: Arc::new(tokio::sync::Semaphore::new(4)),
             probe_cache: Arc::default(),
             file_admission: Arc::new(tokio::sync::RwLock::new(())),
-            agents: Arc::new(tokio::sync::OnceCell::from(vec![(
+            agents: Arc::new(AgentDiscoveryCache::from_static(vec![(
                 binary.to_string_lossy().into_owned(),
                 AgentInfo {
                     id: "cursor".into(),
@@ -6774,7 +6944,7 @@ mod skill_admission_tests {
             admission_probes: Arc::new(tokio::sync::Semaphore::new(4)),
             probe_cache: Arc::default(),
             file_admission: Arc::new(tokio::sync::RwLock::new(())),
-            agents: Arc::new(tokio::sync::OnceCell::from(vec![(
+            agents: Arc::new(AgentDiscoveryCache::from_static(vec![(
                 PathBuf::from(env!("CARGO_MANIFEST_DIR"))
                     .join("tests/fixtures/claude.py")
                     .to_string_lossy()
@@ -6849,7 +7019,7 @@ mod skill_admission_tests {
         let store = store::Store::open(&dir.join("state.sqlite")).unwrap();
         let read_pool = store.open_read_pool(2).unwrap();
         let state_hub = store.state_hub();
-        let agents = Arc::new(tokio::sync::OnceCell::from(vec![(
+        let agents = Arc::new(AgentDiscoveryCache::from_static(vec![(
             PathBuf::from(env!("CARGO_MANIFEST_DIR"))
                 .join("tests/fixtures/claude.py")
                 .to_string_lossy()
@@ -7377,6 +7547,7 @@ mod skill_admission_tests {
             reset: true,
             patches,
             upserts,
+            ..
         } = dispatch(
             &service,
             Request::SyncSessionStates {
@@ -8322,5 +8493,74 @@ mod skill_admission_tests {
             }
             other => panic!("expected SubagentHistory response, got {other:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn agent_discovery_cache_retries_unavailable_agents_and_skips_when_available() {
+        let cache = AgentDiscoveryCache::new();
+        let probes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let make_entry = |available: bool| {
+            vec![(
+                "codex".to_owned(),
+                AgentInfo {
+                    id: "codex".into(),
+                    name: "Codex".into(),
+                    available,
+                    provider_protocols: vec![],
+                    detail: if available { "codex 0.177" } else { "missing" }.into(),
+                },
+            )]
+        };
+
+        let first = cache
+            .get_or_init_with(|| {
+                let probes = probes.clone();
+                async move {
+                    probes.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    make_entry(false)
+                }
+            })
+            .await;
+        assert!(!first[0].1.available);
+        assert_eq!(probes.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        // Non-forced retry inside the cooldown window reuses the cached snapshot.
+        let throttled = cache
+            .refresh_if_unavailable_with(Some("codex"), false, || {
+                let probes = probes.clone();
+                async move {
+                    probes.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    make_entry(true)
+                }
+            })
+            .await;
+        assert!(!throttled[0].1.available);
+        assert_eq!(probes.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        // Forced refresh (e.g. Hello reconnect) re-probes unavailable agents and recovers.
+        let recovered = cache
+            .refresh_if_unavailable_with(None, true, || {
+                let probes = probes.clone();
+                async move {
+                    probes.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    make_entry(true)
+                }
+            })
+            .await;
+        assert!(recovered[0].1.available);
+        assert_eq!(probes.load(std::sync::atomic::Ordering::SeqCst), 2);
+
+        // Once all agents are available, even forced refresh is a zero-cost read.
+        let steady = cache
+            .refresh_if_unavailable_with(None, true, || {
+                let probes = probes.clone();
+                async move {
+                    probes.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    make_entry(false)
+                }
+            })
+            .await;
+        assert!(steady[0].1.available);
+        assert_eq!(probes.load(std::sync::atomic::Ordering::SeqCst), 2);
     }
 }

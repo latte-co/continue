@@ -30,6 +30,7 @@ pub fn lane(request: &Request) -> Lane {
         | Request::ConfirmSideWritesEnded { .. }
         | Request::ConfirmAgentClosed { .. }
         | Request::ArchiveSession { archived: true, .. }
+        | Request::DeleteSession { .. }
         | Request::UpdateProject { .. }
         | Request::DeliverPeerSessionNotice { .. }
         | Request::DeliverPeerSessionMessage { .. }

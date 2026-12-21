@@ -8449,3 +8449,320 @@ it("keeps the new side-chat unread when an older read receipt returns at the sam
   expect(f.serverUnread()).toBe(true);
   expect(v.current.session?.unread).toBe(true);
 });
+
+it("propagates live deleted_ids through subscribeHostEvents across two windows and blocks stale sessions fetches from resurrecting deleted tasks", async () => {
+  const s1: Session = {
+    ...session(),
+    id: "s-del-1",
+    project_id: "p",
+    title: "To delete",
+    status: "completed",
+    unread: false,
+    pinned_at: 100,
+  };
+  const s2: Session = {
+    ...session(),
+    id: "s-keep-2",
+    project_id: "p",
+    title: "Keep me",
+    status: "completed",
+    unread: false,
+    pinned_at: 50,
+  };
+  let resolveStaleFetch!: (value: ProtocolResponse) => void;
+  let sessionsCalls = 0;
+  const base = mocks.request.getMockImplementation()!;
+  mocks.connect.mockImplementation(async () => ({
+    kind: "hello",
+    server_id: "srv-del-sync",
+    agents: [
+      { id: "claude", name: "Claude Code", available: true, detail: "" },
+    ],
+    event_stream: true,
+    incremental_sync: true,
+  }));
+  mocks.request.mockImplementation(async (host: string, req: Request) => {
+    if (req.method === "projects") {
+      return {
+        kind: "projects",
+        projects: [{ id: "p", name: "Project", path: "/p" }],
+      };
+    }
+    if (req.method === "sessions") {
+      sessionsCalls += 1;
+      // Hold win2's initial sessions RPC in flight until after the live delete frame arrives.
+      if (sessionsCalls === 2) {
+        return await new Promise<ProtocolResponse>((resolve) => {
+          resolveStaleFetch = resolve;
+        });
+      }
+      return { kind: "sessions", sessions: [s1, s2] };
+    }
+    if (req.method === "pinned_sessions") {
+      return { kind: "sessions", sessions: [s1, s2] };
+    }
+    if (req.method === "subscribe_host") {
+      return {
+        kind: "session_states",
+        server_id: "srv-del-sync",
+        state_seq: 1,
+        runtime_seq: 0,
+        reset: true,
+        patches: [],
+        upserts: [
+          { session: s1, last_event_seq: 1 },
+          { session: s2, last_event_seq: 1 },
+        ],
+      };
+    }
+    if (req.method === "sync_session_states") {
+      return {
+        kind: "session_states",
+        server_id: "srv-del-sync",
+        state_seq: 1,
+        runtime_seq: 0,
+        reset: req.after_state_seq === 0,
+        patches: [],
+        upserts:
+          req.after_state_seq === 0
+            ? [
+                { session: s1, last_event_seq: 1 },
+                { session: s2, last_event_seq: 1 },
+              ]
+            : [],
+      };
+    }
+    if (req.method === "delete_session" && req.session_id === s1.id) {
+      return { kind: "ok" };
+    }
+    if (req.method === "set_focus_session") {
+      return { kind: "ok" };
+    }
+    return base(host, req);
+  });
+
+  // Mount two independent workbench windows subscribed to the same host stream.
+  const win1 = renderHook(useWorkbench);
+  await act(async () => {});
+  const win2 = renderHook(useWorkbench);
+  await act(async () => {});
+  expect(win1.result.current.sessions.map((s) => s.id)).toEqual([s1.id, s2.id]);
+  expect(win2.result.current.sessions.map((s) => s.id)).toEqual([s1.id, s2.id]);
+  expect(resolveStaleFetch).toBeTypeOf("function");
+
+  const rebroadcastDeleted: string[][] = [];
+  const onHostStates = (event: globalThis.Event) => {
+    const detail = (
+      event as CustomEvent<{
+        hostId: string;
+        frame: { deleted_ids?: string[] };
+      }>
+    ).detail;
+    if (detail?.hostId === "local" && detail.frame.deleted_ids?.length) {
+      rebroadcastDeleted.push(detail.frame.deleted_ids);
+    }
+  };
+  window.addEventListener(
+    HOST_SESSION_STATES_EVENT,
+    onHostStates as EventListener,
+  );
+  try {
+    // Window 1 initiates permanent deletion; host pushes live session_states with deleted_ids.
+    await act(async () => {
+      await win1.result.current.sessionAction("local", {
+        method: "delete_session",
+        session_id: s1.id,
+      });
+    });
+    act(() => {
+      window.dispatchEvent(
+        new CustomEvent(HOST_STREAM_EVENT, {
+          detail: {
+            host_id: "local",
+            server_id: "srv-del-sync",
+            event: {
+              kind: "session_states",
+              server_id: "srv-del-sync",
+              state_seq: 2,
+              runtime_seq: 1,
+              reset: false,
+              patches: [],
+              upserts: [],
+              deleted_ids: [s1.id],
+            },
+          },
+        }),
+      );
+    });
+    await act(async () => {});
+
+    expect(win1.result.current.sessions.map((s) => s.id)).toEqual([s2.id]);
+    expect(win2.result.current.sessions.map((s) => s.id)).not.toContain(s1.id);
+    expect(win2.result.current.pinned.map((s) => s.id)).toEqual([s2.id]);
+    expect(rebroadcastDeleted.some((ids) => ids.includes(s1.id))).toBe(true);
+
+    // Late sessions fetch that started BEFORE the delete arrives with stale [s1, s2]:
+    // deletion tombstone must prevent s1 from being re-inserted into win2.
+    await act(async () => {
+      resolveStaleFetch({ kind: "sessions", sessions: [s1, s2] });
+      await Promise.resolve();
+    });
+    expect(win2.result.current.sessions.map((s) => s.id)).toEqual([s2.id]);
+  } finally {
+    window.removeEventListener(
+      HOST_SESSION_STATES_EVENT,
+      onHostStates as EventListener,
+    );
+  }
+});
+
+it("restores projectless draft state when deleting the active general workspace session so the next sent message enters the new session", async () => {
+  const g1: Session = {
+    ...session(),
+    id: "g1",
+    project_id: "ws-session:g1",
+    workspace_kind: "general",
+    workspace_path: "/tmp/workspaces/sessions/g1",
+    title: "Old General Chat",
+    status: "completed",
+    unread: false,
+  };
+  const g2: Session = {
+    ...session(),
+    id: "g2",
+    project_id: "ws-session:g2",
+    workspace_kind: "general",
+    workspace_path: "/tmp/workspaces/sessions/g2",
+    title: "New General Chat",
+    status: "ready",
+    unread: false,
+  };
+  const sentCalls: Array<{ sessionId: string; text: string }> = [];
+  const createCalls: Array<{ projectId?: string }> = [];
+  const base = mocks.request.getMockImplementation()!;
+  mocks.connect.mockImplementation(async () => ({
+    kind: "hello",
+    server_id: "srv-gen-del",
+    agents: [
+      { id: "claude", name: "Claude Code", available: true, detail: "" },
+    ],
+    managed_workspaces: true,
+    event_stream: true,
+    incremental_sync: true,
+  }));
+  mocks.request.mockImplementation(async (host: string, req: Request) => {
+    if (req.method === "projects") {
+      return { kind: "projects", projects: [] };
+    }
+    if (req.method === "sessions") {
+      return {
+        kind: "sessions",
+        sessions: req.project_id === g1.project_id ? [g1] : [],
+      };
+    }
+    if (req.method === "subscribe_host") {
+      return {
+        kind: "session_states",
+        server_id: "srv-gen-del",
+        state_seq: 1,
+        runtime_seq: 0,
+        reset: true,
+        patches: [],
+        upserts: [{ session: g1, last_event_seq: 1 }],
+      };
+    }
+    if (req.method === "sync_session_states") {
+      return {
+        kind: "session_states",
+        server_id: "srv-gen-del",
+        state_seq: 1,
+        runtime_seq: 0,
+        reset: req.after_state_seq === 0,
+        patches: [],
+        upserts:
+          req.after_state_seq === 0 ? [{ session: g1, last_event_seq: 1 }] : [],
+      };
+    }
+    if (req.method === "delete_session" && req.session_id === g1.id) {
+      return { kind: "ok" };
+    }
+    if (req.method === "create_session") {
+      createCalls.push({ projectId: req.project_id });
+      return { kind: "session", session: g2 };
+    }
+    if (req.method === "send_queued") {
+      sentCalls.push({ sessionId: req.session_id, text: req.text });
+      return { kind: "accepted", duplicate: false };
+    }
+    if (req.method === "poll" || req.method === "history") {
+      return {
+        kind: req.method === "history" ? "history" : "events",
+        session: req.session_id === g2.id ? g2 : g1,
+        events:
+          req.session_id === g2.id
+            ? [
+                {
+                  seq: 10,
+                  at: 10,
+                  session_id: g2.id,
+                  event: {
+                    kind: "user",
+                    request_id: "req-g2",
+                    text: "Fresh question",
+                  },
+                },
+                {
+                  seq: 11,
+                  at: 11,
+                  session_id: g2.id,
+                  event: { kind: "text", text: "Fresh reply" },
+                },
+              ]
+            : [],
+        has_more: false,
+        needs_earlier: false,
+        before: null,
+        composer_prediction: null,
+      };
+    }
+    if (req.method === "set_focus_session") {
+      return { kind: "ok" };
+    }
+    return base(host, req);
+  });
+
+  const hook = renderHook(useWorkbench);
+  await act(async () => {});
+  act(() => {
+    hook.result.current.openSession({ ...g1, hostId: "local" });
+  });
+  await act(async () => {});
+  expect(hook.result.current.sessionId).toBe("g1");
+  expect(hook.result.current.projectId).toBe("ws-session:g1");
+
+  // Delete the currently active general managed workspace session.
+  await act(async () => {
+    await hook.result.current.sessionAction("local", {
+      method: "delete_session",
+      session_id: "g1",
+    });
+  });
+  expect(hook.result.current.sessionId).toBe("");
+  expect(hook.result.current.projectId).toBe("");
+
+  // Immediately send a new message in the blank composer: UI must switch into g2.
+  let accepted = false;
+  await act(async () => {
+    accepted = await hook.result.current.send(
+      "Fresh question",
+      null,
+      null,
+      null,
+    );
+  });
+  expect(accepted).toBe(true);
+  expect(createCalls).toEqual([{ projectId: undefined }]);
+  expect(sentCalls).toEqual([{ sessionId: "g2", text: "Fresh question" }]);
+  expect(hook.result.current.sessionId).toBe("g2");
+  expect(hook.result.current.projectId).toBe("ws-session:g2");
+});

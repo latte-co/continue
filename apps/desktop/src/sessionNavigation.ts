@@ -16,6 +16,12 @@ export function isManagedWorkspaceSession(session: Session): boolean {
     isManagedWorkspaceProjectId(session.project_id)
   );
 }
+export function isGeneralManagedWorkspaceSession(session: Session): boolean {
+  return (
+    session.workspace_kind === "general" ||
+    session.project_id.startsWith("ws-session:")
+  );
+}
 export function sessionKey(hostId: string, id: string) {
   return JSON.stringify([hostId, id]);
 }

@@ -1064,6 +1064,39 @@ impl Terminals {
             t.info.project_id == project_id && t.control.lock().map_or(true, |c| !c.exited)
         })
     }
+    /// True if any running terminal belongs to `project_id` OR has its working
+    /// directory inside `canonical_root` (e.g. a shell cd'd into a managed workspace).
+    pub fn has_open_for_project_or_path(
+        &self,
+        project_id: &str,
+        canonical_root: Option<&Path>,
+    ) -> bool {
+        self.entries.values().any(|t| {
+            if !t.control.lock().map_or(true, |c| !c.exited) {
+                return false;
+            }
+            if t.info.project_id == project_id {
+                return true;
+            }
+            let Some(root) = canonical_root else {
+                return false;
+            };
+            let cwd_matches = |raw: &str| {
+                let path = Path::new(raw);
+                let resolved = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+                resolved.starts_with(root)
+            };
+            if t.live_cwd
+                .lock()
+                .ok()
+                .and_then(|g| g.clone())
+                .is_some_and(|cwd| cwd_matches(&cwd))
+            {
+                return true;
+            }
+            t.info.cwd.as_deref().is_some_and(cwd_matches)
+        })
+    }
     pub fn purge_exited_for_project(&mut self, project_id: &str) -> Vec<String> {
         let ids: Vec<String> = self
             .entries

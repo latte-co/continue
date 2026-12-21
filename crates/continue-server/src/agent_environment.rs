@@ -11,17 +11,28 @@ use std::{
     os::unix::ffi::OsStringExt,
     path::{Path, PathBuf},
     process::Stdio,
-    sync::OnceLock,
+    sync::RwLock,
     time::Duration,
 };
 use tokio::{io::AsyncReadExt, process::Command};
 
 const LIMIT: u64 = 512 * 1024;
-static ENVIRONMENT: OnceLock<BTreeMap<OsString, OsString>> = OnceLock::new();
+const CAPTURE_TIMEOUT: Duration = Duration::from_secs(8);
+static ENVIRONMENT: RwLock<Option<BTreeMap<OsString, OsString>>> = RwLock::new(None);
+static INITIALIZE_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 pub async fn initialize() -> Option<String> {
+    if ENVIRONMENT.read().ok().is_some_and(|guard| guard.is_some()) {
+        return None;
+    }
+    let _guard = INITIALIZE_LOCK.lock().await;
+    if ENVIRONMENT.read().ok().is_some_and(|guard| guard.is_some()) {
+        return None;
+    }
     if std::env::var("CONTINUE_AGENT_ENV").as_deref() == Ok("inherit") {
-        let _ = ENVIRONMENT.set(BTreeMap::new());
+        if let Ok(mut slot) = ENVIRONMENT.write() {
+            *slot = Some(BTreeMap::new());
+        }
         return None;
     }
     let shell = std::env::var_os("SHELL")
@@ -34,19 +45,22 @@ pub async fn initialize() -> Option<String> {
                 .map(|u| u.shell)
         });
     let result = match shell {
-        Some(shell) => capture(&shell, &[], Duration::from_secs(3)).await,
+        Some(shell) => capture(&shell, &[], CAPTURE_TIMEOUT).await,
         None => Err(anyhow::anyhow!("无法确定默认 Shell")),
     };
     match result {
         Ok(env) => {
-            let _ = ENVIRONMENT.set(env);
+            if let Ok(mut slot) = ENVIRONMENT.write() {
+                *slot = Some(env);
+            }
             None
         }
         Err(error) => {
-            let _ = ENVIRONMENT.set(BTreeMap::new());
+            // Keep ENVIRONMENT unset so a later retry can recover after a transient
+            // startup timeout or shell configuration fix without restarting the daemon.
             // Errors contain no captured output or environment values.
             Some(format!(
-                "Shell 环境加载失败（{error}），当前使用后台继承环境；修复 Shell 配置后重启后台。"
+                "Shell 环境加载失败（{error}），当前使用后台继承环境；修复 Shell 配置后可重新检测。"
             ))
         }
     }
@@ -55,9 +69,13 @@ pub async fn initialize() -> Option<String> {
 /// Resolve a native storage setting from the same environment used by the agent.
 pub fn variable(name: &str) -> Option<OsString> {
     ENVIRONMENT
-        .get()
-        .and_then(|env| env.get(std::ffi::OsStr::new(name)))
-        .cloned()
+        .read()
+        .ok()
+        .and_then(|guard| {
+            guard
+                .as_ref()
+                .and_then(|env| env.get(std::ffi::OsStr::new(name)).cloned())
+        })
         .or_else(|| std::env::var_os(name))
 }
 
@@ -75,7 +93,9 @@ pub fn configured_variable(
 
 pub fn command(binary: impl AsRef<std::ffi::OsStr>) -> Command {
     let mut cmd = Command::new(binary);
-    if let Some(env) = ENVIRONMENT.get() {
+    if let Ok(guard) = ENVIRONMENT.read()
+        && let Some(env) = guard.as_ref()
+    {
         cmd.envs(env);
     }
     cmd

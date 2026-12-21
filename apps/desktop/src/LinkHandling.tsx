@@ -107,6 +107,17 @@ export function WebLink({
         }}
         onContextMenu={(event) => {
           event.preventDefault();
+          const sel = window.getSelection();
+          if (
+            sel &&
+            !sel.isCollapsed &&
+            sel.anchorNode &&
+            sel.focusNode &&
+            event.currentTarget.contains(sel.anchorNode) &&
+            event.currentTarget.contains(sel.focusNode)
+          ) {
+            sel.removeAllRanges();
+          }
           setPoint({ x: event.clientX, y: event.clientY });
         }}
         onKeyDown={(event) => {

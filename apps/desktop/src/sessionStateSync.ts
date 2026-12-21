@@ -79,6 +79,14 @@ export function applyStatesToProjectSessions(
     return next;
   };
 
+  if (frame.deleted_ids?.length) {
+    const deleted = new Set(frame.deleted_ids);
+    const list = next ?? current;
+    if (list.some((item) => deleted.has(item.id))) {
+      next = list.filter((item) => !deleted.has(item.id));
+    }
+  }
+
   for (const upsert of frame.upserts) {
     const s = upsert.session;
     if (s.parent_session_id) continue;
@@ -139,6 +147,14 @@ export function applyStatesToPinnedSessions(
     return next;
   };
 
+  if (frame.deleted_ids?.length) {
+    const deleted = new Set(frame.deleted_ids);
+    const list = next ?? base;
+    if (list.some((item) => deleted.has(item.id))) {
+      next = list.filter((item) => !deleted.has(item.id));
+    }
+  }
+
   for (const upsert of frame.upserts) {
     const s = upsert.session;
     const list = next ?? base;
@@ -195,6 +211,12 @@ export function applyStatesToRecentSessions(
   const map = new Map<string, RecentSession>();
   for (const entry of current) {
     map.set(entry.session.id, entry);
+  }
+
+  if (frame.deleted_ids?.length) {
+    for (const id of frame.deleted_ids) {
+      if (map.delete(id)) changed = true;
+    }
   }
 
   for (const upsert of frame.upserts) {

@@ -1,21 +1,32 @@
 import { useEffect, useState } from "react";
 import {
+  AppWindow,
   ChevronDown,
   ChevronRight,
+  Copy,
   ExternalLink,
   FileText,
   Folder,
   Globe2,
 } from "lucide-react";
 import { message, request } from "./api";
+import { copyText } from "./clipboard";
 import { isHtmlFile } from "./fileTypes";
 import { InlineRefMenu, type InlineRefMenuItem } from "./InlineRefMenu";
+import {
+  buildOpenWithSubmenuItems,
+  openPathWithApp,
+  revealLocalPath,
+  supportsRevealInFinder,
+  useOpenWithApps,
+} from "./openWith";
 import type { FileEntry } from "./protocol";
 import { useStatusIssues } from "./statusNotices";
 
 interface TreeProps {
   hostId: string;
   projectId: string;
+  projectPath?: string;
   reference?: FileEntry;
   sessionId?: string;
   file: string;
@@ -124,9 +135,29 @@ function Entry({ entry, ...props }: TreeProps & { entry: FileEntry }) {
     !!props.directoryPath?.startsWith(`${entry.path}/`);
   const [expanded, setExpanded] = useState(containsFile);
   const [point, setPoint] = useState<{ x: number; y: number } | null>(null);
+  const [menuError, setMenuError] = useState("");
   useEffect(() => {
     if (containsFile) setExpanded(true);
   }, [props.file, props.directoryPath, containsFile]);
+  useStatusIssues([
+    {
+      id: `file-tree-menu:${props.hostId}:${props.projectId}:${entry.path}`,
+      title: `${entry.name} 操作未完成`,
+      error: menuError,
+      action: { label: "知道了", run: () => setMenuError("") },
+    },
+  ]);
+  const localAbsolutePath =
+    props.hostId === "local"
+      ? entry.path.startsWith("/")
+        ? entry.path
+        : props.projectPath
+          ? `${props.projectPath.replace(/\/+$/, "")}/${entry.path.replace(/^\/+/, "")}`
+          : null
+      : null;
+  const openWithApps = useOpenWithApps(
+    Boolean(point) && localAbsolutePath !== null,
+  );
   const isHtml = !entry.directory && isHtmlFile(entry.path);
   const menuItems: InlineRefMenuItem[] = [];
   if (isHtml) {
@@ -160,6 +191,48 @@ function Entry({ entry, ...props }: TreeProps & { entry: FileEntry }) {
         },
       );
     }
+  } else if (!entry.directory && localAbsolutePath !== null) {
+    menuItems.push({
+      key: "open",
+      icon: <FileText size={16} />,
+      label: "打开文件",
+      run: () => props.openFile(entry.path),
+    });
+  }
+  if (localAbsolutePath !== null) {
+    menuItems.push(
+      {
+        key: "open-with",
+        icon: <AppWindow size={16} />,
+        label: "打开方式",
+        children: buildOpenWithSubmenuItems(
+          openWithApps,
+          entry.directory,
+          (appId) => openPathWithApp(localAbsolutePath, appId, setMenuError),
+        ),
+      },
+      { key: "sep-local", separator: true },
+      {
+        key: "copy-path",
+        icon: <Copy size={16} />,
+        label: "复制路径",
+        run: () => {
+          void copyText(entry.path).catch((cause) =>
+            setMenuError(message(cause)),
+          );
+        },
+      },
+      ...(supportsRevealInFinder()
+        ? [
+            {
+              key: "reveal",
+              icon: <Folder size={16} />,
+              label: "在 Finder 中显示",
+              run: () => revealLocalPath(localAbsolutePath, setMenuError),
+            },
+          ]
+        : []),
+    );
   }
   return (
     <li>

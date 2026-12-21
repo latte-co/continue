@@ -15,6 +15,7 @@ import {
   MessageContent,
   UserMessageMarkdown,
 } from "./MessageContent";
+import { resetOpenWithCacheForTest } from "./openWith";
 import type { Event } from "./protocol";
 import {
   buildSessionPathIndex,
@@ -36,6 +37,7 @@ const textData: SourceData = {
   truncated: false,
 };
 beforeEach(() => {
+  resetOpenWithCacheForTest();
   mocks.invoke.mockReset().mockResolvedValue(undefined);
   mocks.load.mockReset().mockResolvedValue(textData);
   mocks.write.mockReset().mockResolvedValue(undefined);
@@ -90,8 +92,8 @@ describe("MessageContent inline references", () => {
       path: "~/Downloads/Continue-0.1.0-arm64.dmg",
     });
     fireEvent.contextMenu(chip);
-    expect(menuLabels()).toContain("在访达中显示");
-    fireEvent.click(screen.getByRole("menuitem", { name: "在访达中显示" }));
+    expect(menuLabels()).toContain("在 Finder 中显示");
+    fireEvent.click(screen.getByRole("menuitem", { name: "在 Finder 中显示" }));
     expect(mocks.invoke).toHaveBeenCalledWith("reveal_path", {
       path: "~/Downloads/Continue-0.1.0-arm64.dmg",
     });
@@ -107,11 +109,11 @@ describe("MessageContent inline references", () => {
     fireEvent.contextMenu(screen.getByRole("button"));
     expect(menuLabels()).toEqual([
       "打开文件",
-      "在 VS Code 中打开",
+      "打开方式",
       "另存为...",
       "复制路径",
       "复制文件内容",
-      "在访达中显示",
+      "在 Finder 中显示",
     ]);
     fireEvent.click(screen.getByRole("menuitem", { name: "另存为..." }));
     await vi.waitFor(() =>
@@ -158,7 +160,18 @@ describe("MessageContent inline references", () => {
     expect(menuLabels()).toEqual(["打开文件", "复制路径"]);
   });
 
-  it("resolves project paths to the project root for the local editor", () => {
+  it("resolves project paths to the project root for Open With and Reveal in Finder", async () => {
+    mocks.invoke.mockImplementation(async (cmd) => {
+      if (cmd === "list_open_with_apps") {
+        return [
+          { id: "default", label: "默认应用", kind: "default" },
+          { id: "vscode", label: "VS Code", kind: "editor" },
+          { id: "cursor", label: "Cursor", kind: "editor" },
+          { id: "terminal", label: "终端", kind: "terminal" },
+        ];
+      }
+      return undefined;
+    });
     render(
       <MessageActionsProvider
         value={{ openFile: vi.fn(), localHost: true, projectRoot: "/repo" }}
@@ -167,12 +180,66 @@ describe("MessageContent inline references", () => {
       </MessageActionsProvider>,
     );
     fireEvent.contextMenu(screen.getByRole("button"));
-    fireEvent.click(
-      screen.getByRole("menuitem", { name: "在 VS Code 中打开" }),
-    );
-    expect(mocks.invoke).toHaveBeenCalledWith("open_in_vscode", {
+    expect(menuLabels()).toEqual([
+      "打开文件",
+      "打开方式",
+      "复制路径",
+      "在 Finder 中显示",
+    ]);
+
+    fireEvent.click(screen.getByRole("menuitem", { name: "打开方式" }));
+    const cursorItem = await screen.findByRole("menuitem", { name: "Cursor" });
+    expect(screen.getByRole("menuitem", { name: "默认应用" })).toBeTruthy();
+    expect(screen.getByRole("menuitem", { name: "VS Code" })).toBeTruthy();
+    expect(
+      screen.getByRole("menuitem", { name: "终端" }).getAttribute("title"),
+    ).toBe("在所在目录中打开");
+    fireEvent.click(cursorItem);
+    expect(mocks.invoke).toHaveBeenCalledWith("open_path_with", {
+      path: "/repo/scripts/package-dmg.sh",
+      appId: "cursor",
+    });
+
+    fireEvent.contextMenu(screen.getByRole("button"));
+    fireEvent.click(screen.getByRole("menuitem", { name: "在 Finder 中显示" }));
+    expect(mocks.invoke).toHaveBeenCalledWith("reveal_path", {
       path: "/repo/scripts/package-dmg.sh",
     });
+  });
+
+  it("hides Reveal in Finder on non-macOS desktop platforms", () => {
+    const origPlatform = Object.getOwnPropertyDescriptor(navigator, "platform");
+    const origUa = Object.getOwnPropertyDescriptor(navigator, "userAgent");
+    Object.defineProperty(navigator, "platform", {
+      value: "Linux x86_64",
+      configurable: true,
+    });
+    Object.defineProperty(navigator, "userAgent", {
+      value: "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/605.1.15",
+      configurable: true,
+    });
+    try {
+      render(
+        <MessageActionsProvider
+          value={{ openFile: vi.fn(), localHost: true, projectRoot: "/repo" }}
+        >
+          <MessageContent text={"入口 `./scripts/package-dmg.sh`。"} />
+        </MessageActionsProvider>,
+      );
+      fireEvent.contextMenu(screen.getByRole("button"));
+      expect(menuLabels()).toEqual(["打开文件", "打开方式", "复制路径"]);
+    } finally {
+      if (origPlatform) {
+        Object.defineProperty(navigator, "platform", origPlatform);
+      } else {
+        delete (navigator as { platform?: string }).platform;
+      }
+      if (origUa) {
+        Object.defineProperty(navigator, "userAgent", origUa);
+      } else {
+        delete (navigator as { userAgent?: string }).userAgent;
+      }
+    }
   });
 
   it("saves remote project files through the bounded read and save dialog", async () => {
@@ -895,10 +962,16 @@ describe("MessageContent session cd relative path resolution", () => {
     expect(openFile).toHaveBeenCalledWith("game-policy-bench/SHARE.md");
 
     fireEvent.contextMenu(chip);
-    fireEvent.click(
-      screen.getByRole("menuitem", { name: "在 VS Code 中打开" }),
-    );
-    expect(mocks.invoke).toHaveBeenCalledWith("open_in_vscode", {
+    fireEvent.click(screen.getByRole("menuitem", { name: "打开方式" }));
+    fireEvent.click(screen.getByRole("menuitem", { name: "默认应用" }));
+    expect(mocks.invoke).toHaveBeenCalledWith("open_path_with", {
+      path: "/data00/projects/evaluation/game-policy-bench/SHARE.md",
+      appId: "default",
+    });
+
+    fireEvent.contextMenu(chip);
+    fireEvent.click(screen.getByRole("menuitem", { name: "在 Finder 中显示" }));
+    expect(mocks.invoke).toHaveBeenCalledWith("reveal_path", {
       path: "/data00/projects/evaluation/game-policy-bench/SHARE.md",
     });
 
@@ -1151,10 +1224,11 @@ describe("MessageContent HTML file open menu and preview dispatch", () => {
       "在内置新标签页中打开",
       "在系统浏览器中打开",
       "查看源码",
-      "在 VS Code 中打开",
+      "打开方式",
       "另存为...",
       "复制路径",
       "复制文件内容",
+      "在 Finder 中显示",
     ]);
 
     fireEvent.click(
@@ -1206,11 +1280,11 @@ describe("MessageContent HTML file open menu and preview dispatch", () => {
     expect(menuLabels()).toEqual([
       "在内置新标签页中打开",
       "在系统浏览器中打开",
-      "在 VS Code 中打开",
+      "打开方式",
       "另存为...",
       "复制路径",
       "复制文件内容",
-      "在访达中显示",
+      "在 Finder 中显示",
     ]);
     fireEvent.click(
       screen.getByRole("menuitem", { name: "在内置新标签页中打开" }),

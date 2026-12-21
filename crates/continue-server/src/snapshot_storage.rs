@@ -8,7 +8,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Mutex, OnceLock, RwLock,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
 };
 #[cfg(test)]
@@ -16,6 +16,7 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncSeek, AsyncSeekExt, AsyncWriteExt}
 
 struct StartupGcGuard {
     active: AtomicBool,
+    active_captures: AtomicUsize,
     lock: RwLock<()>,
     referenced: Mutex<HashSet<String>>,
 }
@@ -24,9 +25,58 @@ fn startup_gc_guard() -> &'static StartupGcGuard {
     static GUARD: OnceLock<StartupGcGuard> = OnceLock::new();
     GUARD.get_or_init(|| StartupGcGuard {
         active: AtomicBool::new(false),
+        active_captures: AtomicUsize::new(0),
         lock: RwLock::new(()),
         referenced: Mutex::new(HashSet::new()),
     })
+}
+
+/// RAII guard held across an entire snapshot capture-and-SQLite-commit lifecycle.
+/// Prevents runtime snapshot GC from opening a collection window while a capture
+/// may already hold in-memory object handles obtained before the window opened.
+pub struct CaptureGuard(());
+
+impl Drop for CaptureGuard {
+    fn drop(&mut self) {
+        startup_gc_guard()
+            .active_captures
+            .fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// Enter an active snapshot capture region. Must be held until the resulting
+/// snapshot/turn record has been committed to SQLite (or abandoned on error).
+pub fn enter_capture() -> CaptureGuard {
+    let guard = startup_gc_guard();
+    let _shared = guard.lock.read().unwrap_or_else(|e| e.into_inner());
+    guard.active_captures.fetch_add(1, Ordering::AcqRel);
+    CaptureGuard(())
+}
+
+/// RAII guard for a runtime snapshot GC window opened only when no captures or
+/// other GC windows are active.
+pub struct RuntimeGcWindow(());
+
+impl Drop for RuntimeGcWindow {
+    fn drop(&mut self) {
+        finish_startup_gc_window();
+    }
+}
+
+/// Attempt to open a tracked GC window during normal server operation.
+/// Returns `None` if any snapshot capture is already in flight (and could hold
+/// untracked object references) or if another GC window is already active.
+pub fn try_begin_runtime_gc_window() -> Option<RuntimeGcWindow> {
+    let guard = startup_gc_guard();
+    let _exclusive = guard.lock.write().unwrap_or_else(|e| e.into_inner());
+    if guard.active.load(Ordering::Acquire) || guard.active_captures.load(Ordering::Acquire) > 0 {
+        return None;
+    }
+    if let Ok(mut set) = guard.referenced.lock() {
+        set.clear();
+    }
+    guard.active.store(true, Ordering::Release);
+    Some(RuntimeGcWindow(()))
 }
 
 /// Begin tracking all snapshot objects created or reused while background startup GC runs.
@@ -50,17 +100,20 @@ pub fn finish_startup_gc_window() {
     }
 }
 
-/// Remove an unreferenced orphan object during deferred background GC only if no
-/// concurrent snapshot capture has created or reused that digest since startup.
+/// Remove an unreferenced orphan object during a tracked GC window only if a
+/// GC window is active and no concurrent snapshot capture has created or reused
+/// that digest since the window began.
 pub fn remove_unreferenced_if_unused(path: &Path, key: &str) -> bool {
     let guard = startup_gc_guard();
     let _exclusive = guard.lock.write().unwrap_or_else(|e| e.into_inner());
-    if guard.active.load(Ordering::Acquire)
-        && guard
-            .referenced
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .contains(key)
+    if !guard.active.load(Ordering::Acquire) {
+        return false;
+    }
+    if guard
+        .referenced
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .contains(key)
     {
         return false;
     }

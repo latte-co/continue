@@ -769,7 +769,7 @@ function extractConnectorsAndLabels(
   const chips: ParsedChip[] = [];
   const labels: ParsedLabel[] = [];
 
-  const isAsciiWire = (r: number, c: number): boolean => {
+  const isDirectNonPlusWire = (r: number, c: number): boolean => {
     if (r < 0 || r >= rows || c < 0 || c >= cols) return false;
     const cell = grid[r][c];
     if (cell.consumed || cell.continuation) return false;
@@ -805,14 +805,6 @@ function extractConnectorsAndLabels(
         isBoxAt(boxes, r + 1, c) !== null
       );
     }
-    if (ch === "+") {
-      return (
-        isAsciiWire(r - 1, c) ||
-        isAsciiWire(r + 1, c) ||
-        isAsciiWire(r, c - 1) ||
-        isAsciiWire(r, c + 1)
-      );
-    }
     if (ch === ">" && c > 0) {
       const left = grid[r][c - 1].ch;
       return left === "-" || left === "=" || left === "─" || left === "═";
@@ -822,6 +814,64 @@ function extractConnectorsAndLabels(
       return right === "-" || right === "=" || right === "─" || right === "═";
     }
     return false;
+  };
+
+  // Memoize connected `+` components against the pre-wire-consumption grid so
+  // large blocks of adjacent `+` characters evaluate in O(rows * cols) time
+  // without quadratic re-traversal or disconnection as cells are consumed.
+  const plusWireCache = new Map<number, boolean>();
+  const resolvePlusComponent = (startR: number, startC: number): boolean => {
+    const startKey = startR * cols + startC;
+    const cached = plusWireCache.get(startKey);
+    if (cached !== undefined) return cached;
+    const component: number[] = [startKey];
+    const visited = new Set<number>([startKey]);
+    const stack: Array<[number, number]> = [[startR, startC]];
+    let connectedToWire = false;
+    while (stack.length > 0) {
+      const [cr, cc] = stack.pop()!;
+      const neighbors: Array<[number, number]> = [
+        [cr - 1, cc],
+        [cr + 1, cc],
+        [cr, cc - 1],
+        [cr, cc + 1],
+      ];
+      for (const [nr, nc] of neighbors) {
+        if (nr < 0 || nr >= rows || nc < 0 || nc >= cols) continue;
+        const neighbor = grid[nr][nc];
+        if (neighbor.consumed || neighbor.continuation) continue;
+        if (neighbor.ch === "+") {
+          const key = nr * cols + nc;
+          if (!visited.has(key)) {
+            visited.add(key);
+            component.push(key);
+            stack.push([nr, nc]);
+          }
+        } else if (isDirectNonPlusWire(nr, nc)) {
+          connectedToWire = true;
+        }
+      }
+    }
+    for (const key of component) {
+      plusWireCache.set(key, connectedToWire);
+    }
+    return connectedToWire;
+  };
+  for (let r = 0; r < rows; r++) {
+    for (let c = 0; c < cols; c++) {
+      const cell = grid[r][c];
+      if (!cell.consumed && !cell.continuation && cell.ch === "+") {
+        resolvePlusComponent(r, c);
+      }
+    }
+  }
+
+  const isAsciiWire = (r: number, c: number): boolean => {
+    if (r < 0 || r >= rows || c < 0 || c >= cols) return false;
+    const cell = grid[r][c];
+    if (cell.consumed || cell.continuation) return false;
+    if (cell.ch !== "+") return isDirectNonPlusWire(r, c);
+    return plusWireCache.get(r * cols + c) ?? false;
   };
 
   const cx = (col: number) => PAD_X + col * CELL_W + CELL_W / 2;

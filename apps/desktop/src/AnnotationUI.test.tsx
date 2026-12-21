@@ -1579,3 +1579,94 @@ it("reserves vertical height on annotated-message when dense single-line markers
   );
   expect(article.style.minHeight).toBe("");
 });
+
+it("does not open the selection toolbar on right-click or Ctrl+click of a file link and dismisses any existing selection menu", () => {
+  const openFile = vi.fn();
+  const quoteInComposer = vi.fn();
+  render(
+    <MessageActionsProvider value={{ openFile }}>
+      <AnnotatedMessage
+        text="查看 `output/cooperation-bench-book/20261219-book/drafts/book-reader.pdf` 和一段正文。"
+        message={2}
+        entries={[]}
+        enabled
+        onSave={() => null}
+        onRemove={vi.fn()}
+        quoteInComposer={quoteInComposer}
+        askInSideChat={vi.fn()}
+      />
+    </MessageActionsProvider>,
+  );
+
+  const chip = screen.getByRole("button", {
+    name: "在工作区中打开，右键查看更多操作",
+  });
+
+  // 1. Secondary mouse button right-click with WebKit-style word auto-selection inside the file chip.
+  fireEvent.pointerDown(chip, { button: 2 });
+  fireEvent.mouseDown(chip, { button: 2, clientX: 140, clientY: 290 });
+  const range = document.createRange();
+  range.selectNodeContents(chip);
+  window.getSelection()!.removeAllRanges();
+  window.getSelection()!.addRange(range);
+  fireEvent.contextMenu(chip, { button: 2, clientX: 140, clientY: 290 });
+  fireEvent.mouseUp(chip, { button: 2, clientX: 140, clientY: 290 });
+
+  expect(
+    screen.getByRole("menu", { name: "文件操作：book-reader.pdf" }),
+  ).toBeTruthy();
+  expect(screen.queryByRole("menu", { name: "所选文本操作" })).toBeNull();
+  expect(window.getSelection()?.isCollapsed ?? true).toBe(true);
+
+  fireEvent.keyDown(window, { key: "Escape" });
+  expect(
+    screen.queryByRole("menu", { name: "文件操作：book-reader.pdf" }),
+  ).toBeNull();
+
+  // 2. macOS Ctrl+Left-click opening the context menu must also suppress the selection toolbar.
+  fireEvent.pointerDown(chip, { button: 0, ctrlKey: true });
+  fireEvent.mouseDown(chip, {
+    button: 0,
+    ctrlKey: true,
+    clientX: 140,
+    clientY: 290,
+  });
+  const ctrlRange = document.createRange();
+  ctrlRange.selectNodeContents(chip);
+  window.getSelection()!.removeAllRanges();
+  window.getSelection()!.addRange(ctrlRange);
+  fireEvent.contextMenu(chip, {
+    button: 0,
+    ctrlKey: true,
+    clientX: 140,
+    clientY: 290,
+  });
+  fireEvent.mouseUp(chip, {
+    button: 0,
+    ctrlKey: true,
+    clientX: 140,
+    clientY: 290,
+  });
+
+  expect(
+    screen.getByRole("menu", { name: "文件操作：book-reader.pdf" }),
+  ).toBeTruthy();
+  expect(screen.queryByRole("menu", { name: "所选文本操作" })).toBeNull();
+
+  fireEvent.keyDown(window, { key: "Escape" });
+
+  // 3. If the selection toolbar is already open on prose, right-clicking the file link dismisses it.
+  const prose = screen.getByText(/和一段正文/);
+  select(prose);
+  expect(screen.getByRole("menu", { name: "所选文本操作" })).toBeTruthy();
+
+  fireEvent.pointerDown(chip, { button: 2 });
+  fireEvent.mouseDown(chip, { button: 2, clientX: 140, clientY: 290 });
+  fireEvent.contextMenu(chip, { button: 2, clientX: 140, clientY: 290 });
+  fireEvent.mouseUp(chip, { button: 2, clientX: 140, clientY: 290 });
+
+  expect(
+    screen.getByRole("menu", { name: "文件操作：book-reader.pdf" }),
+  ).toBeTruthy();
+  expect(screen.queryByRole("menu", { name: "所选文本操作" })).toBeNull();
+});

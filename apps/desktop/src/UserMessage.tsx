@@ -6,10 +6,11 @@ import {
   hasUserMessageMarkdown,
 } from "./MessageContent";
 import { MessageTimestamp } from "./MessageTimestamp";
-import { memo, useMemo } from "react";
+import { memo, useCallback, useMemo } from "react";
 import { Clock, FileText, Folder } from "lucide-react";
 import type { ScheduledTriggerMeta } from "./transcript";
 import { AttachmentImage } from "./AttachmentImage";
+import type { ComposerReference } from "./pasteAttachments";
 import { referenceKind } from "./referenceMessage";
 import {
   extractForwardedQuotes,
@@ -78,6 +79,33 @@ export const UserMessage = memo(function UserMessage({
   const renderRich = useMemo(
     () => inlineReferences.length > 0 || hasUserMessageMarkdown(content.text),
     [content.text, inlineReferences.length],
+  );
+  const renderInlineReference = useCallback(
+    (reference: ComposerReference) =>
+      reference.quoteRef || reference.sessionRef ? (
+        <UserInlineReferenceChip reference={reference} currentHostId={hostId} />
+      ) : !reference.directory && referenceKind(reference) === "image" ? (
+        <span
+          className="composer-inline-reference user-inline-reference"
+          title={reference.path}
+        >
+          <span className="composer-inline-image">
+            <AttachmentImage
+              reference={reference}
+              variant="chip"
+              hostId={hostId}
+              projectId={projectId}
+              projectPath={projectPath}
+              sessionId={sessionId}
+              connected={connected}
+              active={active}
+            />
+          </span>
+        </span>
+      ) : (
+        <UserInlineReferenceChip reference={reference} currentHostId={hostId} />
+      ),
+    [hostId, projectId, projectPath, sessionId, connected, active],
   );
   return (
     <ImageGalleryBoundary>
@@ -165,38 +193,7 @@ export const UserMessage = memo(function UserMessage({
               <UserMessageMarkdown
                 text={content.text}
                 inlineReferences={inlineReferences}
-                renderInlineReference={(reference) =>
-                  reference.quoteRef || reference.sessionRef ? (
-                    <UserInlineReferenceChip
-                      reference={reference}
-                      currentHostId={hostId}
-                    />
-                  ) : !reference.directory &&
-                    referenceKind(reference) === "image" ? (
-                    <span
-                      className="composer-inline-reference user-inline-reference"
-                      title={reference.path}
-                    >
-                      <span className="composer-inline-image">
-                        <AttachmentImage
-                          reference={reference}
-                          variant="chip"
-                          hostId={hostId}
-                          projectId={projectId}
-                          projectPath={projectPath}
-                          sessionId={sessionId}
-                          connected={connected}
-                          active={active}
-                        />
-                      </span>
-                    </span>
-                  ) : (
-                    <UserInlineReferenceChip
-                      reference={reference}
-                      currentHostId={hostId}
-                    />
-                  )
-                }
+                renderInlineReference={renderInlineReference}
               />
             </div>
           ) : (

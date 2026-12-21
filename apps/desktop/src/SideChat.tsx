@@ -1030,12 +1030,21 @@ function SideChatPane({
         return false;
       } finally {
         if (pending.get(key) === operation) pending.delete(key);
+        if (submittedDraftRef.current?.key === key) {
+          submittedDraftRef.current = null;
+        }
         setBusy(false);
       }
     });
     pending.set(key, operation);
     return operation;
   }
+  const submittedDraftRef = useRef<{ key: string; draft: Draft } | null>(null);
+  const concealSubmitted =
+    busy &&
+    connected &&
+    submittedDraftRef.current?.key === key &&
+    drafts.isCurrent(key, submittedDraftRef.current.draft);
   const running =
     effectiveSession?.status === "running" ||
     effectiveSession?.status === "waiting";
@@ -1116,6 +1125,7 @@ function SideChatPane({
       return Promise.resolve(false);
     }
     requests.set(key, { draft, request: send });
+    submittedDraftRef.current = { key, draft };
     follow.current = true;
     setAway(false);
     setSidePosition(drafts, key, {
@@ -1436,6 +1446,7 @@ function SideChatPane({
           hidden={!active || (!isDraft && !effectiveSession)}
           disabled={parent.archived}
           sending={busy}
+          concealSubmitted={concealSubmitted}
           value={draft.text}
           onChange={(text) => drafts.update(key, { text })}
           onSubmit={submit}

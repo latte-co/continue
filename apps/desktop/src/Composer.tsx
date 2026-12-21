@@ -266,8 +266,10 @@ function ComposerInner(props: Props, handle: ForwardedRef<ComposerHandle>) {
       else input.current?.focus({ preventScroll: true });
     }
   }, [props.focusRequest, props.hidden]);
-  // The conceal remount drops focus; restore it when the submission resolves
-  // unless the user has already moved focus elsewhere.
+  // The conceal remount drops focus; restore it on the next animation frame
+  // when the submission resolves unless focus has already moved elsewhere.
+  // Deferring avoids catching a trailing macOS WKWebView IME flush in the
+  // same turn as a fast local send confirmation.
   const concealedBefore = useRef(concealSubmitted);
   useEffect(() => {
     const wasConcealed = concealedBefore.current;
@@ -278,8 +280,12 @@ function ComposerInner(props: Props, handle: ForwardedRef<ComposerHandle>) {
       !hidden &&
       document.activeElement === document.body
     ) {
-      if (inlineInput.current) inlineInput.current.focus();
-      else input.current?.focus({ preventScroll: true });
+      const frame = requestAnimationFrame(() => {
+        if (document.activeElement !== document.body) return;
+        if (inlineInput.current) inlineInput.current.focus();
+        else input.current?.focus({ preventScroll: true });
+      });
+      return () => cancelAnimationFrame(frame);
     }
   }, [concealSubmitted, hidden]);
   const composing = useRef(false);

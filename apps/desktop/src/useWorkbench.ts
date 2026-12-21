@@ -148,9 +148,15 @@ type HostInitialization = {
   reused: boolean;
 };
 
+export type CreatedSessionMeta = {
+  projectId?: string;
+  projectPath?: string;
+  agent?: string;
+};
+
 export type SendCallbacks = {
   beforeSend?: (sessionId: string) => Promise<void>;
-  onSessionCreated?: (sessionId: string) => void;
+  onSessionCreated?: (sessionId: string, created?: CreatedSessionMeta) => void;
   onLateAdmission?: (sessionId: string) => void;
   readSubmittedDraft?: () => Draft | undefined;
   isDraftCurrent?: (candidate: Draft) => boolean;
@@ -178,6 +184,7 @@ type SessionSyncWatermark = {
   stateSeq: number;
   runtimeSeq: number;
   order?: number;
+  deleted?: boolean;
   archived?: boolean;
   projectId?: string;
   lastEventSeq?: number;
@@ -185,6 +192,13 @@ type SessionSyncWatermark = {
   backgroundUnreadSeq?: number;
   session?: Session;
   patch?: Extract<Response, { kind: "session_states" }>["patches"][number];
+};
+
+type DeletedSessionTombstone = {
+  serverId: string | undefined;
+  localGen: number;
+  stateSeq: number;
+  runtimeSeq: number;
 };
 
 type SessionReadSnapshot = {
@@ -532,6 +546,9 @@ export function useWorkbench(options?: WorkbenchOptions) {
       MAX_SESSION_META_ENTRIES,
     ),
   );
+  const deletedSessionTombstones = useRef(
+    new BoundedMap<string, DeletedSessionTombstone>(MAX_SESSION_META_ENTRIES),
+  );
   const sessionsFetchGen = useRef(new Map<string, number>());
   const knownSessionMeta = useRef(
     new BoundedMap<string, KnownSessionMeta>(MAX_SESSION_META_ENTRIES),
@@ -612,6 +629,7 @@ export function useWorkbench(options?: WorkbenchOptions) {
   function clearHostSessionMeta(
     targetHostId: string,
     clearSyncedVersions = true,
+    clearTombstones = true,
   ) {
     const prefix = `[${JSON.stringify(targetHostId)},`;
     for (const key of Array.from(knownSessionMeta.current.keys())) {
@@ -622,6 +640,12 @@ export function useWorkbench(options?: WorkbenchOptions) {
     }
     for (const key of Array.from(localSessionMutations.current.keys())) {
       if (key.startsWith(prefix)) localSessionMutations.current.delete(key);
+    }
+    if (clearTombstones) {
+      for (const key of Array.from(deletedSessionTombstones.current.keys())) {
+        if (key.startsWith(prefix))
+          deletedSessionTombstones.current.delete(key);
+      }
     }
     for (const key of Array.from(deferredUnreadReasons.current.keys())) {
       if (key.startsWith(prefix)) deferredUnreadReasons.current.delete(key);
@@ -748,6 +772,22 @@ export function useWorkbench(options?: WorkbenchOptions) {
       const key = JSON.stringify([targetHostId, freshSession.id]);
       const existing = oldById.get(freshSession.id);
       const sWm = sessionSyncWatermarks.current.get(key);
+      const tombstone = deletedSessionTombstones.current.get(key);
+      const deletedSameServer =
+        tombstone !== undefined &&
+        (!snap.serverId ||
+          !tombstone.serverId ||
+          tombstone.serverId === snap.serverId);
+      const deletedAfterStart =
+        (sWm?.deleted === true &&
+          (sWm.stateSeq > snap.stateSeq || sWm.runtimeSeq > snap.runtimeSeq)) ||
+        (deletedSameServer &&
+          (tombstone.localGen > snap.localMutationSeq ||
+            tombstone.stateSeq > snap.stateSeq ||
+            tombstone.runtimeSeq > snap.runtimeSeq));
+      if (deletedAfterStart || deletedSameServer) {
+        continue;
+      }
       const syncedAfterStart =
         sWm !== undefined &&
         (sWm.stateSeq > snap.stateSeq || sWm.runtimeSeq > snap.runtimeSeq);
@@ -795,6 +835,7 @@ export function useWorkbench(options?: WorkbenchOptions) {
       if (mergedIds.has(existing.id)) continue;
       const key = JSON.stringify([targetHostId, existing.id]);
       const sWm = sessionSyncWatermarks.current.get(key);
+      if (sWm?.deleted || deletedSessionTombstones.current.has(key)) continue;
       const syncedAfterStart =
         sWm !== undefined &&
         (sWm.stateSeq > snap.stateSeq || sWm.runtimeSeq > snap.runtimeSeq);
@@ -811,6 +852,103 @@ export function useWorkbench(options?: WorkbenchOptions) {
       }
     }
     return sameSessionList(old, merged) ? (old as Session[]) : merged;
+  }
+  function purgeDeletedSessionState(
+    targetHostId: string,
+    deletedSessionId: string,
+    syncWatermark?: {
+      serverId?: string;
+      stateSeq: number;
+      runtimeSeq: number;
+    },
+  ) {
+    const key = JSON.stringify([targetHostId, deletedSessionId]);
+    clearSubagentSessionCache(targetHostId, deletedSessionId);
+    historyCache.delete(key);
+    foregroundCursors.current.delete(key);
+    openSessionChecks.current.delete(key);
+    inFlightAgentOpens.current.delete(key);
+    openedEvidence.current.delete(key);
+    preparedEvidence.current.delete(key);
+    knownSessionMeta.current.delete(key);
+    const prevWm = sessionSyncWatermarks.current.get(key);
+    const prevTombstone = deletedSessionTombstones.current.get(key);
+    const hostWm = hostSyncWatermarks.current.get(targetHostId);
+    const nextStateSeq = Math.max(
+      prevWm?.stateSeq ?? 0,
+      prevTombstone?.stateSeq ?? 0,
+      syncWatermark?.stateSeq ?? hostWm?.stateSeq ?? 0,
+    );
+    const nextRuntimeSeq = Math.max(
+      prevWm?.runtimeSeq ?? 0,
+      prevTombstone?.runtimeSeq ?? 0,
+      syncWatermark?.runtimeSeq ?? hostWm?.runtimeSeq ?? 0,
+    );
+    appliedSessionOrder.current += 1;
+    localMutationSeq.current += 1;
+    sessionSyncWatermarks.current.set(key, {
+      stateSeq: nextStateSeq,
+      runtimeSeq: nextRuntimeSeq,
+      order: appliedSessionOrder.current,
+      deleted: true,
+    });
+    deletedSessionTombstones.current.set(key, {
+      serverId:
+        syncWatermark?.serverId ??
+        hostWm?.serverId ??
+        hostHellos.current.get(targetHostId)?.server_id,
+      localGen: localMutationSeq.current,
+      stateSeq: nextStateSeq,
+      runtimeSeq: nextRuntimeSeq,
+    });
+    localSessionMutations.current.delete(key);
+    deferredUnreadReasons.current.delete(key);
+    completedReadEpochs.current.delete(key);
+    closedVersions.current.delete(key);
+    setAgentSessionTransitions((old) => {
+      if (!(key in old)) return old;
+      const next = { ...old };
+      delete next[key];
+      return next;
+    });
+    setSessions((old) =>
+      selection.current.hostId === targetHostId &&
+      old.some((s) => s.id === deletedSessionId)
+        ? old.filter((s) => s.id !== deletedSessionId)
+        : old,
+    );
+    setPinCache((old) => {
+      const list = old[targetHostId];
+      if (!list || !list.some((s) => s.id === deletedSessionId)) return old;
+      return {
+        ...old,
+        [targetHostId]: list.filter((s) => s.id !== deletedSessionId),
+      };
+    });
+    if (
+      !isSecondaryWindow &&
+      selection.current.hostId === targetHostId &&
+      selectedSessionId.current === deletedSessionId
+    ) {
+      const wasManagedWorkspace = isManagedWorkspaceProjectId(
+        selection.current.projectId,
+      );
+      pendingSession.current = null;
+      selectedSessionId.current = "";
+      draft.current = true;
+      if (wasManagedWorkspace) {
+        projectlessDraft.current = true;
+        selection.current = { hostId: targetHostId, projectId: "" };
+        setProjectId("");
+        setSessions([]);
+      }
+      setDraftWorkspaceId(crypto.randomUUID());
+      resetConversationView();
+      activeEventsRef.current = { scope: "", events: [] };
+      activeEarlierRef.current = null;
+      setSessionId("");
+      setEvents([]);
+    }
   }
   function applyHostStateFrame(
     targetHostId: string,
@@ -941,7 +1079,7 @@ export function useWorkbench(options?: WorkbenchOptions) {
       if (prev && prev.serverId !== frame.server_id) {
         clearHostHistory(targetHostId);
       }
-      clearHostSessionMeta(targetHostId, prev !== undefined);
+      clearHostSessionMeta(targetHostId, prev !== undefined, !sameServer);
       hostCrossedWatermarks.current.delete(targetHostId);
       hostSyncWatermarks.current.set(targetHostId, {
         serverId: frame.server_id,
@@ -1028,7 +1166,9 @@ export function useWorkbench(options?: WorkbenchOptions) {
         return "apply";
       };
       let sawCrossed = false;
+      const deletedInFrame = new Set(frame.deleted_ids ?? []);
       const keptUpserts = frame.upserts.filter((upsert) => {
+        if (deletedInFrame.has(upsert.session.id)) return false;
         const verdict = classifySession(
           upsert.session.id,
           upsert.last_event_seq,
@@ -1037,6 +1177,7 @@ export function useWorkbench(options?: WorkbenchOptions) {
         return verdict === "apply";
       });
       const keptPatches = frame.patches.filter((patch) => {
+        if (deletedInFrame.has(patch.id)) return false;
         const verdict = classifySession(patch.id, patch.last_event_seq);
         if (verdict === "crossed") sawCrossed = true;
         return verdict === "apply";
@@ -1100,7 +1241,12 @@ export function useWorkbench(options?: WorkbenchOptions) {
           runtimeSeq: frame.runtime_seq,
         });
       }
-      if (keptUpserts.length === 0 && keptPatches.length === 0) {
+      const hasDeletedIds = Boolean(frame.deleted_ids?.length);
+      if (
+        keptUpserts.length === 0 &&
+        keptPatches.length === 0 &&
+        !hasDeletedIds
+      ) {
         reconcileProjectAfterReset();
         if (shouldReconcileProjects) {
           window.dispatchEvent(
@@ -1126,6 +1272,15 @@ export function useWorkbench(options?: WorkbenchOptions) {
         upserts: keptUpserts,
         patches: keptPatches,
       };
+    }
+    if (effectiveFrame.deleted_ids?.length) {
+      for (const deletedId of effectiveFrame.deleted_ids) {
+        purgeDeletedSessionState(targetHostId, deletedId, {
+          serverId: effectiveFrame.server_id,
+          stateSeq: effectiveFrame.state_seq,
+          runtimeSeq: effectiveFrame.runtime_seq,
+        });
+      }
     }
     reconcileProjectAfterReset();
     const resetParentMeta = new Map<
@@ -1536,6 +1691,7 @@ export function useWorkbench(options?: WorkbenchOptions) {
           reset: event.reset,
           patches: event.patches,
           upserts: event.upserts,
+          deleted_ids: event.deleted_ids,
         });
         return;
       }
@@ -4690,6 +4846,31 @@ export function useWorkbench(options?: WorkbenchOptions) {
       result = await request(targetHostId, action);
     }
     let response = result;
+    if (action.method === "delete_session" && result.kind === "ok") {
+      purgeDeletedSessionState(targetHostId, action.session_id);
+      const wm = hostSyncWatermarks.current.get(targetHostId);
+      window.dispatchEvent(
+        new CustomEvent(HOST_SESSION_STATES_EVENT, {
+          detail: {
+            hostId: targetHostId,
+            frame: {
+              kind: "session_states",
+              server_id:
+                wm?.serverId ??
+                hostHellos.current.get(targetHostId)?.server_id ??
+                "",
+              state_seq: wm?.stateSeq ?? 0,
+              runtime_seq: wm?.runtimeSeq ?? 0,
+              reset: false,
+              patches: [],
+              upserts: [],
+              deleted_ids: [action.session_id],
+            },
+          },
+        }),
+      );
+      return response;
+    }
     if (
       (action.method === "close_agent_session" &&
         (result.kind === "ok" || result.kind === "side_chat_closed")) ||
@@ -5479,7 +5660,10 @@ export function useWorkbench(options?: WorkbenchOptions) {
     revision: number,
     providerSelection?: ProviderSelection | null,
     providerName?: string | null,
-    onSessionCreated?: (sessionId: string) => void,
+    onSessionCreated?: (
+      sessionId: string,
+      created?: CreatedSessionMeta,
+    ) => void,
   ): Promise<Session | undefined> {
     const originHostId = hostId;
     const originHost = host;
@@ -5497,7 +5681,12 @@ export function useWorkbench(options?: WorkbenchOptions) {
       ...(providerName ? { provider_name: providerName } : {}),
     });
     if (r.kind === "session") {
-      onSessionCreated?.(r.session.id);
+      onSessionCreated?.(r.session.id, {
+        projectId: r.session.project_id,
+        projectPath:
+          originProject?.path ?? r.session.workspace_path ?? undefined,
+        agent: r.session.agent,
+      });
       const nextWorkspaceId = workspaceKey(r.session.id);
       // Resource and detached-window ownership must always migrate from the originating
       // `draft:*` workspace to the created session, even if the user switched tasks while
@@ -5543,6 +5732,7 @@ export function useWorkbench(options?: WorkbenchOptions) {
           r.session.project_id &&
           navigationRevision.current === revision
         ) {
+          projectlessDraft.current = false;
           selection.current = {
             hostId: originHostId,
             projectId: r.session.project_id,
@@ -5686,7 +5876,7 @@ export function useWorkbench(options?: WorkbenchOptions) {
           : crypto.randomUUID();
       const sendScope = JSON.stringify([
         hostId,
-        projectId,
+        target.project_id || projectId,
         target.id,
         hostHellos.current.get(hostId)?.server_id,
       ]);
@@ -6300,6 +6490,42 @@ export function useWorkbench(options?: WorkbenchOptions) {
         target.hostId === hostId && target.id === sessionId,
       ),
     retryAgentSession: () => setRetry((v) => v + 1),
+    reopenAgentSession: (target?: HostedSession) => {
+      const targetHost = target?.hostId ?? hostId;
+      const targetId = target?.id ?? sessionId;
+      const targetSession =
+        target ??
+        (targetHost === hostId && targetId === sessionId ? session : undefined);
+      const targetHostConnected =
+        (targetHost === hostId
+          ? connected
+          : liveHosts.current.has(targetHost)) && !hostErrors[targetHost];
+      const hostInfo = hosts.find((item) => item.id === targetHost);
+      const targetAgents =
+        targetHost === hostId
+          ? agents
+          : ((hostInfo ? cachedHello(hostInfo)?.agents : undefined) ?? []);
+      const targetAgent = targetSession
+        ? targetAgents.find((item) => item.id === targetSession.agent)
+        : agent;
+      if (target && (target.hostId !== hostId || target.id !== sessionId)) {
+        openSession(target);
+      }
+      if (!targetHostConnected || targetAgent?.available === false) {
+        setRetry((v) => v + 1);
+        return;
+      }
+      if (!targetId) {
+        setRetry((v) => v + 1);
+        return;
+      }
+      const key = agentSessionKey(targetHost, targetId);
+      openedEvidence.current.delete(key);
+      preparedEvidence.current.delete(key);
+      inFlightAgentOpens.current.delete(key);
+      clearAgentSessionTransition(key);
+      setOpenCheckTick((v) => v + 1);
+    },
     isHostConnected: (id: string) =>
       (id === hostId ? connected : liveHosts.current.has(id)) &&
       !hostErrors[id],

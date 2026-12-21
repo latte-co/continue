@@ -204,4 +204,37 @@ describe("sessionStateSync incremental reducers", () => {
       "s-archived-a",
     ]);
   });
+
+  it("removes deleted_ids from project, pinned, and recent lists on incremental deltas", () => {
+    const s1 = makeSession({ id: "s1", project_id: "p1", pinned_at: 100 });
+    const s2 = makeSession({ id: "s2", project_id: "p1", pinned_at: 50 });
+    const deleteFrame: Extract<Response, { kind: "session_states" }> = {
+      kind: "session_states",
+      server_id: "srv-1",
+      state_seq: 30,
+      runtime_seq: 4,
+      reset: false,
+      patches: [],
+      upserts: [],
+      deleted_ids: ["s1"],
+    };
+
+    expect(
+      applyStatesToProjectSessions([s1, s2], "p1", deleteFrame).map(
+        (s) => s.id,
+      ),
+    ).toEqual(["s2"]);
+    expect(
+      applyStatesToPinnedSessions([s1, s2], deleteFrame).map((s) => s.id),
+    ).toEqual(["s2"]);
+    expect(
+      applyStatesToRecentSessions(
+        [
+          { session: s1, updated_at: 200 },
+          { session: s2, updated_at: 100 },
+        ],
+        deleteFrame,
+      ).map((r) => r.session.id),
+    ).toEqual(["s2"]);
+  });
 });

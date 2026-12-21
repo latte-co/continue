@@ -1768,6 +1768,11 @@ export default function App() {
                 connectionError={error}
                 connectionLost={workbench.connectionLost}
                 reconnect={() => setRetry((v) => v + 1)}
+                reopenAgentSession={() => workbench.reopenAgentSession()}
+                openEnvironmentSettings={() => {
+                  workbench.setSettingsTab("environments");
+                  workbench.setModal("settings");
+                }}
                 available={agent?.available ?? false}
                 projectName={project?.name}
                 projectId={

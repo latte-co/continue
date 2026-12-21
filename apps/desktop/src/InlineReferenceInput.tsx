@@ -10,7 +10,6 @@ import {
 } from "react";
 import { createPortal } from "react-dom";
 import { dragHasFiles } from "./fileDrag";
-import { createQuoteMarkSvg } from "./QuoteChipTooltip";
 import { referenceKind } from "./referenceMessage";
 import type { ComposerReference } from "./pasteAttachments";
 
@@ -326,7 +325,6 @@ function render(
       chip.append(name);
     } else if (entry.quoteRef) {
       chip.dataset.quoteReferencePath = entry.path;
-      chip.append(createQuoteMarkSvg());
       const name = document.createElement("span");
       name.className = "composer-inline-reference-name";
       name.textContent = entry.name;

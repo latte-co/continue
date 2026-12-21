@@ -145,6 +145,11 @@ pub struct TitleRefreshCache {
 impl TitleRefreshCache {
     const INTERVAL: Duration = Duration::from_secs(2);
     const LIMIT: usize = 2048;
+    pub fn forget_sessions(&mut self, session_ids: &[String]) {
+        for sid in session_ids {
+            self.reads.remove(sid);
+        }
+    }
     fn select(&mut self, mut sessions: Vec<Session>, now: Instant) -> Vec<Session> {
         // Refresh the least recently read identities first so a slow-polling list
         // with more than one batch cannot starve the rows after the first 16.
@@ -1115,6 +1120,65 @@ pub async fn archive(
         })?;
     }
     db(database, |s| s.archive_session(id, archived))
+}
+
+/// The caller holds exclusive admission until close and physical deletion both complete.
+/// Never delete a session whose turn, side chat, native close, background/side write,
+/// nested project, or active terminal is still occupying it.
+pub async fn delete(
+    database: &Database,
+    runs: &Runs,
+    terminals: &crate::terminal::SharedTerminals,
+    state_dir: &std::path::Path,
+    id: &str,
+) -> Result<(Vec<String>, Vec<String>)> {
+    let children = db(database, |s| s.check_session_deletable(state_dir, id))?;
+    let managed_workspace = db(database, |s| {
+        s.managed_general_workspace_target(state_dir, id)
+    })?;
+    if let Some((ref project_id, ref root)) = managed_workspace {
+        let guard = terminals
+            .lock()
+            .map_err(|_| anyhow::anyhow!("终端锁异常"))?;
+        if guard.has_open_for_project_or_path(project_id, Some(root.as_path())) {
+            bail!("该通用工作区仍有运行中的终端，请关闭终端后再删除");
+        }
+    }
+    for child in children {
+        close(database, runs, &child, true).await?;
+        db(database, |s| {
+            if let Some(reason) = s.unconfirmed_background_write(&child)? {
+                bail!(
+                    "任务分支（{child}）存在未确认的关闭或后台写入，请先核对并确认结束后再删除：{reason}"
+                );
+            }
+            if s.pending_side_write(&child)?.is_some() {
+                bail!(
+                    "具备写权限的侧边聊天（{child}）的写入结束时间待确认，请先核对并确认写入已结束后再删除"
+                );
+            }
+            Ok(())
+        })?;
+    }
+    close(database, runs, id, false).await?;
+    if let Some((ref project_id, ref root)) = managed_workspace {
+        let guard = terminals
+            .lock()
+            .map_err(|_| anyhow::anyhow!("终端锁异常"))?;
+        if guard.has_open_for_project_or_path(project_id, Some(root.as_path())) {
+            bail!("该通用工作区仍有运行中的终端，请关闭终端后再删除");
+        }
+    }
+    let deleted_ids = db(database, |s| s.delete_session(state_dir, id))?;
+    let purged_terminals = if let Some((ref project_id, _)) = managed_workspace {
+        let mut guard = terminals
+            .lock()
+            .map_err(|_| anyhow::anyhow!("终端锁异常"))?;
+        guard.purge_exited_for_project(project_id)
+    } else {
+        Vec::new()
+    };
+    Ok((deleted_ids, purged_terminals))
 }
 
 /// The durable cancellation already won. Drop any cached launch config and
@@ -2974,6 +3038,7 @@ async fn finish_turn(
     background_pending: bool,
 ) -> Result<()> {
     if let Some((request_id, before)) = db(database, |s| s.pending_turn(id))? {
+        let _capture_guard = crate::snapshot_storage::enter_capture();
         let background_pending = background_pending
             || db(database, |s| {
                 s.turn_overlaps_unconfirmed_writes(id, &request_id)
@@ -3339,6 +3404,7 @@ async fn accept_turn_with_peer_guard(
         // Side chats share the main working directory. An independent snapshot
         // could attribute concurrent main writes to the child and undo them.
         if db(database, |s| Ok(s.side_parent(&session.id)?.is_none()))? {
+            let _capture_guard = crate::snapshot_storage::enter_capture();
             let (snapshot_dir, existing_baseline) = db(database, |s| {
                 Ok((s.snapshot_dir.clone(), s.baseline(&session.id)?))
             })?;
@@ -4648,6 +4714,7 @@ async fn actor(
         {
             continue;
         }
+        let mut open_failure: Option<String> = None;
         if let Err(error) = result {
             let redacted_chain = process
                 .as_ref()
@@ -4713,6 +4780,7 @@ async fn actor(
             } else {
                 error.to_string()
             };
+            open_failure = Some(message.clone());
             process = None;
             if let Err(error) =
                 finish_turn(&database, &session.id, &path, true, background_pending).await
@@ -4873,8 +4941,9 @@ async fn actor(
                 let _ = reply.send(Ok(()));
             }
         } else if process.is_none() {
+            let reason = open_failure.unwrap_or_else(|| "Agent 会话未能打开，请重试".into());
             for reply in opening.drain(..) {
-                let _ = reply.send(Err("Agent 会话未能打开，请重试".into()));
+                let _ = reply.send(Err(reason.clone()));
             }
         }
         let mut queue_mutated = false;
@@ -6547,6 +6616,57 @@ mod tests {
             .is_err()
         );
         assert!(runs.lock().unwrap().is_empty());
+    }
+    #[tokio::test]
+    async fn delete_rejects_general_workspace_with_running_terminal() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("state.sqlite")).unwrap();
+        let general = store
+            .create_general_session(dir.path(), "claude".into(), None, None)
+            .unwrap();
+        let ws_dir = crate::workspaces::session_dir(dir.path(), &general.id).unwrap();
+        std::fs::write(ws_dir.join("work.txt"), "keep").unwrap();
+
+        let database = Arc::new(Mutex::new(store));
+        let runs = Arc::new(Mutex::new(HashMap::new()));
+        let terminals: crate::terminal::SharedTerminals =
+            Arc::new(Mutex::new(crate::terminal::Terminals::default()));
+        let term_id = uuid::Uuid::new_v4().to_string();
+        terminals
+            .lock()
+            .unwrap()
+            .create(
+                general.project_id.clone(),
+                &ws_dir,
+                None,
+                term_id.clone(),
+                80,
+                24,
+            )
+            .unwrap();
+
+        let err = delete(&database, &runs, &terminals, dir.path(), &general.id)
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("运行中的终端"),
+            "unexpected error: {err}"
+        );
+        assert!(ws_dir.join("work.txt").is_file());
+
+        // Closing the terminal unblocks physical deletion.
+        assert!(matches!(
+            terminals.lock().unwrap().close(&term_id),
+            continue_protocol::Response::Ok
+        ));
+        crate::terminal::drain_closing(&terminals, Duration::from_secs(2))
+            .await
+            .unwrap();
+        let (deleted_ids, _) = delete(&database, &runs, &terminals, dir.path(), &general.id)
+            .await
+            .unwrap();
+        assert_eq!(deleted_ids, vec![general.id]);
+        assert!(!ws_dir.exists());
     }
     #[test]
     fn concurrent_title_refresh_defers_while_another_connection_writes() {

@@ -2,6 +2,7 @@ mod browser;
 mod browser_downloads;
 mod browser_native;
 pub mod lifecycle;
+mod open_with;
 mod paste;
 mod pending_close;
 pub mod prototype_sandbox;
@@ -1163,6 +1164,7 @@ fn request_method_name(request: &Request) -> &'static str {
         Request::PinSession { .. } => "pin_session",
         Request::MarkSessionUnread { .. } => "mark_session_unread",
         Request::ArchiveSession { .. } => "archive_session",
+        Request::DeleteSession { .. } => "delete_session",
         Request::OpenSideChat { .. } => "open_side_chat",
         Request::SideChats { .. } => "side_chats",
         Request::SideChatHistory { .. } => "side_chat_history",
@@ -1441,6 +1443,7 @@ async fn host_request(
             | Request::ConfirmSideWritesEnded { .. }
             | Request::ConfirmAgentClosed { .. }
             | Request::ArchiveSession { archived: true, .. }
+            | Request::DeleteSession { .. }
             | Request::UpdateProject { .. }
     ) {
         Some(state.host_agent_admission(&host_id).await)
@@ -1485,14 +1488,15 @@ async fn host_request(
             .or_insert_with(|| "open".into());
     }
     let confirms_side_writes = matches!(request, Request::ConfirmSideWritesEnded { .. });
-    let archive_targets = if let Request::ArchiveSession {
-        session_id,
-        archived: true,
-    } = &request
-    {
-        Some(archive_targets(&client, session_id).await?)
-    } else {
-        None
+    let archive_targets = match &request {
+        Request::ArchiveSession {
+            session_id,
+            archived: true,
+        }
+        | Request::DeleteSession { session_id } => {
+            Some(archive_targets(&client, session_id).await?)
+        }
+        _ => None,
     };
     let closed_agent = match &request {
         Request::CloseAgentSession { session_id, .. }
@@ -1817,9 +1821,16 @@ async fn host_request(
         ));
     }
     if let Some(ids) = archive_targets
-        && matches!(&response, Response::Session { session } if session.archived && session.agent_session_open == Some(false))
+        && (matches!(&response, Response::Session { session } if session.archived && session.agent_session_open == Some(false))
+            || matches!(&response, Response::Ok))
     {
         forget_archived_sessions(&state, &host_id, &ids).await;
+        if matches!(&response, Response::Ok) {
+            let mut session_agents = state.session_agents.lock().await;
+            for id in &ids {
+                session_agents.remove(&(host_id.clone(), id.clone()));
+            }
+        }
     }
     if let Response::ProjectUpdated {
         closed_session_ids,
@@ -2287,7 +2298,7 @@ async fn reveal_path(path: String) -> Result<(), String> {
     {
         let mut command = tokio::process::Command::new("/usr/bin/open");
         command.arg("-R").arg(&path);
-        run_bounded(command, "无法在访达中显示该路径").await
+        run_bounded(command, "无法在 Finder 中显示该路径").await
     }
 }
 fn reveal_home() -> Result<PathBuf, String> {
@@ -2955,6 +2966,8 @@ pub fn run() {
             reveal_path,
             open_path,
             open_in_vscode,
+            open_with::list_open_with_apps,
+            open_with::open_path_with,
             save_local_file_as,
             save_file_as,
             read_local_text,

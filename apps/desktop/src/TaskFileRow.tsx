@@ -1,9 +1,25 @@
 import { useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
-import { ExternalLink, FileText, Folder, Globe2 } from "lucide-react";
+import {
+  AppWindow,
+  Copy,
+  ExternalLink,
+  FileText,
+  Folder,
+  FolderOpen,
+  Globe2,
+} from "lucide-react";
 import { request, message } from "./api";
+import { copyText } from "./clipboard";
 import { isHtmlFile } from "./fileTypes";
 import { InlineRefMenu, type InlineRefMenuItem } from "./InlineRefMenu";
+import {
+  buildOpenWithSubmenuItems,
+  openPathWithApp,
+  revealLocalPath,
+  supportsRevealInFinder,
+  useOpenWithApps,
+} from "./openWith";
 import type { Project } from "./protocol";
 import type { InfoFile } from "./taskInfoModel";
 import { openArtifact, openHtmlPreview } from "./workspaceState";
@@ -93,9 +109,20 @@ export function TaskFileRow({
   ]);
   const Icon = file.directory ? Folder : FileText;
   const isHtml = !file.directory && isHtmlFile(file.path);
-  const htmlMenuItems: InlineRefMenuItem[] = [];
+  const projectRoot = project?.path.replace(/\/+$/, "") ?? "";
+  const localAbsolutePath =
+    hostId === "local" && project && connected
+      ? file.path.startsWith("/")
+        ? file.path
+        : projectRoot
+          ? `${projectRoot}/${file.path.replace(/^\/+/, "")}`
+          : null
+      : null;
+  const openWithApps = useOpenWithApps(
+    Boolean(point) && localAbsolutePath !== null,
+  );
+  const menuItems: InlineRefMenuItem[] = [];
   if (isHtml && project && connected) {
-    const projectRoot = project.path.replace(/\/+$/, "");
     const relativePath = file.path.startsWith("/")
       ? projectRoot && file.path.startsWith(`${projectRoot}/`)
         ? file.path.slice(projectRoot.length + 1)
@@ -108,7 +135,7 @@ export function TaskFileRow({
           ? { path: file.path, source: "local" }
           : null;
     if (htmlSource) {
-      htmlMenuItems.push({
+      menuItems.push({
         key: "open-html-internal",
         icon: <Globe2 size={16} />,
         label: "在内置新标签页中打开",
@@ -129,23 +156,20 @@ export function TaskFileRow({
         },
       });
     }
-    if (hostId === "local") {
-      const absolute = file.path.startsWith("/")
-        ? file.path
-        : `${projectRoot}/${file.path.replace(/^\/+/, "")}`;
-      htmlMenuItems.push({
+    if (localAbsolutePath !== null) {
+      menuItems.push({
         key: "open-html-system",
         icon: <ExternalLink size={16} />,
         label: "在系统浏览器中打开",
         run: () => {
-          void invoke("open_path", { path: absolute }).catch((cause) =>
+          void invoke("open_path", { path: localAbsolutePath }).catch((cause) =>
             setError(message(cause)),
           );
         },
       });
     }
-    if (htmlMenuItems.length > 0) {
-      htmlMenuItems.push(
+    if (menuItems.length > 0) {
+      menuItems.push(
         { key: "sep-html", separator: true },
         {
           key: "open",
@@ -155,6 +179,46 @@ export function TaskFileRow({
         },
       );
     }
+  } else if (localAbsolutePath !== null) {
+    menuItems.push({
+      key: "open",
+      icon: file.directory ? <FolderOpen size={16} /> : <FileText size={16} />,
+      label: file.directory ? "打开文件夹" : "打开文件",
+      run: () => void open(),
+    });
+  }
+  if (localAbsolutePath !== null) {
+    menuItems.push(
+      {
+        key: "open-with",
+        icon: <AppWindow size={16} />,
+        label: "打开方式",
+        children: buildOpenWithSubmenuItems(
+          openWithApps,
+          Boolean(file.directory),
+          (appId) => openPathWithApp(localAbsolutePath, appId, setError),
+        ),
+      },
+      { key: "sep-local", separator: true },
+      {
+        key: "copy-path",
+        icon: <Copy size={16} />,
+        label: "复制路径",
+        run: () => {
+          void copyText(file.path).catch((cause) => setError(message(cause)));
+        },
+      },
+      ...(supportsRevealInFinder()
+        ? [
+            {
+              key: "reveal",
+              icon: <Folder size={16} />,
+              label: "在 Finder 中显示",
+              run: () => revealLocalPath(localAbsolutePath, setError),
+            },
+          ]
+        : []),
+    );
   }
   return (
     <>
@@ -164,7 +228,7 @@ export function TaskFileRow({
         disabled={!connected || !project || busy}
         onClick={() => void open()}
         onContextMenu={
-          htmlMenuItems.length > 0
+          menuItems.length > 0
             ? (event) => {
                 event.preventDefault();
                 setPoint({ x: event.clientX, y: event.clientY });
@@ -180,11 +244,11 @@ export function TaskFileRow({
           <small>{file.path}</small>
         </span>
       </button>
-      {point && htmlMenuItems.length > 0 && (
+      {point && menuItems.length > 0 && (
         <InlineRefMenu
           point={point}
           label={`文件操作：${file.name}`}
-          items={htmlMenuItems}
+          items={menuItems}
           close={() => setPoint(null)}
         />
       )}

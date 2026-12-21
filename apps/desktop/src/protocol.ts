@@ -1191,6 +1191,7 @@ export type Request =
       expected_state_seq?: number;
     }
   | { method: "archive_session"; session_id: string; archived: boolean }
+  | { method: "delete_session"; session_id: string }
   | {
       method: "create_session";
       /**
@@ -1634,6 +1635,7 @@ export type Response =
       reset: boolean;
       patches: Array<SessionStatePatch>;
       upserts: Array<SessionStateUpsert>;
+      deleted_ids?: Array<string>;
     }
   | { kind: "side_chat_history"; sessions: Array<Session>; next: string | null }
   | {
@@ -1897,6 +1899,7 @@ export type ServerEvent =
       reset: boolean;
       patches: Array<SessionStatePatch>;
       upserts: Array<SessionStateUpsert>;
+      deleted_ids?: Array<string>;
     }
   | {
       kind: "session_events";

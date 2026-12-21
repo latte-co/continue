@@ -12,13 +12,16 @@ import {
   Pencil,
   Pin,
   PinOff,
+  RotateCw,
   Square,
   SquareArrowDownLeft,
   SquareArrowOutUpRight,
+  Trash2,
   X,
 } from "lucide-react";
 import { message, native, request } from "./api";
 import {
+  confirmDetachedWindowClose,
   findDetachedTaskWindow,
   focusDetachedWindow,
   useDetachedWindows,
@@ -28,8 +31,13 @@ import type { HostedSession } from "./sessionNavigation";
 import {
   conversationMarkdown,
   hasActiveSideChat,
+  isGeneralManagedWorkspaceSession,
   loadConversation,
 } from "./sessionNavigation";
+import {
+  parseBlockingSideChatSessionId,
+  requestSideWriteConfirmation,
+} from "./sideWritePrompts";
 import {
   agentSessionLabels,
   type AgentSessionState,
@@ -78,7 +86,12 @@ export function SessionActions({
     session.id,
   );
   const [view, setView] = useState<
-    "menu" | "rename" | "copy" | "transcript" | "confirm-close"
+    | "menu"
+    | "rename"
+    | "copy"
+    | "transcript"
+    | "confirm-close"
+    | "confirm-delete"
   >("menu");
   const [title, setTitle] = useState(session.title);
   const [busy, setBusy] = useState(false);
@@ -132,6 +145,25 @@ export function SessionActions({
     try {
       await action();
       if (dismiss) close();
+    } catch (e) {
+      const detail = message(e);
+      const blockingSideId = parseBlockingSideChatSessionId(detail);
+      if (blockingSideId) {
+        requestSideWriteConfirmation(session.hostId, blockingSideId);
+      }
+      setError(detail);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function inspectBlockingSideChat(sideId: string) {
+    if (typeof state.openSideChatSession !== "function" || busy) return;
+    setBusy(true);
+    try {
+      requestSideWriteConfirmation(session.hostId, sideId);
+      await state.openSideChatSession(session.hostId, sideId);
+      close();
     } catch (e) {
       setError(message(e));
     } finally {
@@ -378,6 +410,22 @@ export function SessionActions({
                 停止任务
               </MenuRow>
             )}
+            {agentState === "error" &&
+              !session.archived &&
+              !session.agent_close_pending &&
+              hostConnected && (
+                <MenuRow
+                  role="menuitem"
+                  disabled={busy}
+                  leading={<RotateCw size={15} />}
+                  onClick={() => {
+                    state.reopenAgentSession(session);
+                    close();
+                  }}
+                >
+                  重新打开
+                </MenuRow>
+              )}
             <MenuRow
               role="menuitem"
               disabled={busy || !canClose}
@@ -423,6 +471,32 @@ export function SessionActions({
             >
               {session.archived ? "取消归档" : "归档"}
             </MenuRow>
+            <MenuRow
+              role="menuitem"
+              danger
+              disabled={
+                busy ||
+                active ||
+                sideActive ||
+                Boolean(session.agent_close_pending)
+              }
+              leading={<Trash2 size={15} />}
+              title={
+                active
+                  ? "请先停止任务，再删除"
+                  : sideActive
+                    ? "任务分支仍在执行，请等待完成或停止后再删除"
+                    : session.agent_close_pending
+                      ? "请先核对原生会话关闭状态，再删除"
+                      : "永久删除该任务及全部对话记录，不可恢复"
+              }
+              onClick={() => {
+                setError("");
+                setView("confirm-delete");
+              }}
+            >
+              删除…
+            </MenuRow>
           </>
         )}
         {error && <NoticeBanner tone="danger">{error}</NoticeBanner>}
@@ -435,7 +509,12 @@ export function SessionActions({
       ? "重命名会话"
       : view === "confirm-close"
         ? "核对原生会话关闭"
-        : "复制对话";
+        : view === "confirm-delete"
+          ? "永久删除任务"
+          : "复制对话";
+  const isGeneralWorkspace = isGeneralManagedWorkspaceSession(session);
+  const blockingSideId =
+    view === "confirm-delete" ? parseBlockingSideChatSessionId(error) : null;
 
   return (
     <Dialog
@@ -486,6 +565,36 @@ export function SessionActions({
               我已核对，确认关闭
             </Button>
           </>
+        ) : view === "confirm-delete" ? (
+          <>
+            <Button variant="subtle" size="md" disabled={busy} onClick={close}>
+              取消
+            </Button>
+            <Button
+              variant="danger"
+              size="md"
+              busy={busy}
+              disabled={
+                busy ||
+                active ||
+                sideActive ||
+                Boolean(session.agent_close_pending)
+              }
+              onClick={() =>
+                void perform(async () => {
+                  await state.sessionAction(session.hostId, {
+                    method: "delete_session",
+                    session_id: id,
+                  });
+                  if (isDetachedTaskWindow) {
+                    void confirmDetachedWindowClose();
+                  }
+                })
+              }
+            >
+              {busy ? "删除中…" : "永久删除"}
+            </Button>
+          </>
         ) : (
           <Button
             variant="primary"
@@ -531,6 +640,35 @@ export function SessionActions({
             请先在执行主机上确认原生进程和后台任务已停止，再继续会话。
           </p>
           {error && <NoticeBanner tone="danger">{error}</NoticeBanner>}
+        </>
+      ) : view === "confirm-delete" ? (
+        <>
+          <p className="ui-field-hint" style={{ margin: 0 }}>
+            将永久物理删除「{session.title}
+            」及其全部对话历史、任务分支和变更快照
+            {isGeneralWorkspace ? "，以及该通用对话的独立工作区目录" : ""}
+            。此操作不可恢复；如需以后找回，请改用「归档」。
+          </p>
+          {error && (
+            <NoticeBanner
+              tone="danger"
+              action={
+                blockingSideId &&
+                typeof state.openSideChatSession === "function" ? (
+                  <Button
+                    size="xs"
+                    variant="subtle"
+                    disabled={busy}
+                    onClick={() => void inspectBlockingSideChat(blockingSideId)}
+                  >
+                    核对任务分支
+                  </Button>
+                ) : undefined
+              }
+            >
+              {error}
+            </NoticeBanner>
+          )}
         </>
       ) : (
         <>

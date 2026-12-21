@@ -2598,6 +2598,55 @@ it("preserves leading slash when copying and pasting formatted skill instruction
   );
 });
 
+it("does not resurrect externally cleared rich text when IME compositionEnd arrives afterward", () => {
+  const onChange = vi.fn();
+  const view = render(
+    <Composer
+      hostId="local"
+      projectId="p"
+      agent="claude"
+      connected
+      disabled={false}
+      sending={false}
+      hidden={false}
+      placeholder="描述任务…"
+      value="**已发送内容**"
+      onChange={onChange}
+      onSubmit={async () => true}
+      toolbar={() => null}
+    />,
+  );
+  const rich = screen.getByRole("textbox", { name: "任务输入" });
+  expect(rich.textContent).toContain("已发送内容");
+
+  // Active IME composition begins while an external clear (e.g. late send confirmation)
+  // empties the controlled value prop.
+  fireEvent.compositionStart(rich);
+  view.rerender(
+    <Composer
+      hostId="local"
+      projectId="p"
+      agent="claude"
+      connected
+      disabled={false}
+      sending={false}
+      hidden={false}
+      placeholder="描述任务…"
+      value=""
+      onChange={onChange}
+      onSubmit={async () => true}
+      toolbar={() => null}
+    />,
+  );
+  onChange.mockClear();
+
+  // When compositionEnd fires after the external clear, the stale sent doc must
+  // be cleared rather than written back through onChange.
+  fireEvent.compositionEnd(rich);
+  expect(onChange).not.toHaveBeenCalled();
+  expect(rich.textContent?.trim() ?? "").toBe("");
+});
+
 it("preserves leading slash when pasting raw editor HTML with only a command pill and plain arguments", async () => {
   mocks.request.mockImplementation(async (_hostId, req) =>
     req.method === "agent_commands"
@@ -3044,11 +3093,11 @@ it("preserves the separating space when inserting an inline quote immediately af
   });
 
   await waitFor(() => {
-    expect(
-      screen
-        .getByRole("textbox", { name: "任务输入" })
-        .querySelector(".composer-inline-reference--quote"),
-    ).toBeTruthy();
+    const chip = screen
+      .getByRole("textbox", { name: "任务输入" })
+      .querySelector(".composer-inline-reference--quote");
+    expect(chip).toBeTruthy();
+    expect(chip?.querySelector(".composer-inline-quote-icon")).toBeNull();
   });
 
   fireEvent.click(screen.getByText("发送"));
