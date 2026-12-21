@@ -1715,6 +1715,11 @@ Responses are bound to the native identity, and generated names cannot overwrite
 a manual name. Opening a session, discovery, slash commands, failed turns and
 child results do not trigger generation.
 
+Native title refresh reads files outside both locks. Import tries to reserve
+the SQLite writer before checking actor ownership. Contention on the store,
+SQLite or `Runs` defers the batch to a later refresh. Recheck native identity
+and the current title before writing so a late read cannot undo a rename.
+
 All native title imports redact known Work Provider credentials, including raw
 native records written before the generation callback. Before admitting native
 output, the host stores only an identity-bound SHA-256 credential fingerprint and
@@ -2477,6 +2482,35 @@ and bridges rate-limited WebView `ErrorBoundary` / unhandled error events throug
 `log_frontend_error`. `continue-client` retains a bounded `8 KiB` redacted `stderr`
 ring buffer from local/SSH bridge children to surface transport failure diagnostics
 without logging prompts, replies, or credentials.
+
+**Server state and lock ownership**
+
+- SQLite owns durable state and atomic transitions. Publish execution changes to
+  `StateHub` only after commit. Seed a subscription from SQLite under the same
+  writer guard. Recheck durable request and turn boundaries before settlement.
+- `Runs` manages actor lifetime and control. Read open and busy state through
+  `StateHub`. Unrelated responses such as models and permissions must never
+  acquire the actor registry just to attach session metadata.
+- Business actors can wait for the database. The database writer must never
+  wait for a business actor, its mailbox, or a reply. This applies to
+  `db`, `db_async` and any future database actor. Never hold `Runs` while
+  acquiring the writer or awaiting a write.
+- Producers publish per-session changes. Local waiters, completion watchers
+  and scheduled runs subscribe to execution changes. Focus and long polling
+  subscribe to content before reading. Streaming text must not wake unrelated
+  sessions or trigger execution checks. Keep deadlines for timeouts, watcher
+  expiry and delivery retries. Remote CLI waits still use the bridge status RPC.
+- Recompute busy state even when the first mailbox request expires. Apply push
+  acknowledgements only to the subscription that issued the frame.
+- Claim the exact pending queue revision in the turn admission transaction.
+  Commit queue cancellation with scheduled timeout, then notify the session actor.
+  Settle each run and its task statistics atomically. On rollback, retry only
+  the settlement with backoff, without waiting for another session change.
+- Limit watcher delivery to four concurrent notifications and one in-flight
+  attempt per watcher ID. Requeue a target with unsent notifications when
+  capacity fills so any free slot can resume delivery.
+- Keep hidden sessions out of execution projections. Project removal wakes
+  local waiters and retires the target's watchers, including pending retries.
 
 The server binds `control.sock` before background CLI discovery and `StartupGcGuard`-
 protected deferred snapshot garbage collection, keeps SQLite in WAL mode with

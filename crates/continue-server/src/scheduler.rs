@@ -217,21 +217,7 @@ async fn execute_claimed_trigger_inner(
         Ok(plan) => plan,
         Err(err) => {
             let reason = err.to_string();
-            let _ = runtime::db(&service.database, |d| {
-                d.settle_scheduled_run(
-                    &run_id,
-                    ScheduledRunStatus::Failed,
-                    None,
-                    Some(reason.clone()),
-                )
-            });
-            return Ok(ScheduledRun {
-                status: ScheduledRunStatus::Failed,
-                finished_at: Some(cron::now_secs()),
-                error_message: Some(reason.clone()),
-                summary: Some(reason),
-                ..run
-            });
+            return Ok(fail_run(&service.database, run, reason).await);
         }
     };
 
@@ -338,25 +324,14 @@ async fn execute_claimed_trigger_inner(
         }
         Err(err) => {
             let reason = err.to_string();
-            let _ = runtime::db(&service.database, |d| {
-                d.settle_scheduled_run(
-                    &run_id,
-                    ScheduledRunStatus::Failed,
-                    None,
-                    Some(reason.clone()),
-                )
-            });
-            return Ok(ScheduledRun {
-                status: ScheduledRunStatus::Failed,
-                finished_at: Some(cron::now_secs()),
-                error_message: Some(reason.clone()),
-                summary: Some(reason),
-                ..run
-            });
+            return Ok(fail_run(&service.database, run, reason).await);
         }
     };
 
-    let guard = admission::Guard::reserve(&service.database, &request_id)?;
+    let guard = match admission::Guard::reserve(&service.database, &request_id) {
+        Ok(guard) => guard,
+        Err(error) => return Ok(fail_run(&service.database, run, error.to_string()).await),
+    };
     let send_request = if task.overlap_policy == ScheduleOverlapPolicy::Queue
         && task.session_mode != ScheduleSessionMode::NewSession
     {
@@ -404,7 +379,7 @@ async fn execute_claimed_trigger_inner(
     .map_err(|e| anyhow::anyhow!("定时任务派发任务异常：{e}"))?;
 
     let auto_release_runtime = task.session_mode == ScheduleSessionMode::NewSession;
-    match dispatch_res {
+    let message = match dispatch_res {
         Ok(Response::Accepted { .. }) | Ok(Response::MessageQueued { .. }) => {
             let monitor_db = service.database.clone();
             let monitor_runs = service.runs.clone();
@@ -426,81 +401,76 @@ async fn execute_claimed_trigger_inner(
                 )
                 .await;
             });
-            Ok(run)
+            return Ok(run);
         }
-        Ok(Response::Error { message, .. }) => {
-            let _ = runtime::db(&service.database, |d| {
-                d.settle_scheduled_run(
-                    &run_id,
-                    ScheduledRunStatus::Failed,
-                    None,
-                    Some(message.clone()),
-                )
-            });
-            if auto_release_runtime {
-                release_idle_scheduled_session(
-                    &service.database,
-                    &service.runs,
-                    &service.state_hub,
-                    &session_id,
-                    &request_id,
-                )
-                .await;
+        Ok(Response::Error { message, .. }) => message,
+        Ok(_) => "定时任务提交返回了非预期响应".to_owned(),
+        Err(error) => error.to_string(),
+    };
+    let run = fail_run(&service.database, run, message).await;
+    if auto_release_runtime {
+        release_idle_scheduled_session(
+            &service.database,
+            &service.runs,
+            &service.state_hub,
+            &session_id,
+            &request_id,
+        )
+        .await;
+    }
+    Ok(run)
+}
+
+// A rolled-back settlement cannot wake the monitor. Retry just the idempotent
+// write, never the dispatch or interrupt, and release the writer before sleeping.
+async fn persist_settlement<T: Send + 'static>(
+    database: &Database,
+    run_id: &str,
+    write: impl FnOnce(&crate::store::Store, &str) -> Result<T> + Clone + Send + 'static,
+) -> T {
+    let mut delay = Duration::from_secs(1);
+    loop {
+        let id = run_id.to_owned();
+        let attempt = write.clone();
+        match runtime::db_async(database, move |d| attempt(d, &id)).await {
+            Ok(value) => return value,
+            Err(error) => {
+                tracing::warn!(%error, %run_id, "retrying scheduled run settlement");
+                tokio::time::sleep(delay).await;
+                delay = (delay * 2).min(Duration::from_secs(30));
             }
-            Ok(ScheduledRun {
-                status: ScheduledRunStatus::Failed,
-                finished_at: Some(cron::now_secs()),
-                error_message: Some(message.clone()),
-                summary: Some(message),
-                ..run
-            })
         }
-        Ok(_) => {
-            let msg = "定时任务提交返回了非预期响应".to_owned();
-            let _ = runtime::db(&service.database, |d| {
-                d.settle_scheduled_run(&run_id, ScheduledRunStatus::Failed, None, Some(msg.clone()))
-            });
-            if auto_release_runtime {
-                release_idle_scheduled_session(
-                    &service.database,
-                    &service.runs,
-                    &service.state_hub,
-                    &session_id,
-                    &request_id,
-                )
-                .await;
-            }
-            Ok(ScheduledRun {
-                status: ScheduledRunStatus::Failed,
-                finished_at: Some(cron::now_secs()),
-                error_message: Some(msg.clone()),
-                summary: Some(msg),
-                ..run
-            })
-        }
-        Err(error) => {
-            let msg = error.to_string();
-            let _ = runtime::db(&service.database, |d| {
-                d.settle_scheduled_run(&run_id, ScheduledRunStatus::Failed, None, Some(msg.clone()))
-            });
-            if auto_release_runtime {
-                release_idle_scheduled_session(
-                    &service.database,
-                    &service.runs,
-                    &service.state_hub,
-                    &session_id,
-                    &request_id,
-                )
-                .await;
-            }
-            Ok(ScheduledRun {
-                status: ScheduledRunStatus::Failed,
-                finished_at: Some(cron::now_secs()),
-                error_message: Some(msg.clone()),
-                summary: Some(msg),
-                ..run
-            })
-        }
+    }
+}
+
+async fn settle_run(
+    database: &Database,
+    run_id: &str,
+    status: ScheduledRunStatus,
+    summary: Option<String>,
+    error: Option<String>,
+) {
+    persist_settlement(database, run_id, move |d, id| {
+        d.settle_scheduled_run(id, status, summary, error)
+    })
+    .await;
+}
+
+async fn fail_run(database: &Database, run: ScheduledRun, message: String) -> ScheduledRun {
+    settle_run(
+        database,
+        &run.id,
+        ScheduledRunStatus::Failed,
+        None,
+        Some(message.clone()),
+    )
+    .await;
+    ScheduledRun {
+        status: ScheduledRunStatus::Failed,
+        finished_at: Some(cron::now_secs()),
+        error_message: Some(message.clone()),
+        summary: Some(message),
+        ..run
     }
 }
 
@@ -516,7 +486,7 @@ async fn release_idle_scheduled_session(
     }
     let can_release = runtime::db(database, |d| {
         let has_followup = d.has_subsequent_user_turn(session_id, request_id)?;
-        let has_queued = !d.queued(session_id)?.is_empty();
+        let has_queued = d.has_pending_queue(session_id)?;
         Ok(!has_followup && !has_queued)
     })
     .unwrap_or(false);
@@ -558,9 +528,7 @@ async fn settle_observed_run(
             None
         }
     });
-    let _ = runtime::db(database, |d| {
-        d.settle_scheduled_run(run_id, status, summary, err_msg)
-    });
+    settle_run(database, run_id, status, summary, err_msg).await;
     if auto_release_runtime {
         release_idle_scheduled_session(database, runs, state_hub, session_id, request_id).await;
     }
@@ -580,22 +548,61 @@ async fn monitor_scheduled_run(
     let deadline = tokio::time::Instant::now() + timeout;
     let mins = (timeout.as_secs() / 60).max(1);
     let mut unrecallable_after_timeout = false;
+    let Ok(mut changes) = runtime::db(&database, |d| Ok(d.subscribe_execution(&session_id))) else {
+        tracing::error!("failed to subscribe to scheduled session");
+        return;
+    };
+    let settle_timeout = async |interrupted: bool, after_reject: bool| {
+        let note = if after_reject {
+            format!("执行超过超时上限（{mins} 分钟），消息退回队列后已自动取消")
+        } else {
+            format!("执行超过超时上限（{mins} 分钟）已自动停止")
+        };
+        let (session, request) = (session_id.clone(), request_id.clone());
+        let cancelled = persist_settlement(&database, &run_id, move |d, id| {
+            d.settle_scheduled_timeout(id, &session, &request, interrupted, note)
+        })
+        .await;
+        if cancelled {
+            runtime::queue_cancelled(&runs, &session_id, &request_id).await;
+        }
+        if (interrupted || cancelled) && auto_release_runtime {
+            release_idle_scheduled_session(&database, &runs, &state_hub, &session_id, &request_id)
+                .await;
+        }
+        interrupted || cancelled
+    };
+    let unknown = async |message: String| {
+        settle_run(
+            &database,
+            &run_id,
+            ScheduledRunStatus::Unknown,
+            None,
+            Some(message),
+        )
+        .await;
+    };
+    let mut last_waiting = None;
     loop {
         let check = runtime::db(&database, |d| {
             d.request_turn_status(&session_id, &request_id)
         });
 
+        let queued = matches!(check, Ok(RequestTurnState::Queued));
         match check {
             Ok(RequestTurnState::Queued) => {
                 // Still waiting in FIFO queue (`pending` or `forwarded`) for an earlier turn.
             }
-            Ok(RequestTurnState::Waiting) => {
-                let _ = runtime::db(&database, |d| d.update_scheduled_run_waiting(&run_id, true));
-            }
-            Ok(RequestTurnState::Running) => {
-                let _ = runtime::db(&database, |d| {
-                    d.update_scheduled_run_waiting(&run_id, false)
-                });
+            Ok(state @ (RequestTurnState::Waiting | RequestTurnState::Running)) => {
+                let waiting = matches!(state, RequestTurnState::Waiting);
+                if last_waiting != Some(waiting)
+                    && runtime::db(&database, |d| {
+                        d.update_scheduled_run_waiting(&run_id, waiting)
+                    })
+                    .is_ok()
+                {
+                    last_waiting = Some(waiting);
+                }
             }
             Ok(RequestTurnState::Settled { status, error }) => {
                 settle_observed_run(
@@ -615,14 +622,7 @@ async fn monitor_scheduled_run(
                 return;
             }
             Err(error) => {
-                let _ = runtime::db(&database, |d| {
-                    d.settle_scheduled_run(
-                        &run_id,
-                        ScheduledRunStatus::Unknown,
-                        None,
-                        Some(format!("监控任务状态失败：{error}")),
-                    )
-                });
+                unknown(format!("监控任务状态失败：{error}")).await;
                 return;
             }
         }
@@ -654,31 +654,7 @@ async fn monitor_scheduled_run(
                     return;
                 }
 
-                // If still `pending` in the host queue, cancel ONLY our queued message without
-                // disturbing any active user turn.
-                let cancelled_from_queue = runtime::db(&database, |d| {
-                    d.cancel_pending_queued_request(&session_id, &request_id)
-                })
-                .unwrap_or(false);
-                if cancelled_from_queue {
-                    let _ = runtime::db(&database, |d| {
-                        d.settle_scheduled_run(
-                            &run_id,
-                            ScheduledRunStatus::TimedOut,
-                            None,
-                            Some(format!("执行超过超时上限（{mins} 分钟）已自动停止")),
-                        )
-                    });
-                    if auto_release_runtime {
-                        release_idle_scheduled_session(
-                            &database,
-                            &runs,
-                            &state_hub,
-                            &session_id,
-                            &request_id,
-                        )
-                        .await;
-                    }
+                if queued && settle_timeout(false, false).await {
                     return;
                 }
 
@@ -686,27 +662,7 @@ async fn monitor_scheduled_run(
                 // inspect the explicit outcome before settling.
                 match runtime::interrupt_if_request(&runs, &session_id, &request_id).await {
                     Ok(RequestInterruptOutcome::Interrupted) => {
-                        let _ = runtime::db(&database, |d| {
-                            d.cancel_pending_queued_request(&session_id, &request_id)
-                        });
-                        let _ = runtime::db(&database, |d| {
-                            d.settle_scheduled_run(
-                                &run_id,
-                                ScheduledRunStatus::TimedOut,
-                                None,
-                                Some(format!("执行超过超时上限（{mins} 分钟）已自动停止")),
-                            )
-                        });
-                        if auto_release_runtime {
-                            release_idle_scheduled_session(
-                                &database,
-                                &runs,
-                                &state_hub,
-                                &session_id,
-                                &request_id,
-                            )
-                            .await;
-                        }
+                        settle_timeout(true, false).await;
                         return;
                     }
                     Ok(RequestInterruptOutcome::ForwardedUnrecallable) => {
@@ -754,16 +710,10 @@ async fn monitor_scheduled_run(
                                 d.mark_scheduled_run_unrecallable_timeout(&run_id, &note)
                             });
                         } else {
-                            let _ = runtime::db(&database, |d| {
-                                d.settle_scheduled_run(
-                                    &run_id,
-                                    ScheduledRunStatus::Unknown,
-                                    None,
-                                    Some(format!(
-                                        "执行超过超时上限（{mins} 分钟），未检测到活跃执行，执行状态待确认"
-                                    )),
-                                )
-                            });
+                            unknown(format!(
+                                "执行超过超时上限（{mins} 分钟），未检测到活跃执行，执行状态待确认"
+                            ))
+                            .await;
                             return;
                         }
                     }
@@ -789,47 +739,16 @@ async fn monitor_scheduled_run(
                             .await;
                             return;
                         }
-                        let _ = runtime::db(&database, |d| {
-                            d.settle_scheduled_run(
-                                &run_id,
-                                ScheduledRunStatus::Unknown,
-                                None,
-                                Some(format!(
+                        unknown(format!(
                                     "执行超过超时上限（{mins} 分钟），尝试停止失败（{error}），执行状态待确认"
-                                )),
-                            )
-                        });
+                                )).await;
                         return;
                     }
                 }
             } else {
                 // Past timeout and tracking an unrecallable forwarded/steered request.
                 // If the native Agent rejects it back to `pending`, we can now cancel cleanly.
-                let cancelled_after_reject = runtime::db(&database, |d| {
-                    d.cancel_pending_queued_request(&session_id, &request_id)
-                })
-                .unwrap_or(false);
-                if cancelled_after_reject {
-                    let _ = runtime::db(&database, |d| {
-                        d.settle_scheduled_run(
-                            &run_id,
-                            ScheduledRunStatus::TimedOut,
-                            None,
-                            Some(format!(
-                                "执行超过超时上限（{mins} 分钟），消息退回队列后已自动取消"
-                            )),
-                        )
-                    });
-                    if auto_release_runtime {
-                        release_idle_scheduled_session(
-                            &database,
-                            &runs,
-                            &state_hub,
-                            &session_id,
-                            &request_id,
-                        )
-                        .await;
-                    }
+                if queued && settle_timeout(false, true).await {
                     return;
                 }
                 if !runtime::has_live_actor(&runs, &session_id) {
@@ -854,31 +773,18 @@ async fn monitor_scheduled_run(
                         .await;
                         return;
                     }
-                    let _ = runtime::db(&database, |d| {
-                        d.settle_scheduled_run(
-                            &run_id,
-                            ScheduledRunStatus::Unknown,
-                            None,
-                            Some(format!(
-                                "执行超过超时上限（{mins} 分钟），Agent 进程已退出，执行状态待确认"
-                            )),
-                        )
-                    });
+                    unknown(format!(
+                        "执行超过超时上限（{mins} 分钟），Agent 进程已退出，执行状态待确认"
+                    ))
+                    .await;
                     return;
                 }
             }
         }
 
-        let wait_step = if unrecallable_after_timeout {
-            Duration::from_millis(500)
-        } else {
-            deadline
-                .saturating_duration_since(now_inst)
-                .min(Duration::from_millis(500))
-        };
         tokio::select! {
-            _ = state_hub.notify.notified() => {},
-            _ = tokio::time::sleep(wait_step) => {},
+            result = changes.changed() => if result.is_err() { return; },
+            _ = tokio::time::sleep_until(deadline), if !unrecallable_after_timeout => {},
         }
     }
 }
@@ -894,7 +800,7 @@ fn format_run_session_title(task_name: &str, epoch_secs: f64, tz_raw: &str) -> S
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::{
         providers::LaunchConfig,
@@ -907,17 +813,18 @@ mod tests {
     };
     use tokio::sync::oneshot;
 
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn forwarded_timeout_keeps_run_active_and_tracks_native_agent_completion() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = tempfile::tempdir().unwrap();
-        let cli_path =
-            std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/claude.py");
-
-        let store = Store::open(&dir.path().join("state.sqlite3")).unwrap();
-        let state_hub = store.state_hub();
-        let project = store.add_project(root.path()).unwrap();
+    pub(crate) fn scheduled_fixture(
+        dir: &std::path::Path,
+        root: &std::path::Path,
+    ) -> (
+        Store,
+        continue_protocol::Session,
+        continue_protocol::ScheduledTask,
+        String,
+        String,
+    ) {
+        let store = Store::open(&dir.join("state.sqlite3")).unwrap();
+        let project = store.add_project(root).unwrap();
         let mut session = store
             .create_session(project.id.clone(), "claude".into())
             .unwrap();
@@ -926,7 +833,7 @@ mod tests {
 
         let task = store
             .create_scheduled_task(
-                dir.path(),
+                dir,
                 ScheduledTaskInput {
                     name: "Forwarded timeout tracking".into(),
                     prompt: "native-message-scheduled".into(),
@@ -970,6 +877,111 @@ mod tests {
             .attach_scheduled_run_session(&run_id, &session.id)
             .unwrap();
 
+        (store, session, task, run_id, request_id)
+    }
+
+    #[tokio::test]
+    async fn concurrent_terminal_settlement_retries_without_another_session_event() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let (mut store, session, task, run_id, request_id) =
+            scheduled_fixture(dir.path(), root.path());
+        store
+            .begin(&session.id, &request_id, "task", None, None, None, None)
+            .unwrap();
+        store.state(&session.id, Status::Completed, None).unwrap();
+        let hub = store.state_hub();
+        static BUSY: tokio::sync::Notify = tokio::sync::Notify::const_new();
+        store
+            .db
+            .busy_handler(Some(|_| {
+                BUSY.notify_one();
+                false
+            }))
+            .unwrap();
+        let writer = rusqlite::Connection::open(dir.path().join("state.sqlite3")).unwrap();
+        writer.execute_batch("BEGIN IMMEDIATE").unwrap();
+        let database = Arc::new(Mutex::new(store));
+        let monitor = tokio::spawn(monitor_scheduled_run(
+            database.clone(),
+            Runs::default(),
+            hub,
+            run_id,
+            session.id,
+            request_id,
+            Duration::from_secs(60),
+            false,
+        ));
+        tokio::time::timeout(Duration::from_secs(3), BUSY.notified())
+            .await
+            .expect("monitor never attempted terminal settlement");
+        let current = || db(&database, |s| s.get_scheduled_task(&task.id)).unwrap();
+        assert_eq!(current().active_runs, 1);
+        writer.execute_batch("ROLLBACK").unwrap();
+        tokio::time::timeout(Duration::from_secs(4), monitor)
+            .await
+            .expect("settlement needed an unrelated session change")
+            .unwrap();
+        let done = current();
+        assert_eq!(done.active_runs, 0);
+        assert_eq!(done.last_run_status, Some(ScheduledRunStatus::Completed));
+        assert_eq!(done.run_count, 1);
+    }
+
+    #[tokio::test]
+    async fn concurrent_settlement_after_partial_write_failure_counts_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let (store, _, task, run_id, _) = scheduled_fixture(dir.path(), root.path());
+        let hub = store.state_hub();
+        let seq = hub.schedules_seq();
+        store.db.execute_batch(
+            "CREATE TEMP TRIGGER fail_task_stats BEFORE UPDATE OF last_run_status ON scheduled_tasks
+             BEGIN SELECT RAISE(ABORT, 'injected task failure'); END;"
+        ).unwrap();
+        assert!(
+            store
+                .settle_scheduled_run(&run_id, ScheduledRunStatus::Failed, None, None)
+                .is_err()
+        );
+        assert_eq!(store.get_scheduled_task(&task.id).unwrap().active_runs, 1);
+        assert_eq!(hub.schedules_seq(), seq);
+        store
+            .db
+            .execute_batch("DROP TRIGGER fail_task_stats")
+            .unwrap();
+
+        let database = Arc::new(Mutex::new(store));
+        let finish = || settle_run(&database, &run_id, ScheduledRunStatus::Failed, None, None);
+        tokio::join!(finish(), finish());
+        let done = db(&database, |s| s.get_scheduled_task(&task.id)).unwrap();
+        assert_eq!(done.active_runs, 0);
+        assert_eq!(done.last_run_status, Some(ScheduledRunStatus::Failed));
+        assert_eq!(done.consecutive_failures, 1);
+        assert_eq!(hub.schedules_seq(), seq + 1);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn forwarded_timeout_keeps_run_active_and_tracks_native_agent_completion() {
+        forwarded_timeout(false).await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn concurrent_late_rejection_retries_cancellation_after_sqlite_busy() {
+        forwarded_timeout(true).await;
+    }
+
+    #[cfg(unix)]
+    async fn forwarded_timeout(reject: bool) {
+        let dir = tempfile::tempdir().unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let cli_path =
+            std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/claude.py");
+
+        let (store, session, task, run_id, request_id) = scheduled_fixture(dir.path(), root.path());
+        let state_hub = store.state_hub();
         let database = Arc::new(Mutex::new(store));
         let runs: Runs = Arc::default();
 
@@ -1150,6 +1162,51 @@ mod tests {
             matches!(dup_attempt, RunSlotReservation::Skipped(_)),
             "overlap_policy=skip must block concurrent rerun while unrecallable run is active"
         );
+
+        if reject {
+            // Hold a competing write lock before the monitor can see the rejection.
+            static BUSY: tokio::sync::Notify = tokio::sync::Notify::const_new();
+            let writer = rusqlite::Connection::open(dir.path().join("state.sqlite3")).unwrap();
+            db(&database, |s| {
+                s.reject_forwarded(&session.id, &request_id, "native rejection")?;
+                s.db.busy_handler(Some(|_| {
+                    BUSY.notify_one();
+                    false
+                }))?;
+                writer.execute_batch("BEGIN IMMEDIATE")?;
+                Ok(())
+            })
+            .unwrap();
+            tokio::time::timeout(Duration::from_secs(3), BUSY.notified())
+                .await
+                .expect("monitor never attempted to cancel the rejected request");
+            assert_eq!(
+                db(&database, |s| s.get_scheduled_task(&task.id))
+                    .unwrap()
+                    .active_runs,
+                1
+            );
+            writer.execute_batch("ROLLBACK").unwrap();
+            // No further session change will wake the monitor.
+            tokio::time::timeout(Duration::from_secs(4), monitor_handle)
+                .await
+                .expect("timeout settlement lost its wakeup")
+                .unwrap();
+            db(&database, |s| {
+                assert_eq!(s.session(&session.id)?.status, Status::Running);
+                assert!(s.queued(&session.id)?.is_empty());
+                assert_eq!(s.get_scheduled_task(&task.id)?.active_runs, 0);
+                let (list, _) = s.list_scheduled_runs(&task.id, 10, None)?;
+                assert_eq!(
+                    list.iter().find(|r| r.id == run_id).unwrap().status,
+                    ScheduledRunStatus::TimedOut
+                );
+                Ok(())
+            })
+            .unwrap();
+            let _ = close(&database, &runs, &session.id, false).await;
+            return;
+        }
 
         // 5. Release the user turn -> native Agent finishes user turn AND processes the
         //    already-forwarded scheduled message -> monitor settles the run accurately.
