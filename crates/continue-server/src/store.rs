@@ -312,8 +312,12 @@ struct RuntimeDirtyLog {
     entries: std::collections::VecDeque<(u64, String)>,
 }
 
+mod session_state;
+pub(crate) use session_state::Execution;
+
 #[derive(Default)]
 pub struct StateHub {
+    sessions: session_state::Sessions,
     latest_db_seq: std::sync::atomic::AtomicU64,
     runtime_seq: std::sync::atomic::AtomicU64,
     schedules_seq: std::sync::atomic::AtomicU64,
@@ -380,6 +384,7 @@ impl StateHub {
     }
 
     pub fn bump_runtime(&self, session_id: &str) {
+        self.sessions.content_changed(session_id);
         {
             let mut guard = match self.runtime_dirty.lock() {
                 Ok(g) => g,
@@ -431,6 +436,7 @@ pub struct Store {
     subagent_pages: std::sync::Arc<std::sync::Mutex<SubagentPageCache>>,
     state_hub: std::sync::Arc<StateHub>,
     shared_read_pool: std::sync::Mutex<std::sync::Weak<ReadPool>>,
+    published_content: std::cell::Cell<i64>,
 }
 
 /// Concurrent read-only WAL connection pool isolated from the writer mutex and Tokio workers.
@@ -1161,6 +1167,7 @@ impl Store {
             subagent_pages: std::sync::Arc::default(),
             state_hub: std::sync::Arc::default(),
             shared_read_pool: std::sync::Mutex::new(std::sync::Weak::new()),
+            published_content: Default::default(),
         };
         let forwarded = store
             .db
@@ -1287,6 +1294,7 @@ impl Store {
             .prepare_cached("SELECT seq FROM state_seq_counter WHERE id = 1")
             .and_then(|mut s| s.query_row([], |r| r.get::<_, i64>(0)))
         {
+            self.publish_content_changes(seq);
             self.state_hub
                 .update_db_seq(u64::try_from(seq.max(1)).unwrap_or(1));
         }
@@ -1556,6 +1564,7 @@ impl Store {
             subagent_pages,
             state_hub,
             shared_read_pool: std::sync::Mutex::new(std::sync::Weak::new()),
+            published_content: Default::default(),
         })
     }
 
@@ -2011,6 +2020,7 @@ impl Store {
             "INSERT OR IGNORE INTO hidden_projects(project_id) VALUES(?1)",
             [id],
         )?;
+        self.state_hub.invalidate_execution();
         let paused = self.db.execute(
             "UPDATE scheduled_tasks
              SET status='auto_paused', pause_reason='所属项目已移除', next_run_at=NULL, updated_at=?2
@@ -2171,6 +2181,21 @@ impl Store {
             .prepare_cached("SELECT data FROM sessions WHERE id=?1")?
             .query_row([id], |r| r.get(0))
             .context("会话不存在")?;
+        Ok(serde_json::from_str(&data)?)
+    }
+    pub(crate) fn visible_session(&self, id: &str) -> Result<Session> {
+        let (data, hidden): (String, bool) = self
+            .db
+            .prepare_cached(
+                "SELECT s.data, h.project_id IS NOT NULL FROM sessions s
+                 LEFT JOIN hidden_projects h ON h.project_id = s.project_id WHERE s.id = ?1",
+            )?
+            .query_row([id], |r| Ok((r.get(0)?, r.get(1)?)))
+            .optional()?
+            .context("会话不存在")?;
+        if hidden {
+            bail!("会话所属项目已隐藏或不可访问");
+        }
         Ok(serde_json::from_str(&data)?)
     }
     pub fn session_updated_at(&self, id: &str, created_at: f64) -> Result<f64> {
@@ -2717,6 +2742,7 @@ impl Store {
         self.db
             .prepare_cached("UPDATE sessions SET data=?2 WHERE id=?1")?
             .execute(params![session.id, serde_json::to_string(session)?])?;
+        self.publish_execution(&session.id);
         Ok(())
     }
     fn mark_idle_owner_unread_in_tx(
@@ -3555,6 +3581,7 @@ impl Store {
             crate::snapshot_storage::small_json(&event)?;
         }
 
+        let execution = session_state::affects_execution(&event);
         let at = now();
         let tx = self.db.unchecked_transaction()?;
         let mut settled_subagent_was_active = None;
@@ -3632,6 +3659,9 @@ impl Store {
             Self::mark_idle_owner_unread_in_tx(&tx, id, false, !was_active)?;
         }
         tx.commit()?;
+        if execution {
+            self.publish_execution(id);
+        }
         Ok(())
     }
     pub fn events_batch(&self, id: &str, mut batch: Vec<EventKind>) -> Result<()> {
@@ -3647,6 +3677,7 @@ impl Store {
             }
         }
         let at = now();
+        let execution = batch.iter().any(session_state::affects_execution);
         let tx = self.db.unchecked_transaction()?;
         let mut any_settled_subagent = false;
         let mut settled_subagent_was_active = false;
@@ -3745,6 +3776,9 @@ impl Store {
             Self::mark_idle_owner_unread_in_tx(&tx, id, false, !settled_subagent_was_active)?;
         }
         tx.commit()?;
+        if execution {
+            self.publish_execution(id);
+        }
         Ok(())
     }
     fn collect_snapshot_garbage(
@@ -4576,6 +4610,7 @@ impl Store {
             Self::mark_idle_owner_unread_in_tx(&tx, session_id, true, false)?;
         }
         tx.commit()?;
+        self.publish_execution(session_id);
         Ok(())
     }
     /// NULL and unrecognized evidence remain conservative, including old rows.
@@ -4725,6 +4760,7 @@ impl Store {
             Self::mark_idle_owner_unread_in_tx(&tx, id, true, false)?;
         }
         tx.commit()?;
+        self.publish_execution(id);
         Ok(())
     }
     /// Checks durable request identity before current launch configuration is consulted.
@@ -4825,29 +4861,6 @@ impl Store {
         provider_fingerprint: Option<&str>,
         permission_mode: Option<&str>,
     ) -> Result<Option<f64>> {
-        self.begin_with_source_and_promote(
-            id,
-            request_id,
-            text,
-            model,
-            effort,
-            provider_fingerprint,
-            permission_mode,
-            false,
-        )
-    }
-    #[allow(clippy::too_many_arguments)]
-    pub fn begin_with_source_and_promote(
-        &mut self,
-        id: &str,
-        request_id: &str,
-        text: &str,
-        model: Option<&str>,
-        effort: Option<Effort>,
-        provider_fingerprint: Option<&str>,
-        permission_mode: Option<&str>,
-        promote_unconfirmed_close: bool,
-    ) -> Result<Option<f64>> {
         self.begin_with_source_and_promote_checked(
             id,
             request_id,
@@ -4856,7 +4869,8 @@ impl Store {
             effort,
             provider_fingerprint,
             permission_mode,
-            promote_unconfirmed_close,
+            false,
+            None,
             &|| Ok(()),
         )
     }
@@ -4871,6 +4885,7 @@ impl Store {
         provider_fingerprint: Option<&str>,
         permission_mode: Option<&str>,
         promote_unconfirmed_close: bool,
+        queued_revision: Option<u32>,
         pre_commit_check: &dyn Fn() -> Result<()>,
     ) -> Result<Option<f64>> {
         if self.already_accepted(
@@ -4906,6 +4921,18 @@ impl Store {
             session.title = initial_prompt_title(text, true);
         }
         let tx = self.db.transaction()?;
+        // The scheduler can cancel a queued turn after the actor reads it.
+        // Claim the exact revision in the same transaction as admission.
+        if let Some(revision) = queued_revision
+            && tx.execute(
+                "UPDATE message_queue SET status='dispatched'
+                 WHERE session_id=?1 AND request_id=?2 AND status='pending'
+                   AND json_extract(data,'$.revision')=?3",
+                params![id, request_id, revision],
+            )? != 1
+        {
+            return Ok(None);
+        }
         tx.execute(
             "INSERT INTO requests(id,session_id,text,model,effort,provider_fingerprint,permission_mode) VALUES (?1,?2,?3,?4,?5,?6,?7)",
             params![request_id, id, text, model, effort.map(Effort::as_str), provider_fingerprint, permission_mode],
@@ -4942,12 +4969,12 @@ impl Store {
                 [request_id],
             )?;
         }
-        tx.execute("UPDATE message_queue SET status='dispatched' WHERE request_id=?1 AND session_id=?2 AND status IN ('pending','forwarded')", params![request_id,id])?;
         if promote_unconfirmed_close {
             Self::promote_unconfirmed_close_in_tx(&tx, id)?;
         }
         pre_commit_check()?;
         tx.commit()?;
+        self.publish_execution(id);
         Ok(source_user_seq)
     }
     fn presentation_event(&self, id: &str, data: &str) -> Result<EventKind> {
@@ -5702,6 +5729,12 @@ mod tests {
         );
         assert_eq!(store.queue_state(&session.id).unwrap(), (false, None));
 
+        let changes = store.subscribe_execution(&session.id);
+        assert_eq!(
+            changes.borrow().as_ref().unwrap().status,
+            super::Status::Running
+        );
+
         // Inject a failure on the final `sessions` status update: every prior write in the
         // transaction (`confirmed_not_started`, `message_queue_state`) must roll back cleanly.
         store
@@ -5775,6 +5808,10 @@ mod tests {
             .execute_batch("DROP TRIGGER fail_stopped_event_insert;")
             .unwrap();
 
+        assert!(
+            !changes.has_changed().unwrap(),
+            "rolled-back writes must remain invisible"
+        );
         // Once the fault clears, retrying with the same request ID commits all writes together.
         store
             .finalize_pre_launch_stop(
@@ -5784,6 +5821,11 @@ mod tests {
                 "已停止",
             )
             .unwrap();
+        assert!(changes.has_changed().unwrap());
+        assert_eq!(
+            changes.borrow().as_ref().unwrap().status,
+            super::Status::Stopped
+        );
         assert!(!store.has_possibly_started_request(&session.id).unwrap());
         assert_eq!(
             store.queue_state(&session.id).unwrap(),

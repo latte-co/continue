@@ -736,6 +736,59 @@ pub(crate) async fn handle_cli_connection(
     Ok(())
 }
 
+async fn session_status(
+    service: &crate::Service,
+    caller: Option<&str>,
+    reference: &str,
+    wait: Option<Duration>,
+) -> Result<(SessionLiveStatus, bool)> {
+    let deadline = Instant::now() + wait.unwrap_or_default();
+    let (host, id) = peer_sessions::parse_session_ref(reference)?;
+    let (self_id, name) = service.peer_hub.self_identity();
+    let local = host
+        .as_deref()
+        .is_none_or(|h| peer_sessions::is_self_selector(h, &self_id, &name));
+    let mut changes = if wait.is_some() && local {
+        peer_sessions::require_session_grant(
+            &service.database,
+            &service.peer_hub,
+            caller,
+            host.as_deref(),
+            &id,
+        )?;
+        Some(db(&service.database, |s| Ok(s.subscribe_execution(&id)))?)
+    } else {
+        None
+    };
+    loop {
+        // Read the full, authorized status only on entry, a possible exit, or timeout.
+        let status = peer_sessions::federated_status(service, caller, reference).await?;
+        let done = (!status.agent_session_busy
+            && (status.queued_messages == 0 || status.queue_paused))
+            || status.pending_approval
+            || status.pending_question;
+        if wait.is_none() || done || Instant::now() >= deadline {
+            return Ok((status, wait.is_some() && !done));
+        }
+        if let Some(rx) = &mut changes {
+            while let Ok(Ok(())) = tokio::time::timeout_at(deadline, rx.changed()).await {
+                let state = rx.borrow_and_update().clone();
+                if state.is_none_or(|state| {
+                    state.needs_input
+                        || (state.queue_idle
+                            && !service.state_hub.runtime_status(&id, &state.status).1)
+                }) {
+                    break;
+                }
+            }
+        } else {
+            // Existing remote bridges expose Status only.
+            tokio::time::sleep_until(deadline.min(Instant::now() + Duration::from_millis(350)))
+                .await;
+        }
+    }
+}
+
 async fn dispatch_cli_command(
     command: CliCommand,
     caller_session_id: Option<&str>,
@@ -744,18 +797,16 @@ async fn dispatch_cli_command(
 ) -> CliWireResponse {
     let (self_host_id, self_host_name) = service.peer_hub.self_identity();
     match command {
-        CliCommand::Hosts => {
-            match peer_sessions::federated_hosts(&service.database, &service.peer_hub).await {
-                Ok(hosts) => CliWireResponse::Hosts {
-                    self_host_id,
-                    self_host_name,
-                    hosts,
-                },
-                Err(error) => CliWireResponse::Error {
-                    message: format!("{error:#}"),
-                },
-            }
-        }
+        CliCommand::Hosts => match peer_sessions::federated_hosts(service).await {
+            Ok(hosts) => CliWireResponse::Hosts {
+                self_host_id,
+                self_host_name,
+                hosts,
+            },
+            Err(error) => CliWireResponse::Error {
+                message: format!("{error:#}"),
+            },
+        },
         CliCommand::List {
             host,
             query,
@@ -826,9 +877,7 @@ async fn dispatch_cli_command(
             turn_limit,
         } => {
             match peer_sessions::federated_overview(
-                &service.database,
-                &service.providers,
-                &service.peer_hub,
+                service,
                 caller_session_id,
                 &reference,
                 turn_offset,
@@ -850,15 +899,8 @@ async fn dispatch_cli_command(
             reference,
             turn_index,
         } => {
-            match peer_sessions::federated_turn(
-                &service.database,
-                &service.providers,
-                &service.peer_hub,
-                caller_session_id,
-                &reference,
-                turn_index,
-            )
-            .await
+            match peer_sessions::federated_turn(service, caller_session_id, &reference, turn_index)
+                .await
             {
                 Ok(turn) => CliWireResponse::Turn {
                     self_host_id,
@@ -870,75 +912,23 @@ async fn dispatch_cli_command(
                 },
             }
         }
-        CliCommand::Status { reference } => {
-            match peer_sessions::federated_status(
-                &service.database,
-                &service.runs,
-                &service.providers,
-                &service.peer_hub,
-                caller_session_id,
-                &reference,
-            )
-            .await
-            {
-                Ok(status) => CliWireResponse::Status {
+        CliCommand::Status { ref reference } | CliCommand::Wait { ref reference, .. } => {
+            let wait = match command {
+                CliCommand::Wait { timeout_secs, .. } => {
+                    Some(Duration::from_secs(timeout_secs.clamp(1, 300)))
+                }
+                _ => None,
+            };
+            match session_status(service, caller_session_id, reference, wait).await {
+                Ok((status, timed_out)) => CliWireResponse::Status {
                     self_host_id,
                     self_host_name,
                     status: Box::new(status),
-                    timed_out: false,
+                    timed_out,
                 },
                 Err(error) => CliWireResponse::Error {
                     message: format!("{error:#}"),
                 },
-            }
-        }
-        CliCommand::Wait {
-            reference,
-            timeout_secs,
-        } => {
-            let deadline = Instant::now() + Duration::from_secs(timeout_secs.clamp(1, 300));
-            loop {
-                match peer_sessions::federated_status(
-                    &service.database,
-                    &service.runs,
-                    &service.providers,
-                    &service.peer_hub,
-                    caller_session_id,
-                    &reference,
-                )
-                .await
-                {
-                    Ok(status) => {
-                        let queue_settled = status.queued_messages == 0 || status.queue_paused;
-                        let done = (!status.meta.status.active()
-                            && !status.agent_session_busy
-                            && queue_settled)
-                            || status.pending_approval
-                            || status.pending_question;
-                        if done {
-                            return CliWireResponse::Status {
-                                self_host_id,
-                                self_host_name,
-                                status: Box::new(status),
-                                timed_out: false,
-                            };
-                        }
-                        if Instant::now() >= deadline {
-                            return CliWireResponse::Status {
-                                self_host_id,
-                                self_host_name,
-                                status: Box::new(status),
-                                timed_out: true,
-                            };
-                        }
-                    }
-                    Err(error) => {
-                        return CliWireResponse::Error {
-                            message: format!("{error:#}"),
-                        };
-                    }
-                }
-                tokio::time::sleep(Duration::from_millis(350)).await;
             }
         }
         CliCommand::Send { reference, message } => {
@@ -1746,127 +1736,180 @@ fn emit_schedule_action_event(
 
 /// Background dispatcher that settles one-shot `peer_session_watchers` when target turns complete.
 pub(crate) async fn run_watcher_loop(service: crate::Service) {
-    let mut cursor = (0.0f64, String::new());
-    let mut reconnect_rx = service.peer_hub.subscribe_reconnect();
-    let _ = *reconnect_rx.borrow_and_update();
+    let mut reconnect = service.peer_hub.subscribe_reconnect();
+    let mut targets = HashMap::<String, peer_sessions::WatchTarget>::new();
+    let mut pending = std::collections::VecDeque::new();
+    // A slow bridge must not serialize unrelated notices. Keep each watcher in
+    // flight until its outcome is persisted, including across reconnects.
+    const MAX_DELIVERIES: usize = 4;
+    let mut deliveries = futures_util::stream::FuturesUnordered::new();
+    let mut in_flight = std::collections::HashSet::new();
+    // Storage errors must not block other targets or consume their wakeups.
+    let mut retries = futures_util::stream::FuturesUnordered::new();
+    let retry = |id: String| async move {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        id
+    };
+    let mut restore = true;
     loop {
-        if !service.peer_hub.has_active_watchers() {
-            service.peer_hub.wait_watchers_activated().await;
-            cursor = (0.0, String::new());
-        } else {
-            let reconnected = if reconnect_rx.has_changed().unwrap_or(false) {
-                let _ = *reconnect_rx.borrow_and_update();
-                true
-            } else {
-                tokio::select! {
-                    () = tokio::time::sleep(Duration::from_millis(350)) => false,
-                    changed = reconnect_rx.changed() => {
-                        let _ = *reconnect_rx.borrow_and_update();
-                        changed.is_ok()
-                    }
+        if restore {
+            let reset = service.peer_hub.has_bridge();
+            match crate::runtime::db_async(&service.database, move |store| {
+                if reset {
+                    peer_sessions::reset_watcher_backoffs(store)?;
                 }
-            };
-            if reconnected {
-                cursor = (0.0, String::new());
-                let _ = db(&service.database, |store| {
-                    peer_sessions::reset_watcher_backoffs(store);
-                    Ok(())
-                });
+                peer_sessions::watcher_targets(store)
+            })
+            .await
+            {
+                Ok(ids) => {
+                    targets.clear();
+                    retries.clear();
+                    pending.extend(ids);
+                    restore = false;
+                }
+                Err(error) => {
+                    tracing::warn!(%error, "failed to restore session watchers");
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                    continue;
+                }
             }
         }
-        let (self_id, self_name) = service.peer_hub.self_identity();
-        let redactor = peer_sessions::host_redactor(&service.providers);
-        let (ready, has_remaining) = db(&service.database, |store| {
-            peer_sessions::collect_ready_watchers(
-                store,
-                &service.runs,
-                &redactor,
-                (&self_id, &self_name),
-                &mut cursor,
-            )
-        })
-        .unwrap_or_else(|_| (Vec::new(), true));
-
-        if !has_remaining && ready.is_empty() {
-            service.peer_hub.set_watchers_active(false);
-            if db(&service.database, peer_sessions::has_any_watchers).unwrap_or(false) {
-                service.peer_hub.activate_watchers();
+        tokio::select! {
+            biased;
+            Some((id, target, result)) = deliveries.next() => {
+                in_flight.remove(&id);
+                if let Err(error) = result {
+                    tracing::warn!(%error, "failed to persist watcher delivery");
+                    retries.push(retry(target));
+                } else {
+                    // Re-read this target to arm backoff or pick up remaining watchers.
+                    pending.push_back(target);
+                }
+                continue;
             }
+            _ = async {
+                if pending.is_empty() {
+                    let mut waits = targets.iter_mut()
+                        .map(|(id, target)| target.wait(&service.state_hub, id))
+                        .collect::<futures_util::stream::FuturesUnordered<_>>();
+                    tokio::select! {
+                        Some(id) = waits.next() => pending.push_back(id),
+                        Some(id) = retries.next() => pending.push_back(id),
+                        ids = service.peer_hub.new_targets() => pending.extend(ids),
+                        Ok(()) = reconnect.changed() => restore = true,
+                    }
+                }
+            }, if in_flight.len() < MAX_DELIVERIES => {}
+        }
+        let Some(target) = pending.pop_front() else {
             continue;
-        }
-
-        for item in ready {
-            let sub_is_self = item.subscriber_host_id == self_id
-                || item.subscriber_host_id.eq_ignore_ascii_case("self")
-                || (self_id == "local"
-                    && (item.subscriber_host_id.eq_ignore_ascii_case("local")
-                        || item.subscriber_host_id == "本机"));
-
-            let outcome = match item.mode {
-                PeerWatchMode::Notice => {
-                    let watcher_notice_id = format!("watcher-{}", item.id);
-                    if sub_is_self {
-                        match db(&service.database, |store| {
-                            peer_sessions::deliver_local_notice_idempotent(
-                                store,
-                                &redactor,
-                                &self_id,
-                                &item.subscriber_session_id,
-                                &item.caller,
-                                &item.summary_text,
-                                (false, Some(&watcher_notice_id)),
-                            )
-                        }) {
-                            Ok(_) => peer_sessions::WatcherDelivery::Delivered,
-                            Err(err) => {
-                                peer_sessions::classify_delivery_error(None, &format!("{err:#}"))
-                            }
-                        }
-                    } else if service.peer_hub.has_bridge() {
-                        match service
-                            .peer_hub
-                            .query(Query::DeliverNotice {
-                                host_id: item.subscriber_host_id.clone(),
-                                session_id: item.subscriber_session_id.clone(),
-                                caller: item.caller.clone(),
-                                text: item.summary_text.clone(),
-                                notice_id: Some(watcher_notice_id),
-                            })
-                            .await
-                        {
-                            Ok(QueryResult::Delivered { .. }) => {
-                                peer_sessions::WatcherDelivery::Delivered
-                            }
-                            Ok(QueryResult::Error { code, message }) => {
-                                peer_sessions::classify_delivery_error(Some(&code), &message)
-                            }
-                            Ok(_) | Err(_) => peer_sessions::WatcherDelivery::TransientFailure,
-                        }
-                    } else {
-                        peer_sessions::WatcherDelivery::TransientFailure
-                    }
+        };
+        let (self_id, self_name) = service.peer_hub.self_identity();
+        let redactor = std::sync::Arc::new(peer_sessions::host_redactor(&service.providers));
+        let (id, secrets) = (target.clone(), redactor.clone());
+        let result = crate::runtime::db_async(&service.database, move |store| {
+            peer_sessions::collect_ready_watchers(store, &id, &secrets, (&self_id, &self_name))
+        })
+        .await;
+        targets.remove(&target);
+        let ready = match result {
+            Ok((ready, next)) => {
+                if let Some(next) = next {
+                    targets.insert(target, next);
                 }
-                PeerWatchMode::Wake => match crate::deliver_caller_message(
-                    &service,
-                    Some(item.subscriber_host_id.clone()),
-                    item.subscriber_session_id.clone(),
-                    Some(format!("watcher-{}", item.id)),
-                    item.caller.clone(),
-                    item.summary_text.clone(),
-                    (None, &peer_sessions::CallerLiveness::none()),
-                )
-                .await
-                {
-                    Ok(_) => peer_sessions::WatcherDelivery::Delivered,
-                    Err(err) => peer_sessions::classify_delivery_error(None, &format!("{err:#}")),
-                },
-            };
-            let _ = db(&service.database, |store| {
-                peer_sessions::record_watcher_delivery(store, &item.id, item.retries, outcome);
-                Ok(())
-            });
+                ready
+            }
+            Err(error) => {
+                tracing::warn!(%error, "failed to settle session watcher");
+                retries.push(retry(target));
+                continue;
+            }
+        };
+        for item in ready {
+            if in_flight.len() == MAX_DELIVERIES && !in_flight.contains(&item.id) {
+                // Any delivery can free a slot, even one for a different target.
+                pending.push_back(item.caller.session_id);
+                break;
+            }
+            if in_flight.insert(item.id.clone()) {
+                deliveries.push(deliver_watcher(&service, item, redactor.clone()));
+            }
         }
     }
+}
+
+async fn deliver_watcher(
+    service: &crate::Service,
+    item: peer_sessions::ReadyWatcherNotification,
+    redactor: std::sync::Arc<crate::redaction::Redactor>,
+) -> (String, String, Result<()>) {
+    let self_id = &item.caller.host_id;
+    let sub_is_self = item.subscriber_host_id == *self_id
+        || item.subscriber_host_id.eq_ignore_ascii_case("self")
+        || (self_id == "local"
+            && (item.subscriber_host_id.eq_ignore_ascii_case("local")
+                || item.subscriber_host_id == "本机"));
+
+    let outcome = match item.mode {
+        PeerWatchMode::Notice => {
+            let watcher_notice_id = format!("watcher-{}", item.id);
+            if sub_is_self {
+                match db(&service.database, |store| {
+                    peer_sessions::deliver_local_notice_idempotent(
+                        store,
+                        &redactor,
+                        self_id,
+                        &item.subscriber_session_id,
+                        &item.caller,
+                        &item.summary_text,
+                        (false, Some(&watcher_notice_id)),
+                    )
+                }) {
+                    Ok(_) => peer_sessions::WatcherDelivery::Delivered,
+                    Err(err) => peer_sessions::classify_delivery_error(None, &format!("{err:#}")),
+                }
+            } else if service.peer_hub.has_bridge() {
+                match service
+                    .peer_hub
+                    .query(Query::DeliverNotice {
+                        host_id: item.subscriber_host_id.clone(),
+                        session_id: item.subscriber_session_id.clone(),
+                        caller: item.caller.clone(),
+                        text: item.summary_text.clone(),
+                        notice_id: Some(watcher_notice_id),
+                    })
+                    .await
+                {
+                    Ok(QueryResult::Delivered { .. }) => peer_sessions::WatcherDelivery::Delivered,
+                    Ok(QueryResult::Error { code, message }) => {
+                        peer_sessions::classify_delivery_error(Some(&code), &message)
+                    }
+                    Ok(_) | Err(_) => peer_sessions::WatcherDelivery::TransientFailure,
+                }
+            } else {
+                peer_sessions::WatcherDelivery::TransientFailure
+            }
+        }
+        PeerWatchMode::Wake => match crate::deliver_caller_message(
+            service,
+            Some(item.subscriber_host_id.clone()),
+            item.subscriber_session_id.clone(),
+            Some(format!("watcher-{}", item.id)),
+            item.caller.clone(),
+            item.summary_text.clone(),
+            (None, &peer_sessions::CallerLiveness::none()),
+        )
+        .await
+        {
+            Ok(_) => peer_sessions::WatcherDelivery::Delivered,
+            Err(err) => peer_sessions::classify_delivery_error(None, &format!("{err:#}")),
+        },
+    };
+    let result = db(&service.database, |store| {
+        peer_sessions::record_watcher_delivery(store, &item.id, item.retries, outcome)
+    });
+    (item.id, item.caller.session_id, result)
 }
 
 fn neutralize_closing_tags(text: &str) -> String {
@@ -3491,6 +3534,207 @@ fn format_ts_in_tz(epoch_secs: f64, tz_raw: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn completed_target(service: &crate::Service, project: &str, hosts: &[&str]) -> String {
+        use continue_protocol::{PeerSessionCaller, Status};
+        let redactor = peer_sessions::host_redactor(&service.providers);
+        db(&service.database, |s| {
+            let target = s.create_session(project.into(), "claude".into())?;
+            s.state(&target.id, Status::Running, None)?;
+            for &host in hosts {
+                let caller = PeerSessionCaller {
+                    host_id: host.into(),
+                    host_name: host.into(),
+                    session_id: "subscriber".into(),
+                    title: "Subscriber".into(),
+                    hop: 0,
+                };
+                peer_sessions::register_local_watcher(
+                    s,
+                    &redactor,
+                    ("local", "Local"),
+                    &target.id,
+                    &caller,
+                    (PeerWatchMode::Notice, None),
+                )?;
+            }
+            s.state(&target.id, Status::Completed, None)?;
+            Ok(target.id)
+        })
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn concurrent_watcher_delivery_bypasses_slow_peer_without_duplicate() {
+        use continue_protocol::peer::WireRequest;
+        let dir = tempfile::tempdir().unwrap();
+        let service = crate::send_admission_tests::service(dir.path());
+        let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+        let _bridge = service
+            .peer_hub
+            .register_bridge("local".into(), "Local".into(), tx)
+            .unwrap();
+        let project = db(&service.database, |s| s.add_project(dir.path())).unwrap();
+        let register = |host: &str| completed_target(&service, &project.id, &[host]);
+        let slow = register("slow");
+        let task = tokio::spawn(run_watcher_loop(service.clone()));
+        for expected in ["slow", "fast", "another"] {
+            if expected != "slow" {
+                // Leave earlier replies outstanding and signal the slow target again.
+                service.peer_hub.activate_watchers(&slow);
+                service.peer_hub.activate_watchers(&register(expected));
+            }
+            let (frame, _) = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+                .await
+                .expect("a slow peer blocked watcher delivery")
+                .unwrap();
+            let request: WireRequest = serde_json::from_slice(&frame).unwrap();
+            assert!(
+                matches!(request.query, Query::DeliverNotice {host_id, ..} if host_id == expected)
+            );
+        }
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn concurrent_watcher_delivery_refills_a_slot_from_another_target() {
+        use continue_protocol::peer::{WireReply, WireRequest};
+        let dir = tempfile::tempdir().unwrap();
+        let service = crate::send_admission_tests::service(dir.path());
+        let project = db(&service.database, |s| s.add_project(dir.path())).unwrap();
+        let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+        let _bridge = service
+            .peer_hub
+            .register_bridge("local".into(), "Local".into(), tx)
+            .unwrap();
+        let mut notice = async || {
+            let (frame, _) = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+                .await
+                .expect("an available delivery slot went unused")
+                .unwrap();
+            let request: WireRequest = serde_json::from_slice(&frame).unwrap();
+            let Query::DeliverNotice { host_id, .. } = request.query else {
+                panic!("expected a watcher notice");
+            };
+            (host_id, request.peer_request_id)
+        };
+        for _ in 0..3 {
+            completed_target(&service, &project.id, &["other"]);
+        }
+        let task = tokio::spawn(run_watcher_loop(service.clone()));
+        let (_, peer_reply_id) = notice().await;
+        assert_eq!(notice().await.0, "other");
+        assert_eq!(notice().await.0, "other");
+
+        let shared = completed_target(&service, &project.id, &["a", "b"]);
+        service.peer_hub.activate_watchers(&shared);
+        let (first, _) = notice().await;
+        // Hold the first subscriber open and release only an unrelated delivery.
+        service.peer_hub.complete_reply(WireReply {
+            peer_reply_id,
+            result: QueryResult::Error {
+                code: "not_found".into(),
+                message: "会话不存在".into(),
+            },
+        });
+        let (second, _) = notice().await;
+        assert!(matches!(
+            (first.as_str(), second.as_str()),
+            ("a", "b") | ("b", "a")
+        ));
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn concurrent_watcher_resubscribe_cannot_hide_project_removal_from_local_wait() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut service = crate::send_admission_tests::service(dir.path());
+        service.read_pool = db(&service.database, |s| s.open_read_pool(1)).unwrap();
+        let project = db(&service.database, |s| s.add_project(dir.path())).unwrap();
+        let id = completed_target(&service, &project.id, &["remote"]);
+        // The turn is complete, but the actor is still busy with background work.
+        let run = crate::runtime::Run {
+            control: tokio::sync::mpsc::channel(1).0,
+            safe_to_close: Default::default(),
+            session_open: Default::default(),
+            last_client_poll: Default::default(),
+            snapshot_cancel: Default::default(),
+        };
+        service.state_hub.attach(&id, &run);
+        let redactor = peer_sessions::host_redactor(&service.providers);
+        let scan = || {
+            db(&service.database, |s| {
+                peer_sessions::collect_ready_watchers(s, &id, &redactor, ("local", "Local"))
+            })
+            .unwrap()
+        };
+        let (ready, watch) = scan();
+        assert!(ready.is_empty());
+        let mut watch = watch.unwrap();
+        let wait = session_status(&service, None, &id, Some(Duration::from_secs(30)));
+        tokio::pin!(wait);
+        assert!(futures_util::poll!(&mut wait).is_pending());
+        // A second read on the only reader must follow the CLI's initial status read.
+        service.read_pool.read(|_| Ok(())).await.unwrap();
+        assert!(futures_util::poll!(&mut wait).is_pending());
+
+        db(&service.database, |s| s.remove_project(&project.id)).unwrap();
+        // Re-arm the watcher before the CLI consumes the same watch notification.
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(2), watch.wait(&service.state_hub, &id))
+                .await
+                .unwrap(),
+            id
+        );
+        let (ready, next) = scan();
+        assert!(
+            ready.is_empty() && next.is_none(),
+            "hidden target stayed armed"
+        );
+        let error = tokio::time::timeout(Duration::from_secs(2), wait)
+            .await
+            .expect("CLI waited for the busy actor")
+            .unwrap_err();
+        assert!(error.to_string().contains("所属项目已隐藏"), "{error:#}");
+        db(&service.database, |s| {
+            assert!(!peer_sessions::watcher_targets(s)?.contains(&id));
+            s.publish_execution(&id);
+            assert!(s.subscribe_execution(&id).borrow().is_none());
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn local_wait_observes_completion_and_returns_current_state_on_timeout() {
+        let dir = tempfile::tempdir().unwrap();
+        let service = crate::send_admission_tests::service(dir.path());
+        let session = db(&service.database, |store| {
+            let project = store.add_project(dir.path())?;
+            let target = store.create_session(project.id, "codex".into())?;
+            store.state(&target.id, continue_protocol::Status::Running, None)?;
+            Ok(target.id)
+        })
+        .unwrap();
+        let (status, timed_out) =
+            session_status(&service, None, &session, Some(Duration::from_millis(5)))
+                .await
+                .unwrap();
+        assert!(timed_out && status.agent_session_busy);
+        let wait = session_status(&service, None, &session, Some(Duration::from_secs(30)));
+        tokio::pin!(wait);
+        assert!(futures_util::poll!(&mut wait).is_pending());
+        db(&service.database, |store| {
+            store.state(&session, continue_protocol::Status::Completed, None)
+        })
+        .unwrap();
+        let (status, timed_out) = tokio::time::timeout(Duration::from_secs(2), wait)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(!timed_out && !status.agent_session_busy);
+        assert_eq!(status.meta.status, continue_protocol::Status::Completed);
+    }
 
     #[test]
     fn cli_parser_supports_status_wait_send_event_and_watch_subcommands() {

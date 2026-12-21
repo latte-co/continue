@@ -1358,6 +1358,26 @@ impl Store {
         summary: Option<String>,
         error_message: Option<String>,
     ) -> Result<()> {
+        let tx = rusqlite::Transaction::new_unchecked(
+            &self.db,
+            rusqlite::TransactionBehavior::Immediate,
+        )?;
+        let changed = self.settle_run_in_tx(run_id, status, summary, error_message)?;
+        tx.commit()?;
+        if changed {
+            self.bump_schedules_hub();
+        }
+        Ok(())
+    }
+
+    // Both normal settlement and queue cancellation update the run and task together.
+    fn settle_run_in_tx(
+        &self,
+        run_id: &str,
+        status: ScheduledRunStatus,
+        summary: Option<String>,
+        error_message: Option<String>,
+    ) -> Result<bool> {
         let row: Option<(String, f64, String)> = self
             .db
             .query_row(
@@ -1367,10 +1387,10 @@ impl Store {
             )
             .optional()?;
         let Some((task_id, started_at, current_status)) = row else {
-            return Ok(());
+            return Ok(false);
         };
         if !matches!(current_status.as_str(), "running" | "waiting") {
-            return Ok(());
+            return Ok(false);
         }
         let finished_at = now();
         let duration_ms = ((finished_at - started_at).max(0.0)) * 1000.0;
@@ -1400,29 +1420,50 @@ impl Store {
             status,
             ScheduledRunStatus::Failed | ScheduledRunStatus::TimedOut
         );
-        if let Ok(task) = self.get_scheduled_task(&task_id) {
-            let new_failures = if status == ScheduledRunStatus::Completed {
-                0
-            } else if is_failure {
-                task.consecutive_failures.saturating_add(1)
-            } else {
-                task.consecutive_failures
-            };
-            let hit_breaker = task.status == ScheduledTaskStatus::Enabled
-                && is_failure
-                && new_failures >= task.max_consecutive_failures;
-            if hit_breaker {
-                let reason = format!(
-                    "连续失败 {} 次已自动暂停（{}）",
-                    new_failures,
-                    clean_summary.as_deref().unwrap_or("执行失败")
-                );
-                self.db.execute(
-                    "UPDATE scheduled_tasks
+        let task = self.get_scheduled_task(&task_id)?;
+        let new_failures = if status == ScheduledRunStatus::Completed {
+            0
+        } else if is_failure {
+            task.consecutive_failures.saturating_add(1)
+        } else {
+            task.consecutive_failures
+        };
+        let hit_breaker = task.status == ScheduledTaskStatus::Enabled
+            && is_failure
+            && new_failures >= task.max_consecutive_failures;
+        if hit_breaker {
+            let reason = format!(
+                "连续失败 {} 次已自动暂停（{}）",
+                new_failures,
+                clean_summary.as_deref().unwrap_or("执行失败")
+            );
+            self.db.execute(
+                "UPDATE scheduled_tasks
                      SET last_run_at=?2, last_run_status=?3, last_run_summary=?4,
                          last_run_duration_ms=?5, consecutive_failures=?6,
                          status='auto_paused', pause_reason=?7, next_run_at=NULL, updated_at=?2
                      WHERE id=?1",
+                params![
+                    task_id,
+                    finished_at,
+                    run_status_to_str(status),
+                    clean_summary,
+                    duration_ms,
+                    new_failures,
+                    reason,
+                ],
+            )?;
+        } else {
+            // Also retire `max_runs` tasks once the quota has been met.
+            let reached_max = task.status == ScheduledTaskStatus::Enabled
+                && task.max_runs.is_some_and(|max| task.run_count >= max);
+            if reached_max {
+                self.db.execute(
+                    "UPDATE scheduled_tasks
+                         SET last_run_at=?2, last_run_status=?3, last_run_summary=?4,
+                             last_run_duration_ms=?5, consecutive_failures=?6,
+                             status='completed', next_run_at=NULL, updated_at=?2
+                         WHERE id=?1",
                     params![
                         task_id,
                         finished_at,
@@ -1430,49 +1471,26 @@ impl Store {
                         clean_summary,
                         duration_ms,
                         new_failures,
-                        reason,
                     ],
                 )?;
             } else {
-                // Also retire `max_runs` tasks once the quota has been met.
-                let reached_max = task.status == ScheduledTaskStatus::Enabled
-                    && task.max_runs.is_some_and(|max| task.run_count >= max);
-                if reached_max {
-                    self.db.execute(
-                        "UPDATE scheduled_tasks
-                         SET last_run_at=?2, last_run_status=?3, last_run_summary=?4,
-                             last_run_duration_ms=?5, consecutive_failures=?6,
-                             status='completed', next_run_at=NULL, updated_at=?2
-                         WHERE id=?1",
-                        params![
-                            task_id,
-                            finished_at,
-                            run_status_to_str(status),
-                            clean_summary,
-                            duration_ms,
-                            new_failures,
-                        ],
-                    )?;
-                } else {
-                    self.db.execute(
-                        "UPDATE scheduled_tasks
+                self.db.execute(
+                    "UPDATE scheduled_tasks
                          SET last_run_at=?2, last_run_status=?3, last_run_summary=?4,
                              last_run_duration_ms=?5, consecutive_failures=?6, updated_at=?2
                          WHERE id=?1",
-                        params![
-                            task_id,
-                            finished_at,
-                            run_status_to_str(status),
-                            clean_summary,
-                            duration_ms,
-                            new_failures,
-                        ],
-                    )?;
-                }
+                    params![
+                        task_id,
+                        finished_at,
+                        run_status_to_str(status),
+                        clean_summary,
+                        duration_ms,
+                        new_failures,
+                    ],
+                )?;
             }
         }
-        self.bump_schedules_hub();
-        Ok(())
+        Ok(true)
     }
 
     pub fn set_task_dedicated_session(&self, task_id: &str, session_id: &str) -> Result<()> {
@@ -1698,18 +1716,35 @@ impl Store {
         }
     }
 
-    /// Cancel a scheduled request ONLY if it is still `pending` in `message_queue`,
-    /// leaving any currently running user turn untouched.
-    pub fn cancel_pending_queued_request(
+    /// Cancel only this pending request and release its run slot in the same commit.
+    /// Return whether a pending queue entry was cancelled. An acknowledged interrupt
+    /// also settles a request that has already left the queue.
+    pub fn settle_scheduled_timeout(
         &self,
+        run_id: &str,
         session_id: &str,
         request_id: &str,
+        interrupted: bool,
+        note: String,
     ) -> Result<bool> {
-        let changed = self.db.execute(
+        let tx = self.db.unchecked_transaction()?;
+        let cancelled = tx.execute(
             "UPDATE message_queue SET status='cancelled' WHERE session_id=?1 AND request_id=?2 AND status='pending'",
             params![session_id, request_id],
-        )?;
-        Ok(changed > 0)
+        )? > 0;
+        if !cancelled && !interrupted {
+            return Ok(false);
+        }
+        let changed =
+            self.settle_run_in_tx(run_id, ScheduledRunStatus::TimedOut, None, Some(note))?;
+        tx.commit()?;
+        if cancelled {
+            self.publish_execution(session_id);
+        }
+        if changed {
+            self.bump_schedules_hub();
+        }
+        Ok(cancelled)
     }
 
     /// True if a subsequent user/scheduled turn has started after `request_id` in `session_id`.

@@ -191,14 +191,6 @@ pub struct Run {
     pub snapshot_cancel: Arc<AtomicBool>,
 }
 
-pub fn touch_session(runs: &Runs, id: &str) {
-    if let Ok(map) = runs.lock()
-        && let Some(run) = map.get(id)
-        && let Ok(mut guard) = run.last_client_poll.lock()
-    {
-        *guard = Some(tokio::time::Instant::now());
-    }
-}
 pub struct SendTurn {
     pub request_id: String,
     pub text: String,
@@ -264,6 +256,9 @@ pub enum Control {
         name: String,
         reply: oneshot::Sender<Option<agents::NativeSkillEntry>>,
     },
+    QueueCancelled {
+        request_id: String,
+    },
     Queue {
         action: QueueAction,
         reply: oneshot::Sender<Result<Response, String>>,
@@ -325,8 +320,12 @@ pub fn db<T>(database: &Database, f: impl FnOnce(&mut Store) -> Result<T>) -> Re
     })?;
     let wait_ms = wait_started.elapsed().as_millis() as u64;
     let exec_started = Instant::now();
+    let before = guard.db.total_changes();
     let result = f(&mut guard);
-    guard.publish_state_seq();
+    // A fallible operation may already have committed an earlier transaction.
+    if guard.db.total_changes() != before {
+        guard.publish_state_seq();
+    }
     let exec_ms = exec_started.elapsed().as_millis() as u64;
     if wait_ms >= 200 || exec_ms >= 500 {
         tracing::warn!(
@@ -400,16 +399,11 @@ pub fn project_agent_sessions(
 }
 
 /// Attach live process evidence to all session projections, never to the database.
-pub fn project_session_state(runs: &Runs, response: &mut Response) -> Result<()> {
-    let map = runs.lock().map_err(|_| anyhow::anyhow!("执行状态锁异常"))?;
+pub fn project_session_state(hub: &crate::store::StateHub, response: &mut Response) {
     let project = |session: &mut Session| {
-        let run = map.get(&session.id).filter(|run| !run.control.is_closed());
-        session.agent_session_open =
-            Some(run.is_some_and(|run| run.session_open.load(Ordering::SeqCst)));
-        session.agent_session_busy = Some(
-            run.is_some_and(|run| !run.safe_to_close.load(Ordering::SeqCst))
-                || session.status.active(),
-        );
+        let (open, busy) = hub.runtime_status(&session.id, &session.status);
+        session.agent_session_open = Some(open);
+        session.agent_session_busy = Some(busy);
     };
     match response {
         Response::Session { session }
@@ -425,13 +419,9 @@ pub fn project_session_state(runs: &Runs, response: &mut Response) -> Result<()>
             patches, upserts, ..
         } => {
             for patch in patches {
-                let run = map.get(&patch.id).filter(|run| !run.control.is_closed());
-                patch.agent_session_open =
-                    Some(run.is_some_and(|run| run.session_open.load(Ordering::SeqCst)));
-                patch.agent_session_busy = Some(
-                    run.is_some_and(|run| !run.safe_to_close.load(Ordering::SeqCst))
-                        || patch.status.active(),
-                );
+                let (open, busy) = hub.runtime_status(&patch.id, &patch.status);
+                patch.agent_session_open = Some(open);
+                patch.agent_session_busy = Some(busy);
             }
             for upsert in upserts {
                 project(&mut upsert.session);
@@ -439,7 +429,6 @@ pub fn project_session_state(runs: &Runs, response: &mut Response) -> Result<()>
         }
         _ => {}
     }
-    Ok(())
 }
 
 /// Legacy test callers reserve before any asynchronous submission work. The
@@ -885,8 +874,48 @@ pub async fn refresh_titles(
             .collect::<Vec<_>>()
     })
     .await?;
-    let current = runs.lock().map_err(|_| anyhow::anyhow!("执行状态锁异常"))?;
-    let fresh = db(database, |s| {
+    apply_refreshed_titles(database, runs, titles, response)
+}
+
+fn apply_refreshed_titles(
+    database: &Database,
+    runs: &Runs,
+    titles: Vec<(TitleSource, agents::NativeTitle)>,
+    response: &mut Response,
+) -> Result<()> {
+    if titles.is_empty() {
+        return Ok(());
+    }
+    let fresh = {
+        // Optional metadata must never hold Runs while waiting for a SQLite writer.
+        let s = match database.try_lock() {
+            Ok(store) => store,
+            Err(std::sync::TryLockError::WouldBlock) => return Ok(()),
+            Err(_) => bail!("存储锁异常"),
+        };
+        let timeout_ms: u32 =
+            s.db.pragma_query_value(None, "busy_timeout", |r| r.get(0))?;
+        s.db.busy_timeout(Duration::ZERO)?;
+        let tx =
+            rusqlite::Transaction::new_unchecked(&s.db, rusqlite::TransactionBehavior::Immediate);
+        s.db.busy_timeout(Duration::from_millis(timeout_ms.into()))?;
+        let tx = match tx {
+            Ok(tx) => tx,
+            Err(error)
+                if matches!(
+                    error.sqlite_error_code(),
+                    Some(rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked)
+                ) =>
+            {
+                return Ok(());
+            }
+            Err(error) => return Err(error.into()),
+        };
+        let current = match runs.try_lock() {
+            Ok(current) => current,
+            Err(std::sync::TryLockError::WouldBlock) => return Ok(()),
+            Err(_) => bail!("执行状态锁异常"),
+        };
         let mut fresh = HashMap::new();
         for (source, title) in titles {
             let observed = source.session;
@@ -915,8 +944,11 @@ pub async fn refresh_titles(
             }
             fresh.insert(session.id.clone(), session);
         }
-        Ok(fresh)
-    })?;
+        drop(current);
+        tx.commit()?;
+        s.publish_state_seq();
+        fresh
+    };
     let update = |session: &mut Session| {
         if let Some(fresh) = fresh.get(&session.id) {
             session.title.clone_from(&fresh.title);
@@ -975,7 +1007,7 @@ fn control_for(
     path: String,
     allow_continuation: bool,
 ) -> Result<mpsc::Sender<Control>> {
-    let unconfirmed_reason = db(&database, |s| {
+    let (unconfirmed_reason, state_hub) = db(&database, |s| {
         if let Some((parent, _)) = s.side_parent(&session.id)?
             && s.session(&parent)?.archived
         {
@@ -984,7 +1016,7 @@ fn control_for(
         if s.session(&session.id)?.archived {
             bail!("请先取消归档再打开 Agent 会话或发送消息");
         }
-        s.unconfirmed_agent_close(&session.id)
+        Ok((s.unconfirmed_agent_close(&session.id)?, s.state_hub()))
     })?;
     if let Some(reason) = unconfirmed_reason
         && !(allow_continuation
@@ -1004,17 +1036,17 @@ fn control_for(
         let session_open = Arc::new(AtomicBool::new(false));
         let last_client_poll = Arc::new(Mutex::new(Some(tokio::time::Instant::now())));
         let snapshot_cancel = Arc::new(AtomicBool::new(false));
-        map.insert(
-            session.id.clone(),
-            Run {
-                control: tx.clone(),
-                safe_to_close: safe_to_close.clone(),
-                session_open: session_open.clone(),
-                last_client_poll: last_client_poll.clone(),
-                snapshot_cancel: snapshot_cancel.clone(),
-            },
-        );
+        let run = Run {
+            control: tx.clone(),
+            safe_to_close: safe_to_close.clone(),
+            session_open: session_open.clone(),
+            last_client_poll: last_client_poll.clone(),
+            snapshot_cancel: snapshot_cancel.clone(),
+        };
+        state_hub.attach(&session.id, &run);
+        map.insert(session.id.clone(), run);
         tokio::spawn(actor(
+            state_hub,
             database,
             runs.clone(),
             binary,
@@ -1083,6 +1115,22 @@ pub async fn archive(
         })?;
     }
     db(database, |s| s.archive_session(id, archived))
+}
+
+/// The durable cancellation already won. Drop any cached launch config and
+/// recheck the next queue entry even when the actor has no more native events.
+pub async fn queue_cancelled(runs: &Runs, session_id: &str, request_id: &str) {
+    let control = runs
+        .lock()
+        .ok()
+        .and_then(|map| map.get(session_id).map(|run| run.control.clone()));
+    if let Some(control) = control {
+        let _ = control
+            .send(Control::QueueCancelled {
+                request_id: request_id.into(),
+            })
+            .await;
+    }
 }
 
 /// True if `id` currently has a live runtime actor registered in `runs`.
@@ -3093,6 +3141,7 @@ async fn accept_turn(
         admission,
         None,
         None,
+        None,
         on_admitted,
     )
     .await
@@ -3140,6 +3189,7 @@ async fn accept_turn_with_peer_guard(
     turn: SendTurn,
     session_open: &Arc<AtomicBool>,
     admission: Option<&Guard>,
+    queued_revision: Option<u32>,
     peer_guard: Option<(tokio::time::Instant, &crate::peer_sessions::CallerLiveness)>,
     snapshot_cancel: Option<&Arc<AtomicBool>>,
     on_admitted: impl FnOnce(),
@@ -3217,6 +3267,20 @@ async fn accept_turn_with_peer_guard(
         closed?;
     }
     let promote_close = process.is_none();
+    let begin = |s: &mut Store, check: &dyn Fn() -> Result<()>| {
+        s.begin_with_source_and_promote_checked(
+            &session.id,
+            &turn.request_id,
+            &turn.text,
+            turn.model.as_deref(),
+            config.effort,
+            turn.fingerprint.as_deref(),
+            config.permission_mode.as_deref(),
+            promote_close,
+            queued_revision,
+            check,
+        )
+    };
     let begin_res = if let Some((dl, liveness)) = peer_guard {
         const TIMEOUT_MSG: &str = "目标对话繁忙，跨会话投递准入超时，消息未投递；请稍后重试";
         db(database, |s| {
@@ -3225,19 +3289,7 @@ async fn accept_turn_with_peer_guard(
                 Some(dl),
                 liveness,
                 TIMEOUT_MSG,
-                |s, check| {
-                    s.begin_with_source_and_promote_checked(
-                        &session.id,
-                        &turn.request_id,
-                        &turn.text,
-                        turn.model.as_deref(),
-                        config.effort,
-                        turn.fingerprint.as_deref(),
-                        config.permission_mode.as_deref(),
-                        promote_close,
-                        check,
-                    )
-                },
+                begin,
             )
         })
         .map_err(|err| {
@@ -3248,18 +3300,7 @@ async fn accept_turn_with_peer_guard(
             }
         })
     } else {
-        db(database, |s| {
-            s.begin_with_source_and_promote(
-                &session.id,
-                &turn.request_id,
-                &turn.text,
-                turn.model.as_deref(),
-                config.effort,
-                turn.fingerprint.as_deref(),
-                config.permission_mode.as_deref(),
-                promote_close,
-            )
-        })
+        db(database, |s| begin(s, &|| Ok(())))
     };
     let Some(source_user_seq) = begin_res? else {
         return Ok(false);
@@ -3600,6 +3641,7 @@ async fn receive_turn_with_peer_guard(
         turn,
         session_open,
         Some(admission),
+        None,
         peer_guard,
         snapshot_cancel,
         on_admitted,
@@ -3643,7 +3685,7 @@ async fn read_actor_snapshot(
         let queue_empty = if queue_paused {
             true
         } else {
-            d.queued(&sid)?.is_empty()
+            !d.has_pending_queue(&sid)?
         };
         let unconfirmed_close = d.unconfirmed_agent_close(&sid)?.is_some();
         let pending_side_write = d.pending_side_write(&sid)?.is_some();
@@ -3660,6 +3702,7 @@ async fn read_actor_snapshot(
 
 #[allow(clippy::too_many_arguments)]
 async fn actor(
+    state_hub: Arc<crate::store::StateHub>,
     database: Database,
     runs: Runs,
     binary: String,
@@ -3673,13 +3716,13 @@ async fn actor(
 ) {
     struct Immediate {
         turn: SendTurn,
+        revision: u32,
         reply: oneshot::Sender<Result<Response, String>>,
         deadline: tokio::time::Instant,
     }
     let mut immediate: Option<Immediate> = None;
     let mut forwarded = ForwardedInputs::default();
-    let (state_hub, read_pool) = db(&database, |s| Ok((s.state_hub(), s.shared_read_pool())))
-        .unwrap_or_else(|_| (Arc::default(), None));
+    let read_pool = db(&database, |s| Ok(s.shared_read_pool())).unwrap_or_default();
     let mut previous_status = Some(session.status.clone());
     let mut last_reported_open: Option<bool> = None;
     let mut post_turn_bg_process_id: Option<u64> = None;
@@ -3691,6 +3734,11 @@ async fn actor(
     let mut pending_pre_launch_stop: Option<PendingPreLaunchStop> = None;
     let idle_ttl = idle_session_ttl();
     let secret_lease = crate::peer_sessions::ActiveSecretLease::new();
+    let set_safe = |safe| {
+        if safe_to_close.swap(safe, Ordering::SeqCst) != safe {
+            state_hub.actor_changed(&session.id);
+        }
+    };
     loop {
         secret_lease.sync_live(
             process
@@ -3724,6 +3772,7 @@ async fn actor(
                 .map(|p| p.deadline)
                 .min()
         });
+        let mut content_only = false;
         let result: Result<()> = tokio::select! {
             control = controls.recv() => match control {
                 Some(Control::TitleContext { reply }) => {
@@ -3739,7 +3788,7 @@ async fn actor(
                     Ok(())
                 }
                 Some(Control::RenameTitle {title,reply}) => {
-                    safe_to_close.store(false, Ordering::SeqCst);
+                    set_safe(false);
                     if let Some(p)=process.as_mut().filter(|p|p.state.ready) {
                         if p.rename_reply.is_some() {let _=reply.send(Err("标题修改结果待确认，请稍后重试".into()));Ok(())}
                         else {
@@ -4117,7 +4166,7 @@ async fn actor(
                     match prepared {
                         Err(error) => { let _=reply.send(Err(error.to_string())); Ok(()) },
                         Ok(turn) => {
-                            immediate=Some(Immediate {turn,reply,deadline:tokio::time::Instant::now()+Duration::from_secs(8)});
+                            immediate=Some(Immediate {turn,revision,reply,deadline:tokio::time::Instant::now()+Duration::from_secs(8)});
                             let must_reset_for_forwarded = interrupt
                                 && !forwarded.is_empty()
                                 && process.as_ref().is_none_or(|p| {
@@ -4182,6 +4231,15 @@ async fn actor(
                         }
                     }
                 }.await,
+                Some(Control::QueueCancelled { request_id }) => {
+                    queued_configs.remove(&request_id);
+                    if immediate.as_ref().is_some_and(|p| p.turn.request_id == request_id)
+                        && let Some(pending) = immediate.take()
+                    {
+                        let _ = pending.reply.send(Err("排队消息已取消".into()));
+                    }
+                    Ok(())
+                }
                 Some(Control::Queue { action, reply }) => {
                     let result = db(&database, |d| {
                         if immediate.is_some() { bail!("正在发送，请稍后操作队列"); }
@@ -4211,17 +4269,15 @@ async fn actor(
                         d.queue_snapshot(&session.id)
                     });
                     let queue_idle = db(&database, |d| {
-                        Ok(d.queue_state(&session.id)?.0 || d.queued(&session.id)?.is_empty())
+                        Ok(d.queue_state(&session.id)?.0 || !d.has_pending_queue(&session.id)?)
                     })
                     .unwrap_or(false);
-                    safe_to_close.store(
-                        pending_pre_launch_stop.is_none()
+                    let safe = pending_pre_launch_stop.is_none()
                             && queue_idle
                             && immediate.is_none()
                             && forwarded.is_empty()
-                            && process.as_ref().is_none_or(Process::idle_for_close),
-                        Ordering::SeqCst,
-                    );
+                            && process.as_ref().is_none_or(Process::idle_for_close);
+                    set_safe(safe);
                     let _=reply.send(result.map_err(|e|e.to_string()));
                     Ok(())
                 }
@@ -4236,27 +4292,26 @@ async fn actor(
                             "目标对话繁忙，跨会话投递准入超时，消息未投递；请稍后重试".into(),
                         );
                         let _ = reply.send(Err(err));
-                        drop(admission);
-                        continue;
-                    }
-                    safe_to_close.store(false, Ordering::SeqCst);
-                    secret_lease.pin_config(&turn.config);
-                    let mut reply = Some(reply);
-                    let peer_guard = start_deadline.map(|dl| (dl, &caller_liveness));
-                    let result = receive_turn_with_peer_guard(&mut process, &database, &binary, &session, &path, turn, &session_open, allow_queue, !forwarded.is_empty() || immediate.is_some(), pending_pre_launch_stop.is_some(), &mut queued_configs, &admission, peer_guard, Some(&snapshot_cancel), || {
-                        if let Some(reply) = reply.take() {
-                            let _ = reply.send(Ok(Response::Accepted { duplicate: false }));
+                    } else {
+                        set_safe(false);
+                        secret_lease.pin_config(&turn.config);
+                        let mut reply = Some(reply);
+                        let peer_guard = start_deadline.map(|dl| (dl, &caller_liveness));
+                        let result = receive_turn_with_peer_guard(&mut process, &database, &binary, &session, &path, turn, &session_open, allow_queue, !forwarded.is_empty() || immediate.is_some(), pending_pre_launch_stop.is_some(), &mut queued_configs, &admission, peer_guard, Some(&snapshot_cancel), || {
+                            if let Some(reply) = reply.take() {
+                                let _ = reply.send(Ok(Response::Accepted { duplicate: false }));
+                            }
+                        }).await;
+                        if let Some(reply) = reply {
+                            let _ = reply.send(result);
+                        } else if let Err(error) = result
+                            && let Some(stop_err) = error.downcast_ref::<PreLaunchStopPersistError>()
+                        {
+                            pending_pre_launch_stop = Some(PendingPreLaunchStop {
+                                request_id: stop_err.request_id.clone(),
+                                initial_error: Some(stop_err.message.clone()),
+                            });
                         }
-                    }).await;
-                    if let Some(reply) = reply {
-                        let _ = reply.send(result);
-                    } else if let Err(error) = result
-                        && let Some(stop_err) = error.downcast_ref::<PreLaunchStopPersistError>()
-                    {
-                        pending_pre_launch_stop = Some(PendingPreLaunchStop {
-                            request_id: stop_err.request_id.clone(),
-                            initial_error: Some(stop_err.message.clone()),
-                        });
                     }
                     // The decoded attempt ends here, not when its sender times out.
                     drop(admission);
@@ -4264,7 +4319,7 @@ async fn actor(
                 }
                 Some(Control::Cancel { reply, only_if_idle }) => {
                     if !only_if_idle { forwarded.clear(); let _=db(&database,|d|d.uncertain_forwarded(&session.id)); }
-                    if only_if_idle && (pending_pre_launch_stop.is_some() || immediate.is_some() || !forwarded.is_empty() || process.as_ref().is_some_and(|p| p.turn_active || p.interrupt_ack_pending || !p.state.pending.is_empty() || !p.adapter.can_reconfigure()) || db(&database,|d|Ok(!d.queue_state(&session.id)?.0 && !d.queued(&session.id)?.is_empty())).unwrap_or(true)) {
+                    if only_if_idle && (pending_pre_launch_stop.is_some() || immediate.is_some() || !forwarded.is_empty() || process.as_ref().is_some_and(|p| p.turn_active || p.interrupt_ack_pending || !p.state.pending.is_empty() || !p.adapter.can_reconfigure()) || db(&database,|d|Ok(!d.queue_state(&session.id)?.0 && d.has_pending_queue(&session.id)?)).unwrap_or(true)) {
                         if let Some(reply) = reply { let _ = reply.send(Err("会话有运行任务、审批或后台任务，请确认后关闭".into())); }
                         continue;
                     }
@@ -4280,7 +4335,7 @@ async fn actor(
                     let close_unconfirmed = if let Some(p) = process.as_mut() {
                         let result = p.close_confirmed(&database, &session.id).await;
                         if let Err(error) = &result && !p.close_started {
-                            safe_to_close.store(false, Ordering::SeqCst);
+                            set_safe(false);
                             if let Some(reply) = reply { let _ = reply.send(Err(error.to_string())); }
                             continue;
                         }
@@ -4302,7 +4357,7 @@ async fn actor(
                         })
                         .await
                         {
-                            safe_to_close.store(false, Ordering::SeqCst);
+                            set_safe(false);
                             if let Some(reply) = reply {
                                 let _ = reply.send(Err(format!("停止状态保存失败：{error}")));
                             }
@@ -4457,6 +4512,9 @@ async fn actor(
                             }
                         }
                     }
+                    content_only = !actions.is_empty() && actions.iter().all(|a| matches!(a,
+                        Action::Event(EventKind::Text { .. } | EventKind::Progress { .. } | EventKind::Usage { .. })
+                    ));
                     let consumed: Vec<_> = actions.iter().filter_map(|action| match action {
                         Action::InputsConsumed(ids) => Some(ids.as_slice()), _ => None,
                     }).flatten().cloned().chain(actions.iter().filter_map(|action| match action {
@@ -4533,7 +4591,7 @@ async fn actor(
                     && agents::codex_jobs::registry()
                         .scope_confirmed(&agents::codex_jobs::JobScope::session(&session.id))
                     && db(&database, |s| {
-                        Ok((s.queue_state(&session.id)?.0 || s.queued(&session.id)?.is_empty())
+                        Ok((s.queue_state(&session.id)?.0 || !s.has_pending_queue(&session.id)?)
                             && s.pending_side_write(&session.id)?.is_none()
                             && s.unconfirmed_agent_close(&session.id)?.is_none()
                             && !s.session(&session.id)?.status.active())
@@ -4554,7 +4612,7 @@ async fn actor(
                 {
                     let closed = p.close_confirmed(&database, &session.id).await;
                     if closed.is_err() && !p.close_started {
-                        safe_to_close.store(false, Ordering::SeqCst);
+                        set_safe(false);
                         continue;
                     }
                     process = None;
@@ -4572,6 +4630,24 @@ async fn actor(
                 Ok(())
             },
         };
+        // A streaming batch cannot advance the queue during an ordinary active turn.
+        // Every control message, error and turn boundary still reconciles from storage.
+        if content_only
+            && result.is_ok()
+            && previous_status == Some(Status::Running)
+            && opening.is_empty()
+            && immediate.is_none()
+            && forwarded.is_empty()
+            && pending_pre_launch_stop.is_none()
+            && process.as_ref().is_some_and(|p| {
+                p.turn_active
+                    && !p.stopping
+                    && p.deferred_terminal_state.is_none()
+                    && p.completed_stop_reply.is_none()
+            })
+        {
+            continue;
+        }
         if let Err(error) = result {
             let redacted_chain = process
                 .as_ref()
@@ -4626,7 +4702,7 @@ async fn actor(
                         if let Some(reply) = stop_reply.take() {
                             let _ = reply.send(Err(error.to_string()));
                         }
-                        safe_to_close.store(false, Ordering::SeqCst);
+                        set_safe(false);
                         for reply in opening.drain(..) {
                             let _ = reply.send(Err(error.to_string()));
                         }
@@ -4876,7 +4952,7 @@ async fn actor(
                         {
                             bail!("当前执行异常，发送消息保留在队列");
                         }
-                        accept_turn_with_peer_guard(
+                        let admitted = accept_turn_with_peer_guard(
                             &mut process,
                             &database,
                             &binary,
@@ -4885,6 +4961,7 @@ async fn actor(
                             pending.turn,
                             &session_open,
                             None,
+                            Some(pending.revision),
                             None,
                             Some(&snapshot_cancel),
                             || {
@@ -4899,6 +4976,9 @@ async fn actor(
                             },
                         )
                         .await?;
+                        if !admitted {
+                            bail!("消息已开始执行、移除或更新，请刷新队列");
+                        }
                         let sid = session.id.clone();
                         let remaining_ids: std::collections::HashSet<String> =
                             actor_read(&read_pool, &database, move |d| {
@@ -4946,7 +5026,7 @@ async fn actor(
                     actor_read(&read_pool, &database, move |d| {
                         let st = d.session(&sid)?.status;
                         let p = d.queue_state(&sid)?.0;
-                        let empty = if p { true } else { d.queued(&sid)?.is_empty() };
+                        let empty = if p { true } else { !d.has_pending_queue(&sid)? };
                         Ok((st, p, empty))
                     })
                     .await?
@@ -4985,6 +5065,7 @@ async fn actor(
                     },
                     &session_open,
                     None,
+                    Some(entry.revision),
                     None,
                     Some(&snapshot_cancel),
                     || {},
@@ -5081,7 +5162,7 @@ async fn actor(
         let cur_open = session_open.load(Ordering::SeqCst);
         if prev_safe != is_safe_to_close || last_reported_open != Some(cur_open) {
             last_reported_open = Some(cur_open);
-            state_hub.bump_runtime(&session.id);
+            state_hub.actor_changed(&session.id);
         }
         let process_idle_candidate = is_safe_to_close
             && opening.is_empty()
@@ -5167,7 +5248,7 @@ async fn actor(
     if let Some(p) = process.as_mut() {
         let _ = p.close_confirmed(&database, &session.id).await;
     }
-    state_hub.bump_runtime(&session.id);
+    state_hub.detach(&session.id, &safe_to_close);
 }
 async fn deadline(at: Option<tokio::time::Instant>) {
     match at {
@@ -5462,6 +5543,171 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn concurrent_timeout_and_queue_admission_have_one_winner() {
+        for cancel_first in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = tempfile::tempdir().unwrap();
+            let (store, session, task, run_id, request_id) =
+                crate::scheduler::tests::scheduled_fixture(dir.path(), root.path());
+            let turn = SendTurn {
+                request_id: request_id.clone(),
+                text: "scheduled".into(),
+                model: None,
+                fingerprint: None,
+                config: crate::providers::ProviderStore::open(dir.path())
+                    .unwrap()
+                    .turn_config("claude", None, None)
+                    .unwrap(),
+            };
+            store.enqueue(&session.id, &turn).unwrap();
+            let database = Arc::new(Mutex::new(store));
+            let (selected, selection) = oneshot::channel();
+            let (cancelled, cancellation) = oneshot::channel();
+            let actor = async {
+                let (entry, _) = db(&database, |s| Ok(s.queued(&session.id)?.remove(0))).unwrap();
+                if cancel_first {
+                    // Resume with a stale snapshot, as in both FIFO and stop-and-send.
+                    selected.send(()).unwrap();
+                    cancellation.await.unwrap();
+                    let mut process = None;
+                    let admitted = accept_turn_with_peer_guard(
+                        &mut process,
+                        &database,
+                        "must-not-launch",
+                        &session,
+                        &root.path().to_string_lossy(),
+                        turn,
+                        &Arc::new(AtomicBool::new(false)),
+                        None,
+                        Some(entry.revision),
+                        None,
+                        None,
+                        || panic!("cancelled request reached launch"),
+                    )
+                    .await
+                    .unwrap();
+                    assert!(!admitted && process.is_none());
+                } else {
+                    let admitted = db(&database, |s| {
+                        s.begin_with_source_and_promote_checked(
+                            &session.id,
+                            &request_id,
+                            &entry.text,
+                            None,
+                            None,
+                            None,
+                            None,
+                            false,
+                            Some(entry.revision),
+                            &|| Ok(()),
+                        )
+                    })
+                    .unwrap();
+                    assert!(admitted.is_some());
+                    selected.send(()).unwrap();
+                    cancellation.await.unwrap();
+                }
+            };
+            let timeout = async {
+                selection.await.unwrap();
+                let won = db(&database, |s| {
+                    s.settle_scheduled_timeout(
+                        &run_id,
+                        &session.id,
+                        &request_id,
+                        false,
+                        "timeout".into(),
+                    )
+                })
+                .unwrap();
+                assert_eq!(won, cancel_first);
+                cancelled.send(()).unwrap();
+            };
+            tokio::join!(actor, timeout);
+            db(&database, |s| {
+                assert!(s.queued(&session.id)?.is_empty());
+                assert_eq!(s.has_admitted_request(&session.id)?, !cancel_first);
+                assert_eq!(s.session(&session.id)?.status.active(), !cancel_first);
+                let users = s
+                    .events(&session.id, 0.0)?
+                    .0
+                    .into_iter()
+                    .filter(|e| matches!(e.event, EventKind::User { .. }))
+                    .count();
+                assert_eq!(users, usize::from(!cancel_first));
+                let current = s.get_scheduled_task(&task.id)?;
+                if cancel_first {
+                    assert_eq!(
+                        current.last_run_status,
+                        Some(continue_protocol::ScheduledRunStatus::TimedOut)
+                    );
+                    assert_eq!(current.active_runs, 0);
+                } else {
+                    assert_eq!(
+                        current.active_runs, 1,
+                        "admitted turns require an interrupt"
+                    );
+                }
+                Ok(())
+            })
+            .unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn concurrent_first_send_expires_in_mailbox_and_releases_busy_state() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("state.sqlite")).unwrap();
+        let project = store.add_project(dir.path()).unwrap();
+        let session = store.create_session(project.id, "claude".into()).unwrap();
+        let hub = store.state_hub();
+        let mut changes = store.subscribe_execution(&session.id);
+        let database = Arc::new(Mutex::new(store));
+        let runs: Runs = Arc::default();
+        let control = control_for(
+            database.clone(),
+            runs.clone(),
+            "must-not-launch".into(),
+            session.clone(),
+            project.path,
+            true,
+        )
+        .unwrap();
+        assert!(hub.runtime_status(&session.id, &session.status).1);
+        let (reply, rx) = oneshot::channel();
+        control
+            .send(Control::Send {
+                turn: SendTurn {
+                    request_id: "expired".into(),
+                    text: "once".into(),
+                    model: None,
+                    fingerprint: None,
+                    config: crate::providers::ProviderStore::open(dir.path())
+                        .unwrap()
+                        .turn_config("claude", None, None)
+                        .unwrap(),
+                },
+                allow_queue: true,
+                admission: Guard::reserve(&database, "expired").unwrap(),
+                start_deadline: Some(tokio::time::Instant::now()),
+                caller_liveness: crate::peer_sessions::CallerLiveness::none(),
+                reply,
+            })
+            .await
+            .unwrap();
+        assert!(rx.await.unwrap().unwrap_err().is::<SendNotAdmitted>());
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while hub.runtime_status(&session.id, &session.status).1 {
+                changes.changed().await.unwrap();
+            }
+        })
+        .await
+        .expect("rejected first send left an idle actor busy");
+        assert!(db(&database, |s| s.request_identity_absent("expired")).unwrap());
+        assert!(close(&database, &runs, &session.id, true).await.unwrap());
+    }
+
+    #[tokio::test]
     async fn send_reply_preserves_terminal_rejection_and_full_channel_checks_identity() {
         let dir = tempfile::tempdir().unwrap();
         let store = Store::open(&dir.path().join("state.sqlite")).unwrap();
@@ -5750,7 +5996,7 @@ mod tests {
         }
         expected.sort();
         let mut page = project_agent_sessions(&database, &runs, &project.id, None).unwrap();
-        project_session_state(&runs, &mut page).unwrap();
+        project_session_state(&database.lock().unwrap().state_hub(), &mut page);
         let Response::ProjectAgentSessions {
             sessions,
             next: Some(cursor),
@@ -6303,6 +6549,132 @@ mod tests {
         assert!(runs.lock().unwrap().is_empty());
     }
     #[test]
+    fn concurrent_title_refresh_defers_while_another_connection_writes() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("titles.db");
+        let store = Store::open(&file).unwrap();
+        let project = store.add_project(dir.path()).unwrap();
+        let mut session = store.create_session(project.id, "claude".into()).unwrap();
+        session.native_id = Some("native-1".into());
+        store.save(&session).unwrap();
+        let database = Arc::new(Mutex::new(store));
+        let runs: Runs = Arc::default();
+        let refresh = || {
+            let source = TitleSource {
+                session: session.clone(),
+                path: project.path.clone(),
+                former_paths: vec![],
+                config: None,
+                control: None,
+                fingerprint: None,
+                allow_legacy_cli: true,
+            };
+            let title = agents::NativeTitle {
+                text: "Imported title".into(),
+                custom: true,
+            };
+            apply_refreshed_titles(
+                &database,
+                &runs,
+                vec![(source, title)],
+                &mut Response::Session {
+                    session: session.clone(),
+                },
+            )
+        };
+        let writer = rusqlite::Connection::open(&file).unwrap();
+        writer.execute_batch("BEGIN IMMEDIATE").unwrap();
+        let (done, result) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            scope.spawn(|| done.send(refresh()).unwrap());
+            result
+                .recv_timeout(Duration::from_secs(2))
+                .expect("refresh waited for SQLite")
+                .unwrap();
+        });
+        assert!(runs.try_lock().is_ok());
+        db(&database, |s| {
+            assert_eq!(s.session(&session.id)?.title, session.title);
+            assert_eq!(
+                s.db.pragma_query_value(None, "busy_timeout", |r| r.get::<_, u32>(0))?,
+                5000
+            );
+            Ok(())
+        })
+        .unwrap();
+        writer.execute_batch("ROLLBACK").unwrap();
+        refresh().unwrap();
+        assert_eq!(
+            db(&database, |s| s.session(&session.id)).unwrap().title,
+            "Imported title"
+        );
+    }
+
+    #[test]
+    fn title_refresh_skips_contended_registry_and_rechecks_ownership() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("titles.db")).unwrap();
+        let project = store.add_project(dir.path()).unwrap();
+        let mut session = store.create_session(project.id, "claude".into()).unwrap();
+        session.native_id = Some("native-1".into());
+        store.save(&session).unwrap();
+        let database = Arc::new(Mutex::new(store));
+        let runs: Runs = Arc::default();
+        let source = || TitleSource {
+            session: session.clone(),
+            path: project.path.clone(),
+            former_paths: vec![],
+            config: None,
+            control: None,
+            fingerprint: None,
+            allow_legacy_cli: true,
+        };
+        let title = || agents::NativeTitle {
+            text: "Stale file title".into(),
+            custom: true,
+        };
+        let mut response = Response::Session {
+            session: session.clone(),
+        };
+        let (control, _rx) = mpsc::channel(1);
+        let (done, result) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            let mut actors = runs.lock().unwrap();
+            scope.spawn(|| {
+                done.send(apply_refreshed_titles(
+                    &database,
+                    &runs,
+                    vec![(source(), title())],
+                    &mut response,
+                ))
+                .unwrap();
+            });
+            result
+                .recv_timeout(Duration::from_secs(3))
+                .expect("writer waited for Runs")
+                .unwrap();
+            // The session opened after the file read. Its new owner wins.
+            actors.insert(
+                session.id.clone(),
+                Run {
+                    control,
+                    safe_to_close: Arc::new(AtomicBool::new(true)),
+                    session_open: Arc::new(AtomicBool::new(true)),
+                    last_client_poll: Arc::default(),
+                    snapshot_cancel: Arc::default(),
+                },
+            );
+        });
+        apply_refreshed_titles(&database, &runs, vec![(source(), title())], &mut response).unwrap();
+        let saved = db(&database, |s| s.session(&session.id)).unwrap();
+        assert_eq!(saved.title, session.title);
+        assert!(!saved.custom_title);
+        assert!(
+            matches!(response, Response::Session { session: row } if row.title == session.title)
+        );
+    }
+
+    #[test]
     fn closed_title_refresh_is_debounced_per_native_identity_and_memory_bounded() {
         let dir = tempfile::tempdir().unwrap();
         let store = Store::open(&dir.path().join("titles.db")).unwrap();
@@ -6607,7 +6979,7 @@ for raw in sys.stdin:
         let mut while_busy = Response::Session {
             session: db(&database, |s| s.mark_session_unread(&session.id, false)).unwrap(),
         };
-        project_session_state(&runs, &mut while_busy).unwrap();
+        project_session_state(&database.lock().unwrap().state_hub(), &mut while_busy);
         let Response::Session {
             session: busy_projected,
         } = while_busy
@@ -6625,7 +6997,7 @@ for raw in sys.stdin:
             let mut projected = Response::Session {
                 session: db(&database, |s| s.session(&session.id)).unwrap(),
             };
-            project_session_state(&runs, &mut projected).unwrap();
+            project_session_state(&database.lock().unwrap().state_hub(), &mut projected);
             let Response::Session { session: current } = projected else {
                 unreachable!();
             };
