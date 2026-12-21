@@ -27,11 +27,10 @@ import {
   remarkCjkFriendlyAttention,
 } from "./remarkCjkFriendly";
 import {
+  AppWindow,
   Check,
-  Code2,
   Copy,
   ExternalLink,
-  Eye,
   FileText,
   Folder,
   FolderOpen,
@@ -55,6 +54,14 @@ import {
 } from "./inlineReferences";
 import { InlineRefMenu, type InlineRefMenuItem } from "./InlineRefMenu";
 import { InlineRefTooltip } from "./InlineRefTooltip";
+import {
+  buildOpenWithSubmenuItems,
+  DEFAULT_OPEN_WITH_APPS,
+  openPathWithApp,
+  revealLocalPath,
+  useOpenWithApps,
+  type OpenWithApp,
+} from "./openWith";
 import { DiagramWhiteboard, detectDiagramKind } from "./DiagramWhiteboard";
 import { PrototypePreview } from "./PrototypePreview";
 import {
@@ -457,12 +464,22 @@ function inlineRefMenuItems(
   actions: MessageActions,
   report: (text: string) => void,
   runWithResolved?: RunWithResolved,
+  openWithApps: readonly OpenWithApp[] = DEFAULT_OPEN_WITH_APPS,
 ): InlineRefMenuItem[] {
   const runAction: RunWithResolved = runWithResolved ?? ((fn) => fn(reference));
   const directory = reference.path.endsWith("/");
   const file = !directory;
   const isHtml = file && isHtmlFile(reference.path);
   const items: InlineRefMenuItem[] = [];
+  // Without a project root a relative projectPath cannot be resolved to a
+  // local filesystem path, so local-only external actions stay hidden.
+  const localResolvable =
+    Boolean(actions.localHost) &&
+    (reference.kind === "externalPath" || actions.projectRoot !== undefined);
+  const resolveLocalTarget = (resolved: PathReference) =>
+    resolved.kind === "projectPath"
+      ? absolutePath(actions.projectRoot, resolved.path)
+      : resolved.path;
   const canvasProjectPath =
     file && actions.openCanvasFile !== undefined
       ? reference.kind === "projectPath"
@@ -478,9 +495,7 @@ function inlineRefMenuItems(
     const canOpenInternal =
       actions.openHtmlPreview !== undefined &&
       resolveHtmlPreviewTarget(reference, actions) !== null;
-    const canOpenSystem =
-      Boolean(actions.localHost) &&
-      (reference.kind === "externalPath" || actions.projectRoot !== undefined);
+    const canOpenSystem = localResolvable;
     const canOpenSourceFile =
       actions.openFile !== undefined &&
       (reference.kind === "projectPath" ||
@@ -569,7 +584,11 @@ function inlineRefMenuItems(
       items.push({
         key: "open",
         icon: directory ? <FolderOpen size={16} /> : <FileText size={16} />,
-        label: canvasProjectPath ? "查看源码" : "打开文件",
+        label: canvasProjectPath
+          ? "查看源码"
+          : directory
+            ? "打开文件夹"
+            : "打开文件",
         run: () =>
           runAction((resolved) => {
             if (canvasProjectPath) {
@@ -586,53 +605,43 @@ function inlineRefMenuItems(
           }),
       });
   }
-  if (actions.localHost) {
-    // Without a project root the resolved editor target would be the bare
-    // relative path and always fail, so hide the item instead.
-    const resolvable =
-      reference.kind === "externalPath" || actions.projectRoot !== undefined;
-    if (resolvable)
-      items.push({
-        key: "vscode",
-        icon: <Code2 size={16} />,
-        label: "在 VS Code 中打开",
-        run: () =>
-          runAction((resolved) => {
-            if (!actions.localHost) return;
-            const target =
-              resolved.kind === "projectPath"
-                ? absolutePath(actions.projectRoot, resolved.path)
-                : resolved.path;
-            void invoke("open_in_vscode", { path: target }).catch((e) =>
-              report(message(e)),
-            );
-          }),
-      });
+  if (localResolvable) {
+    items.push({
+      key: "open-with",
+      icon: <AppWindow size={16} />,
+      label: "打开方式",
+      children: buildOpenWithSubmenuItems(openWithApps, directory, (appId) =>
+        runAction((resolved) => {
+          if (!actions.localHost) return;
+          openPathWithApp(resolveLocalTarget(resolved), appId, report);
+        }),
+      ),
+    });
   }
   const canSaveAs =
     file &&
     (reference.kind === "projectPath"
       ? actions.readProjectFile !== undefined
       : actions.localHost);
+  if (items.length > 0 && !("separator" in items[items.length - 1])) {
+    items.push({ key: "sep-1", separator: true });
+  }
   if (canSaveAs) {
-    items.push(
-      { key: "sep-1", separator: true },
-      {
-        key: "save-as",
-        icon: <Save size={16} />,
-        label: "另存为...",
-        run: () =>
-          runAction((resolved) => {
-            void saveAs(
-              actions,
-              resolved.kind,
-              resolved.path,
-              baseName(resolved.path),
-              report,
-            );
-          }),
-      },
-    );
+    items.push({
+      key: "save-as",
+      icon: <Save size={16} />,
+      label: "另存为...",
+      run: () =>
+        runAction((resolved) => {
+          void saveAs(
+            actions,
+            resolved.kind,
+            resolved.path,
+            baseName(resolved.path),
+            report,
+          );
+        }),
+    });
   }
   items.push({
     key: "copy-path",
@@ -675,23 +684,17 @@ function inlineRefMenuItems(
         }),
     });
   }
-  if (reference.kind === "externalPath" && actions.localHost) {
+  if (localResolvable) {
     items.push(
       { key: "sep-2", separator: true },
       {
         key: "reveal",
-        icon: <Eye size={16} />,
-        label: "在访达中显示",
+        icon: <Folder size={16} />,
+        label: "在 Finder 中显示",
         run: () =>
           runAction((resolved) => {
             if (!actions.localHost) return;
-            const target =
-              resolved.kind === "projectPath"
-                ? absolutePath(actions.projectRoot, resolved.path)
-                : resolved.path;
-            void invoke("reveal_path", { path: target }).catch((e) =>
-              report(message(e)),
-            );
+            revealLocalPath(resolveLocalTarget(resolved), report);
           }),
       },
     );
@@ -722,6 +725,11 @@ function InlineCodeRef({ children }: { children?: ReactNode }) {
     runWithResolved,
   } = useResolvedInlineReference(rawReference, actions);
   const [point, setPoint] = useState<{ x: number; y: number } | null>(null);
+  const openWithApps = useOpenWithApps(
+    Boolean(point) &&
+      Boolean(actions.localHost) &&
+      (reference.kind === "externalPath" || actions.projectRoot !== undefined),
+  );
   // Same hover contract as the sidebar hover cards: 350ms delay, dismissed by
   // leaving, scrolling, resizing, Escape, and any menu or click. `pending`
   // gates the dismissal listeners so idle chips carry none of them.
@@ -839,7 +847,15 @@ function InlineCodeRef({ children }: { children?: ReactNode }) {
           : actions.localHost
             ? "左键打开 · 右键更多操作"
             : "点击复制路径 · 右键更多操作";
-  const items = inlineRefMenuItems(reference, actions, report, runWithResolved);
+  const items = point
+    ? inlineRefMenuItems(
+        reference,
+        actions,
+        report,
+        runWithResolved,
+        openWithApps,
+      )
+    : [];
   return (
     <code className="inline-code-ref">
       <button
@@ -939,6 +955,11 @@ function MarkdownLink({
     triggerResolve,
     runWithResolved,
   } = useResolvedInlineReference(rawReference, actions);
+  const openWithApps = useOpenWithApps(
+    Boolean(point) &&
+      Boolean(actions.localHost) &&
+      (reference.kind === "externalPath" || actions.projectRoot !== undefined),
+  );
   // A local image is itself an interactive preview. Keep it outside the
   // destination control (including images nested in emphasis/strong markup).
   if (node && containsLocalMarkdownImage(node))
@@ -1009,6 +1030,7 @@ function MarkdownLink({
             actions,
             report,
             runWithResolved,
+            openWithApps,
           )}
           close={() => setPoint(null)}
         />
@@ -1060,6 +1082,13 @@ export function UserInlineReferenceChip({
   const actions = useContext(MessageActionsContext);
   const sessionMentions = useSessionMentions();
   const [point, setPoint] = useState<{ x: number; y: number } | null>(null);
+  const openWithApps = useOpenWithApps(
+    Boolean(point) &&
+      Boolean(actions.localHost) &&
+      (reference.path.startsWith("/") ||
+        reference.path.startsWith("~/") ||
+        actions.projectRoot !== undefined),
+  );
   const [hoverOpen, setHoverOpen] = useState(false);
   const [detailOpen, setDetailOpen] = useState(false);
   const chipRef = useRef<HTMLElement | null>(null);
@@ -1208,9 +1237,12 @@ export function UserInlineReferenceChip({
       : hasMenuActions;
   const report = actions.reportError ?? (() => undefined);
   const menuItems = hasMenuActions
-    ? inlineRefMenuItems(pathRef, actions, report).filter(
-        (item) => !reference.directory || item.key !== "open" || canOpenOnClick,
-      )
+    ? inlineRefMenuItems(pathRef, actions, report, undefined, openWithApps)
+        .filter(
+          (item) =>
+            !reference.directory || item.key !== "open" || canOpenOnClick,
+        )
+        .filter((item, index) => index > 0 || !("separator" in item))
     : [];
   const openMenu =
     menuItems.length > 0

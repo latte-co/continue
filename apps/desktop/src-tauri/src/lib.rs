@@ -2,6 +2,7 @@ mod browser;
 mod browser_downloads;
 mod browser_native;
 pub mod lifecycle;
+mod open_with;
 mod paste;
 mod pending_close;
 pub mod prototype_sandbox;
@@ -2243,7 +2244,7 @@ async fn reveal_path(path: String) -> Result<(), String> {
     {
         let mut command = tokio::process::Command::new("/usr/bin/open");
         command.arg("-R").arg(&path);
-        run_bounded(command, "无法在访达中显示该路径").await
+        run_bounded(command, "无法在 Finder 中显示该路径").await
     }
 }
 fn reveal_home() -> Result<PathBuf, String> {
@@ -2911,6 +2912,8 @@ pub fn run() {
             reveal_path,
             open_path,
             open_in_vscode,
+            open_with::list_open_with_apps,
+            open_with::open_path_with,
             save_local_file_as,
             save_file_as,
             read_local_text,

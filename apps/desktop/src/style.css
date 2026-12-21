@@ -6789,6 +6789,7 @@ button.danger-soft:not(:disabled):hover {
 }
 .project-context-menu button {
   display: flex;
+  align-items: center;
   width: 100%;
   padding: 6px var(--space-3);
   gap: 10px;
@@ -6798,9 +6799,28 @@ button.danger-soft:not(:disabled):hover {
   min-height: var(--menu-item-height);
 }
 .project-context-menu button:not(:disabled):hover,
-.project-context-menu button:not(:disabled):focus-visible {
+.project-context-menu button:not(:disabled):focus-visible,
+.project-context-menu button[aria-expanded="true"] {
   background: var(--color-selected);
   outline: none;
+}
+.project-context-menu .context-menu-label {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.project-context-menu .context-submenu-chevron {
+  flex-shrink: 0;
+  margin-left: auto;
+  color: var(--color-text-muted);
+}
+.project-context-menu.context-submenu {
+  min-width: 196px;
+  max-height: calc(100dvh - 16px);
+  overflow-y: auto;
+  z-index: 1201;
 }
 .project-context-menu [role="separator"] {
   height: 1px;

@@ -1001,12 +1001,19 @@ it("toggles HTML preview in WorkspaceFiles and exposes HTML open choices on righ
     }),
   );
 
-  // Right-clicking demo.html in the file tree pops up the hyperlink-style open menu.
+  // Right-clicking demo.html in the file tree pops up HTML choices plus local Open With and Finder actions.
   const treeEntry = await screen.findByRole("button", { name: "demo.html" });
   fireEvent.contextMenu(treeEntry);
   expect(
     screen.getAllByRole("menuitem").map((item) => item.textContent?.trim()),
-  ).toEqual(["在内置新标签页中打开", "在系统浏览器中打开", "查看源码"]);
+  ).toEqual([
+    "在内置新标签页中打开",
+    "在系统浏览器中打开",
+    "查看源码",
+    "打开方式",
+    "复制路径",
+    "在 Finder 中显示",
+  ]);
   fireEvent.click(
     screen.getByRole("menuitem", { name: "在内置新标签页中打开" }),
   );
@@ -1019,6 +1026,17 @@ it("toggles HTML preview in WorkspaceFiles and exposes HTML open choices on righ
   expect(
     screen.getByRole("region", { name: "文件内容" }).textContent,
   ).toContain("<h2>Preview</h2>");
+
+  // Non-HTML local files in the file tree also expose Open With and Reveal in Finder.
+  const notesEntry = await screen.findByRole("button", { name: "notes.txt" });
+  fireEvent.contextMenu(notesEntry);
+  expect(
+    screen.getAllByRole("menuitem").map((item) => item.textContent?.trim()),
+  ).toEqual(["打开文件", "打开方式", "复制路径", "在 Finder 中显示"]);
+  fireEvent.click(screen.getByRole("menuitem", { name: "在 Finder 中显示" }));
+  expect(mocks.invoke).toHaveBeenCalledWith("reveal_path", {
+    path: "/project/notes.txt",
+  });
 });
 
 it("omits non-executable HTML open actions for SSH external references outside the project", async () => {
