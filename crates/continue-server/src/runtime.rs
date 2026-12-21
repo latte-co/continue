@@ -1116,10 +1116,14 @@ pub async fn delete(
         close(database, runs, &child, true).await?;
         db(database, |s| {
             if let Some(reason) = s.unconfirmed_background_write(&child)? {
-                bail!(reason);
+                bail!(
+                    "任务分支（{child}）存在未确认的关闭或后台写入，请先核对并确认结束后再删除：{reason}"
+                );
             }
             if s.pending_side_write(&child)?.is_some() {
-                bail!("侧边聊天存在未确认的后台写入，请先确认写入已结束后再删除");
+                bail!(
+                    "具备写权限的侧边聊天（{child}）的写入结束时间待确认，请先核对并确认写入已结束后再删除"
+                );
             }
             Ok(())
         })?;

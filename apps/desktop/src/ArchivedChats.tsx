@@ -2,6 +2,14 @@ import { useEffect, useState } from "react";
 import { Archive, Folder, Trash2 } from "lucide-react";
 import { message, request } from "./api";
 import { isGeneralManagedWorkspaceSession } from "./sessionNavigation";
+import {
+  SideChatRecoveryDialog,
+  type StandaloneSideChatTarget,
+} from "./SideChatRecoveryDialog";
+import {
+  parseBlockingSideChatSessionId,
+  requestSideWriteConfirmation,
+} from "./sideWritePrompts";
 import { SettingsPane } from "./SettingsPane";
 import type { Session } from "./protocol";
 import type { Workbench } from "./useWorkbench";
@@ -44,6 +52,8 @@ export function ArchivedChats({
     hostId: string;
     session: Session;
   } | null>(null);
+  const [reviewingSideChat, setReviewingSideChat] =
+    useState<StandaloneSideChatTarget | null>(null);
   const targets = JSON.stringify(
     state.projects.map((p) => ({ hostId: p.hostId, id: p.id })),
   );
@@ -120,12 +130,47 @@ export function ArchivedChats({
       }));
       setPendingDelete(null);
     } catch (e) {
+      const detail = message(e);
+      const blockingSideId = parseBlockingSideChatSessionId(detail);
+      if (blockingSideId) {
+        requestSideWriteConfirmation(hostId, blockingSideId);
+      }
+      setError(detail);
+    } finally {
+      setBusy(false);
+      onBusy(false);
+    }
+  }
+
+  async function inspectBlockingSideChat(hostId: string, sideId: string) {
+    if (busy) return;
+    setBusy(true);
+    onBusy(true);
+    try {
+      requestSideWriteConfirmation(hostId, sideId);
+      const response = await request(hostId, {
+        method: "session",
+        session_id: sideId,
+      });
+      if (response.kind !== "session" || response.session.id !== sideId) {
+        throw new Error("无法读取任务分支记录");
+      }
+      setReviewingSideChat({
+        hostId,
+        sideId,
+        initialSession: response.session,
+      });
+    } catch (e) {
       setError(message(e));
     } finally {
       setBusy(false);
       onBusy(false);
     }
   }
+
+  const blockingSideId = pendingDelete
+    ? parseBlockingSideChatSessionId(error)
+    : null;
 
   const groups = state.projects
     .filter((p) => !filter || `${p.hostId}:${p.id}` === filter)
@@ -143,7 +188,7 @@ export function ArchivedChats({
       description="按项目检索并恢复已归档的历史对话记录。"
       className="archived-chats"
       onClose={onClose}
-      closeDisabled={closeDisabled || busy}
+      closeDisabled={closeDisabled || busy || Boolean(reviewingSideChat)}
     >
       <FilterBar className="archive-filters">
         <SearchInput
@@ -250,7 +295,7 @@ export function ArchivedChats({
           }
         />
       )}
-      {pendingDelete && (
+      {pendingDelete && !reviewingSideChat && (
         <Dialog
           open
           size="sm"
@@ -288,8 +333,43 @@ export function ArchivedChats({
               : ""}
             。此操作不可恢复。
           </p>
-          {error && <NoticeBanner tone="danger">{error}</NoticeBanner>}
+          {error && (
+            <NoticeBanner
+              tone="danger"
+              action={
+                blockingSideId ? (
+                  <Button
+                    size="xs"
+                    variant="subtle"
+                    disabled={busy}
+                    onClick={() =>
+                      void inspectBlockingSideChat(
+                        pendingDelete.hostId,
+                        blockingSideId,
+                      )
+                    }
+                  >
+                    核对任务分支
+                  </Button>
+                ) : undefined
+              }
+            >
+              {error}
+            </NoticeBanner>
+          )}
         </Dialog>
+      )}
+      {reviewingSideChat && (
+        <SideChatRecoveryDialog
+          key={`${reviewingSideChat.hostId}:${reviewingSideChat.sideId}`}
+          state={state}
+          target={reviewingSideChat}
+          hint="该已归档任务包含待确认写入的任务分支。你可直接在此核对任务分支记录并确认写入结束，完成后即可返回继续删除。"
+          onClose={() => {
+            setReviewingSideChat(null);
+            setError("");
+          }}
+        />
       )}
     </SettingsPane>
   );

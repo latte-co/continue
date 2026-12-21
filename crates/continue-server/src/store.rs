@@ -904,13 +904,13 @@ impl Store {
             CREATE INDEX IF NOT EXISTS unconfirmed_write_windows_session
                 ON unconfirmed_write_windows(session_id, verified_end);
             CREATE TABLE IF NOT EXISTS deleted_side_write_windows(
-                id TEXT PRIMARY KEY,
+                window_id INTEGER PRIMARY KEY AUTOINCREMENT,
                 session_id TEXT NOT NULL,
                 start_seq INTEGER NOT NULL,
                 verified_end INTEGER NOT NULL
             );
             CREATE TABLE IF NOT EXISTS deleted_unconfirmed_write_windows(
-                close_id TEXT PRIMARY KEY,
+                window_id INTEGER PRIMARY KEY AUTOINCREMENT,
                 session_id TEXT NOT NULL,
                 start_seq INTEGER NOT NULL,
                 verified_end INTEGER NOT NULL
@@ -942,6 +942,42 @@ impl Store {
                 background_unread_seq INTEGER NOT NULL DEFAULT 0
             );",
         )?;
+        if !migration.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('deleted_side_write_windows') WHERE name='window_id')",
+            [],
+            |row| row.get::<_, bool>(0),
+        )? {
+            migration.execute_batch(
+                "CREATE TABLE deleted_side_write_windows_v2(
+                    window_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    session_id TEXT NOT NULL,
+                    start_seq INTEGER NOT NULL,
+                    verified_end INTEGER NOT NULL
+                );
+                INSERT INTO deleted_side_write_windows_v2(session_id, start_seq, verified_end)
+                    SELECT session_id, start_seq, verified_end FROM deleted_side_write_windows;
+                DROP TABLE deleted_side_write_windows;
+                ALTER TABLE deleted_side_write_windows_v2 RENAME TO deleted_side_write_windows;",
+            )?;
+        }
+        if !migration.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('deleted_unconfirmed_write_windows') WHERE name='window_id')",
+            [],
+            |row| row.get::<_, bool>(0),
+        )? {
+            migration.execute_batch(
+                "CREATE TABLE deleted_unconfirmed_write_windows_v2(
+                    window_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    session_id TEXT NOT NULL,
+                    start_seq INTEGER NOT NULL,
+                    verified_end INTEGER NOT NULL
+                );
+                INSERT INTO deleted_unconfirmed_write_windows_v2(session_id, start_seq, verified_end)
+                    SELECT session_id, start_seq, verified_end FROM deleted_unconfirmed_write_windows;
+                DROP TABLE deleted_unconfirmed_write_windows;
+                ALTER TABLE deleted_unconfirmed_write_windows_v2 RENAME TO deleted_unconfirmed_write_windows;",
+            )?;
+        }
         if !migration.query_row(
             "SELECT EXISTS(SELECT 1 FROM pragma_table_info('session_activity') WHERE name='has_activity')",
             [],
@@ -2832,22 +2868,25 @@ impl Store {
     ) -> Result<()> {
         let root_canon = Self::canonicalize_best_effort(workspace_root);
         let mut stmt = tx.prepare(
-            "SELECT p.id, p.name, p.path
+            "SELECT p.id, p.name, p.path,
+                    EXISTS(SELECT 1 FROM hidden_projects h WHERE h.project_id = p.id) AS is_hidden
              FROM projects p
-             WHERE p.id != ?1
-               AND (
-                 p.id NOT IN (SELECT project_id FROM hidden_projects)
-                 OR EXISTS(SELECT 1 FROM sessions s WHERE s.project_id = p.id)
-               )",
+             WHERE p.id != ?1",
         )?;
         let mut rows = stmt.query([general_project_id])?;
         while let Some(row) = rows.next()? {
             let _other_id: String = row.get(0)?;
             let other_name: String = row.get(1)?;
             let other_path: String = row.get(2)?;
+            let is_hidden: bool = row.get(3)?;
             let other_canon = Self::canonicalize_best_effort(Path::new(&other_path));
             if other_canon.starts_with(&root_canon) || root_canon.starts_with(&other_canon) {
-                bail!("该通用工作区目录下仍关联其他项目（{other_name}），请先移除相关项目后再删除");
+                if is_hidden {
+                    bail!(
+                        "该通用工作区目录下仍登记有已移除项目（{other_name}），为避免误删项目文件已阻止物理删除；请移走目录文件或改用归档"
+                    );
+                }
+                bail!("该通用工作区目录下仍关联其他项目（{other_name}），请先移出相关项目后再删除");
             }
         }
         Ok(())
@@ -2898,6 +2937,11 @@ impl Store {
                 )
                 .optional()?
             {
+                if sid != id {
+                    bail!(
+                        "任务分支（{sid}）存在未确认的关闭或后台写入，请先核对并确认结束后再删除：{reason}"
+                    );
+                }
                 bail!(reason);
             }
             if let Some(reason) = tx
@@ -2908,6 +2952,11 @@ impl Store {
                 )
                 .optional()?
             {
+                if sid != id {
+                    bail!(
+                        "任务分支（{sid}）存在未确认的关闭或后台写入，请先核对并确认结束后再删除：{reason}"
+                    );
+                }
                 bail!(reason);
             }
             let has_unverified_window: bool = tx.query_row(
@@ -2916,10 +2965,17 @@ impl Store {
                 |r| r.get(0),
             )?;
             if has_unverified_window {
+                if sid != id {
+                    bail!(
+                        "任务分支（{sid}）存在未确认的关闭或后台写入，请先核对并确认结束后再删除"
+                    );
+                }
                 bail!("该会话存在未确认的后台写入窗口，请先核对确认后再删除");
             }
             if Self::pending_side_write_in_tx(tx, sid)?.is_some() {
-                bail!("侧边聊天存在未确认的后台写入，请先确认写入已结束后再删除");
+                bail!(
+                    "具备写权限的侧边聊天（{sid}）的写入结束时间待确认，请先核对并确认写入已结束后再删除"
+                );
             }
         }
         let parent_raw: String = tx
@@ -2998,8 +3054,8 @@ impl Store {
         // before its write window is copied.
         for sid in &all_ids {
             tx.execute(
-                "INSERT OR IGNORE INTO deleted_side_write_windows(id, session_id, start_seq, verified_end)
-                 SELECT 'req:' || r.id, side.session_id,
+                "INSERT INTO deleted_side_write_windows(session_id, start_seq, verified_end)
+                 SELECT side.session_id,
                         COALESCE(r.side_write_start, admitted.seq),
                         r.side_write_verified_end
                  FROM side_chats side
@@ -3014,15 +3070,15 @@ impl Store {
                 [sid],
             )?;
             tx.execute(
-                "INSERT OR IGNORE INTO deleted_side_write_windows(id, session_id, start_seq, verified_end)
-                 SELECT 'launch:' || id, session_id, start_seq, verified_end
+                "INSERT INTO deleted_side_write_windows(session_id, start_seq, verified_end)
+                 SELECT session_id, start_seq, verified_end
                  FROM side_launch_writes
                  WHERE session_id=?1 AND verified_end IS NOT NULL",
                 [sid],
             )?;
             tx.execute(
-                "INSERT OR IGNORE INTO deleted_unconfirmed_write_windows(close_id, session_id, start_seq, verified_end)
-                 SELECT close_id, session_id, start_seq, verified_end
+                "INSERT INTO deleted_unconfirmed_write_windows(session_id, start_seq, verified_end)
+                 SELECT session_id, start_seq, verified_end
                  FROM unconfirmed_write_windows
                  WHERE session_id=?1 AND verified_end IS NOT NULL",
                 [sid],
@@ -10924,10 +10980,14 @@ mod read_receipt_races {
             .unwrap();
         store.state(&task_a.id, Status::Completed, None).unwrap();
 
-        // 1. Before confirming side_b's writes ended, deleting task B must be rejected.
+        // 1. Before confirming side_b's writes ended, deleting task B must be rejected
+        //    with the blocking side chat ID so the UI can guide confirmation.
         assert!(store.pending_side_write(&side_b.id).unwrap().is_some());
         let err = store.delete_session(dir.path(), &task_b.id).unwrap_err();
-        assert!(err.to_string().contains("未确认的后台写入"), "{err}");
+        assert!(
+            err.to_string().contains(&side_b.id) && err.to_string().contains("写入结束时间待确认"),
+            "{err}"
+        );
 
         // 2. Confirm side_b's writes ended, then permanently delete task B.
         store
@@ -11064,10 +11124,144 @@ mod read_receipt_races {
         assert!(store.session(&general.id).is_ok());
         assert!(nested_project_dir.join("README.md").is_file());
 
-        // Removing the nested project allows deleting the general session safely.
+        // Removing the nested project from the project list only hides it and promises to
+        // preserve local files, so deleting the general session must STILL be blocked even
+        // when the hidden nested project has zero sessions.
         store.remove_project(&nested.id).unwrap();
-        store.delete_session(dir.path(), &general.id).unwrap();
-        assert!(store.session(&general.id).is_err());
-        assert!(!ws_dir.exists());
+        let hidden_err = store.delete_session(dir.path(), &general.id).unwrap_err();
+        assert!(
+            hidden_err.to_string().contains("已移除项目"),
+            "unexpected error: {hidden_err}"
+        );
+        assert!(store.session(&general.id).is_ok());
+        assert!(nested_project_dir.join("README.md").is_file());
+        assert_eq!(
+            std::fs::read_to_string(nested_project_dir.join("README.md")).unwrap(),
+            "important"
+        );
+
+        // A clean general session with no overlapping registered project still deletes normally.
+        let clean_general = store
+            .create_general_session(dir.path(), "claude".into(), None, None)
+            .unwrap();
+        let clean_ws_dir = crate::workspaces::session_dir(dir.path(), &clean_general.id).unwrap();
+        assert!(clean_ws_dir.is_dir());
+        store.delete_session(dir.path(), &clean_general.id).unwrap();
+        assert!(store.session(&clean_general.id).is_err());
+        assert!(!clean_ws_dir.exists());
+    }
+
+    #[test]
+    fn delete_session_preserves_historical_side_write_protection_across_reused_request_ids() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("state.sqlite");
+        let mut store = Store::open(&db).unwrap();
+        let project = store.add_project(dir.path()).unwrap();
+
+        let make_turn_changes = |req_id: &str| EventKind::TurnChanges {
+            changes: continue_protocol::TurnChanges {
+                request_id: req_id.into(),
+                summary: continue_protocol::ChangeSummary {
+                    entries: Vec::new(),
+                    total_files: Some(0),
+                    next_offset: None,
+                    offset: Some(0),
+                    added: 0,
+                    removed: 0,
+                    binary_files: 0,
+                    truncated: false,
+                    baseline_at: None,
+                    unavailable: None,
+                    rev: None,
+                    unchanged: None,
+                },
+                interrupted: false,
+                background_pending: false,
+                undo: continue_protocol::TurnUndoStatus::Ready,
+            },
+        };
+
+        // First pair: task_a1 overlaps side_b1 using client request_id "reused-side-req".
+        let task_a1 = store
+            .create_session(project.id.clone(), "codex".into())
+            .unwrap();
+        let mut task_b1 = store
+            .create_session(project.id.clone(), "codex".into())
+            .unwrap();
+        task_b1.native_id = Some("native-b1".into());
+        store.save(&task_b1).unwrap();
+        let side_b1 = store.open_side_chat(&task_b1.id, None).unwrap();
+
+        store
+            .begin(&task_a1.id, "a1-req", "edit 1", None, None, None, None)
+            .unwrap();
+        store
+            .begin(
+                &side_b1.id,
+                "reused-side-req",
+                "side write 1",
+                None,
+                None,
+                None,
+                Some("bypass_permissions"),
+            )
+            .unwrap();
+        store.start_side_write("reused-side-req").unwrap();
+        store.state(&side_b1.id, Status::Completed, None).unwrap();
+        store
+            .event(&task_a1.id, make_turn_changes("a1-req"))
+            .unwrap();
+        store.state(&task_a1.id, Status::Completed, None).unwrap();
+
+        store
+            .confirm_side_writes_ended(&side_b1.id, "reused-side-req")
+            .unwrap();
+        store.delete_session(dir.path(), &task_b1.id).unwrap();
+
+        // Second pair: task_a2 overlaps side_b2 which REUSES the exact same request_id
+        // "reused-side-req" now that task_b1/side_b1's rows were deleted from `requests`.
+        let task_a2 = store
+            .create_session(project.id.clone(), "codex".into())
+            .unwrap();
+        let mut task_b2 = store.create_session(project.id, "codex".into()).unwrap();
+        task_b2.native_id = Some("native-b2".into());
+        store.save(&task_b2).unwrap();
+        let side_b2 = store.open_side_chat(&task_b2.id, None).unwrap();
+
+        store
+            .begin(&task_a2.id, "a2-req", "edit 2", None, None, None, None)
+            .unwrap();
+        store
+            .begin(
+                &side_b2.id,
+                "reused-side-req",
+                "side write 2",
+                None,
+                None,
+                None,
+                Some("bypass_permissions"),
+            )
+            .unwrap();
+        store.start_side_write("reused-side-req").unwrap();
+        store.state(&side_b2.id, Status::Completed, None).unwrap();
+        store
+            .event(&task_a2.id, make_turn_changes("a2-req"))
+            .unwrap();
+        store.state(&task_a2.id, Status::Completed, None).unwrap();
+
+        store
+            .confirm_side_writes_ended(&side_b2.id, "reused-side-req")
+            .unwrap();
+        store.delete_session(dir.path(), &task_b2.id).unwrap();
+
+        // Both historical intervals must survive independently and protect both main turns.
+        assert_eq!(
+            store.overlapping_side_chat(&task_a1.id, "a1-req").unwrap(),
+            Some((side_b1.id, false))
+        );
+        assert_eq!(
+            store.overlapping_side_chat(&task_a2.id, "a2-req").unwrap(),
+            Some((side_b2.id, false))
+        );
     }
 }

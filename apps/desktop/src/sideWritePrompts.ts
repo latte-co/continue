@@ -29,6 +29,16 @@ export function parsePendingSideWriteSessionId(
   return match?.[1] ?? null;
 }
 
+export function parseBlockingSideChatSessionId(
+  errorMessage: string,
+): string | null {
+  const pendingWrite = parsePendingSideWriteSessionId(errorMessage);
+  if (pendingWrite) return pendingWrite;
+  const unconfirmedClose =
+    /任务分支（([^）]+)）存在未确认的关闭或后台写入/.exec(errorMessage);
+  return unconfirmedClose?.[1] ?? null;
+}
+
 export function sideWriteConfirmationVersion(hostId: string, sideId: string) {
   return requested.get(scopeKey(hostId, sideId)) ?? 0;
 }

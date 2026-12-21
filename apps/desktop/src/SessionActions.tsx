@@ -35,6 +35,10 @@ import {
   loadConversation,
 } from "./sessionNavigation";
 import {
+  parseBlockingSideChatSessionId,
+  requestSideWriteConfirmation,
+} from "./sideWritePrompts";
+import {
   agentSessionLabels,
   type AgentSessionState,
 } from "./agentSessionState";
@@ -141,6 +145,25 @@ export function SessionActions({
     try {
       await action();
       if (dismiss) close();
+    } catch (e) {
+      const detail = message(e);
+      const blockingSideId = parseBlockingSideChatSessionId(detail);
+      if (blockingSideId) {
+        requestSideWriteConfirmation(session.hostId, blockingSideId);
+      }
+      setError(detail);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function inspectBlockingSideChat(sideId: string) {
+    if (typeof state.openSideChatSession !== "function" || busy) return;
+    setBusy(true);
+    try {
+      requestSideWriteConfirmation(session.hostId, sideId);
+      await state.openSideChatSession(session.hostId, sideId);
+      close();
     } catch (e) {
       setError(message(e));
     } finally {
@@ -490,6 +513,8 @@ export function SessionActions({
           ? "永久删除任务"
           : "复制对话";
   const isGeneralWorkspace = isGeneralManagedWorkspaceSession(session);
+  const blockingSideId =
+    view === "confirm-delete" ? parseBlockingSideChatSessionId(error) : null;
 
   return (
     <Dialog
@@ -624,7 +649,26 @@ export function SessionActions({
             {isGeneralWorkspace ? "，以及该通用对话的独立工作区目录" : ""}
             。此操作不可恢复；如需以后找回，请改用「归档」。
           </p>
-          {error && <NoticeBanner tone="danger">{error}</NoticeBanner>}
+          {error && (
+            <NoticeBanner
+              tone="danger"
+              action={
+                blockingSideId &&
+                typeof state.openSideChatSession === "function" ? (
+                  <Button
+                    size="xs"
+                    variant="subtle"
+                    disabled={busy}
+                    onClick={() => void inspectBlockingSideChat(blockingSideId)}
+                  >
+                    核对任务分支
+                  </Button>
+                ) : undefined
+              }
+            >
+              {error}
+            </NoticeBanner>
+          )}
         </>
       ) : (
         <>

@@ -8,6 +8,10 @@ import {
 } from "@testing-library/react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { SessionMenuButton } from "./SessionMenuButton";
+import {
+  clearSideWriteConfirmation,
+  sideWriteConfirmationVersion,
+} from "./sideWritePrompts";
 import type { Session } from "./protocol";
 import type { Workbench } from "./useWorkbench";
 
@@ -39,9 +43,11 @@ beforeEach(() => {
     session,
     agentSessionState: vi.fn(() => "closed"),
     sessionAction: vi.fn().mockResolvedValue(undefined),
+    openSideChatSession: vi.fn().mockResolvedValue(undefined),
   } as unknown as Workbench;
 });
 afterEach(() => {
+  clearSideWriteConfirmation("remote", "side-block-1");
   cleanup();
   vi.restoreAllMocks();
 });
@@ -292,4 +298,28 @@ it("only mentions deleting the managed workspace directory for general sessions,
   fireEvent.click(screen.getByRole("menuitem", { name: "删除…" }));
   const generalDialog = screen.getByRole("dialog", { name: "永久删除任务" });
   expect(generalDialog.textContent).toContain("独立工作区目录");
+});
+
+it("offers side-chat inspection and triggers write confirmation when deletion is blocked by a writable side chat", async () => {
+  vi.mocked(state.sessionAction).mockRejectedValueOnce(
+    new Error(
+      "具备写权限的侧边聊天（side-block-1）的写入结束时间待确认，请先核对并确认写入已结束后再删除",
+    ),
+  );
+  render(<SessionMenuButton state={state} />);
+  open();
+  fireEvent.click(screen.getByRole("menuitem", { name: "删除…" }));
+  await act(async () =>
+    fireEvent.click(screen.getByRole("button", { name: "永久删除" })),
+  );
+  expect(
+    sideWriteConfirmationVersion("remote", "side-block-1"),
+  ).toBeGreaterThan(0);
+  const inspectButton = screen.getByRole("button", { name: "核对任务分支" });
+  await act(async () => fireEvent.click(inspectButton));
+  expect(state.openSideChatSession).toHaveBeenCalledExactlyOnceWith(
+    "remote",
+    "side-block-1",
+  );
+  expect(screen.queryByRole("dialog")).toBeNull();
 });

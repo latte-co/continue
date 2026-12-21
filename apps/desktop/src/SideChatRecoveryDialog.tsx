@@ -26,13 +26,19 @@ export interface StandaloneSideChatTarget {
 export function SideChatRecoveryDialog({
   state,
   target,
+  onClose,
+  hint,
 }: {
   state: Workbench;
   target: StandaloneSideChatTarget;
+  onClose?: () => void;
+  hint?: string;
 }) {
   const { hostId, sideId, initialSession } = target;
-  const { closeStandaloneSideChat } = state;
-  const connected = state.isHostConnected(hostId);
+  const handleClose = onClose ?? state.closeStandaloneSideChat;
+  const connected = state.isHostConnected
+    ? state.isHostConnected(hostId)
+    : true;
   const [session, setSession] = useState<Session>(initialSession);
   const [events, setEvents] = useState<Event[]>([]);
   const [ready, setReady] = useState(false);
@@ -107,11 +113,11 @@ export function SideChatRecoveryDialog({
       }
       event.preventDefault();
       event.stopImmediatePropagation();
-      closeStandaloneSideChat();
+      handleClose();
     };
     window.addEventListener("keydown", key);
     return () => window.removeEventListener("keydown", key);
-  }, [busy, closeStandaloneSideChat]);
+  }, [busy, handleClose]);
 
   useEffect(() => {
     setReady(false);
@@ -241,23 +247,21 @@ export function SideChatRecoveryDialog({
       description={`${hostName}${projectName ? ` · ${projectName}` : ""} · ${title}（${sideId}）`}
       closeLabel="关闭任务分支核对窗口"
       busy={busy}
-      onClose={closeStandaloneSideChat}
+      onClose={handleClose}
       footer={
         <Button
           variant={reconciled ? "primary" : "subtle"}
           size="md"
           disabled={busy}
-          onClick={closeStandaloneSideChat}
+          onClick={handleClose}
         >
           {reconciled ? "完成" : "关闭"}
         </Button>
       }
     >
       <p className="ui-field-hint" style={{ margin: 0 }}>
-        当前主机的旧版 Server
-        未返回该任务分支所属的主会话（可能已归档、已关闭且超出最近 500
-        条记录）。你可直接在此核对任务分支记录并确认写入结束，或更新主机 Server
-        以恢复跳转至原主会话。
+        {hint ??
+          "当前主机的旧版 Server 未返回该任务分支所属的主会话（可能已归档、已关闭且超出最近 500 条记录）。你可直接在此核对任务分支记录并确认写入结束，或更新主机 Server 以恢复跳转至原主会话。"}
       </p>
       <div
         className="side-chat-transcript side-chat-recovery-transcript"

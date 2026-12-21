@@ -115,6 +115,7 @@ beforeEach(() => {
 
 afterEach(() => {
   clearSideWriteConfirmation("local", "side-a");
+  clearSideWriteConfirmation("local", "side-del");
   clearSideWriteConfirmation("local", "side-archived-501");
   cleanup();
 });
@@ -1373,3 +1374,247 @@ it("stacks image preview above SideChatRecoveryDialog in opening order and resto
     URL.revokeObjectURL = prevRevoke;
   }
 });
+
+it("surfaces side-write confirmation when deleting a normal session with a completed writable side chat, then allows deletion after confirmation", async () => {
+  let pendingWrite: string | undefined = "side-del-turn";
+  let deleted = false;
+  const parentDel = (): Session =>
+    makeSession({
+      id: "parent-del",
+      project_id: "proj-a",
+      title: "待删除主对话",
+      agent: "codex",
+    });
+  const sideDel = (): Session =>
+    makeSession({
+      id: "side-del",
+      project_id: "proj-a",
+      title: "可写任务分支",
+      agent: "codex",
+      permission_mode: "inherit",
+      parent_session_id: "parent-del",
+      side_write_pending: pendingWrite,
+    });
+
+  mocks.request.mockImplementation(
+    async (_hostId: string, req: Request): Promise<Response> => {
+      switch (req.method) {
+        case "projects":
+          return {
+            kind: "projects",
+            projects: [{ id: "proj-a", name: "Project A", path: "/repo/a" }],
+          };
+        case "sessions":
+          return {
+            kind: "sessions",
+            sessions: deleted ? [] : [parentDel()],
+          };
+        case "pinned_sessions":
+          return { kind: "sessions", sessions: [] };
+        case "recent_sessions":
+          return {
+            kind: "recent_sessions",
+            sessions: deleted ? [] : [{ session: parentDel(), updated_at: 10 }],
+            next: null,
+          };
+        case "session":
+          if (req.session_id === "parent-del")
+            return { kind: "session", session: parentDel() };
+          if (req.session_id === "side-del")
+            return { kind: "session", session: sideDel() };
+          throw new ServerRequestError("not_found", "missing");
+        case "open_agent_session":
+          return {
+            kind: "session",
+            session: req.session_id === "side-del" ? sideDel() : parentDel(),
+          };
+        case "poll":
+          if (req.session_id === "parent-del") {
+            return {
+              kind: "events",
+              session: parentDel(),
+              events:
+                req.after === 0
+                  ? [
+                      {
+                        seq: 1,
+                        at: 1,
+                        session_id: "parent-del",
+                        event: {
+                          kind: "user",
+                          request_id: "parent-turn-1",
+                          text: "主任务",
+                        },
+                      },
+                      {
+                        seq: 2,
+                        at: 2,
+                        session_id: "parent-del",
+                        event: { kind: "text", text: "主任务已完成" },
+                      },
+                    ]
+                  : [],
+              has_more: false,
+            };
+          }
+          if (req.session_id === "side-del") {
+            return {
+              kind: "events",
+              session: sideDel(),
+              events:
+                req.after === 0
+                  ? [
+                      {
+                        seq: 1,
+                        at: 1,
+                        session_id: "side-del",
+                        event: {
+                          kind: "user",
+                          request_id: "side-del-turn",
+                          text: "分支修改",
+                        },
+                      },
+                      {
+                        seq: 2,
+                        at: 2,
+                        session_id: "side-del",
+                        event: { kind: "text", text: "分支写入已完成" },
+                      },
+                    ]
+                  : [],
+              has_more: false,
+            };
+          }
+          throw new Error(`unexpected poll: ${req.session_id}`);
+        case "models":
+          return {
+            kind: "models",
+            models: [],
+            provider: null,
+            default_model: null,
+            effort_levels: [],
+            model_labels: {},
+          };
+        case "agent_commands":
+          return { kind: "agent_commands", commands: [] };
+        case "agent_permissions":
+          return { kind: "agent_permissions", modes: [] };
+        case "subagents":
+          return { kind: "subagents", tasks: [], truncated: false };
+        case "skills":
+          return {
+            kind: "skills",
+            skills: [],
+            warnings: [],
+            truncated: false,
+          };
+        case "sources":
+          return { kind: "sources", entries: [], truncated: false };
+        case "message_queue":
+          return {
+            kind: "message_queue",
+            entries: [],
+            paused: false,
+            reason: null,
+          };
+        case "terminals":
+          return { kind: "terminals", terminals: [] };
+        case "changes":
+          return { kind: "changes", entries: [], truncated: false };
+        case "git_info":
+          return {
+            kind: "git_info",
+            info: {
+              branch: "main",
+              head: null,
+              default_base: "main",
+              refs: [],
+              truncated: false,
+            },
+          };
+        case "side_chat_history":
+          return {
+            kind: "side_chat_history",
+            sessions: req.session_id === "parent-del" ? [sideDel()] : [],
+            next: null,
+          };
+        case "delete_session":
+          if (pendingWrite) {
+            throw new ServerRequestError(
+              "request_failed",
+              "具备写权限的侧边聊天（side-del）的写入结束时间待确认，请先核对并确认写入已结束后再删除",
+            );
+          }
+          deleted = true;
+          return { kind: "ok" };
+        case "confirm_side_writes_ended":
+          expect(req.session_id).toBe("side-del");
+          expect(req.request_id).toBe("side-del-turn");
+          pendingWrite = undefined;
+          return { kind: "session", session: sideDel() };
+        default:
+          throw new Error(`unexpected request: ${req.method}`);
+      }
+    },
+  );
+
+  render(<App />);
+
+  // Open the normal parent session and attempt permanent deletion from the topbar session menu.
+  fireEvent.click(await screen.findByText("待删除主对话", {}, UI_TIMEOUT));
+  expect(await screen.findByText("主任务已完成", {}, UI_TIMEOUT)).toBeTruthy();
+
+  fireEvent.click(
+    await screen.findByRole("button", { name: "当前对话操作" }, UI_TIMEOUT),
+  );
+  fireEvent.click(
+    await screen.findByRole("menuitem", { name: "删除…" }, UI_TIMEOUT),
+  );
+  fireEvent.click(
+    await screen.findByRole("button", { name: "永久删除" }, UI_TIMEOUT),
+  );
+
+  // Server rejects with the blocking side chat ID; dialog offers "核对任务分支".
+  const inspectSideButton = await screen.findByRole(
+    "button",
+    { name: "核对任务分支" },
+    UI_TIMEOUT,
+  );
+  fireEvent.click(inspectSideButton);
+
+  // SideChat opens side-del and exposes the write-confirmation controls despite completed status.
+  await waitFor(() => {
+    expect(readWorkspace("parent-del").current).toBe("sideChat:side-del");
+    expect(readWorkspace("parent-del").visible).toBe(true);
+  }, UI_TIMEOUT);
+  expect(
+    await screen.findByText("分支写入已完成", {}, UI_TIMEOUT),
+  ).toBeTruthy();
+  const confirmStart = await screen.findByRole(
+    "button",
+    { name: "核对后台写入已结束" },
+    UI_TIMEOUT,
+  );
+  await waitFor(() => expect(confirmStart).toHaveProperty("disabled", false));
+  fireEvent.click(confirmStart);
+
+  const confirmFinal = await screen.findByRole(
+    "button",
+    { name: "我已核对，确认结束" },
+    UI_TIMEOUT,
+  );
+  fireEvent.click(confirmFinal);
+  await waitFor(() => expect(pendingWrite).toBeUndefined(), UI_TIMEOUT);
+
+  // Re-attempting deletion now succeeds and removes the parent session.
+  fireEvent.click(
+    await screen.findByRole("button", { name: "当前对话操作" }, UI_TIMEOUT),
+  );
+  fireEvent.click(
+    await screen.findByRole("menuitem", { name: "删除…" }, UI_TIMEOUT),
+  );
+  fireEvent.click(
+    await screen.findByRole("button", { name: "永久删除" }, UI_TIMEOUT),
+  );
+  await waitFor(() => expect(deleted).toBe(true), UI_TIMEOUT);
+}, 15_000);

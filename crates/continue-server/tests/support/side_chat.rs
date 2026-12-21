@@ -1333,7 +1333,7 @@ async fn deleting_writable_side_parent_preserves_other_task_undo_protection() {
     .await;
     assert!(
         matches!(&blocked_delete, Response::Error { message, .. }
-            if message.contains("未确认的后台写入")),
+            if message.contains(&side.id) && message.contains("写入结束时间待确认")),
         "{blocked_delete:?}"
     );
 
