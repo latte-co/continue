@@ -1584,15 +1584,7 @@ it("does not open the selection toolbar on right-click or Ctrl+click of a file l
   const openFile = vi.fn();
   const quoteInComposer = vi.fn();
   render(
-    <MessageActionsProvider
-      value={{
-        openFile,
-        openExternal: vi.fn(),
-        revealFile: vi.fn(),
-        saveFileAs: vi.fn(),
-        copyFileContent: vi.fn(),
-      }}
-    >
+    <MessageActionsProvider value={{ openFile }}>
       <AnnotatedMessage
         text="查看 `output/cooperation-bench-book/20261219-book/drafts/book-reader.pdf` 和一段正文。"
         message={2}
