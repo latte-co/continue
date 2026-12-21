@@ -4,10 +4,12 @@ mod environment;
 mod validation;
 use anyhow::{Context, Result, bail};
 use continue_protocol::{
-    AgentEnvironment, AgentProviderBinding, Provider, ProviderDraft, ProviderSelection,
-    ProviderSnapshot, Response, TurnProvider,
+    AgentEnvironment, AgentProviderBinding, AssistantConfigInput, AssistantWorkerCredentialMode,
+    Provider, ProviderDraft, ProviderSelection, ProviderSnapshot, Response, TurnProvider,
 };
 pub use environment::validate_agent_environment;
+#[doc(hidden)]
+pub use reqwest;
 use serde::{Deserialize, Serialize};
 #[cfg(unix)]
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
@@ -29,6 +31,16 @@ const MAX_SESSION_GRANTS_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_LEGACY_INLINE_CONFIG: u64 = 4 * 1024 * 1024;
 
 type SessionGrantsMap = BTreeMap<String, BTreeMap<String, ProviderSelection>>;
+type AssistantGrantsMap = BTreeMap<String, BTreeMap<String, AssistantProviderGrant>>;
+
+/// Locally recorded Desktop user authorization binding an Assistant on `host_id` to App Providers.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AssistantProviderGrant {
+    pub control_provider_id: String,
+    pub worker_agent: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worker_provider_id: Option<String>,
+}
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct LegacyHostSessionProvider {
@@ -42,6 +54,9 @@ struct SessionGrantsDisk {
     /// `host_id -> (session_id -> "" for Cli | "<provider_id>" for Provider)`
     #[serde(default)]
     hosts: BTreeMap<String, BTreeMap<String, String>>,
+    /// `host_id -> (assistant_id -> AssistantProviderGrant)`
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    assistants: AssistantGrantsMap,
 }
 
 // Keep schema 2 readable so existing App installations migrate without dropping associations.
@@ -90,6 +105,7 @@ pub struct ProviderStore {
     grants_path: PathBuf,
     config: Config,
     session_grants: Arc<SessionGrantsMap>,
+    assistant_grants: Arc<AssistantGrantsMap>,
     _lock: File,
 }
 
@@ -100,6 +116,7 @@ pub struct ProviderStore {
 pub struct ProviderView {
     config: Config,
     session_grants: Arc<SessionGrantsMap>,
+    assistant_grants: Arc<AssistantGrantsMap>,
 }
 fn regular(path: &Path) -> Result<bool> {
     match path.symlink_metadata() {
@@ -150,9 +167,9 @@ fn read_config(path: &Path, allow_legacy_inline_grants: bool) -> Result<Config> 
     validate_config(&config)?;
     Ok(config)
 }
-fn read_session_grants(path: &Path) -> Result<SessionGrantsMap> {
+fn read_grants_file(path: &Path) -> Result<(SessionGrantsMap, AssistantGrantsMap)> {
     if !regular(path)? {
-        return Ok(BTreeMap::new());
+        return Ok((BTreeMap::new(), BTreeMap::new()));
     }
     #[cfg(unix)]
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
@@ -168,7 +185,7 @@ fn read_session_grants(path: &Path) -> Result<SessionGrantsMap> {
     if disk.schema != 1 {
         bail!("会话 Provider 授权文件版本无效");
     }
-    if disk.hosts.len() > 256 {
+    if disk.hosts.len() > 256 || disk.assistants.len() > 256 {
         bail!("会话授权主机数量超出限制");
     }
     let mut out = SessionGrantsMap::new();
@@ -194,10 +211,31 @@ fn read_session_grants(path: &Path) -> Result<SessionGrantsMap> {
             out.insert(host, mapped);
         }
     }
-    Ok(out)
+    let mut assistants = AssistantGrantsMap::new();
+    for (host, entries) in disk.assistants {
+        validate_id(&host)?;
+        let mut mapped = BTreeMap::new();
+        for (assistant_id, grant) in entries {
+            validate_id(&assistant_id)?;
+            validate_id(&grant.control_provider_id)?;
+            validate_id(&grant.worker_agent)?;
+            if let Some(wpid) = &grant.worker_provider_id {
+                validate_id(wpid)?;
+            }
+            mapped.insert(assistant_id, grant);
+        }
+        if !mapped.is_empty() {
+            assistants.insert(host, mapped);
+        }
+    }
+    Ok((out, assistants))
 }
-fn write_session_grants(path: &Path, grants: &SessionGrantsMap) -> Result<()> {
-    if grants.len() > 256 {
+fn write_grants_file(
+    path: &Path,
+    grants: &SessionGrantsMap,
+    assistant_grants: &AssistantGrantsMap,
+) -> Result<()> {
+    if grants.len() > 256 || assistant_grants.len() > 256 {
         bail!("会话授权主机数量超出限制");
     }
     let mut hosts = BTreeMap::new();
@@ -223,10 +261,30 @@ fn write_session_grants(path: &Path, grants: &SessionGrantsMap) -> Result<()> {
         }
         hosts.insert(host.clone(), encoded);
     }
-    if hosts.is_empty() && !path.exists() {
+    let mut assistants = AssistantGrantsMap::new();
+    for (host, entries) in assistant_grants {
+        validate_id(host)?;
+        if entries.is_empty() {
+            continue;
+        }
+        for (assistant_id, grant) in entries {
+            validate_id(assistant_id)?;
+            validate_id(&grant.control_provider_id)?;
+            validate_id(&grant.worker_agent)?;
+            if let Some(wpid) = &grant.worker_provider_id {
+                validate_id(wpid)?;
+            }
+        }
+        assistants.insert(host.clone(), entries.clone());
+    }
+    if hosts.is_empty() && assistants.is_empty() && !path.exists() {
         return Ok(());
     }
-    let bytes = serde_json::to_vec(&SessionGrantsDisk { schema: 1, hosts })?;
+    let bytes = serde_json::to_vec(&SessionGrantsDisk {
+        schema: 1,
+        hosts,
+        assistants,
+    })?;
     if bytes.len() as u64 > MAX_SESSION_GRANTS_BYTES {
         bail!("会话 Provider 授权记录超出大小限制");
     }
@@ -512,6 +570,129 @@ impl Config {
         };
         discovery::ModelEndpoint::new(draft.base_url, draft.protocol, draft.auth, credential)
     }
+    fn prepare_assistant_config(
+        &self,
+        host: &str,
+        input: &mut AssistantConfigInput,
+    ) -> Result<AssistantProviderGrant> {
+        validate_id(host)?;
+        validate_id(&input.provider_id)?;
+        validate_id(&input.default_worker_agent)?;
+        let record = self
+            .providers
+            .iter()
+            .find(|r| r.metadata.id == input.provider_id)
+            .context("所选模型提供商不存在或已删除")?;
+        let interactive = input.interactive_model.trim();
+        if interactive.is_empty() {
+            bail!("请选择助理的主对话与规划模型");
+        }
+        let model_allowed = |m: &str| {
+            record.metadata.model == m || record.metadata.models.iter().any(|item| item == m)
+        };
+        if !model_allowed(interactive) {
+            bail!(
+                "所选主模型「{interactive}」不在提供商「{}」的模型列表中",
+                record.metadata.name
+            );
+        }
+        if let Some(patrol) = input
+            .patrol_model
+            .as_deref()
+            .map(str::trim)
+            .filter(|m| !m.is_empty())
+        {
+            if !model_allowed(patrol) {
+                bail!(
+                    "所选巡检模型「{patrol}」不在提供商「{}」的模型列表中",
+                    record.metadata.name
+                );
+            }
+            input.patrol_model = Some(patrol.to_owned());
+        } else {
+            input.patrol_model = None;
+        }
+        input.interactive_model = interactive.to_owned();
+        input.provider_name = record.metadata.name.clone();
+        input.provider_protocol = record.metadata.protocol.clone();
+        let worker_provider_id = (input.worker_credential_mode
+            == AssistantWorkerCredentialMode::SharedProvider)
+            .then(|| record.metadata.id.clone());
+        Ok(AssistantProviderGrant {
+            control_provider_id: record.metadata.id.clone(),
+            worker_agent: input.default_worker_agent.clone(),
+            worker_provider_id,
+        })
+    }
+    fn assistant_snapshots(
+        &self,
+        assistant_grants: &AssistantGrantsMap,
+        host: &str,
+        assistant_id: &str,
+    ) -> Result<(Box<ProviderSnapshot>, Option<TurnProvider>)> {
+        validate_id(host)?;
+        validate_id(assistant_id)?;
+        let grant = assistant_grants
+            .get(host)
+            .and_then(|entries| entries.get(assistant_id))
+            .with_context(|| {
+                format!(
+                    "主机「{host}」上的助理未在本地授权使用模型提供商凭据，请在设置中重新保存该助理"
+                )
+            })?;
+        let control_record = self
+            .providers
+            .iter()
+            .find(|r| r.metadata.id == grant.control_provider_id)
+            .context("助理绑定的模型提供商已删除或不可用")?;
+        let control_snapshot = Box::new(ProviderSnapshot {
+            provider: control_record.metadata.clone(),
+            credential: control_record.credential.clone(),
+        });
+        let worker_provider = if let Some(wpid) = &grant.worker_provider_id {
+            let worker_record = self
+                .providers
+                .iter()
+                .find(|r| &r.metadata.id == wpid)
+                .context("助理托管任务绑定的模型提供商已删除或不可用")?;
+            let snap = ProviderSnapshot {
+                provider: worker_record.metadata.clone(),
+                credential: worker_record.credential.clone(),
+            };
+            let environment = self
+                .agent_environments
+                .get(host)
+                .and_then(|agents| agents.get(&grant.worker_agent))
+                .cloned()
+                .unwrap_or_default();
+            if environment.0.is_empty() {
+                Some(TurnProvider::Snapshot(Box::new(snap)))
+            } else {
+                validate_agent_environment(&environment)?;
+                Some(TurnProvider::Configured {
+                    provider: Some(Box::new(snap)),
+                    environment,
+                })
+            }
+        } else {
+            let environment = self
+                .agent_environments
+                .get(host)
+                .and_then(|agents| agents.get(&grant.worker_agent))
+                .cloned()
+                .unwrap_or_default();
+            if environment.0.is_empty() {
+                Some(TurnProvider::Cli)
+            } else {
+                validate_agent_environment(&environment)?;
+                Some(TurnProvider::Configured {
+                    provider: None,
+                    environment,
+                })
+            }
+        };
+        Ok((control_snapshot, worker_provider))
+    }
 }
 
 impl ProviderView {
@@ -584,6 +765,28 @@ impl ProviderView {
     pub fn model_endpoint(&self, draft: ProviderDraft) -> Result<discovery::ModelEndpoint> {
         self.config.model_endpoint(draft)
     }
+    pub fn prepare_assistant_config(
+        &self,
+        host: &str,
+        input: &mut AssistantConfigInput,
+    ) -> Result<AssistantProviderGrant> {
+        self.config.prepare_assistant_config(host, input)
+    }
+    pub fn assistant_grant(
+        &self,
+        host: &str,
+        assistant_id: &str,
+    ) -> Option<&AssistantProviderGrant> {
+        self.assistant_grants.get(host)?.get(assistant_id)
+    }
+    pub fn assistant_snapshots(
+        &self,
+        host: &str,
+        assistant_id: &str,
+    ) -> Result<(Box<ProviderSnapshot>, Option<TurnProvider>)> {
+        self.config
+            .assistant_snapshots(&self.assistant_grants, host, assistant_id)
+    }
 }
 
 impl ProviderStore {
@@ -627,7 +830,7 @@ impl ProviderStore {
         } else {
             Config::default()
         };
-        let mut grants = read_session_grants(&grants_path)?;
+        let (mut grants, assistant_grants) = read_grants_file(&grants_path)?;
         let migrated_inline_grants = !config.legacy_host_session_providers.is_empty();
         if migrated_inline_grants {
             for (host, entries) in std::mem::take(&mut config.legacy_host_session_providers) {
@@ -639,13 +842,14 @@ impl ProviderStore {
             if serde_json::to_vec_pretty(&config)?.len() as u64 > MAX_CONFIG {
                 bail!("Provider 配置超出大小限制");
             }
-            write_session_grants(&grants_path, &grants)?;
+            write_grants_file(&grants_path, &grants, &assistant_grants)?;
         }
         let mut store = Self {
             path,
             grants_path,
             config,
             session_grants: Arc::new(grants),
+            assistant_grants: Arc::new(assistant_grants),
             _lock: lock,
         };
         if !exists || migrated_inline_grants {
@@ -661,6 +865,7 @@ impl ProviderStore {
         ProviderView {
             config: self.config,
             session_grants: self.session_grants,
+            assistant_grants: self.assistant_grants,
         }
     }
     /// Clones a lock-free read view from the store's current validated state.
@@ -668,6 +873,7 @@ impl ProviderStore {
         ProviderView {
             config: self.config.clone(),
             session_grants: Arc::clone(&self.session_grants),
+            assistant_grants: Arc::clone(&self.assistant_grants),
         }
     }
     /// Includes every association so a Provider in use cannot be offered for deletion.
@@ -791,8 +997,82 @@ impl ProviderStore {
             .entry(host.into())
             .or_default()
             .insert(session_id.into(), selection);
-        write_session_grants(&self.grants_path, &next_grants)?;
+        write_grants_file(&self.grants_path, &next_grants, &self.assistant_grants)?;
         self.session_grants = Arc::new(next_grants);
+        Ok(())
+    }
+    pub fn prepare_assistant_config(
+        &self,
+        host: &str,
+        input: &mut AssistantConfigInput,
+    ) -> Result<AssistantProviderGrant> {
+        self.config.prepare_assistant_config(host, input)
+    }
+    pub fn assistant_grant(
+        &self,
+        host: &str,
+        assistant_id: &str,
+    ) -> Option<&AssistantProviderGrant> {
+        self.assistant_grants.get(host)?.get(assistant_id)
+    }
+    pub fn assistant_snapshots(
+        &self,
+        host: &str,
+        assistant_id: &str,
+    ) -> Result<(Box<ProviderSnapshot>, Option<TurnProvider>)> {
+        self.config
+            .assistant_snapshots(&self.assistant_grants, host, assistant_id)
+    }
+    pub fn record_assistant_grant(
+        &mut self,
+        host: &str,
+        assistant_id: &str,
+        grant: AssistantProviderGrant,
+    ) -> Result<()> {
+        validate_id(host)?;
+        validate_id(assistant_id)?;
+        validate_id(&grant.control_provider_id)?;
+        validate_id(&grant.worker_agent)?;
+        if !self
+            .config
+            .providers
+            .iter()
+            .any(|r| r.metadata.id == grant.control_provider_id)
+        {
+            bail!("Provider 不存在");
+        }
+        if let Some(wpid) = &grant.worker_provider_id {
+            validate_id(wpid)?;
+            if !self.config.providers.iter().any(|r| &r.metadata.id == wpid) {
+                bail!("Provider 不存在");
+            }
+            if host != "local" {
+                self.authorize_host_provider(host, wpid)?;
+            }
+        }
+        let mut next = (*self.assistant_grants).clone();
+        next.entry(host.into())
+            .or_default()
+            .insert(assistant_id.into(), grant);
+        write_grants_file(&self.grants_path, &self.session_grants, &next)?;
+        self.assistant_grants = Arc::new(next);
+        Ok(())
+    }
+    pub fn remove_assistant_grant(&mut self, host: &str, assistant_id: &str) -> Result<()> {
+        validate_id(host)?;
+        validate_id(assistant_id)?;
+        let mut next = (*self.assistant_grants).clone();
+        let mut changed = false;
+        if let Some(entries) = next.get_mut(host) {
+            changed = entries.remove(assistant_id).is_some();
+            if entries.is_empty() {
+                next.remove(host);
+            }
+        }
+        if changed {
+            write_grants_file(&self.grants_path, &self.session_grants, &next)?;
+            self.assistant_grants = Arc::new(next);
+        }
         Ok(())
     }
     pub fn launch_for_host(&self, host: &str, agent: &str) -> Result<TurnProvider> {
@@ -851,17 +1131,22 @@ impl ProviderStore {
     pub fn forget_host(&mut self, host: &str) -> Result<()> {
         validate_id(host)?;
         let mut next = self.config.clone();
+        let mut next_sessions = (*self.session_grants).clone();
+        let mut next_assistants = (*self.assistant_grants).clone();
+        let mut grants_changed = next_assistants.remove(host).is_some();
         if host == "local" {
             next.bindings.clear();
         } else {
             next.host_bindings.remove(host);
             next.host_authorized_providers.remove(host);
-            if self.session_grants.contains_key(host) {
-                let mut next_grants = (*self.session_grants).clone();
-                next_grants.remove(host);
-                write_session_grants(&self.grants_path, &next_grants)?;
-                self.session_grants = Arc::new(next_grants);
+            if next_sessions.remove(host).is_some() {
+                grants_changed = true;
             }
+        }
+        if grants_changed {
+            write_grants_file(&self.grants_path, &next_sessions, &next_assistants)?;
+            self.session_grants = Arc::new(next_sessions);
+            self.assistant_grants = Arc::new(next_assistants);
         }
         next.agent_environments.remove(host);
         self.persist(next)?;

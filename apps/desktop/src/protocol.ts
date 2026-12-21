@@ -120,6 +120,18 @@ export type Session = {
    * Scheduled run ID when this conversation was spawned for a specific schedule execution.
    */
   scheduled_run_id?: string;
+  /**
+   * Owning Assistant ID when this conversation is supervised by an Assistant Agent.
+   */
+  assistant_id?: string;
+  /**
+   * Current stewardship lease (`assistant_managed` vs. `human_takeover`) when `assistant_id` is set.
+   */
+  stewardship_mode?: StewardshipMode;
+  /**
+   * Autonomous review round counter when supervised by an Assistant.
+   */
+  acceptance_round?: number;
 };
 export type RecentCursor = { updated_at: number; id: string };
 export type RecentSession = { session: Session; updated_at: number };
@@ -264,6 +276,9 @@ export type SessionStatePatch = {
   side_write_pending?: string;
   agent_close_pending?: string;
   idle_ms?: number;
+  assistant_id?: string;
+  stewardship_mode?: StewardshipMode;
+  acceptance_round?: number;
 };
 export type SessionStateUpsert = {
   session: Session;
@@ -657,7 +672,7 @@ export type TurnProvider =
       };
     }
   | { kind: "cached"; snapshot: { digest: string } };
-export type WorkspaceKind = "project" | "general" | "schedule";
+export type WorkspaceKind = "project" | "general" | "schedule" | "assistant";
 export type ScheduleSpec =
   | { kind: "once"; run_at: number }
   | { kind: "interval"; every_secs: number }
@@ -973,6 +988,252 @@ export type ContextPeerGrantCaller = {
   authorized_target_project_id?: string;
   allowed_global_connectors: Array<string>;
 };
+export type AssistantAutonomyMode =
+  "plan_confirm" | "auto_dispatch" | "observe_only";
+export type AssistantStatus =
+  | "armed_idle"
+  | "waking"
+  | "waiting_decision"
+  | "awaiting_credentials"
+  | "paused"
+  | "lease_error";
+export type AssistantLeaseState =
+  "unprovisioned" | "active" | "revoked" | "auth_failed";
+export type AssistantWorkerCredentialMode = "cli" | "shared_provider";
+export type AssistantWatchMode = "off" | "ambient" | "trigger";
+export type ProjectAuthorizationState =
+  "valid" | "invalidated_path_changed" | "missing_on_disk";
+export type StewardshipMode = "assistant_managed" | "human_takeover";
+export type ManagedTaskStatus =
+  | "queued"
+  | "running"
+  | "waiting_approval"
+  | "reviewing"
+  | "accepted"
+  | "escalated"
+  | "failed"
+  | "stopped";
+export type ChangeAttributionState =
+  "pending" | "isolated_root" | "external_workdir" | "shared_or_incomplete";
+export type AssistantBudgetPolicy = {
+  max_autonomous_wakes_per_hour: number;
+  max_autonomous_tasks_per_day: number;
+  max_control_tokens_per_day?: number;
+};
+export type QuietHoursConfig = {
+  enabled: boolean;
+  start_local: string;
+  end_local: string;
+  timezone: string;
+};
+export type AssistantProjectScope = {
+  project_id: string;
+  auth_state: ProjectAuthorizationState;
+  watch_git: AssistantWatchMode;
+  watch_doc_globs: Array<string>;
+};
+export type AssistantConfigInput = {
+  name: string;
+  authorized_projects: Array<AssistantProjectScope>;
+  allow_general_workspace: boolean;
+  provider_id: string;
+  provider_name: string;
+  provider_protocol: ProviderProtocol;
+  interactive_model: string;
+  patrol_model?: string;
+  effort?: Effort;
+  default_worker_agent: string;
+  default_worker_permission_mode?: string;
+  worker_credential_mode: AssistantWorkerCredentialMode;
+  autonomy_mode: AssistantAutonomyMode;
+  budget_policy: AssistantBudgetPolicy;
+  patrol_schedule?: ScheduleSpec;
+  timezone: string;
+  quiet_hours?: QuietHoursConfig;
+  instructions_markdown?: string;
+};
+export type AssistantLeasePayload = {
+  control_provider: ProviderSnapshot;
+  worker_launch?: TurnProvider;
+};
+export type AssistantSummary = {
+  id: string;
+  name: string;
+  status: AssistantStatus;
+  lease_state: AssistantLeaseState;
+  lease_epoch: number;
+  autonomy_mode: AssistantAutonomyMode;
+  provider_id: string;
+  provider_name: string;
+  provider_protocol: ProviderProtocol;
+  interactive_model: string;
+  patrol_model?: string;
+  default_worker_agent: string;
+  worker_credential_mode: AssistantWorkerCredentialMode;
+  allow_general_workspace: boolean;
+  authorized_project_ids: Array<string>;
+  invalidated_project_ids: Array<string>;
+  running_task_count: number;
+  queued_task_count: number;
+  waiting_decision_count: number;
+  unread: boolean;
+  pause_reason?: string;
+  last_wake_at?: number;
+  created_at: number;
+  updated_at: number;
+};
+export type ProposedTaskItem = {
+  item_id: string;
+  project_id?: string;
+  project_name?: string;
+  title: string;
+  agent: string;
+  goal_prompt: string;
+  done_when: string;
+  depends_on_item_id?: string;
+};
+export type ApprovedPlanTaskLaunch = { item_id: string; session_id: string };
+export type ManagedTaskRecord = {
+  session_id: string;
+  assistant_id: string;
+  project_id?: string;
+  project_name?: string;
+  title: string;
+  agent: string;
+  done_when: string;
+  status: ManagedTaskStatus;
+  stewardship_mode: StewardshipMode;
+  stewardship_epoch: number;
+  acceptance_round: number;
+  max_acceptance_rounds: number;
+  attribution_state: ChangeAttributionState;
+  changed_files?: number;
+  added_lines?: number;
+  removed_lines?: number;
+  depends_on_session_id?: string;
+  last_verdict?: string;
+  created_at: number;
+  updated_at: number;
+};
+export type ManagedTaskCursor = { updated_at: number; session_id: string };
+export type ManagedTaskFilter =
+  "all" | "active" | "needs_attention" | "settled";
+export type AssistantWakeSource =
+  | { kind: "user_message"; request_id: string }
+  | { kind: "plan_decision"; decision_id: string; approved: boolean }
+  | {
+      kind: "managed_task_event";
+      session_id: string;
+      task_title: string;
+      detail: string;
+    }
+  | {
+      kind: "git_advance";
+      project_id: string;
+      project_name: string;
+      branch: string;
+      new_commits: number;
+    }
+  | {
+      kind: "watched_doc_changed";
+      project_id: string;
+      project_name: string;
+      paths: Array<string>;
+    }
+  | { kind: "scheduled_patrol"; schedule_id: string; label: string }
+  | { kind: "followup_timer"; timer_id: string; note: string }
+  | { kind: "manual_patrol"; request_id?: string };
+export type SilentWakeDigest = {
+  turn_id: string;
+  at: number;
+  duration_ms: number;
+  source: AssistantWakeSource;
+  action_summary: string;
+};
+export type AssistantDecisionItem =
+  | {
+      kind: "task_plan";
+      decision_id: string;
+      title: string;
+      items: Array<ProposedTaskItem>;
+    }
+  | {
+      kind: "escalated_approval";
+      decision_id: string;
+      session_id: string;
+      task_title: string;
+      request_id: string;
+      tool: string;
+      input: JsonValue;
+      assistant_diagnosis: string;
+    }
+  | {
+      kind: "escalated_question";
+      decision_id: string;
+      session_id: string;
+      task_title: string;
+      request_id: string;
+      questions: Array<UserQuestion>;
+      assistant_diagnosis: string;
+    }
+  | {
+      kind: "rework_limit_reached";
+      decision_id: string;
+      session_id: string;
+      task_title: string;
+      rounds_attempted: number;
+      attribution_state: ChangeAttributionState;
+      blocker_summary: string;
+    };
+export type AssistantEventKind =
+  | { kind: "user_message"; request_id: string; text: string }
+  | {
+      kind: "wake_started";
+      turn_id: string;
+      source: AssistantWakeSource;
+      model: string;
+    }
+  | {
+      kind: "control_tool";
+      turn_id: string;
+      tool_call_id: string;
+      name: string;
+      summary: string;
+      is_error: boolean;
+    }
+  | { kind: "assistant_text"; turn_id: string; text: string }
+  | { kind: "silent_wake_entry"; digest: SilentWakeDigest }
+  | { kind: "managed_task_card"; task: ManagedTaskRecord }
+  | { kind: "decision_requested"; decision: AssistantDecisionItem }
+  | {
+      kind: "decision_resolved";
+      decision_id: string;
+      approved: boolean;
+      resolution: string;
+    }
+  | {
+      kind: "segment_rotated";
+      closed_segment_id: string;
+      new_segment_id: string;
+      summary: string;
+    }
+  | { kind: "turn_state"; turn_id: string; failed: boolean; message?: string };
+export type AssistantEvent = {
+  seq: number;
+  assistant_id: string;
+  segment_id: string;
+  at: number;
+  event: AssistantEventKind;
+};
+export type AssistantDetailPayload = {
+  summary: AssistantSummary;
+  config: AssistantConfigInput;
+  active_tasks: Array<ManagedTaskRecord>;
+  pending_decisions: Array<AssistantDecisionItem>;
+  total_task_count: number;
+  memory_workspace_path: string;
+  memory_files: Array<string>;
+};
 export type Request =
   | {
       method: "hello";
@@ -1160,6 +1421,10 @@ export type Request =
        * Older clients omit this field so servers never emit unknown event kinds.
        */
       subscribe_schedules?: boolean;
+      /**
+       * Opt in to receive pushed `ServerEvent::AssistantsUpdated` notifications on this stream.
+       */
+      subscribe_assistants?: boolean;
     }
   | {
       method: "set_focus_session";
@@ -1463,6 +1728,7 @@ export type Request =
       project_id?: string;
       session_id?: string;
       include_disabled: boolean;
+      include_assistant_schedules: boolean;
     }
   | { method: "get_scheduled_task"; task_id: string; runs_limit?: number }
   | { method: "create_scheduled_task"; input: ScheduledTaskInput }
@@ -1604,6 +1870,110 @@ export type Request =
       origin_path_fingerprint: string;
       target_host_id?: string;
       target_project_id?: string;
+    }
+  | { method: "list_assistants" }
+  | {
+      method: "get_assistant";
+      assistant_id: string;
+      control_provider?: ProviderSnapshot;
+      worker_provider?: TurnProvider;
+    }
+  | {
+      method: "list_assistant_tasks";
+      assistant_id: string;
+      filter: ManagedTaskFilter;
+      limit?: number;
+      before?: ManagedTaskCursor;
+    }
+  | { method: "create_assistant"; input: AssistantConfigInput }
+  | {
+      method: "update_assistant";
+      assistant_id: string;
+      input: AssistantConfigInput;
+    }
+  | {
+      method: "grant_assistant_lease";
+      assistant_id: string;
+      lease: AssistantLeasePayload;
+    }
+  | {
+      method: "refresh_assistant_lease";
+      assistant_id: string;
+      expected_lease_epoch: number;
+      lease: AssistantLeasePayload;
+    }
+  | { method: "revoke_assistant_lease"; assistant_id: string }
+  | {
+      method: "reauthorize_assistant_project";
+      assistant_id: string;
+      project_id: string;
+    }
+  | { method: "set_assistant_paused"; assistant_id: string; paused: boolean }
+  | {
+      method: "wake_assistant_now";
+      assistant_id: string;
+      note?: string;
+      control_provider?: ProviderSnapshot;
+    }
+  | { method: "delete_assistant"; assistant_id: string }
+  | {
+      method: "send_assistant_message";
+      assistant_id: string;
+      request_id: string;
+      text: string;
+      control_provider?: ProviderSnapshot;
+    }
+  | { method: "cancel_assistant_turn"; assistant_id: string }
+  | {
+      method: "mark_assistant_unread";
+      assistant_id: string;
+      unread: boolean;
+      expected_last_event_seq?: number;
+    }
+  | {
+      method: "assistant_history";
+      assistant_id: string;
+      before_seq?: number;
+      limit?: number;
+    }
+  | {
+      method: "poll_assistant_sync";
+      assistant_id: string;
+      after_seq: number;
+      wait_ms?: number;
+    }
+  | {
+      method: "decide_assistant_plan";
+      assistant_id: string;
+      decision_id: string;
+      approved: boolean;
+      approved_launches: Array<ApprovedPlanTaskLaunch>;
+      control_provider?: ProviderSnapshot;
+      worker_provider?: TurnProvider;
+    }
+  | {
+      method: "adopt_managed_session";
+      assistant_id: string;
+      session_id: string;
+      done_when?: string;
+    }
+  | {
+      method: "set_session_stewardship";
+      session_id: string;
+      mode: StewardshipMode;
+    }
+  | {
+      method: "compact_assistant_segment";
+      assistant_id: string;
+      control_provider?: ProviderSnapshot;
+    }
+  | { method: "read_assistant_memory"; assistant_id: string; rel_path: string }
+  | {
+      method: "write_assistant_memory";
+      assistant_id: string;
+      rel_path: string;
+      content: string;
+      expected_sha256?: string;
     };
 export type Response =
   | {
@@ -1777,6 +2147,7 @@ export type Response =
       managed_workspaces: boolean;
       scheduled_tasks: boolean;
       duplex_context: boolean;
+      assistant_agents: boolean;
     }
   | { kind: "projects"; projects: Array<Project> }
   | { kind: "project"; project: Project }
@@ -1887,6 +2258,26 @@ export type Response =
       authorized_target_project_ids: Array<string>;
       project_policy_registered: boolean;
     }
+  | { kind: "assistants"; assistants: Array<AssistantSummary> }
+  | { kind: "assistant_detail"; detail: AssistantDetailPayload }
+  | {
+      kind: "assistant_tasks";
+      tasks: Array<ManagedTaskRecord>;
+      next?: ManagedTaskCursor;
+    }
+  | {
+      kind: "assistant_events";
+      summary: AssistantSummary;
+      events: Array<AssistantEvent>;
+      has_more: boolean;
+    }
+  | {
+      kind: "assistant_memory_file";
+      rel_path: string;
+      content: string;
+      sha256: string;
+      read_only: boolean;
+    }
   | { kind: "side_chat_closed" }
   | { kind: "ok" }
   | { kind: "error"; code: string; message: string };
@@ -1910,4 +2301,5 @@ export type ServerEvent =
       composer_prediction?: ComposerPredictionSnapshot;
     }
   | { kind: "session_resync_required"; session_id: string }
-  | { kind: "schedules_updated"; server_id: string };
+  | { kind: "schedules_updated"; server_id: string }
+  | { kind: "assistants_updated"; server_id: string };

@@ -46,6 +46,7 @@ pub fn initialize(db: &Connection) -> Result<()> {
         )?;
         tx.commit()?;
     }
+    crate::assistant_store::initialize_queue_provenance(db)?;
     Ok(())
 }
 impl Store {
@@ -138,6 +139,7 @@ impl Store {
     pub fn enqueue(&self, id: &str, turn: &SendTurn) -> Result<()> {
         self.enqueue_and_promote(id, turn, false)
     }
+    #[cfg(test)]
     pub fn enqueue_and_promote(
         &self,
         id: &str,
@@ -146,11 +148,43 @@ impl Store {
     ) -> Result<()> {
         self.enqueue_and_promote_checked(id, turn, promote_unconfirmed_close, &|| Ok(()))
     }
+    #[cfg(test)]
     pub fn enqueue_and_promote_checked(
         &self,
         id: &str,
         turn: &SendTurn,
         promote_unconfirmed_close: bool,
+        pre_commit_check: &dyn Fn() -> Result<()>,
+    ) -> Result<()> {
+        self.enqueue_with_origin_and_promote_checked(
+            id,
+            turn,
+            promote_unconfirmed_close,
+            &crate::assistant_store::SubmissionOrigin::HumanInteractive,
+            pre_commit_check,
+        )
+    }
+    pub(crate) fn enqueue_with_origin_and_promote(
+        &self,
+        id: &str,
+        turn: &SendTurn,
+        promote_unconfirmed_close: bool,
+        origin: &crate::assistant_store::SubmissionOrigin,
+    ) -> Result<()> {
+        self.enqueue_with_origin_and_promote_checked(
+            id,
+            turn,
+            promote_unconfirmed_close,
+            origin,
+            &|| Ok(()),
+        )
+    }
+    pub(crate) fn enqueue_with_origin_and_promote_checked(
+        &self,
+        id: &str,
+        turn: &SendTurn,
+        promote_unconfirmed_close: bool,
+        origin: &crate::assistant_store::SubmissionOrigin,
         pre_commit_check: &dyn Fn() -> Result<()>,
     ) -> Result<()> {
         if turn.text.trim().is_empty()
@@ -198,8 +232,11 @@ impl Store {
         if size as usize + data.len() > 512 * 1024 {
             return Err(QueueCapacityExceeded::Bytes.into());
         }
+        let (origin_kind, origin_actor_id) = origin.to_db();
         let tx = self.db.unchecked_transaction()?;
-        tx.execute("INSERT INTO message_queue(request_id,session_id,admission,data,fingerprint,sort_order) VALUES (?1,?2,?3,?3,?4,(SELECT COALESCE(MAX(sort_order),0)+1 FROM message_queue WHERE session_id=?2 AND status='pending'))",params![turn.request_id,id,data,turn.fingerprint])?;
+        let affected_assistants =
+            crate::assistant_store::apply_admission_provenance_in_tx(&tx, id, origin, false, None)?;
+        tx.execute("INSERT INTO message_queue(request_id,session_id,admission,data,fingerprint,sort_order,origin_kind,origin_actor_id) VALUES (?1,?2,?3,?3,?4,(SELECT COALESCE(MAX(sort_order),0)+1 FROM message_queue WHERE session_id=?2 AND status='pending'),?5,?6)",params![turn.request_id,id,data,turn.fingerprint,origin_kind,origin_actor_id])?;
         tx.execute(
             "INSERT OR IGNORE INTO message_queue_state(session_id) VALUES (?1)",
             [id],
@@ -210,6 +247,10 @@ impl Store {
         pre_commit_check()?;
         tx.commit()?;
         self.publish_execution(id);
+        if !affected_assistants.is_empty() {
+            self.publish_state_seq();
+            self.state_hub().bump_assistants();
+        }
         Ok(())
     }
     pub fn edit_queued(

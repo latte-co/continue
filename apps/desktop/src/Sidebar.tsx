@@ -7,6 +7,7 @@ import { useProjectReorder } from "./useProjectReorder";
 import { projectOrderKey } from "./projectOrder";
 import {
   Plus,
+  Bot,
   Boxes,
   Clock,
   Layers,
@@ -57,6 +58,8 @@ import {
 } from "./detachedWindows";
 import { statusNames } from "./Conversation";
 import type { Session } from "./protocol";
+import type { SelectedAssistantState } from "./AssistantStage";
+import { resolveAssistantSignal, type AssistantsState } from "./useAssistants";
 import type { SubagentsState } from "./useSubagents";
 import type { SchedulesState } from "./useSchedules";
 import type { Workbench } from "./useWorkbench";
@@ -85,20 +88,30 @@ export function Sidebar({
   subagents,
   schedules,
   contextAlertCount = 0,
+  assistants,
+  selectedAssistant = null,
   historyPending = state.historyLoading,
   statusCenter,
   onOpenSchedules,
   onCreateSchedule,
+  onSelectAssistant,
+  onStartCreateAssistant,
+  onClearAssistantSelection,
   onDetachSession,
 }: {
   state: Workbench;
   subagents?: SubagentsState;
   schedules?: SchedulesState;
   contextAlertCount?: number;
+  assistants?: AssistantsState;
+  selectedAssistant?: SelectedAssistantState | null;
   historyPending?: boolean;
   statusCenter?: React.ReactNode;
   onOpenSchedules?: () => void;
   onCreateSchedule?: (session: HostedSession) => void;
+  onSelectAssistant?: (hostId: string, assistantId: string) => void;
+  onStartCreateAssistant?: (defaultHostId: string) => void;
+  onClearAssistantSelection?: () => void;
   onDetachSession?: (session: HostedSession) => void;
 }) {
   const detachedWindows = useDetachedWindows();
@@ -158,13 +171,22 @@ export function Sidebar({
     {},
   );
   const [sections, setSections] = useState(() => {
-    const defaults = { pinned: true, projects: true, recent: true };
+    const defaults = {
+      assistants: true,
+      pinned: true,
+      projects: true,
+      recent: true,
+    };
     try {
       const value: unknown = JSON.parse(
         readStorageItem("continue.sidebar-sections.v1") ?? "null",
       );
       if (!value || typeof value !== "object") return defaults;
       return {
+        assistants:
+          "assistants" in value && typeof value.assistants === "boolean"
+            ? value.assistants
+            : true,
         pinned:
           "pinned" in value && typeof value.pinned === "boolean"
             ? value.pinned
@@ -653,7 +675,7 @@ export function Sidebar({
         agentState={liveState}
       >
         <button
-          className={`session-row ${list === "pinned" ? "pinned-session" : list === "recent" ? "recent-session" : ""} ${state.modal !== "skills" && state.modal !== "context" && s.id === sessionId && s.hostId === hostId ? "active" : ""}`}
+          className={`session-row ${list === "pinned" ? "pinned-session" : list === "recent" ? "recent-session" : ""} ${state.modal !== "skills" && state.modal !== "context" && !selectedAssistant && s.id === sessionId && s.hostId === hostId ? "active" : ""}`}
           aria-label={s.title}
           aria-description={`${sourceProject?.name ?? "项目"} · ${sourceHost?.name ?? s.hostId} · ${taskStatusLabel}${liveState === "closed" ? "" : ` · ${liveLabel}`}${list === "pinned" ? " · 拖动调整顺序，或按 Option + 上下方向键" : ""}`}
           onPointerDown={
@@ -665,6 +687,7 @@ export function Sidebar({
             list === "pinned" ? "Alt+ArrowUp Alt+ArrowDown" : undefined
           }
           onClick={() => {
+            onClearAssistantSelection?.();
             if (list === "project")
               setExpandedProjects((old) => ({
                 ...old,
@@ -862,7 +885,10 @@ export function Sidebar({
       <button
         className="new-task"
         title="新任务（⌘ N）"
-        onClick={() => void createSession().catch((e) => setError(message(e)))}
+        onClick={() => {
+          onClearAssistantSelection?.();
+          void createSession().catch((e) => setError(message(e)));
+        }}
       >
         <SquarePen size={16} />
         新任务<span>⌘ N</span>
@@ -872,6 +898,7 @@ export function Sidebar({
         className="new-task sidebar-context"
         aria-current={state.modal === "context" ? "page" : undefined}
         onClick={() => {
+          onClearAssistantSelection?.();
           state.setSettingsReturnToProject(false);
           setModal("context");
         }}
@@ -892,6 +919,7 @@ export function Sidebar({
         className="new-task sidebar-skills"
         aria-current={state.modal === "skills" ? "page" : undefined}
         onClick={() => {
+          onClearAssistantSelection?.();
           state.setSettingsReturnToProject(false);
           setModal("skills");
         }}
@@ -904,6 +932,7 @@ export function Sidebar({
         className="new-task sidebar-schedules"
         aria-current={state.modal === "schedules" ? "page" : undefined}
         onClick={() => {
+          onClearAssistantSelection?.();
           state.setSettingsReturnToProject(false);
           if (onOpenSchedules) onOpenSchedules();
           else setModal("schedules");
@@ -931,6 +960,89 @@ export function Sidebar({
         data-scrolled={navScrolled ? "true" : undefined}
         onScroll={syncNavScroll}
       >
+        {(Boolean(assistants?.allAssistants.length) ||
+          hosts.some((h) => state.hostSupportsAssistants?.(h.id))) && (
+          <section className="sidebar-assistants-section" aria-label="常驻助理">
+            <div className="section-heading">
+              {sectionToggle("assistants", "助理")}
+              {onStartCreateAssistant && (
+                <div className="section-heading-actions">
+                  <IconButton
+                    size="sm"
+                    className="section-heading-action"
+                    label="新建助理"
+                    title="新建助理"
+                    onClick={() => onStartCreateAssistant(hostId)}
+                  >
+                    <Plus size={15} />
+                  </IconButton>
+                </div>
+              )}
+            </div>
+            <div
+              id="sidebar-assistants"
+              className="assistant-sidebar-list"
+              hidden={!sections.assistants}
+            >
+              {!assistants?.allAssistants.length ? (
+                <div className="assistant-sidebar-empty">
+                  点击右上角 + 创建环境助理
+                </div>
+              ) : (
+                assistants.allAssistants.map((asst) => {
+                  const hostConnected =
+                    state.isHostConnected?.(asst.hostId) ??
+                    (asst.hostId === hostId && connected);
+                  const signal = resolveAssistantSignal(asst, hostConnected);
+                  const isActive =
+                    !state.modal &&
+                    selectedAssistant?.mode === "view" &&
+                    selectedAssistant.hostId === asst.hostId &&
+                    selectedAssistant.assistantId === asst.id;
+                  return (
+                    <button
+                      key={`${asst.hostId}:${asst.id}`}
+                      type="button"
+                      className={`assistant-sidebar-row${isActive ? " active" : ""}`}
+                      aria-label={asst.name}
+                      aria-current={isActive ? "page" : undefined}
+                      title={`${asst.name} · ${asst.hostName}${signal ? ` · ${signal.label}` : ""}`}
+                      onClick={() => onSelectAssistant?.(asst.hostId, asst.id)}
+                    >
+                      <span
+                        className="assistant-sidebar-icon"
+                        aria-hidden="true"
+                      >
+                        <Bot size={15} />
+                        {asst.hostIsRemote && (
+                          <span className="assistant-sidebar-remote-dot" />
+                        )}
+                      </span>
+                      <span className="assistant-sidebar-name">
+                        {asst.name}
+                      </span>
+                      <span className="assistant-sidebar-trailing">
+                        {signal?.kind === "signal" ? (
+                          <StatusSignal
+                            status={signal.status}
+                            title={signal.label}
+                          />
+                        ) : signal?.kind === "unread" ? (
+                          <span
+                            className="assistant-unread-dot"
+                            role="img"
+                            aria-label={signal.label}
+                            title={signal.label}
+                          />
+                        ) : null}
+                      </span>
+                    </button>
+                  );
+                })
+              )}
+            </div>
+          </section>
+        )}
         {state.pinned.length > 0 && (
           <section className="pinned-section" aria-label="置顶会话">
             <div className="section-heading">
@@ -951,19 +1063,26 @@ export function Sidebar({
         <div className="section-heading">
           {sectionToggle("projects", "项目")}
           <div className="section-heading-actions">
-            {!!schedules?.allTasks.length && (
+            {(!!schedules?.allTasks.length ||
+              !!assistants?.allAssistants.length) && (
               <button
                 type="button"
                 className={`sidebar-history-toggle${showScheduledHistory ? " active" : ""}`}
                 aria-pressed={showScheduledHistory}
                 title={
                   showScheduledHistory
-                    ? "隐藏已读的静默定时运行"
-                    : "显示项目下的全部定时运行历史"
+                    ? "隐藏已读的定时与助理托管任务"
+                    : "显示项目下的全部定时与助理托管历史"
                 }
                 onClick={() => setShowScheduledHistory((v) => !v)}
               >
-                {showScheduledHistory ? "隐藏定时历史" : "显示定时历史"}
+                {schedules?.allTasks.length
+                  ? showScheduledHistory
+                    ? "隐藏定时历史"
+                    : "显示定时历史"
+                  : showScheduledHistory
+                    ? "隐藏托管历史"
+                    : "显示托管历史"}
               </button>
             )}
             <IconButton
@@ -1006,8 +1125,14 @@ export function Sidebar({
               ) {
                 return false;
               }
-              if (s.scheduled_task_id && !showScheduledHistory) {
-                const isSelected = p.hostId === hostId && s.id === sessionId;
+              if (
+                (s.scheduled_task_id || s.assistant_id) &&
+                !showScheduledHistory
+              ) {
+                const isSelected =
+                  !selectedAssistant &&
+                  p.hostId === hostId &&
+                  s.id === sessionId;
                 const isActive =
                   s.status === "running" ||
                   s.status === "waiting" ||
@@ -1431,7 +1556,9 @@ export function Sidebar({
             },
           }}
           close={() => setSessionContext(null)}
+          assistants={assistants}
           onCreateSchedule={onCreateSchedule}
+          onOpenAssistant={onSelectAssistant}
         />
       )}
       {context && (

@@ -210,6 +210,7 @@ pub(crate) struct Submission {
     pub received_at: tokio::time::Instant,
     pub start_deadline: Option<tokio::time::Instant>,
     pub caller_liveness: crate::peer_sessions::CallerLiveness,
+    pub origin: crate::assistant_store::SubmissionOrigin,
 }
 pub enum QueueAction {
     Take {
@@ -297,6 +298,7 @@ pub enum Control {
         admission: Guard,
         start_deadline: Option<tokio::time::Instant>,
         caller_liveness: crate::peer_sessions::CallerLiveness,
+        origin: Box<crate::assistant_store::SubmissionOrigin>,
         reply: oneshot::Sender<Result<Response>>,
     },
     Cancel {
@@ -462,6 +464,7 @@ pub async fn submit(
             received_at: tokio::time::Instant::now(),
             start_deadline: None,
             caller_liveness: crate::peer_sessions::CallerLiveness::none(),
+            origin: crate::assistant_store::SubmissionOrigin::HumanInteractive,
         },
     )
     .await
@@ -483,6 +486,7 @@ pub(crate) async fn submit_reserved(
         received_at,
         start_deadline,
         caller_liveness,
+        origin,
     } = submission;
     if !admission.matches(&database, &turn.request_id) {
         bail!("消息准入所有权不匹配，请使用原请求 ID 核对");
@@ -509,6 +513,7 @@ pub(crate) async fn submit_reserved(
         admission,
         start_deadline,
         caller_liveness,
+        origin: Box::new(origin),
         reply,
     }) {
         let Control::Send {
@@ -3207,6 +3212,7 @@ async fn accept_turn(
         None,
         None,
         None,
+        &crate::assistant_store::SubmissionOrigin::HumanInteractive,
         on_admitted,
     )
     .await
@@ -3257,6 +3263,7 @@ async fn accept_turn_with_peer_guard(
     queued_revision: Option<u32>,
     peer_guard: Option<(tokio::time::Instant, &crate::peer_sessions::CallerLiveness)>,
     snapshot_cancel: Option<&Arc<AtomicBool>>,
+    origin: &crate::assistant_store::SubmissionOrigin,
     on_admitted: impl FnOnce(),
 ) -> Result<bool> {
     let config = turn.config.clone();
@@ -3333,7 +3340,7 @@ async fn accept_turn_with_peer_guard(
     }
     let promote_close = process.is_none();
     let begin = |s: &mut Store, check: &dyn Fn() -> Result<()>| {
-        s.begin_with_source_and_promote_checked(
+        s.begin_with_origin_and_promote_checked(
             &session.id,
             &turn.request_id,
             &turn.text,
@@ -3343,6 +3350,8 @@ async fn accept_turn_with_peer_guard(
             config.permission_mode.as_deref(),
             promote_close,
             queued_revision,
+            origin,
+            Some(std::path::Path::new(path)),
             check,
         )
     };
@@ -3582,6 +3591,7 @@ async fn receive_turn(
         admission,
         None,
         None,
+        &crate::assistant_store::SubmissionOrigin::HumanInteractive,
         on_admitted,
     )
     .await
@@ -3603,6 +3613,7 @@ async fn receive_turn_with_peer_guard(
     admission: &Guard,
     peer_guard: Option<(tokio::time::Instant, &crate::peer_sessions::CallerLiveness)>,
     snapshot_cancel: Option<&Arc<AtomicBool>>,
+    origin: &crate::assistant_store::SubmissionOrigin,
     on_admitted: impl FnOnce(),
 ) -> Result<Response> {
     {
@@ -3671,13 +3682,19 @@ async fn receive_turn_with_peer_guard(
                         liveness,
                         TIMEOUT_MSG,
                         |d, check| {
-                            d.enqueue_and_promote_checked(&session.id, &turn, promote_close, check)
+                            d.enqueue_with_origin_and_promote_checked(
+                                &session.id,
+                                &turn,
+                                promote_close,
+                                origin,
+                                check,
+                            )
                         },
                     )
                 })
             } else {
                 db(database, |d| {
-                    d.enqueue_and_promote(&session.id, &turn, promote_close)
+                    d.enqueue_with_origin_and_promote(&session.id, &turn, promote_close, origin)
                 })
             };
             if let Err(error) = enqueue_res {
@@ -3710,6 +3727,7 @@ async fn receive_turn_with_peer_guard(
         None,
         peer_guard,
         snapshot_cancel,
+        origin,
         on_admitted,
     )
     .await?;
@@ -4347,7 +4365,7 @@ async fn actor(
                     let _=reply.send(result.map_err(|e|e.to_string()));
                     Ok(())
                 }
-                Some(Control::Send { turn, allow_queue, admission, start_deadline, caller_liveness, reply }) => {
+                Some(Control::Send { turn, allow_queue, admission, start_deadline, caller_liveness, origin, reply }) => {
                     if start_deadline.is_some()
                         && (caller_liveness.is_disconnected()
                             || start_deadline.is_some_and(|dl| tokio::time::Instant::now() >= dl))
@@ -4363,7 +4381,7 @@ async fn actor(
                         secret_lease.pin_config(&turn.config);
                         let mut reply = Some(reply);
                         let peer_guard = start_deadline.map(|dl| (dl, &caller_liveness));
-                        let result = receive_turn_with_peer_guard(&mut process, &database, &binary, &session, &path, turn, &session_open, allow_queue, !forwarded.is_empty() || immediate.is_some(), pending_pre_launch_stop.is_some(), &mut queued_configs, &admission, peer_guard, Some(&snapshot_cancel), || {
+                        let result = receive_turn_with_peer_guard(&mut process, &database, &binary, &session, &path, turn, &session_open, allow_queue, !forwarded.is_empty() || immediate.is_some(), pending_pre_launch_stop.is_some(), &mut queued_configs, &admission, peer_guard, Some(&snapshot_cancel), &origin, || {
                             if let Some(reply) = reply.take() {
                                 let _ = reply.send(Ok(Response::Accepted { duplicate: false }));
                             }
@@ -5021,6 +5039,9 @@ async fn actor(
                         {
                             bail!("当前执行异常，发送消息保留在队列");
                         }
+                        let queued_origin = db(&database, |d| {
+                            d.queued_submission_origin(&pending.turn.request_id)
+                        })?;
                         let admitted = accept_turn_with_peer_guard(
                             &mut process,
                             &database,
@@ -5033,6 +5054,7 @@ async fn actor(
                             Some(pending.revision),
                             None,
                             Some(&snapshot_cancel),
+                            &queued_origin,
                             || {
                                 // Confirm durable admission immediately before slow workspace
                                 // snapshots or process launch can exceed queue_action's budget.
@@ -5119,6 +5141,8 @@ async fn actor(
                 let config = queued_configs
                     .remove(&entry.request_id)
                     .context("排队的执行配置需重新确认，请点击继续排队")?;
+                let queued_origin =
+                    db(&database, |d| d.queued_submission_origin(&entry.request_id))?;
                 if let Err(error) = accept_turn_with_peer_guard(
                     &mut process,
                     &database,
@@ -5137,6 +5161,7 @@ async fn actor(
                     Some(entry.revision),
                     None,
                     Some(&snapshot_cancel),
+                    &queued_origin,
                     || {},
                 )
                 .await
@@ -5651,6 +5676,7 @@ mod tests {
                         Some(entry.revision),
                         None,
                         None,
+                        &crate::assistant_store::SubmissionOrigin::HumanInteractive,
                         || panic!("cancelled request reached launch"),
                     )
                     .await
@@ -5760,6 +5786,7 @@ mod tests {
                 admission: Guard::reserve(&database, "expired").unwrap(),
                 start_deadline: Some(tokio::time::Instant::now()),
                 caller_liveness: crate::peer_sessions::CallerLiveness::none(),
+                origin: Box::new(crate::assistant_store::SubmissionOrigin::HumanInteractive),
                 reply,
             })
             .await

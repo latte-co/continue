@@ -153,6 +153,37 @@ impl Lifecycle {
     }
 }
 impl Lifecycle {
+    pub fn bind_assistant_owner(&self, session_id: &str, assistant_id: &str) -> Result<()> {
+        let mut owners = self
+            .owners
+            .lock()
+            .map_err(|_| anyhow::anyhow!("资源归属锁异常"))?;
+        let resource = Resource::AgentSession(session_id.to_owned());
+        if owners.get(&resource).is_some_and(|o| o.closing) {
+            return Ok(());
+        }
+        owners.insert(
+            resource,
+            Ownership::new(format!("assistant:{assistant_id}"), false),
+        );
+        Ok(())
+    }
+
+    pub fn release_assistant_owner(&self, session_id: &str) -> Result<()> {
+        let mut owners = self
+            .owners
+            .lock()
+            .map_err(|_| anyhow::anyhow!("资源归属锁异常"))?;
+        let resource = Resource::AgentSession(session_id.to_owned());
+        if owners
+            .get(&resource)
+            .is_some_and(|o| !o.closing && o.owner_id.starts_with("assistant:"))
+        {
+            owners.remove(&resource);
+        }
+        Ok(())
+    }
+
     pub fn claim_version(&self, resource: &Resource) -> Result<Option<uuid::Uuid>> {
         Ok(self
             .owners
@@ -247,6 +278,23 @@ async fn handle_shared_inner(
                 bail!("会话资源归属数量已达上限");
             }
             for resource in resources {
+                if let Resource::AgentSession(ref sid) = resource
+                    && let Ok(Some((aid, continue_protocol::StewardshipMode::AssistantManaged))) =
+                        db(&service.database, |d| d.assistant_owner_for_session(sid))
+                {
+                    let expected_owner = format!("assistant:{aid}");
+                    let claim_id = match owners.get(&resource) {
+                        Some(existing) if existing.owner_id == expected_owner => existing.claim_id,
+                        _ => {
+                            let ownership = Ownership::new(expected_owner, false);
+                            let cid = ownership.claim_id;
+                            owners.insert(resource.clone(), ownership);
+                            cid
+                        }
+                    };
+                    claims_guard.claims.insert(resource, claim_id);
+                    continue;
+                }
                 let ownership = Ownership::new(owner_id.clone(), true);
                 claims_guard
                     .claims
@@ -350,6 +398,23 @@ async fn handle_inner(
                 bail!("会话资源归属数量已达上限");
             }
             for resource in resources {
+                if let Resource::AgentSession(ref sid) = resource
+                    && let Ok(Some((aid, continue_protocol::StewardshipMode::AssistantManaged))) =
+                        db(&service.database, |d| d.assistant_owner_for_session(sid))
+                {
+                    let expected_owner = format!("assistant:{aid}");
+                    let claim_id = match owners.get(&resource) {
+                        Some(existing) if existing.owner_id == expected_owner => existing.claim_id,
+                        _ => {
+                            let ownership = Ownership::new(expected_owner, false);
+                            let cid = ownership.claim_id;
+                            owners.insert(resource.clone(), ownership);
+                            cid
+                        }
+                    };
+                    claims.claims.insert(resource, claim_id);
+                    continue;
+                }
                 let ownership = Ownership::new(owner_id.clone(), true);
                 claims.claims.insert(resource.clone(), ownership.claim_id);
                 owners.insert(resource, ownership);
@@ -459,13 +524,17 @@ async fn handle_inner(
                 .values()
                 .any(|owner| owner.closing);
             let auxiliary = !crate::agents::codex_jobs::registry().inventory().is_empty();
-            let preserve_for_schedules =
-                preserve_scheduled && db(&service.database, |d| d.has_enabled_scheduled_tasks())?;
+            let preserve_for_schedules = preserve_scheduled
+                && db(&service.database, |d| {
+                    Ok(d.has_enabled_scheduled_tasks()? || d.has_armed_assistants()?)
+                })?;
+            let waking_assistants = db(&service.database, |d| d.has_waking_assistants())?;
             if running
                 || terminals
                 || closing
                 || auxiliary
                 || preserve_for_schedules
+                || waking_assistants
                 || db(&service.database, |d| d.has_active_sessions())?
             {
                 bail!(

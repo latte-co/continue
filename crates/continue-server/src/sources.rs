@@ -105,8 +105,30 @@ pub fn event_sources(event: &EventKind) -> Vec<TaskSource> {
         _ => vec![],
     }
 }
+#[cfg(test)]
 pub async fn preview(target: &Path, offset: u64) -> Result<continue_protocol::Response> {
-    tokio::time::timeout(crate::timeouts::current().server_heavy, async {
+    preview_in_state(target, offset, None, None).await
+}
+pub async fn preview_in_state(
+    target: &Path,
+    offset: u64,
+    project_root: Option<&Path>,
+    state_dir: Option<&Path>,
+) -> Result<continue_protocol::Response> {
+    let canonical_project_root =
+        project_root.map(|p| p.canonicalize().unwrap_or_else(|_| p.to_path_buf()));
+    let canonical_target = target
+        .canonicalize()
+        .unwrap_or_else(|_| target.to_path_buf());
+    if crate::files::is_protected_internal_path(
+        &canonical_target,
+        canonical_project_root.as_deref(),
+        state_dir,
+    ) {
+        bail!("拒绝访问内部状态或凭据路径");
+    }
+    let state_dir_owned = state_dir.map(Path::to_path_buf);
+    tokio::time::timeout(crate::timeouts::current().server_heavy, async move {
         let metadata = tokio::fs::metadata(target).await?;
         if metadata.is_dir() {
             if offset != 0 {
@@ -134,6 +156,14 @@ pub async fn preview(target: &Path, offset: u64) -> Result<continue_protocol::Re
                 }
                 let metadata = entry.metadata().await?;
                 if !metadata.is_file() && !metadata.is_dir() {
+                    continue;
+                }
+                let entry_canonical = path.canonicalize().unwrap_or_else(|_| path.clone());
+                if crate::files::is_protected_internal_path(
+                    &entry_canonical,
+                    canonical_project_root.as_deref(),
+                    state_dir_owned.as_deref(),
+                ) {
                     continue;
                 }
                 entries.push(FileEntry {

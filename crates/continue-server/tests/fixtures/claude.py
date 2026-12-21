@@ -470,6 +470,28 @@ for line in sys.stdin:
             emit({'type':'assistant','message':{'content':[{'type':'text','text':reply_body}]}})
             emit({'type':'result','subtype':'success','is_error':False})
             continue
+        if stripped_prompt.startswith('echo-env:'):
+            var_name=stripped_prompt[len('echo-env:'):].strip()
+            val=os.environ.get(var_name,'MISSING')
+            emit({'type':'assistant','message':{'content':[{'type':'text','text':f'{var_name}={val}'}]}})
+            emit({'type':'result','subtype':'success','is_error':False})
+            continue
+        if stripped_prompt.startswith('multi-event:'):
+            _,count_s,final_body=stripped_prompt.split(':',2)
+            for idx in range(int(count_s)):
+                emit({'type':'assistant','message':{'content':[{'type':'tool_use','id':f'me-{idx}','name':'Read','input':{'file_path':f'f-{idx}.txt'}}]}})
+                emit({'type':'user','message':{'content':[{'type':'tool_result','tool_use_id':f'me-{idx}','content':f'chunk-{idx}','is_error':False}]}})
+            emit({'type':'assistant','message':{'content':[{'type':'text','text':final_body.strip()}]}})
+            emit({'type':'result','subtype':'success','is_error':False})
+            continue
+        if stripped_prompt.startswith('write-file:'):
+            _,rel_path,file_body=stripped_prompt.split(':',2)
+            target=pathlib.Path(os.getcwd())/rel_path
+            target.parent.mkdir(parents=True,exist_ok=True)
+            target.write_text(file_body)
+            emit({'type':'assistant','message':{'content':[{'type':'text','text':f'wrote:{rel_path}'}]}})
+            emit({'type':'result','subtype':'success','is_error':False})
+            continue
         if stripped_prompt.startswith('sleep-echo:'):
             _,delay_ms,reply_body=stripped_prompt.split(':',2)
             time.sleep(int(delay_ms)/1000.0)

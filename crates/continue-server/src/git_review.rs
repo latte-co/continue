@@ -1044,7 +1044,12 @@ fn arguments(scope: GitReviewScope, base: Option<&str>, head: Option<&str>) -> R
     }
     Ok(args)
 }
-async fn listing(root: &Path, args: &[String]) -> Result<(Vec<GitReviewFile>, bool)> {
+async fn listing(
+    root: &Path,
+    canonical_root: &Path,
+    args: &[String],
+    state_dir: Option<&Path>,
+) -> Result<(Vec<GitReviewFile>, bool)> {
     let mut names = args.to_vec();
     names.extend(["--name-status".into(), "-z".into(), "--".into(), ".".into()]);
     let (text, mut truncated) =
@@ -1076,6 +1081,13 @@ async fn listing(root: &Path, args: &[String]) -> Result<(Vec<GitReviewFile>, bo
             truncated = true;
             continue;
         }
+        if files::is_relative_path_protected(canonical_root, path, state_dir)
+            || previous_path
+                .as_deref()
+                .is_some_and(|p| files::is_relative_path_protected(canonical_root, p, state_dir))
+        {
+            continue;
+        }
         if let Some(existing) = entries.iter_mut().find(|entry| entry.path == path) {
             if status.starts_with('U') {
                 existing.status = "U".into();
@@ -1099,13 +1111,17 @@ async fn listing(root: &Path, args: &[String]) -> Result<(Vec<GitReviewFile>, bo
     }
     Ok((entries, truncated))
 }
-async fn untracked_content(root: &Path, path: &str) -> Result<(Vec<u8>, bool)> {
+async fn untracked_content(
+    root: &Path,
+    path: &str,
+    state_dir: Option<&Path>,
+) -> Result<(Vec<u8>, bool)> {
     valid_path(path)?;
     let metadata = tokio::fs::symlink_metadata(root.join(path)).await?;
     if metadata.file_type().is_symlink() {
         bail!("未跟踪符号链接不支持内容预览");
     }
-    let target = files::resolve(root, path)?;
+    let target = files::resolve_in_state(root, path, state_dir)?;
     if !target.is_file() {
         bail!("只能预览普通文件");
     }
@@ -1118,12 +1134,25 @@ async fn untracked_content(root: &Path, path: &str) -> Result<(Vec<u8>, bool)> {
     data.truncate(CONTENT_LIMIT);
     Ok((data, truncated))
 }
+#[cfg(test)]
 pub async fn review(
     root: &Path,
     scope: GitReviewScope,
     reference: Option<&str>,
 ) -> Result<GitReview> {
+    review_in_state(root, scope, reference, None).await
+}
+pub async fn review_in_state(
+    root: &Path,
+    scope: GitReviewScope,
+    reference: Option<&str>,
+    state_dir: Option<&Path>,
+) -> Result<GitReview> {
     tokio::time::timeout(crate::timeouts::current().server_heavy, async {
+        let canonical_root = tokio::fs::canonicalize(root).await?;
+        if files::is_protected_internal_path(&canonical_root, Some(&canonical_root), state_dir) {
+            bail!("拒绝访问内部状态或凭据路径");
+        }
         let head = if scope == GitReviewScope::Commit {
             let reference = reference.context("请选择要查看的提交")?;
             if !valid_oid(reference) {
@@ -1164,7 +1193,7 @@ pub async fn review(
             None
         };
         let args = arguments(scope, base.as_deref(), head.as_deref())?;
-        let (mut entries, mut truncated) = listing(root, &args).await?;
+        let (mut entries, mut truncated) = listing(root, &canonical_root, &args, state_dir).await?;
         let mut stat_args = args;
         stat_args.extend(["--numstat".into(), "-z".into(), "--".into(), ".".into()]);
         let (text, partial) = files::git(
@@ -1215,7 +1244,7 @@ pub async fn review(
             }
         }
         if matches!(scope, GitReviewScope::Worktree | GitReviewScope::Unstaged) {
-            let (changes, partial) = files::changes(root).await?;
+            let (changes, partial) = files::changes_in_state(root, state_dir).await?;
             truncated |= partial;
             let mut bytes = 0;
             for change in changes
@@ -1237,7 +1266,7 @@ pub async fn review(
                     diff_key: None,
                 };
                 if bytes < 2 * CONTENT_LIMIT {
-                    match untracked_content(root, &entry.path).await {
+                    match untracked_content(root, &entry.path, state_dir).await {
                         Ok((data, partial)) => {
                             bytes += data.len();
                             truncated |= partial;
@@ -1332,6 +1361,7 @@ fn quote_path(path: &str) -> String {
     quoted.push('"');
     quoted
 }
+#[cfg(test)]
 pub async fn diff(
     root: &Path,
     scope: GitReviewScope,
@@ -1340,15 +1370,30 @@ pub async fn diff(
     path: &str,
     full_context: bool,
 ) -> Result<(String, bool)> {
+    diff_in_state(root, scope, base, head, path, full_context, None).await
+}
+pub async fn diff_in_state(
+    root: &Path,
+    scope: GitReviewScope,
+    base: Option<&str>,
+    head: Option<&str>,
+    path: &str,
+    full_context: bool,
+    state_dir: Option<&Path>,
+) -> Result<(String, bool)> {
     tokio::time::timeout(crate::timeouts::current().server_heavy, async {
         valid_path(path)?;
+        let canonical_root = tokio::fs::canonicalize(root).await?;
+        if files::is_relative_path_protected(&canonical_root, path, state_dir) {
+            bail!("拒绝访问内部状态或凭据路径");
+        }
         if matches!(scope, GitReviewScope::Worktree | GitReviewScope::Staged)
             && commit(root, "HEAD").await.ok().as_deref() != head
         {
             bail!("分支提交已变化，请刷新变更后重试");
         }
         let mut args = arguments(scope, base, head)?;
-        let (entries, _) = listing(root, &args).await?;
+        let (entries, _) = listing(root, &canonical_root, &args, state_dir).await?;
         if let Some(entry) = entries.iter().find(|e| e.path == path) {
             args.push(
                 if full_context {
@@ -1360,17 +1405,20 @@ pub async fn diff(
             );
             args.extend(["--".into(), path.into()]);
             if let Some(previous) = &entry.previous_path {
+                if files::is_relative_path_protected(&canonical_root, previous, state_dir) {
+                    bail!("拒绝访问内部状态或凭据路径");
+                }
                 args.push(previous.clone());
             }
             return files::git(root, &args.iter().map(String::as_str).collect::<Vec<_>>()).await;
         }
         if matches!(scope, GitReviewScope::Worktree | GitReviewScope::Unstaged) {
-            let (entries, _) = files::changes(root).await?;
+            let (entries, _) = files::changes_in_state(root, state_dir).await?;
             if entries
                 .iter()
                 .any(|e| e.path == path && e.section == ChangeSection::Untracked)
             {
-                let (data, truncated) = untracked_content(root, path).await?;
+                let (data, truncated) = untracked_content(root, path, state_dir).await?;
                 if data.contains(&0) {
                     return Ok(("Binary files differ\n".into(), truncated));
                 }
@@ -1397,6 +1445,7 @@ pub async fn diff(
     .context("读取 diff 超时")?
 }
 /// Read a blob range without text conversion or external diff commands.
+#[cfg(test)]
 pub async fn image_chunk(
     root: &Path,
     scope: GitReviewScope,
@@ -1406,19 +1455,36 @@ pub async fn image_chunk(
     before: bool,
     offset: u64,
 ) -> Result<Option<continue_protocol::ImagePreviewChunk>> {
+    image_chunk_in_state(root, scope, base, head, path, before, offset, None).await
+}
+#[allow(clippy::too_many_arguments)]
+pub async fn image_chunk_in_state(
+    root: &Path,
+    scope: GitReviewScope,
+    base: Option<&str>,
+    head: Option<&str>,
+    path: &str,
+    before: bool,
+    offset: u64,
+    state_dir: Option<&Path>,
+) -> Result<Option<continue_protocol::ImagePreviewChunk>> {
     valid_path(path)?;
+    let canonical_root = tokio::fs::canonicalize(root).await?;
+    if files::is_relative_path_protected(&canonical_root, path, state_dir) {
+        bail!("拒绝访问内部状态或凭据路径");
+    }
     if matches!(scope, GitReviewScope::Worktree | GitReviewScope::Staged)
         && commit(root, "HEAD").await.ok().as_deref() != head
     {
         bail!("分支提交已变化，请刷新变更后重试");
     }
     let args = arguments(scope, base, head)?;
-    let (entries, _) = listing(root, &args).await?;
+    let (entries, _) = listing(root, &canonical_root, &args, state_dir).await?;
     let entry = entries.iter().find(|entry| entry.path == path);
     let untracked = if entry.is_none()
         && matches!(scope, GitReviewScope::Worktree | GitReviewScope::Unstaged)
     {
-        files::changes(root)
+        files::changes_in_state(root, state_dir)
             .await?
             .0
             .iter()
@@ -1443,6 +1509,9 @@ pub async fn image_chunk(
         path
     };
     valid_path(path)?;
+    if files::is_relative_path_protected(&canonical_root, path, state_dir) {
+        bail!("拒绝访问内部状态或凭据路径");
+    }
     if !before && matches!(scope, GitReviewScope::Worktree | GitReviewScope::Unstaged) {
         // Refuse links in every path component, including links contained in root.
         let mut target = root.to_path_buf();
@@ -1453,9 +1522,14 @@ pub async fn image_chunk(
                 "符号链接不支持图片预览"
             );
         }
-        return crate::image_preview::file(&files::resolve(root, path)?, offset, None, None)
-            .await
-            .map(Some);
+        return crate::image_preview::file(
+            &files::resolve_in_state(root, path, state_dir)?,
+            offset,
+            None,
+            None,
+        )
+        .await
+        .map(Some);
     }
     let index =
         before && scope == GitReviewScope::Unstaged || !before && scope == GitReviewScope::Staged;

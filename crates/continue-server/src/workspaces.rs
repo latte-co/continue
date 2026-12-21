@@ -15,6 +15,7 @@ const WORKSPACES_DIR_NAME: &str = "workspaces";
 const PROBE_DIR_NAME: &str = "_probe";
 const SESSIONS_DIR_NAME: &str = "sessions";
 const SCHEDULES_DIR_NAME: &str = "schedules";
+const ASSISTANTS_DIR_NAME: &str = "assistants";
 
 /// Resolve the managed workspaces root for a server `state_dir`.
 pub fn root_for_state_dir(state_dir: &Path) -> Result<PathBuf> {
@@ -118,6 +119,63 @@ pub fn schedule_dir(state_dir: &Path, task_id: &str) -> Result<PathBuf> {
     let dir = schedules.join(task_id);
     ensure_private_dir(&dir)?;
     Ok(dir)
+}
+
+/// Ensure an isolated memory workspace directory (`INSTRUCTIONS.md`, `MEMORY.md`, `notes/`) for an Assistant.
+pub fn assistant_dir(
+    state_dir: &Path,
+    assistant_id: &str,
+    initial_instructions: Option<&str>,
+) -> Result<PathBuf> {
+    validate_component(assistant_id, "助理 ID")?;
+    let root = root_for_state_dir(state_dir)?;
+    let assistants = root.join(ASSISTANTS_DIR_NAME);
+    ensure_private_dir(&assistants)?;
+    let dir = assistants.join(assistant_id);
+    ensure_private_dir(&dir)?;
+    let notes = dir.join("notes");
+    ensure_private_dir(&notes)?;
+
+    let instructions_path = dir.join("INSTRUCTIONS.md");
+    if let Some(markdown) = initial_instructions {
+        write_private_markdown(&instructions_path, markdown)?;
+    } else if !instructions_path.exists() {
+        write_private_markdown(
+            &instructions_path,
+            "# 助理职责与边界指令\n\n- 默认先提出可核对的任务计划，经用户确认后再派发执行会话。\n- 遵循各项目根目录下的 `AGENTS.md` 与测试门禁。\n",
+        )?;
+    }
+    let memory_path = dir.join("MEMORY.md");
+    if !memory_path.exists() {
+        write_private_markdown(&memory_path, "# 长期项目记忆\n\n")?;
+    }
+    Ok(dir)
+}
+
+/// Ensure the daemon-private directory (`<state_dir>/assistants/<id>/`) used for V2+ `0600` credential leases.
+pub fn assistant_private_state_dir(state_dir: &Path, assistant_id: &str) -> Result<PathBuf> {
+    validate_component(assistant_id, "助理 ID")?;
+    let canonical = state_dir
+        .canonicalize()
+        .with_context(|| format!("无法定位状态目录：{}", state_dir.display()))?;
+    let base = canonical.join(ASSISTANTS_DIR_NAME);
+    ensure_private_dir(&base)?;
+    let dir = base.join(assistant_id);
+    ensure_private_dir(&dir)?;
+    Ok(dir)
+}
+
+fn write_private_markdown(path: &Path, content: &str) -> Result<()> {
+    if let Ok(meta) = std::fs::symlink_metadata(path)
+        && meta.file_type().is_symlink()
+    {
+        bail!("托管记忆文件不能是符号链接：{}", path.display());
+    }
+    std::fs::write(path, content)
+        .with_context(|| format!("无法写入托管记忆文件：{}", path.display()))?;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
+        .with_context(|| format!("无法设置托管记忆文件权限：{}", path.display()))?;
+    Ok(())
 }
 
 fn validate_component(value: &str, label: &str) -> Result<()> {

@@ -1070,6 +1070,7 @@ async fn dispatch_cli_command(
                     project_filter.as_deref(),
                     session_filter.as_deref(),
                     include_disabled,
+                    false,
                 )?;
                 if status == "paused" {
                     tasks.retain(|t| t.status != continue_protocol::ScheduledTaskStatus::Enabled);

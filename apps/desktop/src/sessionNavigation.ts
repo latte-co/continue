@@ -6,13 +6,16 @@ import { readStorageItem } from "./storageMigration";
 export type HostedSession = Session & { hostId: string };
 export function isManagedWorkspaceProjectId(projectId: string): boolean {
   return (
-    projectId.startsWith("ws-session:") || projectId.startsWith("ws-schedule:")
+    projectId.startsWith("ws-session:") ||
+    projectId.startsWith("ws-schedule:") ||
+    projectId.startsWith("ws-assistant:")
   );
 }
 export function isManagedWorkspaceSession(session: Session): boolean {
   return (
     session.workspace_kind === "general" ||
     session.workspace_kind === "schedule" ||
+    session.workspace_kind === "assistant" ||
     isManagedWorkspaceProjectId(session.project_id)
   );
 }

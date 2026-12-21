@@ -195,6 +195,7 @@ it("navigates unified categories via keyboard arrows, auto-opens Add SSH when se
   expect(tabLabels).toEqual([
     "环境",
     "模型提供商",
+    "助理",
     "技能",
     "浏览器",
     "已归档的聊天",
@@ -264,7 +265,7 @@ it("filters grouped settings categories by search query (including SSH & Agent k
   fireEvent.keyDown(search, { key: "Escape", bubbles: true });
   expect(search.value).toBe("");
   expect(base.setModal).not.toHaveBeenCalled();
-  expect(screen.getAllByRole("tab")).toHaveLength(8);
+  expect(screen.getAllByRole("tab")).toHaveLength(9);
 
   // Switch to About pane and verify version & server diagnostics render
   view.rerender(

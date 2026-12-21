@@ -805,3 +805,115 @@ fn ssh_session_grants_persist_beyond_1024_sessions_without_eviction_and_migrate_
         .to_string();
     assert!(oversized_err.contains("超出大小限制"));
 }
+
+#[test]
+fn assistant_provider_grants_persist_per_host_fail_closed_when_ungranted_and_clean_up_on_forget() {
+    use continue_protocol::{
+        AssistantAutonomyMode, AssistantBudgetPolicy, AssistantConfigInput, AssistantProjectScope,
+        AssistantWorkerCredentialMode,
+    };
+
+    let directory = tempfile::tempdir().unwrap();
+    let mut store = ProviderStore::open(directory.path(), None).unwrap();
+    let mut d = draft("Anthropic Brain");
+    d.model = "claude-sonnet-4-6".into();
+    d.credential = Some("sk-brain-secret".into());
+    let provider_id = save(&mut store, d);
+
+    let mut input = AssistantConfigInput {
+        name: "Devbox Steward".into(),
+        authorized_projects: vec![AssistantProjectScope {
+            project_id: "proj-1".into(),
+            auth_state: Default::default(),
+            watch_git: Default::default(),
+            watch_doc_globs: vec![],
+        }],
+        allow_general_workspace: false,
+        provider_id: provider_id.clone(),
+        provider_name: String::new(),
+        provider_protocol: ProviderProtocol::OpenaiChat,
+        interactive_model: "claude-sonnet-4-6".into(),
+        patrol_model: None,
+        effort: None,
+        default_worker_agent: "claude".into(),
+        default_worker_permission_mode: None,
+        worker_credential_mode: AssistantWorkerCredentialMode::SharedProvider,
+        autonomy_mode: AssistantAutonomyMode::PlanConfirm,
+        budget_policy: AssistantBudgetPolicy::default(),
+        patrol_schedule: None,
+        timezone: "Asia/Shanghai".into(),
+        quiet_hours: None,
+        instructions_markdown: Some("Follow AGENTS.md".into()),
+    };
+
+    // Unknown model must be rejected before persisting any grant.
+    let mut bad_model = input.clone();
+    bad_model.interactive_model = "nonexistent-model".into();
+    assert!(
+        store
+            .prepare_assistant_config("ssh-dev", &mut bad_model)
+            .is_err()
+    );
+
+    let grant = store
+        .prepare_assistant_config("ssh-dev", &mut input)
+        .unwrap();
+    assert_eq!(input.provider_name, "Anthropic Brain");
+    assert_eq!(input.provider_protocol, ProviderProtocol::AnthropicMessages);
+    assert_eq!(
+        grant.worker_provider_id.as_deref(),
+        Some(provider_id.as_str())
+    );
+
+    // Without recording the grant, `assistant_snapshots` must fail closed.
+    assert!(store.assistant_snapshots("ssh-dev", "asst-1").is_err());
+
+    store
+        .record_assistant_grant("ssh-dev", "asst-1", grant.clone())
+        .unwrap();
+    // SharedProvider grant also authorizes pre-granted Worker sessions on that host.
+    store
+        .record_host_session_provider(
+            "ssh-dev",
+            "sess-worker-1",
+            ProviderSelection::Provider {
+                provider_id: provider_id.clone(),
+            },
+        )
+        .unwrap();
+    drop(store);
+
+    // Reopen via read-only view: grant survives in `host-session-providers.json`, never in `providers.json`,
+    // and never leaks to another SSH host (`ssh-other`) or ungranted remote `launch_for_host_session`.
+    let view = ProviderView::open(directory.path(), None).unwrap();
+    assert!(
+        !std::fs::read_to_string(directory.path().join("providers.json"))
+            .unwrap()
+            .contains("asst-1")
+    );
+    let (brain_snap, worker_turn) = view.assistant_snapshots("ssh-dev", "asst-1").unwrap();
+    assert_eq!(brain_snap.provider.id, provider_id);
+    assert_eq!(brain_snap.credential, "sk-brain-secret");
+    assert!(worker_turn.is_some());
+    assert!(view.assistant_snapshots("ssh-other", "asst-1").is_err());
+    assert!(
+        view.launch_for_host_session(
+            "ssh-dev",
+            Some("ungranted-remote-session"),
+            "claude",
+            Some(&ProviderSelection::Provider {
+                provider_id: provider_id.clone(),
+            }),
+            None,
+        )
+        .is_err(),
+        "existing remote Session grant check must remain fail-closed"
+    );
+    drop(view);
+
+    // Forgetting `ssh-dev` removes its assistant grants cleanly.
+    let mut reopened = ProviderStore::open(directory.path(), None).unwrap();
+    reopened.forget_host("ssh-dev").unwrap();
+    assert!(reopened.assistant_grant("ssh-dev", "asst-1").is_none());
+    assert!(reopened.assistant_snapshots("ssh-dev", "asst-1").is_err());
+}

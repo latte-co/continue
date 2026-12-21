@@ -52,8 +52,25 @@ pub fn lane(request: &Request) -> Lane {
         | Request::UpdateScheduledTask { .. }
         | Request::SetScheduledTaskEnabled { .. }
         | Request::DeleteScheduledTask { .. }
-        | Request::RunScheduledTaskNow { .. } => Lane::Control,
-        Request::Skills { .. }
+        | Request::RunScheduledTaskNow { .. }
+        | Request::CreateAssistant { .. }
+        | Request::UpdateAssistant { .. }
+        | Request::GrantAssistantLease { .. }
+        | Request::RefreshAssistantLease { .. }
+        | Request::RevokeAssistantLease { .. }
+        | Request::ReauthorizeAssistantProject { .. }
+        | Request::SetAssistantPaused { .. }
+        | Request::WakeAssistantNow { .. }
+        | Request::DeleteAssistant { .. }
+        | Request::SendAssistantMessage { .. }
+        | Request::CancelAssistantTurn { .. }
+        | Request::DecideAssistantPlan { .. }
+        | Request::AdoptManagedSession { .. }
+        | Request::SetSessionStewardship { .. }
+        | Request::CompactAssistantSegment { .. }
+        | Request::WriteAssistantMemory { .. } => Lane::Control,
+        Request::ReadAssistantMemory { .. }
+        | Request::Skills { .. }
         | Request::SkillDetail { .. }
         | Request::SetSkillState { .. }
         | Request::InstallSkill { .. }
@@ -409,6 +426,7 @@ mod tests {
                 after_state_seq: 0,
                 after_runtime_seq: None,
                 subscribe_schedules: None,
+                subscribe_assistants: None,
             }),
             Lane::Sync
         );

@@ -1168,6 +1168,7 @@ export class MockWorkbenchHost {
         managed_workspaces: true,
         scheduled_tasks: true,
         duplex_context: true,
+        assistant_agents: true,
       };
     }
     if (cmd === "provider_request" || cmd === "agent_providers") {
@@ -1256,6 +1257,8 @@ export class MockWorkbenchHost {
       }
       case "list_scheduled_tasks":
         return { kind: "scheduled_tasks", tasks: [] };
+      case "list_assistants":
+        return { kind: "assistants", assistants: [] };
       case "preview_schedule":
         return {
           kind: "schedule_preview",

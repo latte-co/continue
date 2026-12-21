@@ -31,8 +31,16 @@ fn is_managed_workspace_in_state(state_dir: &Path, canonical_root: &Path) -> boo
     let Ok(canonical_state) = state_dir.canonicalize() else {
         return false;
     };
-    let workspaces = canonical_state.join("workspaces");
-    for subdir in ["sessions", "schedules"] {
+    let workspaces = if canonical_state
+        .file_name()
+        .is_some_and(|name| name == "data")
+        && let Some(parent) = canonical_state.parent()
+    {
+        parent.join("workspaces")
+    } else {
+        canonical_state.join("workspaces")
+    };
+    for subdir in ["sessions", "schedules", "assistants"] {
         let base = workspaces.join(subdir);
         if let Ok(rel) = canonical_root.strip_prefix(&base)
             && rel.components().next().is_some()
@@ -45,7 +53,8 @@ fn is_managed_workspace_in_state(state_dir: &Path, canonical_root: &Path) -> boo
 
 fn is_forbidden_state_dir(excluded: Option<&Path>, canonical_root: &Path) -> bool {
     excluded.is_some_and(|state| {
-        canonical_root.starts_with(state) && !is_managed_workspace_in_state(state, canonical_root)
+        (canonical_root.starts_with(state) && !is_managed_workspace_in_state(state, canonical_root))
+            || files::is_protected_internal_path(canonical_root, Some(canonical_root), Some(state))
     })
 }
 
@@ -83,20 +92,41 @@ async fn git_paths(
         "--exclude=venv/",
         "--exclude=__pycache__/",
         "--exclude=dist/",
+        "--exclude=lease.json",
+        "--exclude=*.sock",
+        "--exclude=.latte/continue/data/",
+        "--exclude=.latte/continue/config/",
+        "--exclude=.latte/continue/cache/",
     ]);
-    if let Some(relative) = excluded
-        .and_then(|path| path.strip_prefix(root).ok())
-        .filter(|path| !path.as_os_str().is_empty())
-    {
-        let mut pattern = String::from("--exclude=/");
-        for c in relative.to_string_lossy().chars() {
-            if matches!(c, '*' | '?' | '[' | ']' | '\\') {
-                pattern.push('\\');
+    let mut exclude_dirs: Vec<PathBuf> = Vec::new();
+    if let Some(ex) = excluded {
+        exclude_dirs.push(ex.to_path_buf());
+        if ex.file_name().is_some_and(|n| n == "data")
+            && let Some(parent) = ex.parent()
+        {
+            exclude_dirs.push(parent.join("config"));
+            exclude_dirs.push(parent.join("cache"));
+            if !is_managed_workspace_in_state(ex, root) {
+                exclude_dirs.push(parent.join("workspaces"));
             }
-            pattern.push(c);
+        } else if !is_managed_workspace_in_state(ex, root) {
+            exclude_dirs.push(ex.join("workspaces"));
         }
-        pattern.push('/');
-        command.arg(pattern);
+    }
+    for dir in exclude_dirs {
+        if let Ok(relative) = dir.strip_prefix(root)
+            && !relative.as_os_str().is_empty()
+        {
+            let mut pattern = String::from("--exclude=/");
+            for c in relative.to_string_lossy().chars() {
+                if matches!(c, '*' | '?' | '[' | ']' | '\\') {
+                    pattern.push('\\');
+                }
+                pattern.push(c);
+            }
+            pattern.push('/');
+            command.arg(pattern);
+        }
     }
     let mut child = command
         .args(["--", target_path.unwrap_or(".")])
@@ -164,6 +194,7 @@ async fn inventory_directory(root: &Path, path: &Path) -> Result<Option<tokio::f
 async fn inventory_entry_type(
     root: &Path,
     entry: &tokio::fs::DirEntry,
+    excluded: Option<&Path>,
 ) -> Result<Option<std::fs::FileType>> {
     if_present(
         async {
@@ -171,11 +202,12 @@ async fn inventory_entry_type(
             if !kind.is_symlink() {
                 let path = entry.path();
                 no_symlink_ancestors(root, path.strip_prefix(root)?)?;
-                files::resolve(
+                files::resolve_in_state(
                     root,
                     path.strip_prefix(root)?
                         .to_str()
                         .context("文件路径不是 UTF-8")?,
+                    excluded,
                 )?;
             }
             Ok(kind)
@@ -195,7 +227,8 @@ fn decode_git_paths(
         match std::str::from_utf8(raw) {
             Ok(path) => {
                 if let Some(path) = path.strip_prefix(prefix)
-                    && !excluded.is_some_and(|excluded| root.join(path).starts_with(excluded))
+                    && !path.is_empty()
+                    && !files::is_relative_path_protected(root, path, excluded)
                 {
                     paths.push(path.to_owned());
                 }
@@ -231,7 +264,9 @@ async fn inventory_with(root: &Path, excluded: Option<&Path>) -> Result<(Vec<Str
     let mut truncated = false;
     while let Some(directory) = directories.pop() {
         if let Some(path) = if_present(directory.canonicalize().map_err(Into::into))? {
-            if excluded.is_some_and(|excluded| path.starts_with(excluded)) {
+            if path != canonical
+                && files::is_protected_internal_path(&path, Some(&canonical), excluded)
+            {
                 continue;
             }
         } else {
@@ -261,7 +296,14 @@ async fn inventory_with(root: &Path, excluded: Option<&Path>) -> Result<(Vec<Str
             ) {
                 continue;
             }
-            let Some(kind) = inventory_entry_type(root, &entry).await? else {
+            let entry_path = entry.path();
+            if let Ok(rel_path) = entry_path.strip_prefix(root)
+                && let Some(rel_str) = rel_path.to_str()
+                && files::is_relative_path_protected(&canonical, rel_str, excluded)
+            {
+                continue;
+            }
+            let Some(kind) = inventory_entry_type(root, &entry, excluded).await? else {
                 continue;
             };
             if kind.is_symlink() {
@@ -307,7 +349,7 @@ async fn path_eligible_in_snapshot(
     excluded: Option<&Path>,
 ) -> Result<bool> {
     validate_path(path)?;
-    if excluded.is_some_and(|ex| canonical_root.join(path).starts_with(ex)) {
+    if files::is_relative_path_protected(canonical_root, path, excluded) {
         return Ok(false);
     }
     let (inside, truncated) = match files::git(root, &["rev-parse", "--is-inside-work-tree"]).await
@@ -343,7 +385,7 @@ async fn path_eligible_in_snapshot(
     let target = root.join(path);
     if target.symlink_metadata().is_ok() {
         no_symlink_ancestors(root, Path::new(path))?;
-        files::resolve(root, path)?;
+        files::resolve_in_state(root, path, excluded)?;
     }
     Ok(true)
 }
@@ -3381,8 +3423,17 @@ async fn no_index_with_mode(
     }
     Ok((String::from_utf8_lossy(&bytes).into(), truncated))
 }
+#[cfg(test)]
 pub async fn workspace_summary(root: &Path) -> Result<ChangeSummary> {
-    let (entries, truncated) = files::changes(root).await?;
+    workspace_summary_in_state(root, None).await
+}
+
+pub async fn workspace_summary_in_state(
+    root: &Path,
+    state_dir: Option<&Path>,
+) -> Result<ChangeSummary> {
+    let canonical_root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+    let (entries, truncated) = files::changes_in_state(root, state_dir).await?;
     let mut result = ChangeSummary {
         total_files: None,
         next_offset: None,
@@ -3404,7 +3455,9 @@ pub async fn workspace_summary(root: &Path) -> Result<ChangeSummary> {
         &[
             "diff",
             "HEAD",
+            "--relative",
             "--numstat",
+            "-z",
             "--no-ext-diff",
             "--no-textconv",
             "--",
@@ -3422,7 +3475,9 @@ pub async fn workspace_summary(root: &Path) -> Result<ChangeSummary> {
                     &[
                         "diff",
                         "--cached",
+                        "--relative",
                         "--numstat",
+                        "-z",
                         "--no-ext-diff",
                         "--no-textconv",
                         "--",
@@ -3434,7 +3489,9 @@ pub async fn workspace_summary(root: &Path) -> Result<ChangeSummary> {
                     root,
                     &[
                         "diff",
+                        "--relative",
                         "--numstat",
+                        "-z",
                         "--no-ext-diff",
                         "--no-textconv",
                         "--",
@@ -3445,13 +3502,51 @@ pub async fn workspace_summary(root: &Path) -> Result<ChangeSummary> {
             ]
         }
     };
-    for (stats, partial) in stats {
+    for (stats_raw, partial) in stats {
         result.truncated |= partial;
-        for line in stats.lines() {
-            let mut columns = line.splitn(3, '\t');
+        let complete = if partial {
+            stats_raw
+                .rfind('\0')
+                .map(|end| &stats_raw[..=end])
+                .unwrap_or("")
+        } else {
+            stats_raw.as_str()
+        };
+        let mut records = complete.split('\0');
+        while let Some(record) = records.next() {
+            if record.is_empty() {
+                continue;
+            }
+            let mut parts = record.splitn(3, '\t');
+            let (Some(added_str), Some(removed_str), Some(path_part)) =
+                (parts.next(), parts.next(), parts.next())
+            else {
+                result.truncated = true;
+                break;
+            };
+            let (path, orig_path) = if path_part.is_empty() {
+                let Some(orig) = records.next() else {
+                    result.truncated = true;
+                    break;
+                };
+                let Some(new_p) = records.next() else {
+                    result.truncated = true;
+                    break;
+                };
+                (new_p, Some(orig))
+            } else {
+                (path_part, None)
+            };
+            if files::is_relative_path_protected(&canonical_root, path, state_dir)
+                || orig_path.is_some_and(|p| {
+                    files::is_relative_path_protected(&canonical_root, p, state_dir)
+                })
+            {
+                continue;
+            }
             match (
-                columns.next().and_then(|v| v.parse::<u32>().ok()),
-                columns.next().and_then(|v| v.parse::<u32>().ok()),
+                added_str.parse::<u32>().ok(),
+                removed_str.parse::<u32>().ok(),
             ) {
                 (Some(a), Some(r)) => {
                     result.added += a;
@@ -3467,7 +3562,7 @@ pub async fn workspace_summary(root: &Path) -> Result<ChangeSummary> {
             break;
         }
         if entry.section == continue_protocol::ChangeSection::Untracked {
-            match files::read(root, &entry.path).await {
+            match files::read_in_state(root, &entry.path, state_dir).await {
                 Ok((text, partial)) => {
                     result.added += text.lines().count() as u32;
                     result.truncated |= partial;
@@ -3856,7 +3951,7 @@ mod tests {
         let entry = entries.next_entry().await.unwrap().unwrap();
         std::fs::remove_file(entry.path()).unwrap();
         assert!(
-            inventory_entry_type(dir.path(), &entry)
+            inventory_entry_type(dir.path(), &entry, None)
                 .await
                 .unwrap()
                 .is_none()

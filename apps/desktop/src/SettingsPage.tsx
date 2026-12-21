@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import {
   Archive,
+  Bot,
   Compass,
   Info,
   Keyboard,
@@ -13,12 +14,14 @@ import {
 import { AboutSettings } from "./AboutSettings";
 import { AppearanceSettings } from "./AppearanceSettings";
 import { ArchivedChats } from "./ArchivedChats";
+import { AssistantSettings } from "./AssistantSettings";
 import { BrowserSettings } from "./BrowserSettings";
 import { EnvironmentSettings } from "./EnvironmentSettings";
 import { isHiddenOrInert, useModalBehavior } from "./Modal";
 import { ProviderSettings } from "./ProviderSettings";
 import { ShortcutsSettings } from "./ShortcutsSettings";
 import { SkillsSettings } from "./SkillsSettings";
+import type { AssistantsState } from "./useAssistants";
 import type { Workbench } from "./useWorkbench";
 import { NavRow, SearchInput } from "./ui";
 
@@ -88,6 +91,22 @@ export const SETTINGS_GROUPS: readonly SettingsTabGroup[] = [
           "api key",
           "base url",
           "1m",
+        ],
+      },
+      {
+        id: "assistants",
+        label: "助理",
+        icon: Bot,
+        keywords: [
+          "助理",
+          "assistant",
+          "assistants",
+          "管家",
+          "常驻",
+          "托管",
+          "巡检",
+          "plan",
+          "memory",
         ],
       },
       {
@@ -212,11 +231,15 @@ function filterSettingsGroups(query: string): SettingsTabGroup[] {
 export function SettingsPage({
   state,
   active,
+  assistants,
   onCreateSkill,
+  onSelectAssistant,
 }: {
   state: Workbench;
   active: boolean;
+  assistants?: AssistantsState;
   onCreateSkill?: (hostId: string) => void;
+  onSelectAssistant?: (hostId: string, assistantId: string) => void;
 }) {
   const rawTab = state.settingsTab;
   const tab: SettingsTabId =
@@ -225,11 +248,17 @@ export function SettingsPage({
   const [navQuery, setNavQuery] = useState("");
   const [environmentBusy, setEnvironmentBusy] = useState(false);
   const [providerBusy, setProviderBusy] = useState(false);
+  const [assistantsBusy, setAssistantsBusy] = useState(false);
   const [skillsBusy, setSkillsBusy] = useState(false);
   const [archiveBusy, setArchiveBusy] = useState(false);
   const navigation = useRef<HTMLDivElement>(null);
   const dialog = useRef<HTMLElement>(null);
-  const busy = environmentBusy || providerBusy || skillsBusy || archiveBusy;
+  const busy =
+    environmentBusy ||
+    providerBusy ||
+    assistantsBusy ||
+    skillsBusy ||
+    archiveBusy;
 
   const filteredGroups = useMemo(
     () => filterSettingsGroups(navQuery),
@@ -450,6 +479,30 @@ export function SettingsPage({
               onClose={close}
               closeDisabled={busy}
             />
+          </section>
+          <section
+            id="settings-panel-assistants"
+            className="settings-tabpanel"
+            role="tabpanel"
+            aria-labelledby="settings-tab-assistants"
+            hidden={tab !== "assistants"}
+          >
+            {tab === "assistants" && (
+              <AssistantSettings
+                active={active && tab === "assistants"}
+                hosts={state.hosts}
+                projects={state.projects}
+                hostAgents={state.hostAgents}
+                isHostConnected={state.isHostConnected}
+                hostSupportsAssistants={state.hostSupportsAssistants}
+                assistants={assistants}
+                onBusy={setAssistantsBusy}
+                onClose={close}
+                closeDisabled={busy}
+                onOpenProviders={() => setTab("providers")}
+                onSelectAssistant={onSelectAssistant}
+              />
+            )}
           </section>
           <section
             id="settings-panel-skills"
