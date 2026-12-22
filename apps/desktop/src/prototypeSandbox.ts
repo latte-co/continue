@@ -293,19 +293,73 @@ export function detectPrototypeFence(
 }
 
 /** Heuristic guard so streaming fences do not thrash the sandbox iframe on every token. */
-export function isPrototypeSourceLikelyComplete(raw: string): boolean {
+export function isPrototypeSourceLikelyComplete(
+  raw: string,
+  options?: { fenceClosed?: boolean },
+): boolean {
   const trimmed = raw.trim();
   if (!trimmed) return false;
+  const fenceClosed = options?.fenceClosed === true;
   const lower = trimmed.toLowerCase();
-  const openScript = (lower.match(/<script\b/g) ?? []).length;
-  const closeScript = (lower.match(/<\/script>/g) ?? []).length;
-  if (openScript !== closeScript) return false;
-  const openStyle = (lower.match(/<style\b/g) ?? []).length;
-  const closeStyle = (lower.match(/<\/style>/g) ?? []).length;
-  if (openStyle !== closeStyle) return false;
-  if (lower.includes("<html") && !lower.includes("</html>")) return false;
-  if (lower.includes("<body") && !lower.includes("</body>")) return false;
-  // Require at least one balanced closing tag or self-closing tag at the end.
+
+  let hasHtmlOpen = false;
+  let hasHtmlClose = false;
+  let hasBodyOpen = false;
+  let hasBodyClose = false;
+
+  const isTagBoundary = (ch: string | undefined) => !ch || /[\s/>]/.test(ch);
+
+  let i = 0;
+  while (i < lower.length) {
+    const lt = lower.indexOf("<", i);
+    if (lt === -1) break;
+
+    if (lower.startsWith("<!--", lt)) {
+      const commentEnd = lower.indexOf("-->", lt + 4);
+      if (commentEnd === -1) {
+        return fenceClosed;
+      }
+      i = commentEnd + 3;
+      continue;
+    }
+
+    if (lower.startsWith("<script", lt) && isTagBoundary(lower[lt + 7])) {
+      const openEnd = lower.indexOf(">", lt + 7);
+      if (openEnd === -1) return false;
+      const closeMatch = /<\/script\s*>/i.exec(lower.slice(openEnd + 1));
+      if (!closeMatch) return false;
+      i = openEnd + 1 + closeMatch.index + closeMatch[0].length;
+      continue;
+    }
+
+    if (lower.startsWith("<style", lt) && isTagBoundary(lower[lt + 6])) {
+      const openEnd = lower.indexOf(">", lt + 6);
+      if (openEnd === -1) return false;
+      const closeMatch = /<\/style\s*>/i.exec(lower.slice(openEnd + 1));
+      if (!closeMatch) return false;
+      i = openEnd + 1 + closeMatch.index + closeMatch[0].length;
+      continue;
+    }
+
+    if (lower.startsWith("<html", lt) && isTagBoundary(lower[lt + 5])) {
+      hasHtmlOpen = true;
+    } else if (lower.startsWith("</html", lt) && isTagBoundary(lower[lt + 6])) {
+      hasHtmlClose = true;
+    } else if (lower.startsWith("<body", lt) && isTagBoundary(lower[lt + 5])) {
+      hasBodyOpen = true;
+    } else if (lower.startsWith("</body", lt) && isTagBoundary(lower[lt + 6])) {
+      hasBodyClose = true;
+    }
+
+    i = lt + 1;
+  }
+
+  if (fenceClosed) {
+    return true;
+  }
+  if (hasHtmlOpen && !hasHtmlClose) return false;
+  if (hasBodyOpen && !hasBodyClose) return false;
+  // While streaming an unclosed fence, require a closing tag at the end to avoid mid-tag thrash.
   return />\s*$/.test(trimmed);
 }
 

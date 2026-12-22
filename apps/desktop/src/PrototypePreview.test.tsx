@@ -388,4 +388,61 @@ describe("PrototypePreview in MessageContent", () => {
       );
     });
   });
+
+  it("renders closed prototypes containing tag-like script literals or omitted closing html/body tags", () => {
+    const closedWithJsTagStrings = [
+      "```prototype",
+      "<!doctype html><html><body><div id='app'>Ready</div>",
+      "<script>const tpl = '<style>.x{}</style><body'; document.getElementById('app').dataset.ok = tpl.length;</script>",
+      "```",
+    ].join("\n");
+    const { container } = render(
+      <MessageActionsProvider value={{}}>
+        <MessageContent text={closedWithJsTagStrings} />
+      </MessageActionsProvider>,
+    );
+    expect(container.querySelector("iframe.prototype-iframe")).not.toBeNull();
+    expect(container.querySelector(".diagram-board-loading")).toBeNull();
+  });
+
+  it("mounts immediately via viewport geometry fallback even when IntersectionObserver does not fire", () => {
+    const origObserver = globalThis.IntersectionObserver;
+    const origGetRect = HTMLElement.prototype.getBoundingClientRect;
+    class SilentIntersectionObserver {
+      observe() {}
+      unobserve() {}
+      disconnect() {}
+    }
+    globalThis.IntersectionObserver =
+      SilentIntersectionObserver as unknown as typeof IntersectionObserver;
+    HTMLElement.prototype.getBoundingClientRect = function () {
+      return {
+        top: 100,
+        bottom: 300,
+        left: 0,
+        right: 600,
+        width: 600,
+        height: 200,
+        x: 0,
+        y: 100,
+        toJSON: () => ({}),
+      };
+    };
+    try {
+      const { container } = render(
+        <MessageActionsProvider value={{}}>
+          <MessageContent
+            text={
+              "```prototype\n<!doctype html><html><body><button>Go</button></body></html>\n```"
+            }
+          />
+        </MessageActionsProvider>,
+      );
+      expect(container.querySelector("iframe.prototype-iframe")).not.toBeNull();
+      expect(container.querySelector(".diagram-board-loading")).toBeNull();
+    } finally {
+      globalThis.IntersectionObserver = origObserver;
+      HTMLElement.prototype.getBoundingClientRect = origGetRect;
+    }
+  });
 });

@@ -81,6 +81,30 @@ export function createSandboxBlobUrl(documentHtml: string): string {
   return "";
 }
 
+const INLINE_VIEWPORT_MARGIN = 240;
+
+function isElementNearViewport(
+  el: HTMLElement,
+  scrollRoot: HTMLElement | null,
+  margin = INLINE_VIEWPORT_MARGIN,
+): boolean {
+  const rect = el.getBoundingClientRect();
+  if (rect.width === 0 && rect.height === 0) return false;
+  if (scrollRoot) {
+    const rootRect = scrollRoot.getBoundingClientRect();
+    if (rootRect.width > 0 || rootRect.height > 0) {
+      return (
+        rect.bottom >= rootRect.top - margin &&
+        rect.top <= rootRect.bottom + margin
+      );
+    }
+  }
+  const viewportHeight =
+    typeof window !== "undefined" ? window.innerHeight || 0 : 0;
+  if (viewportHeight <= 0) return true;
+  return rect.bottom >= -margin && rect.top <= viewportHeight + margin;
+}
+
 /**
  * Sandboxed inline prototype / design-canvas preview rendered inside assistant messages.
  *
@@ -92,6 +116,7 @@ export function PrototypePreview({
   kind,
   raw,
   autoPreview,
+  fenceClosed,
   title: explicitTitle,
   codeClassName,
   copyAction,
@@ -101,6 +126,7 @@ export function PrototypePreview({
   kind: PrototypeFenceKind;
   raw: string;
   autoPreview: boolean;
+  fenceClosed?: boolean;
   title?: string;
   codeClassName?: string;
   copyAction: ReactNode;
@@ -169,17 +195,35 @@ export function PrototypePreview({
     () =>
       kind === "canvas"
         ? Boolean(canvasParsed?.manifest)
-        : isPrototypeSourceLikelyComplete(effectiveHtml),
-    [kind, canvasParsed, effectiveHtml],
+        : isPrototypeSourceLikelyComplete(effectiveHtml, { fenceClosed }),
+    [kind, canvasParsed, effectiveHtml, fenceClosed],
   );
   const settledHtml = likelyComplete ? effectiveHtml : "";
 
-  // Lazy visibility tracking via IntersectionObserver (disconnects once mounted in view).
+  // Lazy visibility tracking: check immediate viewport geometry + IntersectionObserver
+  // anchored to `.conversation-scroll` + passive scroll fallback so WKWebView never stalls
+  // an already-visible prototype in the loading state.
   useEffect(() => {
+    if (inView) return;
     const el = containerRef.current;
     if (!el || typeof IntersectionObserver === "undefined") {
       setInView(true);
       return;
+    }
+    const scrollRoot = el.closest<HTMLElement>(".conversation-scroll");
+    const markVisible = () => {
+      if (isElementNearViewport(el, scrollRoot)) {
+        setInView(true);
+        return true;
+      }
+      return false;
+    };
+    if (markVisible()) return;
+    let rafId = 0;
+    if (typeof requestAnimationFrame === "function") {
+      rafId = requestAnimationFrame(() => {
+        markVisible();
+      });
     }
     const observer = new IntersectionObserver(
       (entries) => {
@@ -188,11 +232,28 @@ export function PrototypePreview({
           observer.disconnect();
         }
       },
-      { rootMargin: "240px 0px" },
+      {
+        root: scrollRoot ?? null,
+        rootMargin: `${INLINE_VIEWPORT_MARGIN}px 0px`,
+      },
     );
     observer.observe(el);
-    return () => observer.disconnect();
-  }, []);
+    const scrollTarget: HTMLElement | Window = scrollRoot ?? window;
+    const onScroll = () => {
+      if (markVisible()) {
+        observer.disconnect();
+        scrollTarget.removeEventListener("scroll", onScroll);
+      }
+    };
+    scrollTarget.addEventListener("scroll", onScroll, { passive: true });
+    return () => {
+      if (rafId && typeof cancelAnimationFrame === "function") {
+        cancelAnimationFrame(rafId);
+      }
+      observer.disconnect();
+      scrollTarget.removeEventListener("scroll", onScroll);
+    };
+  }, [inView, mode]);
 
   const canRenderIframe =
     mode === "preview" &&
@@ -292,14 +353,18 @@ export function PrototypePreview({
     setFrameUrl(null);
     let disposed = false;
     let releaseHandle: (() => void) | null = null;
-    void mountSandboxDocument(wrappedDoc).then((handle) => {
-      if (disposed) {
-        handle.release();
-        return;
-      }
-      releaseHandle = handle.release;
-      setFrameUrl(handle.url);
-    });
+    void mountSandboxDocument(wrappedDoc)
+      .then((handle) => {
+        if (disposed) {
+          handle.release();
+          return;
+        }
+        releaseHandle = handle.release;
+        setFrameUrl(handle.url);
+      })
+      .catch(() => {
+        if (!disposed) setFrameUrl("");
+      });
     return () => {
       disposed = true;
       releaseHandle?.();

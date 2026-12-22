@@ -121,9 +121,15 @@ function CodeBlock({ children }: { children?: ReactNode }) {
         className?: string;
         children?: ReactNode;
         "data-fence-meta"?: string;
+        "data-fence-closed"?: string;
         node?: {
           data?: { meta?: string };
-          properties?: { dataFenceMeta?: string; "data-fence-meta"?: string };
+          properties?: {
+            dataFenceMeta?: string;
+            "data-fence-meta"?: string;
+            dataFenceClosed?: string;
+            "data-fence-closed"?: string;
+          };
         };
       }
     | undefined;
@@ -134,6 +140,16 @@ function CodeBlock({ children }: { children?: ReactNode }) {
     props?.node?.data?.meta ??
     props?.node?.properties?.dataFenceMeta ??
     props?.node?.properties?.["data-fence-meta"];
+  const fenceClosedAttr =
+    props?.["data-fence-closed"] ??
+    props?.node?.properties?.dataFenceClosed ??
+    props?.node?.properties?.["data-fence-closed"];
+  const fenceClosed =
+    fenceClosedAttr === "true"
+      ? true
+      : fenceClosedAttr === "false"
+        ? false
+        : undefined;
   const prototypeMatch = detectPrototypeFence(raw, language, meta);
   if (prototypeMatch) {
     return (
@@ -141,6 +157,7 @@ function CodeBlock({ children }: { children?: ReactNode }) {
         kind={prototypeMatch.kind}
         raw={raw}
         autoPreview={prototypeMatch.autoPreview}
+        fenceClosed={fenceClosed}
         title={prototypeMatch.title}
         codeClassName={props?.className}
         copyAction={<CopyButton label="复制代码" text={raw} />}
@@ -1911,25 +1928,64 @@ function MarkdownTableCell({
   );
 }
 
+function isMarkdownCodeFenceClosed(
+  source: string,
+  node: MdastNode,
+): boolean | undefined {
+  const start = node.position?.start?.offset;
+  const end = node.position?.end?.offset;
+  if (
+    !source ||
+    typeof start !== "number" ||
+    typeof end !== "number" ||
+    end <= start
+  ) {
+    return undefined;
+  }
+  const slice = source
+    .slice(start, end)
+    .replace(/\r\n/g, "\n")
+    .replace(/\n+$/, "");
+  const firstNewline = slice.indexOf("\n");
+  if (firstNewline === -1) return false;
+  const openingLine = slice.slice(0, firstNewline);
+  const openMatch = openingLine.match(/^[ \t]{0,3}(`{3,}|~{3,})/);
+  if (!openMatch) return undefined;
+  const fence = openMatch[1];
+  const lastNewline = slice.lastIndexOf("\n");
+  const closingLine = slice.slice(lastNewline + 1);
+  const closeMatch = closingLine.match(/^[ \t]{0,3}(`{3,}|~{3,})[ \t]*$/);
+  return Boolean(
+    closeMatch &&
+    closeMatch[1][0] === fence[0] &&
+    closeMatch[1].length >= fence.length,
+  );
+}
+
 function remarkCodeFenceMeta() {
-  return (tree: MdastNode) => {
+  return (tree: MdastNode, file?: { value?: unknown }) => {
+    const source = typeof file?.value === "string" ? file.value : "";
     const visit = (
       node: MdastNode & { meta?: string | null; lang?: string | null },
     ) => {
-      if (
-        node.type === "code" &&
-        typeof node.meta === "string" &&
-        node.meta.trim()
-      ) {
-        const className = node.lang ? [`language-${node.lang}`] : [];
-        node.data = {
-          ...node.data,
-          hProperties: {
-            ...node.data?.hProperties,
-            ...(className.length ? { className } : {}),
-            "data-fence-meta": node.meta.trim(),
-          },
-        };
+      if (node.type === "code") {
+        const trimmedMeta =
+          typeof node.meta === "string" ? node.meta.trim() : "";
+        const fenceClosed = isMarkdownCodeFenceClosed(source, node);
+        if (trimmedMeta || fenceClosed !== undefined) {
+          const className = node.lang ? [`language-${node.lang}`] : [];
+          node.data = {
+            ...node.data,
+            hProperties: {
+              ...node.data?.hProperties,
+              ...(className.length ? { className } : {}),
+              ...(trimmedMeta ? { "data-fence-meta": trimmedMeta } : {}),
+              ...(fenceClosed !== undefined
+                ? { "data-fence-closed": fenceClosed ? "true" : "false" }
+                : {}),
+            },
+          };
+        }
       }
       if (Array.isArray(node.children)) {
         for (const child of node.children) visit(child);

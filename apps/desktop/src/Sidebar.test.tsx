@@ -24,6 +24,7 @@ import {
 } from "./sessionStateSync";
 import { projectOrderKey } from "./projectOrder";
 import styleCss from "./style.css?inline";
+import assistantsCss from "./assistants.css?inline";
 const mocks = vi.hoisted(() => ({ request: vi.fn() }));
 vi.mock("./api", () => ({ request: mocks.request, message: String }));
 const session = (status: Session["status"], unread = false): Session => ({
@@ -2036,4 +2037,35 @@ it("keeps a fixed gap below Skills and reveals a hairline divider on .sidebar-na
     /\.sidebar-navigation\[data-scrolled="true"\]\s*\{([^}]*)\}/,
   );
   expect(scrolledRule?.[1]).toContain("border-top-color: var(--line)");
+});
+
+it("collapses the Assistants section cleanly and hides .assistant-sidebar-list[hidden]", () => {
+  const view = render(
+    <Sidebar
+      state={{
+        ...state([session("completed")]),
+        hostSupportsAssistants: () => true,
+      }}
+    />,
+  );
+  const toggle = screen.getByRole("button", { name: "助理" });
+  const list = view.container.querySelector(
+    "#sidebar-assistants",
+  ) as HTMLElement;
+  expect(list).toBeTruthy();
+  expect(toggle.getAttribute("aria-expanded")).toBe("true");
+  expect(list.hidden).toBe(false);
+
+  fireEvent.click(toggle);
+  expect(toggle.getAttribute("aria-expanded")).toBe("false");
+  expect(list.hidden).toBe(true);
+
+  fireEvent.click(toggle);
+  expect(toggle.getAttribute("aria-expanded")).toBe("true");
+  expect(list.hidden).toBe(false);
+
+  const hiddenRule = assistantsCss.match(
+    /\.assistant-sidebar-list\[hidden\]\s*\{([^}]*)\}/,
+  );
+  expect(hiddenRule?.[1]).toContain("display: none");
 });
