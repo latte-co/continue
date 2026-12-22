@@ -115,25 +115,6 @@
   gap: 2px;
 }
 
-.sidebar-history-toggle {
-  border: 0;
-  background: transparent;
-  color: var(--color-text-muted);
-  font-size: var(--text-sm);
-  padding: 2px 6px;
-  border-radius: var(--radius-sm);
-  cursor: pointer;
-  transition:
-    background var(--duration-fast) ease,
-    color var(--duration-fast) ease;
-}
-
-.sidebar-history-toggle:hover,
-.sidebar-history-toggle.active {
-  background: var(--color-hover);
-  color: var(--color-text);
-}
-
 /* Topbar schedule pill */
 .topbar-schedule-pill {
   display: inline-flex;

@@ -2069,3 +2069,47 @@ it("collapses the Assistants section cleanly and hides .assistant-sidebar-list[h
   );
   expect(hiddenRule?.[1]).toContain("display: none");
 });
+
+it("omits the scheduled/steward history toggle from the Projects section heading", () => {
+  render(
+    <Sidebar
+      state={state([session("completed")])}
+      schedules={
+        {
+          allTasks: [
+            {
+              hostId: "local",
+              hostName: "本机",
+              id: "sched-1",
+              name: "Daily digest",
+              prompt: "digest",
+              schedule: { kind: "interval", every_secs: 3600 },
+              timezone: "UTC",
+              project_id: "p1",
+              session_mode: "new",
+              overlap_policy: "skip",
+              misfire_policy: "skip",
+              timeout_secs: 600,
+              status: "enabled",
+              run_count: 1,
+              consecutive_failures: 0,
+              created_at: 1,
+              updated_at: 1,
+              agent_id: "claude",
+            },
+          ],
+          enabledCount: 1,
+          runningCount: 0,
+          waitingCount: 0,
+          attentionCount: 0,
+          runningTaskIds: new Set<string>(),
+          loading: false,
+          refreshAll: vi.fn(),
+        } as unknown as Parameters<typeof Sidebar>[0]["schedules"]
+      }
+    />,
+  );
+  expect(
+    screen.queryByRole("button", { name: /定时历史|托管历史/ }),
+  ).toBeNull();
+});
