@@ -244,13 +244,15 @@ the subpixel:
 ### Typography & Strict Two-Family Specification
 
 - **5-Step Type Scale**: `11px` (`--text-xs` micro metadata/badges) · `12px`
-  (`--text-sm` sidebar section labels/toolbars/code/descriptions) · `13px` (`--text-md`
-  default UI, lists, tool rows) / `13.5px` (unified sidebar navigation actions, project
-  rows, session rows, and footer) · `14px` (`--text-lg` / `--text-body` unified across
+  (`--text-sm` toolbars/code/descriptions/sidebar auxiliary metadata & keycaps) ·
+  `13px` (`--text-md` default UI, lists, tool rows) / `13.5px` (sidebar section
+  headings and project expand toggles; `12.5px` for sidebar remote host labels &
+  empty hints) · `14px` (`--text-lg` / `--text-body` unified across sidebar
+  primary navigation actions, assistant/project/session rows, sidebar footer,
   Markdown prose, SideChat, user bubbles, and composer editor, `line-height: 1.65`) ·
-  `18px` (`--text-heading` page titles; `15px` `--text-subheading` for modal/pane
-  headers; `20px` `--text-page-title` for welcome hero; `17px / 15.5px / 14.5px / 14px`
-  for Markdown `h1`–`h4+` headings).
+  `18px` (`--text-heading` page titles; `17px` sidebar brand; `15px`
+  `--text-subheading` for modal/pane headers; `20px` `--text-page-title` for
+  welcome hero; `17px / 15.5px / 14.5px / 14px` for Markdown `h1`–`h4+` headings).
 - **Strict Two-Family Font Norm (`fonts.css` + `tokens.css` + `appearance.ts`)**:
   To prevent visual fragmentation across dense Chinese + English engineering screens,
   every surface in Continue obeys a strict **Two-Family Rule** (`--font-ui` unified
@@ -267,12 +269,13 @@ the subpixel:
        (`Devbox`), status `<Badge>`s, turn elapsed summaries (`用时 53秒`), phase step
        counts (`· 71 步`), timestamps (`今天 16:43`), and usage readouts.
      - **"Dim the Ink, Keep the Weight" (`减色不减骨`)**: Sidebar section labels
-       (`12px`, `--color-text-muted`) recede quietly above unified `13.5px`
-       interactive navigation rows (top actions, project rows, session rows, footer),
-       holding full-bodied `500` strokes paired with `1.75–1.85px` icons, expressing
-       hierarchy via ink luminosity (`88%` primary ink vs `--color-text-secondary`)
-       rather than frail `400` hairlines, with polarity-aware smoothing (`antialiased`
-       in dark mode; `auto` in light mode).
+       (`13.5px`, `--color-text-muted`) recede quietly above unified `14px`
+       interactive navigation rows (top actions, assistant rows, project rows,
+       session rows, footer), holding full-bodied `500` strokes paired with
+       `1.75–1.85px` icons, expressing hierarchy via ink luminosity (`88%`
+       primary ink vs `--color-text-secondary`) rather than frail `400`
+       hairlines, with polarity-aware smoothing (`antialiased` in dark mode;
+       `auto` in light mode).
      - **Tabular Numerals Without Font Switching**: Align counts, timestamps, durations,
        slider values, and table metrics via `font-variant-numeric: tabular-nums` on
        `--font-ui` — **never** switch UI labels or Chinese text to `--font-code` merely

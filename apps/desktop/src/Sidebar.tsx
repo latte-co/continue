@@ -160,7 +160,6 @@ export function Sidebar({
   const [showAllProjects, setShowAllProjects] = useState<
     Record<string, boolean>
   >({});
-  const [showScheduledHistory, setShowScheduledHistory] = useState(false);
   const [sessionCache, setSessionCache] = useState<Record<string, Session[]>>(
     {},
   );
@@ -1063,28 +1062,6 @@ export function Sidebar({
         <div className="section-heading">
           {sectionToggle("projects", "项目")}
           <div className="section-heading-actions">
-            {(!!schedules?.allTasks.length ||
-              !!assistants?.allAssistants.length) && (
-              <button
-                type="button"
-                className={`sidebar-history-toggle${showScheduledHistory ? " active" : ""}`}
-                aria-pressed={showScheduledHistory}
-                title={
-                  showScheduledHistory
-                    ? "隐藏已读的定时与助理托管任务"
-                    : "显示项目下的全部定时与助理托管历史"
-                }
-                onClick={() => setShowScheduledHistory((v) => !v)}
-              >
-                {schedules?.allTasks.length
-                  ? showScheduledHistory
-                    ? "隐藏定时历史"
-                    : "显示定时历史"
-                  : showScheduledHistory
-                    ? "隐藏托管历史"
-                    : "显示托管历史"}
-              </button>
-            )}
             <IconButton
               size="sm"
               className="section-heading-action"
@@ -1125,10 +1102,7 @@ export function Sidebar({
               ) {
                 return false;
               }
-              if (
-                (s.scheduled_task_id || s.assistant_id) &&
-                !showScheduledHistory
-              ) {
+              if (s.scheduled_task_id || s.assistant_id) {
                 const isSelected =
                   !selectedAssistant &&
                   p.hostId === hostId &&

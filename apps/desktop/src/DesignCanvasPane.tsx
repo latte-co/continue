@@ -332,14 +332,18 @@ function ArtboardFrame({
     setFrameUrl(null);
     let disposed = false;
     let releaseHandle: (() => void) | null = null;
-    void mountSandboxDocument(wrappedDoc).then((handle) => {
-      if (disposed) {
-        handle.release();
-        return;
-      }
-      releaseHandle = handle.release;
-      setFrameUrl(handle.url);
-    });
+    void mountSandboxDocument(wrappedDoc)
+      .then((handle) => {
+        if (disposed) {
+          handle.release();
+          return;
+        }
+        releaseHandle = handle.release;
+        setFrameUrl(handle.url);
+      })
+      .catch(() => {
+        if (!disposed) setFrameUrl("");
+      });
     return () => {
       disposed = true;
       releaseHandle?.();

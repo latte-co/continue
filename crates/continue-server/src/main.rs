@@ -5792,11 +5792,12 @@ async fn dispatch_admitted(
                     .as_ref()
                     .is_some_and(|root| target.starts_with(root))
                 || db(&s.database, |d| d.reference_allowed(&project_id, &target))?;
-            allowed |= s
+            let is_completed_attachment = s
                 .attachments
                 .lock()
                 .map_err(|_| anyhow::anyhow!("附件存储锁异常"))?
                 .is_completed(&target);
+            allowed |= is_completed_attachment;
             if let Some(id) = session_id {
                 let session = db(&s.database, |d| d.session(&id))?;
                 if session.project_id != project_id {
@@ -5825,20 +5826,24 @@ async fn dispatch_admitted(
             if !allowed {
                 bail!("请先将项目外文件或目录添加为此项目的来源");
             }
-            sources::preview_in_state(
-                &target,
-                offset,
-                Some(Path::new(&p.path)),
-                Some(&s.state_dir),
-            )
-            .await?
+            if is_completed_attachment {
+                sources::preview_completed_attachment(&target, offset).await?
+            } else {
+                sources::preview_in_state(
+                    &target,
+                    offset,
+                    Some(Path::new(&p.path)),
+                    Some(&s.state_dir),
+                )
+                .await?
+            }
         }
         Request::PreviewMessageImage {
             project_id,
             path,
             offset,
         } => {
-            db(&s.database, |d| d.project(&project_id))?;
+            let proj = db(&s.database, |d| d.project(&project_id))?;
             if path.len() > 4096 || path.contains('\0') {
                 bail!("来源路径无效");
             }
@@ -5857,14 +5862,22 @@ async fn dispatch_admitted(
             // so a reply can neither gain nor resurrect persisted access by
             // rendering an image. The image-only gate plus the bounded
             // preview pipeline keeps the exposure to decodable raster data.
-            let proj = db(&s.database, |d| d.project(&project_id))?;
-            let data = sources::preview_in_state(
-                &target,
-                offset,
-                Some(Path::new(&proj.path)),
-                Some(&s.state_dir),
-            )
-            .await?;
+            let is_completed_attachment = s
+                .attachments
+                .lock()
+                .map_err(|_| anyhow::anyhow!("附件存储锁异常"))?
+                .is_completed(&target);
+            let data = if is_completed_attachment {
+                sources::preview_completed_attachment(&target, offset).await?
+            } else {
+                sources::preview_in_state(
+                    &target,
+                    offset,
+                    Some(Path::new(&proj.path)),
+                    Some(&s.state_dir),
+                )
+                .await?
+            };
             let Response::SourcePreview { mime_type, .. } = &data else {
                 bail!("消息图片需要指向具体文件");
             };

@@ -112,6 +112,36 @@ describe("prototypeSandbox", () => {
     expect(
       isPrototypeSourceLikelyComplete("<!doctype html><html><body>Hi"),
     ).toBe(false);
+    // Tag-like literals inside script/style/comments must not deadlock rendering.
+    expect(
+      isPrototypeSourceLikelyComplete(
+        '<div><script>const s = "<style>.a{}</style>"; const h = "<html";</script ></div>',
+      ),
+    ).toBe(true);
+    expect(
+      isPrototypeSourceLikelyComplete(
+        "<!-- <script> --><div><style>/* <script> */ .a{}</style >Hi</div>",
+      ),
+    ).toBe(true);
+    // Closed fences allow omitted optional </body>/</html> or trailing text while still blocking unclosed scripts.
+    expect(
+      isPrototypeSourceLikelyComplete(
+        "<!doctype html><html><body><div>Hi</div>",
+        {
+          fenceClosed: true,
+        },
+      ),
+    ).toBe(true);
+    expect(
+      isPrototypeSourceLikelyComplete("<div>Hi</div> trailing note", {
+        fenceClosed: true,
+      }),
+    ).toBe(true);
+    expect(
+      isPrototypeSourceLikelyComplete("<div><script>const x = ", {
+        fenceClosed: true,
+      }),
+    ).toBe(false);
   });
 
   it("strips dangerous CSP, refresh, and base tags before injecting Continue CSP", () => {

@@ -109,6 +109,54 @@ pub fn event_sources(event: &EventKind) -> Vec<TaskSource> {
 pub async fn preview(target: &Path, offset: u64) -> Result<continue_protocol::Response> {
     preview_in_state(target, offset, None, None).await
 }
+
+async fn preview_regular_file(
+    target: &Path,
+    offset: u64,
+    metadata: &std::fs::Metadata,
+) -> Result<continue_protocol::Response> {
+    if !metadata.is_file() || metadata.len() > 64 * 1024 * 1024 {
+        bail!("预览仅支持不超过 64 MiB 的普通文件");
+    }
+    if offset > metadata.len() {
+        bail!("预览偏移无效");
+    }
+    let mut file = tokio::fs::File::open(target).await?;
+    let mut header = [0; 512];
+    let n = file.read(&mut header).await?;
+    let mime_type = mime(&header[..n], target).into();
+    file.seek(std::io::SeekFrom::Start(offset)).await?;
+    let mut data = vec![];
+    file.take(65536).read_to_end(&mut data).await?;
+    let next = offset + data.len() as u64;
+    Ok(continue_protocol::Response::SourcePreview {
+        data,
+        data_base64: None,
+        mime_type,
+        size: metadata.len(),
+        next,
+        has_more: next < metadata.len(),
+    })
+}
+
+/// Preview a completed paste-tmp attachment verified by `Attachments::is_completed`.
+/// Only regular non-symlink files are permitted; directories and all other paths inside
+/// `state_dir` remain blocked by `is_protected_internal_path`.
+pub async fn preview_completed_attachment(
+    target: &Path,
+    offset: u64,
+) -> Result<continue_protocol::Response> {
+    tokio::time::timeout(crate::timeouts::current().server_heavy, async move {
+        let symlink_meta = tokio::fs::symlink_metadata(target).await?;
+        if symlink_meta.file_type().is_symlink() || !symlink_meta.is_file() {
+            bail!("预览仅支持不超过 64 MiB 的普通文件");
+        }
+        preview_regular_file(target, offset, &symlink_meta).await
+    })
+    .await
+    .context("读取来源预览超时")?
+}
+
 pub async fn preview_in_state(
     target: &Path,
     offset: u64,
@@ -175,28 +223,7 @@ pub async fn preview_in_state(
             entries.sort_by(|a, b| b.directory.cmp(&a.directory).then(a.name.cmp(&b.name)));
             return Ok(continue_protocol::Response::SourceDirectory { entries, truncated });
         }
-        if !metadata.is_file() || metadata.len() > 64 * 1024 * 1024 {
-            bail!("预览仅支持不超过 64 MiB 的普通文件");
-        }
-        if offset > metadata.len() {
-            bail!("预览偏移无效");
-        }
-        let mut file = tokio::fs::File::open(target).await?;
-        let mut header = [0; 512];
-        let n = file.read(&mut header).await?;
-        let mime_type = mime(&header[..n], target).into();
-        file.seek(std::io::SeekFrom::Start(offset)).await?;
-        let mut data = vec![];
-        file.take(65536).read_to_end(&mut data).await?;
-        let next = offset + data.len() as u64;
-        Ok(continue_protocol::Response::SourcePreview {
-            data,
-            data_base64: None,
-            mime_type,
-            size: metadata.len(),
-            next,
-            has_more: next < metadata.len(),
-        })
+        preview_regular_file(target, offset, &metadata).await
     })
     .await
     .context("读取来源预览超时")?

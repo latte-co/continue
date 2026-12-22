@@ -938,6 +938,155 @@ async fn message_image_preview_reads_without_persisting_reference_grants() {
 }
 
 #[tokio::test]
+async fn completed_paste_attachment_preview_succeeds_while_internal_state_stays_blocked() {
+    let host = Host::start().await;
+    let mut client = host.client().await;
+    let project = tempfile::tempdir().unwrap();
+    let sid = session(&mut client, project.path()).await;
+    let Response::Events { session: task, .. } = ask(
+        &mut client,
+        Request::Poll {
+            session_id: sid.clone(),
+            after: 0.0,
+        },
+    )
+    .await
+    else {
+        panic!("session");
+    };
+
+    // Upload a real PNG through the paste attachment pipeline (stored under <state_dir>/paste-tmp).
+    let png = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR";
+    let Response::AttachmentUpload { id: upload_id } = ask(
+        &mut client,
+        Request::BeginAttachment {
+            name: "pasted-screenshot.png".into(),
+            size: png.len() as u64,
+        },
+    )
+    .await
+    else {
+        panic!("begin attachment");
+    };
+    assert!(matches!(
+        ask(
+            &mut client,
+            Request::AttachmentChunk {
+                id: upload_id.clone(),
+                offset: 0,
+                data: png.to_vec(),
+            }
+        )
+        .await,
+        Response::Ok
+    ));
+    let Response::FileReference { entry } =
+        ask(&mut client, Request::FinishAttachment { id: upload_id }).await
+    else {
+        panic!("finish attachment");
+    };
+
+    // Both PreviewSource (thumbnails & lightbox) and PreviewMessageImage must serve completed attachments.
+    let Response::SourcePreview {
+        data,
+        mime_type,
+        size,
+        next,
+        has_more,
+        ..
+    } = ask(
+        &mut client,
+        Request::PreviewSource {
+            project_id: task.project_id.clone(),
+            session_id: Some(sid.clone()),
+            path: entry.path.clone(),
+            offset: 0,
+        },
+    )
+    .await
+    else {
+        panic!("expected SourcePreview for completed paste attachment");
+    };
+    assert_eq!(data, png);
+    assert_eq!(mime_type, "image/png");
+    assert_eq!(size, png.len() as u64);
+    assert_eq!(next, size);
+    assert!(!has_more);
+
+    let Response::SourcePreview {
+        data: msg_data,
+        mime_type: msg_mime,
+        ..
+    } = ask(
+        &mut client,
+        Request::PreviewMessageImage {
+            project_id: task.project_id.clone(),
+            path: entry.path.clone(),
+            offset: 0,
+        },
+    )
+    .await
+    else {
+        panic!("expected PreviewMessageImage for completed paste attachment");
+    };
+    assert_eq!(msg_data, png);
+    assert_eq!(msg_mime, "image/png");
+
+    // Non-attachment files inside state_dir and the paste-tmp directory itself must remain blocked.
+    let state_secret = host
+        .directory
+        .path()
+        .canonicalize()
+        .unwrap()
+        .join("secret.png");
+    std::fs::write(&state_secret, png).unwrap();
+    let paste_dir = host
+        .directory
+        .path()
+        .canonicalize()
+        .unwrap()
+        .join("paste-tmp");
+    let forged_dir = paste_dir.join(format!("{}-dir", uuid::Uuid::new_v4()));
+    std::fs::create_dir(&forged_dir).unwrap();
+
+    for blocked in [&state_secret, &paste_dir, &forged_dir] {
+        assert!(
+            matches!(
+                ask(
+                    &mut client,
+                    Request::PreviewSource {
+                        project_id: task.project_id.clone(),
+                        session_id: Some(sid.clone()),
+                        path: blocked.to_string_lossy().into_owned(),
+                        offset: 0,
+                    }
+                )
+                .await,
+                Response::Error { .. }
+            ),
+            "PreviewSource must reject {}",
+            blocked.display()
+        );
+        assert!(
+            matches!(
+                ask(
+                    &mut client,
+                    Request::PreviewMessageImage {
+                        project_id: task.project_id.clone(),
+                        path: blocked.to_string_lossy().into_owned(),
+                        offset: 0,
+                    }
+                )
+                .await,
+                Response::Error { .. }
+            ),
+            "PreviewMessageImage must reject {}",
+            blocked.display()
+        );
+    }
+}
+
+#[tokio::test]
 async fn compact_and_legacy_reference_prompts_persist_and_preview_on_the_owning_host() {
     let host = Host::start().await;
     let mut client = host.client().await;
