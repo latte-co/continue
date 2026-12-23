@@ -72,6 +72,9 @@ const mobileHtml =
   '<!doctype html><html><body><div data-design-id="mobile-card">Mobile</div></body></html>';
 
 beforeEach(() => {
+  // These tests inspect the srcdoc bridge nonce; force the browser fallback
+  // instead of accepting jsdom's optional Blob URL implementation.
+  vi.spyOn(URL, "createObjectURL").mockReturnValue("");
   mocks.request.mockReset();
   mocks.loadSource.mockReset();
   mocks.request.mockImplementation(
@@ -102,6 +105,7 @@ beforeEach(() => {
 
 afterEach(() => {
   cleanup();
+  vi.restoreAllMocks();
 });
 
 describe("DesignCanvasPane", () => {
