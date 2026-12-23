@@ -145,6 +145,7 @@ interface Props {
   ) => void;
   openModelSettings?: () => void;
   drafts: DraftStore;
+  interactionLocked?: boolean;
   agent?: AgentInfo;
   agents?: AgentInfo[];
   selectAgent?: (id: string) => void;
@@ -340,13 +341,17 @@ function submissionCallbacks(
       submitted.draft = adoptedDraft;
     },
     onLateAdmission() {
-      clearSubmittedDraft(
-        drafts,
-        submitted.key,
-        submitted.draft,
-        submitted.hostId,
-        submitted.projectId,
-      );
+      if (submitted.key === "new-task") {
+        clearSubmittedDraft(
+          drafts,
+          submitted.key,
+          submitted.draft,
+          submitted.hostId,
+          submitted.projectId,
+        );
+      } else {
+        drafts.clearAfterAdmission(submitted.key, submitted.draft);
+      }
     },
     readSubmittedDraft() {
       return submitted.draft;
@@ -401,6 +406,7 @@ export function Conversation({
   registerDirectSubmit,
   openModelSettings,
   drafts,
+  interactionLocked = false,
   agent,
   agents = [],
   selectAgent,
@@ -1070,6 +1076,8 @@ export function Conversation({
   ): Promise<boolean> {
     if (
       !prompt.trim() ||
+      interactionLocked ||
+      drafts.isFrozen(draftKey) ||
       editingScope.current !== draftKey ||
       (!options?.preserveDraft && !drafts.isCurrent(draftKey, draft)) ||
       sending ||
@@ -2384,7 +2392,8 @@ export function Conversation({
           disabled={
             (!projectName && !session && !supportsManagedWorkspaces) ||
             !!session?.archived ||
-            queueEditing
+            queueEditing ||
+            interactionLocked
           }
           sending={sending}
           concealSubmitted={concealSubmitted}

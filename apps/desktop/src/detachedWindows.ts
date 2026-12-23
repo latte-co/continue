@@ -89,12 +89,9 @@ export function readDetachedWindowLabelFromLocation(
 
 export type DetachedKind = "task" | "tab";
 
-export interface PendingSendSnapshot {
+interface PendingSendEvidence {
   id: string;
-  text: string;
-  model: string | null;
-  effort: Effort | null;
-  permission_mode: string | null;
+  generation?: number;
   admission?: SendAdmissionState;
   /** False for direct/preserved-draft sends, whose acceptance must not clear the editor. */
   clearDraftOnAdmission?: boolean;
@@ -102,11 +99,31 @@ export interface PendingSendSnapshot {
   retryable?: boolean;
 }
 
-export type PendingSendTransfer = AdmissionTransfer<PendingSendSnapshot>;
+export interface PendingSendSnapshot extends PendingSendEvidence {
+  text: string;
+  model: string | null;
+  effort: Effort | null;
+  permission_mode: string | null;
+}
+
+export interface PendingSendEvidenceSnapshot extends PendingSendEvidence {
+  text?: never;
+  model?: never;
+  effort?: never;
+  permission_mode?: never;
+  retryable: false;
+}
+
+export type PendingSendTransfer = AdmissionTransfer<
+  PendingSendSnapshot | PendingSendEvidenceSnapshot
+>;
 
 export type SideAdmissionSnapshot = Extract<Request, { method: "send" }>;
 export interface SideAdmissionHandoffEntry {
-  request: SideAdmissionSnapshot;
+  id?: string;
+  generation?: number;
+  request?: SideAdmissionSnapshot;
+  admission?: SendAdmissionState;
   clearDraftOnAdmission: boolean;
   retryable: boolean;
 }

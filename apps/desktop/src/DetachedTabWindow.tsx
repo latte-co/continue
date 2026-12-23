@@ -388,6 +388,8 @@ export function DetachedTabWindow({
   const [canvasReloadSeq, setCanvasReloadSeq] = useState(0);
   const [renamingSide, setRenamingSide] = useState(false);
   const [docking, setDocking] = useState(false);
+  const dockingRef = useRef(false);
+  const dockSurfaceRef = useRef<HTMLDivElement>(null);
   const closingRef = useRef(false);
 
   useEffect(() => {
@@ -809,7 +811,7 @@ export function DetachedTabWindow({
   }, [closeDetachedTabAndWindow, payload.tabId, updateLocalWorkspace]);
 
   const handleDockBack = useCallback(async () => {
-    if (docking || closingRef.current) return;
+    if (dockingRef.current || closingRef.current) return;
     const latestTab =
       readWorkspace(localWorkspaceId).tabs.find(
         (t) => t.id === payload.tabId,
@@ -836,6 +838,9 @@ export function DetachedTabWindow({
         if (admissionEntries(admission).length > 0) sideAdmission = admission;
       }
     }
+    dockingRef.current = true;
+    if (dockSurfaceRef.current) dockSurfaceRef.current.inert = true;
+    if (sideKey) drafts.freeze(sideKey);
     setDocking(true);
     closingRef.current = true;
     try {
@@ -859,13 +864,15 @@ export function DetachedTabWindow({
         }
       }
     } catch (cause) {
+      if (dockSurfaceRef.current) dockSurfaceRef.current.inert = false;
+      if (sideKey) drafts.unfreeze(sideKey);
+      dockingRef.current = false;
       closingRef.current = false;
       setDocking(false);
       setOpError(message(cause));
     }
   }, [
     activeTab,
-    docking,
     drafts,
     localWorkspaceId,
     ownerProjectId,
@@ -1033,7 +1040,10 @@ export function DetachedTabWindow({
       workspaceId={localWorkspaceId}
       onOpenInternal={forwardOpenBrowser}
     >
-      <div className="app sidebar-collapsed detached-window detached-tab-window">
+      <div
+        ref={dockSurfaceRef}
+        className="app sidebar-collapsed detached-window detached-tab-window"
+      >
         <StageIsland>
           <div className="detached-tab-stage">
             <Topbar className="topbar detached-tab-topbar">
@@ -1228,6 +1238,7 @@ export function DetachedTabWindow({
                       openFile={forwardOpenFile}
                       openHtmlPreview={forwardHtmlPreview}
                       drafts={drafts}
+                      interactionLocked={docking}
                       active={!passwordHost && !docking}
                       connected={connected}
                       supported={supportsSide}

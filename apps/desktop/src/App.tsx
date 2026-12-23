@@ -1193,7 +1193,7 @@ export default function App() {
               dockReq.pendingSend,
               adopted,
               () => {
-                if (adopted) drafts.clear(mainKey, adopted);
+                if (adopted) drafts.clearAfterAdmission(mainKey, adopted);
               },
             );
           }

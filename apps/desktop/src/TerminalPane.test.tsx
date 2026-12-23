@@ -126,11 +126,16 @@ it("keeps emulator and cursor across hidden tabs and serializes pending output",
   expect(mocks.write).toHaveBeenCalledTimes(1);
   expect(mocks.dispose).not.toHaveBeenCalled();
 });
-it("does not replay ambiguous input or queued commands on retry", async () => {
+it("keeps a partial-write warning locked through later read recovery without replaying input", async () => {
+  let reads = 0;
   mocks.request.mockImplementation(
     async (_host: string, request: Request): Promise<Response> => {
       if (request.method === "write_terminal")
         throw new Error("transport lost");
+      if (request.method === "read_terminal") {
+        reads += 1;
+        if (reads === 2) throw new Error("temporary read failure");
+      }
       return {
         kind: "terminal_output",
         terminal,
@@ -157,6 +162,18 @@ it("does not replay ambiguous input or queued commands on retry", async () => {
   });
   fireEvent.click(screen.getByRole("button", { name: "状态提示（1）" }));
   expect(screen.getByRole("dialog").textContent).toContain("未自动重发");
+  expect(
+    mocks.request.mock.calls.filter((c) => c[1].method === "write_terminal"),
+  ).toHaveLength(1);
+  await act(async () => {
+    await vi.advanceTimersByTimeAsync(1000);
+  });
+  expect(reads).toBeGreaterThanOrEqual(3);
+  expect(mocks.options.disableStdin).toBe(true);
+  expect(screen.getByRole("dialog").textContent).toContain("未自动重发");
+  expect(screen.getByRole("dialog").textContent).not.toContain(
+    "temporary read failure",
+  );
   expect(
     mocks.request.mock.calls.filter((c) => c[1].method === "write_terminal"),
   ).toHaveLength(1);
@@ -369,9 +386,21 @@ it("retries a transient terminal read without replaying terminal input", async (
     new Uint8Array([65]),
     expect.any(Function),
   );
+  expect(screen.queryByText("temporary read failure")).toBeNull();
+  expect(mocks.options.disableStdin).toBe(false);
+  await act(async () => {
+    mocks.input?.("next command\r");
+  });
   expect(
     mocks.request.mock.calls.filter(([, r]) => r.method === "write_terminal"),
-  ).toHaveLength(0);
+  ).toHaveLength(1);
+  expect(
+    mocks.request.mock.calls.find(
+      ([, r]) => r.method === "write_terminal",
+    )?.[1],
+  ).toMatchObject({
+    data: Array.from(new TextEncoder().encode("next command\r")),
+  });
   view.unmount();
   const readsAfterUnmount = reads;
   await act(async () => {

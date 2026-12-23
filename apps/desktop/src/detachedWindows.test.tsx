@@ -697,7 +697,7 @@ describe("DetachedTabWindow StrictMode resilience and Design Canvas scope isolat
       generation: 3,
       sends: [
         {
-          request: { request_id: "req-preserved-draft" },
+          id: "req-preserved-draft",
           clearDraftOnAdmission: false,
           retryable: false,
         },
