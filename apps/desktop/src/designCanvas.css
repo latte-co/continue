@@ -317,6 +317,7 @@
 }
 
 .design-canvas-viewport.is-infinite {
+  overscroll-behavior: none;
   background-color: var(--color-input);
   background-image: radial-gradient(
     circle,
@@ -326,15 +327,22 @@
   background-size: 20px 20px;
 }
 
-.design-canvas-pane[data-mode="pan"] .design-canvas-viewport.is-infinite {
+.design-canvas-pane[data-mode="pan"] .design-canvas-viewport.is-infinite,
+.design-canvas-viewport[data-space-panning="true"] {
   cursor: grab;
+}
+
+.design-canvas-viewport:focus-visible {
+  outline: none;
+  box-shadow: inset var(--focus-ring);
 }
 
 .design-canvas-pane.is-dragging {
   user-select: none;
 }
 
-.design-canvas-pane.is-dragging iframe {
+.design-canvas-pane.is-dragging iframe,
+.design-canvas-viewport[data-space-panning="true"] iframe {
   pointer-events: none;
 }
 
@@ -348,6 +356,7 @@
   top: 0;
   left: 0;
   transform-origin: 0 0;
+  will-change: transform;
 }
 
 .design-single-stage {
@@ -865,10 +874,51 @@
   box-shadow: var(--shadow-elevated);
 }
 
+.design-dock-pill .ui-segmented-item {
+  width: var(--control-height-xs);
+  justify-content: center;
+  padding: 0;
+}
+
 .design-mode-item {
   display: inline-flex;
   align-items: center;
+  justify-content: center;
   gap: 4px;
+}
+
+.design-mode-label,
+.design-doc-label {
+  display: none;
+}
+
+.design-dock-tooltip {
+  position: fixed;
+  z-index: 1000;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  max-width: min(320px, calc(100vw - 16px));
+  padding: 6px 9px;
+  border: 1px solid var(--color-border);
+  border-radius: 8px;
+  background: var(--color-elevated);
+  color: var(--color-text);
+  box-shadow: var(--shadow-elevated);
+  font-family: var(--font-ui);
+  font-size: var(--text-xs);
+  line-height: 1.35;
+  text-align: center;
+  pointer-events: none;
+}
+
+.design-dock-tooltip-detail {
+  overflow: hidden;
+  color: var(--color-text-muted);
+  font-family: var(--font-code);
+  font-size: 10px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .design-dock-sep {
@@ -881,9 +931,11 @@
 .design-doc-chip {
   display: inline-flex;
   align-items: center;
+  justify-content: center;
   gap: 5px;
+  width: var(--control-height-xs);
   height: var(--control-height-xs);
-  padding: 0 8px;
+  padding: 0;
   border: 1px solid var(--color-border-subtle);
   border-radius: var(--radius-control);
   background: transparent;

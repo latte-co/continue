@@ -121,7 +121,7 @@ test.describe("Agentic Design Canvas E2E", () => {
     );
     host.fileContents.set(
       "design/mobile.html",
-      '<!doctype html><html><body style="margin:0;padding:24px;background:#161618;color:#fff;"><div data-design-id="mobile-banner">Mobile Plan</div></body></html>',
+      '<!doctype html><html><body style="margin:0;background:#161618;color:#fff;"><div id="mobile-scroll" style="height:240px;overflow:auto;padding:24px;"><div data-design-id="mobile-banner">Mobile Plan</div><div style="height:600px;">Scrollable prototype content</div></div></body></html>',
     );
 
     host.seedSession({
@@ -157,6 +157,33 @@ test.describe("Agentic Design Canvas E2E", () => {
     await expect(docChip).toBeVisible();
     await expect(docChip).toHaveClass(/is-linked/);
 
+    // The dock stays compact: names appear in a hover/focus tooltip, not wrapped
+    // into vertical labels beside every icon.
+    const interactButton = page.getByRole("radio", { name: "交互" });
+    await expect(interactButton.locator(".design-mode-label")).toBeHidden();
+    await expect(docChip.locator(".design-doc-label")).toBeHidden();
+    const interactBox = await interactButton.boundingBox();
+    expect(interactBox).not.toBeNull();
+    expect(interactBox!.width).toBeLessThanOrEqual(30);
+    expect(interactBox!.height).toBeLessThanOrEqual(26);
+    await interactButton.hover();
+    await expect(page.locator(".design-dock-tooltip")).toContainText("交互");
+
+    const zoomReadout = page.getByRole("button", { name: "适应画布" });
+    const initialZoom = await zoomReadout.textContent();
+    const viewport = page.locator(".design-canvas-viewport");
+    const viewportBox = await viewport.boundingBox();
+    expect(viewportBox).not.toBeNull();
+    await page.mouse.move(
+      viewportBox!.x + viewportBox!.width / 2,
+      viewportBox!.y + 12,
+    );
+    await page.mouse.wheel(0, -120);
+    await expect
+      .poll(async () => zoomReadout.textContent())
+      .not.toBe(initialZoom);
+    await zoomReadout.click();
+
     // Wait until the Desktop sandbox iframe has mounted its button.
     const desktopFrame = page
       .locator("iframe.design-artboard-iframe")
@@ -165,6 +192,61 @@ test.describe("Agentic Design Canvas E2E", () => {
     await expect(
       desktopFrame.locator('[data-design-id="upgrade-cta"]'),
     ).toBeVisible();
+
+    // Wheels over the sandboxed prototype cross the frame boundary too when
+    // its own document has nowhere to scroll.
+    const desktopFrameElement = iframes.first();
+    const frameBox = await desktopFrameElement.boundingBox();
+    expect(frameBox).not.toBeNull();
+    const beforeFrameWheelZoom = await zoomReadout.textContent();
+    await page.mouse.move(
+      frameBox!.x + frameBox!.width / 2,
+      frameBox!.y + frameBox!.height / 2,
+    );
+    await page.mouse.wheel(0, -120);
+    await expect
+      .poll(async () => zoomReadout.textContent())
+      .not.toBe(beforeFrameWheelZoom);
+    await zoomReadout.click();
+
+    const mobileFrame = iframes.nth(1).contentFrame();
+    const mobileScroller = mobileFrame.locator("#mobile-scroll");
+    await expect(mobileScroller).toBeVisible();
+    const mobileBox = await iframes.nth(1).boundingBox();
+    expect(mobileBox).not.toBeNull();
+    await page.mouse.move(
+      mobileBox!.x + mobileBox!.width / 2,
+      mobileBox!.y + mobileBox!.height / 2,
+    );
+    await page.mouse.wheel(0, 120);
+    await expect
+      .poll(() => mobileScroller.evaluate((node) => node.scrollTop))
+      .toBeGreaterThan(0);
+    await expect(zoomReadout).toHaveText(initialZoom ?? "");
+
+    const stage = page.locator(".design-canvas-stage");
+    const beforeSpacePan = await stage.evaluate(
+      (node) => getComputedStyle(node).transform,
+    );
+    await viewport.focus();
+    await page.keyboard.down("Space");
+    await expect(viewport).toHaveAttribute("data-space-panning", "true");
+    await page.mouse.move(
+      mobileBox!.x + mobileBox!.width / 2,
+      mobileBox!.y + mobileBox!.height / 2,
+    );
+    await page.mouse.down();
+    await page.mouse.move(
+      mobileBox!.x + mobileBox!.width / 2 + 80,
+      mobileBox!.y + mobileBox!.height / 2 + 40,
+      { steps: 4 },
+    );
+    await page.mouse.up();
+    await page.keyboard.up("Space");
+    await expect
+      .poll(() => stage.evaluate((node) => getComputedStyle(node).transform))
+      .not.toBe(beforeSpacePan);
+    await zoomReadout.click();
 
     // Switch to Annotate mode and click directly over the Upgrade CTA button inside the Desktop artboard.
     await page.getByRole("radio", { name: /标注/ }).click();

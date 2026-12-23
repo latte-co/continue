@@ -267,6 +267,40 @@ describe("prototypeSandbox", () => {
     });
   });
 
+  it("validates and bounds forwarded wheel gestures", () => {
+    const fakeWin = {} as Window;
+    const wheelEvent = {
+      source: fakeWin,
+      data: {
+        channel: CANVAS_CHANNEL,
+        version: CANVAS_PROTOCOL_VERSION,
+        nonce: "n-1",
+        type: "wheel",
+        deltaX: 0,
+        deltaY: -2400,
+        deltaMode: 99,
+        ctrlKey: false,
+        metaKey: true,
+        anchorX: 2,
+        anchorY: -1,
+      },
+    } as unknown as MessageEvent;
+
+    expect(parseSandboxMessage(wheelEvent, fakeWin, "n-1")).toMatchObject({
+      type: "wheel",
+      deltaY: -1000,
+      deltaMode: 0,
+      metaKey: true,
+      anchorX: 1,
+      anchorY: 0,
+    });
+
+    (
+      wheelEvent as MessageEvent & { data: Record<string, unknown> }
+    ).data.deltaY = Number.NaN;
+    expect(parseSandboxMessage(wheelEvent, fakeWin, "n-1")).toBeNull();
+  });
+
   it("parses *.canvas.json manifests and blocks path traversal and URI schemes in src paths", () => {
     const parsed = parseDesignCanvasManifest(
       JSON.stringify({

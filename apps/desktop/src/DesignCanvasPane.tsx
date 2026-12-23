@@ -3,24 +3,23 @@ import {
   AlertTriangle,
   ArrowUp,
   BookOpen,
-  Eye,
   FileCode2,
-  Hand,
   LoaderCircle,
-  MessageSquarePlus,
-  MousePointerClick,
-  RotateCcw,
   RotateCw,
   Send,
-  SlidersHorizontal,
   Trash2,
   X,
-  ZoomIn,
-  ZoomOut,
 } from "lucide-react";
 import { message, request } from "./api";
 import { APPEARANCE_EVENT } from "./appearance";
 import { CodeView } from "./CodeView";
+import {
+  DESIGN_CANVAS_MAX_SCALE,
+  DESIGN_CANVAS_MIN_SCALE,
+  wheelZoomFactor,
+  zoomCanvasAt,
+} from "./designCanvasCamera";
+import { DesignCanvasDock, type CanvasMode } from "./DesignCanvasDock";
 import {
   canvasTaskError,
   DESIGN_DOC_CANDIDATES,
@@ -33,6 +32,7 @@ import {
   type DesignSystemDocSummary,
 } from "./designSystemDoc";
 import { loadSource } from "./sourceLoader";
+import { useDesignCanvasCamera } from "./useDesignCanvasCamera";
 import {
   buildSandboxedPrototypeDocument,
   CANVAS_CHANNEL,
@@ -66,14 +66,13 @@ import {
   EmptyState,
   IconButton,
   NoticeBanner,
-  Segmented,
   Slider,
   StateBlock,
   TextInput,
 } from "./ui";
 
 export type CanvasTab = Extract<WorkspaceTab, { kind: "canvas" }>;
-export type CanvasMode = "interact" | "annotate" | "pan";
+export type { CanvasMode } from "./DesignCanvasDock";
 
 interface ResolvedArtboard extends ArtboardSpec {
   resolvedHtml: string;
@@ -88,8 +87,8 @@ interface PendingAnnotationDraft {
   element: InspectedElementInfo | null;
 }
 
-const MIN_SCALE = 0.25;
-const MAX_SCALE = 3;
+const MIN_SCALE = DESIGN_CANVAS_MIN_SCALE;
+const MAX_SCALE = DESIGN_CANVAS_MAX_SCALE;
 
 function clamp(value: number, min: number, max: number): number {
   return Math.min(max, Math.max(min, value));
@@ -188,6 +187,16 @@ interface NumberedAnnotation {
   index: number;
 }
 
+interface FrameWheelInput {
+  deltaX: number;
+  deltaY: number;
+  deltaMode: number;
+  ctrlKey: boolean;
+  metaKey: boolean;
+  anchorX: number;
+  anchorY: number;
+}
+
 function ArtboardFrame({
   board,
   mode,
@@ -206,6 +215,7 @@ function ArtboardFrame({
   onDragMove,
   onResizeWidth,
   onDraggingChange,
+  onWheel,
   multiBoard,
 }: {
   board: ResolvedArtboard;
@@ -237,6 +247,7 @@ function ArtboardFrame({
   onDragMove?: (boardId: string, dx: number, dy: number) => void;
   onResizeWidth?: (boardId: string, nextWidth: number) => void;
   onDraggingChange?: (dragging: boolean) => void;
+  onWheel?: (input: FrameWheelInput, clientX: number, clientY: number) => void;
   multiBoard: boolean;
 }) {
   const nonce = useRef(
@@ -307,10 +318,11 @@ function ArtboardFrame({
         board.theme === "dark" || board.theme === "light"
           ? board.theme
           : undefined,
+      forwardWheel: multiBoard,
     });
     // Live theme & token edits stream via postMessage without reloading the iframe.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [board.resolvedHtml, board.theme, nonce, reloadSeq]);
+  }, [board.resolvedHtml, board.theme, multiBoard, nonce, reloadSeq]);
 
   const [frameUrl, setFrameUrl] = useState<string | null>(null);
   useEffect(() => {
@@ -393,6 +405,15 @@ function ArtboardFrame({
         }
         lastDecisionRef.current = { text: msg.text, at: now };
         onDecision(msg.text);
+      } else if (msg.type === "wheel") {
+        const frameRect = iframeRef.current?.getBoundingClientRect();
+        if (frameRect) {
+          onWheel?.(
+            msg,
+            frameRect.left + msg.anchorX * frameRect.width,
+            frameRect.top + msg.anchorY * frameRect.height,
+          );
+        }
       } else if (msg.type === "inspect-result") {
         onHoverInspect(board.id, msg.element);
         if (
@@ -416,6 +437,7 @@ function ArtboardFrame({
     onPickAnnotation,
     onReady,
     onRuntimeError,
+    onWheel,
     postToIframe,
     tokenOverrides,
   ]);
@@ -764,18 +786,19 @@ export function DesignCanvasPane({
   }, []);
 
   // Infinite canvas camera (pan & zoom) for multi-artboard workspaces.
-  const viewportRef = useRef<HTMLDivElement>(null);
-  const [camera, setCamera] = useState({ x: 36, y: 36, scale: 1 });
-  const [panning, setPanning] = useState(false);
+  const {
+    camera,
+    viewportRef,
+    stageRef,
+    readoutRef,
+    panning,
+    setCamera,
+    updateCamera,
+    beginPan,
+  } = useDesignCanvasCamera();
   const [boardDragging, setBoardDragging] = useState(false);
+  const [spacePanning, setSpacePanning] = useState(false);
   const [sourceTruncated, setSourceTruncated] = useState(false);
-  const panStateRef = useRef<{
-    startX: number;
-    startY: number;
-    originX: number;
-    originY: number;
-  } | null>(null);
-  const panCleanupRef = useRef<(() => void) | null>(null);
   const feedbackTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   const showFeedback = useCallback((msg: string, ms = 2600) => {
@@ -794,8 +817,6 @@ export function DesignCanvasPane({
       if (feedbackTimerRef.current !== null) {
         clearTimeout(feedbackTimerRef.current);
       }
-      panCleanupRef.current?.();
-      panCleanupRef.current = null;
     };
   }, []);
 
@@ -1500,67 +1521,151 @@ export function DesignCanvasPane({
     }
   };
 
+  useEffect(() => {
+    const releaseSpace = (event: KeyboardEvent) => {
+      if (event.code === "Space") setSpacePanning(false);
+    };
+    const clearSpacePan = () => setSpacePanning(false);
+    window.addEventListener("keyup", releaseSpace);
+    window.addEventListener("blur", clearSpacePan);
+    return () => {
+      window.removeEventListener("keyup", releaseSpace);
+      window.removeEventListener("blur", clearSpacePan);
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!multiBoard || viewMode !== "canvas") setSpacePanning(false);
+  }, [multiBoard, viewMode]);
+
+  const handleViewportKeyDown = (
+    event: React.KeyboardEvent<HTMLDivElement>,
+  ) => {
+    if (
+      event.code !== "Space" ||
+      event.target !== event.currentTarget ||
+      event.altKey ||
+      event.ctrlKey ||
+      event.metaKey ||
+      !multiBoard
+    ) {
+      return;
+    }
+    event.preventDefault();
+    setSpacePanning(true);
+  };
+
   const handleViewportPointerDown = (
     event: React.PointerEvent<HTMLDivElement>,
   ) => {
-    if (!multiBoard || (canvasMode !== "pan" && event.button !== 1)) return;
+    if (
+      event.target instanceof Element &&
+      event.target.closest(
+        ".design-canvas-dock, .design-canvas-drawer, .design-annotation-popover",
+      )
+    ) {
+      return;
+    }
+    if (
+      !multiBoard ||
+      (canvasMode !== "pan" && !spacePanning && event.button !== 1)
+    ) {
+      return;
+    }
     event.preventDefault();
-    panCleanupRef.current?.();
-    panStateRef.current = {
-      startX: event.clientX,
-      startY: event.clientY,
-      originX: camera.x,
-      originY: camera.y,
-    };
-    setPanning(true);
-    const onMove = (e: PointerEvent) => {
-      const state = panStateRef.current;
-      if (!state) return;
-      setCamera((prev) => ({
-        ...prev,
-        x: state.originX + (e.clientX - state.startX),
-        y: state.originY + (e.clientY - state.startY),
-      }));
-    };
-    const cleanup = () => {
-      panStateRef.current = null;
-      setPanning(false);
-      window.removeEventListener("pointermove", onMove);
-      window.removeEventListener("pointerup", cleanup);
-      window.removeEventListener("pointercancel", cleanup);
-      window.removeEventListener("blur", cleanup);
-      if (panCleanupRef.current === cleanup) {
-        panCleanupRef.current = null;
-      }
-    };
-    panCleanupRef.current = cleanup;
-    window.addEventListener("pointermove", onMove);
-    window.addEventListener("pointerup", cleanup);
-    window.addEventListener("pointercancel", cleanup);
-    window.addEventListener("blur", cleanup);
+    event.stopPropagation();
+    event.currentTarget.focus({ preventScroll: true });
+    beginPan(event);
   };
 
-  const handleViewportWheel = (event: React.WheelEvent<HTMLDivElement>) => {
-    if (!multiBoard) return;
-    if (event.ctrlKey || event.metaKey) {
-      event.preventDefault();
-      const factor = event.deltaY < 0 ? 1.1 : 0.9;
-      setCamera((prev) => ({
-        ...prev,
-        scale: clamp(
-          Number((prev.scale * factor).toFixed(3)),
-          MIN_SCALE,
-          MAX_SCALE,
-        ),
-      }));
-    } else if (canvasMode === "pan") {
-      setCamera((prev) => ({
-        ...prev,
-        x: prev.x - event.deltaX,
-        y: prev.y - event.deltaY,
-      }));
-    }
-  };
+  const handleCameraWheel = useCallback(
+    (
+      input: Omit<FrameWheelInput, "anchorX" | "anchorY">,
+      anchorX: number,
+      anchorY: number,
+      viewportHeight: number,
+    ) => {
+      if (
+        (canvasMode === "pan" || input.deltaY === 0) &&
+        !input.ctrlKey &&
+        !input.metaKey
+      ) {
+        updateCamera((previous) => ({
+          ...previous,
+          x: previous.x - input.deltaX,
+          y: previous.y - input.deltaY,
+        }));
+        return true;
+      }
+      if (input.deltaY === 0) return false;
+
+      const factor = wheelZoomFactor(
+        input.deltaY,
+        input.deltaMode,
+        viewportHeight,
+      );
+      updateCamera((previous) =>
+        zoomCanvasAt(previous, factor, anchorX, anchorY),
+      );
+      return true;
+    },
+    [canvasMode, updateCamera],
+  );
+
+  const handleFrameWheel = useCallback(
+    (input: FrameWheelInput, clientX: number, clientY: number) => {
+      const viewport = viewportRef.current;
+      if (!viewport) return;
+      const rect = viewport.getBoundingClientRect();
+      handleCameraWheel(
+        input,
+        rect.width > 0 ? clientX - rect.left : (viewport.clientWidth || 0) / 2,
+        rect.height > 0 ? clientY - rect.top : (viewport.clientHeight || 0) / 2,
+        viewport.clientHeight || rect.height,
+      );
+    },
+    [handleCameraWheel],
+  );
+
+  useEffect(() => {
+    const viewport = viewportRef.current;
+    if (!multiBoard || viewMode !== "canvas" || loading || !viewport) return;
+
+    // A native non-passive listener prevents the page or WebView from consuming
+    // the wheel gesture before the infinite canvas camera handles it.
+    const handleWheel = (event: WheelEvent) => {
+      const target = event.target;
+      if (
+        target instanceof Element &&
+        target.closest(
+          ".design-canvas-dock, .design-canvas-drawer, .design-annotation-popover",
+        )
+      ) {
+        return;
+      }
+
+      if (event.deltaY === 0 && event.deltaX === 0) return;
+      const rect = viewport.getBoundingClientRect();
+      const anchorX =
+        rect.width > 0
+          ? event.clientX - rect.left
+          : (viewport.clientWidth || 0) / 2;
+      const anchorY =
+        rect.height > 0
+          ? event.clientY - rect.top
+          : (viewport.clientHeight || 0) / 2;
+      const handled = handleCameraWheel(
+        event,
+        anchorX,
+        anchorY,
+        viewport.clientHeight || rect.height,
+      );
+      if (handled) event.preventDefault();
+    };
+
+    viewport.addEventListener("wheel", handleWheel, { passive: false });
+    return () => viewport.removeEventListener("wheel", handleWheel);
+  }, [handleCameraWheel, loading, multiBoard, viewMode]);
 
   const handleBoardDragMove = useCallback(
     (boardId: string, dx: number, dy: number) => {
@@ -1651,23 +1756,15 @@ export function DesignCanvasPane({
         <div
           ref={viewportRef}
           className={`design-canvas-viewport${multiBoard ? " is-infinite" : " is-single"}${panning ? " is-panning" : ""}`}
-          style={
-            multiBoard
-              ? {
-                  backgroundPosition: `${((camera.x % 20) + 20) % 20}px ${((camera.y % 20) + 20) % 20}px`,
-                }
-              : undefined
-          }
-          onPointerDown={handleViewportPointerDown}
-          onWheel={handleViewportWheel}
+          data-space-panning={spacePanning ? "true" : undefined}
+          tabIndex={multiBoard ? 0 : undefined}
+          role={multiBoard ? "group" : undefined}
+          aria-label={multiBoard ? "设计画布，按住空格拖拽平移" : undefined}
+          onKeyDown={handleViewportKeyDown}
+          onPointerDownCapture={handleViewportPointerDown}
         >
           {multiBoard ? (
-            <div
-              className="design-canvas-stage"
-              style={{
-                transform: `translate3d(${camera.x}px, ${camera.y}px, 0) scale(${camera.scale})`,
-              }}
-            >
+            <div ref={stageRef} className="design-canvas-stage">
               {artboards.map((board) => (
                 <ArtboardFrame
                   key={board.id}
@@ -1690,6 +1787,7 @@ export function DesignCanvasPane({
                   onDragMove={handleBoardDragMove}
                   onResizeWidth={handleBoardResizeWidth}
                   onDraggingChange={setBoardDragging}
+                  onWheel={handleFrameWheel}
                   multiBoard
                 />
               ))}
@@ -2122,165 +2220,50 @@ export function DesignCanvasPane({
           )}
 
           {/* Bottom floating Agentic Design toolbar */}
-          <div
-            className="design-canvas-dock"
-            role="toolbar"
-            aria-label="设计画布工具栏"
-          >
-            <div className="design-dock-pill">
-              <Segmented<CanvasMode>
-                label="画布操作模式"
-                size="sm"
-                value={canvasMode}
-                onChange={(next) => {
-                  setCanvasMode(next);
-                  if (next !== "annotate") {
-                    setPendingAnnotation(null);
-                    setHoverByBoard({});
-                  }
-                }}
-                options={[
-                  {
-                    value: "interact",
-                    label: (
-                      <span className="design-mode-item">
-                        <Eye size={12.5} /> 交互
-                      </span>
-                    ),
-                  },
-                  {
-                    value: "annotate",
-                    label: (
-                      <span className="design-mode-item">
-                        <MousePointerClick size={12.5} /> 标注
-                      </span>
-                    ),
-                  },
-                  ...(multiBoard
-                    ? [
-                        {
-                          value: "pan" as const,
-                          label: (
-                            <span className="design-mode-item">
-                              <Hand size={12.5} /> 平移
-                            </span>
-                          ),
-                        },
-                      ]
-                    : []),
-                ]}
-              />
-
-              <span className="design-dock-sep" aria-hidden="true" />
-
-              <IconButton
-                size="xs"
-                label="标注任务清单"
-                active={activeDrawer === "annotations"}
-                onClick={() =>
-                  setActiveDrawer((cur) =>
-                    cur === "annotations" ? "none" : "annotations",
-                  )
-                }
-              >
-                <MessageSquarePlus size={14} />
-              </IconButton>
-
-              <IconButton
-                size="xs"
-                label="Design Token 实时调参"
-                active={activeDrawer === "tokens"}
-                onClick={() =>
-                  setActiveDrawer((cur) =>
-                    cur === "tokens" ? "none" : "tokens",
-                  )
-                }
-              >
-                <SlidersHorizontal size={14} />
-              </IconButton>
-
-              <button
-                type="button"
-                className={`design-doc-chip${activeDrawer === "designDoc" ? " is-active" : ""}${designDoc ? " is-linked" : ""}`}
-                title={
-                  designDoc
-                    ? `已关联项目规范 ${designDoc.path}`
-                    : "查看或起草 DESIGN.md 设计规范"
-                }
-                onClick={() =>
-                  setActiveDrawer((cur) =>
-                    cur === "designDoc" ? "none" : "designDoc",
-                  )
-                }
-              >
-                <BookOpen size={12.5} />
-                <span>DESIGN.md</span>
-              </button>
-
-              {multiBoard && (
-                <>
-                  <span className="design-dock-sep" aria-hidden="true" />
-                  <IconButton
-                    size="xs"
-                    label="缩小画布"
-                    onClick={() =>
-                      setCamera((c) => ({
-                        ...c,
-                        scale: clamp(
-                          Number((c.scale / 1.2).toFixed(3)),
-                          MIN_SCALE,
-                          MAX_SCALE,
-                        ),
-                      }))
-                    }
-                  >
-                    <ZoomOut size={13.5} />
-                  </IconButton>
-                  <button
-                    type="button"
-                    className="design-zoom-readout"
-                    title="适应画布"
-                    onClick={fitCanvas}
-                  >
-                    {Math.round(camera.scale * 100)}%
-                  </button>
-                  <IconButton
-                    size="xs"
-                    label="放大画布"
-                    onClick={() =>
-                      setCamera((c) => ({
-                        ...c,
-                        scale: clamp(
-                          Number((c.scale * 1.2).toFixed(3)),
-                          MIN_SCALE,
-                          MAX_SCALE,
-                        ),
-                      }))
-                    }
-                  >
-                    <ZoomIn size={13.5} />
-                  </IconButton>
-                  <IconButton size="xs" label="重置视图" onClick={fitCanvas}>
-                    <RotateCcw size={13} />
-                  </IconButton>
-                </>
-              )}
-
-              {pendingTaskCount > 0 && onDispatchTask && !contextMismatch && (
-                <>
-                  <span className="design-dock-sep" aria-hidden="true" />
-                  <Button
-                    variant="primary"
-                    size="xs"
-                    leading={<Send size={12} />}
-                    onClick={handleStageToConversation}
-                  >
-                    发送到对话 ({pendingTaskCount})
-                  </Button>
-                </>
-              )}
-            </div>
-          </div>
+          <DesignCanvasDock
+            mode={canvasMode}
+            onModeChange={(next) => {
+              setCanvasMode(next);
+              if (next !== "annotate") {
+                setPendingAnnotation(null);
+                setHoverByBoard({});
+              }
+            }}
+            multiBoard={multiBoard}
+            activeDrawer={activeDrawer}
+            onToggleDrawer={(drawer) =>
+              setActiveDrawer((current) =>
+                current === drawer ? "none" : drawer,
+              )
+            }
+            designDocPath={designDoc?.path}
+            cameraScale={camera.scale}
+            readoutRef={readoutRef}
+            onZoomOut={() =>
+              setCamera((current) => ({
+                ...current,
+                scale: clamp(
+                  Number((current.scale / 1.2).toFixed(3)),
+                  MIN_SCALE,
+                  MAX_SCALE,
+                ),
+              }))
+            }
+            onZoomIn={() =>
+              setCamera((current) => ({
+                ...current,
+                scale: clamp(
+                  Number((current.scale * 1.2).toFixed(3)),
+                  MIN_SCALE,
+                  MAX_SCALE,
+                ),
+              }))
+            }
+            onFit={fitCanvas}
+            pendingTaskCount={pendingTaskCount}
+            canDispatch={Boolean(onDispatchTask) && !contextMismatch}
+            onStageTask={handleStageToConversation}
+          />
         </div>
       )}
     </div>
