@@ -44,6 +44,7 @@ import {
   agentSessionLabels,
   type AgentSessionState,
 } from "./agentSessionState";
+import { ReadingWidthPicker } from "./ReadingWidthPicker";
 import {
   Button,
   Dialog,
@@ -62,6 +63,7 @@ export function SessionActions({
   point,
   align = "start",
   trigger,
+  showReadingWidth = false,
   isDetachedTaskWindow = false,
   onDetachTask,
   onDockTaskBack,
@@ -76,6 +78,7 @@ export function SessionActions({
   point: { x: number; y: number };
   align?: "start" | "end";
   trigger?: HTMLElement | null;
+  showReadingWidth?: boolean;
   isDetachedTaskWindow?: boolean;
   onDetachTask?: () => void;
   onDockTaskBack?: () => void;
@@ -308,6 +311,12 @@ export function SessionActions({
           </>
         ) : (
           <>
+            {showReadingWidth && (
+              <>
+                <ReadingWidthPicker />
+                <MenuSeparator />
+              </>
+            )}
             {isDetachedTaskWindow && onDockTaskBack ? (
               <>
                 <MenuRow

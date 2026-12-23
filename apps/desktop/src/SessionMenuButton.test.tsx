@@ -9,6 +9,11 @@ import {
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { SessionMenuButton } from "./SessionMenuButton";
 import {
+  READING_WIDTH_KEY,
+  readReadingWidth,
+  resetReadingWidthFallback,
+} from "./readingWidthStore";
+import {
   clearSideWriteConfirmation,
   sideWriteConfirmationVersion,
 } from "./sideWritePrompts";
@@ -37,6 +42,8 @@ const session: Session = {
 let state: Workbench;
 beforeEach(() => {
   vi.clearAllMocks();
+  localStorage.clear();
+  resetReadingWidthFallback();
   mocks.copy.mockResolvedValue(undefined);
   state = {
     hostId: "remote",
@@ -50,18 +57,32 @@ afterEach(() => {
   clearSideWriteConfirmation("remote", "side-block-1");
   cleanup();
   vi.restoreAllMocks();
+  localStorage.clear();
+  resetReadingWidthFallback();
 });
 const open = () =>
   fireEvent.click(screen.getByRole("button", { name: "当前对话操作" }));
 
-it("disables actions for an unsaved draft", () => {
+it("exposes only reading-width controls for an unsaved draft", () => {
   render(<SessionMenuButton state={{ ...state, session: undefined }} />);
   const button = screen.getByRole("button", {
     name: "当前对话操作",
   }) as HTMLButtonElement;
-  expect(button.disabled).toBe(true);
+  expect(button.disabled).toBe(false);
   fireEvent.click(button);
-  expect(screen.queryByRole("menu")).toBeNull();
+  expect(screen.getByRole("menu", { name: "当前对话操作" })).toBeTruthy();
+  expect(screen.queryByRole("menuitem", { name: "重命名" })).toBeNull();
+  expect(screen.queryByRole("menuitem", { name: "删除…" })).toBeNull();
+  const wide = screen.getByRole("menuitemradio", { name: "较宽" });
+  expect(
+    screen
+      .getByRole("menuitemradio", { name: "默认" })
+      .getAttribute("aria-checked"),
+  ).toBe("true");
+  fireEvent.click(wide);
+  expect(wide.getAttribute("aria-checked")).toBe("true");
+  expect(readReadingWidth()).toBe("wide");
+  expect(localStorage.getItem(READING_WIDTH_KEY)).toBe("wide");
   expect(state.sessionAction).not.toHaveBeenCalled();
 });
 
@@ -112,9 +133,16 @@ it("anchors the current menu to the right, supports toggling and restores keyboa
   open();
   expect(screen.getByRole("menu").style.left).toBe("376px");
   expect(screen.getByRole("menu").style.top).toBe("40px");
-  expect(document.activeElement).toBe(
-    screen.getByRole("menuitem", { name: "重命名" }),
-  );
+  const defaultWidth = screen.getByRole("menuitemradio", { name: "默认" });
+  const wideWidth = screen.getByRole("menuitemradio", { name: "较宽" });
+  const fullWidth = screen.getByRole("menuitemradio", { name: "全宽" });
+  expect(document.activeElement).toBe(defaultWidth);
+  fireEvent.keyDown(defaultWidth, { key: "ArrowRight" });
+  expect(document.activeElement).toBe(wideWidth);
+  fireEvent.click(fullWidth);
+  expect(fullWidth.getAttribute("aria-checked")).toBe("true");
+  expect(readReadingWidth()).toBe("full");
+  expect(screen.getByRole("menu")).toBeTruthy();
   fireEvent.keyDown(window, { key: "Escape" });
   expect(screen.queryByRole("menu")).toBeNull();
   expect(document.activeElement).toBe(button);

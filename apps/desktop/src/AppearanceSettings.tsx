@@ -23,6 +23,12 @@ import {
   WELCOME_EFFECT_STYLE_OPTIONS,
 } from "./welcomeSnowStore";
 import {
+  isReadingWidth,
+  READING_WIDTH_OPTIONS,
+  saveReadingWidth,
+  useReadingWidth,
+} from "./readingWidthStore";
+import {
   Button,
   CardList,
   ColorField,
@@ -100,10 +106,12 @@ export function AppearanceSettings({
 } = {}) {
   const { settings, kind, error, update } = useAppearance();
   const ambientMotion = useResolvedAmbientMotion(kind);
+  const readingWidth = useReadingWidth();
   const [transferring, setTransferring] = useState(false);
   const [notice, setNotice] = useState("");
   const [importError, setImportError] = useState("");
   const [snowError, setSnowError] = useState("");
+  const [widthError, setWidthError] = useState("");
   const fileInput = useRef<HTMLInputElement>(null);
   const theme = settings[kind];
   const preset =
@@ -183,6 +191,29 @@ export function AppearanceSettings({
       </Section>
 
       <CardList>
+        <SettingRow
+          label="阅读宽度"
+          description="控制主对话区与输入框的最大宽度，也可在对话右上角菜单快速切换"
+        >
+          <Select
+            label="阅读宽度"
+            variant="ghost"
+            size="sm"
+            minMenuWidth={168}
+            align="end"
+            value={readingWidth}
+            options={READING_WIDTH_OPTIONS.map((item) => ({
+              value: item.value,
+              label: item.label,
+              description: item.description,
+            }))}
+            onChange={(value) => {
+              if (isReadingWidth(value)) {
+                setWidthError(saveReadingWidth(value));
+              }
+            }}
+          />
+        </SettingRow>
         <SettingRow
           label="界面动效"
           description="开启空白页与任务状态的动态效果"
@@ -419,6 +450,7 @@ export function AppearanceSettings({
 
       {importError && <NoticeBanner tone="danger">{importError}</NoticeBanner>}
       {snowError && <NoticeBanner tone="danger">{snowError}</NoticeBanner>}
+      {widthError && <NoticeBanner tone="danger">{widthError}</NoticeBanner>}
       {error && <NoticeBanner tone="danger">{error}</NoticeBanner>}
       <p role="status" className="appearance-notice">
         {notice}

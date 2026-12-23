@@ -18,6 +18,10 @@ import {
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { renderWithStatus } from "./test/renderWithStatus";
 import { Conversation } from "./Conversation";
+import {
+  resetReadingWidthFallback,
+  saveReadingWidth,
+} from "./readingWidthStore";
 import { SessionMentionsContext } from "./SessionMentions";
 import {
   buildCanvasTaskMessage,
@@ -3745,6 +3749,29 @@ it("auto-fills earlier history when an initial mid-turn window omits the latest 
   ).toBeTruthy();
   expect(view.container.querySelector("details.turn-process")).toBeTruthy();
   expect(screen.getByText(/探索 1 处/)).toBeTruthy();
+});
+
+it("applies the persisted reading-width preset to the conversation container live", () => {
+  localStorage.clear();
+  resetReadingWidthFallback();
+  const view = render(<Conversation {...props()} />);
+  const conversation = view.container.querySelector(".conversation")!;
+  expect(conversation.getAttribute("data-reading-width")).toBe("default");
+
+  act(() => {
+    saveReadingWidth("wide");
+  });
+  expect(conversation.getAttribute("data-reading-width")).toBe("wide");
+
+  act(() => {
+    saveReadingWidth("full");
+  });
+  expect(conversation.getAttribute("data-reading-width")).toBe("full");
+
+  act(() => {
+    saveReadingWidth("default");
+  });
+  expect(conversation.getAttribute("data-reading-width")).toBe("default");
 });
 
 it("clears stale non-following reading positions on accepted send and return-to-latest", async () => {
