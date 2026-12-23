@@ -101,6 +101,32 @@ test.describe("Continue web-ui standalone browser E2E", () => {
     );
   });
 
+  test("keeps the application shell aligned with the viewport after resize", async ({
+    page,
+  }) => {
+    const host = new MockWorkbenchHost();
+    await host.install(page);
+    await page.setViewportSize({ width: 1440, height: 900 });
+    await page.goto("/");
+
+    const app = page.locator(".app");
+    await expect(app).toBeVisible();
+    for (const height of [760, 940, 820]) {
+      await page.setViewportSize({ width: 1440, height });
+      await expect
+        .poll(async () => (await app.boundingBox())?.height)
+        .toBe(height);
+      await expect
+        .poll(() =>
+          page.evaluate(() => {
+            const main = document.querySelector("#conversation-panel");
+            return main?.getBoundingClientRect().bottom;
+          }),
+        )
+        .toBe(height);
+    }
+  });
+
   test("attaches @ workspace file references into the outgoing user manifest", async ({
     page,
   }) => {

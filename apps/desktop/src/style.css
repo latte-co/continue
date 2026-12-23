@@ -113,7 +113,9 @@ button svg {
 }
 .app {
   position: relative;
-  height: 100dvh;
+  /* Stay in the html/body/#root percentage chain so macOS viewport changes
+     cannot leave the shell at a stale dynamic-viewport height. */
+  height: 100%;
   display: flex;
   overflow: hidden;
   overflow: clip;
