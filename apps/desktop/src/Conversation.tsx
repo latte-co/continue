@@ -31,6 +31,7 @@ import { executionStatus } from "./executionStatus";
 import { hasRepeatedOutput } from "./repeatedOutput";
 import { QuestionCard } from "./QuestionCard";
 import { ApprovalCard } from "./ApprovalCard";
+import { useIndependentSendConfirmation } from "./SendRecovery";
 import { activityTranscript } from "./activity";
 import { ComposerAction } from "./ComposerAction";
 import {
@@ -274,12 +275,14 @@ function submissionCallbacks(
   hostId: string,
   submitted: Submission,
   beforeSend?: (sessionId: string) => Promise<void>,
+  confirmIndependentSend?: () => Promise<boolean>,
 ): SendCallbacks | undefined {
   if (submitted.preserveDraft) {
-    return beforeSend ? { beforeSend } : undefined;
+    return { beforeSend, confirmIndependentSend };
   }
   return {
     beforeSend,
+    confirmIndependentSend,
     onSessionCreated(sessionId, created) {
       if (submitted.key !== "new-task") return;
       const scopedSubmittedCanvas = readScopedCanvasTask(
@@ -547,6 +550,8 @@ export function Conversation({
     composerRef.current?.insertInlineQuote(quote);
   }, []);
   const [sending, setSending] = useState(false);
+  const { confirmIndependentSend, independentSendDialog } =
+    useIndependentSendConfirmation();
   const [queueEdits, setQueueEdits] = useState<ReadonlyMap<string, number>>(
     () => new Map(),
   );
@@ -1101,7 +1106,13 @@ export function Conversation({
         permissionMode,
         effectiveSelection ?? undefined,
         effectiveSelection ? effectiveName : undefined,
-        submissionCallbacks(drafts, hostId, submitted, options?.beforeSend),
+        submissionCallbacks(
+          drafts,
+          hostId,
+          submitted,
+          options?.beforeSend,
+          confirmIndependentSend,
+        ),
       );
       if (accepted) {
         if (!submitted.preserveDraft) {
@@ -2530,6 +2541,7 @@ export function Conversation({
           )}
         />
       </div>
+      {independentSendDialog}
     </section>
   );
 }

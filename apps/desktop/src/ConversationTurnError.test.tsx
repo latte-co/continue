@@ -193,8 +193,14 @@ describe("Conversation TurnErrorRow integration", () => {
         null,
         undefined,
         undefined,
-        undefined,
+        expect.objectContaining({
+          confirmIndependentSend: expect.any(Function),
+        }),
       );
+    });
+    expect(send.mock.calls[0][6]).toEqual({
+      beforeSend: undefined,
+      confirmIndependentSend: expect.any(Function),
     });
     // Unsent Composer draft is preserved intact!
     expect(drafts.get(JSON.stringify(["local", "s-err"])).text).toBe(
@@ -292,7 +298,9 @@ describe("Conversation TurnErrorRow integration", () => {
         null,
         undefined,
         undefined,
-        undefined,
+        expect.objectContaining({
+          confirmIndependentSend: expect.any(Function),
+        }),
       );
     });
 

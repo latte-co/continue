@@ -31,11 +31,13 @@ import { isManagedWorkspaceProjectId } from "./sessionNavigation";
 import {
   adoptSideAdmission,
   closeSideChat,
-  exportSideAdmission,
+  clearSideAdmissionIfRequest,
+  exportSideAdmissionHandoff,
   isSideOperationInFlight,
   SideChat,
   sideDraftKey,
 } from "./SideChat";
+import { admissionEntries } from "./sendAdmission";
 import { SideChatPaneShell } from "./SideChatPaneShell";
 import { SideChatRenameDialog } from "./SideChatRenameDialog";
 import { SiteIcon } from "./SiteIcon";
@@ -82,7 +84,7 @@ import {
   type DetachedTabInitPayload,
   type DetachedWorkspaceContextPayload,
   type DetachedWorkspaceReboundPayload,
-  type SideAdmissionSnapshot,
+  type SideAdmissionTransfer,
 } from "./detachedWindows";
 import { DraftStore, isDraftNonEmpty, type Draft } from "./drafts";
 import type { HtmlPreviewRequest } from "./messageActions";
@@ -208,21 +210,18 @@ export function DetachedTabWindow({
       expanded: false,
       conversationActive: false,
     });
-    if (
-      payload.initialSideDraft &&
-      payload.tab.kind === "sideChat" &&
-      payload.sessionId
-    ) {
+    if (payload.tab.kind === "sideChat" && payload.sessionId) {
       const sid = sideChatId(payload.tab.id);
       if (sid) {
         const sKey = sideDraftKey(payload.hostId, payload.sessionId, sid);
-        const res = drafts.receiveHandoff(sKey, payload.initialSideDraft);
-        const adoptedSide = res.ok ? res.draft : drafts.get(sKey);
+        if (payload.initialSideDraft) {
+          drafts.receiveHandoff(sKey, payload.initialSideDraft);
+        }
         if (payload.initialSideAdmission) {
           adoptSideAdmission(
             drafts,
             sKey,
-            adoptedSide,
+            drafts.get(sKey),
             payload.initialSideAdmission,
           );
         }
@@ -816,7 +815,9 @@ export function DetachedTabWindow({
         (t) => t.id === payload.tabId,
       ) ?? activeTab;
     let sideDraft: Draft | undefined;
-    let sideAdmission: SideAdmissionSnapshot | undefined;
+    let capturedSideDraft: Draft | undefined;
+    let sideKey: string | undefined;
+    let sideAdmission: SideAdmissionTransfer | undefined;
     if (latestTab.kind === "sideChat" && sessionId) {
       const sid = sideChatId(latestTab.id);
       if (sid) {
@@ -828,10 +829,11 @@ export function DetachedTabWindow({
           return;
         }
         const draft = drafts.get(sKey);
-        if (isDraftNonEmpty(draft)) {
-          sideDraft = draft;
-          sideAdmission = exportSideAdmission(drafts, sKey);
-        }
+        sideKey = sKey;
+        capturedSideDraft = draft;
+        if (isDraftNonEmpty(draft)) sideDraft = draft;
+        const admission = exportSideAdmissionHandoff(drafts, sKey);
+        if (admissionEntries(admission).length > 0) sideAdmission = admission;
       }
     }
     setDocking(true);
@@ -847,6 +849,15 @@ export function DetachedTabWindow({
         ...(sideDraft ? { sideDraft } : {}),
         ...(sideAdmission ? { sideAdmission } : {}),
       });
+      if (sideKey && capturedSideDraft) {
+        if (sideAdmission) {
+          clearSideAdmissionIfRequest(drafts, sideKey, sideAdmission, () =>
+            drafts.clear(sideKey, capturedSideDraft),
+          );
+        } else {
+          drafts.clear(sideKey, capturedSideDraft);
+        }
+      }
     } catch (cause) {
       closingRef.current = false;
       setDocking(false);

@@ -10,6 +10,7 @@ import {
   currentWebviewEventTarget,
 } from "./tauriEventTarget";
 import type { WorkspaceTab } from "./workspaceState";
+import type { AdmissionTransfer, SendAdmissionState } from "./sendAdmission";
 
 export function hasTauriRuntime(): boolean {
   return (
@@ -94,9 +95,24 @@ export interface PendingSendSnapshot {
   model: string | null;
   effort: Effort | null;
   permission_mode: string | null;
+  admission?: SendAdmissionState;
+  /** False for direct/preserved-draft sends, whose acceptance must not clear the editor. */
+  clearDraftOnAdmission?: boolean;
+  /** False when the submitted draft had already been edited before handoff. */
+  retryable?: boolean;
 }
 
+export type PendingSendTransfer = AdmissionTransfer<PendingSendSnapshot>;
+
 export type SideAdmissionSnapshot = Extract<Request, { method: "send" }>;
+export interface SideAdmissionHandoffEntry {
+  request: SideAdmissionSnapshot;
+  clearDraftOnAdmission: boolean;
+  retryable: boolean;
+}
+export type SideAdmissionTransfer = AdmissionTransfer<
+  SideAdmissionSnapshot | SideAdmissionHandoffEntry
+>;
 
 export interface DetachedTaskInitPayload {
   kind: "task";
@@ -111,8 +127,8 @@ export interface DetachedTaskInitPayload {
   title: string;
   initialDraft?: Draft;
   sideDrafts?: Record<string, Draft>;
-  pendingSend?: PendingSendSnapshot;
-  sideAdmissions?: Record<string, SideAdmissionSnapshot>;
+  pendingSend?: PendingSendTransfer;
+  sideAdmissions?: Record<string, SideAdmissionTransfer>;
 }
 
 export interface DetachedTabInitPayload {
@@ -132,7 +148,7 @@ export interface DetachedTabInitPayload {
   tabTitle: string;
   tab: WorkspaceTab;
   initialSideDraft?: Draft;
-  initialSideAdmission?: SideAdmissionSnapshot;
+  initialSideAdmission?: SideAdmissionTransfer;
 }
 
 export type DetachedWindowPayload =
@@ -200,8 +216,8 @@ export type DockBackRequest =
       sessionId: string;
       draft?: Draft;
       sideDrafts?: Record<string, Draft>;
-      pendingSend?: PendingSendSnapshot;
-      sideAdmissions?: Record<string, SideAdmissionSnapshot>;
+      pendingSend?: PendingSendTransfer;
+      sideAdmissions?: Record<string, SideAdmissionTransfer>;
     }
   | {
       kind: "tab";
@@ -211,7 +227,7 @@ export type DockBackRequest =
       sessionId?: string;
       tab: WorkspaceTab;
       sideDraft?: Draft;
-      sideAdmission?: SideAdmissionSnapshot;
+      sideAdmission?: SideAdmissionTransfer;
     };
 
 export interface DockEventEnvelope {

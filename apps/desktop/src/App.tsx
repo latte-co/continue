@@ -39,17 +39,18 @@ import {
   type DetachedParentActionPayload,
   type DetachedWindowBoundsHint,
   type DockEventEnvelope,
-  type SideAdmissionSnapshot,
+  type SideAdmissionTransfer,
 } from "./detachedWindows";
 import {
   adoptSideAdmission,
   clearSideAdmissionIfRequest,
   closeSideChat,
-  exportSideAdmission,
+  exportSideAdmissionHandoff,
   isSideOperationInFlight,
   SideChat,
   sideDraftKey,
 } from "./SideChat";
+import { admissionEntries } from "./sendAdmission";
 import { Conversation } from "./Conversation";
 import { isMarkdownFile } from "./FileTextView";
 import type { HtmlPreviewRequest } from "./messageActions";
@@ -899,7 +900,7 @@ export default function App() {
         const savedWs = readWorkspace(workspaceKey(targetSession.id));
         const capturedSideDrafts = new Map<string, Draft>();
         const sideDraftsPayload: Record<string, Draft> = {};
-        const sideAdmissionsPayload: Record<string, SideAdmissionSnapshot> = {};
+        const sideAdmissionsPayload: Record<string, SideAdmissionTransfer> = {};
         for (const tab of savedWs.tabs) {
           if (tab.kind !== "sideChat") continue;
           const sid = sideChatId(tab.id);
@@ -918,10 +919,10 @@ export default function App() {
           capturedSideDrafts.set(sKey, sDraft);
           if (isDraftNonEmpty(sDraft)) {
             sideDraftsPayload[sKey] = sDraft;
-            const sideAdm = exportSideAdmission(drafts, sKey);
-            if (sideAdm) {
-              sideAdmissionsPayload[sKey] = sideAdm;
-            }
+          }
+          const sideAdm = exportSideAdmissionHandoff(drafts, sKey);
+          if (admissionEntries(sideAdm).length > 0) {
+            sideAdmissionsPayload[sKey] = sideAdm;
           }
         }
         const targetHost = workbench.hosts.find(
@@ -940,14 +941,12 @@ export default function App() {
         const initialDraft = isDraftNonEmpty(capturedMainDraft)
           ? capturedMainDraft
           : undefined;
-        const pendingSend = initialDraft
-          ? workbench.exportPendingSend(
-              targetSession.hostId,
-              targetSession.id,
-              drafts,
-              draftKey,
-            )
-          : undefined;
+        const pendingSend = workbench.exportPendingSend(
+          targetSession.hostId,
+          targetSession.id,
+          drafts,
+          draftKey,
+        );
 
         const opened = await openDetachedWindow({
           kind: "task",
@@ -970,19 +969,20 @@ export default function App() {
         });
 
         registerPendingHandoff(opened.handoffId, () => {
-          drafts.clear(draftKey, capturedMainDraft);
-          if (pendingSend) {
-            workbench.clearPendingSendIfId(
-              targetSession.hostId,
-              targetSession.id,
-              pendingSend.id,
-            );
-          }
+          workbench.finalizePendingSendHandoff(
+            targetSession.hostId,
+            targetSession.id,
+            pendingSend,
+            () => drafts.clear(draftKey, capturedMainDraft),
+          );
           for (const [sKey, sDraft] of capturedSideDrafts) {
-            drafts.clear(sKey, sDraft);
             const sideAdm = sideAdmissionsPayload[sKey];
             if (sideAdm) {
-              clearSideAdmissionIfRequest(drafts, sKey, sideAdm.request_id);
+              clearSideAdmissionIfRequest(drafts, sKey, sideAdm, () =>
+                drafts.clear(sKey, sDraft),
+              );
+            } else {
+              drafts.clear(sKey, sDraft);
             }
           }
         });
@@ -1020,7 +1020,7 @@ export default function App() {
     ) => {
       let capturedSideKey: string | undefined;
       let capturedSideDraft: Draft | undefined;
-      let initialSideAdmission: SideAdmissionSnapshot | undefined;
+      let initialSideAdmission: SideAdmissionTransfer | undefined;
       if (tab.kind === "sideChat" && session) {
         const sid = sideChatId(tab.id);
         if (sid) {
@@ -1033,8 +1033,9 @@ export default function App() {
           const draft = drafts.get(key);
           capturedSideKey = key;
           capturedSideDraft = draft;
-          if (isDraftNonEmpty(draft)) {
-            initialSideAdmission = exportSideAdmission(drafts, key);
+          const sideAdmission = exportSideAdmissionHandoff(drafts, key);
+          if (admissionEntries(sideAdmission).length > 0) {
+            initialSideAdmission = sideAdmission;
           }
         }
       }
@@ -1076,13 +1077,15 @@ export default function App() {
 
       registerPendingHandoff(opened.handoffId, () => {
         if (capturedSideKey && capturedSideDraft) {
-          drafts.clear(capturedSideKey, capturedSideDraft);
           if (initialSideAdmission) {
             clearSideAdmissionIfRequest(
               drafts,
               capturedSideKey,
-              initialSideAdmission.request_id,
+              initialSideAdmission,
+              () => drafts.clear(capturedSideKey, capturedSideDraft),
             );
+          } else {
+            drafts.clear(capturedSideKey, capturedSideDraft);
           }
         }
       });
@@ -1177,29 +1180,36 @@ export default function App() {
               }
             }
           }
+          let adopted: Draft | undefined;
           if (dockReq.draft) {
             const res = drafts.receiveHandoff(mainKey, dockReq.draft);
             if (!res.ok) throw new Error(res.reason);
-            const adopted = res.draft;
-            if (dockReq.pendingSend) {
-              workbench.adoptPendingSend(
-                dockReq.hostId,
-                dockReq.sessionId,
-                dockReq.pendingSend,
-                adopted,
-                () => drafts.clear(mainKey, adopted),
-              );
-            }
+            adopted = res.draft;
           }
-          if (dockReq.sideDrafts) {
-            for (const [k, d] of Object.entries(dockReq.sideDrafts)) {
-              if (!d) continue;
-              const res = drafts.receiveHandoff(k, d);
+          if (dockReq.pendingSend) {
+            workbench.adoptPendingSend(
+              dockReq.hostId,
+              dockReq.sessionId,
+              dockReq.pendingSend,
+              adopted,
+              () => {
+                if (adopted) drafts.clear(mainKey, adopted);
+              },
+            );
+          }
+          const sideKeys = new Set([
+            ...Object.keys(dockReq.sideDrafts ?? {}),
+            ...Object.keys(dockReq.sideAdmissions ?? {}),
+          ]);
+          for (const k of sideKeys) {
+            const incoming = dockReq.sideDrafts?.[k];
+            if (incoming) {
+              const res = drafts.receiveHandoff(k, incoming);
               if (!res.ok) throw new Error(res.reason);
-              const sideAdm = dockReq.sideAdmissions?.[k];
-              if (sideAdm) {
-                adoptSideAdmission(drafts, k, res.draft, sideAdm);
-              }
+            }
+            const sideAdm = dockReq.sideAdmissions?.[k];
+            if (sideAdm) {
+              adoptSideAdmission(drafts, k, drafts.get(k), sideAdm);
             }
           }
           void ackDockDetachedWindow(envelope.dockId).catch(() => undefined);
@@ -1238,21 +1248,19 @@ export default function App() {
             );
           }
 
-          if (
-            dockReq.sideDraft &&
-            dockReq.tab.kind === "sideChat" &&
-            targetSessionId
-          ) {
+          if (dockReq.tab.kind === "sideChat" && targetSessionId) {
             const sid = sideChatId(dockReq.tab.id);
             if (sid) {
               const sKey = sideDraftKey(targetHostId, targetSessionId, sid);
-              const res = drafts.receiveHandoff(sKey, dockReq.sideDraft);
-              if (!res.ok) throw new Error(res.reason);
+              if (dockReq.sideDraft) {
+                const res = drafts.receiveHandoff(sKey, dockReq.sideDraft);
+                if (!res.ok) throw new Error(res.reason);
+              }
               if (dockReq.sideAdmission) {
                 adoptSideAdmission(
                   drafts,
                   sKey,
-                  res.draft,
+                  drafts.get(sKey),
                   dockReq.sideAdmission,
                 );
               }

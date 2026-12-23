@@ -155,6 +155,21 @@ test.describe("Continue web-ui standalone browser E2E", () => {
     await composer.click();
     await composer.fill("重连后手动发送的新任务");
     await page.getByRole("button", { name: "发送任务" }).click();
+    const independentSendDialog = page
+      .getByRole("dialog")
+      .filter({ hasText: "可能产生第二次 Agent 任务" });
+    await expect(independentSendDialog).toBeVisible();
+    await page.getByRole("button", { name: "返回核对" }).click();
+    await expect(independentSendDialog).toHaveCount(0);
+    expect(
+      host.recordedRequests.filter(
+        ({ request }) =>
+          request.method === "send" || request.method === "send_queued",
+      ),
+    ).toHaveLength(1);
+
+    await page.getByRole("button", { name: "发送任务" }).click();
+    await page.getByRole("button", { name: "确认作为新消息发送" }).click();
     await expect(
       page.getByText("已收到并完成处理：重连后手动发送的新任务"),
     ).toBeVisible();

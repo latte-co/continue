@@ -1262,13 +1262,46 @@ async fn terminal_tracks_live_cwd_changes_resolves_workdir_and_supports_explicit
     }
 
     // `PS2` heredoc continuation (`cat <<'LATTE_HEREDOC'`): shell is waiting for multiline body.
+    // Preserve the integration's prompt prefixes and split the marker literals so
+    // echoed assignments cannot satisfy the output waits themselves. Waiting for
+    // a fresh PS1 drains late prompt state from the preceding `read -e` command.
+    terminal_write(
+        &mut client,
+        &term_id,
+        b"PS1=\"${PS1}LATTE_HEREDOC_P\"\"S1> \"; PS2=\"${PS2}LATTE_HEREDOC_P\"\"S2> \"\n",
+    )
+    .await;
+    let _ = terminal_until(&mut client, &term_id, &mut cursor, "LATTE_HEREDOC_PS1> ").await;
     let heredoc_file = canonical_root.join("heredoc_body.txt");
     let heredoc_open = format!(
         "cat <<'LATTE_HEREDOC' > \"{}\"\n",
         heredoc_file.to_string_lossy()
     );
     terminal_write(&mut client, &term_id, heredoc_open.as_bytes()).await;
-    tokio::time::sleep(Duration::from_millis(120)).await;
+    let _ = terminal_until(&mut client, &term_id, &mut cursor, "LATTE_HEREDOC_PS2> ").await;
+    let ps2_deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        let Response::Terminals { terminals } = ask(
+            &mut client,
+            Request::Terminals {
+                project_id: project_id.clone(),
+            },
+        )
+        .await
+        else {
+            panic!("terminals");
+        };
+        let snap = terminals.iter().find(|t| t.id == term_id).unwrap();
+        if snap.foreground_busy == Some(true) || Instant::now() >= ps2_deadline {
+            assert_eq!(
+                snap.foreground_busy,
+                Some(true),
+                "shell did not enter a detectable PS2 continuation state"
+            );
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(40)).await;
+    }
     let guarded_heredoc = ask(
         &mut client,
         Request::WriteTerminal {

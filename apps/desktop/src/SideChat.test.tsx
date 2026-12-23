@@ -12,7 +12,13 @@ import type { ComponentProps } from "react";
 import type { ModelPicker } from "./ModelPicker";
 import { modelSelectionScope } from "./modelSelectionScope";
 import { DraftStore } from "./drafts";
-import { closeSideChat, SideChat, sideDraftKey } from "./SideChat";
+import {
+  clearSideAdmissionIfRequest,
+  closeSideChat,
+  exportSideAdmissionHandoff,
+  SideChat,
+  sideDraftKey,
+} from "./SideChat";
 import {
   openSideChatTab,
   setSideChatTitle,
@@ -420,6 +426,139 @@ it.each(["admission_unknown", "request_failed"])(
     expect(sends[1].request_id).toBe(sends[0].request_id);
   },
 );
+
+it("confirms an edited retry before replacing an ambiguous side-chat request", async () => {
+  const drafts = new DraftStore();
+  const key = sideDraftKey("local", parent.id, child.id);
+  drafts.update(key, { text: "execute once" });
+  let attempts = 0;
+  request.mockImplementation(async (_host, action: Request) => {
+    if (action.method === "agent_permissions")
+      return { kind: "agent_permissions", modes: [] };
+    if (action.method === "poll")
+      return { kind: "events", session: child, events: [], has_more: false };
+    if (action.method === "send") {
+      attempts++;
+      if (attempts === 1)
+        throw new ServerRequestError("admission_unknown", "unknown");
+      return { kind: "accepted", duplicate: false };
+    }
+    throw new Error("unexpected request");
+  });
+  render(
+    <SideChat
+      parent={parent}
+      sideId={child.id}
+      workspaceId={crypto.randomUUID()}
+      hostId="local"
+      drafts={drafts}
+      active
+      connected
+      supported
+    />,
+  );
+  const send = () =>
+    screen.getByRole<HTMLButtonElement>("button", {
+      name: "发送任务分支消息",
+    });
+  await waitFor(() => expect(send().disabled).toBe(false));
+  fireEvent.click(send());
+  await screen.findByRole("alert");
+  await waitFor(() => expect(send().disabled).toBe(false));
+
+  fireEvent.change(screen.getByRole("textbox", { name: "任务分支输入" }), {
+    target: { value: "execute differently" },
+  });
+  fireEvent.click(send());
+  expect(await screen.findByRole("dialog")).toBeTruthy();
+  fireEvent.click(screen.getByRole("button", { name: "返回核对" }));
+  await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+  expect(
+    request.mock.calls.filter(([, action]) => action.method === "send"),
+  ).toHaveLength(1);
+
+  fireEvent.click(send());
+  fireEvent.click(
+    await screen.findByRole("button", { name: "确认作为新消息发送" }),
+  );
+  await waitFor(() => expect(drafts.get(key).text).toBe(""));
+  const sends = request.mock.calls
+    .map(([, action]) => action)
+    .filter((action) => action.method === "send");
+  expect(sends).toHaveLength(2);
+  expect(sends[1]).toMatchObject({ text: "execute differently" });
+  expect(sends[1].request_id).not.toBe(sends[0].request_id);
+});
+
+it("retains the captured ambiguous identity when a delayed handoff ACK follows a newer send", async () => {
+  const drafts = new DraftStore();
+  const key = sideDraftKey("local", parent.id, child.id);
+  drafts.update(key, { text: "execute once" });
+  let attempts = 0;
+  request.mockImplementation(async (_host, action: Request) => {
+    if (action.method === "agent_permissions")
+      return { kind: "agent_permissions", modes: [] };
+    if (action.method === "poll")
+      return { kind: "events", session: child, events: [], has_more: false };
+    if (action.method === "send") {
+      attempts++;
+      if (attempts === 1)
+        throw new ServerRequestError("admission_unknown", "unknown");
+      return { kind: "accepted", duplicate: false };
+    }
+    throw new Error("unexpected request");
+  });
+  render(
+    <SideChat
+      parent={parent}
+      sideId={child.id}
+      workspaceId={crypto.randomUUID()}
+      hostId="local"
+      drafts={drafts}
+      active
+      connected
+      supported
+    />,
+  );
+  const send = () =>
+    screen.getByRole<HTMLButtonElement>("button", {
+      name: "发送任务分支消息",
+    });
+  await waitFor(() => expect(send().disabled).toBe(false));
+  fireEvent.click(send());
+  await screen.findByRole("alert");
+  await waitFor(() => expect(send().disabled).toBe(false));
+
+  const captured = exportSideAdmissionHandoff(drafts, key);
+  const capturedDraft = drafts.get(key);
+  fireEvent.change(screen.getByRole("textbox", { name: "任务分支输入" }), {
+    target: { value: "independent B" },
+  });
+  fireEvent.click(send());
+  fireEvent.click(
+    await screen.findByRole("button", { name: "确认作为新消息发送" }),
+  );
+  await waitFor(() => expect(drafts.get(key).text).toBe(""));
+  await act(async () => {
+    await Promise.resolve();
+    await Promise.resolve();
+  });
+  act(() => drafts.update(key, { text: "new unsent edit" }));
+  const clearDraft = vi.fn(() => drafts.clear(key, capturedDraft));
+  expect(clearSideAdmissionIfRequest(drafts, key, captured, clearDraft)).toBe(
+    false,
+  );
+  expect(clearDraft).not.toHaveBeenCalled();
+
+  fireEvent.click(send());
+  expect(await screen.findByRole("dialog")).toBeTruthy();
+  fireEvent.click(screen.getByRole("button", { name: "返回核对" }));
+  await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+  const sends = request.mock.calls
+    .map(([, action]) => action)
+    .filter((action) => action.method === "send");
+  expect(sends).toHaveLength(2);
+});
 
 it("stops only the side turn and never reads a hidden tab", async () => {
   const drafts = new DraftStore();

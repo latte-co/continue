@@ -6,10 +6,16 @@ import type { Draft, DraftStore } from "./drafts";
 import {
   dispatchDetachedParentAction,
   rebindDetachedWorkspace,
-  updateDetachedWorkspaceContext,
   type PendingSendSnapshot,
+  type PendingSendTransfer,
 } from "./detachedWindows";
 import { readStorageItem } from "./storageMigration";
+import {
+  admissionEntries,
+  admissionHandoff,
+  canFinalizeAdmissionHandoff,
+  type SendAdmissionState,
+} from "./sendAdmission";
 import {
   clampWorkspaceWidth,
   clampWorkspaceWidthInStage,
@@ -161,7 +167,23 @@ export type SendCallbacks = {
   onLateAdmission?: (sessionId: string) => void;
   readSubmittedDraft?: () => Draft | undefined;
   isDraftCurrent?: (candidate: Draft) => boolean;
+  confirmIndependentSend?: () => Promise<boolean>;
 };
+
+type PendingSendEntry = Omit<PendingSendSnapshot, "admission"> & {
+  sessionKey: string;
+  submittedDraft?: Draft;
+  admission: SendAdmissionState;
+};
+
+function pendingSendsForSession(
+  pending: BoundedMap<string, PendingSendEntry>,
+  sessionKey: string,
+) {
+  return [...pending.values()].filter(
+    (entry) => entry.sessionKey === sessionKey,
+  );
+}
 
 type SendReceipt = {
   scope: string;
@@ -2092,18 +2114,12 @@ export function useWorkbench(options?: WorkbenchOptions) {
     setPrediction(null);
   }
   const pendingSends = useRef(
-    new BoundedMap<
-      string,
-      {
-        id: string;
-        text: string;
-        model: string | null;
-        effort: Effort | null;
-        permission_mode: string | null;
-        submittedDraft?: Draft;
-      }
-    >(MAX_EVIDENCE_ENTRIES),
+    new BoundedMap<string, PendingSendEntry>(MAX_EVIDENCE_ENTRIES),
   );
+  const sendGenerations = useRef(
+    new BoundedMap<string, number>(MAX_EVIDENCE_ENTRIES),
+  );
+  const nextSendGeneration = useRef(1);
   const reboundDraftWorkspaces = useRef(
     new BoundedMap<
       string,
@@ -2129,8 +2145,7 @@ export function useWorkbench(options?: WorkbenchOptions) {
       return;
     sendReceipts.current.delete(id);
     receipt.confirmed = true;
-    if (pendingSends.current.get(receipt.sessionKey)?.id === id)
-      pendingSends.current.delete(receipt.sessionKey);
+    pendingSends.current.delete(id);
     if (sendError.current?.id === id) {
       const { detail } = sendError.current;
       sendError.current = null;
@@ -2153,21 +2168,33 @@ export function useWorkbench(options?: WorkbenchOptions) {
     (
       targetHostId: string,
       targetSessionId: string,
-      drafts: DraftStore,
-      draftKey: string,
-    ): PendingSendSnapshot | undefined => {
-      const entry = pendingSends.current.get(
-        agentSessionKey(targetHostId, targetSessionId),
+      drafts?: DraftStore,
+      draftKey?: string,
+    ): PendingSendTransfer => {
+      const sessionKey = agentSessionKey(targetHostId, targetSessionId);
+      const sends = pendingSendsForSession(
+        pendingSends.current,
+        sessionKey,
+      ).map((entry) => {
+        const { sessionKey: _sessionKey, submittedDraft, ...snapshot } = entry;
+        const draftCurrent = Boolean(
+          submittedDraft &&
+          drafts &&
+          draftKey &&
+          drafts.isCurrent(draftKey, submittedDraft),
+        );
+        const draftOwnershipCurrent = !submittedDraft || draftCurrent;
+        return {
+          ...snapshot,
+          clearDraftOnAdmission:
+            entry.clearDraftOnAdmission !== false && draftOwnershipCurrent,
+          retryable: entry.retryable !== false && draftOwnershipCurrent,
+        };
+      });
+      return admissionHandoff(
+        sendGenerations.current.get(sessionKey) ?? 0,
+        sends,
       );
-      if (
-        !entry ||
-        !entry.submittedDraft ||
-        !drafts.isCurrent(draftKey, entry.submittedDraft)
-      ) {
-        return undefined;
-      }
-      const { submittedDraft: _omit, ...snapshot } = entry;
-      return snapshot;
     },
     [],
   );
@@ -2175,36 +2202,72 @@ export function useWorkbench(options?: WorkbenchOptions) {
     (
       targetHostId: string,
       targetSessionId: string,
-      snapshot: PendingSendSnapshot,
-      adoptedDraft: Draft,
+      transfer: PendingSendTransfer,
+      adoptedDraft?: Draft,
       onLateAdmission?: () => void,
     ) => {
       const sessionKey = agentSessionKey(targetHostId, targetSessionId);
-      pendingSends.current.set(sessionKey, {
-        ...snapshot,
-        submittedDraft: adoptedDraft,
-      });
-      sendReceipts.current.set(snapshot.id, {
-        scope: adoptedReceiptScope(targetHostId, targetSessionId),
-        id: snapshot.id,
+      const generation =
+        typeof transfer === "object" && "generation" in transfer
+          ? transfer.generation
+          : 0;
+      sendGenerations.current.set(
         sessionKey,
-        sessionId: targetSessionId,
-        confirmed: false,
-        onLateAdmission,
-      });
+        Math.max(sendGenerations.current.get(sessionKey) ?? 0, generation),
+      );
+      nextSendGeneration.current = Math.max(
+        nextSendGeneration.current,
+        generation + 1,
+      );
+      for (const snapshot of admissionEntries(transfer)) {
+        const clearDraftOnAdmission =
+          snapshot.clearDraftOnAdmission ?? Boolean(adoptedDraft);
+        const submittedDraft = clearDraftOnAdmission ? adoptedDraft : undefined;
+        pendingSends.current.set(snapshot.id, {
+          ...snapshot,
+          sessionKey,
+          submittedDraft,
+          admission: snapshot.admission ?? "ambiguous",
+          clearDraftOnAdmission,
+          retryable: snapshot.retryable ?? true,
+        });
+        sendReceipts.current.set(snapshot.id, {
+          scope: adoptedReceiptScope(targetHostId, targetSessionId),
+          id: snapshot.id,
+          sessionKey,
+          sessionId: targetSessionId,
+          confirmed: false,
+          onLateAdmission: clearDraftOnAdmission ? onLateAdmission : undefined,
+        });
+      }
     },
     [],
   );
-  const clearPendingSendIfId = useCallback(
-    (targetHostId: string, targetSessionId: string, requestId: string) => {
+  const finalizePendingSendHandoff = useCallback(
+    (
+      targetHostId: string,
+      targetSessionId: string,
+      transfer: PendingSendTransfer | undefined,
+      clearDraft?: () => boolean,
+    ) => {
       const sessionKey = agentSessionKey(targetHostId, targetSessionId);
-      if (pendingSends.current.get(sessionKey)?.id === requestId) {
-        pendingSends.current.delete(sessionKey);
+      if (
+        !canFinalizeAdmissionHandoff(
+          transfer,
+          sendGenerations.current.get(sessionKey) ?? 0,
+          true,
+        )
+      )
+        return false;
+      if (clearDraft && !clearDraft()) return false;
+      for (const snapshot of admissionEntries(transfer)) {
+        pendingSends.current.delete(snapshot.id);
+        const receipt = sendReceipts.current.get(snapshot.id);
+        if (receipt?.sessionKey === sessionKey) {
+          sendReceipts.current.delete(snapshot.id);
+        }
       }
-      const receipt = sendReceipts.current.get(requestId);
-      if (receipt?.sessionKey === sessionKey) {
-        sendReceipts.current.delete(requestId);
-      }
+      return true;
     },
     [],
   );
@@ -5867,21 +5930,40 @@ export function useWorkbench(options?: WorkbenchOptions) {
       const sessionKey = agentSessionKey(hostId, target.id);
       resolvedInFlightKey = sessionKey;
       inFlightSendKeys.current.add(sessionKey);
-      const old = pendingSends.current.get(sessionKey);
-      const oldDraftStillCurrent =
-        !old?.submittedDraft ||
-        (callbacks?.isDraftCurrent
+      const oldRequests = pendingSendsForSession(
+        pendingSends.current,
+        sessionKey,
+      );
+      const matchingRequests = oldRequests.filter((old) => {
+        if (old.retryable === false) return false;
+        if (!old.submittedDraft) return true;
+        return callbacks?.isDraftCurrent
           ? callbacks.isDraftCurrent(old.submittedDraft)
-          : true);
-      const id =
-        old &&
-        oldDraftStillCurrent &&
+          : true;
+      });
+      const matchesRequest = (old: PendingSendEntry) =>
         old.text === text &&
         old.model === model &&
         old.effort === effort &&
-        old.permission_mode === permission_mode
-          ? old.id
-          : crypto.randomUUID();
+        old.permission_mode === permission_mode;
+      const sameRequest = [...matchingRequests].reverse().find(matchesRequest);
+      const sameAmbiguousRequest = [...matchingRequests]
+        .reverse()
+        .find((old) => old.admission === "ambiguous" && matchesRequest(old));
+      const hasAmbiguousRequest = oldRequests.some(
+        (old) => old.admission === "ambiguous",
+      );
+      if (hasAmbiguousRequest && !sameAmbiguousRequest) {
+        const confirmed = await callbacks?.confirmIndependentSend?.();
+        if (!confirmed) {
+          setError(
+            "上一条消息是否已接收仍待核对；未确认前不会使用新的请求 ID。",
+          );
+          return false;
+        }
+      }
+      sendGenerations.current.set(sessionKey, nextSendGeneration.current++);
+      const id = sameRequest?.id ?? crypto.randomUUID();
       const sendScope = JSON.stringify([
         hostId,
         target.project_id || projectId,
@@ -5897,13 +5979,17 @@ export function useWorkbench(options?: WorkbenchOptions) {
         ),
       );
       retireUnadmitted = capturePredictionRetirement(sendScope, id);
-      pendingSends.current.set(sessionKey, {
+      const submittedDraft = callbacks?.readSubmittedDraft?.();
+      pendingSends.current.set(id, {
         id,
+        sessionKey,
         text,
         model,
         effort,
         permission_mode,
-        submittedDraft: callbacks?.readSubmittedDraft?.(),
+        submittedDraft,
+        clearDraftOnAdmission: Boolean(submittedDraft),
+        admission: "ambiguous",
       });
       // Register before IPC. The event stream can beat even a failed RPC.
       receipt = {
@@ -5935,7 +6021,7 @@ export function useWorkbench(options?: WorkbenchOptions) {
             }
           : undefined,
       );
-      pendingSends.current.delete(sessionKey);
+      pendingSends.current.delete(id);
       deferredUnreadReasons.current.delete(JSON.stringify([hostId, target.id]));
       setAgentSessionTransitions((old) => {
         if (old[sessionKey]?.phase !== "error") return old;
@@ -5985,6 +6071,14 @@ export function useWorkbench(options?: WorkbenchOptions) {
       const detail = e instanceof HostConnectionError ? undefined : message(e);
       if (e instanceof ServerRequestError && e.code === "send_not_admitted") {
         if (receipt) sendReceipts.current.delete(receipt.id);
+        if (receipt) {
+          const current = pendingSends.current.get(receipt.id);
+          if (current)
+            pendingSends.current.set(receipt.id, {
+              ...current,
+              admission: "rejected",
+            });
+        }
         retireUnadmitted();
       } else if (receipt) {
         receipt.onLateAdmission = callbacks?.onLateAdmission;
@@ -6658,7 +6752,7 @@ export function useWorkbench(options?: WorkbenchOptions) {
     isSendInFlight,
     exportPendingSend,
     adoptPendingSend,
-    clearPendingSendIfId,
+    finalizePendingSendHandoff,
     resolveReboundDraftWorkspace,
   };
 }

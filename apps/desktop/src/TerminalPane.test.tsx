@@ -333,6 +333,53 @@ it("keeps a live terminal after nested-shell logout, read failure, or disconnect
   expect(mocks.onExited).not.toHaveBeenCalled();
 });
 
+it("retries a transient terminal read without replaying terminal input", async () => {
+  let reads = 0;
+  mocks.request.mockImplementation(
+    async (_host: string, request: Request): Promise<Response> => {
+      if (request.method !== "read_terminal") return { kind: "ok" };
+      reads += 1;
+      if (reads === 1) throw new Error("temporary read failure");
+      return {
+        kind: "terminal_output",
+        terminal,
+        data: reads === 2 ? [65] : [],
+        next: reads === 2 ? 1 : 2,
+        has_more: false,
+        truncated: false,
+      };
+    },
+  );
+  const view = render(
+    <TerminalPane
+      hostId="local"
+      terminal={terminal}
+      active
+      connected
+      onExited={mocks.onExited}
+    />,
+  );
+  await act(async () => {});
+  expect(reads).toBe(1);
+  await act(async () => {
+    await vi.advanceTimersByTimeAsync(700);
+  });
+  expect(reads).toBeGreaterThanOrEqual(2);
+  expect(mocks.write).toHaveBeenCalledWith(
+    new Uint8Array([65]),
+    expect.any(Function),
+  );
+  expect(
+    mocks.request.mock.calls.filter(([, r]) => r.method === "write_terminal"),
+  ).toHaveLength(0);
+  view.unmount();
+  const readsAfterUnmount = reads;
+  await act(async () => {
+    await vi.advanceTimersByTimeAsync(5000);
+  });
+  expect(reads).toBe(readsAfterUnmount);
+});
+
 it("emits onTerminalChange only when cwd or foreground_busy changes and routes imperative sendInput through serialized write_terminal", async () => {
   let currentSnapshot: TerminalInfo = { ...terminal, cwd: "/work/root" };
   mocks.request.mockImplementation(

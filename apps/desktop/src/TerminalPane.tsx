@@ -268,6 +268,7 @@ export function TerminalPane({
     let disposed = false;
     let timer: ReturnType<typeof setTimeout>;
     let idleDelayMs = 80;
+    let readFailures = 0;
     const poll = async () => {
       if (polling.current) {
         timer = setTimeout(() => void poll(), 80);
@@ -283,6 +284,7 @@ export function TerminalPane({
         if (disposed) return;
         if (response.kind !== "terminal_output")
           throw new Error("终端响应格式不匹配");
+        readFailures = 0;
         if (response.truncated) {
           instance.current?.term.reset();
           setLost(true);
@@ -325,7 +327,14 @@ export function TerminalPane({
           timer = setTimeout(() => void poll(), delay);
         }
       } catch (e) {
-        if (!disposed) setError(message(e));
+        if (!disposed) {
+          setError(message(e));
+          readFailures = Math.min(readFailures + 1, 6);
+          // A read failure does not prove that the terminal or transport is gone.
+          // Retry observation only; terminal input is never replayed here.
+          const delay = Math.min(5000, 200 * 2 ** (readFailures - 1));
+          timer = setTimeout(() => void poll(), delay);
+        }
       } finally {
         polling.current = false;
         if (!disposed) setRetrying(false);

@@ -395,6 +395,15 @@ impl Claude {
                 permission_mode_label(actual)
             );
         }
+        if source == PermissionModeSource::SystemStatus
+            && matches!(self.phase, Phase::Running | Phase::BetweenTurns)
+        {
+            // After the launch handshake, system/status reports native mode changes
+            // made by the user or CLI. That is not evidence that host policy ignored
+            // the launch request. Early/startup status frames still notify below.
+            self.reported_permission_mode = Some(canonical_actual.to_owned());
+            return Ok(());
+        }
         if self.reported_permission_mode.as_deref() != Some(canonical_actual) {
             self.reported_permission_mode = Some(canonical_actual.to_owned());
             output.push(Action::Event(EventKind::Notice {
@@ -6285,7 +6294,7 @@ mod tests {
     }
 
     #[test]
-    fn permission_mode_reconciliation_notifies_downgrade_and_fails_closed_for_restrictive_modes() {
+    fn permission_mode_reconciliation_checks_startup_and_guards_runtime_transitions() {
         let dir = tempfile::tempdir().unwrap();
         let make_config = |mode: Option<&str>| LaunchConfig {
             environment: Default::default(),
@@ -6308,6 +6317,23 @@ mod tests {
             )
             .unwrap();
         downgraded.advance(Input::Start { prompt: "go" }).unwrap();
+        let early_status = message(
+            &mut downgraded,
+            json!({
+                "type": "system",
+                "subtype": "status",
+                "permissionMode": "plan"
+            }),
+        )
+        .unwrap();
+        assert!(
+            early_status.iter().any(|action| matches!(
+                action,
+                Action::Event(EventKind::Notice { text })
+                    if text.contains("完全访问权限") && text.contains("计划模式")
+            )),
+            "a pre-handshake status downgrade must not be hidden as a runtime change"
+        );
         let init_actions = message(
             &mut downgraded,
             json!({
@@ -6341,8 +6367,9 @@ mod tests {
                 .any(|action| matches!(action, Action::Event(EventKind::Notice { .. }))),
             "manual and default must deduplicate canonically"
         );
-        // Runtime system/status transition to another narrower mode emits a new notice;
-        // subagent system/status frames are ignored.
+        // Runtime system/status changes are native/user-initiated transitions, not
+        // evidence that launch-time host policy ignored the requested mode. Subagent
+        // system/status frames are ignored.
         let subagent_status = message(
             &mut downgraded,
             json!({
@@ -6364,11 +6391,12 @@ mod tests {
             }),
         )
         .unwrap();
-        assert!(status_downgrade.iter().any(|action| matches!(
-            action,
-            Action::Event(EventKind::Notice { text })
-                if text.contains("完全访问权限") && text.contains("计划模式")
-        )));
+        assert!(
+            !status_downgrade
+                .iter()
+                .any(|action| matches!(action, Action::Event(EventKind::Notice { .. }))),
+            "an intentional runtime switch to Plan mode must not be reported as a host-policy launch failure"
+        );
 
         // 2. manual and default are canonical aliases -> no spurious warning.
         let mut manual = Claude::default();

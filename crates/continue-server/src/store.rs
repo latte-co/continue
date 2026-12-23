@@ -5529,7 +5529,13 @@ impl Store {
             {
                 bail!("请求 ID 已被其他任务使用");
             }
-            if previous_provider.as_deref() != provider_fingerprint {
+            // Rows accepted before turn-configuration fingerprints existed have
+            // NULL. Preserve their legacy duplicate reconciliation; only a recorded
+            // fingerprint can prove that the explicit launch configuration changed.
+            if previous_provider
+                .as_deref()
+                .is_some_and(|previous| Some(previous) != provider_fingerprint)
+            {
                 bail!("此请求已接受，但 Provider 配置已改变；请核对原请求状态后再发送新消息");
             }
             return Ok(true);
@@ -8860,6 +8866,60 @@ mod tests {
         db.execute_batch("CREATE TABLE requests(id TEXT PRIMARY KEY,session_id TEXT NOT NULL,text TEXT NOT NULL); INSERT INTO requests VALUES('old','session','hello');").unwrap();
         drop(db);
         let mut store = Store::open(&path).unwrap();
+        assert!(
+            store
+                .already_accepted(
+                    "session",
+                    "old",
+                    "hello",
+                    None,
+                    None,
+                    Some("current-provider-digest"),
+                    None,
+                )
+                .unwrap(),
+            "a legacy NULL digest must retain duplicate reconciliation behavior"
+        );
+        store
+            .db
+            .execute(
+                "UPDATE requests SET provider_fingerprint='current-provider-digest' WHERE id='old'",
+                [],
+            )
+            .unwrap();
+        assert!(
+            store
+                .already_accepted(
+                    "session",
+                    "old",
+                    "hello",
+                    None,
+                    None,
+                    Some("current-provider-digest"),
+                    None,
+                )
+                .unwrap()
+        );
+        assert!(
+            store
+                .already_accepted(
+                    "session",
+                    "old",
+                    "hello",
+                    None,
+                    None,
+                    Some("different-provider-digest"),
+                    None,
+                )
+                .is_err()
+        );
+        store
+            .db
+            .execute(
+                "UPDATE requests SET provider_fingerprint=NULL WHERE id='old'",
+                [],
+            )
+            .unwrap();
         assert!(
             !store
                 .begin("session", "old", "hello", None, None, None, None)

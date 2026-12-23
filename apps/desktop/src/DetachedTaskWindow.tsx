@@ -18,11 +18,12 @@ import {
   adoptSideAdmission,
   clearSideAdmissionIfRequest,
   closeSideChat,
-  exportSideAdmission,
+  exportSideAdmissionHandoff,
   isSideOperationInFlight,
   SideChat,
   sideDraftKey,
 } from "./SideChat";
+import { admissionEntries } from "./sendAdmission";
 import { SideChatRecoveryDialog } from "./SideChatRecoveryDialog";
 import { SshPasswordDialog } from "./SshPasswordDialog";
 import { StatusCenter } from "./StatusCenter";
@@ -59,7 +60,7 @@ import {
   type DetachedTaskInitPayload,
   type DetachedWindowBoundsHint,
   type DockEventEnvelope,
-  type SideAdmissionSnapshot,
+  type SideAdmissionTransfer,
 } from "./detachedWindows";
 import {
   DraftStore,
@@ -161,28 +162,32 @@ export function DetachedTaskWindow({
   if (!adoptedRef.current) {
     adoptedRef.current = true;
     const mainKey = JSON.stringify([payload.hostId, payload.sessionId]);
+    let adoptedMain: Draft | undefined;
     if (payload.initialDraft) {
       const res = drafts.receiveHandoff(mainKey, payload.initialDraft);
-      const adoptedMain = res.ok ? res.draft : drafts.get(mainKey);
-      if (payload.pendingSend) {
-        workbench.adoptPendingSend(
-          payload.hostId,
-          payload.sessionId,
-          payload.pendingSend,
-          adoptedMain,
-          () => drafts.clear(mainKey, adoptedMain),
-        );
-      }
+      adoptedMain = res.ok ? res.draft : drafts.get(mainKey);
     }
-    if (payload.sideDrafts) {
-      for (const [key, draft] of Object.entries(payload.sideDrafts)) {
-        if (!draft) continue;
-        const res = drafts.receiveHandoff(key, draft);
-        const adoptedSide = res.ok ? res.draft : drafts.get(key);
-        const sideAdm = payload.sideAdmissions?.[key];
-        if (sideAdm) {
-          adoptSideAdmission(drafts, key, adoptedSide, sideAdm);
-        }
+    if (payload.pendingSend) {
+      workbench.adoptPendingSend(
+        payload.hostId,
+        payload.sessionId,
+        payload.pendingSend,
+        adoptedMain,
+        () => {
+          if (adoptedMain) drafts.clear(mainKey, adoptedMain);
+        },
+      );
+    }
+    const sideKeys = new Set([
+      ...Object.keys(payload.sideDrafts ?? {}),
+      ...Object.keys(payload.sideAdmissions ?? {}),
+    ]);
+    for (const key of sideKeys) {
+      const incoming = payload.sideDrafts?.[key];
+      if (incoming) drafts.receiveHandoff(key, incoming);
+      const sideAdm = payload.sideAdmissions?.[key];
+      if (sideAdm) {
+        adoptSideAdmission(drafts, key, drafts.get(key), sideAdm);
       }
     }
   }
@@ -845,17 +850,19 @@ export function DetachedTaskWindow({
         const dockReq = envelope.request;
         if (dockReq?.kind !== "tab") return;
         try {
-          if (dockReq.sideDraft && dockReq.tab.kind === "sideChat") {
+          if (dockReq.tab.kind === "sideChat") {
             const sid = sideChatId(dockReq.tab.id);
             if (sid) {
               const sKey = sideDraftKey(payload.hostId, payload.sessionId, sid);
-              const res = drafts.receiveHandoff(sKey, dockReq.sideDraft);
-              if (!res.ok) throw new Error(res.reason);
+              if (dockReq.sideDraft) {
+                const res = drafts.receiveHandoff(sKey, dockReq.sideDraft);
+                if (!res.ok) throw new Error(res.reason);
+              }
               if (dockReq.sideAdmission) {
                 adoptSideAdmission(
                   drafts,
                   sKey,
-                  res.draft,
+                  drafts.get(sKey),
                   dockReq.sideAdmission,
                 );
               }
@@ -995,16 +1002,14 @@ export function DetachedTaskWindow({
       const mainKey = JSON.stringify([payload.hostId, payload.sessionId]);
       const mainDraft = drafts.get(mainKey);
       const hasMainDraft = isDraftNonEmpty(mainDraft);
-      const pendingSend = hasMainDraft
-        ? workbench.exportPendingSend(
-            payload.hostId,
-            payload.sessionId,
-            drafts,
-            mainKey,
-          )
-        : undefined;
+      const pendingSend = workbench.exportPendingSend(
+        payload.hostId,
+        payload.sessionId,
+        drafts,
+        mainKey,
+      );
       const sideDrafts: Record<string, Draft> = {};
-      const sideAdmissions: Record<string, SideAdmissionSnapshot> = {};
+      const sideAdmissions: Record<string, SideAdmissionTransfer> = {};
       for (const tab of workbench.workspace.tabs) {
         if (tab.kind !== "sideChat") continue;
         const sid = sideChatId(tab.id);
@@ -1013,10 +1018,10 @@ export function DetachedTaskWindow({
         const sideDraft = drafts.get(key);
         if (isDraftNonEmpty(sideDraft)) {
           sideDrafts[key] = sideDraft;
-          const sideAdm = exportSideAdmission(drafts, key);
-          if (sideAdm) {
-            sideAdmissions[key] = sideAdm;
-          }
+        }
+        const sideAdm = exportSideAdmissionHandoff(drafts, key);
+        if (admissionEntries(sideAdm).length > 0) {
+          sideAdmissions[key] = sideAdm;
         }
       }
       await dockDetachedWindow({
@@ -1052,7 +1057,7 @@ export function DetachedTaskWindow({
     ) => {
       let capturedSideKey: string | undefined;
       let capturedSideDraft: Draft | undefined;
-      let initialSideAdmission: SideAdmissionSnapshot | undefined;
+      let initialSideAdmission: SideAdmissionTransfer | undefined;
       if (tab.kind === "sideChat") {
         const sid = sideChatId(tab.id);
         if (sid) {
@@ -1065,8 +1070,9 @@ export function DetachedTaskWindow({
           const draft = drafts.get(key);
           capturedSideKey = key;
           capturedSideDraft = draft;
-          if (isDraftNonEmpty(draft)) {
-            initialSideAdmission = exportSideAdmission(drafts, key);
+          const sideAdmission = exportSideAdmissionHandoff(drafts, key);
+          if (admissionEntries(sideAdmission).length > 0) {
+            initialSideAdmission = sideAdmission;
           }
         }
       }
@@ -1108,13 +1114,15 @@ export function DetachedTaskWindow({
 
       registerPendingHandoff(opened.handoffId, () => {
         if (capturedSideKey && capturedSideDraft) {
-          drafts.clear(capturedSideKey, capturedSideDraft);
           if (initialSideAdmission) {
             clearSideAdmissionIfRequest(
               drafts,
               capturedSideKey,
-              initialSideAdmission.request_id,
+              initialSideAdmission,
+              () => drafts.clear(capturedSideKey, capturedSideDraft),
             );
+          } else {
+            drafts.clear(capturedSideKey, capturedSideDraft);
           }
         }
       });

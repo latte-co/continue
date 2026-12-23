@@ -181,10 +181,11 @@ export class DraftStore {
       (this.versions.get(submitted) ?? submitted)
     );
   }
-  clear(key: string, submitted: Draft) {
-    if (!this.isCurrent(key, submitted)) return;
+  clear(key: string, submitted: Draft): boolean {
+    if (!this.isCurrent(key, submitted)) return false;
     this.drafts.delete(key);
     this.listeners.forEach((listener) => listener());
+    return true;
   }
 }
 export function useDraft(store: DraftStore, key: string) {
