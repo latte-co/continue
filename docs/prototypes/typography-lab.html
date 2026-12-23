@@ -1,0 +1,855 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="dark">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data:; connect-src 'none'">
+  <title>Continue · Markdown 排版实验室</title>
+  <style>
+    :root {
+      color-scheme: dark;
+      --app-bg: #19252a;
+      --panel: #152126;
+      --panel-raised: #1d2a2f;
+      --text: #f3f4f6;
+      --text-secondary: #c9cbd0;
+      --muted: #98a0a6;
+      --border: #334147;
+      --border-subtle: #2a383e;
+      --accent: #8ab4f8;
+      --prose-bg: #212d32;
+      --prose-text: #f3f4f6;
+      --prose-strong: #fff;
+      --code-bg: #2b373c;
+      --code-fg: #e6eaf2;
+      --link: #a9c4e8;
+      --guide: rgba(138, 180, 248, .35);
+      --radius: 10px;
+      --font-ui: -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei UI", sans-serif;
+      --font-code: ui-monospace, "SF Mono", "JetBrains Mono", Menlo, Consolas, monospace;
+    }
+    :root[data-theme="light"] {
+      color-scheme: light;
+      --app-bg: #f3f5f7;
+      --panel: #f8f9fa;
+      --panel-raised: #fff;
+      --text: #15171a;
+      --text-secondary: #3d4148;
+      --muted: #646a75;
+      --border: #d9dee3;
+      --border-subtle: #e7eaee;
+      --accent: #2563eb;
+      --prose-bg: #fff;
+      --prose-text: #15171a;
+      --prose-strong: #090a0c;
+      --code-bg: #f0f2f5;
+      --code-fg: #1f242d;
+      --link: #315f9f;
+      --guide: rgba(37, 99, 235, .3);
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      background: var(--app-bg);
+      color: var(--text);
+      font-family: var(--font-ui);
+      font-size: 13px;
+    }
+    button, select, input { font: inherit; }
+    button, select { color: inherit; }
+    button { cursor: pointer; }
+    button:focus-visible, select:focus-visible, input:focus-visible, textarea:focus-visible {
+      outline: 2px solid var(--accent);
+      outline-offset: 2px;
+    }
+    .app-header {
+      position: relative;
+      height: 60px;
+      display: flex;
+      align-items: center;
+      gap: 16px;
+      padding: 0 20px;
+      border-bottom: 1px solid var(--border-subtle);
+      background: var(--panel);
+    }
+    .brand { display: flex; align-items: baseline; gap: 10px; min-width: max-content; }
+    .brand h1 { font-size: 15px; margin: 0; font-weight: 650; letter-spacing: -.01em; }
+    .brand span { color: var(--muted); font-size: 12px; }
+    .header-spacer { flex: 1; }
+    .segmented { display: inline-flex; padding: 3px; gap: 2px; background: var(--app-bg); border: 1px solid var(--border-subtle); border-radius: 8px; }
+    .segmented button {
+      border: 0;
+      background: transparent;
+      color: var(--muted);
+      border-radius: 5px;
+      padding: 5px 11px;
+      line-height: 18px;
+    }
+    .segmented button[aria-pressed="true"] { background: var(--panel-raised); color: var(--text); box-shadow: 0 1px 3px #0002; }
+    .ghost-btn {
+      border: 1px solid var(--border);
+      background: transparent;
+      border-radius: 7px;
+      padding: 6px 10px;
+      color: var(--text-secondary);
+    }
+    .ghost-btn:hover { background: var(--panel-raised); color: var(--text); }
+    .app-body { display: grid; grid-template-columns: 304px minmax(0, 1fr); min-height: calc(100vh - 60px); }
+    .controls {
+      border-right: 1px solid var(--border-subtle);
+      background: var(--panel);
+      padding: 16px;
+      display: flex;
+      flex-direction: column;
+      gap: 16px;
+    }
+    .control-section { display: grid; gap: 10px; }
+    .control-section h2 {
+      margin: 0 0 2px;
+      color: var(--muted);
+      font-size: 11px;
+      font-weight: 650;
+      letter-spacing: .08em;
+      text-transform: uppercase;
+    }
+    .preset-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; }
+    .preset-grid button {
+      text-align: left;
+      border: 1px solid var(--border-subtle);
+      background: var(--panel-raised);
+      border-radius: 7px;
+      padding: 8px 9px;
+      color: var(--text-secondary);
+    }
+    .preset-grid button:hover { border-color: var(--border); color: var(--text); }
+    .preset-grid button small { display: block; color: var(--muted); margin-top: 3px; font-size: 10px; }
+    .active-pane-switch { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; }
+    .pane-select {
+      border: 1px solid var(--border-subtle);
+      border-radius: 7px;
+      background: transparent;
+      padding: 7px 9px;
+      text-align: left;
+      color: var(--muted);
+    }
+    .pane-select[aria-pressed="true"] { border-color: var(--accent); color: var(--text); background: color-mix(in srgb, var(--accent) 9%, transparent); }
+    .pane-select b { margin-right: 6px; }
+    .field { display: grid; grid-template-columns: minmax(0, 1fr) 112px; align-items: center; gap: 10px; min-height: 28px; }
+    .field > label { color: var(--text-secondary); min-width: 0; }
+    .field select {
+      width: 100%;
+      min-width: 0;
+      border: 1px solid var(--border-subtle);
+      border-radius: 6px;
+      background: var(--panel-raised);
+      padding: 5px 7px;
+    }
+    .field input[type="range"] { width: 82px; accent-color: var(--accent); margin: 0; }
+    .range-value { color: var(--muted); font-family: var(--font-code); font-size: 11px; text-align: right; min-width: 30px; }
+    .range-control { display: grid; grid-template-columns: 88px minmax(0, 1fr) 44px; align-items: center; gap: 8px; }
+    .range-control label { color: var(--text-secondary); min-width: 0; }
+    .range-control input { width: 100%; min-width: 0; }
+    .range-control output { color: var(--muted); font-family: var(--font-code); font-size: 10px; text-align: right; }
+    .check-field { display: flex; align-items: center; gap: 8px; color: var(--text-secondary); }
+    .check-field input { accent-color: var(--accent); }
+    .control-actions { display: grid; grid-template-columns: 1fr 1fr; gap: 7px; margin-top: auto; padding-top: 6px; }
+    .control-note { margin: 0; color: var(--muted); font-size: 11px; line-height: 1.65; }
+    .preview-stage { min-width: 0; background: var(--prose-bg); }
+    .preview-toolbar {
+      min-height: 48px;
+      display: flex;
+      align-items: center;
+      gap: 12px;
+      flex-wrap: wrap;
+      padding: 8px 24px;
+      border-bottom: 1px solid var(--border-subtle);
+      background: var(--panel);
+    }
+    .preview-toolbar label { color: var(--muted); }
+    .preview-toolbar select { border: 1px solid var(--border-subtle); background: var(--panel-raised); border-radius: 6px; padding: 5px 8px; }
+    .toolbar-hint { color: var(--muted); font-size: 11px; }
+    .previews { display: grid; gap: 0; }
+    .previews[data-mode="split"] { grid-template-rows: auto auto; }
+    .preview-pane { min-width: 0; position: relative; }
+    .preview-pane + .preview-pane { border-top: 1px solid var(--border); }
+    .preview-pane.is-hidden { display: none; }
+    .pane-label {
+      height: 38px;
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      padding: 0 24px;
+      color: var(--muted);
+      background: var(--panel);
+      border-bottom: 1px solid var(--border-subtle);
+      cursor: pointer;
+    }
+    .pane-label .letter {
+      display: inline-grid;
+      place-items: center;
+      width: 20px;
+      height: 20px;
+      border: 1px solid var(--border);
+      border-radius: 5px;
+      color: var(--text-secondary);
+      font-weight: 650;
+    }
+    .preview-pane.is-active .pane-label { color: var(--text); }
+    .preview-pane.is-active .pane-label .letter { border-color: var(--accent); color: var(--accent); }
+    .pane-label .pane-description { font-size: 11px; }
+    .pane-label .pane-size { margin-left: auto; font-family: var(--font-code); font-size: 10px; }
+    .article-scroll { padding: 34px 32px 72px; overflow: auto; }
+    .markdown-prose {
+      --size: 14px;
+      --leading: 1.65;
+      --width: 760px;
+      --paragraph-gap: 16px;
+      --list-gap: 4px;
+      --nested-gap: 8px;
+      --heading-top: 24px;
+      --heading-scale: 1;
+      --list-indent: 24px;
+      --code-size: .88;
+      --code-pad-x: 5px;
+      max-width: var(--width);
+      margin: 0 auto;
+      color: var(--prose-text);
+      font-family: var(--prose-font);
+      font-size: var(--size);
+      font-weight: var(--prose-weight);
+      line-height: var(--leading);
+      letter-spacing: var(--letter-spacing, 0);
+      text-autospace: var(--autospace, normal);
+      overflow-wrap: anywhere;
+    }
+    .markdown-prose > :first-child { margin-top: 0; }
+    .markdown-prose > :last-child { margin-bottom: 0; }
+    .markdown-prose p { margin: 0 0 var(--paragraph-gap); }
+    .markdown-prose h1, .markdown-prose h2, .markdown-prose h3, .markdown-prose h4 {
+      color: var(--prose-strong);
+      margin: var(--heading-top) 0 8px;
+      font-weight: 600;
+      letter-spacing: -.01em;
+      line-height: 1.45;
+    }
+    .markdown-prose h1 { font-size: calc(var(--size) * 1.214 * var(--heading-scale)); }
+    .markdown-prose h2 { font-size: calc(var(--size) * 1.107 * var(--heading-scale)); }
+    .markdown-prose h3 { font-size: calc(var(--size) * 1.036 * var(--heading-scale)); }
+    .markdown-prose h4 { font-size: var(--size); }
+    .markdown-prose strong { color: var(--prose-strong); font-weight: var(--strong-weight); }
+    .markdown-prose ul, .markdown-prose ol { margin: 0 0 var(--paragraph-gap); padding-left: var(--list-indent); }
+    .markdown-prose li { margin: var(--list-gap) 0; }
+    .markdown-prose li > p { margin-bottom: 8px; }
+    .markdown-prose li > ul, .markdown-prose li > ol { margin-top: var(--nested-gap); margin-bottom: 0; }
+    .markdown-prose li > :last-child { margin-bottom: 0; }
+    .markdown-prose li::marker { color: var(--muted); }
+    .markdown-prose hr { border: 0; height: 1px; background: var(--border); margin: 20px 0; }
+    .markdown-prose a { color: var(--link); text-decoration: none; }
+    .markdown-prose a:hover { text-decoration: underline; text-underline-offset: 2px; }
+    .markdown-prose code {
+      font-family: var(--font-code);
+      font-size: calc(1em * var(--code-size));
+      background: var(--code-bg);
+      color: var(--code-fg);
+      padding: 1.5px var(--code-pad-x);
+      border-radius: 4px;
+      box-decoration-break: clone;
+      -webkit-box-decoration-break: clone;
+    }
+    .markdown-prose[data-code="quiet"] code { background: color-mix(in srgb, var(--prose-text) 3.5%, transparent); }
+    .markdown-prose[data-code="plain"] code { background: transparent; color: inherit; padding-top: 0; padding-bottom: 0; }
+    .markdown-prose[data-code="accent"] code { background: color-mix(in srgb, var(--accent) 10%, transparent); color: var(--link); }
+    .markdown-prose pre {
+      margin: 0 0 var(--paragraph-gap);
+      padding: 14px;
+      border-radius: 8px;
+      background: var(--panel);
+      overflow: auto;
+      line-height: 1.7;
+    }
+    .markdown-prose pre code { background: none; color: var(--prose-text); font-size: 12px; padding: 0; }
+    .markdown-prose table { width: 100%; border-collapse: collapse; margin: 12px 0 20px; font-size: 13px; }
+    .markdown-prose th, .markdown-prose td { text-align: left; padding: 9px 12px; border-bottom: 1px solid var(--border-subtle); }
+    .markdown-prose th { color: var(--text-secondary); background: color-mix(in srgb, var(--muted) 7%, transparent); }
+    .markdown-prose[data-guides="true"] { outline: 1px dashed var(--guide); outline-offset: 12px; }
+    .markdown-prose[data-guides="true"] p,
+    .markdown-prose[data-guides="true"] li,
+    .markdown-prose[data-guides="true"] h2 { outline: 1px solid var(--guide); outline-offset: 2px; }
+    .width-popover {
+      position: fixed;
+      top: 52px;
+      right: 20px;
+      z-index: 20;
+      width: min(348px, calc(100vw - 24px));
+      max-height: calc(100vh - 72px);
+      overflow: auto;
+      padding: 14px;
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      background: var(--panel-raised);
+      box-shadow: 0 16px 44px #0005;
+    }
+    .width-popover[hidden] { display: none; }
+    .width-popover h2 { margin: 0; font-size: 14px; }
+    .width-popover p { margin: 5px 0 12px; color: var(--muted); font-size: 11px; line-height: 1.6; }
+    .width-options { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; }
+    .width-option {
+      display: grid;
+      gap: 9px;
+      padding: 10px 8px 9px;
+      border: 1px solid var(--border-subtle);
+      border-radius: 9px;
+      background: transparent;
+      color: var(--text-secondary);
+    }
+    .width-option:hover { border-color: var(--border); background: var(--panel); }
+    .width-option[aria-checked="true"] { border-color: var(--accent); color: var(--accent); background: color-mix(in srgb, var(--accent) 8%, transparent); }
+    .width-glyph { display: grid; gap: 4px; height: 48px; align-content: center; padding: 0 13px; border-radius: 6px; background: color-mix(in srgb, var(--muted) 9%, transparent); }
+    .width-glyph i { display: block; height: 3px; border-radius: 2px; background: currentColor; opacity: .55; }
+    .width-glyph i:nth-child(1) { width: 72%; }
+    .width-glyph i:nth-child(2) { width: 100%; }
+    .width-glyph i:nth-child(3) { width: 88%; }
+    .width-glyph i:nth-child(4) { width: 52%; }
+    .width-option[data-width="wide"] .width-glyph { padding: 0 7px; }
+    .width-option[data-width="full"] .width-glyph { padding: 0 3px; }
+    .width-option b { font-size: 12px; font-weight: 550; }
+    .width-option small { color: var(--muted); font-size: 10px; }
+    .toast {
+      position: fixed;
+      left: 50%;
+      bottom: 24px;
+      transform: translateX(-50%);
+      background: var(--panel-raised);
+      border: 1px solid var(--border);
+      box-shadow: 0 8px 30px #0004;
+      padding: 9px 14px;
+      border-radius: 8px;
+      opacity: 0;
+      pointer-events: none;
+      transition: opacity .15s;
+    }
+    .toast.is-visible { opacity: 1; }
+    dialog {
+      width: min(760px, calc(100vw - 40px));
+      height: min(680px, calc(100vh - 40px));
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      background: var(--panel);
+      color: var(--text);
+      padding: 0;
+    }
+    dialog::backdrop { background: #0008; }
+    .dialog-header { display: flex; align-items: center; gap: 12px; padding: 16px 18px; border-bottom: 1px solid var(--border-subtle); }
+    .dialog-header h2 { font-size: 15px; margin: 0; }
+    .dialog-header .ghost-btn:last-child { margin-left: auto; }
+    #css-output { width: calc(100% - 36px); height: calc(100% - 78px); margin: 18px; resize: none; border: 1px solid var(--border-subtle); border-radius: 8px; background: var(--app-bg); color: var(--text-secondary); padding: 14px; font: 12px/1.65 var(--font-code); }
+    @media (max-width: 980px) {
+      .app-body { grid-template-columns: 260px minmax(0, 1fr); }
+      .article-scroll { padding-left: 20px; padding-right: 20px; }
+      .field { grid-template-columns: minmax(0, 1fr) 104px; }
+    }
+    @media (max-width: 720px) {
+      .app-header { height: auto; min-height: 60px; flex-wrap: wrap; padding: 12px 14px; }
+      .brand span { display: none; }
+      .app-body { display: block; }
+      .controls { border-right: 0; border-bottom: 1px solid var(--border-subtle); }
+      .control-section { gap: 8px; }
+      .range-control { grid-template-columns: 100px minmax(0, 1fr) 48px; }
+      .article-scroll { padding: 24px 16px 56px; }
+      .preview-toolbar, .pane-label { padding-left: 16px; padding-right: 16px; }
+    }
+  </style>
+</head>
+<body>
+  <header class="app-header">
+    <div class="brand"><h1>Markdown 排版实验室</h1><span>Continue · controlled A/B</span></div>
+    <div class="header-spacer"></div>
+    <div class="segmented" aria-label="对比模式">
+      <button id="mode-single" type="button" aria-pressed="true">单栏调参</button>
+      <button id="mode-split" type="button" aria-pressed="false">上下 A/B</button>
+    </div>
+    <button class="ghost-btn" id="theme-toggle" type="button">切换浅色</button>
+    <button class="ghost-btn" id="show-css" type="button">查看 CSS</button>
+    <button class="ghost-btn" id="width-menu-trigger" type="button" aria-haspopup="dialog" aria-controls="width-popover" aria-expanded="false">···</button>
+  </header>
+
+  <section class="width-popover" id="width-popover" role="dialog" aria-labelledby="width-title" hidden>
+    <h2 id="width-title">阅读宽度</h2>
+    <p>只改变当前实验栏的正文宽度，不改变字号；实际产品中应同步消息区与输入框。</p>
+    <div class="width-options" role="group" aria-label="选择阅读宽度">
+      <button class="width-option" type="button" aria-pressed="true" data-width="760">
+        <span class="width-glyph" aria-hidden="true"><i></i><i></i><i></i><i></i></span>
+        <b>默认</b><small>760px</small>
+      </button>
+      <button class="width-option" type="button" aria-pressed="false" data-width="960">
+        <span class="width-glyph" aria-hidden="true"><i></i><i></i><i></i><i></i></span>
+        <b>较宽</b><small>960px</small>
+      </button>
+      <button class="width-option" type="button" aria-pressed="false" data-width="1200">
+        <span class="width-glyph" aria-hidden="true"><i></i><i></i><i></i><i></i></span>
+        <b>全宽</b><small>上限 1200px</small>
+      </button>
+    </div>
+  </section>
+
+  <div class="app-body">
+    <aside class="controls" aria-label="排版控件">
+      <section class="control-section">
+        <h2>当前调参对象</h2>
+        <div class="active-pane-switch">
+          <button class="pane-select" id="select-a" type="button" aria-pressed="true"><b>A</b>实验栏</button>
+          <button class="pane-select" id="select-b" type="button" aria-pressed="false"><b>B</b>实验栏</button>
+        </div>
+        <div class="preset-grid">
+          <button type="button" data-preset="current">Continue 当前<small>14px · 400 · 760px</small></button>
+          <button type="button" data-preset="medium">只改字重<small>400 → 500</small></button>
+          <button type="button" data-preset="quiet-code">只改 code<small>弱化行内色块</small></button>
+          <button type="button" data-preset="article">长文阅读<small>14px · 1.7 · 720px</small></button>
+        </div>
+      </section>
+
+      <section class="control-section">
+        <h2>字体与文字</h2>
+        <div class="field"><label for="font">正文字体</label><select id="font" data-key="font"></select></div>
+        <div class="field"><label for="weight">正文字重</label><select id="weight" data-key="weight"></select></div>
+        <div class="field"><label for="strongWeight">强调字重</label><select id="strongWeight" data-key="strongWeight"></select></div>
+        <div class="range-control"><label for="size">正文字号</label><input id="size" type="range" min="13" max="18" step="0.5" data-key="size"><output for="size"></output></div>
+        <div class="range-control"><label for="leading">正文行高</label><input id="leading" type="range" min="1.45" max="2" step="0.05" data-key="leading"><output for="leading"></output></div>
+        <div class="range-control"><label for="letter">字间距</label><input id="letter" type="range" min="-0.02" max="0.06" step="0.005" data-key="letter"><output for="letter"></output></div>
+      </section>
+
+      <section class="control-section">
+        <h2>宽度与垂直节奏</h2>
+        <div class="range-control"><label for="width">正文栏宽</label><input id="width" type="range" min="560" max="1400" step="10" data-key="width"><output for="width"></output></div>
+        <div class="range-control"><label for="paragraph">段落间距</label><input id="paragraph" type="range" min="4" max="28" step="2" data-key="paragraph"><output for="paragraph"></output></div>
+        <div class="range-control"><label for="listGap">列表项间距</label><input id="listGap" type="range" min="0" max="16" step="1" data-key="listGap"><output for="listGap"></output></div>
+        <div class="range-control"><label for="nestedGap">嵌套列表间距</label><input id="nestedGap" type="range" min="0" max="20" step="2" data-key="nestedGap"><output for="nestedGap"></output></div>
+        <div class="range-control"><label for="headingTop">标题上间距</label><input id="headingTop" type="range" min="12" max="40" step="2" data-key="headingTop"><output for="headingTop"></output></div>
+        <div class="range-control"><label for="headingScale">标题倍率</label><input id="headingScale" type="range" min="0.9" max="1.4" step="0.05" data-key="headingScale"><output for="headingScale"></output></div>
+        <div class="range-control"><label for="listIndent">列表缩进</label><input id="listIndent" type="range" min="16" max="36" step="2" data-key="listIndent"><output for="listIndent"></output></div>
+      </section>
+
+      <section class="control-section">
+        <h2>行内代码与辅助</h2>
+        <div class="field"><label for="codeStyle">code 样式</label><select id="codeStyle" data-key="codeStyle">
+          <option value="soft">当前色块</option>
+          <option value="quiet">极淡底色</option>
+          <option value="plain">无底色</option>
+          <option value="accent">淡蓝强调</option>
+        </select></div>
+        <div class="range-control"><label for="codeSize">code 相对字号</label><input id="codeSize" type="range" min="0.8" max="1" step="0.02" data-key="codeSize"><output for="codeSize"></output></div>
+        <div class="range-control"><label for="codePadX">code 左右 padding</label><input id="codePadX" type="range" min="0" max="9" step="1" data-key="codePadX"><output for="codePadX"></output></div>
+        <label class="check-field"><input id="guides" type="checkbox" data-key="guides">显示段落 / 列表边界</label>
+      </section>
+
+      <p class="control-note">提示：先点“只改字重”或“只改 code”做单变量实验。字体是否可用取决于本机是否安装；字重也可能由字体可变轴或系统回退决定。</p>
+      <div class="control-actions">
+        <button class="ghost-btn" id="reset-pane" type="button">重置当前栏</button>
+        <button class="ghost-btn" id="copy-css" type="button">复制当前 CSS</button>
+      </div>
+    </aside>
+
+    <main class="preview-stage">
+      <div class="preview-toolbar">
+        <label for="sample">示例内容</label>
+        <select id="sample">
+          <option value="engineering">工程报告 · 多层列表与行内 code</option>
+          <option value="narrative">叙述分析 · 连续段落</option>
+          <option value="mixed">混合内容 · 表格与代码块</option>
+        </select>
+        <span class="toolbar-hint">点击 A / B 栏切换调参对象；两栏始终使用相同内容。</span>
+      </div>
+      <div class="previews" id="previews" data-mode="single">
+        <section class="preview-pane is-active" id="pane-a" data-pane="a">
+          <div class="pane-label"><span class="letter">A</span><span class="pane-description"></span><span class="pane-size"></span></div>
+          <div class="article-scroll"><article class="markdown-prose" id="article-a"></article></div>
+        </section>
+        <section class="preview-pane" id="pane-b" data-pane="b">
+          <div class="pane-label"><span class="letter">B</span><span class="pane-description"></span><span class="pane-size"></span></div>
+          <div class="article-scroll"><article class="markdown-prose" id="article-b"></article></div>
+        </section>
+      </div>
+    </main>
+  </div>
+
+  <dialog id="css-dialog">
+    <div class="dialog-header"><h2>当前栏 CSS</h2><button class="ghost-btn" id="dialog-copy" type="button">复制</button><button class="ghost-btn" id="dialog-close" type="button">关闭</button></div>
+    <textarea id="css-output" readonly spellcheck="false"></textarea>
+  </dialog>
+  <div class="toast" id="toast" role="status"></div>
+
+  <template id="sample-engineering">
+    <p>我的建议是：不凑百题规模，走「高信息密度长程精品路线」——终态定在 <code>16 道母题</code>，按 <code>2 → 8 → 16</code> 三步交付。</p>
+    <p>因为我们是「一套底座、双层协议复用」，这 16 道母题实际产出的有效评测规模是：</p>
+    <ul>
+      <li>方向 1（<code>Interlock 主榜</code>）：<code>16 道</code> 2～4 小时级全真 GPU 跨层工程题；</li>
+      <li>方向 2（<code>Ratchet 自进化榜</code>）：从中选出最具演进张力的 <strong>8 道母题</strong>，直接长出 <code>8 × 3 = 24 个</code> 独立评测单元。</li>
+    </ul>
+    <hr>
+    <h2>一、为什么定在 16 题（不少于 8，不超过 20）？算清四本硬账</h2>
+    <ol>
+      <li><strong>行业标杆体量与内部导向对齐。</strong> 同级别真系统长程基准都不是靠题海取胜：<code>Singularity-Bench</code> 仅 6 题、<code>METR RE-Bench</code> 7 题、咱们的 <code>systems-bench</code> 15 题。这也契合内部讨论的“减少题量、每道题都是优化上去真有用的硬题”。</li>
+      <li><strong>统计稳定性账。</strong> 长程 Agent 探索有天然方差。Rubric 采用 <strong>4 支柱 [0, 1] 连续计分</strong>：
+        <ul>
+          <li><code>8 题 × n=3</code>（24 Trials/模型）：足够跑出第一份可靠的内部旗舰模型分层报告；</li>
+          <li><code>16 题 × n=3</code>（48 Trials/模型）：可以把单模型总分的标准误压到 <code>±0.025</code> 以内。</li>
+        </ul>
+      </li>
+      <li><strong>GPU 卡时与三方 API 成本账。</strong> 现在三方前沿模型 Quota 管得很严，长程 Coding Agent 跑满 2–3 小时单次就要 <code>$10–$30</code>。
+        <ul>
+          <li>控制在 <code>16 题</code>，跑完 1 个模型正式 <code>n=3</code>（48 Trials）总计约 <code>180 卡时</code>；</li>
+          <li>一旦扩到 50 题，跑一轮 5 个模型就要上万美金和上千卡时。</li>
+        </ul>
+      </li>
+      <li><strong>防作弊打磨产能账。</strong> 每道题都要配齐干净起始仓 <code>$S_0$</code>、乐观 <code>dev_harness</code>、隐藏压测与同路保真探针，以及 3 个准入控制样本。</li>
+    </ol>
+  </template>
+
+  <template id="sample-narrative">
+    <h2>六、我的最终看法</h2>
+    <p>这两次发布让我感觉，前沿模型的竞争正在沿着三个方向同时展开。</p>
+    <p><strong>第一，单位 Token 内能够完成多少有效计算。</strong>这决定了基础推理的潜力，也可能影响后续长程任务的效率。</p>
+    <p><strong>第二，模型能否把知识和推理转化为持续数小时、数天的可靠工作。</strong>这取决于实验设计、工具使用、反馈利用、资源管理和任务收敛。</p>
+    <p><strong>第三，模型能否参与改进下一代模型。</strong>这也是目前 OpenAI 和 Anthropic 都在重点投入、同时主动限制部分对外能力的方向。</p>
+    <p>Ada 展示了研究与优化能力的上限，Opus 5.6 展示了复杂能力向大规模产品交付转化的速度。两者的公开结果已经足以让我们重新审视现有的评测体系。</p>
+    <p>对我们而言，最重要的机会是让评测逐渐具备预测能力。在 PT、MT 阶段就能判断哪些能力正在形成，哪些下游任务可能因此受益，以及模型最终无法完成任务时，究竟是知识、推理、策略、Harness 还是奖励设计出了问题。</p>
+    <p>这会比单纯再接入一批前沿 Benchmark 更有价值。以上基于公开讨论、截图、模型卡和评测数据，未亲自运行两个模型；涉及架构、训练重点及能力归因的判断仍属于研究推断。</p>
+  </template>
+
+  <template id="sample-mixed">
+    <h2>评测结果与实现说明</h2>
+    <p>下面的表格和代码块用于检查 <code>strong</code>、<code>inline code</code>、数字以及多行内容在同一栏中的节奏。正文保持相同的字体设置。</p>
+    <table>
+      <thead><tr><th>场景</th><th>Opus 5.5</th><th>Opus 5.6</th></tr></thead>
+      <tbody>
+        <tr><td>越过用户或系统边界</td><td>2.9%</td><td>3.9%</td></tr>
+        <tr><td>广义不诚实行为</td><td>16.3%</td><td>11.5%</td></tr>
+        <tr><td>严重不诚实行为</td><td>—</td><td>0.2%</td></tr>
+      </tbody>
+    </table>
+    <p>使用 <code>16 道题 × n=3</code> 时，共得到 48 个 Trials。代码块不参与行内 code 的底色实验：</p>
+    <pre><code>const trials = questions.length * repeats;
+console.log({ questions: 16, repeats: 3, trials });</code></pre>
+    <h3>需要单独观察的项目</h3>
+    <ul>
+      <li>表格中的数字是否与中文正文协调；</li>
+      <li>长英文标识符 <code>singularity-bench-infra-long-horizon</code> 是否造成碎裂感；</li>
+      <li>链接与 <a href="#example">普通链接</a> 是否过于醒目。</li>
+    </ul>
+  </template>
+
+  <script>
+    const FONT_STACKS = {
+      continue: '-apple-system, BlinkMacSystemFont, "SF Pro Text", "Inter Variable", Inter, "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei UI", sans-serif',
+      sf: '"SF Pro Text", -apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", sans-serif',
+      inter: '"Inter Variable", Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", sans-serif',
+      pingfang: '"PingFang SC", "Hiragino Sans GB", "Microsoft YaHei UI", sans-serif',
+      noto: '"Noto Sans CJK SC", "Source Han Sans SC", "PingFang SC", "Microsoft YaHei UI", sans-serif',
+      song: '"Songti SC", "Noto Serif CJK SC", "Source Han Serif SC", SimSun, serif'
+    };
+    const CURRENT = {
+      font: "continue", weight: 400, strongWeight: 600, size: 14, leading: 1.65,
+      letter: 0, width: 760, paragraph: 16, listGap: 4, nestedGap: 8,
+      headingTop: 24, headingScale: 1, listIndent: 24,
+      codeStyle: "soft", codeSize: 0.88, codePadX: 5, guides: false
+    };
+    const PRESETS = {
+      current: { ...CURRENT },
+      medium: { weight: 500 },
+      quietCode: { codeStyle: "quiet" },
+      article: { ...CURRENT, leading: 1.7, width: 720, paragraph: 18, listGap: 6, headingTop: 28 }
+    };
+    const states = { a: { ...CURRENT }, b: { ...CURRENT, weight: 500 } };
+    let activePane = "a";
+    let mode = "single";
+    let sample = "engineering";
+    let theme = "dark";
+
+    const $ = (selector) => document.querySelector(selector);
+    const $$ = (selector) => [...document.querySelectorAll(selector)];
+
+    function fillSelects() {
+      const font = $("#font");
+      Object.entries({
+        continue: "Continue 当前回退栈",
+        sf: "SF Pro Text 优先",
+        inter: "Inter 优先",
+        pingfang: "PingFang SC 优先",
+        noto: "Noto / 思源黑体",
+        song: "宋体 / 思源宋体"
+      }).forEach(([value, label]) => font.add(new Option(label, value)));
+      const weight = $("#weight");
+      [350, 400, 450, 500, 550, 600].forEach((value) => weight.add(new Option(String(value), String(value))));
+      const strong = $("#strongWeight");
+      [500, 600, 700].forEach((value) => strong.add(new Option(String(value), String(value))));
+    }
+
+    function unitFor(key) {
+      if (["size", "width", "paragraph", "listGap", "nestedGap", "headingTop", "listIndent", "codePadX"].includes(key)) return "px";
+      if (key === "leading") return "";
+      if (key === "headingScale") return "×";
+      if (key === "codeSize") return "em";
+      return "";
+    }
+
+    function formatValue(key, value) {
+      if (key === "leading") return Number(value).toFixed(2);
+      if (key === "letter") return `${Number(value).toFixed(3)}em`;
+      if (key === "codeSize") return Number(value).toFixed(2);
+      if (key === "headingScale") return `${Number(value).toFixed(2)}×`;
+      return `${value}${unitFor(key)}`;
+    }
+
+    function syncControls() {
+      const state = states[activePane];
+      $$("[data-key]").forEach((control) => {
+        const key = control.dataset.key;
+        if (control.type === "checkbox") control.checked = Boolean(state[key]);
+        else control.value = String(state[key]);
+        const output = $(`output[for="${control.id}"]`);
+        if (output) output.textContent = formatValue(key, state[key]);
+      });
+      $("#select-a").setAttribute("aria-pressed", String(activePane === "a"));
+      $("#select-b").setAttribute("aria-pressed", String(activePane === "b"));
+    }
+
+    function renderPane(pane) {
+      const state = states[pane];
+      const article = $(`#article-${pane}`);
+      article.style.setProperty("--prose-font", FONT_STACKS[state.font]);
+      article.style.setProperty("--prose-weight", state.weight);
+      article.style.setProperty("--strong-weight", state.strongWeight);
+      article.style.setProperty("--size", `${state.size}px`);
+      article.style.setProperty("--leading", state.leading);
+      article.style.setProperty("--letter-spacing", `${state.letter}em`);
+      article.style.setProperty("--width", `${state.width}px`);
+      article.style.setProperty("--paragraph-gap", `${state.paragraph}px`);
+      article.style.setProperty("--list-gap", `${state.listGap}px`);
+      article.style.setProperty("--nested-gap", `${state.nestedGap}px`);
+      article.style.setProperty("--heading-top", `${state.headingTop}px`);
+      article.style.setProperty("--heading-scale", state.headingScale);
+      article.style.setProperty("--list-indent", `${state.listIndent}px`);
+      article.style.setProperty("--code-size", state.codeSize);
+      article.style.setProperty("--code-pad-x", `${state.codePadX}px`);
+      article.dataset.code = state.codeStyle;
+      article.dataset.guides = String(state.guides);
+      const description = pane === "a" ? "栏 A" : "栏 B";
+      $(`#pane-${pane} .pane-description`).textContent = `${description} · ${state.size}px / ${state.leading} / weight ${state.weight}`;
+      $(`#pane-${pane} .pane-size`).textContent = `column ${state.width}px`;
+      $(`#pane-${pane}`).classList.toggle("is-active", pane === activePane);
+      if (pane === activePane) {
+        $$(".width-option").forEach((option) => {
+          option.setAttribute("aria-pressed", String(Number(option.dataset.width) === Number(state.width)));
+        });
+      }
+    }
+
+    function renderContent() {
+      const template = $(`#sample-${sample}`);
+      ["a", "b"].forEach((pane) => {
+        const article = $(`#article-${pane}`);
+        article.replaceChildren(template.content.cloneNode(true));
+        renderPane(pane);
+      });
+    }
+
+    function renderMode() {
+      $("#previews").dataset.mode = mode;
+      ["a", "b"].forEach((pane) => {
+        $(`#pane-${pane}`).classList.toggle("is-hidden", mode === "single" && pane !== activePane);
+      });
+      $("#mode-single").setAttribute("aria-pressed", String(mode === "single"));
+      $("#mode-split").setAttribute("aria-pressed", String(mode === "split"));
+    }
+
+    function selectPane(pane) {
+      activePane = pane;
+      syncControls();
+      ["a", "b"].forEach(renderPane);
+      renderMode();
+    }
+
+    function cssFor(state) {
+      return `.markdown-prose {
+  font-family: ${FONT_STACKS[state.font]};
+  font-size: ${state.size}px;
+  font-weight: ${state.weight};
+  line-height: ${state.leading};
+  letter-spacing: ${state.letter}em;
+  max-width: ${state.width}px;
+}
+
+.markdown-prose p { margin-bottom: ${state.paragraph}px; }
+.markdown-prose strong { font-weight: ${state.strongWeight}; }
+.markdown-prose h1,
+.markdown-prose h2,
+.markdown-prose h3 { margin-top: ${state.headingTop}px; }
+.markdown-prose h1 { font-size: ${(state.size * 1.214 * state.headingScale).toFixed(2)}px; }
+.markdown-prose h2 { font-size: ${(state.size * 1.107 * state.headingScale).toFixed(2)}px; }
+.markdown-prose h3 { font-size: ${(state.size * 1.036 * state.headingScale).toFixed(2)}px; }
+.markdown-prose ul,
+.markdown-prose ol {
+  margin: 0 0 ${state.paragraph}px;
+  padding-left: ${state.listIndent}px;
+}
+.markdown-prose li { margin: ${state.listGap}px 0; }
+.markdown-prose li > ul,
+.markdown-prose li > ol {
+  margin-top: ${state.nestedGap}px;
+  margin-bottom: 0;
+}
+.markdown-prose h4 {
+  margin-top: ${state.headingTop}px;
+  font-size: ${state.size}px;
+}
+.markdown-prose code {
+  font-size: ${state.codeSize}em;
+  padding-left: ${state.codePadX}px;
+  padding-right: ${state.codePadX}px;
+${codeCssFor(state)}
+}`;
+    }
+
+    function codeCssFor(state) {
+      const padding = `  padding-top: 1.5px;\n  padding-bottom: 1.5px;`;
+      if (state.codeStyle === "plain") {
+        return `  padding-top: 0;\n  padding-bottom: 0;\n  background: transparent;\n  color: inherit;`;
+      }
+      if (state.codeStyle === "quiet") {
+        return `${padding}\n  background: color-mix(in srgb, var(--color-text, #f3f4f6) 3.5%, transparent);\n  color: var(--color-code-inline-fg, inherit);`;
+      }
+      if (state.codeStyle === "accent") {
+        return `${padding}\n  background: color-mix(in srgb, var(--color-primary, var(--accent)) 10%, transparent);\n  color: var(--color-brand-text, var(--accent));`;
+      }
+      return `${padding}\n  background: var(--color-code-inline-bg, #2b373c);\n  color: var(--color-code-inline-fg, #e6eaf2);`;
+    }
+
+    let toastTimer;
+    function toast(message) {
+      $("#toast").textContent = message;
+      $("#toast").classList.add("is-visible");
+      clearTimeout(toastTimer);
+      toastTimer = setTimeout(() => $("#toast").classList.remove("is-visible"), 1800);
+    }
+
+    async function copyText(text) {
+      try {
+        await navigator.clipboard.writeText(text);
+      } catch {
+        const area = document.createElement("textarea");
+        area.value = text;
+        area.style.position = "fixed";
+        area.style.opacity = "0";
+        document.body.append(area);
+        area.select();
+        document.execCommand("copy");
+        area.remove();
+      }
+      toast("已复制到剪贴板");
+    }
+
+    fillSelects();
+    syncControls();
+    renderContent();
+    renderMode();
+
+    $$("[data-key]").forEach((control) => {
+      control.addEventListener("input", () => {
+        const key = control.dataset.key;
+        const value = control.type === "checkbox" ? control.checked : (control.tagName === "SELECT" ? control.value : Number(control.value));
+        states[activePane][key] = value;
+        const output = $(`output[for="${control.id}"]`);
+        if (output) output.textContent = formatValue(key, value);
+        renderPane(activePane);
+      });
+    });
+
+    $$("[data-preset]").forEach((button) => {
+      button.addEventListener("click", () => {
+        const preset = PRESETS[button.dataset.preset];
+        states[activePane] = { ...states[activePane], ...preset };
+        syncControls();
+        renderPane(activePane);
+      });
+    });
+
+    $("#select-a").addEventListener("click", () => selectPane("a"));
+    $("#select-b").addEventListener("click", () => selectPane("b"));
+    $("#pane-a .pane-label").addEventListener("click", () => selectPane("a"));
+    $("#pane-b .pane-label").addEventListener("click", () => selectPane("b"));
+    $("#mode-single").addEventListener("click", () => { mode = "single"; renderMode(); });
+    $("#mode-split").addEventListener("click", () => { mode = "split"; renderMode(); });
+    const widthPopover = $("#width-popover");
+    const widthTrigger = $("#width-menu-trigger");
+    function positionWidthPopover() {
+      if (widthPopover.hidden) return;
+      const rect = widthTrigger.getBoundingClientRect();
+      const margin = 12;
+      const gap = 6;
+      const viewportWidth = document.documentElement.clientWidth;
+      const viewportHeight = window.innerHeight;
+      widthPopover.style.right = "auto";
+      widthPopover.style.left = "0px";
+      const popoverWidth = widthPopover.offsetWidth;
+      const left = Math.min(
+        Math.max(margin, rect.right - popoverWidth),
+        Math.max(margin, viewportWidth - popoverWidth - margin),
+      );
+      const spaceBelow = viewportHeight - rect.bottom - gap - margin;
+      const spaceAbove = rect.top - gap - margin;
+      const openAbove = spaceBelow < 170 && spaceAbove > spaceBelow;
+      widthPopover.style.left = `${left}px`;
+      widthPopover.style.top = openAbove ? "auto" : `${rect.bottom + gap}px`;
+      widthPopover.style.bottom = openAbove ? `${viewportHeight - rect.top + gap}px` : "auto";
+      widthPopover.style.maxHeight = `${Math.max(120, openAbove ? spaceAbove : spaceBelow)}px`;
+    }
+    function setWidthPopover(open) {
+      widthPopover.hidden = !open;
+      widthTrigger.setAttribute("aria-expanded", String(open));
+      if (open) {
+        positionWidthPopover();
+        widthPopover.querySelector(".width-option[aria-pressed='true']")?.focus();
+      }
+    }
+    widthTrigger.addEventListener("click", () => setWidthPopover(widthPopover.hidden));
+    window.addEventListener("resize", positionWidthPopover);
+    $$(".width-option").forEach((option) => {
+      option.addEventListener("click", () => {
+        states[activePane].width = Number(option.dataset.width);
+        syncControls();
+        renderPane(activePane);
+      });
+    });
+    document.addEventListener("pointerdown", (event) => {
+      if (!widthPopover.hidden && !widthPopover.contains(event.target) && event.target !== widthTrigger) setWidthPopover(false);
+    });
+    document.addEventListener("keydown", (event) => {
+      if (event.key === "Escape" && !widthPopover.hidden) {
+        setWidthPopover(false);
+        widthTrigger.focus();
+      }
+    });
+    $("#sample").addEventListener("change", (event) => { sample = event.target.value; renderContent(); });
+    $("#reset-pane").addEventListener("click", () => {
+      states[activePane] = { ...CURRENT };
+      syncControls();
+      renderPane(activePane);
+    });
+    $("#theme-toggle").addEventListener("click", () => {
+      theme = theme === "dark" ? "light" : "dark";
+      document.documentElement.dataset.theme = theme;
+      $("#theme-toggle").textContent = theme === "dark" ? "切换浅色" : "切换深色";
+    });
+    $("#show-css").addEventListener("click", () => {
+      $("#css-output").value = cssFor(states[activePane]);
+      $("#css-dialog").showModal();
+    });
+    $("#dialog-close").addEventListener("click", () => $("#css-dialog").close());
+    $("#dialog-copy").addEventListener("click", () => copyText($("#css-output").value));
+    $("#copy-css").addEventListener("click", () => copyText(cssFor(states[activePane])));
+    $("#css-dialog").addEventListener("click", (event) => {
+      if (event.target === $("#css-dialog")) $("#css-dialog").close();
+    });
+  </script>
+</body>
+</html>
