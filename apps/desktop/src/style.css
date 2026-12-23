@@ -26,9 +26,16 @@ body,
 #root {
   height: 100%;
   overflow: hidden;
+  /* Unlike hidden, clip also prevents focus/scrollIntoView from scrolling
+     the outer shell and leaving the titlebar permanently displaced. */
+  overflow: clip;
   overscroll-behavior: none;
 }
 body {
+  /* WebKit can propagate focus scrolling from body/root content to the
+     document despite overflow clipping; a fixed body has no outer overflow. */
+  position: fixed;
+  inset: 0;
   margin: 0;
 }
 button,
@@ -109,6 +116,7 @@ button svg {
   height: 100dvh;
   display: flex;
   overflow: hidden;
+  overflow: clip;
   background: var(--color-sidebar);
 }
 :root[data-translucent-sidebar="true"] .app {
