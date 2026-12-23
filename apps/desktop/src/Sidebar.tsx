@@ -24,6 +24,7 @@ import {
   ArchiveRestore,
 } from "lucide-react";
 import { IconButton, StatusSignal } from "./ui";
+import { SidebarNavigation } from "./SidebarNav";
 import { BrandLogo } from "./BrandLogo";
 import { SidebarToggle } from "./SidebarToggle";
 import { WorkingStatus } from "./WorkingStatus";
@@ -892,67 +893,72 @@ export function Sidebar({
         <SquarePen size={16} />
         新任务<span>⌘ N</span>
       </button>
-      <button
-        id="sidebar-context"
-        className="new-task sidebar-context"
-        aria-current={state.modal === "context" ? "page" : undefined}
-        onClick={() => {
-          onClearAssistantSelection?.();
-          state.setSettingsReturnToProject(false);
-          setModal("context");
-        }}
-      >
-        <Layers size={16} />
-        上下文
-        {contextAlertCount > 0 && (
-          <span className="sidebar-schedules-trailing">
-            <StatusSignal
-              status="waiting"
-              title={`${contextAlertCount} 项连接器待授权或关联路径需确认`}
-            />
-          </span>
-        )}
-      </button>
-      <button
-        id="sidebar-skills"
-        className="new-task sidebar-skills"
-        aria-current={state.modal === "skills" ? "page" : undefined}
-        onClick={() => {
-          onClearAssistantSelection?.();
-          state.setSettingsReturnToProject(false);
-          setModal("skills");
-        }}
-      >
-        <Boxes size={16} />
-        技能
-      </button>
-      <button
-        id="sidebar-schedules"
-        className="new-task sidebar-schedules"
-        aria-current={state.modal === "schedules" ? "page" : undefined}
-        onClick={() => {
-          onClearAssistantSelection?.();
-          state.setSettingsReturnToProject(false);
-          if (onOpenSchedules) onOpenSchedules();
-          else setModal("schedules");
-        }}
-      >
-        <Clock size={16} />
-        定时任务
-        <span className="sidebar-schedules-trailing">
-          {schedules?.waitingCount ? (
-            <StatusSignal status="waiting" title="有定时任务等待审批" />
-          ) : schedules?.runningCount ? (
-            <StatusSignal status="running" title="有定时任务正在执行" />
-          ) : schedules?.attentionCount ? (
-            <StatusSignal status="failed" title="有定时任务异常或已自动暂停" />
-          ) : schedules?.enabledCount ? (
-            <span className="sidebar-schedules-count">
-              {schedules.enabledCount}
-            </span>
-          ) : null}
-        </span>
-      </button>
+      <SidebarNavigation
+        visible={visible}
+        items={[
+          {
+            id: "context",
+            label: "上下文",
+            icon: <Layers size={16} />,
+            active: state.modal === "context",
+            signal:
+              contextAlertCount > 0 ? (
+                <span className="sidebar-schedules-trailing">
+                  <StatusSignal
+                    status="waiting"
+                    title={`${contextAlertCount} 项连接器待授权或关联路径需确认`}
+                  />
+                </span>
+              ) : null,
+            onOpen: () => {
+              onClearAssistantSelection?.();
+              state.setSettingsReturnToProject(false);
+              setModal("context");
+            },
+          },
+          {
+            id: "skills",
+            label: "技能",
+            icon: <Boxes size={16} />,
+            active: state.modal === "skills",
+            onOpen: () => {
+              onClearAssistantSelection?.();
+              state.setSettingsReturnToProject(false);
+              setModal("skills");
+            },
+          },
+          {
+            id: "schedules",
+            label: "定时任务",
+            icon: <Clock size={16} />,
+            active: state.modal === "schedules",
+            signal: (
+              <span className="sidebar-schedules-trailing">
+                {schedules?.waitingCount ? (
+                  <StatusSignal status="waiting" title="有定时任务等待审批" />
+                ) : schedules?.runningCount ? (
+                  <StatusSignal status="running" title="有定时任务正在执行" />
+                ) : schedules?.attentionCount ? (
+                  <StatusSignal
+                    status="failed"
+                    title="有定时任务异常或已自动暂停"
+                  />
+                ) : schedules?.enabledCount ? (
+                  <span className="sidebar-schedules-count">
+                    {schedules.enabledCount}
+                  </span>
+                ) : null}
+              </span>
+            ),
+            onOpen: () => {
+              onClearAssistantSelection?.();
+              state.setSettingsReturnToProject(false);
+              if (onOpenSchedules) onOpenSchedules();
+              else setModal("schedules");
+            },
+          },
+        ]}
+      />
       <div
         className="sidebar-navigation"
         ref={navRef}

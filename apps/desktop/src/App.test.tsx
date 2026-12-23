@@ -43,6 +43,7 @@ vi.mock("./Sidebar", () => ({
       <aside id="project-sidebar" hidden={!mocks.state.sidebarOpen}>
         <div className="window-drag">{statusCenter}</div>
         <button>侧栏项目</button>
+        <button id="sidebar-more">更多</button>
       </aside>
     );
   },
@@ -284,7 +285,7 @@ it("clears a background host failure after recovery and only reconnects on an ex
   expect(screen.getByRole("dialog").textContent).toContain("当前没有状态提示");
 });
 
-it("shows Skills in the main content area while preserving the sidebar and hiding conversation/workspace", () => {
+it("shows Skills in the main content area while preserving the sidebar and hiding conversation/workspace", async () => {
   mocks.state = {
     ...mocks.state,
     modal: "skills",
@@ -297,8 +298,15 @@ it("shows Skills in the main content area while preserving the sidebar and hidin
   expect(document.getElementById("conversation-panel")?.hidden).toBe(true);
   expect(document.querySelector(".app.workspace-visible")).toBeNull();
   expect(screen.queryByRole("tablist", { name: "设置分类" })).toBeNull();
+  fireEvent.click(screen.getByRole("button", { name: "返回对话" }));
   mocks.state = { ...mocks.state, modal: null };
   view.rerender(<App />);
+  await act(async () => {
+    await new Promise<void>((resolve) =>
+      requestAnimationFrame(() => resolve()),
+    );
+  });
+  expect(document.activeElement).toBe(document.getElementById("sidebar-more"));
   expect(screen.queryByRole("main", { name: "技能管理" })).toBeNull();
   expect(document.getElementById("conversation-panel")?.hidden).toBe(false);
 });

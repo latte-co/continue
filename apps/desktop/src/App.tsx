@@ -58,6 +58,7 @@ import { supportsSideChatAgent } from "./composerActions";
 import { Workspace } from "./Workspace";
 import { Sidebar } from "./Sidebar";
 import { findVisibleSidebarButton, SidebarToggle } from "./SidebarToggle";
+import { SIDEBAR_MORE_ID } from "./SidebarNav";
 import { SessionMenuButton } from "./SessionMenuButton";
 import { SkillsPage } from "./SkillsPage";
 import { contextItemToReferenceMeta } from "./referenceMessage";
@@ -2326,7 +2327,8 @@ export default function App() {
                 workbench.setModal(null);
                 requestAnimationFrame(() => {
                   (sidebarOpen
-                    ? document.getElementById("sidebar-skills")
+                    ? (document.getElementById("sidebar-skills") ??
+                      document.getElementById(SIDEBAR_MORE_ID))
                     : findVisibleSidebarButton("[data-sidebar-trigger]")
                   )?.focus();
                 });
@@ -2358,7 +2360,8 @@ export default function App() {
                 workbench.setModal(null);
                 requestAnimationFrame(() => {
                   (sidebarOpen
-                    ? document.getElementById("sidebar-schedules")
+                    ? (document.getElementById("sidebar-schedules") ??
+                      document.getElementById(SIDEBAR_MORE_ID))
                     : findVisibleSidebarButton("[data-sidebar-trigger]")
                   )?.focus();
                 });
@@ -2431,7 +2434,8 @@ export default function App() {
                 workbench.setModal(null);
                 requestAnimationFrame(() => {
                   (sidebarOpen
-                    ? document.getElementById("sidebar-context")
+                    ? (document.getElementById("sidebar-context") ??
+                      document.getElementById(SIDEBAR_MORE_ID))
                     : findVisibleSidebarButton("[data-sidebar-trigger]")
                   )?.focus();
                 });

@@ -1245,8 +1245,13 @@ it("places Context and Skills directly below New task as primary navigation entr
   const newTask = screen.getByRole("button", { name: /新任务/ });
   const contextEntry = screen.getByRole("button", { name: /上下文/ });
   const skills = screen.getByRole("button", { name: "技能" });
-  expect(newTask.nextElementSibling).toBe(contextEntry);
-  expect(contextEntry.nextElementSibling).toBe(skills);
+  const primaryNav = screen.getByRole("group", { name: "主导航" });
+  expect(newTask.nextElementSibling).toBe(primaryNav);
+  expect(within(primaryNav).getAllByRole("button")).toEqual([
+    contextEntry,
+    skills,
+    screen.getByRole("button", { name: "定时任务" }),
+  ]);
   fireEvent.click(contextEntry);
   expect(value.setModal).toHaveBeenCalledWith("context");
   view.rerender(<Sidebar state={{ ...value, modal: "context" }} />);
