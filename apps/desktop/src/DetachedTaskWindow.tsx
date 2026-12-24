@@ -23,7 +23,7 @@ import {
   SideChat,
   sideDraftKey,
 } from "./SideChat";
-import { admissionEntries } from "./sendAdmission";
+import { shouldTransferAdmission } from "./sendAdmission";
 import { SideChatRecoveryDialog } from "./SideChatRecoveryDialog";
 import { SshPasswordDialog } from "./SshPasswordDialog";
 import { StatusCenter } from "./StatusCenter";
@@ -852,6 +852,11 @@ export function DetachedTaskWindow({
         const dockReq = envelope.request;
         if (dockReq?.kind !== "tab") return;
         try {
+          if (dockingRef.current) {
+            throw new Error(
+              "任务窗口正在移回主窗口，请稍后再将任务分支移回；当前窗口和草稿会保留",
+            );
+          }
           if (dockReq.tab.kind === "sideChat") {
             const sid = sideChatId(dockReq.tab.id);
             if (sid) {
@@ -1028,7 +1033,7 @@ export function DetachedTaskWindow({
           sideDrafts[key] = sideDraft;
         }
         const sideAdm = exportSideAdmissionHandoff(drafts, key);
-        if (admissionEntries(sideAdm).length > 0) {
+        if (shouldTransferAdmission(sideAdm)) {
           sideAdmissions[key] = sideAdm;
         }
       }
@@ -1081,7 +1086,7 @@ export function DetachedTaskWindow({
           capturedSideKey = key;
           capturedSideDraft = draft;
           const sideAdmission = exportSideAdmissionHandoff(drafts, key);
-          if (admissionEntries(sideAdmission).length > 0) {
+          if (shouldTransferAdmission(sideAdmission)) {
             initialSideAdmission = sideAdmission;
           }
         }

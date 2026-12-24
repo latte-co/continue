@@ -832,6 +832,70 @@ describe("DetachedTabWindow StrictMode resilience and Design Canvas scope isolat
     expect(request.sideDraft).toBeUndefined();
   });
 
+  it("transfers SideChat generation on dock-back when no admissions remain", async () => {
+    const label = "detached-77777777-8888-4999-9aaa-bbbbbbbbbbbb";
+    installMockTauriInternals(label);
+    const parentSess = sampleSession();
+    const sideId = "side-empty-generation";
+    const { connect } = await import("./api");
+    vi.mocked(connect).mockResolvedValue({
+      kind: "hello",
+      version: 1,
+      server_id: "srv-test",
+      agents: [],
+      side_chat_controls: true,
+      claude_side_chat: true,
+    } as never);
+
+    render(
+      <DetachedTabWindow
+        windowLabel={label}
+        payload={{
+          kind: "tab",
+          workspaceId: parentSess.id,
+          hostId: "local",
+          hostName: "本机",
+          parentProjectId: "proj-1",
+          project: { id: "proj-1", name: "continue", path: "/repo" },
+          sessionId: parentSess.id,
+          session: parentSess,
+          tabId: `sideChat:${sideId}`,
+          tabKind: "sideChat",
+          tabTitle: "已确认消息分支",
+          tab: {
+            id: `sideChat:${sideId}`,
+            kind: "sideChat",
+            draft: false,
+            title: "已确认消息分支",
+          },
+          initialSideAdmission: {
+            version: 1,
+            generation: 4,
+            sends: [],
+          },
+        }}
+      />,
+    );
+
+    fireEvent.click(await screen.findByRole("button", { name: "移回主窗口" }));
+    await waitFor(() => {
+      expect(mocks.invoke).toHaveBeenCalledWith(
+        "dock_detached_window",
+        {
+          request: expect.objectContaining({
+            kind: "tab",
+            sideAdmission: {
+              version: 1,
+              generation: 4,
+              sends: [],
+            },
+          }),
+        },
+        undefined,
+      );
+    });
+  });
+
   it("routes internal Markdown web links from a detached SideChat to the parent workspace without mutating single-tab identity", async () => {
     const label = "detached-55555555-6666-4777-8888-999999999999";
     installMockTauriInternals(label);

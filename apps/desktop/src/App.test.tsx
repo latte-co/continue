@@ -13,6 +13,8 @@ import {
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import App from "./App";
 import * as api from "./api";
+import * as detachedWindows from "./detachedWindows";
+import { adoptSideAdmission, sideDraftKey } from "./SideChat";
 import type { AssistantDetailPayload } from "./protocol";
 import type { Workbench } from "./useWorkbench";
 const mocks = vi.hoisted(() => ({
@@ -22,6 +24,9 @@ const mocks = vi.hoisted(() => ({
   selectAssistant: undefined as
     ((hostId: string, assistantId: string) => void) | undefined,
   workspaceSideChat: vi.fn(),
+  detachTab: undefined as
+    | ((tab: { id: string; kind: "sideChat" }, title: string) => Promise<void>)
+    | undefined,
   queuedPredictionCapture: undefined as
     Workbench["captureQueuedPredictionRetirement"] | undefined,
 }));
@@ -70,12 +75,18 @@ vi.mock("./Workspace", () => ({
     statusCenter,
     conversationActions,
     canOpenSideChat,
+    onDetachTab,
   }: {
     statusCenter: ReactNode;
     conversationActions: ReactNode;
     canOpenSideChat?: boolean;
+    onDetachTab?: (
+      tab: { id: string; kind: "sideChat" },
+      title: string,
+    ) => Promise<void>;
   }) => {
     mocks.workspaceSideChat(canOpenSideChat);
+    mocks.detachTab = onDetachTab;
     return mocks.state.panel && mocks.state.workspace.expanded ? (
       <header data-testid="merged-header">
         {statusCenter}
@@ -180,6 +191,63 @@ it("offers Claude side chat through the workspace without adding a title bar but
   expect(mocks.workspaceSideChat).toHaveBeenLastCalledWith(true);
   expect(screen.queryByRole("button", { name: "打开任务分支" })).toBeNull();
 });
+it("transfers a nonzero SideChat send generation even after all admissions settle", async () => {
+  mocks.state = {
+    ...mocks.state,
+    session: { id: "main", project_id: "p", agent: "claude" },
+    workspace: {
+      ...mocks.state.workspace,
+      expanded: true,
+      current: "sideChat:side-empty-generation",
+      tabs: [
+        {
+          id: "sideChat:side-empty-generation",
+          kind: "sideChat",
+          title: "Branch",
+        },
+      ],
+    },
+    resolveAndOpenSession: vi.fn(),
+    agentSessionState: vi.fn(),
+    agentSessionTransitions: {},
+    supportsSideChat: true,
+  } as unknown as Workbench;
+  const opened = vi
+    .spyOn(detachedWindows, "openDetachedWindow")
+    .mockResolvedValue({
+      label: "detached-test",
+      reused: false,
+      handoffId: "handoff-generation",
+      windows: [],
+    });
+  render(<App />);
+  const drafts = mocks.drafts!;
+  const key = sideDraftKey("local", "main", "side-empty-generation");
+  adoptSideAdmission(drafts, key, drafts.get(key), {
+    version: 1,
+    generation: 4,
+    sends: [],
+  });
+
+  await act(async () => {
+    await mocks.detachTab?.(
+      { id: "sideChat:side-empty-generation", kind: "sideChat" },
+      "Branch",
+    );
+  });
+
+  expect(opened).toHaveBeenCalledWith(
+    expect.objectContaining({
+      initialSideAdmission: {
+        version: 1,
+        generation: 4,
+        sends: [],
+      },
+    }),
+    undefined,
+  );
+});
+
 it("keeps one status entry accessible with the sidebar collapsed and when the workspace is merged", () => {
   const view = render(<App />);
   expect(screen.getAllByRole("button", { name: "状态提示（1）" })).toHaveLength(

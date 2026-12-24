@@ -37,7 +37,7 @@ import {
   SideChat,
   sideDraftKey,
 } from "./SideChat";
-import { admissionEntries } from "./sendAdmission";
+import { shouldTransferAdmission } from "./sendAdmission";
 import { SideChatPaneShell } from "./SideChatPaneShell";
 import { SideChatRenameDialog } from "./SideChatRenameDialog";
 import { SiteIcon } from "./SiteIcon";
@@ -835,7 +835,7 @@ export function DetachedTabWindow({
         capturedSideDraft = draft;
         if (isDraftNonEmpty(draft)) sideDraft = draft;
         const admission = exportSideAdmissionHandoff(drafts, sKey);
-        if (admissionEntries(admission).length > 0) sideAdmission = admission;
+        if (shouldTransferAdmission(admission)) sideAdmission = admission;
       }
     }
     dockingRef.current = true;

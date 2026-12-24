@@ -50,7 +50,7 @@ import {
   SideChat,
   sideDraftKey,
 } from "./SideChat";
-import { admissionEntries } from "./sendAdmission";
+import { shouldTransferAdmission } from "./sendAdmission";
 import { Conversation } from "./Conversation";
 import { isMarkdownFile } from "./FileTextView";
 import type { HtmlPreviewRequest } from "./messageActions";
@@ -922,7 +922,7 @@ export default function App() {
             sideDraftsPayload[sKey] = sDraft;
           }
           const sideAdm = exportSideAdmissionHandoff(drafts, sKey);
-          if (admissionEntries(sideAdm).length > 0) {
+          if (shouldTransferAdmission(sideAdm)) {
             sideAdmissionsPayload[sKey] = sideAdm;
           }
         }
@@ -1035,7 +1035,7 @@ export default function App() {
           capturedSideKey = key;
           capturedSideDraft = draft;
           const sideAdmission = exportSideAdmissionHandoff(drafts, key);
-          if (admissionEntries(sideAdmission).length > 0) {
+          if (shouldTransferAdmission(sideAdmission)) {
             initialSideAdmission = sideAdmission;
           }
         }

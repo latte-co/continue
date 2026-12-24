@@ -12,7 +12,10 @@ import { readStorageItem } from "./storageMigration";
 import {
   admissionEntries,
   admissionHandoff,
+  admissionText,
+  admissionTexts,
   canFinalizeAdmissionHandoff,
+  internAdmissionTexts,
   type SendAdmissionState,
 } from "./sendAdmission";
 import {
@@ -2247,9 +2250,11 @@ export function useWorkbench(options?: WorkbenchOptions) {
           permission_mode: permission_mode!,
         };
       });
+      const interned = internAdmissionTexts(sends);
       return admissionHandoff(
         sendGenerations.current.get(sessionKey) ?? 0,
-        sends,
+        interned.entries,
+        interned.texts,
       );
     },
     [],
@@ -2270,6 +2275,7 @@ export function useWorkbench(options?: WorkbenchOptions) {
         typeof transfer.generation === "number"
           ? transfer.generation
           : 0;
+      const texts = admissionTexts(transfer);
       sendGenerations.current.set(
         sessionKey,
         Math.max(
@@ -2286,16 +2292,18 @@ export function useWorkbench(options?: WorkbenchOptions) {
         const clearDraftOnAdmission =
           snapshot.clearDraftOnAdmission ?? Boolean(adoptedDraft);
         const submittedDraft = clearDraftOnAdmission ? adoptedDraft : undefined;
+        const text = snapshot.text ?? admissionText(texts, snapshot.text_ref);
         const retryable =
-          snapshot.retryable ??
-          ("text" in snapshot && snapshot.text !== undefined);
+          (snapshot.retryable ?? text !== undefined) && text !== undefined;
         const entryGeneration =
           snapshot.generation ??
           (index === snapshots.length - 1
             ? handoffGeneration || undefined
             : undefined);
+        const { text_ref: _textRef, ...evidence } = snapshot;
         pendingSends.current.set(snapshot.id, {
-          ...snapshot,
+          ...evidence,
+          text,
           generation: entryGeneration,
           sessionKey,
           submittedDraft,
@@ -6078,12 +6086,12 @@ export function useWorkbench(options?: WorkbenchOptions) {
         sessionId: target.id,
         confirmed: false,
       };
-      receipt =
-        previousAdmission === "ambiguous"
-          ? (sendReceipts.current.get(id) ?? nextReceipt)
-          : nextReceipt;
-      if (receipt !== nextReceipt && !receipt.onLateAdmission)
-        receipt.onLateAdmission = callbacks?.onLateAdmission;
+      receipt = nextReceipt;
+      const previousReceipt = sendReceipts.current.get(id);
+      if (previousAdmission === "ambiguous" && previousReceipt) {
+        receipt.onLateAdmission =
+          previousReceipt.onLateAdmission ?? callbacks?.onLateAdmission;
+      }
       sendReceipts.current.set(id, receipt);
       const admission = await request(hostId, {
         method: "send_queued",

@@ -100,7 +100,8 @@ interface PendingSendEvidence {
 }
 
 export interface PendingSendSnapshot extends PendingSendEvidence {
-  text: string;
+  text?: string;
+  text_ref?: number;
   model: string | null;
   effort: Effort | null;
   permission_mode: string | null;
@@ -108,6 +109,7 @@ export interface PendingSendSnapshot extends PendingSendEvidence {
 
 export interface PendingSendEvidenceSnapshot extends PendingSendEvidence {
   text?: never;
+  text_ref?: never;
   model?: never;
   effort?: never;
   permission_mode?: never;
