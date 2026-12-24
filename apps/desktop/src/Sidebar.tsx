@@ -592,10 +592,7 @@ export function Sidebar({
     return sessionSidebarActivity(s, {
       hostConnected: sConnected,
       agentOpen: sLiveState === "open",
-      activeTasks:
-        isSelected && sLiveState !== "unknown" && sLiveState !== "error"
-          ? activeSessionTaskState
-          : undefined,
+      activeTasks: isSelected ? activeSessionTaskState : undefined,
     });
   };
   const contextSession = sessionContext?.session;

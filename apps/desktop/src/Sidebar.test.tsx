@@ -1898,6 +1898,43 @@ it("reconciles in-flight manual project expansion fetches with newer HOST_SESSIO
   );
 });
 
+it("keeps confirmed running background tasks visible when the selected Agent open state is unknown", () => {
+  const selected = {
+    ...session("completed", true),
+    agent_session_open: undefined,
+  };
+  render(
+    <Sidebar
+      state={{
+        ...state([selected]),
+        agentSessionState: () => "unknown",
+      }}
+      subagents={{
+        tasks: [],
+        backgroundTasks: [
+          {
+            id: "bg-running",
+            native_id: "bg-running",
+            tool_use_id: "tool-1",
+            title: "Running background work",
+            status: "running",
+            summary: null,
+            started_at: 1,
+            updated_at: 2,
+          },
+        ],
+        loading: false,
+        error: "",
+        truncated: false,
+      }}
+    />,
+  );
+
+  const row = screen.getByRole("button", { name: "Task" });
+  expect(within(row).getByRole("img", { name: "后台执行中" })).toBeTruthy();
+  expect(within(row).queryByRole("img", { name: "未读" })).toBeNull();
+});
+
 it("transitions side-chat running and background-task signals into unread solid dots on rows and collapsed folders", () => {
   // 1. Side chat running (`•••`) on a settled conversation -> completes (`unread: true`) -> unread solid dot (`●`),
   // including when the parent conversation itself is in `ready` or `stopped` state.
