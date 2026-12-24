@@ -50,6 +50,7 @@ export function TerminalPane({
     busy: terminal.foreground_busy,
   });
   const [error, setError] = useState("");
+  const errorSource = useRef<"read" | "other" | null>(null);
   const [revision, retry] = useState(0);
   const [ready, setReady] = useState(false);
   const [finished, setFinished] = useState(false);
@@ -67,6 +68,7 @@ export function TerminalPane({
         label: "重新连接",
         run: () => {
           setRetrying(true);
+          errorSource.current = null;
           setError("");
           retry((value) => value + 1);
         },
@@ -149,6 +151,7 @@ export function TerminalPane({
       const input = (data: Uint8Array): boolean => {
         if (!writable.current) return false;
         if (pending.current + data.length > 64 * 1024) {
+          errorSource.current = "other";
           setError("输入过多，尚未发送的内容已丢弃。请检查终端后继续。");
           writable.current = false;
           return false;
@@ -167,6 +170,7 @@ export function TerminalPane({
             wakePollRef.current?.();
           } catch (e) {
             writable.current = false;
+            errorSource.current = "other";
             setError(`输入可能部分送达，未自动重发。${message(e)}`);
           } finally {
             pending.current -= data.length;
@@ -221,7 +225,10 @@ export function TerminalPane({
         });
         last = dimensions;
       } catch (e) {
-        if (!disposed) setError(message(e));
+        if (!disposed) {
+          errorSource.current = "other";
+          setError(message(e));
+        }
       } finally {
         resizing = false;
       }
@@ -268,6 +275,7 @@ export function TerminalPane({
     let disposed = false;
     let timer: ReturnType<typeof setTimeout>;
     let idleDelayMs = 80;
+    let readFailures = 0;
     const poll = async () => {
       if (polling.current) {
         timer = setTimeout(() => void poll(), 80);
@@ -283,6 +291,11 @@ export function TerminalPane({
         if (disposed) return;
         if (response.kind !== "terminal_output")
           throw new Error("终端响应格式不匹配");
+        readFailures = 0;
+        if (errorSource.current === "read") {
+          errorSource.current = null;
+          setError("");
+        }
         if (response.truncated) {
           instance.current?.term.reset();
           setLost(true);
@@ -325,7 +338,17 @@ export function TerminalPane({
           timer = setTimeout(() => void poll(), delay);
         }
       } catch (e) {
-        if (!disposed) setError(message(e));
+        if (!disposed) {
+          if (errorSource.current !== "other") {
+            errorSource.current = "read";
+            setError(message(e));
+          }
+          readFailures = Math.min(readFailures + 1, 6);
+          // A read failure does not prove that the terminal or transport is gone.
+          // Retry observation only; terminal input is never replayed here.
+          const delay = Math.min(5000, 200 * 2 ** (readFailures - 1));
+          timer = setTimeout(() => void poll(), delay);
+        }
       } finally {
         polling.current = false;
         if (!disposed) setRetrying(false);

@@ -31,6 +31,7 @@ import { executionStatus } from "./executionStatus";
 import { hasRepeatedOutput } from "./repeatedOutput";
 import { QuestionCard } from "./QuestionCard";
 import { ApprovalCard } from "./ApprovalCard";
+import { useIndependentSendConfirmation } from "./SendRecovery";
 import { activityTranscript } from "./activity";
 import { ComposerAction } from "./ComposerAction";
 import {
@@ -145,6 +146,7 @@ interface Props {
   ) => void;
   openModelSettings?: () => void;
   drafts: DraftStore;
+  interactionLocked?: boolean;
   agent?: AgentInfo;
   agents?: AgentInfo[];
   selectAgent?: (id: string) => void;
@@ -275,12 +277,14 @@ function submissionCallbacks(
   hostId: string,
   submitted: Submission,
   beforeSend?: (sessionId: string) => Promise<void>,
+  confirmIndependentSend?: () => Promise<boolean>,
 ): SendCallbacks | undefined {
   if (submitted.preserveDraft) {
-    return beforeSend ? { beforeSend } : undefined;
+    return { beforeSend, confirmIndependentSend };
   }
   return {
     beforeSend,
+    confirmIndependentSend,
     onSessionCreated(sessionId, created) {
       if (submitted.key !== "new-task") return;
       const scopedSubmittedCanvas = readScopedCanvasTask(
@@ -338,13 +342,17 @@ function submissionCallbacks(
       submitted.draft = adoptedDraft;
     },
     onLateAdmission() {
-      clearSubmittedDraft(
-        drafts,
-        submitted.key,
-        submitted.draft,
-        submitted.hostId,
-        submitted.projectId,
-      );
+      if (submitted.key === "new-task") {
+        clearSubmittedDraft(
+          drafts,
+          submitted.key,
+          submitted.draft,
+          submitted.hostId,
+          submitted.projectId,
+        );
+      } else {
+        drafts.clearAfterAdmission(submitted.key, submitted.draft);
+      }
     },
     readSubmittedDraft() {
       return submitted.draft;
@@ -399,6 +407,7 @@ export function Conversation({
   registerDirectSubmit,
   openModelSettings,
   drafts,
+  interactionLocked = false,
   agent,
   agents = [],
   selectAgent,
@@ -548,6 +557,8 @@ export function Conversation({
     composerRef.current?.insertInlineQuote(quote);
   }, []);
   const [sending, setSending] = useState(false);
+  const { confirmIndependentSend, independentSendDialog } =
+    useIndependentSendConfirmation();
   const [queueEdits, setQueueEdits] = useState<ReadonlyMap<string, number>>(
     () => new Map(),
   );
@@ -1066,6 +1077,8 @@ export function Conversation({
   ): Promise<boolean> {
     if (
       !prompt.trim() ||
+      interactionLocked ||
+      drafts.isFrozen(draftKey) ||
       editingScope.current !== draftKey ||
       (!options?.preserveDraft && !drafts.isCurrent(draftKey, draft)) ||
       sending ||
@@ -1102,7 +1115,13 @@ export function Conversation({
         permissionMode,
         effectiveSelection ?? undefined,
         effectiveSelection ? effectiveName : undefined,
-        submissionCallbacks(drafts, hostId, submitted, options?.beforeSend),
+        submissionCallbacks(
+          drafts,
+          hostId,
+          submitted,
+          options?.beforeSend,
+          confirmIndependentSend,
+        ),
       );
       if (accepted) {
         if (!submitted.preserveDraft) {
@@ -2376,7 +2395,8 @@ export function Conversation({
           disabled={
             (!projectName && !session && !supportsManagedWorkspaces) ||
             !!session?.archived ||
-            queueEditing
+            queueEditing ||
+            interactionLocked
           }
           sending={sending}
           concealSubmitted={concealSubmitted}
@@ -2533,6 +2553,7 @@ export function Conversation({
           )}
         />
       </div>
+      {independentSendDialog}
     </section>
   );
 }

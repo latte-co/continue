@@ -72,6 +72,9 @@ const mobileHtml =
   '<!doctype html><html><body><div data-design-id="mobile-card">Mobile</div></body></html>';
 
 beforeEach(() => {
+  // These tests inspect the srcdoc bridge nonce; force the browser fallback
+  // instead of accepting jsdom's optional Blob URL implementation.
+  vi.spyOn(URL, "createObjectURL").mockReturnValue("");
   mocks.request.mockReset();
   mocks.loadSource.mockReset();
   mocks.request.mockImplementation(
@@ -102,6 +105,7 @@ beforeEach(() => {
 
 afterEach(() => {
   cleanup();
+  vi.restoreAllMocks();
 });
 
 describe("DesignCanvasPane", () => {
@@ -1364,5 +1368,148 @@ describe("DesignCanvasPane", () => {
       (screen.getByLabelText("设计修改任务描述") as HTMLTextAreaElement).value,
     ).toBe(overComment);
     expect(screen.queryByRole("button", { name: /发送到对话/ })).toBeNull();
+  });
+
+  it("zooms on a plain wheel gesture and leaves dock scrolling and pan-mode gestures alone", async () => {
+    const tab: CanvasTab = {
+      id: "canvas:wheel",
+      kind: "canvas",
+      title: "pricing",
+      source: { type: "file", path: "design/pricing.canvas.json" },
+    };
+    const { container } = render(
+      <DesignCanvasPane
+        hostId="local"
+        project={sampleProject}
+        tab={tab}
+        active
+        connected
+        viewMode="canvas"
+        reloadTrigger={0}
+      />,
+    );
+
+    const viewport = await waitFor(() => {
+      const element = container.querySelector<HTMLDivElement>(
+        ".design-canvas-viewport",
+      );
+      expect(element).not.toBeNull();
+      return element!;
+    });
+    vi.spyOn(viewport, "getBoundingClientRect").mockReturnValue({
+      x: 0,
+      y: 0,
+      left: 0,
+      top: 0,
+      right: 1000,
+      bottom: 600,
+      width: 1000,
+      height: 600,
+      toJSON: () => ({}),
+    } as DOMRect);
+    const readout = () => screen.getByRole("button", { name: "适应画布" });
+    const initialScale = readout().querySelector("span")!.textContent;
+
+    const zoomEvent = new WheelEvent("wheel", {
+      deltaY: -100,
+      deltaMode: 0,
+      clientX: 300,
+      clientY: 200,
+      bubbles: true,
+      cancelable: true,
+    });
+    act(() => viewport.dispatchEvent(zoomEvent));
+    expect(zoomEvent.defaultPrevented).toBe(true);
+    await waitFor(() =>
+      expect(readout().querySelector("span")!.textContent).not.toBe(
+        initialScale,
+      ),
+    );
+
+    const zoomedScale = readout().querySelector("span")!.textContent;
+    const dockEvent = new WheelEvent("wheel", {
+      deltaY: -100,
+      bubbles: true,
+      cancelable: true,
+    });
+    act(() => screen.getByRole("toolbar").dispatchEvent(dockEvent));
+    expect(dockEvent.defaultPrevented).toBe(false);
+    expect(readout().querySelector("span")!.textContent).toBe(zoomedScale);
+
+    const iframe = container.querySelector("iframe")!;
+    vi.spyOn(iframe, "getBoundingClientRect").mockReturnValue({
+      x: 100,
+      y: 50,
+      left: 100,
+      top: 50,
+      right: 660,
+      bottom: 410,
+      width: 560,
+      height: 360,
+      toJSON: () => ({}),
+    } as DOMRect);
+    act(() => {
+      window.dispatchEvent(
+        new MessageEvent("message", {
+          source: iframe.contentWindow,
+          data: {
+            channel: CANVAS_CHANNEL,
+            version: CANVAS_PROTOCOL_VERSION,
+            nonce: iframe
+              .getAttribute("srcdoc")
+              ?.match(/var NONCE="([^"]+)"/)?.[1],
+            type: "wheel",
+            deltaX: 0,
+            deltaY: -100,
+            deltaMode: 0,
+            ctrlKey: false,
+            metaKey: false,
+            anchorX: 0.5,
+            anchorY: 0.5,
+          },
+        }),
+      );
+    });
+    await waitFor(() =>
+      expect(readout().querySelector("span")!.textContent).not.toBe(
+        zoomedScale,
+      ),
+    );
+    const frameZoomScale = readout().querySelector("span")!.textContent;
+
+    fireEvent.click(screen.getByRole("radio", { name: "平移" }));
+    const stage = container.querySelector<HTMLDivElement>(
+      ".design-canvas-stage",
+    )!;
+    const beforePan = stage.style.transform;
+    const panEvent = new WheelEvent("wheel", {
+      deltaX: 20,
+      deltaY: 40,
+      bubbles: true,
+      cancelable: true,
+    });
+    act(() => viewport.dispatchEvent(panEvent));
+    expect(panEvent.defaultPrevented).toBe(true);
+    expect(readout().querySelector("span")!.textContent).toBe(frameZoomScale);
+    await waitFor(() => expect(stage.style.transform).not.toBe(beforePan));
+
+    const beforeHorizontalPan = stage.style.transform;
+    const horizontalEvent = new WheelEvent("wheel", {
+      deltaX: 30,
+      deltaY: 0,
+      bubbles: true,
+      cancelable: true,
+    });
+    act(() => viewport.dispatchEvent(horizontalEvent));
+    expect(horizontalEvent.defaultPrevented).toBe(true);
+    await waitFor(() =>
+      expect(stage.style.transform).not.toBe(beforeHorizontalPan),
+    );
+    expect(readout().querySelector("span")!.textContent).toBe(frameZoomScale);
+
+    fireEvent.keyDown(viewport, { code: "Space" });
+    expect(viewport.getAttribute("data-space-panning")).toBe("true");
+    fireEvent.keyUp(window, { code: "Space" });
+    expect(viewport.hasAttribute("data-space-panning")).toBe(false);
   });
 });

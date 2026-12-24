@@ -55,6 +55,35 @@ it("preserves a draft retargeted to another host even when it has no references"
   store.clear("new-task", submitted);
   expect(store.get("new-task").text).toBe("message");
 });
+it("freezes every draft mutation and applies a deferred admission clear on unfreeze", () => {
+  const store = new DraftStore();
+  store.update("task", { text: "snapshot" });
+  const submitted = store.get("task");
+  store.freeze("task");
+
+  store.update("task", { text: "edit during dock" });
+  expect(store.clear("task", submitted)).toBe(false);
+  expect(store.get("task").text).toBe("snapshot");
+  expect(store.clearAfterAdmission("task", submitted)).toBe(true);
+  store.unfreeze("task");
+
+  expect(store.get("task").text).toBe("");
+  store.update("task", { text: "editing restored" });
+  expect(store.get("task").text).toBe("editing restored");
+});
+
+it("does not clear a newer draft when a stale admission clear is deferred", () => {
+  const store = new DraftStore();
+  store.update("task", { text: "old A" });
+  const old = store.get("task");
+  store.update("task", { text: "new B" });
+  store.freeze("task");
+
+  expect(store.clearAfterAdmission("task", old)).toBe(false);
+  store.unfreeze("task");
+  expect(store.get("task").text).toBe("new B");
+});
+
 it("retains newly selected references when a prior message is accepted", () => {
   const store = new DraftStore();
   store.update("task", { text: "message" });

@@ -22,11 +22,14 @@ vi.mock("@tauri-apps/api/core", () => ({
 
 beforeEach(() => {
   tauriMocks.invoke.mockReset();
+  // The nonce assertions below target the srcdoc fallback, not Blob URLs.
+  vi.spyOn(URL, "createObjectURL").mockReturnValue("");
   vi.useFakeTimers();
 });
 
 afterEach(() => {
   delete (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__;
+  vi.restoreAllMocks();
   vi.useRealTimers();
   cleanup();
 });

@@ -10,6 +10,7 @@ import {
   currentWebviewEventTarget,
 } from "./tauriEventTarget";
 import type { WorkspaceTab } from "./workspaceState";
+import type { AdmissionTransfer, SendAdmissionState } from "./sendAdmission";
 
 export function hasTauriRuntime(): boolean {
   return (
@@ -88,15 +89,49 @@ export function readDetachedWindowLabelFromLocation(
 
 export type DetachedKind = "task" | "tab";
 
-export interface PendingSendSnapshot {
+interface PendingSendEvidence {
   id: string;
-  text: string;
+  generation?: number;
+  admission?: SendAdmissionState;
+  /** False for direct/preserved-draft sends, whose acceptance must not clear the editor. */
+  clearDraftOnAdmission?: boolean;
+  /** False when the submitted draft had already been edited before handoff. */
+  retryable?: boolean;
+}
+
+export interface PendingSendSnapshot extends PendingSendEvidence {
+  text?: string;
+  text_ref?: number;
   model: string | null;
   effort: Effort | null;
   permission_mode: string | null;
 }
 
+export interface PendingSendEvidenceSnapshot extends PendingSendEvidence {
+  text?: never;
+  text_ref?: never;
+  model?: never;
+  effort?: never;
+  permission_mode?: never;
+  retryable: false;
+}
+
+export type PendingSendTransfer = AdmissionTransfer<
+  PendingSendSnapshot | PendingSendEvidenceSnapshot
+>;
+
 export type SideAdmissionSnapshot = Extract<Request, { method: "send" }>;
+export interface SideAdmissionHandoffEntry {
+  id?: string;
+  generation?: number;
+  request?: SideAdmissionSnapshot;
+  admission?: SendAdmissionState;
+  clearDraftOnAdmission: boolean;
+  retryable: boolean;
+}
+export type SideAdmissionTransfer = AdmissionTransfer<
+  SideAdmissionSnapshot | SideAdmissionHandoffEntry
+>;
 
 export interface DetachedTaskInitPayload {
   kind: "task";
@@ -111,8 +146,8 @@ export interface DetachedTaskInitPayload {
   title: string;
   initialDraft?: Draft;
   sideDrafts?: Record<string, Draft>;
-  pendingSend?: PendingSendSnapshot;
-  sideAdmissions?: Record<string, SideAdmissionSnapshot>;
+  pendingSend?: PendingSendTransfer;
+  sideAdmissions?: Record<string, SideAdmissionTransfer>;
 }
 
 export interface DetachedTabInitPayload {
@@ -132,7 +167,7 @@ export interface DetachedTabInitPayload {
   tabTitle: string;
   tab: WorkspaceTab;
   initialSideDraft?: Draft;
-  initialSideAdmission?: SideAdmissionSnapshot;
+  initialSideAdmission?: SideAdmissionTransfer;
 }
 
 export type DetachedWindowPayload =
@@ -200,8 +235,8 @@ export type DockBackRequest =
       sessionId: string;
       draft?: Draft;
       sideDrafts?: Record<string, Draft>;
-      pendingSend?: PendingSendSnapshot;
-      sideAdmissions?: Record<string, SideAdmissionSnapshot>;
+      pendingSend?: PendingSendTransfer;
+      sideAdmissions?: Record<string, SideAdmissionTransfer>;
     }
   | {
       kind: "tab";
@@ -211,7 +246,7 @@ export type DockBackRequest =
       sessionId?: string;
       tab: WorkspaceTab;
       sideDraft?: Draft;
-      sideAdmission?: SideAdmissionSnapshot;
+      sideAdmission?: SideAdmissionTransfer;
     };
 
 export interface DockEventEnvelope {

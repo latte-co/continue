@@ -14,7 +14,9 @@ import { DetachedTabWindow } from "./DetachedTabWindow";
 import { DraftStore } from "./drafts";
 import {
   adoptSideAdmission,
+  clearSideAdmissionIfRequest,
   exportSideAdmission,
+  exportSideAdmissionHandoff,
   sideDraftKey,
 } from "./SideChat";
 import {
@@ -660,6 +662,68 @@ describe("DetachedTabWindow StrictMode resilience and Design Canvas scope isolat
     expect(destDrafts.get(key).text).toBe("迁移后修改为 B");
   });
 
+  it("preserves per-request draft ownership when multiple admissions change windows", () => {
+    const drafts = new DraftStore();
+    const key = sideDraftKey("local", "sess-parent", "side-ownership");
+    const request = (requestId: string) => ({
+      method: "send" as const,
+      session_id: "side-ownership",
+      request_id: requestId,
+      text: requestId,
+      model: null,
+      effort: null,
+      permission_mode: null,
+    });
+    const transfer = {
+      version: 1 as const,
+      generation: 3,
+      sends: [
+        {
+          request: request("req-preserved-draft"),
+          clearDraftOnAdmission: false,
+          retryable: false,
+        },
+        {
+          request: request("req-submitted-draft"),
+          clearDraftOnAdmission: true,
+          retryable: true,
+        },
+      ],
+    };
+
+    adoptSideAdmission(drafts, key, drafts.get(key), transfer);
+    const exported = exportSideAdmissionHandoff(drafts, key);
+    expect(exported).toMatchObject({
+      generation: 3,
+      sends: [
+        {
+          id: "req-preserved-draft",
+          clearDraftOnAdmission: false,
+          retryable: false,
+        },
+        {
+          request: { request_id: "req-submitted-draft" },
+          clearDraftOnAdmission: true,
+          retryable: true,
+        },
+      ],
+    });
+
+    const destination = new DraftStore();
+    adoptSideAdmission(destination, key, destination.get(key), exported);
+    const clearDraft = vi.fn(() => false);
+    expect(
+      clearSideAdmissionIfRequest(destination, key, exported, clearDraft),
+    ).toBe(false);
+    expect(clearDraft).toHaveBeenCalledTimes(1);
+    expect(
+      clearSideAdmissionIfRequest(destination, key, exported, () => true),
+    ).toBe(true);
+    expect(exportSideAdmissionHandoff(destination, key)).toMatchObject({
+      sends: [],
+    });
+  });
+
   it("overwrites empty leftover draft records on handoff while rejecting conflicting non-empty drafts", () => {
     const drafts = new DraftStore();
     const key = JSON.stringify(["local", "sess-1"]);
@@ -683,6 +747,153 @@ describe("DetachedTabWindow StrictMode resilience and Design Canvas scope isolat
     });
     expect(conflict.ok).toBe(false);
     expect(drafts.get(key).text).toBe("独立窗口新未发送草稿");
+  });
+
+  it("preserves multiple draft-independent SideChat admissions through initial adoption and dock-back", async () => {
+    const label = "detached-66666666-7777-4888-8999-aaaaaaaaaaaa";
+    installMockTauriInternals(label);
+    const parentSess = sampleSession();
+    const sideId = "side-admission-only";
+    const send = (requestId: string, text: string) => ({
+      method: "send" as const,
+      session_id: sideId,
+      request_id: requestId,
+      text,
+      model: null,
+      effort: null,
+      permission_mode: null,
+    });
+    const { connect } = await import("./api");
+    vi.mocked(connect).mockResolvedValue({
+      kind: "hello",
+      version: 1,
+      server_id: "srv-test",
+      agents: [],
+      side_chat_controls: true,
+      claude_side_chat: true,
+    } as never);
+
+    render(
+      <DetachedTabWindow
+        windowLabel={label}
+        payload={{
+          kind: "tab",
+          workspaceId: parentSess.id,
+          hostId: "local",
+          hostName: "本机",
+          parentProjectId: "proj-1",
+          project: { id: "proj-1", name: "continue", path: "/repo" },
+          sessionId: parentSess.id,
+          session: parentSess,
+          tabId: `sideChat:${sideId}`,
+          tabKind: "sideChat",
+          tabTitle: "仅待确认请求",
+          tab: {
+            id: `sideChat:${sideId}`,
+            kind: "sideChat",
+            draft: false,
+            title: "仅待确认请求",
+          },
+          initialSideAdmission: {
+            version: 1,
+            generation: 2,
+            sends: [send("req-a", "A"), send("req-b", "B")],
+          },
+        }}
+      />,
+    );
+
+    fireEvent.click(await screen.findByRole("button", { name: "移回主窗口" }));
+    await waitFor(() => {
+      expect(mocks.invoke).toHaveBeenCalledWith(
+        "dock_detached_window",
+        {
+          request: expect.objectContaining({
+            kind: "tab",
+            sideAdmission: expect.objectContaining({
+              sends: [
+                expect.objectContaining({
+                  request: expect.objectContaining({ request_id: "req-a" }),
+                }),
+                expect.objectContaining({
+                  request: expect.objectContaining({ request_id: "req-b" }),
+                }),
+              ],
+            }),
+          }),
+        },
+        undefined,
+      );
+    });
+    const dockCall = mocks.invoke.mock.calls.find(
+      ([cmd]) => cmd === "dock_detached_window",
+    );
+    const request = dockCall?.[1]?.request;
+    expect(request.sideDraft).toBeUndefined();
+  });
+
+  it("transfers SideChat generation on dock-back when no admissions remain", async () => {
+    const label = "detached-77777777-8888-4999-9aaa-bbbbbbbbbbbb";
+    installMockTauriInternals(label);
+    const parentSess = sampleSession();
+    const sideId = "side-empty-generation";
+    const { connect } = await import("./api");
+    vi.mocked(connect).mockResolvedValue({
+      kind: "hello",
+      version: 1,
+      server_id: "srv-test",
+      agents: [],
+      side_chat_controls: true,
+      claude_side_chat: true,
+    } as never);
+
+    render(
+      <DetachedTabWindow
+        windowLabel={label}
+        payload={{
+          kind: "tab",
+          workspaceId: parentSess.id,
+          hostId: "local",
+          hostName: "本机",
+          parentProjectId: "proj-1",
+          project: { id: "proj-1", name: "continue", path: "/repo" },
+          sessionId: parentSess.id,
+          session: parentSess,
+          tabId: `sideChat:${sideId}`,
+          tabKind: "sideChat",
+          tabTitle: "已确认消息分支",
+          tab: {
+            id: `sideChat:${sideId}`,
+            kind: "sideChat",
+            draft: false,
+            title: "已确认消息分支",
+          },
+          initialSideAdmission: {
+            version: 1,
+            generation: 4,
+            sends: [],
+          },
+        }}
+      />,
+    );
+
+    fireEvent.click(await screen.findByRole("button", { name: "移回主窗口" }));
+    await waitFor(() => {
+      expect(mocks.invoke).toHaveBeenCalledWith(
+        "dock_detached_window",
+        {
+          request: expect.objectContaining({
+            kind: "tab",
+            sideAdmission: {
+              version: 1,
+              generation: 4,
+              sends: [],
+            },
+          }),
+        },
+        undefined,
+      );
+    });
   });
 
   it("routes internal Markdown web links from a detached SideChat to the parent workspace without mutating single-tab identity", async () => {

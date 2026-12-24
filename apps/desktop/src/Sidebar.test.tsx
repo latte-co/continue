@@ -1245,8 +1245,13 @@ it("places Context and Skills directly below New task as primary navigation entr
   const newTask = screen.getByRole("button", { name: /新任务/ });
   const contextEntry = screen.getByRole("button", { name: /上下文/ });
   const skills = screen.getByRole("button", { name: "技能" });
-  expect(newTask.nextElementSibling).toBe(contextEntry);
-  expect(contextEntry.nextElementSibling).toBe(skills);
+  const primaryNav = screen.getByRole("group", { name: "主导航" });
+  expect(newTask.nextElementSibling).toBe(primaryNav);
+  expect(within(primaryNav).getAllByRole("button")).toEqual([
+    contextEntry,
+    skills,
+    screen.getByRole("button", { name: "定时任务" }),
+  ]);
   fireEvent.click(contextEntry);
   expect(value.setModal).toHaveBeenCalledWith("context");
   view.rerender(<Sidebar state={{ ...value, modal: "context" }} />);
@@ -1891,6 +1896,43 @@ it("reconciles in-flight manual project expansion fetches with newer HOST_SESSIO
       agent_session_busy: false,
     }),
   );
+});
+
+it("keeps confirmed running background tasks visible when the selected Agent open state is unknown", () => {
+  const selected = {
+    ...session("completed", true),
+    agent_session_open: undefined,
+  };
+  render(
+    <Sidebar
+      state={{
+        ...state([selected]),
+        agentSessionState: () => "unknown",
+      }}
+      subagents={{
+        tasks: [],
+        backgroundTasks: [
+          {
+            id: "bg-running",
+            native_id: "bg-running",
+            tool_use_id: "tool-1",
+            title: "Running background work",
+            status: "running",
+            summary: null,
+            started_at: 1,
+            updated_at: 2,
+          },
+        ],
+        loading: false,
+        error: "",
+        truncated: false,
+      }}
+    />,
+  );
+
+  const row = screen.getByRole("button", { name: "Task" });
+  expect(within(row).getByRole("img", { name: "后台执行中" })).toBeTruthy();
+  expect(within(row).queryByRole("img", { name: "未读" })).toBeNull();
 });
 
 it("transitions side-chat running and background-task signals into unread solid dots on rows and collapsed folders", () => {

@@ -3,6 +3,7 @@ import { useRef, type ReactNode } from "react";
 export interface SegmentedOption<T extends string = string> {
   value: T;
   label: ReactNode;
+  ariaLabel?: string;
   disabled?: boolean;
 }
 
@@ -68,6 +69,7 @@ export function Segmented<T extends string = string>({
             role={roleType === "radiogroup" ? "radio" : undefined}
             aria-checked={roleType === "radiogroup" ? active : undefined}
             aria-pressed={roleType === "group" ? active : undefined}
+            aria-label={option.ariaLabel}
             disabled={option.disabled}
             data-active={active ? "true" : undefined}
             className="ui-segmented-item"

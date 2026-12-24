@@ -98,12 +98,35 @@ export class DraftStore {
   private drafts = new Map<string, Draft>();
   private versions = new WeakMap<Draft, object>();
   private listeners = new Set<() => void>();
+  private frozenKeys = new Set<string>();
+  private deferredClears = new Map<string, Set<Draft>>();
   get = (key: string): Draft => this.drafts.get(key) ?? empty;
   subscribe = (listener: () => void) => {
     this.listeners.add(listener);
     return () => this.listeners.delete(listener);
   };
+  freeze(key: string) {
+    this.frozenKeys.add(key);
+  }
+  isFrozen(key: string) {
+    return this.frozenKeys.has(key);
+  }
+  unfreeze(key: string) {
+    if (!this.frozenKeys.delete(key)) return;
+    const pending = this.deferredClears.get(key);
+    this.deferredClears.delete(key);
+    for (const submitted of pending ?? []) this.clear(key, submitted);
+  }
+  clearAfterAdmission(key: string, submitted: Draft): boolean {
+    if (!this.isCurrent(key, submitted)) return false;
+    if (!this.frozenKeys.has(key)) return this.clear(key, submitted);
+    const pending = this.deferredClears.get(key) ?? new Set<Draft>();
+    pending.add(submitted);
+    this.deferredClears.set(key, pending);
+    return true;
+  }
   update(key: string, patch: Partial<Draft>) {
+    if (this.frozenKeys.has(key)) return;
     const previous = this.get(key);
     const next = { ...previous, ...patch };
     const sameReferences =
@@ -132,7 +155,7 @@ export class DraftStore {
     this.listeners.forEach((listener) => listener());
   }
   adopt(key: string, draft: Draft) {
-    if (this.drafts.has(key)) return;
+    if (this.frozenKeys.has(key) || this.drafts.has(key)) return;
     this.drafts.set(key, draft);
     this.listeners.forEach((listener) => listener());
   }
@@ -181,10 +204,12 @@ export class DraftStore {
       (this.versions.get(submitted) ?? submitted)
     );
   }
-  clear(key: string, submitted: Draft) {
-    if (!this.isCurrent(key, submitted)) return;
+  clear(key: string, submitted: Draft): boolean {
+    if (this.frozenKeys.has(key) || !this.isCurrent(key, submitted))
+      return false;
     this.drafts.delete(key);
     this.listeners.forEach((listener) => listener());
+    return true;
   }
 }
 export function useDraft(store: DraftStore, key: string) {

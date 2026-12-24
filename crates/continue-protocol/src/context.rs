@@ -6,7 +6,8 @@ use ts_rs::TS;
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "snake_case")]
 pub enum ContextScopeKind {
-    /// User-bound, host-independent tier stored on the desktop local singleton (`global_context.db`).
+    /// Cross-project tier stored in each execution host's state directory (`global_context.db`);
+    /// peer federation provides logical cross-host access rather than one physical desktop database.
     #[default]
     Global,
     /// Shared across sibling Git worktrees on the same host via canonical `git-common-dir`.

@@ -7,6 +7,7 @@ import {
   screen,
 } from "@testing-library/react";
 import { MessageQueue } from "./MessageQueue";
+import { DraftStore } from "./drafts";
 import { renderWithStatus } from "./test/renderWithStatus";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import {
@@ -499,9 +500,17 @@ it.each(["live", "staggered", "early", "reconnect"])(
     });
     for (const text of ["C", "D", "E"])
       await act(async () => {
-        expect(await view.result.current.send(text, null, null, null)).toBe(
-          false,
-        );
+        expect(
+          await view.result.current.send(
+            text,
+            null,
+            null,
+            null,
+            undefined,
+            undefined,
+            { confirmIndependentSend: async () => true },
+          ),
+        ).toBe(false);
       });
     frame.events = [];
     frame.snapshot = ready("F", 70, "Later known source");
@@ -587,7 +596,17 @@ it("updates the blocking fence when a resolved older C is legitimately handed of
   frame.snapshot = ready("F", 50, "Before redispatch");
   await act(async () => vi.advanceTimersByTimeAsync(650));
   await act(async () => {
-    await view.result.current.send("E", null, null, null);
+    await view.result.current.send(
+      "E",
+      null,
+      null,
+      null,
+      undefined,
+      undefined,
+      {
+        confirmIndependentSend: async () => true,
+      },
+    );
   });
   frame.events = [];
   await act(async () => vi.advanceTimersByTimeAsync(650));
@@ -634,7 +653,17 @@ it.each([
     });
     let submitted!: Promise<boolean>;
     await act(async () => {
-      submitted = view.result.current.send("E", null, null, null);
+      submitted = view.result.current.send(
+        "E",
+        null,
+        null,
+        null,
+        undefined,
+        undefined,
+        {
+          confirmIndependentSend: async () => true,
+        },
+      );
     });
     if (timing === "during")
       act(() => view.result.current.captureQueuedPredictionRetirement(id)());
@@ -677,6 +706,9 @@ it.each(["different", "same"])(
           null,
           null,
           null,
+          undefined,
+          undefined,
+          { confirmIndependentSend: async () => true },
         ),
       ).toBe(false);
     });
@@ -720,7 +752,17 @@ it.each(["user", "handoff"])(
     });
     let pending!: Promise<boolean>;
     await act(async () => {
-      pending = view.result.current.send("E", null, null, null);
+      pending = view.result.current.send(
+        "E",
+        null,
+        null,
+        null,
+        undefined,
+        undefined,
+        {
+          confirmIndependentSend: async () => true,
+        },
+      );
     });
     frame.events = [
       fact === "user" ? userEvent(original, 40) : handoffEvent(original, 40),
@@ -786,7 +828,19 @@ it("preserves C handoff40 when a newer E send is explicitly rejected", async () 
   await act(async () => vi.advanceTimersByTimeAsync(650));
   reject = true;
   await act(async () => {
-    expect(await view.result.current.send("E", null, null, null)).toBe(false);
+    expect(
+      await view.result.current.send(
+        "E",
+        null,
+        null,
+        null,
+        undefined,
+        undefined,
+        {
+          confirmIndependentSend: async () => true,
+        },
+      ),
+    ).toBe(false);
   });
   frame.events = [];
   await act(async () => vi.advanceTimersByTimeAsync(650));
@@ -995,7 +1049,15 @@ it.each([
     );
     await act(async () => {
       expect(
-        await view.result.current.send(draft, "valid-model", null, null),
+        await view.result.current.send(
+          draft,
+          "valid-model",
+          null,
+          null,
+          undefined,
+          undefined,
+          { confirmIndependentSend: async () => true },
+        ),
       ).toBe(true);
     });
     expect(sends).toHaveLength(2);
@@ -2488,6 +2550,828 @@ it("retains history and an ambiguous send request ID without automatically repla
   expect(hook.result.current.admissionNotice).toContain("此前已被接收");
   act(() => hook.result.current.dismissAdmissionNotice());
   expect(hook.result.current.admissionNotice).toBeUndefined();
+});
+
+it("rebinds an ambiguous retry to the restarted server receipt scope", async () => {
+  const base = mocks.request.getMockImplementation()!;
+  const sends: Extract<Request, { method: "send_queued" }>[] = [];
+  mocks.request.mockImplementation(async (host, r: Request) => {
+    if (r.method === "send_queued") {
+      sends.push(r);
+      throw new ServerRequestError("admission_unknown", "unknown");
+    }
+    return base(host, r);
+  });
+  const hook = renderHook(useWorkbench);
+  await act(async () => {});
+  await act(async () =>
+    hook.result.current.openSession({ ...session(), hostId: "local" }),
+  );
+  const onLateAdmission = vi.fn();
+  const callbacks = { onLateAdmission };
+
+  await act(async () => {
+    expect(
+      await hook.result.current.send(
+        "hello",
+        null,
+        null,
+        null,
+        undefined,
+        undefined,
+        callbacks,
+      ),
+    ).toBe(false);
+  });
+
+  mocks.connect.mockResolvedValueOnce({
+    kind: "hello",
+    server_id: "server-restarted",
+    agents: [],
+  });
+  await act(async () => {
+    await hook.result.current.refreshHost(hook.result.current.host, true);
+  });
+  await act(async () => {
+    expect(
+      await hook.result.current.send(
+        "hello",
+        null,
+        null,
+        null,
+        undefined,
+        undefined,
+        callbacks,
+      ),
+    ).toBe(false);
+  });
+  expect(sends).toHaveLength(2);
+  expect(sends[1].request_id).toBe(sends[0].request_id);
+
+  act(() => hook.result.current.confirmQueuedSend(sends[0].request_id));
+  expect(onLateAdmission).toHaveBeenCalledTimes(1);
+});
+
+it("requires explicit confirmation before replacing an ambiguous send with an edited request", async () => {
+  const base = mocks.request.getMockImplementation()!;
+  const sends: Extract<Request, { method: "send_queued" }>[] = [];
+  mocks.request.mockImplementation(async (host, r: Request) => {
+    if (r.method === "send_queued") {
+      sends.push(r);
+      if (sends.length === 1)
+        throw new ServerRequestError("admission_unknown", "unknown");
+      return { kind: "accepted", duplicate: false };
+    }
+    return base(host, r);
+  });
+  const hook = renderHook(useWorkbench);
+  await act(async () => {});
+  await act(async () =>
+    hook.result.current.openSession({ ...session(), hostId: "local" }),
+  );
+  await act(async () => {
+    expect(await hook.result.current.send("original", null, null, null)).toBe(
+      false,
+    );
+  });
+  let confirmations = 0;
+  const confirmIndependentSend = vi.fn(async () => {
+    confirmations += 1;
+    return false;
+  });
+  await act(async () => {
+    expect(
+      await hook.result.current.send(
+        "edited",
+        null,
+        null,
+        null,
+        undefined,
+        undefined,
+        { confirmIndependentSend },
+      ),
+    ).toBe(false);
+  });
+  expect(confirmations).toBe(1);
+  expect(sends).toHaveLength(1);
+  await act(async () => {
+    expect(
+      await hook.result.current.send(
+        "edited",
+        null,
+        null,
+        null,
+        undefined,
+        undefined,
+        { confirmIndependentSend: async () => true },
+      ),
+    ).toBe(true);
+  });
+  expect(sends).toHaveLength(2);
+  expect(sends[1].text).toBe("edited");
+  expect(sends[1].request_id).not.toBe(sends[0].request_id);
+  act(() => hook.result.current.confirmQueuedSend(sends[0].request_id));
+  expect(hook.result.current.error).toBe("");
+});
+
+it("does not let late A admission clear the draft owned by failed independent B", async () => {
+  const base = mocks.request.getMockImplementation()!;
+  const sends: Extract<Request, { method: "send_queued" }>[] = [];
+  mocks.request.mockImplementation(async (host, r: Request) => {
+    if (r.method === "send_queued") {
+      sends.push(r);
+      if (sends.length === 1)
+        throw new ServerRequestError("admission_unknown", "unknown");
+      throw new ServerRequestError("send_not_admitted", "B rejected");
+    }
+    return base(host, r);
+  });
+  const hook = renderHook(useWorkbench);
+  await act(async () => {});
+  await act(async () =>
+    hook.result.current.openSession({ ...session(), hostId: "local" }),
+  );
+  const key = JSON.stringify(["local", "s"]);
+  const drafts = new DraftStore();
+  drafts.update(key, { text: "shared submitted version" });
+  const submitted = drafts.get(key);
+  const onLateAdmission = vi.fn(() => {
+    drafts.clear(key, submitted);
+  });
+  const callbacks = {
+    readSubmittedDraft: () => submitted,
+    isDraftCurrent: (candidate: typeof submitted) =>
+      drafts.isCurrent(key, candidate),
+    onLateAdmission,
+  };
+
+  await act(async () => {
+    expect(
+      await hook.result.current.send(
+        "same text",
+        "model-a",
+        null,
+        null,
+        undefined,
+        undefined,
+        callbacks,
+      ),
+    ).toBe(false);
+  });
+  await act(async () => {
+    expect(
+      await hook.result.current.send(
+        "same text",
+        "model-b",
+        null,
+        null,
+        undefined,
+        undefined,
+        { ...callbacks, confirmIndependentSend: async () => true },
+      ),
+    ).toBe(false);
+  });
+  expect(sends).toHaveLength(2);
+  expect(sends[1].request_id).not.toBe(sends[0].request_id);
+
+  act(() => hook.result.current.confirmQueuedSend(sends[0].request_id));
+
+  expect(onLateAdmission).not.toHaveBeenCalled();
+  expect(drafts.get(key).text).toBe("shared submitted version");
+  expect(hook.result.current.exportPendingSend("local", "s")).toMatchObject({
+    sends: [{ id: sends[1].request_id }],
+  });
+});
+
+it("defers the owning late-admission draft clear while a dock snapshot is frozen", async () => {
+  const base = mocks.request.getMockImplementation()!;
+  const sends: Extract<Request, { method: "send_queued" }>[] = [];
+  mocks.request.mockImplementation(async (host, r: Request) => {
+    if (r.method === "send_queued") {
+      sends.push(r);
+      throw new ServerRequestError("admission_unknown", "unknown");
+    }
+    return base(host, r);
+  });
+  const hook = renderHook(useWorkbench);
+  await act(async () => {});
+  await act(async () =>
+    hook.result.current.openSession({ ...session(), hostId: "local" }),
+  );
+  const key = JSON.stringify(["local", "s"]);
+  const drafts = new DraftStore();
+  drafts.update(key, { text: "submitted A" });
+  const submitted = drafts.get(key);
+  await act(async () => {
+    expect(
+      await hook.result.current.send(
+        "A",
+        null,
+        null,
+        null,
+        undefined,
+        undefined,
+        {
+          readSubmittedDraft: () => submitted,
+          isDraftCurrent: (candidate) => drafts.isCurrent(key, candidate),
+          onLateAdmission: () => drafts.clearAfterAdmission(key, submitted),
+        },
+      ),
+    ).toBe(false);
+  });
+
+  drafts.freeze(key);
+  act(() => hook.result.current.confirmQueuedSend(sends[0].request_id));
+  expect(drafts.get(key).text).toBe("submitted A");
+  drafts.unfreeze(key);
+  expect(drafts.get(key).text).toBe("");
+});
+
+it("preserves original ambiguity when a same-ID retry is definitively rejected", async () => {
+  const base = mocks.request.getMockImplementation()!;
+  const sends: Extract<Request, { method: "send_queued" }>[] = [];
+  mocks.request.mockImplementation(async (host, r: Request) => {
+    if (r.method === "send_queued") {
+      sends.push(r);
+      if (sends.length === 1)
+        throw new ServerRequestError("admission_unknown", "unknown");
+      if (sends.length === 2)
+        throw new ServerRequestError("send_not_admitted", "retry rejected");
+      return { kind: "accepted", duplicate: false };
+    }
+    return base(host, r);
+  });
+  const hook = renderHook(useWorkbench);
+  await act(async () => {});
+  await act(async () =>
+    hook.result.current.openSession({ ...session(), hostId: "local" }),
+  );
+  const onLateAdmission = vi.fn();
+  const callbacks = { onLateAdmission };
+
+  await act(async () => {
+    expect(
+      await hook.result.current.send(
+        "A",
+        null,
+        null,
+        null,
+        undefined,
+        undefined,
+        callbacks,
+      ),
+    ).toBe(false);
+  });
+  await act(async () => {
+    expect(
+      await hook.result.current.send(
+        "A",
+        null,
+        null,
+        null,
+        undefined,
+        undefined,
+        callbacks,
+      ),
+    ).toBe(false);
+  });
+  expect(sends).toHaveLength(2);
+  expect(sends[1].request_id).toBe(sends[0].request_id);
+
+  const confirmIndependentSend = vi.fn(async () => false);
+  await act(async () => {
+    expect(
+      await hook.result.current.send(
+        "changed C",
+        null,
+        null,
+        null,
+        undefined,
+        undefined,
+        { confirmIndependentSend },
+      ),
+    ).toBe(false);
+  });
+  expect(confirmIndependentSend).toHaveBeenCalledTimes(1);
+  expect(sends).toHaveLength(2);
+
+  act(() => hook.result.current.confirmQueuedSend(sends[0].request_id));
+  expect(onLateAdmission).toHaveBeenCalledTimes(1);
+});
+
+it.each(["accepted", "rejected"] as const)(
+  "keeps the earlier ambiguous identity after an independent B is %s",
+  async (outcome) => {
+    const base = mocks.request.getMockImplementation()!;
+    const sends: Extract<Request, { method: "send_queued" }>[] = [];
+    mocks.request.mockImplementation(async (host, r: Request) => {
+      if (r.method === "send_queued") {
+        sends.push(r);
+        if (sends.length === 1)
+          throw new ServerRequestError("admission_unknown", "unknown");
+        if (sends.length === 2 && outcome === "rejected")
+          throw new ServerRequestError("send_not_admitted", "B rejected");
+        return { kind: "accepted", duplicate: false };
+      }
+      return base(host, r);
+    });
+    const hook = renderHook(useWorkbench);
+    await act(async () => {});
+    await act(async () =>
+      hook.result.current.openSession({ ...session(), hostId: "local" }),
+    );
+    await act(async () => {
+      expect(await hook.result.current.send("A", null, null, null)).toBe(false);
+    });
+    const confirmIndependentSend = vi.fn(async () => true);
+    await act(async () => {
+      expect(
+        await hook.result.current.send(
+          "B",
+          null,
+          null,
+          null,
+          undefined,
+          undefined,
+          { confirmIndependentSend },
+        ),
+      ).toBe(outcome === "accepted");
+    });
+    expect(sends).toHaveLength(2);
+
+    const confirmThird = vi.fn(async () => false);
+    await act(async () => {
+      expect(
+        await hook.result.current.send(
+          "C",
+          null,
+          null,
+          null,
+          undefined,
+          undefined,
+          { confirmIndependentSend: confirmThird },
+        ),
+      ).toBe(false);
+    });
+    expect(confirmThird).toHaveBeenCalledTimes(1);
+    expect(sends).toHaveLength(2);
+    expect(sends[1].request_id).not.toBe(sends[0].request_id);
+  },
+);
+
+it("exports and adopts draft-independent direct sends without clearing an editor draft", async () => {
+  const base = mocks.request.getMockImplementation()!;
+  const sends: Extract<Request, { method: "send_queued" }>[] = [];
+  mocks.request.mockImplementation(async (host, r: Request) => {
+    if (r.method === "send_queued") {
+      sends.push(r);
+      if (sends.length === 1)
+        throw new ServerRequestError("admission_unknown", "unknown");
+      return { kind: "accepted", duplicate: false };
+    }
+    return base(host, r);
+  });
+  const source = renderHook(useWorkbench);
+  await act(async () => {});
+  await act(async () =>
+    source.result.current.openSession({ ...session(), hostId: "local" }),
+  );
+  await act(async () => {
+    expect(
+      await source.result.current.send(
+        "direct",
+        null,
+        null,
+        null,
+        undefined,
+        undefined,
+        {
+          confirmIndependentSend: async () => true,
+        },
+      ),
+    ).toBe(false);
+  });
+  const drafts = new DraftStore();
+  const transfer = source.result.current.exportPendingSend(
+    "local",
+    "s",
+    drafts,
+    JSON.stringify(["local", "s"]),
+  );
+  expect(transfer).toMatchObject({
+    sends: [{ id: sends[0].request_id, clearDraftOnAdmission: false }],
+  });
+
+  const destination = renderHook(useWorkbench);
+  await act(async () => {});
+  await act(async () =>
+    destination.result.current.openSession({ ...session(), hostId: "local" }),
+  );
+  const lateAdmission = vi.fn();
+  act(() => {
+    destination.result.current.adoptPendingSend(
+      "local",
+      "s",
+      transfer,
+      undefined,
+      lateAdmission,
+    );
+  });
+  const confirmChanged = vi.fn(async () => false);
+  await act(async () => {
+    expect(
+      await destination.result.current.send(
+        "changed",
+        null,
+        null,
+        null,
+        undefined,
+        undefined,
+        { confirmIndependentSend: confirmChanged },
+      ),
+    ).toBe(false);
+  });
+  expect(confirmChanged).toHaveBeenCalledTimes(1);
+  act(() => destination.result.current.confirmQueuedSend(sends[0].request_id));
+  expect(lateAdmission).not.toHaveBeenCalled();
+  expect(drafts.get(JSON.stringify(["local", "s"])).text).toBe("");
+});
+
+it("compacts non-retryable pending evidence below the native handoff budget", async () => {
+  const base = mocks.request.getMockImplementation()!;
+  const sends: Extract<Request, { method: "send_queued" }>[] = [];
+  mocks.request.mockImplementation(async (host, r: Request) => {
+    if (r.method === "send_queued") {
+      sends.push(r);
+      throw new ServerRequestError("admission_unknown", "unknown");
+    }
+    return base(host, r);
+  });
+  const source = renderHook(useWorkbench);
+  await act(async () => {});
+  await act(async () =>
+    source.result.current.openSession({ ...session(), hostId: "local" }),
+  );
+  const key = JSON.stringify(["local", "s"]);
+  const drafts = new DraftStore();
+
+  for (let index = 0; index < 5; index += 1) {
+    drafts.update(key, { text: `draft-${index}` });
+    const submittedDraft = drafts.get(key);
+    await act(async () => {
+      expect(
+        await source.result.current.send(
+          `message-${index}-${"x".repeat(112 * 1024)}`,
+          null,
+          null,
+          null,
+          undefined,
+          undefined,
+          {
+            readSubmittedDraft: () => submittedDraft,
+            isDraftCurrent: (candidate) => drafts.isCurrent(key, candidate),
+            confirmIndependentSend: async () => true,
+          },
+        ),
+      ).toBe(false);
+    });
+  }
+  drafts.update(key, { text: "newer unsent edit" });
+
+  const transfer = source.result.current.exportPendingSend(
+    "local",
+    "s",
+    drafts,
+    key,
+  );
+  const serialized = JSON.stringify(transfer);
+  expect(serialized.length).toBeLessThan(64 * 1024);
+  expect(transfer).toMatchObject({
+    sends: sends.map((send) => ({
+      id: send.request_id,
+      admission: "ambiguous",
+      clearDraftOnAdmission: false,
+      retryable: false,
+    })),
+  });
+  for (const entry of "sends" in transfer ? transfer.sends : [transfer]) {
+    expect(entry).not.toHaveProperty("text");
+    expect(entry).not.toHaveProperty("model");
+  }
+
+  const destination = renderHook(useWorkbench);
+  await act(async () => {});
+  await act(async () =>
+    destination.result.current.openSession({ ...session(), hostId: "local" }),
+  );
+  act(() =>
+    destination.result.current.adoptPendingSend("local", "s", transfer),
+  );
+  const confirmIndependentSend = vi.fn(async () => false);
+  const requestCount = sends.length;
+  await act(async () => {
+    expect(
+      await destination.result.current.send(
+        "changed after adoption",
+        null,
+        null,
+        null,
+        undefined,
+        undefined,
+        { confirmIndependentSend },
+      ),
+    ).toBe(false);
+  });
+  expect(confirmIndependentSend).toHaveBeenCalledTimes(1);
+  expect(sends).toHaveLength(requestCount);
+});
+
+it("dedupes repeated prompt text across retryable admissions without losing request identity", async () => {
+  const base = mocks.request.getMockImplementation()!;
+  const sends: Extract<Request, { method: "send_queued" }>[] = [];
+  mocks.request.mockImplementation(async (host, r: Request) => {
+    if (r.method === "send_queued") {
+      sends.push(r);
+      if (sends.length <= 5) {
+        throw new ServerRequestError("admission_unknown", "unknown");
+      }
+      return { kind: "accepted", duplicate: true };
+    }
+    return base(host, r);
+  });
+  const source = renderHook(useWorkbench);
+  await act(async () => {});
+  await act(async () =>
+    source.result.current.openSession({ ...session(), hostId: "local" }),
+  );
+  const key = JSON.stringify(["local", "s"]);
+  const drafts = new DraftStore();
+  const text = "x".repeat(112 * 1024);
+  drafts.update(key, { text });
+  const submitted = drafts.get(key);
+
+  for (let index = 0; index < 5; index += 1) {
+    await act(async () => {
+      expect(
+        await source.result.current.send(
+          text,
+          `model-${index}`,
+          null,
+          null,
+          undefined,
+          undefined,
+          {
+            readSubmittedDraft: () => submitted,
+            isDraftCurrent: (candidate) => drafts.isCurrent(key, candidate),
+            confirmIndependentSend: async () => true,
+          },
+        ),
+      ).toBe(false);
+    });
+  }
+
+  const transfer = source.result.current.exportPendingSend(
+    "local",
+    "s",
+    drafts,
+    key,
+  );
+  expect(JSON.stringify(transfer).length).toBeLessThan(512 * 1024);
+  expect(transfer).toMatchObject({
+    generation: 5,
+    sends: sends.map((send) => ({
+      id: send.request_id,
+      admission: "ambiguous",
+      retryable: true,
+    })),
+  });
+
+  const destination = renderHook(useWorkbench);
+  await act(async () => {});
+  await act(async () =>
+    destination.result.current.openSession({ ...session(), hostId: "local" }),
+  );
+  act(() =>
+    destination.result.current.adoptPendingSend("local", "s", transfer),
+  );
+  await act(async () => {
+    expect(
+      await destination.result.current.send(text, "model-4", null, null),
+    ).toBe(true);
+  });
+  expect(sends).toHaveLength(6);
+  expect(sends[5].request_id).toBe(sends[4].request_id);
+  expect(sends[5]).toMatchObject({
+    text,
+    model: "model-4",
+  });
+});
+
+it("preserves rejected retry semantics through handoff", async () => {
+  const base = mocks.request.getMockImplementation()!;
+  const sends: Extract<Request, { method: "send_queued" }>[] = [];
+  mocks.request.mockImplementation(async (host, r: Request) => {
+    if (r.method === "send_queued") {
+      sends.push(r);
+      if (sends.length === 1)
+        throw new ServerRequestError("send_not_admitted", "rejected");
+      return { kind: "accepted", duplicate: false };
+    }
+    return base(host, r);
+  });
+  const source = renderHook(useWorkbench);
+  await act(async () => {});
+  await act(async () =>
+    source.result.current.openSession({ ...session(), hostId: "local" }),
+  );
+  await act(async () => {
+    expect(await source.result.current.send("A", null, null, null)).toBe(false);
+  });
+  const transfer = source.result.current.exportPendingSend("local", "s");
+  expect(transfer).toMatchObject({ sends: [{ admission: "rejected" }] });
+
+  const destination = renderHook(useWorkbench);
+  await act(async () => {});
+  await act(async () =>
+    destination.result.current.openSession({ ...session(), hostId: "local" }),
+  );
+  act(() =>
+    destination.result.current.adoptPendingSend("local", "s", transfer),
+  );
+  const confirmChanged = vi.fn(async () => true);
+  await act(async () => {
+    expect(
+      await destination.result.current.send(
+        "B",
+        null,
+        null,
+        null,
+        undefined,
+        undefined,
+        { confirmIndependentSend: confirmChanged },
+      ),
+    ).toBe(true);
+  });
+  expect(confirmChanged).not.toHaveBeenCalled();
+  expect(sends).toHaveLength(2);
+  expect(sends[1].request_id).not.toBe(sends[0].request_id);
+});
+
+it.each(["edited", "superseded"] as const)(
+  "retains source identity and receipt when handoff ACK follows %s",
+  async (timing) => {
+    const base = mocks.request.getMockImplementation()!;
+    const sends: Extract<Request, { method: "send_queued" }>[] = [];
+    mocks.request.mockImplementation(async (host, r: Request) => {
+      if (r.method === "send_queued") {
+        sends.push(r);
+        throw new ServerRequestError("admission_unknown", "unknown");
+      }
+      return base(host, r);
+    });
+    const hook = renderHook(useWorkbench);
+    await act(async () => {});
+    await act(async () =>
+      hook.result.current.openSession({ ...session(), hostId: "local" }),
+    );
+    const key = JSON.stringify(["local", "s"]);
+    const drafts = new DraftStore();
+    drafts.update(key, { text: "A" });
+    const captured = drafts.get(key);
+    const onLateAdmission = vi.fn();
+    const callbacks = {
+      readSubmittedDraft: () => drafts.get(key),
+      isDraftCurrent: (candidate: typeof captured) =>
+        drafts.isCurrent(key, candidate),
+      onLateAdmission,
+    };
+    await act(async () => {
+      expect(
+        await hook.result.current.send(
+          "A",
+          null,
+          null,
+          null,
+          undefined,
+          undefined,
+          callbacks,
+        ),
+      ).toBe(false);
+    });
+    const transfer = hook.result.current.exportPendingSend(
+      "local",
+      "s",
+      drafts,
+      key,
+    );
+    if (timing === "superseded") {
+      await act(async () => {
+        expect(
+          await hook.result.current.send(
+            "A",
+            null,
+            null,
+            null,
+            undefined,
+            undefined,
+            callbacks,
+          ),
+        ).toBe(false);
+      });
+    } else {
+      drafts.update(key, { text: "edited" });
+    }
+    const cleared = drafts.clear(key, captured);
+    expect(
+      hook.result.current.finalizePendingSendHandoff(
+        "local",
+        "s",
+        transfer,
+        () => cleared,
+      ),
+    ).toBe(false);
+
+    const confirmChanged = vi.fn(async () => false);
+    await act(async () => {
+      expect(
+        await hook.result.current.send(
+          "C",
+          null,
+          null,
+          null,
+          undefined,
+          undefined,
+          { confirmIndependentSend: confirmChanged },
+        ),
+      ).toBe(false);
+    });
+    expect(confirmChanged).toHaveBeenCalledTimes(1);
+    act(() => hook.result.current.confirmQueuedSend(sends[0].request_id));
+    expect(onLateAdmission).toHaveBeenCalled();
+  },
+);
+
+it("keeps handoff generations monotonic after adopting a larger remote generation", async () => {
+  const base = mocks.request.getMockImplementation()!;
+  const sends: Extract<Request, { method: "send_queued" }>[] = [];
+  mocks.request.mockImplementation(async (host, r: Request) => {
+    if (r.method === "send_queued") {
+      sends.push(r);
+      throw new ServerRequestError("admission_unknown", "unknown");
+    }
+    return base(host, r);
+  });
+  const hook = renderHook(useWorkbench);
+  await act(async () => {});
+  await act(async () =>
+    hook.result.current.openSession({ ...session(), hostId: "local" }),
+  );
+  await act(async () => {
+    expect(await hook.result.current.send("A", null, null, null)).toBe(false);
+  });
+
+  act(() => {
+    hook.result.current.adoptPendingSend("local", "s", {
+      version: 1,
+      generation: 2,
+      sends: [],
+    });
+  });
+  const staleTransfer = hook.result.current.exportPendingSend("local", "s");
+  expect(staleTransfer).toMatchObject({ generation: 2 });
+  await act(async () => {
+    expect(await hook.result.current.send("A", null, null, null)).toBe(false);
+  });
+  expect(sends).toHaveLength(2);
+  expect(sends[1].request_id).toBe(sends[0].request_id);
+
+  const clearDraft = vi.fn(() => true);
+  expect(
+    hook.result.current.finalizePendingSendHandoff(
+      "local",
+      "s",
+      staleTransfer,
+      clearDraft,
+    ),
+  ).toBe(false);
+  expect(clearDraft).not.toHaveBeenCalled();
+
+  const confirmChanged = vi.fn(async () => false);
+  await act(async () => {
+    expect(
+      await hook.result.current.send(
+        "C",
+        null,
+        null,
+        null,
+        undefined,
+        undefined,
+        { confirmIndependentSend: confirmChanged },
+      ),
+    ).toBe(false);
+  });
+  expect(confirmChanged).toHaveBeenCalledTimes(1);
+  expect(sends).toHaveLength(2);
 });
 
 it("closes a side chat session without clearing the selected main conversation", async () => {

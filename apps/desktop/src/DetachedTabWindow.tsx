@@ -31,11 +31,13 @@ import { isManagedWorkspaceProjectId } from "./sessionNavigation";
 import {
   adoptSideAdmission,
   closeSideChat,
-  exportSideAdmission,
+  clearSideAdmissionIfRequest,
+  exportSideAdmissionHandoff,
   isSideOperationInFlight,
   SideChat,
   sideDraftKey,
 } from "./SideChat";
+import { shouldTransferAdmission } from "./sendAdmission";
 import { SideChatPaneShell } from "./SideChatPaneShell";
 import { SideChatRenameDialog } from "./SideChatRenameDialog";
 import { SiteIcon } from "./SiteIcon";
@@ -82,7 +84,7 @@ import {
   type DetachedTabInitPayload,
   type DetachedWorkspaceContextPayload,
   type DetachedWorkspaceReboundPayload,
-  type SideAdmissionSnapshot,
+  type SideAdmissionTransfer,
 } from "./detachedWindows";
 import { DraftStore, isDraftNonEmpty, type Draft } from "./drafts";
 import type { HtmlPreviewRequest } from "./messageActions";
@@ -208,21 +210,18 @@ export function DetachedTabWindow({
       expanded: false,
       conversationActive: false,
     });
-    if (
-      payload.initialSideDraft &&
-      payload.tab.kind === "sideChat" &&
-      payload.sessionId
-    ) {
+    if (payload.tab.kind === "sideChat" && payload.sessionId) {
       const sid = sideChatId(payload.tab.id);
       if (sid) {
         const sKey = sideDraftKey(payload.hostId, payload.sessionId, sid);
-        const res = drafts.receiveHandoff(sKey, payload.initialSideDraft);
-        const adoptedSide = res.ok ? res.draft : drafts.get(sKey);
+        if (payload.initialSideDraft) {
+          drafts.receiveHandoff(sKey, payload.initialSideDraft);
+        }
         if (payload.initialSideAdmission) {
           adoptSideAdmission(
             drafts,
             sKey,
-            adoptedSide,
+            drafts.get(sKey),
             payload.initialSideAdmission,
           );
         }
@@ -389,6 +388,8 @@ export function DetachedTabWindow({
   const [canvasReloadSeq, setCanvasReloadSeq] = useState(0);
   const [renamingSide, setRenamingSide] = useState(false);
   const [docking, setDocking] = useState(false);
+  const dockingRef = useRef(false);
+  const dockSurfaceRef = useRef<HTMLDivElement>(null);
   const closingRef = useRef(false);
 
   useEffect(() => {
@@ -810,13 +811,15 @@ export function DetachedTabWindow({
   }, [closeDetachedTabAndWindow, payload.tabId, updateLocalWorkspace]);
 
   const handleDockBack = useCallback(async () => {
-    if (docking || closingRef.current) return;
+    if (dockingRef.current || closingRef.current) return;
     const latestTab =
       readWorkspace(localWorkspaceId).tabs.find(
         (t) => t.id === payload.tabId,
       ) ?? activeTab;
     let sideDraft: Draft | undefined;
-    let sideAdmission: SideAdmissionSnapshot | undefined;
+    let capturedSideDraft: Draft | undefined;
+    let sideKey: string | undefined;
+    let sideAdmission: SideAdmissionTransfer | undefined;
     if (latestTab.kind === "sideChat" && sessionId) {
       const sid = sideChatId(latestTab.id);
       if (sid) {
@@ -828,12 +831,16 @@ export function DetachedTabWindow({
           return;
         }
         const draft = drafts.get(sKey);
-        if (isDraftNonEmpty(draft)) {
-          sideDraft = draft;
-          sideAdmission = exportSideAdmission(drafts, sKey);
-        }
+        sideKey = sKey;
+        capturedSideDraft = draft;
+        if (isDraftNonEmpty(draft)) sideDraft = draft;
+        const admission = exportSideAdmissionHandoff(drafts, sKey);
+        if (shouldTransferAdmission(admission)) sideAdmission = admission;
       }
     }
+    dockingRef.current = true;
+    if (dockSurfaceRef.current) dockSurfaceRef.current.inert = true;
+    if (sideKey) drafts.freeze(sideKey);
     setDocking(true);
     closingRef.current = true;
     try {
@@ -847,14 +854,25 @@ export function DetachedTabWindow({
         ...(sideDraft ? { sideDraft } : {}),
         ...(sideAdmission ? { sideAdmission } : {}),
       });
+      if (sideKey && capturedSideDraft) {
+        if (sideAdmission) {
+          clearSideAdmissionIfRequest(drafts, sideKey, sideAdmission, () =>
+            drafts.clear(sideKey, capturedSideDraft),
+          );
+        } else {
+          drafts.clear(sideKey, capturedSideDraft);
+        }
+      }
     } catch (cause) {
+      if (dockSurfaceRef.current) dockSurfaceRef.current.inert = false;
+      if (sideKey) drafts.unfreeze(sideKey);
+      dockingRef.current = false;
       closingRef.current = false;
       setDocking(false);
       setOpError(message(cause));
     }
   }, [
     activeTab,
-    docking,
     drafts,
     localWorkspaceId,
     ownerProjectId,
@@ -1022,7 +1040,10 @@ export function DetachedTabWindow({
       workspaceId={localWorkspaceId}
       onOpenInternal={forwardOpenBrowser}
     >
-      <div className="app sidebar-collapsed detached-window detached-tab-window">
+      <div
+        ref={dockSurfaceRef}
+        className="app sidebar-collapsed detached-window detached-tab-window"
+      >
         <StageIsland>
           <div className="detached-tab-stage">
             <Topbar className="topbar detached-tab-topbar">
@@ -1217,6 +1238,7 @@ export function DetachedTabWindow({
                       openFile={forwardOpenFile}
                       openHtmlPreview={forwardHtmlPreview}
                       drafts={drafts}
+                      interactionLocked={docking}
                       active={!passwordHost && !docking}
                       connected={connected}
                       supported={supportsSide}

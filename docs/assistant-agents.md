@@ -1,6 +1,6 @@
 # Always-On Assistant Agents Architecture & Protocol Specification
 
-> Status: Architecture RFC (design specification for phased implementation across V1–V3; current shipped behavior is defined in `docs/architecture.md`, `docs/remote.md`, and `docs/providers.md`).
+> Status: Architecture and phased-delivery specification. The codebase contains V1–V3 protocol, UI, and runtime work, but this document is not evidence that every roadmap item is complete or accepted. Current wire capabilities and focused/final-binary tests define the verified surface; real model behavior, unattended cost safety, and autonomous review quality require separate evidence.
 
 ## 1. Motivation, Mental Model, & Phased Scope
 

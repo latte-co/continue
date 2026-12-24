@@ -326,6 +326,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           toolchain: 1.97.0
+          components: clippy
       - uses: Swatinem/rust-cache@v2
       - uses: actions/setup-node@v4
         with:
@@ -333,6 +334,12 @@ jobs:
           cache: npm
       - run: node scripts/check-npm-lock.mjs
       - run: npm ci
+      - name: Desktop Clippy (matches make lint)
+        run: make lint
+        timeout-minutes: 20
+      - name: Workspace Rustdoc including desktop (matches make ci)
+        run: RUSTDOCFLAGS='-D warnings' cargo doc --workspace --no-deps --locked
+        timeout-minutes: 20
       - name: Decoupled desktop shell E2E
         run: make test-e2e-app
         timeout-minutes: 10

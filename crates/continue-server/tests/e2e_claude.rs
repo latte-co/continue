@@ -2463,7 +2463,7 @@ async fn contradictory_startup_modes_widening_and_runtime_status_downgrade() {
         } if message.contains("未确认所选权限模式")
     )));
 
-    // 3. Runtime system/status downgrade from bypassPermissions -> default emits Notice and completes.
+    // 3. A post-handshake system/status mode change is not a launch-policy failure notice.
     let status_host = Host::start().await;
     let mut status_client = status_host.client().await;
     let status_sid = session(&mut status_client, project.path()).await;
@@ -2484,9 +2484,10 @@ async fn contradictory_startup_modes_widening_and_runtime_status_downgrade() {
         Response::Accepted { duplicate: false }
     ));
     let completed = wait(&mut status_client, &status_sid, Status::Completed).await;
-    assert!(completed.iter().any(|e| matches!(
+    assert!(!completed.iter().any(|e| matches!(
         &e.event,
-        EventKind::Notice { text } if text.contains("完全访问权限") && text.contains("请求批准")
+        EventKind::Notice { text }
+            if text.contains("请求的权限模式") && text.contains("未生效")
     )));
     assert!(completed.iter().any(|e| matches!(
         &e.event,

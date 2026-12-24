@@ -40,6 +40,93 @@ test.describe("Continue web-ui standalone browser E2E", () => {
     });
   });
 
+  test("customizes primary navigation through More and persists it across reload", async ({
+    page,
+  }) => {
+    const host = new MockWorkbenchHost();
+    await host.install(page);
+    await page.goto("/");
+
+    const primary = page.getByRole("group", { name: "主导航" });
+    await expect(
+      primary.getByRole("button", { name: "技能", exact: true }),
+    ).toBeVisible();
+    const skills = primary.getByRole("button", { name: "技能", exact: true });
+    const more = page.getByRole("button", { name: "更多", exact: true });
+    const skillsBounds = await skills.boundingBox();
+    const moreBounds = await more.boundingBox();
+    expect(skillsBounds).not.toBeNull();
+    expect(moreBounds).not.toBeNull();
+    await page.mouse.move(
+      skillsBounds!.x + skillsBounds!.width / 2,
+      skillsBounds!.y + skillsBounds!.height / 2,
+    );
+    await page.mouse.down();
+    await page.mouse.move(
+      moreBounds!.x + moreBounds!.width / 2,
+      moreBounds!.y + moreBounds!.height / 2,
+      { steps: 10 },
+    );
+    await page.mouse.up();
+    await expect(page.getByRole("main", { name: "技能管理" })).toHaveCount(0);
+    await expect(
+      primary.getByRole("button", { name: "技能", exact: true }),
+    ).toHaveCount(0);
+
+    await page.reload();
+    await expect(
+      page.getByRole("button", { name: "更多", exact: true }),
+    ).toBeVisible();
+    await page.getByRole("button", { name: "更多", exact: true }).click();
+    const moreMenu = page.getByRole("menu", { name: "更多导航" });
+    await moreMenu.waitFor();
+    await moreMenu.getByRole("menuitem", { name: "技能", exact: true }).click();
+    await expect(page.getByRole("main", { name: "技能管理" })).toBeVisible();
+    await page.getByRole("button", { name: "返回对话" }).click();
+    await expect(page.getByRole("main", { name: "技能管理" })).toHaveCount(0);
+
+    await page.getByRole("button", { name: "更多", exact: true }).click();
+    await page.getByRole("menuitem", { name: "管理导航" }).click();
+    await page.getByRole("button", { name: "将技能移至主菜单" }).click();
+    await page.getByRole("menuitem", { name: "完成" }).click();
+    await expect(
+      primary.getByRole("button", { name: "技能", exact: true }),
+    ).toBeVisible();
+    expect(
+      await page.evaluate(() =>
+        localStorage.getItem("continue.sidebar-navigation.v1"),
+      ),
+    ).toBe(
+      JSON.stringify({ primary: ["context", "schedules", "skills"], more: [] }),
+    );
+  });
+
+  test("keeps the application shell aligned with the viewport after resize", async ({
+    page,
+  }) => {
+    const host = new MockWorkbenchHost();
+    await host.install(page);
+    await page.setViewportSize({ width: 1440, height: 900 });
+    await page.goto("/");
+
+    const app = page.locator(".app");
+    await expect(app).toBeVisible();
+    for (const height of [760, 940, 820]) {
+      await page.setViewportSize({ width: 1440, height });
+      await expect
+        .poll(async () => (await app.boundingBox())?.height)
+        .toBe(height);
+      await expect
+        .poll(() =>
+          page.evaluate(() => {
+            const main = document.querySelector("#conversation-panel");
+            return main?.getBoundingClientRect().bottom;
+          }),
+        )
+        .toBe(height);
+    }
+  });
+
   test("attaches @ workspace file references into the outgoing user manifest", async ({
     page,
   }) => {
@@ -155,6 +242,21 @@ test.describe("Continue web-ui standalone browser E2E", () => {
     await composer.click();
     await composer.fill("重连后手动发送的新任务");
     await page.getByRole("button", { name: "发送任务" }).click();
+    const independentSendDialog = page
+      .getByRole("dialog")
+      .filter({ hasText: "可能产生第二次 Agent 任务" });
+    await expect(independentSendDialog).toBeVisible();
+    await page.getByRole("button", { name: "返回核对" }).click();
+    await expect(independentSendDialog).toHaveCount(0);
+    expect(
+      host.recordedRequests.filter(
+        ({ request }) =>
+          request.method === "send" || request.method === "send_queued",
+      ),
+    ).toHaveLength(1);
+
+    await page.getByRole("button", { name: "发送任务" }).click();
+    await page.getByRole("button", { name: "确认作为新消息发送" }).click();
     await expect(
       page.getByText("已收到并完成处理：重连后手动发送的新任务"),
     ).toBeVisible();

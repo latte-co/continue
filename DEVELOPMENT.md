@@ -1,6 +1,7 @@
 # Development
 
-Requires Rust 1.97, Node 22+, macOS Command Line Tools. `make ci` also
+Requires Rust 1.97, Node `^22.13.0`, `^24.0.0`, or `>=26.0.0` (matching the
+Vitest 5 and jsdom runtime requirements), macOS Command Line Tools. `make ci` also
 requires actionlint and ShellCheck (install with your package manager). Host server supports macOS
 and Linux; v0.1 desktop is validated on macOS. No Windows runtime claim.
 

@@ -1,6 +1,8 @@
 /target/
 /node_modules/
 /apps/desktop/dist/
+/apps/desktop/test-results/
+/apps/desktop/playwright-report/
 /apps/desktop/node_modules/
 /apps/desktop/src-tauri/binaries/
 /apps/desktop/src-tauri/gen/

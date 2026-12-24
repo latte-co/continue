@@ -56,6 +56,18 @@ import {
   subscribeSideChatSession,
 } from "./sideChatSessionSync";
 import { Button } from "./ui";
+import {
+  admissionEntries,
+  admissionHandoff,
+  canFinalizeAdmissionHandoff,
+  type SendAdmissionState,
+} from "./sendAdmission";
+import type {
+  SideAdmissionHandoffEntry,
+  SideAdmissionSnapshot,
+  SideAdmissionTransfer,
+} from "./detachedWindows";
+import { useIndependentSendConfirmation } from "./SendRecovery";
 
 const FOLLOW_THRESHOLD = 90;
 const SIDE_TITLE_SETTLE_MS = 2500;
@@ -167,10 +179,47 @@ type Send = Extract<Request, { method: "send" }>;
 
 // A transport failure can outlive the tab. Keep the ID for the exact draft
 // in memory so a manual retry reconciles the original admission.
+const MAX_SIDE_ADMISSIONS_PER_KEY = 16;
+type SideAdmissionEntry = {
+  id: string;
+  generation?: number;
+  draft: Draft;
+  request?: Send;
+  admission: SendAdmissionState;
+  retryable?: boolean;
+  clearDraftOnAdmission?: boolean;
+};
+
 const admissions = new WeakMap<
   DraftStore,
-  Map<string, { draft: Draft; request: Send }>
+  Map<string, Map<string, SideAdmissionEntry>>
 >();
+const sideSendGenerations = new WeakMap<DraftStore, Map<string, number>>();
+
+function sideAdmissionsFor(drafts: DraftStore, key: string) {
+  let requests = admissions.get(drafts);
+  if (!requests) {
+    requests = new Map();
+    admissions.set(drafts, requests);
+  }
+  let entries = requests.get(key);
+  if (!entries) {
+    entries = new Map();
+    requests.set(key, entries);
+  }
+  return entries;
+}
+
+function nextSideSendGeneration(drafts: DraftStore, key: string): number {
+  let generations = sideSendGenerations.get(drafts);
+  if (!generations) {
+    generations = new Map();
+    sideSendGenerations.set(drafts, generations);
+  }
+  const generation = (generations.get(key) ?? 0) + 1;
+  generations.set(key, generation);
+  return generation;
+}
 const operations = new WeakMap<DraftStore, Map<string, Promise<unknown>>>();
 
 export function isSideOperationInFlight(
@@ -184,34 +233,141 @@ export function exportSideAdmission(
   drafts: DraftStore,
   key: string,
 ): Send | undefined {
-  const entry = admissions.get(drafts)?.get(key);
-  if (!entry || !drafts.isCurrent(key, entry.draft)) return undefined;
-  return entry.request;
+  const entries = admissions.get(drafts)?.get(key);
+  if (!entries) return undefined;
+  return [...entries.values()]
+    .reverse()
+    .find(
+      (entry) =>
+        entry.request &&
+        entry.retryable !== false &&
+        drafts.isCurrent(key, entry.draft),
+    )?.request;
+}
+
+function ownsSideDraft(
+  drafts: DraftStore,
+  key: string,
+  entry: SideAdmissionEntry,
+) {
+  const generation = sideSendGenerations.get(drafts)?.get(key) ?? 0;
+  return entry.generation === undefined
+    ? generation === 0
+    : entry.generation === generation;
+}
+
+export function exportSideAdmissionHandoff(
+  drafts: DraftStore,
+  key: string,
+): SideAdmissionTransfer {
+  const entries = [...(admissions.get(drafts)?.get(key)?.values() ?? [])];
+  const currentGeneration = sideSendGenerations.get(drafts)?.get(key) ?? 0;
+  const sends: SideAdmissionHandoffEntry[] = entries.map((entry, index) => {
+    const current = drafts.isCurrent(key, entry.draft);
+    const retryable =
+      current && entry.retryable !== false && entry.request !== undefined;
+    return {
+      id: entry.id,
+      generation:
+        entry.generation ??
+        (index === entries.length - 1 ? currentGeneration : undefined),
+      ...(retryable ? { request: entry.request } : {}),
+      admission: entry.admission,
+      clearDraftOnAdmission: current && entry.clearDraftOnAdmission !== false,
+      retryable,
+    };
+  });
+  return admissionHandoff(currentGeneration, sends);
+}
+
+function transferredSideRequest(
+  transferred: SideAdmissionSnapshot | SideAdmissionHandoffEntry,
+): Send | undefined {
+  return "method" in transferred ? transferred : transferred.request;
+}
+
+function transferredSideId(
+  transferred: SideAdmissionSnapshot | SideAdmissionHandoffEntry,
+  request: Send | undefined,
+) {
+  return "request_id" in transferred
+    ? transferred.request_id
+    : (transferred.id ?? request?.request_id);
 }
 
 export function adoptSideAdmission(
   drafts: DraftStore,
   key: string,
   adoptedDraft: Draft,
-  sendRequest: Send,
+  transfer: SideAdmissionTransfer,
 ): void {
-  let requests = admissions.get(drafts);
-  if (!requests) {
-    requests = new Map();
-    admissions.set(drafts, requests);
-  }
-  requests.set(key, { draft: adoptedDraft, request: sendRequest });
+  const entries = sideAdmissionsFor(drafts, key);
+  const handoffGeneration =
+    typeof transfer === "object" &&
+    transfer !== null &&
+    "generation" in transfer &&
+    typeof transfer.generation === "number"
+      ? transfer.generation
+      : 0;
+  const generations = sideSendGenerations.get(drafts) ?? new Map();
+  generations.set(key, Math.max(generations.get(key) ?? 0, handoffGeneration));
+  sideSendGenerations.set(drafts, generations);
+  const transferredEntries = admissionEntries(transfer);
+  transferredEntries.forEach((transferred, index) => {
+    const request = transferredSideRequest(transferred);
+    const id = transferredSideId(transferred, request);
+    if (!id) return;
+    const retryable =
+      "retryable" in transferred
+        ? transferred.retryable !== false && request !== undefined
+        : request !== undefined;
+    const clearDraftOnAdmission =
+      "clearDraftOnAdmission" in transferred
+        ? transferred.clearDraftOnAdmission
+        : true;
+    const entryGeneration =
+      "generation" in transferred
+        ? transferred.generation
+        : index === transferredEntries.length - 1 && handoffGeneration > 0
+          ? handoffGeneration
+          : undefined;
+    entries.set(id, {
+      id,
+      generation: entryGeneration,
+      draft: adoptedDraft,
+      request,
+      admission:
+        "admission" in transferred && transferred.admission
+          ? transferred.admission
+          : "ambiguous",
+      retryable,
+      clearDraftOnAdmission,
+    });
+  });
 }
 
 export function clearSideAdmissionIfRequest(
   drafts: DraftStore,
   key: string,
-  requestId: string,
-): void {
-  const requests = admissions.get(drafts);
-  if (requests?.get(key)?.request.request_id === requestId) {
-    requests.delete(key);
+  transfer: SideAdmissionTransfer,
+  clearDraft?: () => boolean,
+): boolean {
+  if (
+    !canFinalizeAdmissionHandoff(
+      transfer,
+      sideSendGenerations.get(drafts)?.get(key) ?? 0,
+      true,
+    )
+  )
+    return false;
+  if (clearDraft && !clearDraft()) return false;
+  const entries = admissions.get(drafts)?.get(key);
+  for (const transferred of admissionEntries(transfer)) {
+    const request = transferredSideRequest(transferred);
+    const id = transferredSideId(transferred, request);
+    if (id) entries?.delete(id);
   }
+  return true;
 }
 type Selection = {
   model: string | null;
@@ -360,6 +516,7 @@ type SideChatComponentProps = {
   openFile?: (path: string) => void;
   openHtmlPreview?: (target: HtmlPreviewRequest) => void;
   drafts: DraftStore;
+  interactionLocked?: boolean;
   active: boolean;
   connected: boolean;
   supported: boolean;
@@ -385,6 +542,7 @@ function SideChatPane({
   openFile,
   openHtmlPreview,
   drafts,
+  interactionLocked = false,
   active,
   connected,
   supported,
@@ -456,6 +614,8 @@ function SideChatPane({
       : undefined;
   const showingConfirmation = !!confirming && confirming === pendingToken;
   const [busy, setBusy] = useState(false);
+  const { confirmIndependentSend, independentSendDialog } =
+    useIndependentSendConfirmation();
   const [revision, refresh] = useState(0);
   const lastConfirmVersion = useRef(writeConfirmVersion);
   useEffect(() => {
@@ -473,6 +633,7 @@ function SideChatPane({
     selections.get(drafts)?.get(key),
   );
   function setSelection(value: Selection) {
+    if (drafts.isFrozen(key)) return;
     let saved = selections.get(drafts);
     if (!saved) {
       saved = new Map();
@@ -735,17 +896,20 @@ function SideChatPane({
           eventsRef.current = nextEvents;
           setEvents(nextEvents);
           const pending = admissions.get(drafts)?.get(key);
-          if (
-            pending &&
-            page.events.some(
-              ({ event }) =>
-                event.kind === "user" &&
-                event.request_id === pending.request.request_id,
-            )
-          ) {
-            drafts.clear(key, pending.draft);
-            admissions.get(drafts)?.delete(key);
-            setError("");
+          for (const entry of [...(pending?.values() ?? [])]) {
+            if (
+              page.events.some(
+                ({ event }) =>
+                  event.kind === "user" && event.request_id === entry.id,
+              )
+            ) {
+              const ownsDraft = ownsSideDraft(drafts, key, entry);
+              if (ownsDraft && entry.clearDraftOnAdmission !== false) {
+                drafts.clearAfterAdmission(key, entry.draft);
+              }
+              pending?.delete(entry.id);
+              if (ownsDraft) setError("");
+            }
           }
         }
         const nextReady = !page.has_more;
@@ -933,7 +1097,13 @@ function SideChatPane({
       );
     }
   }
-  function perform(action: Request, accepted?: () => void) {
+  function perform(
+    action: Request,
+    accepted?: () => void,
+    beforeDispatch?: () => SendAdmissionState | undefined,
+  ) {
+    let dispatchStarted = false;
+    let previousAdmission: SendAdmissionState | undefined;
     const pending = sideOperations(drafts);
     if (!canInteract || pending.has(key)) return Promise.resolve(false);
     setBusy(true);
@@ -980,6 +1150,10 @@ function SideChatPane({
             publishSideChatSession(hostId, parent.id, renamed.session);
           }
         }
+        if (action.method === "send") {
+          previousAdmission = beforeDispatch?.();
+          dispatchStarted = true;
+        }
         const response = await request(hostId, action);
         const expected =
           action.method === "send"
@@ -1012,19 +1186,22 @@ function SideChatPane({
         refresh((v) => v + 1);
         return true;
       } catch (cause) {
-        if (
-          action.method === "send" &&
-          cause instanceof ServerRequestError &&
-          cause.code !== "admission_unknown" &&
-          // Older Servers expose actor receipt timeouts as request_failed.
-          !(
-            cause.code === "request_failed" &&
-            /会话接收超时|会话接收结果待确认/.test(cause.message)
-          )
-        ) {
+        if (action.method === "send" && dispatchStarted) {
           const pending = admissions.get(drafts)?.get(key);
-          if (pending?.request.request_id === action.request_id)
-            admissions.get(drafts)?.delete(key);
+          const current = pending?.get(action.request_id);
+          const definitivelyNotAdmitted =
+            cause instanceof ServerRequestError &&
+            cause.code === "send_not_admitted";
+          if (
+            current &&
+            definitivelyNotAdmitted &&
+            previousAdmission !== "ambiguous"
+          ) {
+            pending?.delete(action.request_id);
+          }
+          // Ordinary request failures are ambiguous too: a commit may have
+          // succeeded even though its response failed. Keep reconciliation and
+          // the original ID unless this was a new, explicitly rejected send.
         }
         setError(message(cause));
         return false;
@@ -1048,7 +1225,12 @@ function SideChatPane({
   const running =
     effectiveSession?.status === "running" ||
     effectiveSession?.status === "waiting";
-  const disabled = !canInteract || busy || parent.archived;
+  const disabled =
+    !canInteract ||
+    busy ||
+    parent.archived ||
+    interactionLocked ||
+    drafts.isFrozen(key);
   const lockedProviderSelection =
     effectiveSession?.provider_selection ?? parent.provider_selection ?? null;
   const lockedProviderName =
@@ -1064,7 +1246,7 @@ function SideChatPane({
         projectPath,
         lockedProviderSelection,
       ) && modelReadiness.ready;
-  function submit(prompt: string) {
+  async function submit(prompt: string) {
     if (
       (!prompt.trim() && !quotes.length) ||
       !drafts.isCurrent(key, draft) ||
@@ -1074,24 +1256,7 @@ function SideChatPane({
       !modelReady
     )
       return Promise.resolve(false);
-    let requests = admissions.get(drafts);
-    if (!requests) {
-      requests = new Map();
-      admissions.set(drafts, requests);
-    }
-    const old = requests.get(key);
-    if (
-      old &&
-      drafts.isCurrent(key, old.draft) &&
-      (old.request.model !== model ||
-        old.request.effort !== effort ||
-        old.request.permission_mode !== permission)
-    ) {
-      setError(
-        "上次发送结果待确认。请恢复上次的模型和权限选择后重试，或编辑问题后再发送。",
-      );
-      return Promise.resolve(false);
-    }
+    const requests = sideAdmissionsFor(drafts, key);
     const sendText = quotes.length
       ? (() => {
           const parsed = userMessageContent(prompt);
@@ -1106,37 +1271,81 @@ function SideChatPane({
           });
         })()
       : prompt || "请结合主会话解释引用的文本。";
-    const send: Send =
-      old && drafts.isCurrent(key, old.draft)
-        ? old.request
-        : {
-            method: "send",
-            session_id: sideId,
-            request_id: crypto.randomUUID(),
-            text: sendText,
-            model,
-            effort,
-            permission_mode: permission,
-          };
+    const matchingRequests = [...requests.values()]
+      .reverse()
+      .filter(
+        (entry) =>
+          entry.request !== undefined &&
+          entry.retryable !== false &&
+          drafts.isCurrent(key, entry.draft) &&
+          entry.request.text === sendText &&
+          entry.request.model === model &&
+          entry.request.effort === effort &&
+          entry.request.permission_mode === permission,
+      );
+    const sameRequest = matchingRequests[0]?.request;
+    if (drafts.isFrozen(key)) return false;
+    if (requests.size > 0 && !sameRequest) {
+      const confirmed = await confirmIndependentSend();
+      if (!confirmed) {
+        setError(
+          "上次发送结果待确认；未确认前不会使用新的请求 ID。请先核对任务记录。",
+        );
+        return false;
+      }
+    }
+    const send: Send = sameRequest ?? {
+      method: "send",
+      session_id: sideId,
+      request_id: crypto.randomUUID(),
+      text: sendText,
+      model,
+      effort,
+      permission_mode: permission,
+    };
     // Include quoted side-chat context before creating a first-use session or
     // recording an admission. The Composer has only checked its own prompt.
     if (new TextEncoder().encode(send.text).length > 128 * 1024) {
       setError("消息、引用文本与注释总内容过长，请缩短后再发送。");
       return Promise.resolve(false);
     }
-    requests.set(key, { draft, request: send });
-    submittedDraftRef.current = { key, draft };
+    const previous = requests.get(send.request_id);
+    const submittedDraft = previous?.draft ?? draft;
+    submittedDraftRef.current = { key, draft: submittedDraft };
     follow.current = true;
     setAway(false);
     setSidePosition(drafts, key, {
       top: scroll.current?.scrollHeight ?? 0,
       follow: true,
     });
-    return perform(send, () => {
-      drafts.clear(key, draft);
-      if (requests.get(key)?.request.request_id === send.request_id)
-        requests.delete(key);
-    });
+    return perform(
+      send,
+      () => {
+        if (previous?.clearDraftOnAdmission !== false)
+          drafts.clear(key, submittedDraft);
+        requests.delete(send.request_id);
+      },
+      () => {
+        const attemptGeneration = nextSideSendGeneration(drafts, key);
+        const current = requests.get(send.request_id);
+        const previousAdmission = current?.admission;
+        requests.set(send.request_id, {
+          id: send.request_id,
+          generation: attemptGeneration,
+          draft: current?.draft ?? submittedDraft,
+          request: send,
+          admission: "ambiguous",
+          clearDraftOnAdmission: current?.clearDraftOnAdmission,
+          retryable: current?.retryable,
+        });
+        while (requests.size > MAX_SIDE_ADMISSIONS_PER_KEY) {
+          const oldest = requests.keys().next().value;
+          if (oldest === undefined) break;
+          requests.delete(oldest);
+        }
+        return previousAdmission;
+      },
+    );
   }
   const status = executionStatus(effectiveSession, effectiveEvents, connected);
   return (
@@ -1444,7 +1653,7 @@ function SideChatPane({
           providerSelection={lockedProviderSelection}
           connected={connected}
           hidden={!active || (!isDraft && !effectiveSession)}
-          disabled={parent.archived}
+          disabled={parent.archived || interactionLocked}
           sending={busy}
           concealSubmitted={concealSubmitted}
           value={draft.text}
@@ -1525,6 +1734,7 @@ function SideChatPane({
           )}
         />
       </div>
+      {independentSendDialog}
     </div>
   );
 }

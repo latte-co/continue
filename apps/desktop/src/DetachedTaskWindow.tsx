@@ -18,11 +18,12 @@ import {
   adoptSideAdmission,
   clearSideAdmissionIfRequest,
   closeSideChat,
-  exportSideAdmission,
+  exportSideAdmissionHandoff,
   isSideOperationInFlight,
   SideChat,
   sideDraftKey,
 } from "./SideChat";
+import { shouldTransferAdmission } from "./sendAdmission";
 import { SideChatRecoveryDialog } from "./SideChatRecoveryDialog";
 import { SshPasswordDialog } from "./SshPasswordDialog";
 import { StatusCenter } from "./StatusCenter";
@@ -59,7 +60,7 @@ import {
   type DetachedTaskInitPayload,
   type DetachedWindowBoundsHint,
   type DockEventEnvelope,
-  type SideAdmissionSnapshot,
+  type SideAdmissionTransfer,
 } from "./detachedWindows";
 import {
   DraftStore,
@@ -121,6 +122,8 @@ export function DetachedTaskWindow({
   const detachedWindows = useDetachedWindows();
   const [mainComposerFocus, setMainComposerFocus] = useState(0);
   const [docking, setDocking] = useState(false);
+  const dockingRef = useRef(false);
+  const dockSurfaceRef = useRef<HTMLDivElement>(null);
   const [scheduleDialog, setScheduleDialog] = useState<{
     open: boolean;
     initialState: ScheduleFormState;
@@ -161,28 +164,32 @@ export function DetachedTaskWindow({
   if (!adoptedRef.current) {
     adoptedRef.current = true;
     const mainKey = JSON.stringify([payload.hostId, payload.sessionId]);
+    let adoptedMain: Draft | undefined;
     if (payload.initialDraft) {
       const res = drafts.receiveHandoff(mainKey, payload.initialDraft);
-      const adoptedMain = res.ok ? res.draft : drafts.get(mainKey);
-      if (payload.pendingSend) {
-        workbench.adoptPendingSend(
-          payload.hostId,
-          payload.sessionId,
-          payload.pendingSend,
-          adoptedMain,
-          () => drafts.clear(mainKey, adoptedMain),
-        );
-      }
+      adoptedMain = res.ok ? res.draft : drafts.get(mainKey);
     }
-    if (payload.sideDrafts) {
-      for (const [key, draft] of Object.entries(payload.sideDrafts)) {
-        if (!draft) continue;
-        const res = drafts.receiveHandoff(key, draft);
-        const adoptedSide = res.ok ? res.draft : drafts.get(key);
-        const sideAdm = payload.sideAdmissions?.[key];
-        if (sideAdm) {
-          adoptSideAdmission(drafts, key, adoptedSide, sideAdm);
-        }
+    if (payload.pendingSend) {
+      workbench.adoptPendingSend(
+        payload.hostId,
+        payload.sessionId,
+        payload.pendingSend,
+        adoptedMain,
+        () => {
+          if (adoptedMain) drafts.clearAfterAdmission(mainKey, adoptedMain);
+        },
+      );
+    }
+    const sideKeys = new Set([
+      ...Object.keys(payload.sideDrafts ?? {}),
+      ...Object.keys(payload.sideAdmissions ?? {}),
+    ]);
+    for (const key of sideKeys) {
+      const incoming = payload.sideDrafts?.[key];
+      if (incoming) drafts.receiveHandoff(key, incoming);
+      const sideAdm = payload.sideAdmissions?.[key];
+      if (sideAdm) {
+        adoptSideAdmission(drafts, key, drafts.get(key), sideAdm);
       }
     }
   }
@@ -845,17 +852,24 @@ export function DetachedTaskWindow({
         const dockReq = envelope.request;
         if (dockReq?.kind !== "tab") return;
         try {
-          if (dockReq.sideDraft && dockReq.tab.kind === "sideChat") {
+          if (dockingRef.current) {
+            throw new Error(
+              "任务窗口正在移回主窗口，请稍后再将任务分支移回；当前窗口和草稿会保留",
+            );
+          }
+          if (dockReq.tab.kind === "sideChat") {
             const sid = sideChatId(dockReq.tab.id);
             if (sid) {
               const sKey = sideDraftKey(payload.hostId, payload.sessionId, sid);
-              const res = drafts.receiveHandoff(sKey, dockReq.sideDraft);
-              if (!res.ok) throw new Error(res.reason);
+              if (dockReq.sideDraft) {
+                const res = drafts.receiveHandoff(sKey, dockReq.sideDraft);
+                if (!res.ok) throw new Error(res.reason);
+              }
               if (dockReq.sideAdmission) {
                 adoptSideAdmission(
                   drafts,
                   sKey,
-                  res.draft,
+                  drafts.get(sKey),
                   dockReq.sideAdmission,
                 );
               }
@@ -973,16 +987,18 @@ export function DetachedTaskWindow({
   ]);
 
   const handleDockTaskBack = useCallback(async () => {
-    if (docking) return;
+    if (dockingRef.current) return;
     if (workbench.isSendInFlight(payload.hostId, payload.sessionId)) {
       setError("当前消息正在等待发送确认，请待发送结果返回后再移回主窗口");
       return;
     }
+    const sideKeys: string[] = [];
     for (const tab of workbench.workspace.tabs) {
       if (tab.kind !== "sideChat") continue;
       const sid = sideChatId(tab.id);
       if (!sid) continue;
       const sKey = sideDraftKey(payload.hostId, payload.sessionId, sid);
+      sideKeys.push(sKey);
       if (isSideOperationInFlight(drafts, sKey)) {
         setError(
           "当前任务分支消息正在等待发送确认，请待结果返回后再移回主窗口",
@@ -990,21 +1006,23 @@ export function DetachedTaskWindow({
         return;
       }
     }
+    const mainKey = JSON.stringify([payload.hostId, payload.sessionId]);
+    const frozenKeys = [mainKey, ...sideKeys];
+    dockingRef.current = true;
+    if (dockSurfaceRef.current) dockSurfaceRef.current.inert = true;
+    for (const key of frozenKeys) drafts.freeze(key);
     setDocking(true);
     try {
-      const mainKey = JSON.stringify([payload.hostId, payload.sessionId]);
       const mainDraft = drafts.get(mainKey);
       const hasMainDraft = isDraftNonEmpty(mainDraft);
-      const pendingSend = hasMainDraft
-        ? workbench.exportPendingSend(
-            payload.hostId,
-            payload.sessionId,
-            drafts,
-            mainKey,
-          )
-        : undefined;
+      const pendingSend = workbench.exportPendingSend(
+        payload.hostId,
+        payload.sessionId,
+        drafts,
+        mainKey,
+      );
       const sideDrafts: Record<string, Draft> = {};
-      const sideAdmissions: Record<string, SideAdmissionSnapshot> = {};
+      const sideAdmissions: Record<string, SideAdmissionTransfer> = {};
       for (const tab of workbench.workspace.tabs) {
         if (tab.kind !== "sideChat") continue;
         const sid = sideChatId(tab.id);
@@ -1013,10 +1031,10 @@ export function DetachedTaskWindow({
         const sideDraft = drafts.get(key);
         if (isDraftNonEmpty(sideDraft)) {
           sideDrafts[key] = sideDraft;
-          const sideAdm = exportSideAdmission(drafts, key);
-          if (sideAdm) {
-            sideAdmissions[key] = sideAdm;
-          }
+        }
+        const sideAdm = exportSideAdmissionHandoff(drafts, key);
+        if (shouldTransferAdmission(sideAdm)) {
+          sideAdmissions[key] = sideAdm;
         }
       }
       await dockDetachedWindow({
@@ -1030,11 +1048,13 @@ export function DetachedTaskWindow({
         ...(Object.keys(sideAdmissions).length > 0 ? { sideAdmissions } : {}),
       });
     } catch (cause) {
+      if (dockSurfaceRef.current) dockSurfaceRef.current.inert = false;
+      for (const key of frozenKeys) drafts.unfreeze(key);
+      dockingRef.current = false;
       setDocking(false);
       setError(message(cause));
     }
   }, [
-    docking,
     drafts,
     payload.hostId,
     payload.projectId,
@@ -1052,7 +1072,7 @@ export function DetachedTaskWindow({
     ) => {
       let capturedSideKey: string | undefined;
       let capturedSideDraft: Draft | undefined;
-      let initialSideAdmission: SideAdmissionSnapshot | undefined;
+      let initialSideAdmission: SideAdmissionTransfer | undefined;
       if (tab.kind === "sideChat") {
         const sid = sideChatId(tab.id);
         if (sid) {
@@ -1065,8 +1085,9 @@ export function DetachedTaskWindow({
           const draft = drafts.get(key);
           capturedSideKey = key;
           capturedSideDraft = draft;
-          if (isDraftNonEmpty(draft)) {
-            initialSideAdmission = exportSideAdmission(drafts, key);
+          const sideAdmission = exportSideAdmissionHandoff(drafts, key);
+          if (shouldTransferAdmission(sideAdmission)) {
+            initialSideAdmission = sideAdmission;
           }
         }
       }
@@ -1108,13 +1129,15 @@ export function DetachedTaskWindow({
 
       registerPendingHandoff(opened.handoffId, () => {
         if (capturedSideKey && capturedSideDraft) {
-          drafts.clear(capturedSideKey, capturedSideDraft);
           if (initialSideAdmission) {
             clearSideAdmissionIfRequest(
               drafts,
               capturedSideKey,
-              initialSideAdmission.request_id,
+              initialSideAdmission,
+              () => drafts.clear(capturedSideKey, capturedSideDraft),
             );
+          } else {
+            drafts.clear(capturedSideKey, capturedSideDraft);
           }
         }
       });
@@ -1205,6 +1228,7 @@ export function DetachedTaskWindow({
     <SessionMentionsProvider workbench={workbench}>
       <LinkHandling workspaceId={workbench.workspaceId}>
         <div
+          ref={dockSurfaceRef}
           className={`app sidebar-collapsed detached-window detached-task-window${panel ? " workspace-visible" : ""}${merged ? " workspace-merged" : ""}`}
           style={
             {
@@ -1330,6 +1354,7 @@ export function DetachedTaskWindow({
                   workbench.setModal("settings");
                 }}
                 drafts={drafts}
+                interactionLocked={docking}
                 agent={agent}
                 agents={workbench.agents}
                 selectAgent={workbench.selectAgent}
@@ -1492,6 +1517,7 @@ export function DetachedTaskWindow({
                         openFile={openProjectFile}
                         openHtmlPreview={openProjectHtmlPreview}
                         drafts={drafts}
+                        interactionLocked={docking}
                         active={active && !workbench.modal && !dialogOpen}
                         connected={connected}
                         supported={supportsSide}

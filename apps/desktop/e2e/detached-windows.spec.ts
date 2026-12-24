@@ -567,14 +567,29 @@ test.describe("Continue multi-window detached Tasks and Side Tabs", () => {
     await detachedComposer.fill("归位超时保护草稿不丢失");
     host.dockTimeoutMs = 350;
     host.dropDockEvents = true;
-    await taskPage.getByRole("button", { name: "移回主窗口" }).click();
+    const dockButton = taskPage.getByRole("button", {
+      name: "移回主窗口",
+    });
+    const inertOnClick = await dockButton.evaluate((button) => {
+      (button as HTMLButtonElement).click();
+      return document.querySelector(".app")?.hasAttribute("inert") ?? false;
+    });
+    expect(inertOnClick).toBe(true);
+    await expect(detachedComposer).toBeDisabled();
 
     await expect(
       taskPage.getByRole("button", { name: /状态提示/ }),
     ).toBeVisible();
     expect(host.getDetachedSummaries()).toHaveLength(1);
     expect(host.closedDetachedLabels.includes(taskLabel)).toBe(false);
-    await expect(detachedComposer).toHaveValue("归位超时保护草稿不丢失");
+    await expect(detachedComposer).toBeEnabled();
+    expect(
+      await taskPage
+        .locator(".detached-task-window")
+        .evaluate((element) => element.hasAttribute("inert")),
+    ).toBe(false);
+    await detachedComposer.fill("归位失败后恢复编辑");
+    await expect(detachedComposer).toHaveValue("归位失败后恢复编辑");
 
     // Re-enable receiver delivery and retry dock-back: draft arrives in "main" and detached window closes.
     host.dropDockEvents = false;
@@ -583,7 +598,7 @@ test.describe("Continue multi-window detached Tasks and Side Tabs", () => {
     await expect.poll(() => host.getDetachedSummaries().length).toBe(0);
     await taskPage.close();
 
-    await expect(mainComposer).toHaveValue("归位超时保护草稿不丢失");
+    await expect(mainComposer).toHaveValue("归位失败后恢复编辑");
   });
 
   test("rebinds detached tabs when a New Task persists its first session, preserves StrictMode navigation, and supports project-less tasks", async ({

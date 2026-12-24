@@ -33,7 +33,7 @@ When no App Provider is bound to an agent on a given host, Continue uses that ho
 
 ### Requirements
 
-- **Desktop (macOS)**: Rust `1.97+`, Node.js `22+`, macOS Command Line Tools (`actionlint` and `ShellCheck` are additionally required for `make ci`).
+- **Desktop (macOS)**: Rust `1.97+`, Node.js `^22.13.0`, `^24.0.0`, or `>=26.0.0`, macOS Command Line Tools (`actionlint` and `ShellCheck` are additionally required for `make ci`).
 - **Execution Host (macOS or Linux)**: At least one supported Agent CLI installed on `PATH`.
 
 ### Run Locally
@@ -85,7 +85,7 @@ The desktop's OpenSSH `connect` bridge starts the remote daemon on demand. See [
 ## Documentation
 
 - **Guides & Configuration** — [SSH Host Setup](docs/remote.md) · [Providers & Agent ENV](docs/providers.md) · [Cursor Agent Contract](docs/cursor-agent.md) · [Theme JSON Format](docs/themes.md)
-- **Architecture & Design** — [System Architecture](docs/architecture.md) · [UI Design System](DESIGN.md) · [Workbench Interaction Rules](docs/design-system.md) · [Context Management RFC](docs/context-management.md) · [Assistant Agents RFC](docs/assistant-agents.md)
+- **Architecture & Design** — [System Architecture](docs/architecture.md) · [UI Design System](DESIGN.md) · [Workbench Interaction Rules](docs/design-system.md) · [Context Management](docs/context-management.md) · [Assistant Agents design and phased roadmap](docs/assistant-agents.md) · [Agentic Design Canvas](docs/design-canvas.md)
 - **Contributing** — [Development & Verification Guide](DEVELOPMENT.md) · [Agent & Contributor Rules](AGENTS.md)
 
 Licensed under the [Apache License 2.0](LICENSE).

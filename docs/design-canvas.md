@@ -1,5 +1,7 @@
 # Agentic Design Canvas & Inline Prototype Preview
 
+> Implementation status: inline previews, canvas manifests, sandboxing, and the desktop bridge have application code and deterministic tests. The verification plan below is not a record that real WebKit rendering, visual QA, or model-driven design-loop acceptance has been performed.
+
 This document specifies Continue's **Agentic Design Canvas** and **Inline Interactive Prototype Preview** subsystem: an end-to-end human-agent visual design workflow spanning the conversation transcript, the right-hand workspace canvas, project-owned `DESIGN.md` design system contracts, and Continue's platform skill layer.
 
 ---

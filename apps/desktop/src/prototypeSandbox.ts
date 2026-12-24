@@ -112,6 +112,19 @@ export type SandboxInboundMessage =
       nonce: string;
       type: "decision";
       text: string;
+    }
+  | {
+      channel: typeof CANVAS_CHANNEL;
+      version: typeof CANVAS_PROTOCOL_VERSION;
+      nonce: string;
+      type: "wheel";
+      deltaX: number;
+      deltaY: number;
+      deltaMode: number;
+      ctrlKey: boolean;
+      metaKey: boolean;
+      anchorX: number;
+      anchorY: number;
     };
 
 export type HostOutboundMessage =
@@ -528,6 +541,7 @@ export function buildSandboxedPrototypeDocument(options: {
   mode: "inline" | "workspace";
   tokenOverrides?: Record<string, string>;
   forcedTheme?: "dark" | "light";
+  forwardWheel?: boolean;
 }): string {
   const sanitized = stripDangerousMetaTags(options.html);
   const effectiveTheme = options.forcedTheme ?? options.theme.theme;
@@ -554,6 +568,7 @@ var CH=${escapeScriptJson(CANVAS_CHANNEL)};
 var VER=${CANVAS_PROTOCOL_VERSION};
 var NONCE=${escapeScriptJson(options.nonce)};
 var IS_INLINE=${isInline ? "true" : "false"};
+var FORWARD_WHEEL=${options.forwardWheel === true ? "true" : "false"};
 var INIT_TOKENS=${escapeScriptJson(initialOverrides)};
 var parentPost=window.parent&&typeof window.parent.postMessage==="function"?window.parent.postMessage.bind(window.parent):null;
 if(document.currentScript&&document.currentScript.parentNode){try{document.currentScript.parentNode.removeChild(document.currentScript);}catch(_){}}
@@ -678,6 +693,48 @@ window.addEventListener("unhandledrejection",function(e){
   var reason=e&&e.reason?(e.reason.message||String(e.reason)):"Unhandled rejection";
   post({type:"runtime-error",message:String(reason).slice(0,512)});
 });
+if(FORWARD_WHEEL){
+  function canScrollInDirection(node,axis,delta,isRoot){
+    if(!node||delta===0)return false;
+    var vertical=axis==="y";
+    if(!isRoot){
+      var style=window.getComputedStyle(node);
+      var overflow=vertical?style.overflowY:style.overflowX;
+      if(!/auto|scroll/.test(overflow))return false;
+    }
+    var size=vertical?node.clientHeight:node.clientWidth;
+    var scrollSize=vertical?node.scrollHeight:node.scrollWidth;
+    var offset=vertical?node.scrollTop:node.scrollLeft;
+    if(scrollSize<=size+1)return false;
+    var atStart=offset<=0;
+    var atEnd=offset+size>=scrollSize-1;
+    return delta<0?!atStart:!atEnd;
+  }
+  function canScrollWheel(target,deltaX,deltaY){
+    var node=target&&target.nodeType===1?target:target&&target.parentElement;
+    while(node&&node!==document.documentElement){
+      if(canScrollInDirection(node,"y",deltaY,false)||canScrollInDirection(node,"x",deltaX,false))return true;
+      node=node.parentElement;
+    }
+    var root=document.scrollingElement||document.documentElement;
+    return canScrollInDirection(root,"y",deltaY,true)||canScrollInDirection(root,"x",deltaX,true);
+  }
+  window.addEventListener("wheel",function(e){
+    if(!e||e.defaultPrevented||(!e.deltaY&&!e.deltaX))return;
+    if(!e.ctrlKey&&!e.metaKey&&canScrollWheel(e.target,e.deltaX,e.deltaY))return;
+    e.preventDefault();
+    post({
+      type:"wheel",
+      deltaX:e.deltaX||0,
+      deltaY:e.deltaY||0,
+      deltaMode:e.deltaMode||0,
+      ctrlKey:!!e.ctrlKey,
+      metaKey:!!e.metaKey,
+      anchorX:Math.max(0,Math.min(1,e.clientX/(window.innerWidth||1))),
+      anchorY:Math.max(0,Math.min(1,e.clientY/(window.innerHeight||1)))
+    });
+  },{passive:false});
+}
   var appliedTokens={};
   function applyTokenOverrides(nextTokens){
     var prevKeys=Object.keys(appliedTokens);
@@ -933,6 +990,38 @@ export function parseSandboxMessage(
         type: "decision",
         text: data.text.trim().slice(0, 4000),
       };
+    case "wheel": {
+      if (
+        typeof data.deltaX !== "number" ||
+        !Number.isFinite(data.deltaX) ||
+        typeof data.deltaY !== "number" ||
+        !Number.isFinite(data.deltaY) ||
+        typeof data.deltaMode !== "number" ||
+        !Number.isFinite(data.deltaMode) ||
+        typeof data.anchorX !== "number" ||
+        !Number.isFinite(data.anchorX) ||
+        typeof data.anchorY !== "number" ||
+        !Number.isFinite(data.anchorY) ||
+        typeof data.ctrlKey !== "boolean" ||
+        typeof data.metaKey !== "boolean"
+      ) {
+        return null;
+      }
+      return {
+        channel: CANVAS_CHANNEL,
+        version: CANVAS_PROTOCOL_VERSION,
+        nonce: expectedNonce,
+        type: "wheel",
+        deltaX: Math.max(-1000, Math.min(1000, data.deltaX)),
+        deltaY: Math.max(-1000, Math.min(1000, data.deltaY)),
+        deltaMode:
+          data.deltaMode === 1 || data.deltaMode === 2 ? data.deltaMode : 0,
+        ctrlKey: data.ctrlKey,
+        metaKey: data.metaKey,
+        anchorX: Math.max(0, Math.min(1, data.anchorX)),
+        anchorY: Math.max(0, Math.min(1, data.anchorY)),
+      };
+    }
     default:
       return null;
   }
