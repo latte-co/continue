@@ -54,6 +54,7 @@ import {
   type Draft,
 } from "./drafts";
 import { useStatusIssues } from "./statusNotices";
+import { useReadingWidth } from "./readingWidthStore";
 import { ArrowUp, ArrowDown, Bot, Quote, X } from "lucide-react";
 import type {
   AgentInfo,
@@ -1391,6 +1392,7 @@ export function Conversation({
     pendingQuestions.length,
     positionScope,
   ]);
+  const readingWidth = useReadingWidth();
   const showRunningStream =
     ambientMotion.enabled &&
     Boolean(active) &&
@@ -1410,6 +1412,7 @@ export function Conversation({
       data-preparing={!connected && (connecting || !connectionError)}
       data-ambient-motion={ambientMotion.enabled ? "on" : "off"}
       data-ambient-effect={ambientMotion.resolved}
+      data-reading-width={readingWidth}
     >
       <div
         className="conversation-focus-ambient"

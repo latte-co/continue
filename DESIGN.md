@@ -249,7 +249,7 @@ the subpixel:
   headings and project expand toggles; `12.5px` for sidebar remote host labels &
   empty hints) · `14px` (`--text-lg` / `--text-body` unified across sidebar
   primary navigation actions, assistant/project/session rows, sidebar footer,
-  Markdown prose, SideChat, user bubbles, and composer editor, `line-height: 1.65`) ·
+  Markdown prose, SideChat, user bubbles, and composer editor, `--leading-content: 1.7`) ·
   `18px` (`--text-heading` page titles; `17px` sidebar brand; `15px`
   `--text-subheading` for modal/pane headers; `20px` `--text-page-title` for
   welcome hero; `17px / 15.5px / 14.5px / 14px` for Markdown `h1`–`h4+` headings).
@@ -262,8 +262,10 @@ the subpixel:
   1. **Unified Primary Sans-Serif (`--font-ui`, inherited by `--font-content` via default `contentFont: "inherit"`)**:
      - Stack: `-apple-system, BlinkMacSystemFont, "SF Pro Text", "Inter Variable", "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei UI", sans-serif` (`--weight-ui: 500`, `--weight-content: 400`, `--weight-content-emphasis: 600`).
      - Covers **95% of the interface**: sidebar navigation, topbars, welcome screen,
-       assistant/SideChat Markdown headings & prose (`14px`, `line-height: 1.65`,
-       with `strong` rendered at `600` in high-contrast `--color-text-strong`),
+       assistant/SideChat Markdown headings & prose (`14px`, `line-height: 1.7`,
+       `18px` paragraph rhythm, `28px 0 10px` heading spacing, `6px` list-item
+       separation with muted markers, and `strong` rendered at `600` in high-contrast
+       `--color-text-strong`),
        GFM data tables, composer controls, `ModelPicker` (`claude-opus[1m]`,
        fixed-width `auto / high`), `AgentPicker` / `.agent-badge` (`Claude Code`), host labels
        (`Devbox`), status `<Badge>`s, turn elapsed summaries (`用时 53秒`), phase step
@@ -301,11 +303,21 @@ the subpixel:
      `TurnErrorRow` parse SGR ANSI color/weight sequences into theme-synced `.ansi-*`
      spans (`--color-ansi-0`..`--color-ansi-15`) while stripping non-SGR CSI/OSC/control
      bytes (`0x1B`) so CLI tools never leak missing-glyph tofu boxes.
-- **Markdown GFM Table & Inline Code Readability (`.markdown-table-wrap` + `MessageContent.tsx`)**:
+- **Markdown GFM Table, Inline Code & Conversation Reading Width (`.markdown-table-wrap`, `MessageContent.tsx`, `ReadingWidthPicker.tsx`)**:
+  - **Per-Device Conversation Reading Width (`continue.reading-width.v1`)**: The
+    top-right conversation overflow menu (`…`, `SessionMenuButton`, available on
+    both active sessions and blank New Task drafts) and **Settings → Appearance**
+    expose three visual width presets scoped locally to `.conversation`
+    (`data-reading-width`): `默认` (`760px`), `较宽` (`960px`), and `全宽`
+    (`1200px` cap, shrinking smoothly on narrow viewports). Changing the width
+    updates `.messages` and `.composer-wrap` in lockstep across main and detached
+    task windows without widening Side Chat or Subagents panes.
   - **Semantic Inline Code vs. Borderless Interactive References**: Static Markdown
     inline `<code>` spans across all built-in presets use restrained neutral
     foreground ink (`--color-code-inline-fg`, calibrated to each theme's neutral
-    ink instead of vivid accent saturation) over `--color-code-inline-bg`, while
+    ink instead of vivid accent saturation) over a quiet low-alpha neutral wash
+    (`4.5%` dark / `4%` light, `1px 4.5px` padding, `box-decoration-break: clone`)
+    so dense technical paragraphs stay continuous, while
     clickable workspace file references and links (`.inline-ref-button`,
     `.inline-code-ref .inline-ref-link`, `.markdown a`, `.markdown-file-link`)
     render borderless with no resting pill box, preserve `1em` font-size parity

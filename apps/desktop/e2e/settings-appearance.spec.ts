@@ -97,4 +97,51 @@ test.describe("Continue web-ui appearance, ambient motion, and storage upgrade",
     );
     expect(persisted).toEqual({ enabled: true, style: "aurora-veil" });
   });
+
+  test("switches conversation reading width from the overflow menu, keeps composer aligned, and persists across reload", async ({
+    page,
+  }) => {
+    await page.setViewportSize({ width: 1600, height: 900 });
+    const host = new MockWorkbenchHost();
+    await host.install(page);
+
+    await page.goto("/");
+    await expect(
+      page.getByText("continue", { exact: true }).first(),
+    ).toBeVisible();
+
+    const conversation = page.locator(".conversation").first();
+    const composerWrap = page.locator(".composer-wrap").first();
+    await expect(conversation).toHaveAttribute("data-reading-width", "default");
+    const defaultWidth = await composerWrap.evaluate(
+      (el) => el.getBoundingClientRect().width,
+    );
+
+    await page.getByRole("button", { name: "当前对话操作" }).click();
+    await page.getByRole("menuitemradio", { name: "较宽" }).click();
+    await expect(conversation).toHaveAttribute("data-reading-width", "wide");
+    const wideWidth = await composerWrap.evaluate(
+      (el) => el.getBoundingClientRect().width,
+    );
+    expect(wideWidth).toBeGreaterThan(defaultWidth + 100);
+
+    await page.getByRole("menuitemradio", { name: "全宽" }).click();
+    await expect(conversation).toHaveAttribute("data-reading-width", "full");
+    const fullWidth = await composerWrap.evaluate(
+      (el) => el.getBoundingClientRect().width,
+    );
+    expect(fullWidth).toBeGreaterThan(wideWidth + 100);
+
+    await page.keyboard.press("Escape");
+    await page.reload();
+    await expect(conversation).toHaveAttribute("data-reading-width", "full");
+
+    await page.getByRole("button", { name: "设置" }).click();
+    await page.getByRole("tab", { name: "外观" }).click();
+    const widthSelect = page.getByRole("combobox", { name: "阅读宽度" });
+    await expect(widthSelect).toContainText("全宽");
+    await widthSelect.click();
+    await page.getByRole("option", { name: /默认/ }).click();
+    await expect(conversation).toHaveAttribute("data-reading-width", "default");
+  });
 });
