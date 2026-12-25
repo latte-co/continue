@@ -292,6 +292,21 @@ it("classifies main running vs background tasks and side chats without inferring
       { hostConnected: true, agentOpen: true, activeTasks: undefined },
     ),
   ).toEqual({ kind: "background", reason: "tasks" });
+
+  // Active background work projected via `agent_session_busy: true` still reports
+  // `background` (`>_`) even when `agentOpen` is false/unknown and `unread` is true.
+  expect(
+    sessionSidebarActivity(
+      {
+        ...session("busy-closed-unread"),
+        status: "completed",
+        unread: true,
+        agent_session_open: false,
+        agent_session_busy: true,
+      },
+      { hostConnected: true, agentOpen: false },
+    ),
+  ).toEqual({ kind: "background", reason: "tasks" });
 });
 
 it("clears stale recent side_chat_status when live session omits the field", () => {

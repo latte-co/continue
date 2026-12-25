@@ -604,13 +604,14 @@ it("never acknowledges an automatic read beyond the transcript when a state hint
   expect(f.serverUnread()).toBe(true);
   expect(sent.every(([event]) => (event ?? 0) <= 1)).toBe(true);
 });
-it("preserves a hidden background completion when it shares a sync frame with the main completion", async () => {
+it("preserves a hidden background completion when main conversation is hidden behind an expanded workspace tab", async () => {
   const f = await reviewFixture({
     status: "running",
     unread: false,
     agent_session_busy: true,
   });
   const v = f.hook.result;
+  await fullSide(f, "side-A");
   await f.combined(
     { status: "completed", agent_session_busy: false, unread: true },
     [
@@ -632,18 +633,9 @@ it("preserves a hidden background completion when it shares a sync frame with th
     await vi.advanceTimersByTimeAsync(2100);
   });
   expect(v.current.events.at(-1)?.seq).toBe(3);
-  expect(v.current.workspace.visible).toBe(false);
   const before = [f.receipts(), f.serverUnread()];
   await act(async () => {
-    updateWorkspace(v.current.workspaceId, {
-      visible: true,
-      expanded: true,
-      conversationActive: false,
-      current: "subagents",
-      tabs: [{ id: "subagents", kind: "subagents" }],
-    });
-  });
-  await act(async () => {
+    v.current.openSession({ ...v.current.session!, hostId: "local" });
     await vi.advanceTimersByTimeAsync(100);
   });
   expect(before).toEqual([0, true]);
@@ -1217,9 +1209,10 @@ it("does not let a historical settled side chat on baseline reset block parent r
   expect(f.serverUnread()).toBe(false);
 });
 
-it("preserves background unread reminder across a parent-only baseline reset until the tasks pane is opened", async () => {
+it("preserves background unread reminder across a parent-only baseline reset while main conversation is hidden", async () => {
   const f = await reviewFixture({ status: "completed", unread: false });
   const v = f.hook.result;
+  await fullSide(f, "side-A");
   const base = mocks.request.getMockImplementation()!;
   let durableUnread = true;
   let ackCount = 0;
@@ -1240,9 +1233,8 @@ it("preserves background unread reminder across a parent-only baseline reset unt
     return base(h, r);
   });
 
-  // Lose focus before a background task completes with no new main transcript
-  // event (`last_event_seq` stays at 1). Server delivers a real parent-only
-  // baseline snapshot (`reset: true`, no side chats) per `store.rs`.
+  // Lose focus while main conversation is hidden behind an expanded side chat,
+  // then a background task completes with no new main transcript event.
   focused = false;
   await act(async () => {
     window.dispatchEvent(
@@ -1267,7 +1259,7 @@ it("preserves background unread reminder across a parent-only baseline reset unt
                 updated_at: 12,
                 last_event_seq: 1,
                 unread_seq: 12,
-                background_unread_seq: 0,
+                background_unread_seq: 12,
               },
             ],
             patches: [],
@@ -1278,8 +1270,8 @@ it("preserves background unread reminder across a parent-only baseline reset unt
     await flushReadRecovery();
   });
 
-  // Regaining window focus on the main conversation alone must NOT clear the
-  // unseen background task reminder.
+  // Regaining window focus while still on the expanded side chat must NOT
+  // clear the unseen background task reminder.
   focused = true;
   await act(async () => {
     window.dispatchEvent(new Event("focus"));
@@ -1305,10 +1297,11 @@ it("preserves background unread reminder across a parent-only baseline reset unt
 });
 
 it.each(["incremental-then-reset", "reset-then-reset"] as const)(
-  "preserves background unread reminder across %s on the same server until tasks pane is opened",
+  "preserves background unread reminder across %s on the same server while main conversation is hidden",
   async (sequence) => {
     const f = await reviewFixture({ status: "completed", unread: false });
     const v = f.hook.result;
+    await fullSide(f, "side-A");
     const base = mocks.request.getMockImplementation()!;
     let durableUnread = true;
     let ackCount = 0;
@@ -1355,7 +1348,7 @@ it.each(["incremental-then-reset", "reset-then-reset"] as const)(
                         updated_at: 12,
                         last_event_seq: 1,
                         unread_seq: 12,
-                        background_unread_seq: 0,
+                        background_unread_seq: 12,
                       },
                     ]
                   : [],
@@ -1371,7 +1364,7 @@ it.each(["incremental-then-reset", "reset-then-reset"] as const)(
                         updated_at: 12,
                         last_event_seq: 1,
                         unread_seq: 12,
-                        background_unread_seq: 0,
+                        background_unread_seq: 12,
                       },
                     ],
               },
@@ -1386,8 +1379,8 @@ it.each(["incremental-then-reset", "reset-then-reset"] as const)(
     await emitSync(sequence === "reset-then-reset", 12);
     await emitSync(true, 13);
 
-    // Returning via both visibilitychange and focus on the main conversation must
-    // still send 0 read receipts while the tasks pane remains closed.
+    // Returning via both visibilitychange and focus while still in the expanded
+    // side chat must still send 0 read receipts.
     focused = true;
     await act(async () => {
       document.dispatchEvent(new Event("visibilitychange"));

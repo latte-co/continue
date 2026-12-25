@@ -12,6 +12,7 @@ import { renderWithStatus as render } from "./test/renderWithStatus";
 import { Sidebar } from "./Sidebar";
 import { useState } from "react";
 import { SidebarToggle } from "./SidebarToggle";
+import type { SubagentsState } from "./useSubagents";
 import type { Workbench } from "./useWorkbench";
 import type {
   Request as ProtocolRequest,
@@ -2027,6 +2028,84 @@ it("transitions side-chat running and background-task signals into unread solid 
       .getByRole("img", { name: "未读" })
       .classList.contains("ui-signal-unread"),
   ).toBe(true);
+});
+
+it("keeps background (>_) status over unread dot for active subagents/background tasks during poll loading or error and when agent_session_open is false", () => {
+  const unreadWithTasks: Session = {
+    ...session("completed", true),
+    agent_session_open: false,
+    agent_session_busy: false,
+  };
+  const runningSubagent = {
+    id: "sub-1",
+    native_id: "sub-1",
+    tool_use_id: "tool-1",
+    agent_type: "general-purpose",
+    title: "Inspect logs",
+    status: "running" as const,
+    summary: null,
+    last_tool: null,
+    updated_at: 10,
+  };
+  const runningBgTask = {
+    id: "bg-1",
+    native_id: "bg-1",
+    tool_use_id: "tool-bg-1",
+    title: "Watch build",
+    command: "npm run watch",
+    status: "running" as const,
+    summary: null,
+    updated_at: 10,
+  };
+
+  // Selected session during a transient subagent poll reload (`loading: true`)
+  // or transient poll error still shows `>_` instead of falling back to unread dot.
+  const view = render(
+    <Sidebar
+      state={
+        {
+          ...state([unreadWithTasks]),
+          sessionId: unreadWithTasks.id,
+        } as unknown as Workbench
+      }
+      subagents={
+        {
+          tasks: [runningSubagent],
+          backgroundTasks: [runningBgTask],
+          loading: true,
+          error: "transient poll error",
+        } as unknown as SubagentsState
+      }
+    />,
+  );
+  const selectedRow = screen.getByRole("button", { name: "Task" });
+  expect(
+    within(selectedRow).getByRole("img", { name: "后台执行中" }),
+  ).toBeTruthy();
+  expect(within(selectedRow).queryByRole("img", { name: "未读" })).toBeNull();
+
+  // Unselected session with `agent_session_busy: true` and `unread: true`
+  // renders `>_` even when `agent_session_open` is false.
+  const unselectedBusyUnread: Session = {
+    ...session("completed", true),
+    agent_session_open: false,
+    agent_session_busy: true,
+  };
+  view.rerender(
+    <Sidebar
+      state={
+        {
+          ...state([unselectedBusyUnread]),
+          sessionId: "",
+        } as unknown as Workbench
+      }
+    />,
+  );
+  const unselectedRow = screen.getByRole("button", { name: "Task" });
+  expect(
+    within(unselectedRow).getByRole("img", { name: "后台执行中" }),
+  ).toBeTruthy();
+  expect(within(unselectedRow).queryByRole("img", { name: "未读" })).toBeNull();
 });
 
 it("reveals the Add Project header action on section-heading hover or keyboard focus with unified row hover", () => {

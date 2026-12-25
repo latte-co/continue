@@ -410,7 +410,7 @@ pub fn project_session_state(hub: &crate::store::StateHub, response: &mut Respon
     let project = |session: &mut Session| {
         let (open, busy) = hub.runtime_status(&session.id, &session.status);
         session.agent_session_open = Some(open);
-        session.agent_session_busy = Some(busy);
+        session.agent_session_busy = Some(busy || session.agent_session_busy == Some(true));
     };
     match response {
         Response::Session { session }
@@ -428,7 +428,7 @@ pub fn project_session_state(hub: &crate::store::StateHub, response: &mut Respon
             for patch in patches {
                 let (open, busy) = hub.runtime_status(&patch.id, &patch.status);
                 patch.agent_session_open = Some(open);
-                patch.agent_session_busy = Some(busy);
+                patch.agent_session_busy = Some(busy || patch.agent_session_busy == Some(true));
             }
             for upsert in upserts {
                 project(&mut upsert.session);
@@ -4700,6 +4700,9 @@ async fn actor(
                         continue;
                     }
                     process = None;
+                    let _ = db(&database, |s| {
+                        s.end_subagents(&session.id, continue_protocol::SubagentStatus::Unknown)
+                    });
                     if closed.is_ok()
                         && let Ok(mut map) = runs.lock()
                         && controls.is_empty()

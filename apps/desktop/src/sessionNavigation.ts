@@ -70,11 +70,7 @@ export function sessionSidebarActivity(
     if (options.activeTasks === "waiting") {
       return { kind: "waiting", reason: "tasks" };
     }
-    if (
-      options.agentOpen &&
-      options.activeTasks !== "idle" &&
-      session.agent_session_busy === true
-    ) {
+    if (options.activeTasks !== "idle" && session.agent_session_busy === true) {
       return { kind: "background", reason: "tasks" };
     }
   }
