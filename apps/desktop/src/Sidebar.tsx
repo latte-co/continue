@@ -574,16 +574,15 @@ export function Sidebar({
       s,
       state.isHostConnected?.(s.hostId) ?? (s.hostId === hostId && connected),
     );
-  const activeSessionTaskState: "running" | "waiting" | undefined =
-    subagents && !subagents.loading && !subagents.error
-      ? subagents.tasks.some((t) => t.status === "running") ||
-        (subagents.backgroundTasks ?? []).some((t) => t.status === "running")
-        ? "running"
-        : subagents.tasks.some((t) => t.status === "paused") ||
-            (subagents.backgroundTasks ?? []).some((t) => t.status === "paused")
-          ? "waiting"
-          : undefined
-      : undefined;
+  const activeSessionTaskState: "running" | "waiting" | undefined = subagents
+    ? subagents.tasks.some((t) => t.status === "running") ||
+      (subagents.backgroundTasks ?? []).some((t) => t.status === "running")
+      ? "running"
+      : subagents.tasks.some((t) => t.status === "paused") ||
+          (subagents.backgroundTasks ?? []).some((t) => t.status === "paused")
+        ? "waiting"
+        : undefined
+    : undefined;
   const resolveSessionActivity = (s: HostedSession) => {
     const sConnected =
       state.isHostConnected?.(s.hostId) ?? (s.hostId === hostId && connected);

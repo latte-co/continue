@@ -2928,7 +2928,10 @@ export function useWorkbench(options?: WorkbenchOptions) {
       }
       if (changed) completedReadEpochs.current.delete(key);
     }
-    if (entry.background && isWorkspacePaneOpenForKind("subagents")) {
+    if (
+      entry.background &&
+      (isMainConversationVisible() || isWorkspacePaneOpenForKind("subagents"))
+    ) {
       entry.background = false;
       entry.backgroundProtected = false;
       entry.backgroundUnreadSeq = undefined;
@@ -3114,14 +3117,21 @@ export function useWorkbench(options?: WorkbenchOptions) {
       return;
     }
     const isBackgroundEvents =
-      incomingEvents === undefined ||
-      incomingEvents.length === 0 ||
-      incomingEvents.every((e) => e.event.kind === "subagent") ||
-      (Boolean(prev.agent_session_busy) && !next.agent_session_busy);
+      (incomingEvents !== undefined &&
+        incomingEvents.length > 0 &&
+        incomingEvents.every((e) => e.event.kind === "subagent")) ||
+      (Boolean(prev.agent_session_busy) && !next.agent_session_busy) ||
+      backgroundGenerationAdvanced;
     if (isBackgroundEvents) {
-      // Record the reason even while the tasks pane is open. The read-ack
-      // effect consumes it only after confirming that pane is still visible.
+      // Record the reason even while the main conversation or tasks pane is
+      // visible. The read-ack effect consumes it only after confirming one of
+      // those surfaces is actively viewed.
       ensureDeferredUnread(key).background = true;
+    } else if (options?.fromStateSync) {
+      // Unread transitioned without new main events, side chats, or background
+      // work (e.g. a peer or manual mark-unread). Keep it until explicitly read
+      // or reopened.
+      ensureDeferredUnread(key).manual = true;
     }
   }
   function consumeOpenSessionCheck(targetHostId: string, value: Session) {
@@ -4965,36 +4975,58 @@ export function useWorkbench(options?: WorkbenchOptions) {
       : undefined;
     let result: Response;
     let usedReadSnap = readSnap;
-    if (action.method === "mark_session_unread" && !action.unread && readSnap) {
-      const recovered = await requestReadReceiptWithRecovery(
-        targetHostId,
-        action.session_id,
-        readSnap,
-        () => {
-          if (!liveHosts.current.has(targetHostId)) return false;
-          if (options?.visibilityGuardedRead !== true) return true;
-          const key = JSON.stringify([targetHostId, action.session_id]);
-          return (
-            isSameReadAckConnection(
-              targetHostId,
-              readConnection?.serverId,
-              readConnection?.version,
-              readConnection?.currentVersion,
-            ) &&
-            selection.current.hostId === targetHostId &&
-            selectedSessionId.current === action.session_id &&
-            document.visibilityState === "visible" &&
-            document.hasFocus() &&
-            isMainConversationVisible() &&
-            !hasActiveDeferredUnread(key) &&
-            isSettledReadAckSession(targetHostId, action.session_id)
-          );
-        },
-      );
-      result = recovered.response;
-      usedReadSnap = recovered.snapshot;
-    } else {
-      result = await request(targetHostId, action);
+    const readKey =
+      action.method === "mark_session_unread" && !action.unread
+        ? JSON.stringify([targetHostId, action.session_id])
+        : undefined;
+    const tracksVisibilityReadInFlight =
+      options?.visibilityGuardedRead === true &&
+      readKey !== undefined &&
+      !readReceiptsInFlight.current.has(readKey);
+    if (tracksVisibilityReadInFlight) {
+      readReceiptsInFlight.current.add(readKey);
+    }
+    try {
+      if (
+        action.method === "mark_session_unread" &&
+        !action.unread &&
+        readSnap
+      ) {
+        const recovered = await requestReadReceiptWithRecovery(
+          targetHostId,
+          action.session_id,
+          readSnap,
+          () => {
+            if (!liveHosts.current.has(targetHostId)) return false;
+            if (options?.visibilityGuardedRead !== true) return true;
+            const key = JSON.stringify([targetHostId, action.session_id]);
+            return (
+              isSameReadAckConnection(
+                targetHostId,
+                readConnection?.serverId,
+                readConnection?.version,
+                readConnection?.currentVersion,
+              ) &&
+              selection.current.hostId === targetHostId &&
+              selectedSessionId.current === action.session_id &&
+              document.visibilityState === "visible" &&
+              document.hasFocus() &&
+              isMainConversationVisible() &&
+              !hasActiveDeferredUnread(key) &&
+              isSettledReadAckSession(targetHostId, action.session_id)
+            );
+          },
+        );
+        result = recovered.response;
+        usedReadSnap = recovered.snapshot;
+      } else {
+        result = await request(targetHostId, action);
+      }
+    } catch (err) {
+      if (tracksVisibilityReadInFlight) {
+        readReceiptsInFlight.current.delete(readKey);
+      }
+      throw err;
     }
     let response = result;
     if (action.method === "delete_session" && result.kind === "ok") {
@@ -5134,7 +5166,24 @@ export function useWorkbench(options?: WorkbenchOptions) {
         if (!preserveUnread) {
           observeUnreadEpoch(unreadKey, false);
           deferredUnreadReasons.current.delete(unreadKey);
+          readCatchUpPending.current.delete(unreadKey);
+          if (readSnap) {
+            completedReadEpochs.current.set(unreadKey, readSnap.unreadEpoch);
+          }
         }
+      }
+    }
+    if (tracksVisibilityReadInFlight) {
+      readReceiptsInFlight.current.delete(readKey);
+      if (
+        action.method === "mark_session_unread" &&
+        readCatchUpPending.current.has(readKey) &&
+        isReadCatchUpReady(
+          readKey,
+          captureSessionReadSnapshot(targetHostId, action.session_id),
+        )
+      ) {
+        setReadCatchUpTick((tick) => tick + 1);
       }
     }
     if (result.kind === "session") {
@@ -5428,12 +5477,20 @@ export function useWorkbench(options?: WorkbenchOptions) {
         modal === "context") &&
       !passwordPromptRef.current;
     if (revealMain) {
-      // Opening the main conversation consumes only the manual/hidden-main
-      // reason. Unseen side chats and background panes keep their reminders.
+      // Opening the main conversation consumes manual, hidden-main, and
+      // background-task reminders (subagents and background tasks are visible
+      // in the main conversation and ComposerTaskDock). Unseen side chats keep
+      // their reminders until viewed.
       const deferred = deferredUnreadReasons.current.get(targetKey);
       if (deferred) {
         deferred.mainHidden = false;
         deferred.manual = false;
+        if (deferred.background) {
+          deferred.background = false;
+          deferred.backgroundProtected = false;
+          deferred.backgroundUnreadSeq = undefined;
+          completedReadEpochs.current.delete(targetKey);
+        }
         pruneEmptyDeferredUnread(targetKey);
       }
     }
@@ -5456,6 +5513,10 @@ export function useWorkbench(options?: WorkbenchOptions) {
       ) {
         const ackSnap = captureSessionReadSnapshot(target.hostId, target.id);
         if (!isReadCatchUpReady(targetKey, ackSnap)) {
+          readCatchUpPending.current.set(targetKey, true);
+          return;
+        }
+        if (readReceiptsInFlight.current.has(targetKey)) {
           readCatchUpPending.current.set(targetKey, true);
           return;
         }

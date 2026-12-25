@@ -3521,6 +3521,14 @@ impl Store {
             "UPDATE sessions SET data=?2 WHERE id=?1",
             params![target_id, serde_json::to_string(&owner)?],
         )?;
+        if target_id == session_id {
+            tx.execute(
+                "UPDATE session_activity
+                 SET background_unread_seq = unread_seq
+                 WHERE session_id = ?1",
+                [&target_id],
+            )?;
+        }
         Ok(true)
     }
     pub fn mark_idle_session_unread(&mut self, id: &str) -> Result<bool> {
@@ -3763,6 +3771,18 @@ impl Store {
                 serde_json::to_string(&task)?,
             ],
         )?;
+        if was_active != task.status.active() {
+            tx.execute(
+                "UPDATE state_seq_counter SET seq = seq + 1 WHERE id = 1",
+                [],
+            )?;
+            tx.execute(
+                "UPDATE session_activity
+                 SET state_seq = (SELECT seq FROM state_seq_counter WHERE id = 1)
+                 WHERE session_id = ?1",
+                [id],
+            )?;
+        }
         if mark_unread_on_settle
             && (was_active || !existed)
             && matches!(
@@ -4770,8 +4790,22 @@ impl Store {
                 .query_row([&session.id], |row| row.get(0))
                 .optional()?,
         };
+        if self.has_active_background_work(&session.id)? {
+            session.agent_session_busy = Some(true);
+        }
         self.project_session_stewardship(session)?;
         Ok(())
+    }
+
+    fn has_active_background_work(&self, session_id: &str) -> Result<bool> {
+        let active: bool = self
+            .db
+            .prepare_cached(
+                "SELECT EXISTS(SELECT 1 FROM subagents WHERE session_id=?1 AND active=1)
+             OR EXISTS(SELECT 1 FROM background_tasks WHERE session_id=?1 AND active=1)",
+            )?
+            .query_row([session_id], |row| row.get(0))?;
+        Ok(active)
     }
 
     /// Populate live recovery projections for a whole slice of sessions without N+1 queries.
@@ -4888,6 +4922,20 @@ impl Store {
             }
         }
 
+        let mut active_background_sessions: std::collections::HashSet<String> =
+            std::collections::HashSet::new();
+        {
+            let mut stmt = self.db.prepare_cached(
+                "SELECT DISTINCT session_id FROM subagents WHERE active=1
+                 UNION
+                 SELECT DISTINCT session_id FROM background_tasks WHERE active=1",
+            )?;
+            let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+            for row in rows {
+                active_background_sessions.insert(row?);
+            }
+        }
+
         let stewardship = self.load_session_stewardship_map()?;
 
         for session in sessions {
@@ -4901,6 +4949,9 @@ impl Store {
                 .get(&session.id)
                 .map(|(_, _, req_id)| req_id.clone());
             session.agent_close_pending = close_pending.get(&session.id).cloned();
+            if active_background_sessions.contains(&session.id) {
+                session.agent_session_busy = Some(true);
+            }
             if let Some((aid, mode, round)) = stewardship.get(&session.id) {
                 session.assistant_id = Some(aid.clone());
                 session.stewardship_mode = Some(*mode);
@@ -10048,6 +10099,138 @@ mod legacy_snapshot_compatibility {
                 .unwrap()
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn active_background_tasks_project_busy_and_advance_state_and_background_unread_seq() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("state.sqlite");
+        let mut store = Store::open(&db_path).unwrap();
+        let project = store.add_project(dir.path()).unwrap();
+        let session = store
+            .create_session(project.id.clone(), "claude".into())
+            .unwrap();
+        store.state(&session.id, Status::Completed, None).unwrap();
+        store.mark_session_unread(&session.id, false).unwrap();
+        assert!(!store.session(&session.id).unwrap().unread);
+        assert_eq!(store.session(&session.id).unwrap().agent_session_busy, None);
+
+        let continue_protocol::Response::SessionStates {
+            state_seq: baseline_seq,
+            runtime_seq: baseline_rt,
+            ..
+        } = store.sync_session_states("srv-bg", 0, 0).unwrap()
+        else {
+            panic!("expected baseline session_states");
+        };
+
+        // Starting an active background task projects `agent_session_busy = Some(true)`
+        // across single-session reads, list reads, and incremental state patches.
+        store
+            .update_background_task(
+                &session.id,
+                BackgroundTaskUpdate {
+                    id: "bg-live".into(),
+                    tool_use_id: Some("tool-bg-live".into()),
+                    title: Some("Watch tests".into()),
+                    command: Some("cargo test".into()),
+                    status: Some(SubagentStatus::Running),
+                    summary: None,
+                },
+            )
+            .unwrap();
+        let mut single = store.session(&session.id).unwrap();
+        store.project_session_recovery(&mut single).unwrap();
+        assert_eq!(single.agent_session_busy, Some(true));
+        let mut batch = store.sessions(&project.id).unwrap();
+        store.project_session_recovery_batch(&mut batch).unwrap();
+        assert_eq!(batch[0].agent_session_busy, Some(true));
+        let continue_protocol::Response::SessionStates {
+            state_seq: busy_seq,
+            runtime_seq: busy_rt,
+            reset,
+            patches,
+            upserts,
+            ..
+        } = store
+            .sync_session_states("srv-bg", baseline_seq, baseline_rt)
+            .unwrap()
+        else {
+            panic!("expected incremental session_states");
+        };
+        assert!(!reset);
+        assert!(busy_seq > baseline_seq);
+        let busy_flag = patches
+            .iter()
+            .find(|p| p.id == session.id)
+            .and_then(|p| p.agent_session_busy)
+            .or_else(|| {
+                upserts
+                    .iter()
+                    .find(|u| u.session.id == session.id)
+                    .and_then(|u| u.session.agent_session_busy)
+            });
+        assert_eq!(busy_flag, Some(true));
+
+        // Completing the background task on an idle read session clears busy,
+        // marks unread, and records `background_unread_seq = unread_seq` on the
+        // first false -> true unread transition.
+        store
+            .update_background_task(
+                &session.id,
+                BackgroundTaskUpdate {
+                    id: "bg-live".into(),
+                    tool_use_id: Some("tool-bg-live".into()),
+                    title: None,
+                    command: None,
+                    status: Some(SubagentStatus::Completed),
+                    summary: Some("done".into()),
+                },
+            )
+            .unwrap();
+        let after = store.session(&session.id).unwrap();
+        assert!(after.unread);
+        assert_eq!(after.agent_session_busy, None);
+        let (unread_gen, bg_gen): (i64, i64) = store
+            .db
+            .query_row(
+                "SELECT unread_seq, background_unread_seq FROM session_activity WHERE session_id=?1",
+                [&session.id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert!(unread_gen > 0);
+        assert_eq!(bg_gen, unread_gen);
+
+        let continue_protocol::Response::SessionStates {
+            state_seq: settled_seq,
+            patches,
+            upserts,
+            ..
+        } = store
+            .sync_session_states("srv-bg", busy_seq, busy_rt)
+            .unwrap()
+        else {
+            panic!("expected settled session_states");
+        };
+        assert!(settled_seq > busy_seq);
+        let settled_busy = patches
+            .iter()
+            .find(|p| p.id == session.id)
+            .map(|p| (p.unread, p.agent_session_busy, p.background_unread_seq))
+            .or_else(|| {
+                upserts
+                    .iter()
+                    .find(|u| u.session.id == session.id)
+                    .map(|u| {
+                        (
+                            u.session.unread,
+                            u.session.agent_session_busy,
+                            u.background_unread_seq,
+                        )
+                    })
+            });
+        assert_eq!(settled_busy, Some((true, None, Some(bg_gen as f64))));
     }
 
     #[test]

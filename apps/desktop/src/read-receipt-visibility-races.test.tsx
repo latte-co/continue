@@ -343,6 +343,14 @@ it.each(["side chat", "background tasks"] as const)(
         await flushReadRecovery();
       });
     } else {
+      await act(async () => {
+        openSideChatTab(v.current.workspaceId, "side-A", true);
+        updateWorkspace(v.current.workspaceId, {
+          visible: true,
+          expanded: true,
+          conversationActive: false,
+        });
+      });
       await f.push({ agent_session_busy: true, unread: false });
       await f.push({ agent_session_busy: false, unread: true });
       expect([f.receipts(), f.serverUnread()]).toEqual([0, true]);
@@ -528,7 +536,7 @@ it("keeps side B unread when it finished while another parent was selected", asy
   ]);
 });
 
-it("keeps an already-unread background completion protected until the tasks pane is viewed", async () => {
+it("clears an already-unread background completion when opening the main conversation", async () => {
   const f = await reviewFixture({ unread: true }, "local", false);
   const v = f.hook.result;
   const base = mocks.request.getMockImplementation()!;
@@ -593,21 +601,7 @@ it("keeps an already-unread background completion protected until the tasks pane
     await flushReadRecovery();
   });
 
-  expect([reads.length, syncCount, durableUnread]).toEqual([1, 1, true]);
-
-  await act(async () => {
-    updateWorkspace(v.current.workspaceId, {
-      tabs: [{ id: "subagents", kind: "subagents" }],
-      current: "subagents",
-      visible: true,
-      expanded: true,
-      conversationActive: false,
-    });
-    await flushReadRecovery();
-  });
-
-  expect(reads).toHaveLength(2);
-  expect(durableUnread).toBe(false);
+  expect([reads.length, syncCount, durableUnread]).toEqual([2, 1, false]);
   expect(v.current.session?.unread).toBe(false);
 });
 
