@@ -2438,6 +2438,54 @@ it("does not reuse a failed replacement and restores the connection indicator wi
     mocks.request.mock.calls.some(([, r]) => r.method === "send_queued"),
   ).toBe(false);
 });
+it("ignores a stale discovery rejection after a newer forced reconnect succeeds", async () => {
+  const remoteHost = {
+    id: "remote",
+    name: "Remote",
+    ssh: "fixture-host",
+    server_path: null,
+  };
+  mocks.loadHosts.mockResolvedValue([
+    { id: "local", name: "Local" },
+    remoteHost,
+  ]);
+  const baseConnect = mocks.connect.getMockImplementation()!;
+  let rejectInitialRemote!: (error: Error) => void;
+  let remoteAttempts = 0;
+  mocks.connect.mockImplementation((host, ...rest) => {
+    if (host.id === "remote") {
+      remoteAttempts += 1;
+      if (remoteAttempts === 1) {
+        return new Promise((_, reject) => {
+          rejectInitialRemote = reject;
+        });
+      }
+    }
+    return baseConnect(host, ...rest);
+  });
+
+  const hook = renderHook(useWorkbench);
+  await act(async () => {});
+  expect(remoteAttempts).toBe(1);
+
+  // Forced reconnect succeeds before the earlier discovery attempt settles.
+  await act(async () => {
+    await hook.result.current.refreshHost(remoteHost, true);
+  });
+  expect(hook.result.current.isHostConnected("remote")).toBe(true);
+  expect(hook.result.current.hostErrors.remote).toBe("");
+  expect(hook.result.current.hostConnectionStatus("remote")).toBe("connected");
+
+  // When the superseded initial discovery attempt later rejects, it must not
+  // poison hostErrors or flip isHostConnected("remote") to false.
+  await act(async () => {
+    rejectInitialRemote(new Error("SSH 握手超时"));
+    await Promise.resolve();
+  });
+  expect(hook.result.current.isHostConnected("remote")).toBe(true);
+  expect(hook.result.current.hostErrors.remote).toBe("");
+  expect(hook.result.current.hostConnectionStatus("remote")).toBe("connected");
+});
 it.each(["successful", "ambiguous"])(
   "isolates retry IDs and errors across a %s send in another session",
   async (other) => {

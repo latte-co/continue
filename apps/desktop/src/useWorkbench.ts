@@ -493,6 +493,7 @@ export function useWorkbench(options?: WorkbenchOptions) {
   const initializingHosts = useRef(
     new Map<string, Promise<HostInitialization>>(),
   );
+  const hostInitSeqs = useRef(new Map<string, number>());
   const refreshedHosts = useRef(new Set<string>());
   const historyCache = useRef(new HistoryCache()).current;
   const [connected, setConnected] = useState(false);
@@ -3399,6 +3400,8 @@ export function useWorkbench(options?: WorkbenchOptions) {
       });
     // Fence the old transport immediately, before its pending requests reject.
     // Publish the generation only after the replacement is initialized.
+    const initSeq = (hostInitSeqs.current.get(target.id) ?? 0) + 1;
+    hostInitSeqs.current.set(target.id, initSeq);
     currentHostConnectionVersions.current = Object.fromEntries(
       Object.entries(currentHostConnectionVersions.current).filter(
         ([id]) => id !== target.id,
@@ -3412,6 +3415,9 @@ export function useWorkbench(options?: WorkbenchOptions) {
       replacedTransport = true;
       const result = await request(target.id, { method: "projects" });
       if (result.kind !== "projects") throw new Error("无法加载主机项目");
+      if (hostInitSeqs.current.get(target.id) !== initSeq) {
+        return { hello, projects: result.projects, reused: false };
+      }
       // Publish both identities synchronously before React commits the new version.
       const version = (connectionVersions.current.get(target.id) ?? 0) + 1;
       connectionVersions.current.set(target.id, version);
@@ -3424,7 +3430,10 @@ export function useWorkbench(options?: WorkbenchOptions) {
       return { hello, projects: result.projects, reused: false };
     })()
       .catch((error) => {
-        if (replacedTransport) {
+        if (
+          replacedTransport &&
+          hostInitSeqs.current.get(target.id) === initSeq
+        ) {
           liveHosts.current.delete(target.id);
           lostHosts.current.add(target.id);
           if (selection.current.hostId === target.id) {
@@ -3441,8 +3450,12 @@ export function useWorkbench(options?: WorkbenchOptions) {
     return promise;
   }
   async function refreshHost(target: Host, force = true) {
+    const attempt = initializeHost(target, force);
+    const initSeq = hostInitSeqs.current.get(target.id) ?? 0;
     try {
-      const result = await initializeHost(target, force);
+      const result = await attempt;
+      if (!result.reused && hostInitSeqs.current.get(target.id) !== initSeq)
+        return;
       reconcileConnectedHost(target.id, result.hello.server_id);
       connectedHosts.current.add(target.id);
       liveHosts.current.add(target.id);
@@ -3453,6 +3466,7 @@ export function useWorkbench(options?: WorkbenchOptions) {
         setRetry((v) => v + 1);
       }
     } catch (e) {
+      if (hostInitSeqs.current.get(target.id) !== initSeq) return;
       liveHosts.current.delete(target.id);
       lostHosts.current.add(target.id);
       currentHostConnectionVersions.current = Object.fromEntries(
@@ -3474,9 +3488,14 @@ export function useWorkbench(options?: WorkbenchOptions) {
     for (const target of hosts) {
       if (isSecondaryWindow && target.id !== hostId) continue;
       if (cachedHello(target)) continue;
-      void initializeHost(target)
+      const attempt = initializeHost(target);
+      const initSeq = hostInitSeqs.current.get(target.id) ?? 0;
+      void attempt
         .then((result) => {
-          if (!disposed) {
+          if (
+            !disposed &&
+            (result.reused || hostInitSeqs.current.get(target.id) === initSeq)
+          ) {
             reconcileConnectedHost(target.id, result.hello.server_id);
             connectedHosts.current.add(target.id);
             liveHosts.current.add(target.id);
@@ -3485,7 +3504,11 @@ export function useWorkbench(options?: WorkbenchOptions) {
           }
         })
         .catch((e) => {
-          if (!disposed)
+          if (
+            !disposed &&
+            hostInitSeqs.current.get(target.id) === initSeq &&
+            !liveHosts.current.has(target.id)
+          )
             setHostErrors((old) => ({ ...old, [target.id]: message(e) }));
         });
     }
@@ -3522,9 +3545,15 @@ export function useWorkbench(options?: WorkbenchOptions) {
     const reuseConnection = !force && !!cachedHello(activeTarget);
     setConnecting(!reuseConnection);
     setConnected(reuseConnection);
-    void initializeHost(activeTarget, force)
+    const attempt = initializeHost(activeTarget, force);
+    const initSeq = hostInitSeqs.current.get(activeTarget.id) ?? 0;
+    void attempt
       .then(({ hello: r, projects: hostProjects, reused }) => {
-        if (disposed) return;
+        if (
+          disposed ||
+          (!reused && hostInitSeqs.current.get(activeTarget.id) !== initSeq)
+        )
+          return;
         reconcileConnectedHost(activeTarget.id, r.server_id);
         setServerId(r.server_id);
         setAgents(r.agents);
@@ -3554,8 +3583,12 @@ export function useWorkbench(options?: WorkbenchOptions) {
         );
       })
       .catch((e) => {
-        if (!disposed) {
+        if (
+          !disposed &&
+          hostInitSeqs.current.get(activeTarget.id) === initSeq
+        ) {
           liveHosts.current.delete(activeTarget.id);
+          setConnected(false);
           setHostErrors((old) => ({ ...old, [activeTarget.id]: message(e) }));
           setError(message(e));
         }
@@ -6349,6 +6382,7 @@ export function useWorkbench(options?: WorkbenchOptions) {
     const updated = hosts.filter((host) => host.id !== id);
     await saveHosts(updated);
     await disconnect(id);
+    hostInitSeqs.current.set(id, (hostInitSeqs.current.get(id) ?? 0) + 1);
     liveHosts.current.delete(id);
     connectedHosts.current.delete(id);
     hostHellos.current.delete(id);
