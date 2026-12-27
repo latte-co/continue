@@ -128,7 +128,7 @@ export function useSessionMessageActions({
   parentEvents?: readonly Event[];
   openFile?: (path: string) => void;
   openHtmlPreview?: (target: HtmlPreviewRequest) => void;
-  openCanvasFile?: (path: string) => void;
+  openCanvasFile?: (path: string, focusArtboardId?: string) => void;
   openInlineCanvas?: MessageActions["openInlineCanvas"];
   stageDesignTask?: (task: string | CanvasTaskPayload) => string | void;
   reportError?: (text: string) => void;

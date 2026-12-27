@@ -47,6 +47,7 @@ import {
   mountSandboxDocument,
   normalizeHexColor,
   parseDesignCanvasManifest,
+  parseManifestSrcTarget,
   parseSandboxMessage,
   readHostThemeSnapshot,
   resolveManifestRelativePath,
@@ -76,6 +77,9 @@ export type { CanvasMode } from "./DesignCanvasDock";
 
 interface ResolvedArtboard extends ArtboardSpec {
   resolvedHtml: string;
+  resolvedPath?: string;
+  resolvedSearch?: string;
+  resolvedHash?: string;
   error?: string;
 }
 
@@ -319,10 +323,20 @@ function ArtboardFrame({
           ? board.theme
           : undefined,
       forwardWheel: multiBoard,
+      initialSearch: board.resolvedSearch,
+      initialHash: board.resolvedHash,
     });
     // Live theme & token edits stream via postMessage without reloading the iframe.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [board.resolvedHtml, board.theme, multiBoard, nonce, reloadSeq]);
+  }, [
+    board.resolvedHtml,
+    board.resolvedSearch,
+    board.resolvedHash,
+    board.theme,
+    multiBoard,
+    nonce,
+    reloadSeq,
+  ]);
 
   const [frameUrl, setFrameUrl] = useState<string | null>(null);
   useEffect(() => {
@@ -333,18 +347,24 @@ function ArtboardFrame({
     const hasTauri =
       typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
     if (!hasTauri) {
-      const url = createSandboxBlobUrl(wrappedDoc);
+      const baseBlobUrl = createSandboxBlobUrl(wrappedDoc);
+      const url = baseBlobUrl
+        ? `${baseBlobUrl}${board.resolvedHash ?? ""}`
+        : "";
       setFrameUrl(url);
       return () => {
-        if (url && typeof URL.revokeObjectURL === "function") {
-          URL.revokeObjectURL(url);
+        if (baseBlobUrl && typeof URL.revokeObjectURL === "function") {
+          URL.revokeObjectURL(baseBlobUrl);
         }
       };
     }
     setFrameUrl(null);
     let disposed = false;
     let releaseHandle: (() => void) | null = null;
-    void mountSandboxDocument(wrappedDoc)
+    void mountSandboxDocument(wrappedDoc, {
+      search: board.resolvedSearch,
+      hash: board.resolvedHash,
+    })
       .then((handle) => {
         if (disposed) {
           handle.release();
@@ -361,7 +381,7 @@ function ArtboardFrame({
       releaseHandle?.();
       releaseHandle = null;
     };
-  }, [wrappedDoc]);
+  }, [wrappedDoc, board.resolvedSearch, board.resolvedHash]);
 
   useEffect(() => {
     postToIframe({
@@ -572,7 +592,7 @@ function ArtboardFrame({
       {frameUrl !== null ? (
         <iframe
           ref={iframeRef}
-          key={`${board.id}:${reloadSeq}`}
+          key={`${board.id}:${reloadSeq}:${board.resolvedSearch ?? ""}:${board.resolvedHash ?? ""}`}
           className="design-artboard-iframe"
           title={board.title}
           sandbox="allow-scripts"
@@ -728,7 +748,9 @@ export function DesignCanvasPane({
   contextMismatch?: boolean;
   onTitleResolved?: (title: string) => void;
   onOpenFile?: (path: string) => void;
-  onDispatchTask?: (task: string | CanvasTaskPayload) => string | void;
+  onDispatchTask?: (
+    task: string | CanvasTaskPayload,
+  ) => string | void | Promise<string | void>;
   onDirectSendTask?: (
     task: string | CanvasTaskPayload,
   ) => Promise<boolean> | void;
@@ -773,8 +795,16 @@ export function DesignCanvasPane({
     Record<string, InspectedElementInfo | null>
   >({});
   const [dispatchFeedback, setDispatchFeedback] = useState("");
+  const [stagingTask, setStagingTask] = useState(false);
   const [sendingDirect, setSendingDirect] = useState(false);
   const [internalReload, setInternalReload] = useState(0);
+  const mountedRef = useRef(true);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   const [themeSnapshot, setThemeSnapshot] = useState(() =>
     readHostThemeSnapshot(),
@@ -821,7 +851,14 @@ export function DesignCanvasPane({
   }, []);
 
   const trackedPathsRef = useRef<Set<string>>(new Set());
+  const [submittedTokens, setSubmittedTokens] = useState<
+    Record<string, string>
+  >({});
   const submittedTokensRef = useRef<Record<string, string>>({});
+  const updateSubmittedTokens = useCallback((next: Record<string, string>) => {
+    submittedTokensRef.current = next;
+    setSubmittedTokens(next);
+  }, []);
   const prevTurnVersionRef = useRef<string | undefined>(lastTurnVersion);
   const prevReloadRef = useRef(0);
   const loadedScopeRef = useRef("");
@@ -838,7 +875,7 @@ export function DesignCanvasPane({
     setPendingAnnotation(null);
     setPendingComment("");
     setTokenOverrides({});
-    submittedTokensRef.current = {};
+    updateSubmittedTokens({});
     setRuntimeTokens({});
     setHoverByBoard({});
     setDesignDocPathHint(undefined);
@@ -888,7 +925,7 @@ export function DesignCanvasPane({
         // Prune only token overrides that were already submitted and unchanged; preserve uncommitted edits.
         const submitted = submittedTokensRef.current;
         if (Object.keys(submitted).length > 0) {
-          submittedTokensRef.current = {};
+          updateSubmittedTokens({});
           setTokenOverrides((prev) => {
             let changed = false;
             const next: Record<string, string> = {};
@@ -924,15 +961,17 @@ export function DesignCanvasPane({
             }
             const resolved: ResolvedArtboard[] = [];
             let anyTruncated = false;
+            const fileCache = new Map<
+              string,
+              { text: string; truncated: boolean }
+            >();
+            const errorCache = new Map<string, string>();
             for (const board of parsed.manifest.artboards) {
               if (board.html) {
                 resolved.push({ ...board, resolvedHtml: board.html });
               } else if (board.src && project && connected) {
-                const target = resolveManifestRelativePath(
-                  undefined,
-                  board.src,
-                );
-                if (!target) {
+                const parsedSrc = parseManifestSrcTarget(undefined, board.src);
+                if (!parsedSrc) {
                   resolved.push({
                     ...board,
                     resolvedHtml: "",
@@ -940,7 +979,32 @@ export function DesignCanvasPane({
                   });
                   continue;
                 }
+                const target = parsedSrc.path;
                 nextTracked.add(normalizeProjectPath(target));
+                const cachedFile = fileCache.get(target);
+                const cachedError = errorCache.get(target);
+                if (cachedFile) {
+                  if (cachedFile.truncated) anyTruncated = true;
+                  resolved.push({
+                    ...board,
+                    resolvedHtml: cachedFile.text,
+                    resolvedPath: target,
+                    resolvedSearch: parsedSrc.search,
+                    resolvedHash: parsedSrc.hash,
+                  });
+                  continue;
+                }
+                if (cachedError !== undefined) {
+                  resolved.push({
+                    ...board,
+                    resolvedHtml: "",
+                    resolvedPath: target,
+                    resolvedSearch: parsedSrc.search,
+                    resolvedHash: parsedSrc.hash,
+                    error: cachedError,
+                  });
+                  continue;
+                }
                 try {
                   const file = await readBoundedProjectText(
                     hostId,
@@ -949,13 +1013,26 @@ export function DesignCanvasPane({
                     valid,
                     MAX_FILE_PROTOTYPE_BYTES,
                   );
+                  if (!valid()) return;
+                  fileCache.set(target, file);
                   if (file.truncated) anyTruncated = true;
-                  resolved.push({ ...board, resolvedHtml: file.text });
+                  resolved.push({
+                    ...board,
+                    resolvedHtml: file.text,
+                    resolvedPath: target,
+                    resolvedSearch: parsedSrc.search,
+                    resolvedHash: parsedSrc.hash,
+                  });
                 } catch (e) {
+                  const errText = `无法加载 ${target}：${message(e)}`;
+                  errorCache.set(target, errText);
                   resolved.push({
                     ...board,
                     resolvedHtml: "",
-                    error: `无法加载 ${target}：${message(e)}`,
+                    resolvedPath: target,
+                    resolvedSearch: parsedSrc.search,
+                    resolvedHash: parsedSrc.hash,
+                    error: errText,
                   });
                 }
               } else {
@@ -1057,6 +1134,11 @@ export function DesignCanvasPane({
           setManifestTokens(parsed.manifest.tokens);
           onTitleResolved?.(parsed.manifest.title);
           const resolved: ResolvedArtboard[] = [];
+          const fileCache = new Map<
+            string,
+            { text: string; truncated: boolean }
+          >();
+          const errorCache = new Map<string, string>();
           for (const board of parsed.manifest.artboards) {
             if (board.html) {
               resolved.push({ ...board, resolvedHtml: board.html });
@@ -1070,8 +1152,8 @@ export function DesignCanvasPane({
               });
               continue;
             }
-            const target = resolveManifestRelativePath(filePath, board.src);
-            if (!target) {
+            const parsedSrc = parseManifestSrcTarget(filePath, board.src);
+            if (!parsedSrc) {
               resolved.push({
                 ...board,
                 resolvedHtml: "",
@@ -1079,7 +1161,32 @@ export function DesignCanvasPane({
               });
               continue;
             }
+            const target = parsedSrc.path;
             nextTracked.add(normalizeProjectPath(target));
+            const cachedFile = fileCache.get(target);
+            const cachedError = errorCache.get(target);
+            if (cachedFile) {
+              if (cachedFile.truncated) anyTruncated = true;
+              resolved.push({
+                ...board,
+                resolvedHtml: cachedFile.text,
+                resolvedPath: target,
+                resolvedSearch: parsedSrc.search,
+                resolvedHash: parsedSrc.hash,
+              });
+              continue;
+            }
+            if (cachedError !== undefined) {
+              resolved.push({
+                ...board,
+                resolvedHtml: "",
+                resolvedPath: target,
+                resolvedSearch: parsedSrc.search,
+                resolvedHash: parsedSrc.hash,
+                error: cachedError,
+              });
+              continue;
+            }
             try {
               const boardFile = await readBoundedProjectText(
                 hostId,
@@ -1089,13 +1196,25 @@ export function DesignCanvasPane({
                 MAX_FILE_PROTOTYPE_BYTES,
               );
               if (!valid()) return;
+              fileCache.set(target, boardFile);
               if (boardFile.truncated) anyTruncated = true;
-              resolved.push({ ...board, resolvedHtml: boardFile.text });
+              resolved.push({
+                ...board,
+                resolvedHtml: boardFile.text,
+                resolvedPath: target,
+                resolvedSearch: parsedSrc.search,
+                resolvedHash: parsedSrc.hash,
+              });
             } catch (err) {
+              const errText = `读取 ${target} 失败：${message(err)}`;
+              errorCache.set(target, errText);
               resolved.push({
                 ...board,
                 resolvedHtml: "",
-                error: `读取 ${target} 失败：${message(err)}`,
+                resolvedPath: target,
+                resolvedSearch: parsedSrc.search,
+                resolvedHash: parsedSrc.hash,
+                error: errText,
               });
             }
           }
@@ -1344,12 +1463,12 @@ export function DesignCanvasPane({
     const diffs: CanvasTokenOverride[] = [];
     for (const [name, value] of Object.entries(tokenOverrides)) {
       const original = baseTokens[name] ?? "";
-      if (value && value !== original) {
+      if (value && value !== original && submittedTokens[name] !== value) {
         diffs.push({ name, original: original || "(未定义)", value });
       }
     }
     return diffs;
-  }, [baseTokens, tokenOverrides]);
+  }, [baseTokens, tokenOverrides, submittedTokens]);
 
   const handleBoardReady = useCallback(
     (_boardId: string, tokens: Record<string, string>, title?: string) => {
@@ -1456,21 +1575,94 @@ export function DesignCanvasPane({
 
   const pendingTaskCount = annotations.length + tokenDiffs.length;
 
+  const applyStageResult = (
+    stageErr: string | void,
+    stagedIds: Set<string>,
+    stagedTokenBatch: Record<string, string>,
+  ) => {
+    if (typeof stageErr === "string" && stageErr) {
+      showFeedback(stageErr, 3600);
+      return;
+    }
+    // Clear handed-off annotations and mark staged token diffs as submitted so
+    // the dock badge resets while keeping the live token preview until reload.
+    if (stagedIds.size > 0) {
+      setAnnotations((prev) => prev.filter((item) => !stagedIds.has(item.id)));
+    }
+    if (Object.keys(stagedTokenBatch).length > 0) {
+      updateSubmittedTokens({
+        ...submittedTokensRef.current,
+        ...stagedTokenBatch,
+      });
+    }
+    setActiveDrawer("none");
+    showFeedback("已将画布标注任务添加到对话输入框", 2600);
+  };
+
   const handleStageToConversation = () => {
-    if (contextMismatch || !onDispatchTask || pendingTaskCount === 0) return;
+    if (
+      contextMismatch ||
+      !onDispatchTask ||
+      pendingTaskCount === 0 ||
+      stagingTask
+    ) {
+      return;
+    }
     const payload = buildTaskPayload();
     const validationErr = canvasTaskError(payload);
     if (validationErr) {
       showFeedback(validationErr, 3600);
       return;
     }
-    const stageErr = onDispatchTask(payload);
-    if (typeof stageErr === "string" && stageErr) {
-      showFeedback(stageErr, 3600);
-      return;
+    // Snapshot submitted IDs and token diffs before invoking `onDispatchTask` so async
+    // cross-window confirmation preserves any annotations or token edits added mid-flight.
+    const stagedIds = new Set(payload.annotations.map((item) => item.id));
+    const stagedTokenBatch: Record<string, string> = {};
+    for (const diff of payload.tokenOverrides) {
+      stagedTokenBatch[diff.name] = diff.value;
     }
-    setActiveDrawer("none");
-    showFeedback("已将画布标注任务添加到对话输入框", 2600);
+    const scopeAtStart = tabScopeKey;
+    try {
+      const result = onDispatchTask(payload);
+      if (
+        result &&
+        typeof (result as Promise<string | void>).then === "function"
+      ) {
+        setStagingTask(true);
+        void (result as Promise<string | void>)
+          .then((stageErr) => {
+            if (
+              !mountedRef.current ||
+              prevTabScopeRef.current !== scopeAtStart
+            ) {
+              return;
+            }
+            applyStageResult(stageErr, stagedIds, stagedTokenBatch);
+          })
+          .catch((cause) => {
+            if (
+              !mountedRef.current ||
+              prevTabScopeRef.current !== scopeAtStart
+            ) {
+              return;
+            }
+            showFeedback(
+              cause instanceof Error ? cause.message : String(cause),
+              3600,
+            );
+          })
+          .finally(() => {
+            if (mountedRef.current) setStagingTask(false);
+          });
+        return;
+      }
+      applyStageResult(result as string | void, stagedIds, stagedTokenBatch);
+    } catch (cause) {
+      showFeedback(
+        cause instanceof Error ? cause.message : String(cause),
+        3600,
+      );
+    }
   };
 
   const handleDirectSend = async () => {
@@ -1491,9 +1683,9 @@ export function DesignCanvasPane({
     // Snapshot submitted IDs and token diffs before awaiting so any annotations or token
     // edits made while send is in flight are preserved when the promise resolves.
     const submittedIds = new Set(annotations.map((item) => item.id));
-    const submittedTokens: Record<string, string> = {};
+    const submittedTokenBatch: Record<string, string> = {};
     for (const diff of tokenDiffs) {
-      submittedTokens[diff.name] = diff.value;
+      submittedTokenBatch[diff.name] = diff.value;
     }
     setSendingDirect(true);
     try {
@@ -1504,11 +1696,11 @@ export function DesignCanvasPane({
             prev.filter((item) => !submittedIds.has(item.id)),
           );
         }
-        if (Object.keys(submittedTokens).length > 0) {
-          submittedTokensRef.current = {
+        if (Object.keys(submittedTokenBatch).length > 0) {
+          updateSubmittedTokens({
             ...submittedTokensRef.current,
-            ...submittedTokens,
-          };
+            ...submittedTokenBatch,
+          });
         }
         setActiveDrawer("none");
         // Keep live `tokenOverrides` rendered until Agent edits trigger hot-reload so preview does not flash backward.
@@ -2024,13 +2216,23 @@ export function DesignCanvasPane({
                                     <button
                                       type="button"
                                       className="design-token-reset"
-                                      onClick={() =>
+                                      onClick={() => {
                                         setTokenOverrides((prev) => {
                                           const next = { ...prev };
                                           delete next[name];
                                           return next;
-                                        })
-                                      }
+                                        });
+                                        if (
+                                          submittedTokensRef.current[name] !==
+                                          undefined
+                                        ) {
+                                          const nextSubmitted = {
+                                            ...submittedTokensRef.current,
+                                          };
+                                          delete nextSubmitted[name];
+                                          updateSubmittedTokens(nextSubmitted);
+                                        }
+                                      }}
                                     >
                                       重置
                                     </button>
@@ -2169,6 +2371,7 @@ export function DesignCanvasPane({
                       variant="subtle"
                       size="sm"
                       fullWidth
+                      busy={stagingTask}
                       onClick={handleStageToConversation}
                     >
                       填入对话 ({pendingTaskCount})

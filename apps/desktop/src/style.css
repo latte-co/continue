@@ -2862,6 +2862,7 @@ button.recent-notice {
 .composer-link-pill {
   display: inline-flex;
   align-items: baseline;
+  max-width: min(100%, 280px);
   gap: 3px;
   margin: 0 1px;
   padding: 1px 5px;
@@ -2870,9 +2871,17 @@ button.recent-notice {
   font-weight: 500;
   line-height: 1.35;
   vertical-align: baseline;
+  white-space: nowrap;
+  overflow-wrap: normal;
   cursor: pointer;
   user-select: none;
   transition: background-color 120ms ease;
+}
+.composer-rich-input .composer-link-pill[contenteditable="false"],
+.composer-rich-input .composer-inline-reference[contenteditable="false"] {
+  /* Beat Tiptap's late-appended `.ProseMirror [contenteditable="false"] { white-space: normal }` rule. */
+  white-space: nowrap;
+  overflow-wrap: normal;
 }
 .composer-link-pill:hover {
   background: var(--color-hover);
@@ -2887,10 +2896,12 @@ button.recent-notice {
   opacity: 0.9;
 }
 .composer-link-pill-label {
+  min-width: 0;
   max-width: 260px;
   overflow: clip;
   text-overflow: ellipsis;
   white-space: nowrap;
+  overflow-wrap: normal;
 }
 .composer-inline-input[aria-disabled="true"] {
   color: var(--color-text-muted);
@@ -2910,6 +2921,7 @@ button.recent-notice {
   line-height: 1.35;
   vertical-align: baseline;
   white-space: nowrap;
+  overflow-wrap: normal;
   user-select: none;
   transition: background-color var(--duration-fast) ease;
 }
@@ -2949,6 +2961,8 @@ button.recent-notice {
   letter-spacing: var(--tracking-mono);
   overflow: hidden;
   text-overflow: ellipsis;
+  white-space: nowrap;
+  overflow-wrap: normal;
 }
 .composer-inline-reference--session {
   max-width: min(100%, 340px);
@@ -3126,6 +3140,8 @@ button.recent-notice {
 .composer-inline-image .attachment-image-chip > span {
   overflow: hidden;
   text-overflow: ellipsis;
+  white-space: nowrap;
+  overflow-wrap: normal;
 }
 .user-inline-reference {
   user-select: text;

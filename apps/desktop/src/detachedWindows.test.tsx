@@ -1045,4 +1045,161 @@ describe("DetachedTabWindow StrictMode resilience and Design Canvas scope isolat
       ),
     ).toBe(false);
   });
+
+  it("DetachedTabWindow waits for parent ack before clearing Design Canvas annotations on conflict or IPC failure", async () => {
+    const label = "detached-00000000-0000-4000-8000-000000000079";
+    installMockTauriInternals(label);
+    const parentSess = sampleSession();
+
+    mocks.request.mockImplementation(
+      async (_host: string, req: { method: string; path?: string }) => {
+        if (req.method === "read_file" && req.path === "design/b.html") {
+          return {
+            kind: "content",
+            text: "<!doctype html><html><body><button data-design-id='cta'>B</button></body></html>",
+            truncated: false,
+          };
+        }
+        if (req.method === "history") {
+          return {
+            kind: "history",
+            session: parentSess,
+            events: [],
+            has_more: false,
+            needs_earlier: false,
+            before: null,
+          };
+        }
+        if (req.method === "sessions") {
+          return { kind: "sessions", sessions: [parentSess] };
+        }
+        return { kind: "ok" };
+      },
+    );
+
+    const { connect } = await import("./api");
+    vi.mocked(connect).mockResolvedValue({
+      kind: "hello",
+      version: 1,
+      server_id: "srv-test",
+      agents: [],
+    } as never);
+
+    let dispatchCallCount = 0;
+    mocks.invoke.mockImplementation(async (cmd: string) => {
+      if (cmd === "list_detached_windows") return [];
+      if (cmd === "dispatch_detached_parent_action") {
+        dispatchCallCount += 1;
+        if (dispatchCallCount === 1) {
+          throw "输入框中已有画布「A」的待发送标注任务，请先发送或移除后再添加其他画布的任务。";
+        }
+        if (dispatchCallCount === 2) {
+          throw new Error("主窗口尚未就绪，未能确认接收画布标注，请稍后重试");
+        }
+        return null;
+      }
+      return null;
+    });
+
+    const { container } = render(
+      <DetachedTabWindow
+        windowLabel={label}
+        payload={{
+          kind: "tab",
+          workspaceId: parentSess.id,
+          hostId: "local",
+          hostName: "本机",
+          parentProjectId: "proj-1",
+          project: { id: "proj-1", name: "continue", path: "/repo" },
+          sessionId: parentSess.id,
+          session: parentSess,
+          tabId: "canvas:file:design/b.html",
+          tabKind: "canvas",
+          tabTitle: "Canvas B",
+          tab: {
+            id: "canvas:file:design/b.html",
+            kind: "canvas",
+            title: "Canvas B",
+            source: { type: "file", path: "design/b.html" },
+          },
+        }}
+      />,
+    );
+
+    const iframe = await waitFor(() => {
+      const el = container.querySelector<HTMLIFrameElement>(
+        "iframe.design-artboard-iframe",
+      );
+      expect(el).not.toBeNull();
+      return el!;
+    });
+
+    // Switch to Annotate mode and add one spatial annotation.
+    fireEvent.click(screen.getByRole("radio", { name: /标注/ }));
+    const shield = container.querySelector(
+      ".design-artboard-shield",
+    ) as HTMLDivElement;
+    const nonce =
+      (iframe.getAttribute("srcdoc") ?? "").match(/var NONCE="([^"]+)"/)?.[1] ??
+      "";
+    fireEvent.click(shield, { clientX: 30, clientY: 30 });
+    act(() => {
+      window.dispatchEvent(
+        new MessageEvent("message", {
+          source: iframe.contentWindow,
+          data: {
+            channel: "continue-canvas",
+            version: 1,
+            nonce,
+            type: "inspect-result",
+            requestId: 1,
+            element: null,
+          },
+        }),
+      );
+    });
+    const input = await screen.findByLabelText("设计修改任务描述");
+    fireEvent.change(input, { target: { value: "Keep me on conflict" } });
+    fireEvent.click(screen.getByRole("button", { name: "添加标注" }));
+
+    // 1) Cross-canvas conflict rejected by parent -> annotation MUST NOT be lost.
+    fireEvent.click(screen.getByRole("button", { name: "发送到对话 (1)" }));
+    await waitFor(() => {
+      expect(mocks.invoke).toHaveBeenCalledWith(
+        "dispatch_detached_parent_action",
+        {
+          payload: expect.objectContaining({
+            awaitAck: true,
+            action: expect.objectContaining({ type: "stageCanvasTask" }),
+          }),
+        },
+        undefined,
+      );
+    });
+    await waitFor(() => {
+      expect(
+        screen.getAllByText(/输入框中已有画布「A」/).length,
+      ).toBeGreaterThan(0);
+    });
+    expect(
+      screen.getByRole("button", { name: "标注 #1: Keep me on conflict" }),
+    ).toBeTruthy();
+
+    // 2) IPC failure / timeout -> annotation MUST remain intact.
+    fireEvent.click(screen.getByRole("button", { name: "发送到对话 (1)" }));
+    await waitFor(() => {
+      expect(screen.getAllByText(/主窗口尚未就绪/).length).toBeGreaterThan(0);
+    });
+    expect(
+      screen.getByRole("button", { name: "标注 #1: Keep me on conflict" }),
+    ).toBeTruthy();
+
+    // 3) Parent ack succeeds -> annotation clears cleanly.
+    fireEvent.click(screen.getByRole("button", { name: "发送到对话 (1)" }));
+    await waitFor(() => {
+      expect(
+        screen.queryByRole("button", { name: /Keep me on conflict/ }),
+      ).toBeNull();
+    });
+  });
 });

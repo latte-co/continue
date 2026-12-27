@@ -10,6 +10,8 @@ export const MAX_INLINE_PROTOTYPE_BYTES = 512 * 1024;
 export const MAX_FILE_PROTOTYPE_BYTES = 2 * 1024 * 1024;
 export const MAX_CANVAS_MANIFEST_BYTES = 256 * 1024;
 export const MAX_CANVAS_ARTBOARDS = 16;
+export const OVERSIZED_BOARD_HTML_ERROR =
+  "画板文件超过 2 MiB 上限，无法内联预览，请在右侧画布或源码中查看";
 
 export const SANDBOX_DOCUMENT_CSP =
   "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data: blob:; font-src data:; media-src data: blob:; connect-src 'none'; frame-src 'none'; object-src 'none'; form-action 'none'; base-uri 'none'";
@@ -245,7 +247,8 @@ export function isCanvasOpenableFile(path: string): boolean {
 
 /** Human-friendly tab title fallback from a filename (`proto-15-subbar.html` -> `Proto 15 Subbar`). */
 export function formatDesignTitleFromPath(path: string): string {
-  const base = path.split("/").filter(Boolean).at(-1) ?? path;
+  const withoutSuffix = path.split(/[?#]/, 1)[0] ?? path;
+  const base = withoutSuffix.split("/").filter(Boolean).at(-1) ?? withoutSuffix;
   const stem = base
     .replace(/\.canvas\.json$/i, "")
     .replace(/\.(?:html?|xhtml)$/i, "")
@@ -542,6 +545,8 @@ export function buildSandboxedPrototypeDocument(options: {
   tokenOverrides?: Record<string, string>;
   forcedTheme?: "dark" | "light";
   forwardWheel?: boolean;
+  initialSearch?: string;
+  initialHash?: string;
 }): string {
   const sanitized = stripDangerousMetaTags(options.html);
   const effectiveTheme = options.forcedTheme ?? options.theme.theme;
@@ -549,6 +554,8 @@ export function buildSandboxedPrototypeDocument(options: {
   const initialOverrides = sanitizeTokenMap(options.tokenOverrides);
   const overrideVarsCss = formatCssVarsBlock(initialOverrides);
   const isInline = options.mode === "inline";
+  const safeInitialSearch = sanitizeUrlSearch(options.initialSearch);
+  const safeInitialHash = sanitizeUrlHash(options.initialHash);
 
   const baseCss = [
     `:root{color-scheme:${effectiveTheme};${hostVarsCss}}`,
@@ -570,6 +577,8 @@ var NONCE=${escapeScriptJson(options.nonce)};
 var IS_INLINE=${isInline ? "true" : "false"};
 var FORWARD_WHEEL=${options.forwardWheel === true ? "true" : "false"};
 var INIT_TOKENS=${escapeScriptJson(initialOverrides)};
+var INIT_SEARCH=${escapeScriptJson(safeInitialSearch)};
+var INIT_HASH=${escapeScriptJson(safeInitialHash)};
 var parentPost=window.parent&&typeof window.parent.postMessage==="function"?window.parent.postMessage.bind(window.parent):null;
 if(document.currentScript&&document.currentScript.parentNode){try{document.currentScript.parentNode.removeChild(document.currentScript);}catch(_){}}
 var lastH=0,resizeTicks=0,tickStart=Date.now(),raf=0;
@@ -681,10 +690,20 @@ function inspectAt(x,y){
     }
   };
 }
+if(!window.location.hash&&INIT_HASH){try{window.location.hash=INIT_HASH;}catch(_){}}
+var effectiveSearch=window.location.search||INIT_SEARCH;
+var effectiveHash=window.location.hash||INIT_HASH;
+var parsedParams={};
+if(effectiveSearch&&typeof URLSearchParams!=="undefined"){
+  try{new URLSearchParams(effectiveSearch).forEach(function(v,k){if(parsedParams[k]===undefined)parsedParams[k]=v;});}catch(_){}
+}
 window.continuePreview={
   sendDecision:function(text){
     if(typeof text==="string"&&text.trim()){post({type:"decision",text:text.trim().slice(0,4000)});}
-  }
+  },
+  search:effectiveSearch,
+  hash:effectiveHash,
+  params:parsedParams
 };
 window.addEventListener("error",function(e){
   post({type:"runtime-error",message:String((e&&e.message)||"Prototype script error").slice(0,512)});
@@ -1037,18 +1056,74 @@ function clampArtboardDimension(
   return Math.round(Math.min(max, Math.max(min, value)));
 }
 
-/** Resolve a manifest-relative path safely within the project root (rejects `..` escape and absolute paths). */
-export function resolveManifestRelativePath(
+const CONTROL_CHAR_RE = /[\u0000-\u001f\u007f]/;
+
+export interface ParsedManifestSrcTarget {
+  /** Normalized project-relative file path without `?query` or `#hash`. */
+  path: string;
+  /** Leading `?query` string (or empty string if absent). */
+  search: string;
+  /** Leading `#hash` fragment (or empty string if absent). */
+  hash: string;
+}
+
+function sanitizeUrlSearch(value?: string): string {
+  if (!value) return "";
+  const trimmed = value.trim();
+  if (
+    !trimmed.startsWith("?") ||
+    trimmed.length <= 1 ||
+    trimmed.length > 512 ||
+    trimmed.includes("#") ||
+    CONTROL_CHAR_RE.test(trimmed)
+  ) {
+    return "";
+  }
+  return trimmed;
+}
+
+function sanitizeUrlHash(value?: string): string {
+  if (!value) return "";
+  const trimmed = value.trim();
+  if (
+    !trimmed.startsWith("#") ||
+    trimmed.length <= 1 ||
+    trimmed.length > 512 ||
+    CONTROL_CHAR_RE.test(trimmed)
+  ) {
+    return "";
+  }
+  return trimmed;
+}
+
+/**
+ * Resolve a manifest-relative `src` target into a safe project-relative file path plus optional
+ * `?query` and `#hash` view parameters (rejects `..` escape, absolute paths, URI schemes, and
+ * control characters).
+ */
+export function parseManifestSrcTarget(
   manifestPath: string | undefined,
   rawTarget: string,
-): string | null {
-  const clean = rawTarget.trim().replace(/\\/g, "/");
+): ParsedManifestSrcTarget | null {
+  const trimmed = rawTarget.trim();
+  if (!trimmed || trimmed.length > 1024 || CONTROL_CHAR_RE.test(trimmed)) {
+    return null;
+  }
+  const hashIdx = trimmed.indexOf("#");
+  const beforeHash = hashIdx >= 0 ? trimmed.slice(0, hashIdx) : trimmed;
+  const rawHash = hashIdx >= 0 ? trimmed.slice(hashIdx) : "";
+  const queryIdx = beforeHash.indexOf("?");
+  const rawPath = (queryIdx >= 0 ? beforeHash.slice(0, queryIdx) : beforeHash)
+    .trim()
+    .replace(/\\/g, "/");
+  const rawSearch = queryIdx >= 0 ? beforeHash.slice(queryIdx) : "";
   if (
-    !clean ||
-    clean.startsWith("/") ||
-    clean.includes("\0") ||
-    /^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(clean) ||
-    clean.length > 512
+    !rawPath ||
+    rawPath.startsWith("/") ||
+    /^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(rawPath) ||
+    rawPath.length > 512 ||
+    rawSearch.length > 512 ||
+    rawHash.length > 512
   ) {
     return null;
   }
@@ -1059,7 +1134,7 @@ export function resolveManifestRelativePath(
         .slice(0, -1)
     : [];
   const out = [...baseParts];
-  for (const seg of clean.split("/")) {
+  for (const seg of rawPath.split("/")) {
     if (!seg || seg === ".") continue;
     if (seg === "..") {
       if (out.length === 0) return null;
@@ -1068,13 +1143,27 @@ export function resolveManifestRelativePath(
     }
     out.push(seg);
   }
-  return out.length > 0 ? out.join("/") : null;
+  if (out.length === 0) return null;
+  return {
+    path: out.join("/"),
+    search: rawSearch.length > 1 ? rawSearch : "",
+    hash: rawHash.length > 1 ? rawHash : "",
+  };
+}
+
+/** Resolve a manifest-relative path safely within the project root (rejects `..` escape and absolute paths). */
+export function resolveManifestRelativePath(
+  manifestPath: string | undefined,
+  rawTarget: string,
+): string | null {
+  return parseManifestSrcTarget(manifestPath, rawTarget)?.path ?? null;
 }
 
 /** Validate and normalize a `*.canvas.json` or inline ```canvas manifest. */
 export function parseDesignCanvasManifest(
   rawJson: string,
   fallbackTitle = "设计画布",
+  options?: { requireExplicitVersion?: boolean },
 ): { manifest?: DesignCanvasManifest; error?: string } {
   if (new TextEncoder().encode(rawJson).length > MAX_CANVAS_MANIFEST_BYTES) {
     return { error: "画布清单超出 256 KiB 上限" };
@@ -1091,7 +1180,11 @@ export function parseDesignCanvasManifest(
     return { error: "画布清单格式无效：根节点必须是对象" };
   }
   const obj = parsed as Record<string, unknown>;
-  if (obj.version !== undefined && obj.version !== 1) {
+  if (options?.requireExplicitVersion) {
+    if (obj.version !== 1) {
+      return { error: `不支持的画布清单版本：${String(obj.version)}` };
+    }
+  } else if (obj.version !== undefined && obj.version !== 1) {
     return { error: `不支持的画布清单版本：${String(obj.version)}` };
   }
   if (!Array.isArray(obj.artboards) || obj.artboards.length === 0) {
@@ -1293,10 +1386,13 @@ export interface SandboxDocumentHandle {
  */
 export async function mountSandboxDocument(
   documentHtml: string,
+  options?: { search?: string; hash?: string },
 ): Promise<SandboxDocumentHandle> {
   if (!documentHtml) {
     return { url: "", release: () => undefined };
   }
+  const safeSearch = sanitizeUrlSearch(options?.search);
+  const safeHash = sanitizeUrlHash(options?.hash);
   const hasTauri =
     typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
   if (hasTauri) {
@@ -1308,7 +1404,7 @@ export async function mountSandboxDocument(
       if (registered?.url && registered?.id) {
         let released = false;
         return {
-          url: registered.url,
+          url: `${registered.url}${safeSearch}${safeHash}`,
           release: () => {
             if (released) return;
             released = true;
@@ -1333,7 +1429,9 @@ export async function mountSandboxDocument(
     );
     let released = false;
     return {
-      url: blobUrl,
+      // Blob URLs cannot resolve with a `?query` suffix, so only attach `#hash`;
+      // query params remain accessible via `window.continuePreview.{search,params}`.
+      url: `${blobUrl}${safeHash}`,
       release: () => {
         if (released) return;
         released = true;

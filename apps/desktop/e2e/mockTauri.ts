@@ -235,6 +235,10 @@ export class MockWorkbenchHost {
     string,
     { resolve: () => void; reject: (error: Error) => void }
   >();
+  private pendingParentActions = new Map<
+    string,
+    { resolve: () => void; reject: (error: Error) => void }
+  >();
   private detachedRecords = new Map<
     string,
     {
@@ -1078,6 +1082,36 @@ export class MockWorkbenchHost {
           }
         }
       }
+      if (payload.awaitAck) {
+        const ackId = `ack-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+        const ackPromise = new Promise<void>((resolve, reject) => {
+          const timer = setTimeout(() => {
+            this.pendingParentActions.delete(ackId);
+            reject(
+              new Error("主窗口尚未就绪，未能确认接收画布标注，请稍后重试"),
+            );
+          }, 3000);
+          this.pendingParentActions.set(ackId, {
+            resolve: () => {
+              clearTimeout(timer);
+              resolve();
+            },
+            reject: (err) => {
+              clearTimeout(timer);
+              reject(err);
+            },
+          });
+        });
+        this.scheduleEmit(() =>
+          this.emitToWindow(targetLabel, "continue:detached-parent-action", {
+            ...payload,
+            ackId,
+          }),
+        );
+        await ackPromise;
+        if (payload.focusParent) this.focusedWindowLabels.push(targetLabel);
+        return null;
+      }
       this.scheduleEmit(() =>
         this.emitToWindow(
           targetLabel,
@@ -1086,6 +1120,20 @@ export class MockWorkbenchHost {
         ),
       );
       if (payload.focusParent) this.focusedWindowLabels.push(targetLabel);
+      return null;
+    }
+    if (cmd === "ack_detached_parent_action") {
+      const ackId = String(args.ackId ?? "");
+      const waiter = this.pendingParentActions.get(ackId);
+      if (waiter) {
+        this.pendingParentActions.delete(ackId);
+        const err =
+          typeof args.error === "string" && args.error.trim().length > 0
+            ? args.error.trim()
+            : null;
+        if (err) waiter.reject(new Error(err));
+        else waiter.resolve();
+      }
       return null;
     }
     if (cmd === "ack_detached_close_handling") {

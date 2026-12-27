@@ -466,7 +466,7 @@ it.each([
   "another parent selected",
   "another parent patch",
 ] as const)(
-  "keeps coalesced background unread using actual host frames for %s",
+  "clears coalesced background unread when viewing main conversation using actual host frames for %s",
   async (which) => {
     const t = wire.coalesced;
     const f = await reviewFixture(t.before_row, "local", true, {
@@ -513,11 +513,12 @@ it.each([
           }
         : t.update;
     await f.rawState(update, t.after_row, t.after);
-    if (which !== "main selected")
+    if (which !== "main selected") {
+      expect([f.receipts(), f.serverUnread()]).toEqual([0, true]);
       await act(async () => {
         v.current.openSession({ ...t.after_row, hostId: "local" });
       });
-    else
+    } else
       await f.emitSessionEvents(
         t.after_row,
         t.after.filter((e: Event) => e.seq > t.before.at(-1).seq),
@@ -527,21 +528,9 @@ it.each([
     });
     expect(v.current.events.at(-1)?.seq).toBe(latest);
     expect(v.current.workspace.visible).toBe(false);
-    const before = [f.receipts(), f.serverUnread(), v.current.session?.unread];
-    await act(async () => {
-      updateWorkspace(v.current.workspaceId, {
-        visible: true,
-        expanded: true,
-        conversationActive: false,
-        current: "subagents",
-        tabs: [{ id: "subagents", kind: "subagents" }],
-      });
-    });
-    await act(async () => {
-      await vi.advanceTimersByTimeAsync(100);
-    });
-    expect(before).toEqual([0, true, true]);
-    expect([f.receipts(), f.serverUnread()]).toEqual([1, false]);
+    expect([f.receipts(), f.serverUnread(), v.current.session?.unread]).toEqual(
+      [1, false, false],
+    );
   },
 );
 

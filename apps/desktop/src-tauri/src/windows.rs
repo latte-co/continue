@@ -20,6 +20,7 @@ use tokio::sync::oneshot;
 pub const DETACHED_PREFIX: &str = "detached-";
 pub const MAX_DETACHED_WINDOWS: usize = 32;
 const MAX_PENDING_DOCKS: usize = 64;
+const MAX_PENDING_PARENT_ACTIONS: usize = 64;
 const MAX_JSON_META_BYTES: usize = 64 * 1024;
 const MAX_DRAFT_JSON_BYTES: usize = 512 * 1024;
 const MAX_TAB_JSON_BYTES: usize = 1024 * 1024;
@@ -485,6 +486,7 @@ struct DetachedRecord {
 pub struct DetachedWindowStore {
     records: Mutex<BTreeMap<String, DetachedRecord>>,
     pending_docks: Mutex<BTreeMap<String, oneshot::Sender<Result<(), String>>>>,
+    pending_parent_actions: Mutex<BTreeMap<String, oneshot::Sender<Result<(), String>>>>,
 }
 
 pub enum ReserveOutcome {
@@ -913,6 +915,42 @@ impl DetachedWindowStore {
     pub fn cancel_pending_dock(&self, dock_id: &str) {
         if let Ok(mut pending) = self.pending_docks.lock() {
             pending.remove(dock_id);
+        }
+    }
+
+    pub fn register_pending_parent_action(
+        &self,
+    ) -> Result<(String, oneshot::Receiver<Result<(), String>>), String> {
+        let mut pending = self
+            .pending_parent_actions
+            .lock()
+            .map_err(|_| "跨窗口操作确认锁异常".to_string())?;
+        if pending.len() >= MAX_PENDING_PARENT_ACTIONS {
+            return Err("同时进行的跨窗口操作过多，请稍后重试".into());
+        }
+        let ack_id = uuid::Uuid::new_v4().to_string();
+        let (tx, rx) = oneshot::channel();
+        pending.insert(ack_id.clone(), tx);
+        Ok((ack_id, rx))
+    }
+
+    pub fn complete_pending_parent_action(&self, ack_id: &str, error: Option<String>) -> bool {
+        let Ok(mut pending) = self.pending_parent_actions.lock() else {
+            return false;
+        };
+        let Some(tx) = pending.remove(ack_id) else {
+            return false;
+        };
+        let outcome = match error.filter(|msg| !msg.trim().is_empty()) {
+            Some(msg) => Err(msg),
+            None => Ok(()),
+        };
+        tx.send(outcome).is_ok()
+    }
+
+    pub fn cancel_pending_parent_action(&self, ack_id: &str) {
+        if let Ok(mut pending) = self.pending_parent_actions.lock() {
+            pending.remove(ack_id);
         }
     }
 
@@ -1432,13 +1470,17 @@ pub struct DetachedParentAction {
     pub action: serde_json::Value,
     #[serde(default)]
     pub focus_parent: bool,
+    #[serde(default)]
+    pub await_ack: bool,
+    #[serde(default)]
+    pub ack_id: Option<String>,
 }
 
 #[tauri::command]
-pub fn dispatch_detached_parent_action(
+pub async fn dispatch_detached_parent_action(
     view: Webview,
     store: State<'_, DetachedWindowStore>,
-    payload: DetachedParentAction,
+    mut payload: DetachedParentAction,
 ) -> Result<(), String> {
     check_workbench_caller(&view)?;
     check_bounded_id(&payload.workspace_id, "工作区 ID")?;
@@ -1449,7 +1491,7 @@ pub fn dispatch_detached_parent_action(
     if action_len > MAX_DRAFT_JSON_BYTES {
         return Err("跨窗口操作负载过大".into());
     }
-    let app = view.app_handle();
+    let app = view.app_handle().clone();
     let action_type = payload
         .action
         .get("type")
@@ -1470,19 +1512,19 @@ pub fn dispatch_detached_parent_action(
             .or(payload.session_id.as_deref().filter(|s| !s.is_empty()));
         if let Some(sid) = target_sid
             && let Some(existing_task_win) =
-                store.find_task_window(target_host, sid, |l| is_workbench_window_alive(app, l))
+                store.find_task_window(target_host, sid, |l| is_workbench_window_alive(&app, l))
         {
-            focus_window_by_label(app, &existing_task_win);
+            focus_window_by_label(&app, &existing_task_win);
             return Ok(());
         }
-        emit_to_workbench_webview(app, "main", PARENT_ACTION_EVENT, &payload);
-        focus_window_by_label(app, "main");
+        emit_to_workbench_webview(&app, "main", PARENT_ACTION_EVENT, &payload);
+        focus_window_by_label(&app, "main");
         return Ok(());
     }
 
     if action_type == Some("openScheduleDetail") {
-        emit_to_workbench_webview(app, "main", PARENT_ACTION_EVENT, &payload);
-        focus_window_by_label(app, "main");
+        emit_to_workbench_webview(&app, "main", PARENT_ACTION_EVENT, &payload);
+        focus_window_by_label(&app, "main");
         return Ok(());
     }
 
@@ -1496,10 +1538,10 @@ pub fn dispatch_detached_parent_action(
         let side_tab_id = format!("sideChat:{side_id}");
         if let Some(existing_tab_win) =
             store.find_tab_window(&payload.workspace_id, &side_tab_id, |l| {
-                is_workbench_window_alive(app, l)
+                is_workbench_window_alive(&app, l)
             })
         {
-            focus_window_by_label(app, &existing_tab_win);
+            focus_window_by_label(&app, &existing_tab_win);
             return Ok(());
         }
     }
@@ -1509,13 +1551,52 @@ pub fn dispatch_detached_parent_action(
         .as_deref()
         .filter(|s| !s.is_empty())
         .and_then(|sid| {
-            store.find_task_window(&payload.host_id, sid, |l| is_workbench_window_alive(app, l))
+            store.find_task_window(&payload.host_id, sid, |l| {
+                is_workbench_window_alive(&app, l)
+            })
         })
         .unwrap_or_else(|| "main".to_owned());
-    emit_to_workbench_webview(app, &target_label, PARENT_ACTION_EVENT, &payload);
-    if payload.focus_parent {
-        focus_window_by_label(app, &target_label);
+
+    if payload.await_ack {
+        if !is_workbench_window_alive(&app, &target_label) {
+            return Err("目标主窗口当前不可用，请稍后重试".into());
+        }
+        let (ack_id, rx) = store.register_pending_parent_action()?;
+        payload.ack_id = Some(ack_id.clone());
+        emit_to_workbench_webview(&app, &target_label, PARENT_ACTION_EVENT, &payload);
+        return match tokio::time::timeout(Duration::from_secs(3), rx).await {
+            Ok(Ok(Ok(()))) => {
+                if payload.focus_parent {
+                    focus_window_by_label(&app, &target_label);
+                }
+                Ok(())
+            }
+            Ok(Ok(Err(error))) => Err(error),
+            Ok(Err(_)) | Err(_) => {
+                store.cancel_pending_parent_action(&ack_id);
+                Err("主窗口尚未就绪，未能确认接收画布标注，请稍后重试".into())
+            }
+        };
     }
+
+    payload.ack_id = None;
+    emit_to_workbench_webview(&app, &target_label, PARENT_ACTION_EVENT, &payload);
+    if payload.focus_parent {
+        focus_window_by_label(&app, &target_label);
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub fn ack_detached_parent_action(
+    view: Webview,
+    store: State<'_, DetachedWindowStore>,
+    ack_id: String,
+    error: Option<String>,
+) -> Result<(), String> {
+    check_workbench_caller(&view)?;
+    check_bounded_id(&ack_id, "跨窗口操作确认 ID")?;
+    store.complete_pending_parent_action(&ack_id, error);
     Ok(())
 }
 
@@ -1897,6 +1978,21 @@ mod tests {
         let (dock_id, rx) = store.register_pending_dock().unwrap();
         assert!(store.complete_pending_dock(&dock_id, None));
         assert_eq!(rx.await.unwrap(), Ok(()));
+
+        // Parent-action ack handshake propagates both success and rejection errors.
+        let (ack_ok, rx_ok) = store.register_pending_parent_action().unwrap();
+        assert!(store.complete_pending_parent_action(&ack_ok, None));
+        assert_eq!(rx_ok.await.unwrap(), Ok(()));
+
+        let (ack_err, rx_err) = store.register_pending_parent_action().unwrap();
+        assert!(store.complete_pending_parent_action(
+            &ack_err,
+            Some("输入框中已有其他画布的待发送标注任务".into()),
+        ));
+        assert_eq!(
+            rx_err.await.unwrap(),
+            Err("输入框中已有其他画布的待发送标注任务".into()),
+        );
     }
 
     #[test]

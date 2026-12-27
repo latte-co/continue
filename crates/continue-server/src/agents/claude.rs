@@ -1193,7 +1193,14 @@ impl Claude {
                     tool_ref = Some(removed);
                 }
                 self.record_settled_task(&stop_target, tool_ref.as_deref());
-                if !self.agent_tasks.contains_key(&stop_target) {
+                if let Some(agent_tool) = self.agent_tasks.get(&stop_target).cloned() {
+                    output.push(subagent_action(
+                        &stop_target,
+                        agent_tool.or(tool_ref),
+                        &json!({}),
+                        Some(status),
+                    ));
+                } else {
                     output.push(Action::BackgroundTask(BackgroundTaskUpdate {
                         id: stop_target,
                         tool_use_id: tool_ref,
@@ -5864,6 +5871,96 @@ mod tests {
         .unwrap();
         assert!(a.background_close_complete());
         assert!(!a.has_background_work());
+    }
+
+    #[test]
+    fn task_stop_emits_terminal_subagent_action_for_tracked_native_subagent() {
+        let mut a = Claude::default();
+        a.advance(Input::Start { prompt: "bg" }).unwrap();
+        message(&mut a, initialized()).unwrap();
+        // Start a background native subagent (`task_started` with `task_type: "local_agent"`).
+        message(
+            &mut a,
+            json!({
+                "type": "assistant",
+                "parent_tool_use_id": null,
+                "message": {
+                    "content": [
+                        {
+                            "type": "tool_use",
+                            "id": "tool-agent-1",
+                            "name": "Agent",
+                            "input": { "description": "Explore files", "run_in_background": true }
+                        }
+                    ]
+                }
+            }),
+        )
+        .unwrap();
+        message(
+            &mut a,
+            json!({
+                "type": "system",
+                "subtype": "task_started",
+                "task_id": "agent-stop-1",
+                "tool_use_id": "tool-agent-1",
+                "task_type": "local_agent",
+                "description": "Explore files"
+            }),
+        )
+        .unwrap();
+        assert!(a.tasks.contains("agent-stop-1"));
+        assert!(a.agent_tasks.contains_key("agent-stop-1"));
+
+        // Stop the subagent via TaskStop -> must emit a terminal Subagent event
+        // so the durable `subagents` table transitions `active` from 1 to 0.
+        message(
+            &mut a,
+            json!({
+                "type": "assistant",
+                "parent_tool_use_id": null,
+                "message": {
+                    "content": [
+                        {
+                            "type": "tool_use",
+                            "id": "tool-stop-agent-1",
+                            "name": "TaskStop",
+                            "input": { "task_id": "agent-stop-1" }
+                        }
+                    ]
+                }
+            }),
+        )
+        .unwrap();
+        let out = message(
+            &mut a,
+            json!({
+                "type": "user",
+                "parent_tool_use_id": null,
+                "message": {
+                    "content": [
+                        {
+                            "type": "tool_result",
+                            "tool_use_id": "tool-stop-agent-1",
+                            "content": "Stopped",
+                            "is_error": false
+                        }
+                    ]
+                }
+            }),
+        )
+        .unwrap();
+        assert!(!a.tasks.contains("agent-stop-1"));
+        assert!(
+            out.iter().any(|action| matches!(
+                action,
+                Action::Event(EventKind::Subagent { update })
+                    if update.id == "agent-stop-1"
+                        && update.tool_use_id.as_deref() == Some("tool-agent-1")
+                        && update.status == Some(SubagentStatus::Stopped)
+            )),
+            "expected terminal Subagent action from TaskStop"
+        );
     }
 
     #[test]

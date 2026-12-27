@@ -15,6 +15,7 @@ import {
   isPrototypeSourceLikelyComplete,
   normalizeHexColor,
   parseDesignCanvasManifest,
+  parseManifestSrcTarget,
   parseSandboxMessage,
   resolveManifestRelativePath,
   SANDBOX_DOCUMENT_CSP,
@@ -357,6 +358,81 @@ describe("prototypeSandbox", () => {
     expect(
       resolveManifestRelativePath("design/flow.canvas.json", "https://x.com/a"),
     ).toBeNull();
+
+    // Query and hash parameters are preserved while keeping file path traversal checks strict.
+    expect(
+      parseManifestSrcTarget(
+        "design/app.canvas.json",
+        "./app/index.html?view=dashboard&theme=light#overview",
+      ),
+    ).toEqual({
+      path: "design/app/index.html",
+      search: "?view=dashboard&theme=light",
+      hash: "#overview",
+    });
+    expect(
+      resolveManifestRelativePath(
+        "design/app.canvas.json",
+        "./app/index.html?view=providers#top",
+      ),
+    ).toBe("design/app/index.html");
+    expect(
+      parseManifestSrcTarget("design/app.canvas.json", "?view=only"),
+    ).toBeNull();
+    expect(
+      parseManifestSrcTarget(
+        "design/app.canvas.json",
+        "../../secret.html?view=a",
+      ),
+    ).toBeNull();
+    expect(
+      parseManifestSrcTarget(
+        "design/app.canvas.json",
+        "./app/index.html?view=a\nb",
+      ),
+    ).toBeNull();
+    expect(
+      formatDesignTitleFromPath("./app/index.html?view=dashboard&theme=light"),
+    ).toBe("Index");
+
+    // Strict manifest mode requires explicit `version: 1` for auto-detected conversation previews.
+    const noVersionJson = JSON.stringify({
+      title: "Unversioned",
+      artboards: [{ id: "a", title: "A", html: "<div>A</div>" }],
+    });
+    expect(parseDesignCanvasManifest(noVersionJson).manifest?.title).toBe(
+      "Unversioned",
+    );
+    expect(
+      parseDesignCanvasManifest(noVersionJson, "Fallback", {
+        requireExplicitVersion: true,
+      }).error,
+    ).toBeTruthy();
+    expect(
+      parseDesignCanvasManifest(
+        JSON.stringify({
+          version: 1,
+          title: "Versioned",
+          artboards: [{ id: "a", title: "A", html: "<div>A</div>" }],
+        }),
+        "Fallback",
+        { requireExplicitVersion: true },
+      ).manifest?.title,
+    ).toBe("Versioned");
+
+    // Initial search/hash values are exposed via `window.continuePreview` inside the sandbox shell.
+    const docWithQuery = buildSandboxedPrototypeDocument({
+      html: "<!doctype html><html><body><div>SPA</div></body></html>",
+      nonce: "n-query",
+      theme: { theme: "dark", vars: {} },
+      mode: "workspace",
+      initialSearch: "?view=providers&theme=light",
+      initialHash: "#section-1",
+    });
+    expect(docWithQuery).toContain(
+      'var INIT_SEARCH="?view=providers&theme=light";',
+    );
+    expect(docWithQuery).toContain('var INIT_HASH="#section-1";');
   });
 
   it("splits multi-artboard HTML files marked with data-artboard while preserving shared styles", () => {

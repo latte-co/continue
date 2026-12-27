@@ -493,6 +493,7 @@ export function useWorkbench(options?: WorkbenchOptions) {
   const initializingHosts = useRef(
     new Map<string, Promise<HostInitialization>>(),
   );
+  const hostInitSeqs = useRef(new Map<string, number>());
   const refreshedHosts = useRef(new Set<string>());
   const historyCache = useRef(new HistoryCache()).current;
   const [connected, setConnected] = useState(false);
@@ -2928,7 +2929,10 @@ export function useWorkbench(options?: WorkbenchOptions) {
       }
       if (changed) completedReadEpochs.current.delete(key);
     }
-    if (entry.background && isWorkspacePaneOpenForKind("subagents")) {
+    if (
+      entry.background &&
+      (isMainConversationVisible() || isWorkspacePaneOpenForKind("subagents"))
+    ) {
       entry.background = false;
       entry.backgroundProtected = false;
       entry.backgroundUnreadSeq = undefined;
@@ -3114,14 +3118,21 @@ export function useWorkbench(options?: WorkbenchOptions) {
       return;
     }
     const isBackgroundEvents =
-      incomingEvents === undefined ||
-      incomingEvents.length === 0 ||
-      incomingEvents.every((e) => e.event.kind === "subagent") ||
-      (Boolean(prev.agent_session_busy) && !next.agent_session_busy);
+      (incomingEvents !== undefined &&
+        incomingEvents.length > 0 &&
+        incomingEvents.every((e) => e.event.kind === "subagent")) ||
+      (Boolean(prev.agent_session_busy) && !next.agent_session_busy) ||
+      backgroundGenerationAdvanced;
     if (isBackgroundEvents) {
-      // Record the reason even while the tasks pane is open. The read-ack
-      // effect consumes it only after confirming that pane is still visible.
+      // Record the reason even while the main conversation or tasks pane is
+      // visible. The read-ack effect consumes it only after confirming one of
+      // those surfaces is actively viewed.
       ensureDeferredUnread(key).background = true;
+    } else if (options?.fromStateSync) {
+      // Unread transitioned without new main events, side chats, or background
+      // work (e.g. a peer or manual mark-unread). Keep it until explicitly read
+      // or reopened.
+      ensureDeferredUnread(key).manual = true;
     }
   }
   function consumeOpenSessionCheck(targetHostId: string, value: Session) {
@@ -3389,6 +3400,8 @@ export function useWorkbench(options?: WorkbenchOptions) {
       });
     // Fence the old transport immediately, before its pending requests reject.
     // Publish the generation only after the replacement is initialized.
+    const initSeq = (hostInitSeqs.current.get(target.id) ?? 0) + 1;
+    hostInitSeqs.current.set(target.id, initSeq);
     currentHostConnectionVersions.current = Object.fromEntries(
       Object.entries(currentHostConnectionVersions.current).filter(
         ([id]) => id !== target.id,
@@ -3402,6 +3415,9 @@ export function useWorkbench(options?: WorkbenchOptions) {
       replacedTransport = true;
       const result = await request(target.id, { method: "projects" });
       if (result.kind !== "projects") throw new Error("无法加载主机项目");
+      if (hostInitSeqs.current.get(target.id) !== initSeq) {
+        return { hello, projects: result.projects, reused: false };
+      }
       // Publish both identities synchronously before React commits the new version.
       const version = (connectionVersions.current.get(target.id) ?? 0) + 1;
       connectionVersions.current.set(target.id, version);
@@ -3414,7 +3430,10 @@ export function useWorkbench(options?: WorkbenchOptions) {
       return { hello, projects: result.projects, reused: false };
     })()
       .catch((error) => {
-        if (replacedTransport) {
+        if (
+          replacedTransport &&
+          hostInitSeqs.current.get(target.id) === initSeq
+        ) {
           liveHosts.current.delete(target.id);
           lostHosts.current.add(target.id);
           if (selection.current.hostId === target.id) {
@@ -3431,8 +3450,12 @@ export function useWorkbench(options?: WorkbenchOptions) {
     return promise;
   }
   async function refreshHost(target: Host, force = true) {
+    const attempt = initializeHost(target, force);
+    const initSeq = hostInitSeqs.current.get(target.id) ?? 0;
     try {
-      const result = await initializeHost(target, force);
+      const result = await attempt;
+      if (!result.reused && hostInitSeqs.current.get(target.id) !== initSeq)
+        return;
       reconcileConnectedHost(target.id, result.hello.server_id);
       connectedHosts.current.add(target.id);
       liveHosts.current.add(target.id);
@@ -3443,6 +3466,7 @@ export function useWorkbench(options?: WorkbenchOptions) {
         setRetry((v) => v + 1);
       }
     } catch (e) {
+      if (hostInitSeqs.current.get(target.id) !== initSeq) return;
       liveHosts.current.delete(target.id);
       lostHosts.current.add(target.id);
       currentHostConnectionVersions.current = Object.fromEntries(
@@ -3464,9 +3488,14 @@ export function useWorkbench(options?: WorkbenchOptions) {
     for (const target of hosts) {
       if (isSecondaryWindow && target.id !== hostId) continue;
       if (cachedHello(target)) continue;
-      void initializeHost(target)
+      const attempt = initializeHost(target);
+      const initSeq = hostInitSeqs.current.get(target.id) ?? 0;
+      void attempt
         .then((result) => {
-          if (!disposed) {
+          if (
+            !disposed &&
+            (result.reused || hostInitSeqs.current.get(target.id) === initSeq)
+          ) {
             reconcileConnectedHost(target.id, result.hello.server_id);
             connectedHosts.current.add(target.id);
             liveHosts.current.add(target.id);
@@ -3475,7 +3504,11 @@ export function useWorkbench(options?: WorkbenchOptions) {
           }
         })
         .catch((e) => {
-          if (!disposed)
+          if (
+            !disposed &&
+            hostInitSeqs.current.get(target.id) === initSeq &&
+            !liveHosts.current.has(target.id)
+          )
             setHostErrors((old) => ({ ...old, [target.id]: message(e) }));
         });
     }
@@ -3512,9 +3545,15 @@ export function useWorkbench(options?: WorkbenchOptions) {
     const reuseConnection = !force && !!cachedHello(activeTarget);
     setConnecting(!reuseConnection);
     setConnected(reuseConnection);
-    void initializeHost(activeTarget, force)
+    const attempt = initializeHost(activeTarget, force);
+    const initSeq = hostInitSeqs.current.get(activeTarget.id) ?? 0;
+    void attempt
       .then(({ hello: r, projects: hostProjects, reused }) => {
-        if (disposed) return;
+        if (
+          disposed ||
+          (!reused && hostInitSeqs.current.get(activeTarget.id) !== initSeq)
+        )
+          return;
         reconcileConnectedHost(activeTarget.id, r.server_id);
         setServerId(r.server_id);
         setAgents(r.agents);
@@ -3544,8 +3583,12 @@ export function useWorkbench(options?: WorkbenchOptions) {
         );
       })
       .catch((e) => {
-        if (!disposed) {
+        if (
+          !disposed &&
+          hostInitSeqs.current.get(activeTarget.id) === initSeq
+        ) {
           liveHosts.current.delete(activeTarget.id);
+          setConnected(false);
           setHostErrors((old) => ({ ...old, [activeTarget.id]: message(e) }));
           setError(message(e));
         }
@@ -4965,36 +5008,58 @@ export function useWorkbench(options?: WorkbenchOptions) {
       : undefined;
     let result: Response;
     let usedReadSnap = readSnap;
-    if (action.method === "mark_session_unread" && !action.unread && readSnap) {
-      const recovered = await requestReadReceiptWithRecovery(
-        targetHostId,
-        action.session_id,
-        readSnap,
-        () => {
-          if (!liveHosts.current.has(targetHostId)) return false;
-          if (options?.visibilityGuardedRead !== true) return true;
-          const key = JSON.stringify([targetHostId, action.session_id]);
-          return (
-            isSameReadAckConnection(
-              targetHostId,
-              readConnection?.serverId,
-              readConnection?.version,
-              readConnection?.currentVersion,
-            ) &&
-            selection.current.hostId === targetHostId &&
-            selectedSessionId.current === action.session_id &&
-            document.visibilityState === "visible" &&
-            document.hasFocus() &&
-            isMainConversationVisible() &&
-            !hasActiveDeferredUnread(key) &&
-            isSettledReadAckSession(targetHostId, action.session_id)
-          );
-        },
-      );
-      result = recovered.response;
-      usedReadSnap = recovered.snapshot;
-    } else {
-      result = await request(targetHostId, action);
+    const readKey =
+      action.method === "mark_session_unread" && !action.unread
+        ? JSON.stringify([targetHostId, action.session_id])
+        : undefined;
+    const tracksVisibilityReadInFlight =
+      options?.visibilityGuardedRead === true &&
+      readKey !== undefined &&
+      !readReceiptsInFlight.current.has(readKey);
+    if (tracksVisibilityReadInFlight) {
+      readReceiptsInFlight.current.add(readKey);
+    }
+    try {
+      if (
+        action.method === "mark_session_unread" &&
+        !action.unread &&
+        readSnap
+      ) {
+        const recovered = await requestReadReceiptWithRecovery(
+          targetHostId,
+          action.session_id,
+          readSnap,
+          () => {
+            if (!liveHosts.current.has(targetHostId)) return false;
+            if (options?.visibilityGuardedRead !== true) return true;
+            const key = JSON.stringify([targetHostId, action.session_id]);
+            return (
+              isSameReadAckConnection(
+                targetHostId,
+                readConnection?.serverId,
+                readConnection?.version,
+                readConnection?.currentVersion,
+              ) &&
+              selection.current.hostId === targetHostId &&
+              selectedSessionId.current === action.session_id &&
+              document.visibilityState === "visible" &&
+              document.hasFocus() &&
+              isMainConversationVisible() &&
+              !hasActiveDeferredUnread(key) &&
+              isSettledReadAckSession(targetHostId, action.session_id)
+            );
+          },
+        );
+        result = recovered.response;
+        usedReadSnap = recovered.snapshot;
+      } else {
+        result = await request(targetHostId, action);
+      }
+    } catch (err) {
+      if (tracksVisibilityReadInFlight) {
+        readReceiptsInFlight.current.delete(readKey);
+      }
+      throw err;
     }
     let response = result;
     if (action.method === "delete_session" && result.kind === "ok") {
@@ -5134,7 +5199,24 @@ export function useWorkbench(options?: WorkbenchOptions) {
         if (!preserveUnread) {
           observeUnreadEpoch(unreadKey, false);
           deferredUnreadReasons.current.delete(unreadKey);
+          readCatchUpPending.current.delete(unreadKey);
+          if (readSnap) {
+            completedReadEpochs.current.set(unreadKey, readSnap.unreadEpoch);
+          }
         }
+      }
+    }
+    if (tracksVisibilityReadInFlight) {
+      readReceiptsInFlight.current.delete(readKey);
+      if (
+        action.method === "mark_session_unread" &&
+        readCatchUpPending.current.has(readKey) &&
+        isReadCatchUpReady(
+          readKey,
+          captureSessionReadSnapshot(targetHostId, action.session_id),
+        )
+      ) {
+        setReadCatchUpTick((tick) => tick + 1);
       }
     }
     if (result.kind === "session") {
@@ -5428,12 +5510,20 @@ export function useWorkbench(options?: WorkbenchOptions) {
         modal === "context") &&
       !passwordPromptRef.current;
     if (revealMain) {
-      // Opening the main conversation consumes only the manual/hidden-main
-      // reason. Unseen side chats and background panes keep their reminders.
+      // Opening the main conversation consumes manual, hidden-main, and
+      // background-task reminders (subagents and background tasks are visible
+      // in the main conversation and ComposerTaskDock). Unseen side chats keep
+      // their reminders until viewed.
       const deferred = deferredUnreadReasons.current.get(targetKey);
       if (deferred) {
         deferred.mainHidden = false;
         deferred.manual = false;
+        if (deferred.background) {
+          deferred.background = false;
+          deferred.backgroundProtected = false;
+          deferred.backgroundUnreadSeq = undefined;
+          completedReadEpochs.current.delete(targetKey);
+        }
         pruneEmptyDeferredUnread(targetKey);
       }
     }
@@ -5456,6 +5546,10 @@ export function useWorkbench(options?: WorkbenchOptions) {
       ) {
         const ackSnap = captureSessionReadSnapshot(target.hostId, target.id);
         if (!isReadCatchUpReady(targetKey, ackSnap)) {
+          readCatchUpPending.current.set(targetKey, true);
+          return;
+        }
+        if (readReceiptsInFlight.current.has(targetKey)) {
           readCatchUpPending.current.set(targetKey, true);
           return;
         }
@@ -6288,6 +6382,7 @@ export function useWorkbench(options?: WorkbenchOptions) {
     const updated = hosts.filter((host) => host.id !== id);
     await saveHosts(updated);
     await disconnect(id);
+    hostInitSeqs.current.set(id, (hostInitSeqs.current.get(id) ?? 0) + 1);
     liveHosts.current.delete(id);
     connectedHosts.current.delete(id);
     hostHellos.current.delete(id);

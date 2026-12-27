@@ -300,6 +300,8 @@ export interface DetachedParentActionPayload {
   tabProjectId?: string;
   action: DetachedParentActionKind;
   focusParent?: boolean;
+  awaitAck?: boolean;
+  ackId?: string;
 }
 
 let currentWindows: DetachedWindowSummary[] = [];
@@ -494,8 +496,24 @@ export async function ackDockDetachedWindow(
 export async function dispatchDetachedParentAction(
   payload: DetachedParentActionPayload,
 ): Promise<void> {
-  if (!hasTauriRuntime()) return;
+  if (!hasTauriRuntime()) {
+    if (payload.awaitAck) {
+      throw new Error("当前运行环境不支持跨窗口确认，请稍后重试");
+    }
+    return;
+  }
   await invoke("dispatch_detached_parent_action", { payload });
+}
+
+export async function ackDetachedParentAction(
+  ackId: string,
+  error?: string | null,
+): Promise<void> {
+  if (!hasTauriRuntime()) return;
+  await invoke("ack_detached_parent_action", {
+    ackId,
+    error: error ?? null,
+  });
 }
 
 export async function ackDetachedCloseHandling(seq: number): Promise<void> {

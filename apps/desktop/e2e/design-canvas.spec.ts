@@ -268,14 +268,25 @@ test.describe("Agentic Design Canvas E2E", () => {
     await page.getByRole("button", { name: "添加标注" }).click();
 
     // Pin #1 appears on the artboard.
-    await expect(
-      page.getByRole("button", {
-        name: "标注 #1: 将升级按钮圆角调整为 12px 并增加次级副标题",
-      }),
-    ).toBeVisible();
+    const pin1 = page.getByRole("button", {
+      name: "标注 #1: 将升级按钮圆角调整为 12px 并增加次级副标题",
+    });
+    await expect(pin1).toBeVisible();
+
+    // Toggle "查看源码" <-> "返回画布预览" without crashing React hooks and preserving uncommitted pin #1.
+    await page.getByRole("button", { name: "查看源码" }).click();
+    await expect(page.locator(".design-canvas-source")).toBeVisible();
+    await page.getByRole("button", { name: "返回画布预览" }).click();
+    await expect(pin1).toBeVisible();
 
     // Stage the structured design task back into the main conversation composer as a collapsible chip.
     await page.getByRole("button", { name: /发送到对话/ }).click();
+
+    // Handed-off canvas annotations clear automatically so subsequent rounds do not duplicate them.
+    await expect(pin1).toHaveCount(0);
+    await expect(page.getByRole("button", { name: /发送到对话/ })).toHaveCount(
+      0,
+    );
 
     const taskChip = page.getByRole("button", { name: "1 条画布标注" });
     await expect(taskChip).toBeVisible();
@@ -289,16 +300,6 @@ test.describe("Agentic Design Canvas E2E", () => {
     );
     await page.keyboard.press("Escape");
     await expect(taskDialog).toHaveCount(0);
-
-    // Toggle "查看源码" <-> "返回画布预览" without crashing React hooks and preserving pin #1.
-    await page.getByRole("button", { name: "查看源码" }).click();
-    await expect(page.locator(".design-canvas-source")).toBeVisible();
-    await page.getByRole("button", { name: "返回画布预览" }).click();
-    await expect(
-      page.getByRole("button", {
-        name: "标注 #1: 将升级按钮圆角调整为 12px 并增加次级副标题",
-      }),
-    ).toBeVisible();
   });
 
   test("renders .html references as clean links (left-click built-in preview / focus open canvas, right-click multi-opener)", async ({
@@ -486,5 +487,113 @@ test.describe("Agentic Design Canvas E2E", () => {
     // Moving mouse after mouseup must NOT keep resizing (drag cleanly terminated).
     await page.mouse.move(hBox!.x + 240, hBox!.y + hBox!.height / 2);
     await expect(dimLabel).toHaveText(resizedText!);
+  });
+
+  test("renders inline deliverable preview cards for *.canvas.json with ?query/#hash artboards, collapses earlier turns, and opens right-hand canvas", async ({
+    page,
+  }) => {
+    const host = new MockWorkbenchHost();
+    host.fileContents.set(
+      "design/app.canvas.json",
+      JSON.stringify({
+        version: 1,
+        title: "Multi-View SPA Prototype",
+        artboards: [
+          {
+            id: "dashboard-light",
+            title: "Dashboard",
+            src: "./app/index.html?view=dashboard&theme=light",
+            width: 1280,
+            height: 800,
+            theme: "light",
+          },
+          {
+            id: "providers-dark",
+            title: "Providers",
+            src: "./app/index.html?view=providers&theme=dark#list",
+            width: 1280,
+            height: 800,
+            theme: "dark",
+          },
+        ],
+      }),
+    );
+    host.fileContents.set(
+      "design/app/index.html",
+      [
+        "<!doctype html><html><body style='margin:0;padding:24px;font-family:sans-serif;'>",
+        "<h1 id='view-title'>Loading</h1>",
+        "<script>",
+        "const params = new URLSearchParams(window.location.search || (window.continuePreview && window.continuePreview.search) || '');",
+        "const view = params.get('view') || 'unknown';",
+        "const hash = window.location.hash || (window.continuePreview && window.continuePreview.hash) || '';",
+        "document.getElementById('view-title').textContent = 'View: ' + view + hash;",
+        "</script></body></html>",
+      ].join(""),
+    );
+
+    host.seedSession({
+      id: "sess-spa-canvas",
+      project_id: "proj-continue",
+      title: "多视图原型预览测试",
+      status: "completed",
+    });
+    host.appendEvent("sess-spa-canvas", {
+      kind: "user",
+      request_id: "req-spa-1",
+      text: "先出一版多页面原型",
+    });
+    host.appendEvent("sess-spa-canvas", {
+      kind: "text",
+      text: "第一版已生成 `design/app.canvas.json`。",
+    });
+    host.appendEvent("sess-spa-canvas", {
+      kind: "user",
+      request_id: "req-spa-2",
+      text: "补上 Providers 视图",
+    });
+    host.appendEvent("sess-spa-canvas", {
+      kind: "text",
+      text: "已更新 `design/app.canvas.json`，支持 Dashboard 与 Providers 视图。",
+    });
+    await host.install(page);
+
+    await page.goto("/");
+    await page.getByText("多视图原型预览测试").first().click();
+
+    const cards = page.locator(".canvas-deliverable-card");
+    await expect(cards).toHaveCount(2);
+
+    // Earlier turn card stays auto-collapsed; latest turn card renders live inline preview.
+    await expect(cards.nth(0)).toHaveClass(/is-collapsed/);
+    await expect(
+      cards.nth(0).locator("iframe.canvas-deliverable-iframe"),
+    ).toHaveCount(0);
+    await expect(cards.nth(1)).toHaveClass(/is-expanded/);
+
+    const inlineIframe = cards
+      .nth(1)
+      .locator("iframe.canvas-deliverable-iframe");
+    await expect(inlineIframe).toHaveCount(1);
+    await expect(inlineIframe.contentFrame().locator("#view-title")).toHaveText(
+      "View: dashboard",
+    );
+
+    // Switch artboard inline -> updates view & hash without leaving conversation.
+    await cards.nth(1).getByRole("tab", { name: "Providers" }).click();
+    await expect(inlineIframe.contentFrame().locator("#view-title")).toHaveText(
+      "View: providers#list",
+    );
+
+    // Click Open in Canvas -> opens right-hand Design Canvas with both ?query artboards loaded.
+    await cards.nth(1).getByRole("button", { name: "在画布中打开" }).click();
+    const rightIframes = page.locator("iframe.design-artboard-iframe");
+    await expect(rightIframes).toHaveCount(2);
+    await expect(
+      rightIframes.nth(0).contentFrame().locator("#view-title"),
+    ).toHaveText("View: dashboard");
+    await expect(
+      rightIframes.nth(1).contentFrame().locator("#view-title"),
+    ).toHaveText("View: providers#list");
   });
 });

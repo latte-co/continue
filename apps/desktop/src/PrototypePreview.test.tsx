@@ -448,4 +448,301 @@ describe("PrototypePreview in MessageContent", () => {
       HTMLElement.prototype.getBoundingClientRect = origGetRect;
     }
   });
+
+  it("live-loads file-backed artboard src with ?query parameters inside inline ```canvas fences", async () => {
+    vi.useRealTimers();
+    const readProjectFile = vi.fn(async (path: string) => {
+      const bytes = new TextEncoder().encode(
+        `<!doctype html><html><body><p>Loaded ${path}</p></body></html>`,
+      );
+      return {
+        bytes,
+        mime: "text/html",
+        size: bytes.length,
+        truncated: false,
+      };
+    });
+    const canvasFence = [
+      "```canvas",
+      JSON.stringify({
+        version: 1,
+        title: "Inline File Canvas",
+        artboards: [
+          {
+            id: "home",
+            title: "Home",
+            src: "./design/app/index.html?view=home",
+          },
+          {
+            id: "detail",
+            title: "Detail",
+            src: "./design/app/index.html?view=detail#meta",
+          },
+        ],
+      }),
+      "```",
+    ].join("\n");
+
+    const { container } = render(
+      <MessageActionsProvider value={{ readProjectFile }}>
+        <MessageContent text={canvasFence} />
+      </MessageActionsProvider>,
+    );
+
+    await waitFor(() => {
+      const iframe = container.querySelector(
+        "iframe.prototype-iframe",
+      ) as HTMLIFrameElement | null;
+      expect(iframe).not.toBeNull();
+      const doc = iframe!.getAttribute("srcdoc") ?? "";
+      expect(doc).toContain("Loaded design/app/index.html");
+      expect(doc).toContain('var INIT_SEARCH="?view=home";');
+    });
+    expect(readProjectFile).toHaveBeenCalledTimes(1);
+    expect(readProjectFile).toHaveBeenCalledWith(
+      "design/app/index.html",
+      expect.any(Function),
+      expect.any(Number),
+    );
+
+    // Switching to the second artboard reuses the cached file read and applies the new query/hash.
+    fireEvent.click(screen.getByRole("tab", { name: "Detail" }));
+    await waitFor(() => {
+      const iframe = container.querySelector(
+        "iframe.prototype-iframe",
+      ) as HTMLIFrameElement | null;
+      expect(iframe).not.toBeNull();
+      const doc = iframe!.getAttribute("srcdoc") ?? "";
+      expect(doc).toContain('var INIT_SEARCH="?view=detail";');
+      expect(doc).toContain('var INIT_HASH="#meta";');
+    });
+    expect(readProjectFile).toHaveBeenCalledTimes(1);
+  });
+
+  it("shares worktree-resolved artboard src (with query/hash) between inline preview and Open in Canvas when root and worktree both have matching files", async () => {
+    vi.useRealTimers();
+    const openInlineCanvas = vi.fn();
+    const resolveReference = vi.fn(
+      async (ref: { kind: string; path: string }) => {
+        if (ref.path === "design/index.html") {
+          return {
+            kind: "projectPath" as const,
+            path: ".worktrees/feature/design/index.html",
+          };
+        }
+        if (ref.path === "DESIGN.md") {
+          return {
+            kind: "projectPath" as const,
+            path: ".worktrees/feature/DESIGN.md",
+          };
+        }
+        return { kind: "projectPath" as const, path: ref.path };
+      },
+    );
+    const readProjectFile = vi.fn(async (path: string) => {
+      const html =
+        path === ".worktrees/feature/design/index.html"
+          ? "<!doctype html><html><body><h1>Worktree Version</h1></body></html>"
+          : "<!doctype html><html><body><h1>Root Version</h1></body></html>";
+      const bytes = new TextEncoder().encode(html);
+      return {
+        bytes,
+        mime: "text/html",
+        size: bytes.length,
+        truncated: false,
+      };
+    });
+
+    const canvasFence = [
+      "```canvas",
+      JSON.stringify({
+        version: 1,
+        title: "Worktree Prototype",
+        designDoc: "DESIGN.md",
+        artboards: [
+          {
+            id: "overview",
+            title: "Overview",
+            src: "./design/index.html?tab=overview#top",
+          },
+          {
+            id: "settings",
+            title: "Settings",
+            src: "design/index.html?tab=settings#prefs",
+          },
+        ],
+      }),
+      "```",
+    ].join("\n");
+
+    const { container } = render(
+      <MessageActionsProvider
+        value={{
+          readProjectFile,
+          resolveReference,
+          openInlineCanvas,
+          projectRoot: "/repo",
+        }}
+      >
+        <MessageContent text={canvasFence} />
+      </MessageActionsProvider>,
+    );
+
+    // Inline preview must load the worktree HTML, not the root file.
+    await waitFor(() => {
+      const iframe = container.querySelector<HTMLIFrameElement>(
+        "iframe.prototype-iframe",
+      );
+      expect(iframe).not.toBeNull();
+      const doc = iframe!.getAttribute("srcdoc") ?? "";
+      expect(doc).toContain("Worktree Version");
+      expect(doc).not.toContain("Root Version");
+      expect(doc).toContain('var INIT_SEARCH="?tab=overview";');
+      expect(doc).toContain('var INIT_HASH="#top";');
+    });
+
+    // Opening in right-hand Design Canvas must pass rewritten worktree paths with query/hash intact.
+    fireEvent.click(screen.getByRole("button", { name: "在右侧画布中打开" }));
+    await waitFor(() => {
+      expect(openInlineCanvas).toHaveBeenCalledTimes(1);
+    });
+    const payload = openInlineCanvas.mock.calls[0][0] as {
+      kind: string;
+      code: string;
+      focusArtboardId?: string;
+    };
+    expect(payload.kind).toBe("canvas");
+    expect(payload.focusArtboardId).toBe("overview");
+    const rewritten = JSON.parse(payload.code) as {
+      designDoc?: string;
+      artboards: Array<{ id: string; src: string }>;
+    };
+    expect(rewritten.designDoc).toBe(".worktrees/feature/DESIGN.md");
+    expect(rewritten.artboards).toEqual([
+      expect.objectContaining({
+        id: "overview",
+        src: ".worktrees/feature/design/index.html?tab=overview#top",
+      }),
+      expect.objectContaining({
+        id: "settings",
+        src: ".worktrees/feature/design/index.html?tab=settings#prefs",
+      }),
+    ]);
+  });
+
+  it("refuses to render truncated (> 2 MiB) artboard HTML in inline ```canvas fences and shows an explicit error", async () => {
+    vi.useRealTimers();
+    const readProjectFile = vi.fn(async () => {
+      const bytes = new TextEncoder().encode(
+        "<!doctype html><html><body><div>partial...",
+      );
+      return {
+        bytes,
+        mime: "text/html",
+        size: 3 * 1024 * 1024,
+        truncated: true,
+      };
+    });
+    const canvasFence = [
+      "```canvas",
+      JSON.stringify({
+        version: 1,
+        title: "Oversized Inline Canvas",
+        artboards: [{ id: "huge", title: "Huge", src: "design/huge.html" }],
+      }),
+      "```",
+    ].join("\n");
+
+    const { container } = render(
+      <MessageActionsProvider value={{ readProjectFile }}>
+        <MessageContent text={canvasFence} />
+      </MessageActionsProvider>,
+    );
+
+    await waitFor(() => {
+      expect(
+        screen.getByRole("button", { name: /超过 2 MiB 上限/ }),
+      ).toBeTruthy();
+    });
+    expect(container.querySelector("iframe.prototype-iframe")).toBeNull();
+  });
+
+  it("caps path resolution on Open in Canvas to the first MAX_CANVAS_ARTBOARDS (16) artboards for oversized manifests", async () => {
+    vi.useRealTimers();
+    const openInlineCanvas = vi.fn();
+    const resolveReference = vi.fn(
+      async (ref: { kind: string; path: string }) => ({
+        kind: "projectPath" as const,
+        path: `.worktrees/feature/${ref.path}`,
+      }),
+    );
+    const readProjectFile = vi.fn(async (path: string) => {
+      const bytes = new TextEncoder().encode(
+        `<!doctype html><html><body><p>${path}</p></body></html>`,
+      );
+      return {
+        bytes,
+        mime: "text/html",
+        size: bytes.length,
+        truncated: false,
+      };
+    });
+
+    const artboards = Array.from({ length: 40 }, (_, i) => ({
+      id: `board-${i + 1}`,
+      title: `Board ${i + 1}`,
+      src: `dir-${i + 1}/index.html?idx=${i + 1}`,
+    }));
+    const canvasFence = [
+      "```canvas",
+      JSON.stringify({
+        version: 1,
+        title: "Many Artboards Canvas",
+        artboards,
+      }),
+      "```",
+    ].join("\n");
+
+    render(
+      <MessageActionsProvider
+        value={{
+          readProjectFile,
+          resolveReference,
+          openInlineCanvas,
+          projectRoot: "/repo",
+        }}
+      >
+        <MessageContent text={canvasFence} />
+      </MessageActionsProvider>,
+    );
+
+    // Wait for initial inline preview of board-1 so its path is cached, then click Open in Canvas.
+    await waitFor(() => {
+      expect(readProjectFile).toHaveBeenCalledTimes(1);
+    });
+    fireEvent.click(screen.getByRole("button", { name: "在右侧画布中打开" }));
+    await waitFor(() => {
+      expect(openInlineCanvas).toHaveBeenCalledTimes(1);
+    });
+
+    // Only the first 16 artboards (dir-1..dir-16) may trigger resolveReference; dir-17..dir-40 must never be probed.
+    const resolvedInputs = resolveReference.mock.calls.map(([ref]) => ref.path);
+    expect(resolvedInputs).toHaveLength(16);
+    expect(resolvedInputs).toContain("dir-1/index.html");
+    expect(resolvedInputs).toContain("dir-16/index.html");
+    expect(resolvedInputs.some((p) => p.startsWith("dir-17/"))).toBe(false);
+    expect(resolvedInputs.some((p) => p.startsWith("dir-40/"))).toBe(false);
+
+    const payload = openInlineCanvas.mock.calls[0][0] as { code: string };
+    const rewritten = JSON.parse(payload.code) as {
+      artboards: Array<{ id: string; src: string }>;
+    };
+    expect(rewritten.artboards[0].src).toBe(
+      ".worktrees/feature/dir-1/index.html?idx=1",
+    );
+    expect(rewritten.artboards[15].src).toBe(
+      ".worktrees/feature/dir-16/index.html?idx=16",
+    );
+    expect(rewritten.artboards[16].src).toBe("dir-17/index.html?idx=17");
+  });
 });

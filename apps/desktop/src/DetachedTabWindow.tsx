@@ -1347,17 +1347,24 @@ export function DetachedTabWindow({
                   }
                   onDispatchTask={
                     tabMatchesConversation && !parentSession?.archived
-                      ? (task: string | CanvasTaskPayload) => {
-                          void dispatchDetachedParentAction({
-                            workspaceId: parentBinding.workspaceId,
-                            hostId: parentHostId,
-                            projectId: ownerProjectId || undefined,
-                            sessionId,
-                            tabHostId,
-                            tabProjectId,
-                            focusParent: true,
-                            action: { type: "stageCanvasTask", task },
-                          }).catch((cause) => setOpError(message(cause)));
+                      ? async (task: string | CanvasTaskPayload) => {
+                          try {
+                            await dispatchDetachedParentAction({
+                              workspaceId: parentBinding.workspaceId,
+                              hostId: parentHostId,
+                              projectId: ownerProjectId || undefined,
+                              sessionId,
+                              tabHostId,
+                              tabProjectId,
+                              focusParent: true,
+                              awaitAck: true,
+                              action: { type: "stageCanvasTask", task },
+                            });
+                          } catch (cause) {
+                            const err = message(cause);
+                            setOpError(err);
+                            return err;
+                          }
                         }
                       : undefined
                   }

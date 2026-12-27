@@ -194,6 +194,7 @@ export class RealServerBridge {
     this.attachedPages = new Map();
     this.detachedRecords = new Map();
     this.pendingDocks = new Map();
+    this.pendingParentActions = new Map();
   }
 
   static async start() {
@@ -685,11 +686,48 @@ export class RealServerBridge {
       return null;
     }
     if (cmd === "dispatch_detached_parent_action") {
+      const payload = args.payload;
+      if (payload?.awaitAck) {
+        const ackId = `ack-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+        const ackPromise = new Promise((resolve, reject) => {
+          const timer = setTimeout(() => {
+            this.pendingParentActions.delete(ackId);
+            reject(
+              new Error("主窗口尚未就绪，未能确认接收画布标注，请稍后重试"),
+            );
+          }, 3000);
+          this.pendingParentActions.set(ackId, {
+            resolve: () => {
+              clearTimeout(timer);
+              resolve();
+            },
+            reject: (err) => {
+              clearTimeout(timer);
+              reject(err);
+            },
+          });
+        });
+        await this.emitToWindow("main", "continue:detached-parent-action", {
+          ...payload,
+          ackId,
+        });
+        await ackPromise;
+        return null;
+      }
       await this.emitToWindow(
         "main",
         "continue:detached-parent-action",
-        args.payload,
+        payload,
       );
+      return null;
+    }
+    if (cmd === "ack_detached_parent_action") {
+      const waiter = this.pendingParentActions.get(String(args.ackId ?? ""));
+      if (waiter) {
+        this.pendingParentActions.delete(String(args.ackId ?? ""));
+        if (args.error) waiter.reject(new Error(String(args.error)));
+        else waiter.resolve();
+      }
       return null;
     }
     if (
