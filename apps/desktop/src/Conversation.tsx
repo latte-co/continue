@@ -35,6 +35,7 @@ import { useIndependentSendConfirmation } from "./SendRecovery";
 import { activityTranscript } from "./activity";
 import { ComposerAction } from "./ComposerAction";
 import {
+  Fragment,
   useCallback,
   useEffect,
   useLayoutEffect,
@@ -42,6 +43,11 @@ import {
   useRef,
   useState,
 } from "react";
+import { CanvasManifestPreviews } from "./CanvasManifestPreview";
+import {
+  extractCanvasManifestReferences,
+  toProjectRelativeCanvasPath,
+} from "./canvasManifestRefs";
 import { MessageActionsProvider } from "./MessageContent";
 import type { HtmlPreviewRequest } from "./messageActions";
 import { useSessionMessageActions } from "./useSessionMessageActions";
@@ -132,7 +138,7 @@ interface Props {
   openTurnChanges?: (changes: TurnChanges, path?: string) => void;
   openFile?: (path: string) => void;
   openHtmlPreview?: (target: HtmlPreviewRequest) => void;
-  openCanvasFile?: (path: string) => void;
+  openCanvasFile?: (path: string, focusArtboardId?: string) => void;
   openInlineCanvas?: (payload: {
     kind: "html" | "canvas";
     title: string;
@@ -757,6 +763,41 @@ export function Conversation({
     stageDesignTask,
     reportError: setInlineRefError,
   });
+  const latestCanvasMessageByPath = useMemo(() => {
+    const map = new Map<string, number>();
+    for (const turn of turns) {
+      for (const segment of turn.segments) {
+        for (const item of segment.items) {
+          if (item.type !== "assistant") continue;
+          const refs = extractCanvasManifestReferences(item.text);
+          if (refs.length === 0) continue;
+          for (const ref of refs) {
+            const syncResolved = messageActions.resolveReferenceSync
+              ? messageActions.resolveReferenceSync(ref, turn.key)
+              : ref;
+            const canonical = toProjectRelativeCanvasPath(
+              syncResolved,
+              project?.path,
+            );
+            if (canonical) {
+              map.set(canonical.toLowerCase(), item.key);
+            }
+          }
+        }
+      }
+    }
+    return map;
+  }, [turns, messageActions.resolveReferenceSync, project?.path]);
+  const canvasReloadVersion = useMemo(() => {
+    if (!session) return 0;
+    let count = 0;
+    for (const ev of events) {
+      if (ev.session_id === session.id && ev.event.kind === "turn_changes") {
+        count += 1;
+      }
+    }
+    return count;
+  }, [events, session]);
   const stopGeneration = useRef(0);
   const active = session && ["running", "waiting"].includes(session.status);
   const pendingQuestions = useMemo(
@@ -1578,23 +1619,37 @@ export function Conversation({
                           onScheduleMessage={scheduleUserMessage}
                         />
                       ) : item.type === "assistant" ? (
-                        <AnnotatedMessage
-                          key={`${historyScope}:${item.key}`}
-                          message={item.key}
-                          text={item.text}
-                          entries={annotations}
-                          enabled={
-                            !settingsOpen &&
-                            !preparingHistory &&
-                            !sendingInCurrentScope &&
-                            !queueEditing &&
-                            !session?.archived
-                          }
-                          onSave={saveAnnotation}
-                          onRemove={removeAnnotation}
-                          quoteInComposer={quoteInComposer}
-                          askInSideChat={quoteInSideChat}
-                        />
+                        <Fragment key={`${historyScope}:${item.key}`}>
+                          <AnnotatedMessage
+                            message={item.key}
+                            text={item.text}
+                            entries={annotations}
+                            enabled={
+                              !settingsOpen &&
+                              !preparingHistory &&
+                              !sendingInCurrentScope &&
+                              !queueEditing &&
+                              !session?.archived
+                            }
+                            onSave={saveAnnotation}
+                            onRemove={removeAnnotation}
+                            quoteInComposer={quoteInComposer}
+                            askInSideChat={quoteInSideChat}
+                          />
+                          <CanvasManifestPreviews
+                            text={item.text}
+                            messageKey={item.key}
+                            latestCanvasMessageByPath={
+                              latestCanvasMessageByPath
+                            }
+                            reloadVersion={canvasReloadVersion}
+                            streaming={Boolean(
+                              isLatestTurn &&
+                              active &&
+                              item.key === turn.finalKey,
+                            )}
+                          />
+                        </Fragment>
                       ) : item.type === "tool_images" ? (
                         <ToolImages
                           key={item.key}

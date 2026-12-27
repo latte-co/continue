@@ -330,10 +330,11 @@ export function DetachedTaskWindow({
   );
 
   const openCanvasFile = useCallback(
-    (path: string) => {
+    (path: string, focusArtboardId?: string) => {
       try {
         openDesignCanvas(workbench.workspaceId, {
           title: formatDesignTitleFromPath(path),
+          focusArtboardId,
           source: { type: "file", path },
           hostId,
           hostName: host.name,

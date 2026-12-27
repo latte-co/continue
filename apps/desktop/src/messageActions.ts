@@ -17,7 +17,7 @@ export interface MessageActions {
   /** Open an HTML file in a built-in workspace preview tab. */
   openHtmlPreview?: (target: HtmlPreviewRequest) => void;
   /** Open a project-relative `.html` or `*.canvas.json` file in the right-hand Design Canvas. */
-  openCanvasFile?: (path: string) => void;
+  openCanvasFile?: (path: string, focusArtboardId?: string) => void;
   /** Promote an inline fenced prototype/canvas block into a right-hand Design Canvas tab. */
   openInlineCanvas?: (payload: {
     kind: "html" | "canvas";

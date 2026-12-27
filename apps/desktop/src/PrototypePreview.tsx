@@ -1,5 +1,6 @@
 import {
   useCallback,
+  useContext,
   useEffect,
   useId,
   useMemo,
@@ -17,15 +18,18 @@ import {
   AlertTriangle,
 } from "lucide-react";
 import { APPEARANCE_EVENT } from "./appearance";
+import { MessageActionsContext, MessageTurnContext } from "./messageActions";
 import {
   buildSandboxedPrototypeDocument,
   CANVAS_CHANNEL,
   CANVAS_PROTOCOL_VERSION,
   extractHtmlTitle,
   isPrototypeSourceLikelyComplete,
+  MAX_FILE_PROTOTYPE_BYTES,
   MAX_INLINE_PROTOTYPE_BYTES,
   mountSandboxDocument,
   parseDesignCanvasManifest,
+  parseManifestSrcTarget,
   parseSandboxMessage,
   readHostThemeSnapshot,
   type HostOutboundPayload,
@@ -81,9 +85,9 @@ export function createSandboxBlobUrl(documentHtml: string): string {
   return "";
 }
 
-const INLINE_VIEWPORT_MARGIN = 240;
+export const INLINE_VIEWPORT_MARGIN = 240;
 
-function isElementNearViewport(
+export function isElementNearViewport(
   el: HTMLElement,
   scrollRoot: HTMLElement | null,
   margin = INLINE_VIEWPORT_MARGIN,
@@ -139,6 +143,8 @@ export function PrototypePreview({
   }) => void;
   onStageDecision?: (text: string) => void;
 }) {
+  const actions = useContext(MessageActionsContext);
+  const turnKey = useContext(MessageTurnContext);
   const instanceId = useId();
   const nonce = useRef(
     typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
@@ -148,6 +154,7 @@ export function PrototypePreview({
 
   const containerRef = useRef<HTMLDivElement>(null);
   const iframeRef = useRef<HTMLIFrameElement>(null);
+  const srcCacheRef = useRef<Map<string, string>>(new Map());
 
   const [mode, setMode] = useState<"preview" | "code">(
     autoPreview ? "preview" : "code",
@@ -163,6 +170,12 @@ export function PrototypePreview({
   const [selectedCanvasBoardId, setSelectedCanvasBoardId] = useState<
     string | undefined
   >(undefined);
+  const [loadedSrcState, setLoadedSrcState] = useState<{
+    key: string;
+    html: string;
+    loading: boolean;
+    error?: string;
+  } | null>(null);
 
   // For `canvas` blocks, parse the JSON manifest; if invalid, fall back to source cleanly.
   const canvasParsed = useMemo(
@@ -183,8 +196,110 @@ export function PrototypePreview({
     );
   }, [canvasParsed, selectedCanvasBoardId]);
 
+  const parsedActiveBoardSrc = useMemo(
+    () =>
+      kind === "canvas" &&
+      activeCanvasBoard &&
+      !activeCanvasBoard.html &&
+      activeCanvasBoard.src
+        ? parseManifestSrcTarget(undefined, activeCanvasBoard.src)
+        : null,
+    [kind, activeCanvasBoard],
+  );
+
+  const activeSrcLoadKey = parsedActiveBoardSrc
+    ? `${parsedActiveBoardSrc.path}\0${reloadSeq}`
+    : "";
+
+  // Clear cached file contents when the user explicitly refreshes.
+  useEffect(() => {
+    srcCacheRef.current.clear();
+  }, [reloadSeq]);
+
+  // Lazily load file-backed artboard `src` for inline ```canvas fences when project reads are available.
+  useEffect(() => {
+    if (
+      !parsedActiveBoardSrc ||
+      !actions.readProjectFile ||
+      mode !== "preview" ||
+      !inView ||
+      evicted
+    ) {
+      return;
+    }
+    const loadKey = `${parsedActiveBoardSrc.path}\0${reloadSeq}`;
+    const cached = srcCacheRef.current.get(parsedActiveBoardSrc.path);
+    if (cached !== undefined) {
+      setLoadedSrcState({ key: loadKey, html: cached, loading: false });
+      return;
+    }
+    let disposed = false;
+    const valid = () => !disposed;
+    setLoadedSrcState({ key: loadKey, html: "", loading: true });
+    void (async () => {
+      try {
+        let targetPath = parsedActiveBoardSrc.path;
+        if (actions.resolveReference) {
+          const resolved = await actions.resolveReference(
+            { kind: "projectPath", path: parsedActiveBoardSrc.path },
+            turnKey,
+          );
+          if (!valid()) return;
+          if (resolved.kind === "projectPath") {
+            targetPath = resolved.path;
+          }
+        }
+        const data = await actions.readProjectFile!(
+          targetPath,
+          valid,
+          MAX_FILE_PROTOTYPE_BYTES,
+        );
+        if (!valid()) return;
+        const sniff = data.bytes.subarray(0, Math.min(data.bytes.length, 8192));
+        if (sniff.includes(0)) {
+          setLoadedSrcState({
+            key: loadKey,
+            html: "",
+            loading: false,
+            error: "画板文件为二进制内容，无法预览",
+          });
+          return;
+        }
+        const decoded = new TextDecoder().decode(data.bytes);
+        srcCacheRef.current.set(parsedActiveBoardSrc.path, decoded);
+        setLoadedSrcState({ key: loadKey, html: decoded, loading: false });
+      } catch {
+        if (!valid()) return;
+        setLoadedSrcState({
+          key: loadKey,
+          html: "",
+          loading: false,
+          error: "读取画板文件失败",
+        });
+      }
+    })();
+    return () => {
+      disposed = true;
+    };
+  }, [
+    parsedActiveBoardSrc,
+    actions,
+    turnKey,
+    mode,
+    inView,
+    evicted,
+    reloadSeq,
+  ]);
+
+  const activeLoadedSrc =
+    loadedSrcState && loadedSrcState.key === activeSrcLoadKey
+      ? loadedSrcState
+      : null;
+
   const effectiveHtml =
-    kind === "canvas" ? (activeCanvasBoard?.html ?? "") : raw;
+    kind === "canvas"
+      ? (activeCanvasBoard?.html ?? activeLoadedSrc?.html ?? "")
+      : raw;
 
   const byteSize = useMemo(() => new TextEncoder().encode(raw).length, [raw]);
   const oversized = byteSize > MAX_INLINE_PROTOTYPE_BYTES;
@@ -261,7 +376,9 @@ export function PrototypePreview({
     Boolean(settledHtml) &&
     inView &&
     !evicted &&
-    (kind !== "canvas" || Boolean(activeCanvasBoard?.html));
+    (kind !== "canvas" ||
+      Boolean(activeCanvasBoard?.html) ||
+      Boolean(activeLoadedSrc?.html));
 
   // Enforce bounded LRU count of active inline iframes.
   useEffect(() => {
@@ -320,6 +437,8 @@ export function PrototypePreview({
         activeCanvasBoard?.theme === "light"
           ? activeCanvasBoard.theme
           : undefined,
+      initialSearch: parsedActiveBoardSrc?.search,
+      initialHash: parsedActiveBoardSrc?.hash,
     });
     // `themeSnapshot` is pushed incrementally via postMessage to avoid reloading state on theme toggle.
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -330,6 +449,8 @@ export function PrototypePreview({
     reloadSeq,
     canvasParsed?.manifest?.tokens,
     activeCanvasBoard?.theme,
+    parsedActiveBoardSrc?.search,
+    parsedActiveBoardSrc?.hash,
   ]);
 
   const [frameUrl, setFrameUrl] = useState<string | null>(null);
@@ -342,18 +463,24 @@ export function PrototypePreview({
     const hasTauri =
       typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
     if (!hasTauri) {
-      const url = createSandboxBlobUrl(wrappedDoc);
+      const baseBlobUrl = createSandboxBlobUrl(wrappedDoc);
+      const url = baseBlobUrl
+        ? `${baseBlobUrl}${parsedActiveBoardSrc?.hash ?? ""}`
+        : "";
       setFrameUrl(url);
       return () => {
-        if (url && typeof URL.revokeObjectURL === "function") {
-          URL.revokeObjectURL(url);
+        if (baseBlobUrl && typeof URL.revokeObjectURL === "function") {
+          URL.revokeObjectURL(baseBlobUrl);
         }
       };
     }
     setFrameUrl(null);
     let disposed = false;
     let releaseHandle: (() => void) | null = null;
-    void mountSandboxDocument(wrappedDoc)
+    void mountSandboxDocument(wrappedDoc, {
+      search: parsedActiveBoardSrc?.search,
+      hash: parsedActiveBoardSrc?.hash,
+    })
       .then((handle) => {
         if (disposed) {
           handle.release();
@@ -370,7 +497,7 @@ export function PrototypePreview({
       releaseHandle?.();
       releaseHandle = null;
     };
-  }, [wrappedDoc]);
+  }, [wrappedDoc, parsedActiveBoardSrc?.search, parsedActiveBoardSrc?.hash]);
 
   const lastDecisionRef = useRef<{ text: string; at: number } | null>(null);
 
@@ -572,7 +699,11 @@ export function PrototypePreview({
                   onClick={() => {
                     setEvicted(false);
                     setSelectedCanvasBoardId(board.id);
-                    if (!board.html && onOpenInCanvas) {
+                    if (
+                      !board.html &&
+                      !actions.readProjectFile &&
+                      onOpenInCanvas
+                    ) {
                       openCanvas(board.id);
                     }
                   }}
@@ -603,16 +734,24 @@ export function PrototypePreview({
             </div>
           ) : kind === "canvas" &&
             activeCanvasBoard &&
-            !activeCanvasBoard.html ? (
-            <div className="prototype-placeholder">
-              <button
-                type="button"
-                className="prototype-reactivate-btn"
-                aria-label="在右侧画布加载文件画板"
-                data-label={`画板引用文件 ${activeCanvasBoard.src ?? ""} · 点击在右侧画布打开`}
-                onClick={() => openCanvas(activeCanvasBoard.id)}
-              />
-            </div>
+            !activeCanvasBoard.html &&
+            !activeLoadedSrc?.html ? (
+            activeLoadedSrc?.loading ? (
+              <div className="diagram-board-loading" role="status">
+                <LoaderCircle size={15} className="spin" aria-hidden="true" />
+                <span data-loading-label="正在加载画板…" />
+              </div>
+            ) : (
+              <div className="prototype-placeholder">
+                <button
+                  type="button"
+                  className="prototype-reactivate-btn"
+                  aria-label="在右侧画布加载文件画板"
+                  data-label={`画板引用文件 ${activeCanvasBoard.src ?? ""} · 点击在右侧画布打开`}
+                  onClick={() => openCanvas(activeCanvasBoard.id)}
+                />
+              </div>
+            )
           ) : !settledHtml || frameUrl === null ? (
             <div className="diagram-board-loading" role="status">
               <LoaderCircle size={15} className="spin" aria-hidden="true" />

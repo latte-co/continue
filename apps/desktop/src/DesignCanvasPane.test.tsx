@@ -15,6 +15,11 @@ import type { Event, Project } from "./protocol";
 const mocks = vi.hoisted(() => ({
   request: vi.fn(),
   loadSource: vi.fn(),
+  invoke: vi.fn(),
+}));
+
+vi.mock("@tauri-apps/api/core", () => ({
+  invoke: mocks.invoke,
 }));
 
 vi.mock("./api", () => ({
@@ -1511,5 +1516,120 @@ describe("DesignCanvasPane", () => {
     expect(viewport.getAttribute("data-space-panning")).toBe("true");
     fireEvent.keyUp(window, { code: "Space" });
     expect(viewport.hasAttribute("data-space-panning")).toBe(false);
+  });
+
+  it("loads *.canvas.json artboards sharing one SPA HTML with ?query/#hash via deduplicated reads and propagates suffixes to continue-sandbox URLs", async () => {
+    const readCounts = new Map<string, number>();
+    const spaHtml =
+      "<!doctype html><html><body><main>Shared Multi-View SPA</main></body></html>";
+    const manifestJson = JSON.stringify({
+      version: 1,
+      title: "Multi-View App",
+      artboards: [
+        {
+          id: "dashboard-light",
+          title: "Dashboard · Light",
+          src: "./app/index.html?view=dashboard&theme=light#overview",
+          width: 1280,
+          height: 800,
+          theme: "light",
+        },
+        {
+          id: "providers-dark",
+          title: "Providers · Dark",
+          src: "./app/index.html?view=providers&theme=dark",
+          width: 1280,
+          height: 800,
+          theme: "dark",
+        },
+        {
+          id: "settings-mobile",
+          title: "Settings · Mobile",
+          src: "./app/index.html?view=settings#prefs",
+          width: 390,
+          height: 760,
+          theme: "light",
+        },
+      ],
+    });
+    mocks.request.mockImplementation(
+      async (_hostId: string, body: { method: string; path?: string }) => {
+        if (body.method !== "read_file") {
+          throw new Error(`unexpected method ${body.method}`);
+        }
+        const target = body.path ?? "";
+        readCounts.set(target, (readCounts.get(target) ?? 0) + 1);
+        if (target === "design/spa.canvas.json") {
+          return {
+            kind: "content",
+            text: manifestJson,
+            truncated: false,
+          };
+        }
+        if (target === "design/app/index.html") {
+          return {
+            kind: "content",
+            text: spaHtml,
+            truncated: false,
+          };
+        }
+        throw new Error(`Not found: ${target}`);
+      },
+    );
+
+    const registeredIds: string[] = [];
+    (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__ = {};
+    mocks.invoke.mockReset();
+    mocks.invoke.mockImplementation(async (cmd: string) => {
+      if (cmd === "prototype_sandbox_register") {
+        const idx = registeredIds.length + 1;
+        const id = `00000000-0000-4000-8000-00000000000${idx}`;
+        registeredIds.push(id);
+        return { id, url: `continue-sandbox://localhost/${id}` };
+      }
+      return null;
+    });
+
+    try {
+      const tab: CanvasTab = {
+        id: "canvas:spa-query",
+        kind: "canvas",
+        title: "spa",
+        source: { type: "file", path: "design/spa.canvas.json" },
+      };
+      const { container } = render(
+        <DesignCanvasPane
+          hostId="local"
+          project={sampleProject}
+          tab={tab}
+          active
+          connected
+          viewMode="canvas"
+          reloadTrigger={0}
+        />,
+      );
+
+      await waitFor(() => {
+        const iframes = container.querySelectorAll<HTMLIFrameElement>(
+          "iframe.design-artboard-iframe",
+        );
+        expect(iframes).toHaveLength(3);
+        const srcs = Array.from(iframes).map((f) => f.getAttribute("src"));
+        expect(srcs).toEqual([
+          "continue-sandbox://localhost/00000000-0000-4000-8000-000000000001?view=dashboard&theme=light#overview",
+          "continue-sandbox://localhost/00000000-0000-4000-8000-000000000002?view=providers&theme=dark",
+          "continue-sandbox://localhost/00000000-0000-4000-8000-000000000003?view=settings#prefs",
+        ]);
+      });
+
+      // The shared SPA HTML file must be read only once across all 3 artboards,
+      // and never requested with a raw `?query` suffix.
+      expect(readCounts.get("design/app/index.html")).toBe(1);
+      expect(Array.from(readCounts.keys()).some((k) => k.includes("?"))).toBe(
+        false,
+      );
+    } finally {
+      delete (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__;
+    }
   });
 });

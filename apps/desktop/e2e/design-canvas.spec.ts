@@ -487,4 +487,112 @@ test.describe("Agentic Design Canvas E2E", () => {
     await page.mouse.move(hBox!.x + 240, hBox!.y + hBox!.height / 2);
     await expect(dimLabel).toHaveText(resizedText!);
   });
+
+  test("renders inline deliverable preview cards for *.canvas.json with ?query/#hash artboards, collapses earlier turns, and opens right-hand canvas", async ({
+    page,
+  }) => {
+    const host = new MockWorkbenchHost();
+    host.fileContents.set(
+      "design/app.canvas.json",
+      JSON.stringify({
+        version: 1,
+        title: "Multi-View SPA Prototype",
+        artboards: [
+          {
+            id: "dashboard-light",
+            title: "Dashboard",
+            src: "./app/index.html?view=dashboard&theme=light",
+            width: 1280,
+            height: 800,
+            theme: "light",
+          },
+          {
+            id: "providers-dark",
+            title: "Providers",
+            src: "./app/index.html?view=providers&theme=dark#list",
+            width: 1280,
+            height: 800,
+            theme: "dark",
+          },
+        ],
+      }),
+    );
+    host.fileContents.set(
+      "design/app/index.html",
+      [
+        "<!doctype html><html><body style='margin:0;padding:24px;font-family:sans-serif;'>",
+        "<h1 id='view-title'>Loading</h1>",
+        "<script>",
+        "const params = new URLSearchParams(window.location.search || (window.continuePreview && window.continuePreview.search) || '');",
+        "const view = params.get('view') || 'unknown';",
+        "const hash = window.location.hash || (window.continuePreview && window.continuePreview.hash) || '';",
+        "document.getElementById('view-title').textContent = 'View: ' + view + hash;",
+        "</script></body></html>",
+      ].join(""),
+    );
+
+    host.seedSession({
+      id: "sess-spa-canvas",
+      project_id: "proj-continue",
+      title: "多视图原型预览测试",
+      status: "completed",
+    });
+    host.appendEvent("sess-spa-canvas", {
+      kind: "user",
+      request_id: "req-spa-1",
+      text: "先出一版多页面原型",
+    });
+    host.appendEvent("sess-spa-canvas", {
+      kind: "text",
+      text: "第一版已生成 `design/app.canvas.json`。",
+    });
+    host.appendEvent("sess-spa-canvas", {
+      kind: "user",
+      request_id: "req-spa-2",
+      text: "补上 Providers 视图",
+    });
+    host.appendEvent("sess-spa-canvas", {
+      kind: "text",
+      text: "已更新 `design/app.canvas.json`，支持 Dashboard 与 Providers 视图。",
+    });
+    await host.install(page);
+
+    await page.goto("/");
+    await page.getByText("多视图原型预览测试").first().click();
+
+    const cards = page.locator(".canvas-deliverable-card");
+    await expect(cards).toHaveCount(2);
+
+    // Earlier turn card stays auto-collapsed; latest turn card renders live inline preview.
+    await expect(cards.nth(0)).toHaveClass(/is-collapsed/);
+    await expect(
+      cards.nth(0).locator("iframe.canvas-deliverable-iframe"),
+    ).toHaveCount(0);
+    await expect(cards.nth(1)).toHaveClass(/is-expanded/);
+
+    const inlineIframe = cards
+      .nth(1)
+      .locator("iframe.canvas-deliverable-iframe");
+    await expect(inlineIframe).toHaveCount(1);
+    await expect(inlineIframe.contentFrame().locator("#view-title")).toHaveText(
+      "View: dashboard",
+    );
+
+    // Switch artboard inline -> updates view & hash without leaving conversation.
+    await cards.nth(1).getByRole("tab", { name: "Providers" }).click();
+    await expect(inlineIframe.contentFrame().locator("#view-title")).toHaveText(
+      "View: providers#list",
+    );
+
+    // Click Open in Canvas -> opens right-hand Design Canvas with both ?query artboards loaded.
+    await cards.nth(1).getByRole("button", { name: "在画布中打开" }).click();
+    const rightIframes = page.locator("iframe.design-artboard-iframe");
+    await expect(rightIframes).toHaveCount(2);
+    await expect(
+      rightIframes.nth(0).contentFrame().locator("#view-title"),
+    ).toHaveText("View: dashboard");
+    await expect(
+      rightIframes.nth(1).contentFrame().locator("#view-title"),
+    ).toHaveText("View: providers#list");
+  });
 });

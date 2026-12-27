@@ -20,8 +20,9 @@ Pick the cleanest delivery format based on what the user is doing:
      - Make prototypes genuinely interactive: include variant tabs (e.g. Side-by-Side vs. Individual view), theme switchers when relevant, live synced inputs/buttons, and a compact token/swatch legend underneath.
      - Keep layouts responsive (`width: 100%`, clean down to `340px`) and let height expand/shrink naturally as the user toggles tabs or states.
 2. **Multi-artboard workbench files (`*.canvas.json`)** (default for full-page UI prototypes, multi-screen / multi-theme reviews, and iterative spatial annotation):
-   - Write a `*.canvas.json` manifest (e.g. `design/<topic>.canvas.json`) with sibling HTML artboards referenced via relative `src` paths (e.g. `design/<topic>/desktop.html`, `design/<topic>/mobile.html`, `design/<topic>/dark.html`) for clean diffs and hot-reload, or inline `html` for small self-contained boards.
-   - `*.canvas.json` unlocks pan/zoom multi-artboard comparison, per-artboard dark/light modes, shared live CSS Token Studio overrides, `DESIGN.md` contract linking, and one-click opening in the right-hand Design Canvas.
+   - Write a `*.canvas.json` manifest (e.g. `design/<topic>.canvas.json`) with `version: 1` and sibling HTML artboards referenced via relative `src` paths (e.g. `design/<topic>/desktop.html`, `design/<topic>/mobile.html`, or a single multi-view SPA HTML reused across boards with `?query` / `#hash` parameters such as `./app/index.html?view=dashboard&theme=light`) for clean diffs and hot-reload, or inline `html` for small self-contained boards.
+   - Citing a valid `version: 1` `*.canvas.json` path in your reply automatically renders an interactive deliverable preview card in the conversation (single active artboard lazily loaded, proportionally scaled, with artboard switching and multi-turn collapse) and links one-click into the right-hand Design Canvas focused on the active artboard for pan/zoom comparison, live CSS Token Studio overrides, `DESIGN.md` contract linking, and spatial annotations.
+   - Do not paste full multi-screen HTML into the chat when delivering a `*.canvas.json` workbench — cite the manifest path instead.
 3. **Standalone `.html` files**:
    - Use a bare `.html` file when the user asks for a single portable HTML page, static report, email/exportable document, or standalone HTML deliverable.
    - In chat, `.html` paths render as regular inline file links (no auto-generated thumbnails): left-clicking opens the built-in HTML preview (or returns to Design Canvas if already open there), and right-clicking offers Built-in Preview, Design Canvas, System Browser, and Source Code.
@@ -81,7 +82,7 @@ Field rules:
 - `title`: Human-readable canvas title shown on the workspace tab.
 - `designDoc` (optional): Project-relative path to `DESIGN.md` (or app design spec).
 - `tokens` (optional): Map of semantic CSS custom properties (`--name` -> `#rrggbb`, length, etc.) exposed in Token Studio and applied above author `:root` defaults so live tuning overrides them immediately.
-- `artboards` (required, 1–16 items): Each item must provide either `src` (relative to the `*.canvas.json` file, no `..` escape outside project root) or inline `html`, plus `id`, `title`, and optional `x`, `y`, `width` (`240–2400`), `height` (`160–2400`), and `theme` (`"dark" | "light" | "inherit"`).
+- `artboards` (required, 1–16 items): Each item must provide either `src` (relative to the `*.canvas.json` file, no `..` escape outside project root; optional `?query` and `#hash` view parameters are supported so multiple artboards can reuse one SPA HTML file, e.g. `./app/index.html?view=settings&theme=dark`) or inline `html`, plus `id`, `title`, and optional `x`, `y`, `width` (`240–2400`), `height` (`160–2400`), and `theme` (`"dark" | "light" | "inherit"`).
 
 ## 3. Sandbox, Token & Inspection Contracts
 
@@ -93,5 +94,5 @@ Field rules:
 
 ## 4. Reporting & Responding to Canvas Tasks
 
-- **Cite the `*.canvas.json` (or `.html`) relative path in backticks** (e.g. `` `design/checkout.canvas.json` ``) in your reply so Continue renders a clean clickable file link (`*.canvas.json` opens directly in Design Canvas on left-click; `.html` opens built-in preview on left-click and exposes Canvas / Built-in Preview / System Browser / Source Code on right-click). Do not spam every internal artboard `src` path unless discussing a specific file.
+- **Cite the `*.canvas.json` (or `.html`) relative path in backticks** (e.g. `` `design/checkout.canvas.json` ``) in your reply: valid `version: 1` `*.canvas.json` references automatically render an inline interactive preview card in the conversation (and open directly in Design Canvas on click); plain `.html` paths stay clean inline file links (left-click opens built-in preview; right-click offers Canvas / Built-in Preview / System Browser / Source Code). Do not spam every internal artboard `src` path unless discussing a specific file.
 - **Apply canvas review feedback cleanly**: When the user sends a Design Canvas review task containing numbered spatial annotations (`data-design-id` / CSS selectors / coordinates / computed styles) or live token overrides (`--token: old -> new`), update the referenced `*.canvas.json` `tokens` and artboard HTML files (plus `DESIGN.md` when requested). The right-hand Design Canvas hot-reloads automatically when edits finish.

@@ -277,10 +277,11 @@ export default function App() {
     [routeOrOpenSingletonTab, workbench.workspaceId],
   );
   const openCanvasFile = useCallback(
-    (path: string) => {
+    (path: string, focusArtboardId?: string) => {
       try {
         openDesignCanvas(workbench.workspaceId, {
           title: formatDesignTitleFromPath(path),
+          focusArtboardId,
           source: { type: "file", path },
           hostId: workbench.hostId,
           hostName: workbench.host.name,
