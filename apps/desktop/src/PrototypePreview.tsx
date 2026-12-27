@@ -26,6 +26,7 @@ import {
   CANVAS_PROTOCOL_VERSION,
   extractHtmlTitle,
   isPrototypeSourceLikelyComplete,
+  MAX_CANVAS_ARTBOARDS,
   MAX_FILE_PROTOTYPE_BYTES,
   MAX_INLINE_PROTOTYPE_BYTES,
   mountSandboxDocument,
@@ -619,8 +620,21 @@ export function PrototypePreview({
           Array.isArray(parsedJson.artboards)
         ) {
           let changed = false;
-          const nextArtboards = await Promise.all(
-            parsedJson.artboards.map(async (item) => {
+          const inFlightByPath = new Map<string, Promise<string>>();
+          const resolveOnce = (projectPath: string) => {
+            let pending = inFlightByPath.get(projectPath);
+            if (!pending) {
+              pending = resolveProjectSrcPath(projectPath);
+              inFlightByPath.set(projectPath, pending);
+            }
+            return pending;
+          };
+          const boundedCount = Math.min(
+            parsedJson.artboards.length,
+            MAX_CANVAS_ARTBOARDS,
+          );
+          const resolvedHead = await Promise.all(
+            parsedJson.artboards.slice(0, boundedCount).map(async (item) => {
               if (
                 !item ||
                 typeof item !== "object" ||
@@ -633,7 +647,7 @@ export function PrototypePreview({
               const rawSrc = (item as { src: string }).src;
               const parsedSrc = parseManifestSrcTarget(undefined, rawSrc);
               if (!parsedSrc) return item;
-              const resolvedPath = await resolveProjectSrcPath(parsedSrc.path);
+              const resolvedPath = await resolveOnce(parsedSrc.path);
               const rewrittenSrc = `${resolvedPath}${parsedSrc.search}${parsedSrc.hash}`;
               if (rewrittenSrc === rawSrc) return item;
               changed = true;
@@ -643,6 +657,10 @@ export function PrototypePreview({
               };
             }),
           );
+          const nextArtboards =
+            boundedCount < parsedJson.artboards.length
+              ? [...resolvedHead, ...parsedJson.artboards.slice(boundedCount)]
+              : resolvedHead;
           let nextDesignDoc = parsedJson.designDoc;
           if (
             typeof parsedJson.designDoc === "string" &&
@@ -653,7 +671,7 @@ export function PrototypePreview({
               parsedJson.designDoc,
             );
             if (parsedDoc) {
-              const resolvedDoc = await resolveProjectSrcPath(parsedDoc.path);
+              const resolvedDoc = await resolveOnce(parsedDoc.path);
               if (resolvedDoc !== parsedJson.designDoc) {
                 nextDesignDoc = resolvedDoc;
                 changed = true;

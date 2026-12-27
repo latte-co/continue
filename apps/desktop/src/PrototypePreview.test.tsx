@@ -666,4 +666,83 @@ describe("PrototypePreview in MessageContent", () => {
     });
     expect(container.querySelector("iframe.prototype-iframe")).toBeNull();
   });
+
+  it("caps path resolution on Open in Canvas to the first MAX_CANVAS_ARTBOARDS (16) artboards for oversized manifests", async () => {
+    vi.useRealTimers();
+    const openInlineCanvas = vi.fn();
+    const resolveReference = vi.fn(
+      async (ref: { kind: string; path: string }) => ({
+        kind: "projectPath" as const,
+        path: `.worktrees/feature/${ref.path}`,
+      }),
+    );
+    const readProjectFile = vi.fn(async (path: string) => {
+      const bytes = new TextEncoder().encode(
+        `<!doctype html><html><body><p>${path}</p></body></html>`,
+      );
+      return {
+        bytes,
+        mime: "text/html",
+        size: bytes.length,
+        truncated: false,
+      };
+    });
+
+    const artboards = Array.from({ length: 40 }, (_, i) => ({
+      id: `board-${i + 1}`,
+      title: `Board ${i + 1}`,
+      src: `dir-${i + 1}/index.html?idx=${i + 1}`,
+    }));
+    const canvasFence = [
+      "```canvas",
+      JSON.stringify({
+        version: 1,
+        title: "Many Artboards Canvas",
+        artboards,
+      }),
+      "```",
+    ].join("\n");
+
+    render(
+      <MessageActionsProvider
+        value={{
+          readProjectFile,
+          resolveReference,
+          openInlineCanvas,
+          projectRoot: "/repo",
+        }}
+      >
+        <MessageContent text={canvasFence} />
+      </MessageActionsProvider>,
+    );
+
+    // Wait for initial inline preview of board-1 so its path is cached, then click Open in Canvas.
+    await waitFor(() => {
+      expect(readProjectFile).toHaveBeenCalledTimes(1);
+    });
+    fireEvent.click(screen.getByRole("button", { name: "在右侧画布中打开" }));
+    await waitFor(() => {
+      expect(openInlineCanvas).toHaveBeenCalledTimes(1);
+    });
+
+    // Only the first 16 artboards (dir-1..dir-16) may trigger resolveReference; dir-17..dir-40 must never be probed.
+    const resolvedInputs = resolveReference.mock.calls.map(([ref]) => ref.path);
+    expect(resolvedInputs).toHaveLength(16);
+    expect(resolvedInputs).toContain("dir-1/index.html");
+    expect(resolvedInputs).toContain("dir-16/index.html");
+    expect(resolvedInputs.some((p) => p.startsWith("dir-17/"))).toBe(false);
+    expect(resolvedInputs.some((p) => p.startsWith("dir-40/"))).toBe(false);
+
+    const payload = openInlineCanvas.mock.calls[0][0] as { code: string };
+    const rewritten = JSON.parse(payload.code) as {
+      artboards: Array<{ id: string; src: string }>;
+    };
+    expect(rewritten.artboards[0].src).toBe(
+      ".worktrees/feature/dir-1/index.html?idx=1",
+    );
+    expect(rewritten.artboards[15].src).toBe(
+      ".worktrees/feature/dir-16/index.html?idx=16",
+    );
+    expect(rewritten.artboards[16].src).toBe("dir-17/index.html?idx=17");
+  });
 });
