@@ -1,6 +1,7 @@
 .composer-command-pill {
   display: inline-flex;
   align-items: baseline;
+  max-width: min(100%, 300px);
   gap: 4px;
   margin: 0 1px;
   padding: 1px 5px;
@@ -9,9 +10,15 @@
   font-weight: 500;
   line-height: 1.35;
   vertical-align: baseline;
+  white-space: nowrap;
+  overflow-wrap: normal;
   cursor: pointer;
   user-select: none;
   transition: background-color var(--duration-fast) ease;
+}
+.composer-rich-input .composer-command-pill[contenteditable="false"] {
+  white-space: nowrap;
+  overflow-wrap: normal;
 }
 @supports (color: color-mix(in oklab, black, white)) {
   .composer-command-pill {
@@ -31,10 +38,12 @@
   opacity: 0.92;
 }
 .composer-command-pill-label {
+  min-width: 0;
   max-width: 280px;
   overflow: clip;
   text-overflow: ellipsis;
   white-space: nowrap;
+  overflow-wrap: normal;
 }
 .composer-command-tooltip {
   position: fixed;

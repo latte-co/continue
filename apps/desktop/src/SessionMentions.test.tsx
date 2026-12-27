@@ -545,4 +545,13 @@ it("keeps inline reference chips free of trailing remove buttons or width-changi
   );
   expect(hoverRule?.[1]).toContain("background: var(--color-hover);");
   expect(hoverRule?.[1]).not.toMatch(/\b(width|padding|margin)\s*:/);
+  // Tiptap injects `.ProseMirror [contenteditable="false"] { white-space: normal }` at runtime;
+  // inline chips and labels must explicitly enforce nowrap at higher specificity.
+  expect(styleCss).toMatch(
+    /\.composer-rich-input\s+\.composer-inline-reference\[contenteditable="false"\][\s\S]*?white-space:\s*nowrap;/,
+  );
+  const nameRule = styleCss.match(
+    /\.composer-inline-reference-name\s*\{([^}]*)\}/,
+  );
+  expect(nameRule?.[1]).toContain("white-space: nowrap;");
 });
