@@ -1646,7 +1646,7 @@ export function Conversation({
                             streaming={Boolean(
                               isLatestTurn &&
                               active &&
-                              item.key === turn.finalKey,
+                              turn.visible.at(-1)?.key === item.key,
                             )}
                           />
                         </Fragment>

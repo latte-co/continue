@@ -45,6 +45,7 @@ import {
   DETACHED_HANDOFF_ACKED_EVENT,
   DOCK_TAB_EVENT,
   PARENT_ACTION_EVENT,
+  ackDetachedParentAction,
   ackDetachedWindowInit,
   ackDockDetachedWindow,
   confirmDetachedWindowClose,
@@ -908,6 +909,12 @@ export function DetachedTaskWindow({
           if (act.type === "quoteToMain") {
             addToMainChat(act.quote);
           } else if (act.type === "stageCanvasTask") {
+            const ackParentAction = (err?: string | null) => {
+              if (!actionReq.ackId) return;
+              void ackDetachedParentAction(actionReq.ackId, err).catch(
+                () => undefined,
+              );
+            };
             const sourceHostId = actionReq.tabHostId ?? actionReq.hostId;
             const sourceProjectId =
               actionReq.tabProjectId ?? actionReq.projectId ?? "";
@@ -916,11 +923,18 @@ export function DetachedTaskWindow({
               sourceHostId !== payload.hostId ||
               sourceProjectId !== ownerProjectId
             ) {
-              setError("当前画布属于其他主机或项目，无法添加到此对话。");
+              const errMsg = "当前画布属于其他主机或项目，无法添加到此对话。";
+              setError(errMsg);
+              ackParentAction(errMsg);
               return;
             }
             const err = stageDesignTaskCb(act.task);
-            if (typeof err === "string" && err) setError(err);
+            if (typeof err === "string" && err) {
+              setError(err);
+              ackParentAction(err);
+              return;
+            }
+            ackParentAction();
           } else if (act.type === "openProjectFile") {
             const sourceHostId = actionReq.tabHostId ?? actionReq.hostId;
             const sourceProjectId =

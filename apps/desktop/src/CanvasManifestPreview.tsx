@@ -38,6 +38,7 @@ import {
   MAX_CANVAS_MANIFEST_BYTES,
   MAX_FILE_PROTOTYPE_BYTES,
   mountSandboxDocument,
+  OVERSIZED_BOARD_HTML_ERROR,
   parseDesignCanvasManifest,
   parseManifestSrcTarget,
   parseSandboxMessage,
@@ -121,16 +122,19 @@ function CanvasManifestCard({
   // Load and strictly validate the referenced `*.canvas.json` manifest.
   // Any missing, non-Continue, binary, or invalid manifest stays silent (`null`) so
   // unrelated files never pollute the conversation with error cards.
+  const refKind = reference.kind;
+  const refPath = reference.path;
   useEffect(() => {
     if (streaming || !actions.readProjectFile) return;
     let disposed = false;
     const valid = () => !disposed;
+    const stableRef: PathReference = { kind: refKind, path: refPath };
 
     void (async () => {
       try {
-        let resolvedRef = reference;
+        let resolvedRef = stableRef;
         if (actions.resolveReference) {
-          resolvedRef = await actions.resolveReference(reference, turnKey);
+          resolvedRef = await actions.resolveReference(stableRef, turnKey);
           if (!valid()) return;
         }
         const projectPath = toProjectRelativeCanvasPath(
@@ -176,7 +180,8 @@ function CanvasManifestCard({
       disposed = true;
     };
   }, [
-    reference,
+    refKind,
+    refPath,
     turnKey,
     streaming,
     effectiveReload,
@@ -301,6 +306,15 @@ function CanvasManifestCard({
           MAX_FILE_PROTOTYPE_BYTES,
         );
         if (!valid()) return;
+        if (data.truncated) {
+          setBoardHtmlState({
+            key: loadKey,
+            html: "",
+            loading: false,
+            error: OVERSIZED_BOARD_HTML_ERROR,
+          });
+          return;
+        }
         const text = decodeTextSource(data.bytes);
         if (text === null) {
           setBoardHtmlState({

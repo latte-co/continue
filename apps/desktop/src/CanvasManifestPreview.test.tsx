@@ -268,4 +268,142 @@ describe("CanvasManifestPreviews", () => {
       ).not.toBeNull();
     });
   });
+
+  it("waits until streaming settles before reading manifest and avoids duplicate RPCs on subsequent text updates", async () => {
+    const manifest = JSON.stringify({
+      version: 1,
+      title: "Streaming Canvas",
+      artboards: [
+        {
+          id: "main",
+          title: "Main",
+          html: "<div>Settled</div>",
+          width: 480,
+          height: 320,
+        },
+      ],
+    });
+    const readProjectFile = vi.fn(async () => encodeSource(manifest));
+
+    const { rerender } = render(
+      <MessageActionsProvider value={{ readProjectFile }}>
+        <CanvasManifestPreviews
+          text="已创建 `design/stream.canvas.json`"
+          messageKey={10}
+          latestCanvasMessageByPath={
+            new Map([["design/stream.canvas.json", 10]])
+          }
+          streaming
+        />
+      </MessageActionsProvider>,
+    );
+
+    // Additional streaming chunks while `streaming` is true must trigger zero reads.
+    rerender(
+      <MessageActionsProvider value={{ readProjectFile }}>
+        <CanvasManifestPreviews
+          text="已创建 `design/stream.canvas.json`，正在补充说明"
+          messageKey={10}
+          latestCanvasMessageByPath={
+            new Map([["design/stream.canvas.json", 10]])
+          }
+          streaming
+        />
+      </MessageActionsProvider>,
+    );
+    rerender(
+      <MessageActionsProvider value={{ readProjectFile }}>
+        <CanvasManifestPreviews
+          text="已创建 `design/stream.canvas.json`，正在补充说明，包含三个核心页面。"
+          messageKey={10}
+          latestCanvasMessageByPath={
+            new Map([["design/stream.canvas.json", 10]])
+          }
+          streaming
+        />
+      </MessageActionsProvider>,
+    );
+    expect(readProjectFile).not.toHaveBeenCalled();
+
+    // Once streaming completes, read the manifest exactly once.
+    rerender(
+      <MessageActionsProvider value={{ readProjectFile }}>
+        <CanvasManifestPreviews
+          text="已创建 `design/stream.canvas.json`，正在补充说明，包含三个核心页面。"
+          messageKey={10}
+          latestCanvasMessageByPath={
+            new Map([["design/stream.canvas.json", 10]])
+          }
+          streaming={false}
+        />
+      </MessageActionsProvider>,
+    );
+    expect(await screen.findByText("Streaming Canvas")).toBeTruthy();
+    expect(readProjectFile).toHaveBeenCalledTimes(1);
+
+    // Further non-streaming text updates citing the same path must not re-read the manifest.
+    rerender(
+      <MessageActionsProvider value={{ readProjectFile }}>
+        <CanvasManifestPreviews
+          text="已创建 `design/stream.canvas.json`，补充尾注。"
+          messageKey={10}
+          latestCanvasMessageByPath={
+            new Map([["design/stream.canvas.json", 10]])
+          }
+          streaming={false}
+        />
+      </MessageActionsProvider>,
+    );
+    expect(readProjectFile).toHaveBeenCalledTimes(1);
+  });
+
+  it("refuses to render truncated (> 2 MiB) artboard HTML and shows an explicit error notice", async () => {
+    const manifest = JSON.stringify({
+      version: 1,
+      title: "Oversized Board Canvas",
+      artboards: [
+        {
+          id: "huge",
+          title: "Huge Board",
+          src: "./huge.html",
+          width: 800,
+          height: 600,
+        },
+      ],
+    });
+    const readProjectFile = vi.fn(async (path: string) => {
+      if (path === "design/oversized.canvas.json") {
+        return encodeSource(manifest);
+      }
+      const bytes = new TextEncoder().encode(
+        "<!doctype html><html><body>partial",
+      );
+      return {
+        bytes,
+        mime: "text/html",
+        size: 3 * 1024 * 1024,
+        truncated: true,
+      };
+    });
+
+    const { container } = render(
+      <MessageActionsProvider value={{ readProjectFile }}>
+        <CanvasManifestPreviews
+          text="查看 `design/oversized.canvas.json`。"
+          messageKey="msg-huge"
+          latestCanvasMessageByPath={
+            new Map([["design/oversized.canvas.json", "msg-huge"]])
+          }
+        />
+      </MessageActionsProvider>,
+    );
+
+    expect(await screen.findByText("Oversized Board Canvas")).toBeTruthy();
+    await waitFor(() => {
+      expect(screen.getByText(/超过 2 MiB 上限/)).toBeTruthy();
+    });
+    expect(
+      container.querySelector("iframe.canvas-deliverable-iframe"),
+    ).toBeNull();
+  });
 });

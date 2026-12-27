@@ -18,6 +18,7 @@ import {
   AlertTriangle,
 } from "lucide-react";
 import { APPEARANCE_EVENT } from "./appearance";
+import { toProjectRelativeReferencePath } from "./canvasManifestRefs";
 import { MessageActionsContext, MessageTurnContext } from "./messageActions";
 import {
   buildSandboxedPrototypeDocument,
@@ -28,6 +29,7 @@ import {
   MAX_FILE_PROTOTYPE_BYTES,
   MAX_INLINE_PROTOTYPE_BYTES,
   mountSandboxDocument,
+  OVERSIZED_BOARD_HTML_ERROR,
   parseDesignCanvasManifest,
   parseManifestSrcTarget,
   parseSandboxMessage,
@@ -155,6 +157,7 @@ export function PrototypePreview({
   const containerRef = useRef<HTMLDivElement>(null);
   const iframeRef = useRef<HTMLIFrameElement>(null);
   const srcCacheRef = useRef<Map<string, string>>(new Map());
+  const resolvedPathCacheRef = useRef<Map<string, string>>(new Map());
 
   const [mode, setMode] = useState<"preview" | "code">(
     autoPreview ? "preview" : "code",
@@ -211,10 +214,40 @@ export function PrototypePreview({
     ? `${parsedActiveBoardSrc.path}\0${reloadSeq}`
     : "";
 
-  // Clear cached file contents when the user explicitly refreshes.
+  // Clear cached file contents and resolved paths when the user refreshes or resolution scope changes.
   useEffect(() => {
     srcCacheRef.current.clear();
-  }, [reloadSeq]);
+    resolvedPathCacheRef.current.clear();
+  }, [reloadSeq, turnKey, actions.resolveReference, actions.projectRoot]);
+
+  const resolveProjectSrcPath = useCallback(
+    async (projectPath: string): Promise<string> => {
+      const cached = resolvedPathCacheRef.current.get(projectPath);
+      if (cached !== undefined) return cached;
+      if (!actions.resolveReference) return projectPath;
+      try {
+        const resolved = await actions.resolveReference(
+          { kind: "projectPath", path: projectPath },
+          turnKey,
+        );
+        const rel = toProjectRelativeReferencePath(
+          resolved,
+          actions.projectRoot,
+        );
+        if (rel) {
+          const validated = parseManifestSrcTarget(undefined, rel);
+          if (validated) {
+            resolvedPathCacheRef.current.set(projectPath, validated.path);
+            return validated.path;
+          }
+        }
+      } catch {
+        // Fall back to the original project-relative path.
+      }
+      return projectPath;
+    },
+    [actions.resolveReference, actions.projectRoot, turnKey],
+  );
 
   // Lazily load file-backed artboard `src` for inline ```canvas fences when project reads are available.
   useEffect(() => {
@@ -238,23 +271,25 @@ export function PrototypePreview({
     setLoadedSrcState({ key: loadKey, html: "", loading: true });
     void (async () => {
       try {
-        let targetPath = parsedActiveBoardSrc.path;
-        if (actions.resolveReference) {
-          const resolved = await actions.resolveReference(
-            { kind: "projectPath", path: parsedActiveBoardSrc.path },
-            turnKey,
-          );
-          if (!valid()) return;
-          if (resolved.kind === "projectPath") {
-            targetPath = resolved.path;
-          }
-        }
+        const targetPath = await resolveProjectSrcPath(
+          parsedActiveBoardSrc.path,
+        );
+        if (!valid()) return;
         const data = await actions.readProjectFile!(
           targetPath,
           valid,
           MAX_FILE_PROTOTYPE_BYTES,
         );
         if (!valid()) return;
+        if (data.truncated) {
+          setLoadedSrcState({
+            key: loadKey,
+            html: "",
+            loading: false,
+            error: OVERSIZED_BOARD_HTML_ERROR,
+          });
+          return;
+        }
         const sniff = data.bytes.subarray(0, Math.min(data.bytes.length, 8192));
         if (sniff.includes(0)) {
           setLoadedSrcState({
@@ -283,8 +318,8 @@ export function PrototypePreview({
     };
   }, [
     parsedActiveBoardSrc,
-    actions,
-    turnKey,
+    actions.readProjectFile,
+    resolveProjectSrcPath,
     mode,
     inView,
     evicted,
@@ -551,13 +586,99 @@ export function PrototypePreview({
   const effectiveMode = fallbackToCode ? "code" : mode;
 
   const openCanvas = (focusArtboardId?: string) => {
-    onOpenInCanvas?.({
-      kind: kind === "canvas" ? "canvas" : "html",
+    if (!onOpenInCanvas) return;
+    const basePayload = {
+      kind: (kind === "canvas" ? "canvas" : "html") as "canvas" | "html",
       title: resolvedTitle,
       explicitTitle: Boolean(explicitTitle),
-      code: raw,
       focusArtboardId,
-    });
+    };
+    if (
+      kind !== "canvas" ||
+      !actions.resolveReference ||
+      !canvasParsed?.manifest
+    ) {
+      onOpenInCanvas({ ...basePayload, code: raw });
+      return;
+    }
+    const manifest = canvasParsed.manifest;
+    const hasResolvablePaths =
+      Boolean(manifest.designDoc) ||
+      manifest.artboards.some((b) => Boolean(!b.html && b.src));
+    if (!hasResolvablePaths) {
+      onOpenInCanvas({ ...basePayload, code: raw });
+      return;
+    }
+    void (async () => {
+      let nextCode = raw;
+      try {
+        const parsedJson = JSON.parse(raw.trim()) as Record<string, unknown>;
+        if (
+          parsedJson &&
+          typeof parsedJson === "object" &&
+          Array.isArray(parsedJson.artboards)
+        ) {
+          let changed = false;
+          const nextArtboards = await Promise.all(
+            parsedJson.artboards.map(async (item) => {
+              if (
+                !item ||
+                typeof item !== "object" ||
+                typeof (item as { src?: unknown }).src !== "string" ||
+                (typeof (item as { html?: unknown }).html === "string" &&
+                  (item as { html: string }).html.trim().length > 0)
+              ) {
+                return item;
+              }
+              const rawSrc = (item as { src: string }).src;
+              const parsedSrc = parseManifestSrcTarget(undefined, rawSrc);
+              if (!parsedSrc) return item;
+              const resolvedPath = await resolveProjectSrcPath(parsedSrc.path);
+              const rewrittenSrc = `${resolvedPath}${parsedSrc.search}${parsedSrc.hash}`;
+              if (rewrittenSrc === rawSrc) return item;
+              changed = true;
+              return {
+                ...(item as Record<string, unknown>),
+                src: rewrittenSrc,
+              };
+            }),
+          );
+          let nextDesignDoc = parsedJson.designDoc;
+          if (
+            typeof parsedJson.designDoc === "string" &&
+            parsedJson.designDoc.trim()
+          ) {
+            const parsedDoc = parseManifestSrcTarget(
+              undefined,
+              parsedJson.designDoc,
+            );
+            if (parsedDoc) {
+              const resolvedDoc = await resolveProjectSrcPath(parsedDoc.path);
+              if (resolvedDoc !== parsedJson.designDoc) {
+                nextDesignDoc = resolvedDoc;
+                changed = true;
+              }
+            }
+          }
+          if (changed) {
+            nextCode = JSON.stringify(
+              {
+                ...parsedJson,
+                ...(nextDesignDoc !== undefined
+                  ? { designDoc: nextDesignDoc }
+                  : {}),
+                artboards: nextArtboards,
+              },
+              null,
+              2,
+            );
+          }
+        }
+      } catch {
+        nextCode = raw;
+      }
+      onOpenInCanvas({ ...basePayload, code: nextCode });
+    })();
   };
 
   const isPreview = effectiveMode === "preview";
@@ -740,6 +861,16 @@ export function PrototypePreview({
               <div className="diagram-board-loading" role="status">
                 <LoaderCircle size={15} className="spin" aria-hidden="true" />
                 <span data-loading-label="正在加载画板…" />
+              </div>
+            ) : activeLoadedSrc?.error ? (
+              <div className="prototype-placeholder">
+                <button
+                  type="button"
+                  className="prototype-reactivate-btn"
+                  aria-label={activeLoadedSrc.error}
+                  data-label={activeLoadedSrc.error}
+                  onClick={() => openCanvas(activeCanvasBoard.id)}
+                />
               </div>
             ) : (
               <div className="prototype-placeholder">

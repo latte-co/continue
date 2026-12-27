@@ -58,12 +58,12 @@ export function normalizeRelativeCanvasPath(raw: string): string {
     .replace(/^\/+/, "");
 }
 
-/** Convert a resolved `PathReference` to a project-relative `*.canvas.json` path, or `null` if outside the project. */
-export function toProjectRelativeCanvasPath(
+/** Convert any resolved `PathReference` to a project-relative file path, or `null` if outside the project. */
+export function toProjectRelativeReferencePath(
   reference: PathReference,
   projectRoot?: string,
 ): string | null {
-  if (reference.path.endsWith("/") || !isDesignCanvasFile(reference.path)) {
+  if (reference.path.endsWith("/")) {
     return null;
   }
   if (reference.kind === "projectPath") {
@@ -78,6 +78,17 @@ export function toProjectRelativeCanvasPath(
     return full.length > 1 ? full.slice(1) : null;
   }
   return full.startsWith(`${base}/`) ? full.slice(base.length + 1) : null;
+}
+
+/** Convert a resolved `PathReference` to a project-relative `*.canvas.json` path, or `null` if outside the project. */
+export function toProjectRelativeCanvasPath(
+  reference: PathReference,
+  projectRoot?: string,
+): string | null {
+  if (!isDesignCanvasFile(reference.path)) {
+    return null;
+  }
+  return toProjectRelativeReferencePath(reference, projectRoot);
 }
 
 /**

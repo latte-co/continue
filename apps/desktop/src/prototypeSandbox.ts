@@ -10,6 +10,8 @@ export const MAX_INLINE_PROTOTYPE_BYTES = 512 * 1024;
 export const MAX_FILE_PROTOTYPE_BYTES = 2 * 1024 * 1024;
 export const MAX_CANVAS_MANIFEST_BYTES = 256 * 1024;
 export const MAX_CANVAS_ARTBOARDS = 16;
+export const OVERSIZED_BOARD_HTML_ERROR =
+  "画板文件超过 2 MiB 上限，无法内联预览，请在右侧画布或源码中查看";
 
 export const SANDBOX_DOCUMENT_CSP =
   "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data: blob:; font-src data:; media-src data: blob:; connect-src 'none'; frame-src 'none'; object-src 'none'; form-action 'none'; base-uri 'none'";

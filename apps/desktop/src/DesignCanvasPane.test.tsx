@@ -1651,4 +1651,122 @@ describe("DesignCanvasPane", () => {
       delete (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__;
     }
   });
+
+  it("waits for async onDispatchTask confirmation before clearing annotations, keeps them on conflict or IPC failure, and preserves mid-flight pins", async () => {
+    let resolveStage!: (err?: string | void) => void;
+    let rejectStage!: (cause: Error) => void;
+    const onDispatchTask = vi.fn(
+      () =>
+        new Promise<string | void>((resolve, reject) => {
+          resolveStage = resolve;
+          rejectStage = reject;
+        }),
+    );
+    const tab: CanvasTab = {
+      id: "canvas:async-stage",
+      kind: "canvas",
+      title: "Async Stage",
+      source: { type: "file", path: "design/desktop.html" },
+    };
+
+    const { container } = render(
+      <DesignCanvasPane
+        hostId="local"
+        project={sampleProject}
+        tab={tab}
+        active
+        connected
+        viewMode="canvas"
+        reloadTrigger={0}
+        onDispatchTask={onDispatchTask}
+      />,
+    );
+    await waitFor(() => {
+      expect(
+        container.querySelector("iframe.design-artboard-iframe"),
+      ).not.toBeNull();
+    });
+
+    const addPin = async (comment: string) => {
+      const shield = container.querySelector(
+        ".design-artboard-shield",
+      ) as HTMLDivElement;
+      const iframe = container.querySelector(
+        "iframe.design-artboard-iframe",
+      ) as HTMLIFrameElement;
+      const nonce =
+        (iframe.getAttribute("srcdoc") ?? "").match(
+          /var NONCE="([^"]+)"/,
+        )?.[1] ?? "";
+      fireEvent.click(shield, { clientX: 40, clientY: 40 });
+      act(() => {
+        window.dispatchEvent(
+          new MessageEvent("message", {
+            source: iframe.contentWindow,
+            data: {
+              channel: CANVAS_CHANNEL,
+              version: CANVAS_PROTOCOL_VERSION,
+              nonce,
+              type: "inspect-result",
+              requestId: 1,
+              element: null,
+            },
+          }),
+        );
+      });
+      const input = await screen.findByLabelText("设计修改任务描述");
+      fireEvent.change(input, { target: { value: comment } });
+      fireEvent.click(screen.getByRole("button", { name: "添加标注" }));
+    };
+
+    fireEvent.click(screen.getByRole("radio", { name: /标注/ }));
+    await addPin("Detached pin #1");
+
+    // 1) Parent window rejects due to cross-canvas conflict -> pin MUST remain intact.
+    fireEvent.click(screen.getByRole("button", { name: "发送到对话 (1)" }));
+    expect(onDispatchTask).toHaveBeenCalledTimes(1);
+    // While awaiting ack, pin #1 must still be visible.
+    expect(
+      screen.getByRole("button", { name: "标注 #1: Detached pin #1" }),
+    ).toBeTruthy();
+
+    await act(async () => {
+      resolveStage("输入框中已有画布「A」的待发送标注任务");
+    });
+    expect(
+      screen.getByText("输入框中已有画布「A」的待发送标注任务"),
+    ).toBeTruthy();
+    expect(
+      screen.getByRole("button", { name: "标注 #1: Detached pin #1" }),
+    ).toBeTruthy();
+
+    // 2) Cross-window IPC fails -> pin MUST remain intact and error is surfaced.
+    fireEvent.click(screen.getByRole("button", { name: "发送到对话 (1)" }));
+    expect(onDispatchTask).toHaveBeenCalledTimes(2);
+    await act(async () => {
+      rejectStage(new Error("主窗口尚未就绪，未能确认接收画布标注"));
+    });
+    expect(
+      screen.getByText("主窗口尚未就绪，未能确认接收画布标注"),
+    ).toBeTruthy();
+    expect(
+      screen.getByRole("button", { name: "标注 #1: Detached pin #1" }),
+    ).toBeTruthy();
+
+    // 3) Parent window confirms -> pin #1 clears while a mid-flight pin #2 survives.
+    fireEvent.click(screen.getByRole("button", { name: "发送到对话 (1)" }));
+    expect(onDispatchTask).toHaveBeenCalledTimes(3);
+    await addPin("Mid-flight pin #2");
+    await act(async () => {
+      resolveStage(undefined);
+    });
+    await waitFor(() => {
+      expect(
+        screen.queryByRole("button", { name: /Detached pin #1/ }),
+      ).toBeNull();
+    });
+    expect(
+      screen.getByRole("button", { name: /Mid-flight pin #2/ }),
+    ).toBeTruthy();
+  });
 });

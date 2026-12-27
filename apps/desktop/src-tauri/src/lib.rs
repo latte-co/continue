@@ -3240,6 +3240,7 @@ pub fn run() {
             windows::dock_detached_window,
             windows::ack_dock_detached_window,
             windows::dispatch_detached_parent_action,
+            windows::ack_detached_parent_action,
             windows::ack_detached_close_handling,
             windows::cancel_detached_window_close,
             windows::confirm_detached_window_close

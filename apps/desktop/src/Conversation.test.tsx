@@ -5057,3 +5057,142 @@ it("renders an inline recovery banner with reopen and environment actions when r
   );
   expect(reopenAgentSession).toHaveBeenCalledTimes(2);
 });
+
+it("waits until a streaming assistant message finishes before reading referenced *.canvas.json manifests", async () => {
+  const manifestJson = JSON.stringify({
+    version: 1,
+    title: "Streamed Deliverable",
+    artboards: [
+      {
+        id: "main",
+        title: "Main",
+        html: "<div>Hello Stream</div>",
+        width: 480,
+        height: 320,
+      },
+    ],
+  });
+  const readCalls: string[] = [];
+  const manifestBytes = Array.from(new TextEncoder().encode(manifestJson));
+  mocks.request.mockImplementation(
+    async (_hostId: string, body: { method: string; path?: string }) => {
+      if (body.method === "preview_source" && body.path) {
+        readCalls.push(body.path);
+        if (body.path === "design/stream.canvas.json") {
+          return {
+            kind: "source_preview",
+            mime_type: "application/json",
+            size: manifestBytes.length,
+            next: manifestBytes.length,
+            has_more: false,
+            data: manifestBytes,
+          };
+        }
+      }
+      if (body.method === "message_queue") {
+        return {
+          kind: "message_queue",
+          entries: [],
+          paused: false,
+          reason: null,
+        };
+      }
+      return { kind: "files", entries: [] };
+    },
+  );
+
+  const p = props();
+  const runningSession: Session = {
+    ...session("canvas-stream"),
+    status: "running",
+  };
+  const baseEvents: Event[] = [
+    {
+      seq: 1,
+      at: 1,
+      session_id: "canvas-stream",
+      event: { kind: "user", text: "画一个原型", request_id: "req-1" },
+    },
+    {
+      seq: 2,
+      at: 2,
+      session_id: "canvas-stream",
+      event: { kind: "text", text: "已生成 `design/stream.canvas.json`" },
+    },
+  ];
+
+  const view = render(
+    <Conversation {...p} session={runningSession} events={baseEvents} />,
+  );
+
+  // Append multiple incremental streaming chunks while turn is still active (`turn.finalKey` is undefined).
+  view.rerender(
+    <Conversation
+      {...p}
+      session={runningSession}
+      events={[
+        ...baseEvents,
+        {
+          seq: 3,
+          at: 3,
+          session_id: "canvas-stream",
+          event: { kind: "text", text: "，包含主画板" },
+        },
+      ]}
+    />,
+  );
+  view.rerender(
+    <Conversation
+      {...p}
+      session={runningSession}
+      events={[
+        ...baseEvents,
+        {
+          seq: 3,
+          at: 3,
+          session_id: "canvas-stream",
+          event: { kind: "text", text: "，包含主画板与交互说明。" },
+        },
+      ]}
+    />,
+  );
+
+  await act(async () => {
+    await Promise.resolve();
+  });
+  expect(readCalls.filter((x) => x === "design/stream.canvas.json")).toEqual(
+    [],
+  );
+
+  // Once the turn completes, read the manifest exactly once and render the card.
+  const completedSession: Session = {
+    ...runningSession,
+    status: "completed",
+  };
+  view.rerender(
+    <Conversation
+      {...p}
+      session={completedSession}
+      events={[
+        ...baseEvents,
+        {
+          seq: 3,
+          at: 3,
+          session_id: "canvas-stream",
+          event: { kind: "text", text: "，包含主画板与交互说明。" },
+        },
+        {
+          seq: 4,
+          at: 4,
+          session_id: "canvas-stream",
+          event: { kind: "state", status: "completed", message: null },
+        },
+      ]}
+    />,
+  );
+
+  expect(await screen.findByText("Streamed Deliverable")).toBeTruthy();
+  expect(
+    readCalls.filter((x) => x === "design/stream.canvas.json"),
+  ).toHaveLength(1);
+});

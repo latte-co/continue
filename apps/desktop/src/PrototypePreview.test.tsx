@@ -518,4 +518,152 @@ describe("PrototypePreview in MessageContent", () => {
     });
     expect(readProjectFile).toHaveBeenCalledTimes(1);
   });
+
+  it("shares worktree-resolved artboard src (with query/hash) between inline preview and Open in Canvas when root and worktree both have matching files", async () => {
+    vi.useRealTimers();
+    const openInlineCanvas = vi.fn();
+    const resolveReference = vi.fn(
+      async (ref: { kind: string; path: string }) => {
+        if (ref.path === "design/index.html") {
+          return {
+            kind: "projectPath" as const,
+            path: ".worktrees/feature/design/index.html",
+          };
+        }
+        if (ref.path === "DESIGN.md") {
+          return {
+            kind: "projectPath" as const,
+            path: ".worktrees/feature/DESIGN.md",
+          };
+        }
+        return { kind: "projectPath" as const, path: ref.path };
+      },
+    );
+    const readProjectFile = vi.fn(async (path: string) => {
+      const html =
+        path === ".worktrees/feature/design/index.html"
+          ? "<!doctype html><html><body><h1>Worktree Version</h1></body></html>"
+          : "<!doctype html><html><body><h1>Root Version</h1></body></html>";
+      const bytes = new TextEncoder().encode(html);
+      return {
+        bytes,
+        mime: "text/html",
+        size: bytes.length,
+        truncated: false,
+      };
+    });
+
+    const canvasFence = [
+      "```canvas",
+      JSON.stringify({
+        version: 1,
+        title: "Worktree Prototype",
+        designDoc: "DESIGN.md",
+        artboards: [
+          {
+            id: "overview",
+            title: "Overview",
+            src: "./design/index.html?tab=overview#top",
+          },
+          {
+            id: "settings",
+            title: "Settings",
+            src: "design/index.html?tab=settings#prefs",
+          },
+        ],
+      }),
+      "```",
+    ].join("\n");
+
+    const { container } = render(
+      <MessageActionsProvider
+        value={{
+          readProjectFile,
+          resolveReference,
+          openInlineCanvas,
+          projectRoot: "/repo",
+        }}
+      >
+        <MessageContent text={canvasFence} />
+      </MessageActionsProvider>,
+    );
+
+    // Inline preview must load the worktree HTML, not the root file.
+    await waitFor(() => {
+      const iframe = container.querySelector<HTMLIFrameElement>(
+        "iframe.prototype-iframe",
+      );
+      expect(iframe).not.toBeNull();
+      const doc = iframe!.getAttribute("srcdoc") ?? "";
+      expect(doc).toContain("Worktree Version");
+      expect(doc).not.toContain("Root Version");
+      expect(doc).toContain('var INIT_SEARCH="?tab=overview";');
+      expect(doc).toContain('var INIT_HASH="#top";');
+    });
+
+    // Opening in right-hand Design Canvas must pass rewritten worktree paths with query/hash intact.
+    fireEvent.click(screen.getByRole("button", { name: "在右侧画布中打开" }));
+    await waitFor(() => {
+      expect(openInlineCanvas).toHaveBeenCalledTimes(1);
+    });
+    const payload = openInlineCanvas.mock.calls[0][0] as {
+      kind: string;
+      code: string;
+      focusArtboardId?: string;
+    };
+    expect(payload.kind).toBe("canvas");
+    expect(payload.focusArtboardId).toBe("overview");
+    const rewritten = JSON.parse(payload.code) as {
+      designDoc?: string;
+      artboards: Array<{ id: string; src: string }>;
+    };
+    expect(rewritten.designDoc).toBe(".worktrees/feature/DESIGN.md");
+    expect(rewritten.artboards).toEqual([
+      expect.objectContaining({
+        id: "overview",
+        src: ".worktrees/feature/design/index.html?tab=overview#top",
+      }),
+      expect.objectContaining({
+        id: "settings",
+        src: ".worktrees/feature/design/index.html?tab=settings#prefs",
+      }),
+    ]);
+  });
+
+  it("refuses to render truncated (> 2 MiB) artboard HTML in inline ```canvas fences and shows an explicit error", async () => {
+    vi.useRealTimers();
+    const readProjectFile = vi.fn(async () => {
+      const bytes = new TextEncoder().encode(
+        "<!doctype html><html><body><div>partial...",
+      );
+      return {
+        bytes,
+        mime: "text/html",
+        size: 3 * 1024 * 1024,
+        truncated: true,
+      };
+    });
+    const canvasFence = [
+      "```canvas",
+      JSON.stringify({
+        version: 1,
+        title: "Oversized Inline Canvas",
+        artboards: [{ id: "huge", title: "Huge", src: "design/huge.html" }],
+      }),
+      "```",
+    ].join("\n");
+
+    const { container } = render(
+      <MessageActionsProvider value={{ readProjectFile }}>
+        <MessageContent text={canvasFence} />
+      </MessageActionsProvider>,
+    );
+
+    await waitFor(() => {
+      expect(
+        screen.getByRole("button", { name: /超过 2 MiB 上限/ }),
+      ).toBeTruthy();
+    });
+    expect(container.querySelector("iframe.prototype-iframe")).toBeNull();
+  });
 });

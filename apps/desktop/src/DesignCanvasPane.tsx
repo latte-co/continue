@@ -748,7 +748,9 @@ export function DesignCanvasPane({
   contextMismatch?: boolean;
   onTitleResolved?: (title: string) => void;
   onOpenFile?: (path: string) => void;
-  onDispatchTask?: (task: string | CanvasTaskPayload) => string | void;
+  onDispatchTask?: (
+    task: string | CanvasTaskPayload,
+  ) => string | void | Promise<string | void>;
   onDirectSendTask?: (
     task: string | CanvasTaskPayload,
   ) => Promise<boolean> | void;
@@ -793,8 +795,16 @@ export function DesignCanvasPane({
     Record<string, InspectedElementInfo | null>
   >({});
   const [dispatchFeedback, setDispatchFeedback] = useState("");
+  const [stagingTask, setStagingTask] = useState(false);
   const [sendingDirect, setSendingDirect] = useState(false);
   const [internalReload, setInternalReload] = useState(0);
+  const mountedRef = useRef(true);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   const [themeSnapshot, setThemeSnapshot] = useState(() =>
     readHostThemeSnapshot(),
@@ -1565,34 +1575,94 @@ export function DesignCanvasPane({
 
   const pendingTaskCount = annotations.length + tokenDiffs.length;
 
-  const handleStageToConversation = () => {
-    if (contextMismatch || !onDispatchTask || pendingTaskCount === 0) return;
-    const payload = buildTaskPayload();
-    const validationErr = canvasTaskError(payload);
-    if (validationErr) {
-      showFeedback(validationErr, 3600);
-      return;
-    }
-    const stageErr = onDispatchTask(payload);
+  const applyStageResult = (
+    stageErr: string | void,
+    stagedIds: Set<string>,
+    stagedTokenBatch: Record<string, string>,
+  ) => {
     if (typeof stageErr === "string" && stageErr) {
       showFeedback(stageErr, 3600);
       return;
     }
     // Clear handed-off annotations and mark staged token diffs as submitted so
     // the dock badge resets while keeping the live token preview until reload.
-    const stagedIds = new Set(payload.annotations.map((item) => item.id));
     if (stagedIds.size > 0) {
       setAnnotations((prev) => prev.filter((item) => !stagedIds.has(item.id)));
     }
-    if (payload.tokenOverrides.length > 0) {
-      const nextSubmitted = { ...submittedTokensRef.current };
-      for (const diff of payload.tokenOverrides) {
-        nextSubmitted[diff.name] = diff.value;
-      }
-      updateSubmittedTokens(nextSubmitted);
+    if (Object.keys(stagedTokenBatch).length > 0) {
+      updateSubmittedTokens({
+        ...submittedTokensRef.current,
+        ...stagedTokenBatch,
+      });
     }
     setActiveDrawer("none");
     showFeedback("已将画布标注任务添加到对话输入框", 2600);
+  };
+
+  const handleStageToConversation = () => {
+    if (
+      contextMismatch ||
+      !onDispatchTask ||
+      pendingTaskCount === 0 ||
+      stagingTask
+    ) {
+      return;
+    }
+    const payload = buildTaskPayload();
+    const validationErr = canvasTaskError(payload);
+    if (validationErr) {
+      showFeedback(validationErr, 3600);
+      return;
+    }
+    // Snapshot submitted IDs and token diffs before invoking `onDispatchTask` so async
+    // cross-window confirmation preserves any annotations or token edits added mid-flight.
+    const stagedIds = new Set(payload.annotations.map((item) => item.id));
+    const stagedTokenBatch: Record<string, string> = {};
+    for (const diff of payload.tokenOverrides) {
+      stagedTokenBatch[diff.name] = diff.value;
+    }
+    const scopeAtStart = tabScopeKey;
+    try {
+      const result = onDispatchTask(payload);
+      if (
+        result &&
+        typeof (result as Promise<string | void>).then === "function"
+      ) {
+        setStagingTask(true);
+        void (result as Promise<string | void>)
+          .then((stageErr) => {
+            if (
+              !mountedRef.current ||
+              prevTabScopeRef.current !== scopeAtStart
+            ) {
+              return;
+            }
+            applyStageResult(stageErr, stagedIds, stagedTokenBatch);
+          })
+          .catch((cause) => {
+            if (
+              !mountedRef.current ||
+              prevTabScopeRef.current !== scopeAtStart
+            ) {
+              return;
+            }
+            showFeedback(
+              cause instanceof Error ? cause.message : String(cause),
+              3600,
+            );
+          })
+          .finally(() => {
+            if (mountedRef.current) setStagingTask(false);
+          });
+        return;
+      }
+      applyStageResult(result as string | void, stagedIds, stagedTokenBatch);
+    } catch (cause) {
+      showFeedback(
+        cause instanceof Error ? cause.message : String(cause),
+        3600,
+      );
+    }
   };
 
   const handleDirectSend = async () => {
@@ -2301,6 +2371,7 @@ export function DesignCanvasPane({
                       variant="subtle"
                       size="sm"
                       fullWidth
+                      busy={stagingTask}
                       onClick={handleStageToConversation}
                     >
                       填入对话 ({pendingTaskCount})

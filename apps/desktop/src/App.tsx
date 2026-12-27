@@ -27,6 +27,7 @@ import {
   DOCK_TAB_EVENT,
   DOCK_TASK_EVENT,
   PARENT_ACTION_EVENT,
+  ackDetachedParentAction,
   ackDockDetachedWindow,
   findDetachedTabWindow,
   findDetachedTaskWindow,
@@ -1362,9 +1363,21 @@ export default function App() {
             }
             void ensureSessionOpen();
           } else if (act.type === "stageCanvasTask") {
+            const ackParentAction = (err?: string | null) => {
+              if (!actionReq.ackId) return;
+              void ackDetachedParentAction(actionReq.ackId, err).catch(
+                () => undefined,
+              );
+            };
+            const rejectStage = (errMsg: string) => {
+              setError(errMsg);
+              ackParentAction(errMsg);
+            };
             const targetSid = effectiveSessionId;
             if (!targetSid && actionReq.workspaceId !== workbench.workspaceId) {
-              setError("当前画布所属的新任务工作区已变更，无法添加到此对话。");
+              rejectStage(
+                "当前画布所属的新任务工作区已变更，无法添加到此对话。",
+              );
               return;
             }
             const ownerHostId = targetSid ? effectiveHostId : workbench.hostId;
@@ -1378,7 +1391,7 @@ export default function App() {
               sourceTabHostId !== ownerHostId ||
               sourceTabProjectId !== ownerProjectId
             ) {
-              setError("当前画布属于其他主机或项目，无法添加到此对话。");
+              rejectStage("当前画布属于其他主机或项目，无法添加到此对话。");
               return;
             }
             const key = targetSid
@@ -1407,12 +1420,12 @@ export default function App() {
                   ownerProjectId || undefined,
                 )
               ) {
-                setError("当前画布属于其他主机或项目，无法添加到此对话。");
+                rejectStage("当前画布属于其他主机或项目，无法添加到此对话。");
                 return;
               }
               const taskErr = canvasTaskError(scoped);
               if (taskErr) {
-                setError(taskErr);
+                rejectStage(taskErr);
                 return;
               }
               const existing = readScopedCanvasTask(
@@ -1422,7 +1435,7 @@ export default function App() {
               );
               const mergedTask = mergeCanvasTasks(existing, scoped);
               if (!mergedTask.ok) {
-                setError(mergedTask.error);
+                rejectStage(mergedTask.error);
                 return;
               }
               drafts.update(
@@ -1436,6 +1449,7 @@ export default function App() {
                 ),
               );
             }
+            ackParentAction();
             setMainComposerFocus((v) => v + 1);
             void ensureSessionOpen();
           } else if (act.type === "openProjectFile") {
