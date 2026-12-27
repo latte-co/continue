@@ -256,6 +256,25 @@ describe("DesignCanvasPane", () => {
     expect(dispatched.annotations[0].comment).toBe(
       "Make CTA button slightly taller",
     );
+
+    // Staging clears handed-off annotations and pending badge while keeping the live token preview active until reload.
+    expect(
+      screen.queryByRole("button", {
+        name: "标注 #1: Make CTA button slightly taller",
+      }),
+    ).toBeNull();
+    expect(screen.queryByRole("button", { name: /发送到对话/ })).toBeNull();
+    fireEvent.click(
+      screen.getByRole("button", { name: "Design Token 实时调参" }),
+    );
+    const accentInputAfterStage = container.querySelector(
+      '.design-token-row input[type="text"]',
+    ) as HTMLInputElement;
+    expect(accentInputAfterStage.value).toBe("#38bdf8");
+
+    // Modifying the token again or adding a new annotation re-enables staging for only the new delta.
+    fireEvent.change(accentInputAfterStage, { target: { value: "#22c55e" } });
+    expect(screen.getByRole("button", { name: "发送到对话 (1)" })).toBeTruthy();
   });
 
   it("auto hot-reloads tracked canvas files when TurnChanges reports an Agent edit", async () => {

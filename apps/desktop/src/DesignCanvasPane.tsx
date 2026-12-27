@@ -841,7 +841,14 @@ export function DesignCanvasPane({
   }, []);
 
   const trackedPathsRef = useRef<Set<string>>(new Set());
+  const [submittedTokens, setSubmittedTokens] = useState<
+    Record<string, string>
+  >({});
   const submittedTokensRef = useRef<Record<string, string>>({});
+  const updateSubmittedTokens = useCallback((next: Record<string, string>) => {
+    submittedTokensRef.current = next;
+    setSubmittedTokens(next);
+  }, []);
   const prevTurnVersionRef = useRef<string | undefined>(lastTurnVersion);
   const prevReloadRef = useRef(0);
   const loadedScopeRef = useRef("");
@@ -858,7 +865,7 @@ export function DesignCanvasPane({
     setPendingAnnotation(null);
     setPendingComment("");
     setTokenOverrides({});
-    submittedTokensRef.current = {};
+    updateSubmittedTokens({});
     setRuntimeTokens({});
     setHoverByBoard({});
     setDesignDocPathHint(undefined);
@@ -908,7 +915,7 @@ export function DesignCanvasPane({
         // Prune only token overrides that were already submitted and unchanged; preserve uncommitted edits.
         const submitted = submittedTokensRef.current;
         if (Object.keys(submitted).length > 0) {
-          submittedTokensRef.current = {};
+          updateSubmittedTokens({});
           setTokenOverrides((prev) => {
             let changed = false;
             const next: Record<string, string> = {};
@@ -1446,12 +1453,12 @@ export function DesignCanvasPane({
     const diffs: CanvasTokenOverride[] = [];
     for (const [name, value] of Object.entries(tokenOverrides)) {
       const original = baseTokens[name] ?? "";
-      if (value && value !== original) {
+      if (value && value !== original && submittedTokens[name] !== value) {
         diffs.push({ name, original: original || "(未定义)", value });
       }
     }
     return diffs;
-  }, [baseTokens, tokenOverrides]);
+  }, [baseTokens, tokenOverrides, submittedTokens]);
 
   const handleBoardReady = useCallback(
     (_boardId: string, tokens: Record<string, string>, title?: string) => {
@@ -1571,6 +1578,19 @@ export function DesignCanvasPane({
       showFeedback(stageErr, 3600);
       return;
     }
+    // Clear handed-off annotations and mark staged token diffs as submitted so
+    // the dock badge resets while keeping the live token preview until reload.
+    const stagedIds = new Set(payload.annotations.map((item) => item.id));
+    if (stagedIds.size > 0) {
+      setAnnotations((prev) => prev.filter((item) => !stagedIds.has(item.id)));
+    }
+    if (payload.tokenOverrides.length > 0) {
+      const nextSubmitted = { ...submittedTokensRef.current };
+      for (const diff of payload.tokenOverrides) {
+        nextSubmitted[diff.name] = diff.value;
+      }
+      updateSubmittedTokens(nextSubmitted);
+    }
     setActiveDrawer("none");
     showFeedback("已将画布标注任务添加到对话输入框", 2600);
   };
@@ -1593,9 +1613,9 @@ export function DesignCanvasPane({
     // Snapshot submitted IDs and token diffs before awaiting so any annotations or token
     // edits made while send is in flight are preserved when the promise resolves.
     const submittedIds = new Set(annotations.map((item) => item.id));
-    const submittedTokens: Record<string, string> = {};
+    const submittedTokenBatch: Record<string, string> = {};
     for (const diff of tokenDiffs) {
-      submittedTokens[diff.name] = diff.value;
+      submittedTokenBatch[diff.name] = diff.value;
     }
     setSendingDirect(true);
     try {
@@ -1606,11 +1626,11 @@ export function DesignCanvasPane({
             prev.filter((item) => !submittedIds.has(item.id)),
           );
         }
-        if (Object.keys(submittedTokens).length > 0) {
-          submittedTokensRef.current = {
+        if (Object.keys(submittedTokenBatch).length > 0) {
+          updateSubmittedTokens({
             ...submittedTokensRef.current,
-            ...submittedTokens,
-          };
+            ...submittedTokenBatch,
+          });
         }
         setActiveDrawer("none");
         // Keep live `tokenOverrides` rendered until Agent edits trigger hot-reload so preview does not flash backward.
@@ -2126,13 +2146,23 @@ export function DesignCanvasPane({
                                     <button
                                       type="button"
                                       className="design-token-reset"
-                                      onClick={() =>
+                                      onClick={() => {
                                         setTokenOverrides((prev) => {
                                           const next = { ...prev };
                                           delete next[name];
                                           return next;
-                                        })
-                                      }
+                                        });
+                                        if (
+                                          submittedTokensRef.current[name] !==
+                                          undefined
+                                        ) {
+                                          const nextSubmitted = {
+                                            ...submittedTokensRef.current,
+                                          };
+                                          delete nextSubmitted[name];
+                                          updateSubmittedTokens(nextSubmitted);
+                                        }
+                                      }}
                                     >
                                       重置
                                     </button>

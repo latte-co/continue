@@ -268,14 +268,25 @@ test.describe("Agentic Design Canvas E2E", () => {
     await page.getByRole("button", { name: "添加标注" }).click();
 
     // Pin #1 appears on the artboard.
-    await expect(
-      page.getByRole("button", {
-        name: "标注 #1: 将升级按钮圆角调整为 12px 并增加次级副标题",
-      }),
-    ).toBeVisible();
+    const pin1 = page.getByRole("button", {
+      name: "标注 #1: 将升级按钮圆角调整为 12px 并增加次级副标题",
+    });
+    await expect(pin1).toBeVisible();
+
+    // Toggle "查看源码" <-> "返回画布预览" without crashing React hooks and preserving uncommitted pin #1.
+    await page.getByRole("button", { name: "查看源码" }).click();
+    await expect(page.locator(".design-canvas-source")).toBeVisible();
+    await page.getByRole("button", { name: "返回画布预览" }).click();
+    await expect(pin1).toBeVisible();
 
     // Stage the structured design task back into the main conversation composer as a collapsible chip.
     await page.getByRole("button", { name: /发送到对话/ }).click();
+
+    // Handed-off canvas annotations clear automatically so subsequent rounds do not duplicate them.
+    await expect(pin1).toHaveCount(0);
+    await expect(page.getByRole("button", { name: /发送到对话/ })).toHaveCount(
+      0,
+    );
 
     const taskChip = page.getByRole("button", { name: "1 条画布标注" });
     await expect(taskChip).toBeVisible();
@@ -289,16 +300,6 @@ test.describe("Agentic Design Canvas E2E", () => {
     );
     await page.keyboard.press("Escape");
     await expect(taskDialog).toHaveCount(0);
-
-    // Toggle "查看源码" <-> "返回画布预览" without crashing React hooks and preserving pin #1.
-    await page.getByRole("button", { name: "查看源码" }).click();
-    await expect(page.locator(".design-canvas-source")).toBeVisible();
-    await page.getByRole("button", { name: "返回画布预览" }).click();
-    await expect(
-      page.getByRole("button", {
-        name: "标注 #1: 将升级按钮圆角调整为 12px 并增加次级副标题",
-      }),
-    ).toBeVisible();
   });
 
   test("renders .html references as clean links (left-click built-in preview / focus open canvas, right-click multi-opener)", async ({
