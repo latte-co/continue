@@ -47,6 +47,7 @@ import {
   mountSandboxDocument,
   normalizeHexColor,
   parseDesignCanvasManifest,
+  parseManifestSrcTarget,
   parseSandboxMessage,
   readHostThemeSnapshot,
   resolveManifestRelativePath,
@@ -76,6 +77,9 @@ export type { CanvasMode } from "./DesignCanvasDock";
 
 interface ResolvedArtboard extends ArtboardSpec {
   resolvedHtml: string;
+  resolvedPath?: string;
+  resolvedSearch?: string;
+  resolvedHash?: string;
   error?: string;
 }
 
@@ -319,10 +323,20 @@ function ArtboardFrame({
           ? board.theme
           : undefined,
       forwardWheel: multiBoard,
+      initialSearch: board.resolvedSearch,
+      initialHash: board.resolvedHash,
     });
     // Live theme & token edits stream via postMessage without reloading the iframe.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [board.resolvedHtml, board.theme, multiBoard, nonce, reloadSeq]);
+  }, [
+    board.resolvedHtml,
+    board.resolvedSearch,
+    board.resolvedHash,
+    board.theme,
+    multiBoard,
+    nonce,
+    reloadSeq,
+  ]);
 
   const [frameUrl, setFrameUrl] = useState<string | null>(null);
   useEffect(() => {
@@ -333,18 +347,24 @@ function ArtboardFrame({
     const hasTauri =
       typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
     if (!hasTauri) {
-      const url = createSandboxBlobUrl(wrappedDoc);
+      const baseBlobUrl = createSandboxBlobUrl(wrappedDoc);
+      const url = baseBlobUrl
+        ? `${baseBlobUrl}${board.resolvedHash ?? ""}`
+        : "";
       setFrameUrl(url);
       return () => {
-        if (url && typeof URL.revokeObjectURL === "function") {
-          URL.revokeObjectURL(url);
+        if (baseBlobUrl && typeof URL.revokeObjectURL === "function") {
+          URL.revokeObjectURL(baseBlobUrl);
         }
       };
     }
     setFrameUrl(null);
     let disposed = false;
     let releaseHandle: (() => void) | null = null;
-    void mountSandboxDocument(wrappedDoc)
+    void mountSandboxDocument(wrappedDoc, {
+      search: board.resolvedSearch,
+      hash: board.resolvedHash,
+    })
       .then((handle) => {
         if (disposed) {
           handle.release();
@@ -361,7 +381,7 @@ function ArtboardFrame({
       releaseHandle?.();
       releaseHandle = null;
     };
-  }, [wrappedDoc]);
+  }, [wrappedDoc, board.resolvedSearch, board.resolvedHash]);
 
   useEffect(() => {
     postToIframe({
@@ -572,7 +592,7 @@ function ArtboardFrame({
       {frameUrl !== null ? (
         <iframe
           ref={iframeRef}
-          key={`${board.id}:${reloadSeq}`}
+          key={`${board.id}:${reloadSeq}:${board.resolvedSearch ?? ""}:${board.resolvedHash ?? ""}`}
           className="design-artboard-iframe"
           title={board.title}
           sandbox="allow-scripts"
@@ -924,15 +944,17 @@ export function DesignCanvasPane({
             }
             const resolved: ResolvedArtboard[] = [];
             let anyTruncated = false;
+            const fileCache = new Map<
+              string,
+              { text: string; truncated: boolean }
+            >();
+            const errorCache = new Map<string, string>();
             for (const board of parsed.manifest.artboards) {
               if (board.html) {
                 resolved.push({ ...board, resolvedHtml: board.html });
               } else if (board.src && project && connected) {
-                const target = resolveManifestRelativePath(
-                  undefined,
-                  board.src,
-                );
-                if (!target) {
+                const parsedSrc = parseManifestSrcTarget(undefined, board.src);
+                if (!parsedSrc) {
                   resolved.push({
                     ...board,
                     resolvedHtml: "",
@@ -940,7 +962,32 @@ export function DesignCanvasPane({
                   });
                   continue;
                 }
+                const target = parsedSrc.path;
                 nextTracked.add(normalizeProjectPath(target));
+                const cachedFile = fileCache.get(target);
+                const cachedError = errorCache.get(target);
+                if (cachedFile) {
+                  if (cachedFile.truncated) anyTruncated = true;
+                  resolved.push({
+                    ...board,
+                    resolvedHtml: cachedFile.text,
+                    resolvedPath: target,
+                    resolvedSearch: parsedSrc.search,
+                    resolvedHash: parsedSrc.hash,
+                  });
+                  continue;
+                }
+                if (cachedError !== undefined) {
+                  resolved.push({
+                    ...board,
+                    resolvedHtml: "",
+                    resolvedPath: target,
+                    resolvedSearch: parsedSrc.search,
+                    resolvedHash: parsedSrc.hash,
+                    error: cachedError,
+                  });
+                  continue;
+                }
                 try {
                   const file = await readBoundedProjectText(
                     hostId,
@@ -949,13 +996,26 @@ export function DesignCanvasPane({
                     valid,
                     MAX_FILE_PROTOTYPE_BYTES,
                   );
+                  if (!valid()) return;
+                  fileCache.set(target, file);
                   if (file.truncated) anyTruncated = true;
-                  resolved.push({ ...board, resolvedHtml: file.text });
+                  resolved.push({
+                    ...board,
+                    resolvedHtml: file.text,
+                    resolvedPath: target,
+                    resolvedSearch: parsedSrc.search,
+                    resolvedHash: parsedSrc.hash,
+                  });
                 } catch (e) {
+                  const errText = `无法加载 ${target}：${message(e)}`;
+                  errorCache.set(target, errText);
                   resolved.push({
                     ...board,
                     resolvedHtml: "",
-                    error: `无法加载 ${target}：${message(e)}`,
+                    resolvedPath: target,
+                    resolvedSearch: parsedSrc.search,
+                    resolvedHash: parsedSrc.hash,
+                    error: errText,
                   });
                 }
               } else {
@@ -1057,6 +1117,11 @@ export function DesignCanvasPane({
           setManifestTokens(parsed.manifest.tokens);
           onTitleResolved?.(parsed.manifest.title);
           const resolved: ResolvedArtboard[] = [];
+          const fileCache = new Map<
+            string,
+            { text: string; truncated: boolean }
+          >();
+          const errorCache = new Map<string, string>();
           for (const board of parsed.manifest.artboards) {
             if (board.html) {
               resolved.push({ ...board, resolvedHtml: board.html });
@@ -1070,8 +1135,8 @@ export function DesignCanvasPane({
               });
               continue;
             }
-            const target = resolveManifestRelativePath(filePath, board.src);
-            if (!target) {
+            const parsedSrc = parseManifestSrcTarget(filePath, board.src);
+            if (!parsedSrc) {
               resolved.push({
                 ...board,
                 resolvedHtml: "",
@@ -1079,7 +1144,32 @@ export function DesignCanvasPane({
               });
               continue;
             }
+            const target = parsedSrc.path;
             nextTracked.add(normalizeProjectPath(target));
+            const cachedFile = fileCache.get(target);
+            const cachedError = errorCache.get(target);
+            if (cachedFile) {
+              if (cachedFile.truncated) anyTruncated = true;
+              resolved.push({
+                ...board,
+                resolvedHtml: cachedFile.text,
+                resolvedPath: target,
+                resolvedSearch: parsedSrc.search,
+                resolvedHash: parsedSrc.hash,
+              });
+              continue;
+            }
+            if (cachedError !== undefined) {
+              resolved.push({
+                ...board,
+                resolvedHtml: "",
+                resolvedPath: target,
+                resolvedSearch: parsedSrc.search,
+                resolvedHash: parsedSrc.hash,
+                error: cachedError,
+              });
+              continue;
+            }
             try {
               const boardFile = await readBoundedProjectText(
                 hostId,
@@ -1089,13 +1179,25 @@ export function DesignCanvasPane({
                 MAX_FILE_PROTOTYPE_BYTES,
               );
               if (!valid()) return;
+              fileCache.set(target, boardFile);
               if (boardFile.truncated) anyTruncated = true;
-              resolved.push({ ...board, resolvedHtml: boardFile.text });
+              resolved.push({
+                ...board,
+                resolvedHtml: boardFile.text,
+                resolvedPath: target,
+                resolvedSearch: parsedSrc.search,
+                resolvedHash: parsedSrc.hash,
+              });
             } catch (err) {
+              const errText = `读取 ${target} 失败：${message(err)}`;
+              errorCache.set(target, errText);
               resolved.push({
                 ...board,
                 resolvedHtml: "",
-                error: `读取 ${target} 失败：${message(err)}`,
+                resolvedPath: target,
+                resolvedSearch: parsedSrc.search,
+                resolvedHash: parsedSrc.hash,
+                error: errText,
               });
             }
           }

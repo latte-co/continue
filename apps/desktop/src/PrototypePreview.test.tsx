@@ -448,4 +448,74 @@ describe("PrototypePreview in MessageContent", () => {
       HTMLElement.prototype.getBoundingClientRect = origGetRect;
     }
   });
+
+  it("live-loads file-backed artboard src with ?query parameters inside inline ```canvas fences", async () => {
+    vi.useRealTimers();
+    const readProjectFile = vi.fn(async (path: string) => {
+      const bytes = new TextEncoder().encode(
+        `<!doctype html><html><body><p>Loaded ${path}</p></body></html>`,
+      );
+      return {
+        bytes,
+        mime: "text/html",
+        size: bytes.length,
+        truncated: false,
+      };
+    });
+    const canvasFence = [
+      "```canvas",
+      JSON.stringify({
+        version: 1,
+        title: "Inline File Canvas",
+        artboards: [
+          {
+            id: "home",
+            title: "Home",
+            src: "./design/app/index.html?view=home",
+          },
+          {
+            id: "detail",
+            title: "Detail",
+            src: "./design/app/index.html?view=detail#meta",
+          },
+        ],
+      }),
+      "```",
+    ].join("\n");
+
+    const { container } = render(
+      <MessageActionsProvider value={{ readProjectFile }}>
+        <MessageContent text={canvasFence} />
+      </MessageActionsProvider>,
+    );
+
+    await waitFor(() => {
+      const iframe = container.querySelector(
+        "iframe.prototype-iframe",
+      ) as HTMLIFrameElement | null;
+      expect(iframe).not.toBeNull();
+      const doc = iframe!.getAttribute("srcdoc") ?? "";
+      expect(doc).toContain("Loaded design/app/index.html");
+      expect(doc).toContain('var INIT_SEARCH="?view=home";');
+    });
+    expect(readProjectFile).toHaveBeenCalledTimes(1);
+    expect(readProjectFile).toHaveBeenCalledWith(
+      "design/app/index.html",
+      expect.any(Function),
+      expect.any(Number),
+    );
+
+    // Switching to the second artboard reuses the cached file read and applies the new query/hash.
+    fireEvent.click(screen.getByRole("tab", { name: "Detail" }));
+    await waitFor(() => {
+      const iframe = container.querySelector(
+        "iframe.prototype-iframe",
+      ) as HTMLIFrameElement | null;
+      expect(iframe).not.toBeNull();
+      const doc = iframe!.getAttribute("srcdoc") ?? "";
+      expect(doc).toContain('var INIT_SEARCH="?view=detail";');
+      expect(doc).toContain('var INIT_HASH="#meta";');
+    });
+    expect(readProjectFile).toHaveBeenCalledTimes(1);
+  });
 });

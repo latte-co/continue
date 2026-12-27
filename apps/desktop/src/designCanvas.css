@@ -281,6 +281,183 @@
   font-size: var(--text-xs);
 }
 
+/* --- Conversation Inline Preview Card for *.canvas.json Deliverables --- */
+.canvas-deliverable-list {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+  margin: var(--space-3) 0 var(--space-2);
+  min-width: 0;
+}
+
+.canvas-deliverable-card {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  border: 1px solid var(--color-border-subtle);
+  border-radius: var(--radius-card);
+  background: var(--color-card);
+  overflow: hidden;
+}
+
+.canvas-deliverable-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+  min-height: 38px;
+  padding: 6px 10px;
+  background: var(--color-card);
+}
+
+.canvas-deliverable-card.is-expanded .canvas-deliverable-header {
+  border-bottom: 1px solid var(--color-border-subtle);
+}
+
+.canvas-deliverable-meta {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-2);
+  min-width: 0;
+  flex: 1 1 auto;
+}
+
+.canvas-deliverable-icon {
+  flex-shrink: 0;
+  color: var(--color-text-secondary);
+}
+
+.canvas-deliverable-title {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--color-text);
+  font-family: var(--font-ui);
+  font-size: var(--text-sm);
+  font-weight: 560;
+}
+
+.canvas-deliverable-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+
+.canvas-deliverable-strip {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 10px;
+  border-bottom: 1px solid var(--color-border-subtle);
+  background: var(--color-well);
+  overflow-x: auto;
+}
+
+.canvas-deliverable-chip {
+  flex-shrink: 0;
+  min-height: var(--control-height-xs);
+  padding: 0 9px;
+  border: 1px solid var(--color-border-subtle);
+  border-radius: var(--radius-control);
+  background: transparent;
+  color: var(--color-text-secondary);
+  font-family: var(--font-ui);
+  font-size: var(--text-xs);
+  cursor: pointer;
+  transition:
+    background var(--duration-fast) ease,
+    border-color var(--duration-fast) ease,
+    color var(--duration-fast) ease;
+}
+
+.canvas-deliverable-chip:hover {
+  background: var(--color-hover);
+  color: var(--color-text);
+}
+
+.canvas-deliverable-chip:focus-visible {
+  outline: none;
+  box-shadow: var(--focus-ring);
+}
+
+.canvas-deliverable-chip.is-active {
+  background: var(--color-selected);
+  border-color: var(--color-border-strong);
+  color: var(--color-text-strong);
+}
+
+.canvas-deliverable-stage {
+  position: relative;
+  display: flex;
+  align-items: flex-start;
+  justify-content: center;
+  width: 100%;
+  min-height: 180px;
+  background: var(--color-well);
+  overflow: hidden;
+}
+
+.canvas-deliverable-frame {
+  position: relative;
+  flex-shrink: 0;
+  overflow: hidden;
+  background: var(--color-canvas);
+}
+
+.canvas-deliverable-frame.is-centered {
+  margin: var(--space-3) auto;
+  border: 1px solid var(--color-border-subtle);
+  border-radius: var(--radius-control);
+}
+
+.canvas-deliverable-iframe {
+  display: block;
+  border: 0;
+  transform-origin: 0 0;
+  background: transparent;
+}
+
+.canvas-deliverable-loading,
+.canvas-deliverable-placeholder {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: var(--space-2);
+  width: 100%;
+  min-height: 180px;
+  padding: var(--space-4);
+  color: var(--color-text-secondary);
+  font-family: var(--font-ui);
+  font-size: var(--text-xs);
+}
+
+.canvas-deliverable-error-text {
+  color: var(--color-text-secondary);
+  text-align: center;
+}
+
+.canvas-deliverable-runtime {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 10px;
+  border-top: 1px solid var(--color-border-subtle);
+  background: var(--color-well);
+  color: var(--color-warning);
+  font-family: var(--font-ui);
+  font-size: var(--text-xs);
+}
+
+@container conversation (max-width: 480px) {
+  .canvas-deliverable-header {
+    flex-wrap: wrap;
+    padding: 6px 8px;
+  }
+}
+
 /* --- Right-Hand Agentic Design Canvas Pane --- */
 .design-canvas-pane {
   position: relative;
