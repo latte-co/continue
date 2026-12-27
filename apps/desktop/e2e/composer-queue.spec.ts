@@ -222,4 +222,84 @@ test.describe("Continue web-ui message queue and narrow-viewport composer stacki
     });
     expect(scrollAfter).toBeLessThan(120);
   });
+
+  test("keeps long inline quote chips single-line with ellipsis inside ProseMirror instead of wrapping into two lines", async ({
+    page,
+  }) => {
+    const host = new MockWorkbenchHost();
+    const session = host.seedSession({
+      id: "sess-quote-wrap",
+      project_id: "proj-continue",
+      title: "引用芯片单行截断验证",
+      status: "completed",
+    });
+    const longLine =
+      "URL: https://example.com/org/very-long-project-name/merge_requests/40";
+    host.appendEvent(session.id, {
+      kind: "user",
+      request_id: "req-quote-1",
+      text: "查看合并请求链接",
+    });
+    host.appendEvent(session.id, {
+      kind: "text",
+      text: longLine,
+    });
+    await host.install(page);
+
+    await page.goto("/");
+    await page.getByText(session.title).first().click();
+    const paragraph = page.locator(".annotated-message p", {
+      hasText: longLine,
+    });
+    await expect(paragraph).toBeVisible();
+
+    // Select the long URL text in the assistant message and click "引用" to insert a quote chip.
+    const pBox = await paragraph.boundingBox();
+    expect(pBox).not.toBeNull();
+    await page.mouse.move(pBox!.x + 4, pBox!.y + pBox!.height / 2);
+    await page.mouse.down();
+    await page.mouse.move(
+      pBox!.x + pBox!.width - 4,
+      pBox!.y + pBox!.height / 2,
+      { steps: 4 },
+    );
+    await page.mouse.up();
+    const quoteBtn = page.getByRole("menuitem", { name: "引用" });
+    await expect(quoteBtn).toBeVisible();
+    await quoteBtn.click();
+
+    // Entering rich markdown / a slash command pill latches richMode (Tiptap .ProseMirror),
+    // which injects `.ProseMirror [contenteditable="false"] { white-space: normal }`.
+    const inlineInput = page.locator(".composer-inline-input");
+    await expect(inlineInput).toBeVisible();
+    await inlineInput.click();
+    await page.keyboard.type(" /compact ");
+
+    const chip = page.locator(
+      ".composer-rich-input .composer-inline-reference--quote",
+    );
+    await expect(chip).toBeVisible();
+
+    const metrics = await chip.evaluate((el) => {
+      const nameEl = el.querySelector<HTMLElement>(
+        ".composer-inline-reference-name",
+      )!;
+      const chipStyle = getComputedStyle(el);
+      const nameStyle = getComputedStyle(nameEl);
+      const rect = el.getBoundingClientRect();
+      return {
+        chipWhiteSpace: chipStyle.whiteSpace,
+        nameWhiteSpace: nameStyle.whiteSpace,
+        height: rect.height,
+        width: rect.width,
+        scrollWidth: nameEl.scrollWidth,
+        clientWidth: nameEl.clientWidth,
+      };
+    });
+
+    expect(metrics.chipWhiteSpace).toBe("nowrap");
+    expect(metrics.nameWhiteSpace).toBe("nowrap");
+    expect(metrics.height).toBeLessThanOrEqual(30);
+    expect(metrics.scrollWidth).toBeGreaterThan(metrics.clientWidth);
+  });
 });
