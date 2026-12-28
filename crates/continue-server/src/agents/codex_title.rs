@@ -71,7 +71,7 @@ impl Wire {
         let line = self.output.next().await.context("标题请求提前结束")??;
         self.bytes += line.len();
         self.messages += 1;
-        if self.bytes > 1024 * 1024 || self.messages > 4096 {
+        if self.bytes > 4 * 1024 * 1024 || self.messages > 4096 {
             bail!("标题响应超出限制");
         }
         let message: Value = serde_json::from_str(&line)?;
@@ -171,9 +171,24 @@ pub(crate) fn start_generate(
         native_provider.cloned(),
     );
     codex_jobs::registry().start(JobScope::session(session_id), JobKind::Title, move |owner| Box::pin(async move {
-        let result = structured(owner, &agent, &binary, &cwd, &config, &description, native_provider.as_ref(), INSTRUCTIONS,
-            json!({"type":"object","properties":{"title":{"type":"string"}},"required":["title"],"additionalProperties":false})).await?;
-        super::titles::valid(result["title"].as_str().unwrap_or_default()).map(str::to_owned).context("标题摘要无效")
+        let result = structured(
+            owner,
+            &agent,
+            &binary,
+            &cwd,
+            &config,
+            &description,
+            native_provider.as_ref(),
+            INSTRUCTIONS,
+            json!({"type":"object","properties":{"title":{"type":"string"}},"required":["title"],"additionalProperties":false}),
+            true,
+        )
+        .await?;
+        let raw = result["title"].as_str().unwrap_or_default();
+        super::titles::valid(raw)
+            .map(str::to_owned)
+            .or_else(|| super::titles::extract_title(raw))
+            .context("标题摘要无效")
     }))
 }
 
@@ -208,12 +223,164 @@ pub(crate) fn start_predict(
                         native_provider.as_ref(),
                         crate::predictions::INSTRUCTIONS,
                         crate::predictions::schema(),
+                        false,
                     )
                     .await?,
                 )
             })
         },
     )
+}
+
+fn is_schema_unsupported_error(message: &str) -> bool {
+    let lower = message.to_ascii_lowercase();
+    [
+        "output_schema",
+        "outputschema",
+        "output_config",
+        "response_format",
+        "json_schema",
+        "text.format",
+        "structured output",
+        "structured_output",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
+}
+
+fn parse_structured_response(raw: &str, title_mode: bool) -> Result<Value> {
+    let raw = raw.trim();
+    let fenced = raw
+        .strip_prefix("```")
+        .and_then(|rest| rest.split_once('\n').map(|(_, body)| body))
+        .and_then(|body| {
+            body.rsplit_once("```")
+                .map(|(json_body, _)| json_body.trim())
+        });
+    if let Ok(value) = serde_json::from_str::<Value>(raw)
+        .or_else(|err| fenced.map_or(Err(err), serde_json::from_str))
+    {
+        return Ok(value);
+    }
+    if title_mode && let Some(title) = super::titles::extract_title(raw) {
+        return Ok(json!({ "title": title }));
+    }
+    bail!("结构化摘要格式无效")
+}
+
+async fn run_turn(
+    wire: &mut Wire,
+    thread: &str,
+    rpc_id: &str,
+    description: &str,
+    effort: Option<continue_protocol::Effort>,
+    schema: Option<&Value>,
+    title_mode: bool,
+) -> std::result::Result<Value, (String, bool)> {
+    let mut params = json!({
+        "threadId": thread,
+        "input": [{"type": "text", "text": description}],
+        "effort": effort,
+    });
+    if let Some(schema) = schema {
+        params["outputSchema"] = schema.clone();
+    }
+    wire.send(json!({"id": rpc_id, "method": "turn/start", "params": params}))
+        .await
+        .map_err(|err| (err.to_string(), false))?;
+    let mut turn: Option<String> = None;
+    let mut response: Option<String> = None;
+    // A completed notification may precede the turn/start RPC response.
+    // The wire's total byte/message bounds also bound this short buffer.
+    let mut early = std::collections::VecDeque::new();
+    let mut replay = std::collections::VecDeque::new();
+    loop {
+        let message = match replay.pop_front() {
+            Some(message) => message,
+            None => wire.next().await.map_err(|err| (err.to_string(), false))?,
+        };
+        if message["id"] == rpc_id {
+            if let Some(error) = message.get("error") {
+                let detail = error["message"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("标题摘要请求被拒绝");
+                let bounded: String = detail.chars().take(300).collect();
+                return Err((bounded.clone(), is_schema_unsupported_error(&bounded)));
+            }
+            let id = message["result"]["turn"]["id"]
+                .as_str()
+                .ok_or_else(|| ("标题轮次 ID 缺失".to_owned(), false))?;
+            if turn.as_deref().is_some_and(|old| old != id) {
+                return Err(("标题轮次身份不一致".to_owned(), false));
+            }
+            turn = Some(id.into());
+            replay.append(&mut early);
+            continue;
+        }
+        let params = &message["params"];
+        if params["threadId"] != thread {
+            continue;
+        }
+        if turn.is_none()
+            && matches!(
+                message["method"].as_str(),
+                Some("item/started" | "item/completed" | "turn/completed")
+            )
+        {
+            early.push_back(message);
+            continue;
+        }
+        if message["method"] == "turn/started" {
+            let id = params["turn"]["id"]
+                .as_str()
+                .ok_or_else(|| ("标题轮次 ID 缺失".to_owned(), false))?;
+            if turn.as_deref().is_some_and(|old| old != id) {
+                return Err(("标题轮次身份不一致".to_owned(), false));
+            }
+            turn = Some(id.into());
+            replay.append(&mut early);
+        } else if message["method"] == "turn/completed"
+            && turn.is_some()
+            && params["turn"]["id"].as_str() == turn.as_deref()
+        {
+            if params["turn"]["status"] != "completed" {
+                let detail = params["turn"]["error"]["message"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("标题摘要未完成");
+                let bounded: String = detail.chars().take(300).collect();
+                return Err((bounded.clone(), is_schema_unsupported_error(&bounded)));
+            }
+            let raw = response
+                .as_deref()
+                .ok_or_else(|| ("结构化摘要为空".to_owned(), false))?;
+            return parse_structured_response(raw, title_mode)
+                .map_err(|err| (err.to_string(), false));
+        } else if params["turnId"].as_str() == turn.as_deref()
+            && turn.is_some()
+            && matches!(
+                message["method"].as_str(),
+                Some("item/started" | "item/completed")
+            )
+        {
+            match params["item"]["type"].as_str() {
+                Some("agentMessage") if message["method"] == "item/completed" => {
+                    let text = params["item"]["text"]
+                        .as_str()
+                        .ok_or_else(|| ("标题摘要无效".to_owned(), false))?;
+                    if text.len() > 8192 {
+                        return Err(("标题摘要超出限制".to_owned(), false));
+                    }
+                    response = Some(text.to_owned());
+                }
+                Some("agentMessage" | "reasoning" | "userMessage") => {}
+                _ => return Err(("标题请求产生了意外工具活动".to_owned(), false)),
+            }
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -227,6 +394,7 @@ async fn structured(
     native_provider: Option<&NativeProvider>,
     instructions: &str,
     schema: Value,
+    title_mode: bool,
 ) -> Result<Value> {
     // The detached owner retains the child and permits across all setup failures.
     let mut command = crate::agent_environment::command(binary);
@@ -249,7 +417,7 @@ async fn structured(
         input: child.stdin.take().context("Codex 标题 stdin 缺失")?,
         output: FramedRead::new(
             child.stdout.take().context("Codex 标题 stdout 缺失")?,
-            LinesCodec::new_with_max_length(256 * 1024),
+            LinesCodec::new_with_max_length(1024 * 1024),
         ),
         bytes: 0,
         messages: 0,
@@ -259,6 +427,11 @@ async fn structured(
         wire.send(json!({"method":"initialized"})).await?;
         let effective = wire.rpc("title-config", "config/read", json!({"cwd":cwd,"includeLayers":false})).await?;
         let mut isolated = isolated_config(&effective["config"])?;
+        if title_mode {
+            // Keep title generation fast even when the main turn or user config
+            // defaults to high/xhigh/max reasoning effort.
+            isolated["model_reasoning_effort"] = json!("low");
+        }
         if agent == "traex"
             && let Some(selection) = &config.traex_model
         {
@@ -285,62 +458,35 @@ async fn structured(
         } else if opened["sandbox"]["type"] != "readOnly" { bail!("标题请求未使用只读沙箱"); }
         if opened["thread"]["ephemeral"] != true { bail!("标题请求不是临时会话"); }
         let thread = opened["thread"]["id"].as_str().context("标题会话 ID 缺失")?;
-        wire.send(json!({"id":"title-turn","method":"turn/start","params":{
-            "threadId":thread,"input":[{"type":"text","text":description}],"effort":config.effort,
-            "outputSchema":schema
-        }})).await?;
-        let mut turn: Option<String> = None;
-        let mut response: Option<String> = None;
-        // A completed notification may precede the turn/start RPC response.
-        // The wire's total byte/message bounds also bound this short buffer.
-        let mut early = std::collections::VecDeque::new();
-        let mut replay = std::collections::VecDeque::new();
-        loop {
-            let message = match replay.pop_front() {
-                Some(message) => message,
-                None => wire.next().await?,
-            };
-            if message["id"] == "title-turn" {
-                if message.get("error").is_some() { bail!("标题摘要请求被拒绝"); }
-                let id = message["result"]["turn"]["id"].as_str().context("标题轮次 ID 缺失")?;
-                if turn.as_deref().is_some_and(|old| old != id) { bail!("标题轮次身份不一致"); }
-                turn = Some(id.into());
-                replay.append(&mut early);
-                continue;
-            }
-            let params = &message["params"];
-            if params["threadId"] != thread { continue; }
-            if turn.is_none() && matches!(message["method"].as_str(), Some("item/started" | "item/completed" | "turn/completed")) {
-                early.push_back(message);
-                continue;
-            }
-            if message["method"] == "turn/started" {
-                let id = params["turn"]["id"].as_str().context("标题轮次 ID 缺失")?;
-                if turn.as_deref().is_some_and(|old| old != id) { bail!("标题轮次身份不一致"); }
-                turn = Some(id.into());
-                replay.append(&mut early);
-            } else if message["method"] == "turn/completed" && turn.is_some()
-                && params["turn"]["id"].as_str() == turn.as_deref() {
-                if params["turn"]["status"] != "completed" { bail!("标题摘要未完成"); }
-                let raw = response.as_deref().context("结构化摘要为空")?.trim();
-                let fenced = raw
-                    .strip_prefix("```")
-                    .and_then(|rest| rest.split_once('\n').map(|(_, body)| body))
-                    .and_then(|body| body.rsplit_once("```").map(|(json_body, _)| json_body.trim()));
-                return Ok(serde_json::from_str(raw)
-                    .or_else(|err| fenced.map_or(Err(err), serde_json::from_str))?);
-            } else if params["turnId"].as_str() == turn.as_deref() && turn.is_some()
-                && matches!(message["method"].as_str(), Some("item/started" | "item/completed")) {
-                match params["item"]["type"].as_str() {
-                    Some("agentMessage") if message["method"] == "item/completed" => {
-                        let text = params["item"]["text"].as_str().context("标题摘要无效")?;
-                        if text.len() > 8192 { bail!("标题摘要超出限制"); }
-                        response = Some(text.to_owned());
-                    }
-                    Some("agentMessage" | "reasoning" | "userMessage") => {}
-                    _ => bail!("标题请求产生了意外工具活动"),
-                }
-            }
+        let effective_effort = if title_mode {
+            Some(continue_protocol::Effort::Low)
+        } else {
+            config.effort
+        };
+        match run_turn(
+            &mut wire,
+            thread,
+            "title-turn",
+            description,
+            effective_effort,
+            Some(&schema),
+            title_mode,
+        )
+        .await
+        {
+            Ok(value) => Ok(value),
+            Err((_, true)) if title_mode => run_turn(
+                &mut wire,
+                thread,
+                "title-turn-plain",
+                description,
+                effective_effort,
+                None,
+                true,
+            )
+            .await
+            .map_err(|(msg, _)| anyhow::anyhow!(msg)),
+            Err((msg, _)) => bail!(msg),
         }
     }.await
 }
@@ -397,5 +543,21 @@ mod tests {
         // This setting cannot redirect a different, explicitly selected provider.
         let custom = NativeProvider::capture(&initial, "first").unwrap();
         assert_eq!(custom.verify(&changed).unwrap(), "first");
+    }
+
+    #[test]
+    fn schema_fallback_detection_and_plain_title_parsing_work() {
+        assert!(is_schema_unsupported_error(
+            "output_config.format is not supported for genai protocol"
+        ));
+        assert!(is_schema_unsupported_error(
+            "unsupported outputSchema parameter"
+        ));
+        assert!(!is_schema_unsupported_error("rate limit exceeded"));
+        assert_eq!(
+            parse_structured_response("修复审批门禁误拦截。", true).unwrap()["title"],
+            "修复审批门禁误拦截"
+        );
+        assert!(parse_structured_response("plain text", false).is_err());
     }
 }

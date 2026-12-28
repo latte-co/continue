@@ -81,6 +81,15 @@ pub enum Action {
         model: Option<String>,
         native_provider: Option<super::codex_title::NativeProvider>,
     },
+    /// Direct HTTP fallback after a native title RPC failed or returned empty.
+    /// Never spawns an auxiliary CLI process; falls back to `fallback_notice`
+    /// if no HTTP endpoint is configured or the request fails.
+    GenerateTitleFallback {
+        native_session_id: String,
+        description: String,
+        model: Option<String>,
+        fallback_notice: Option<String>,
+    },
     /// The native title-generation request was sent for this session's lifetime.
     TitleRequested,
     TitleRenamed(Result<String, String>),

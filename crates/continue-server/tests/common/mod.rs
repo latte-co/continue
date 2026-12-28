@@ -82,6 +82,13 @@ impl Host {
                 PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/cursor.py"),
             )
             .env("CLAUDE_CONFIG_DIR", directory.join("claude-config"))
+            .env_remove("ANTHROPIC_BASE_URL")
+            .env_remove("ANTHROPIC_AUTH_TOKEN")
+            .env_remove("ANTHROPIC_API_KEY")
+            .env_remove("ANTHROPIC_CUSTOM_HEADERS")
+            .env_remove("ANTHROPIC_MODEL")
+            .env_remove("ANTHROPIC_DEFAULT_HAIKU_MODEL")
+            .env_remove("ANTHROPIC_SMALL_FAST_MODEL")
             .envs(env.iter().copied());
         for name in removed {
             command.env_remove(name);

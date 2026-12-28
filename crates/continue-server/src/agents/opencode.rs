@@ -58,6 +58,10 @@ pub struct OpenCode {
     managed_provider: bool,
     initial_title: Option<String>,
     initial_title_pending: bool,
+    native_named: bool,
+    title_attempted: bool,
+    native_title_seen: bool,
+    title_context: Option<super::titles::Context>,
     sideband_ready: bool,
     rename: Option<(String, String)>,
     steering: Option<(String, String)>,
@@ -593,7 +597,14 @@ impl OpenCode {
             actions.push(Action::TurnStarted);
         }
         let updates = match kind {
-            "session.renamed" => Ok(self.generated_title(&data["title"])),
+            "session.renamed" => {
+                let title = if data["title"].is_string() {
+                    &data["title"]
+                } else {
+                    &data["session"]["title"]
+                };
+                Ok(self.generated_title(title))
+            }
             "session.inbox.enqueued" => {
                 ensure!(
                     self.inbox_inputs.len() < MAX_TOOLS,
@@ -993,11 +1004,16 @@ impl OpenCode {
         self.events(&update, child)
     }
 
-    fn generated_title(&self, value: &Value) -> Vec<Action> {
+    fn generated_title(&mut self, value: &Value) -> Vec<Action> {
         match (self.session.as_ref(), value.as_str()) {
             (Some(session), Some(title))
                 if !title.trim().is_empty() && title.chars().count() <= 200 =>
             {
+                let trimmed = title.trim();
+                if !trimmed.starts_with("New session - ") {
+                    self.native_title_seen = true;
+                    self.title_context = None;
+                }
                 vec![Action::GeneratedTitle {
                     native_session_id: session.clone(),
                     title: title.into(),
@@ -1172,6 +1188,15 @@ impl OpenCode {
             }]);
         }
         let session = self.session_id()?.to_owned();
+        if self.managed_provider
+            && command.is_none()
+            && !self.title_attempted
+            && !self.native_named
+            && !self.native_title_seen
+            && !text.trim().is_empty()
+        {
+            self.title_context = Some(super::titles::Context::with_mode(text, false));
+        }
         if let Some(name) = command.filter(|name| *name != "compact") {
             if !self.sideband_ready {
                 return Ok(vec![Action::Finished {
@@ -1463,7 +1488,31 @@ impl OpenCode {
             self.autonomous_inbox_delivered = false;
             self.foreground_inbox_delivered = false;
             self.acp_input = None;
+            self.title_context = None;
             actions.push(Action::Interrupted);
+        } else if failed {
+            self.title_context = None;
+            let child_ids = &self.child_interactions;
+            self.approvals.retain(|id, _| child_ids.contains(id));
+            self.questions.retain(|id, _| child_ids.contains(id));
+            self.native_permissions
+                .retain(|id, _| child_ids.contains(id));
+            self.native_questions.retain(|id| child_ids.contains(id));
+        } else if self.managed_provider
+            && !self.native_title_seen
+            && !self.title_attempted
+            && !self.native_named
+            && let (Some(context), Some(native_session_id)) =
+                (self.title_context.take(), self.session.clone())
+        {
+            self.title_attempted = true;
+            actions.push(Action::TitleRequested);
+            actions.push(Action::GenerateTitleFallback {
+                native_session_id,
+                description: context.description(),
+                model: None,
+                fallback_notice: None,
+            });
         }
         actions.push(Action::Finished { failed, message });
         actions
@@ -1585,6 +1634,11 @@ impl OpenCode {
         match update["sessionUpdate"].as_str() {
             Some("agent_message_chunk") if update["content"]["type"] == "text" => {
                 if let Some(text) = update["content"]["text"].as_str() {
+                    if child.is_none()
+                        && let Some(context) = &mut self.title_context
+                    {
+                        context.reply(text);
+                    }
                     actions.push(event(EventKind::Text { text: text.into() }));
                 }
             }
@@ -1949,7 +2003,9 @@ impl AgentAdapter for OpenCode {
     }
 
     // OpenCode manages its own title generation and persists its result natively.
-    fn set_session_title(&mut self, title: Option<String>, resuming: bool, _title_requested: bool) {
+    fn set_session_title(&mut self, title: Option<String>, resuming: bool, title_requested: bool) {
+        self.native_named = title.is_some();
+        self.title_attempted = title_requested;
         if !resuming {
             self.initial_title = title;
         }

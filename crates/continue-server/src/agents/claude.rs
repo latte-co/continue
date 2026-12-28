@@ -246,12 +246,18 @@ fn count(value: &Value, key: &str) -> Option<f64> {
         .map(|v| v as f64)
 }
 
+struct PendingControl {
+    tool_use_id: Option<String>,
+    child_owner: Option<String>,
+}
+
 #[derive(Default)]
 pub struct Claude {
     cwd: String,
     environment: continue_protocol::AgentEnvironment,
     initial_title: Option<String>,
     title_description: Option<super::titles::Context>,
+    pending_title_description: Option<String>,
     title_attempted: bool,
     generating_title_for: Option<String>,
     native_named: bool,
@@ -299,6 +305,7 @@ pub struct Claude {
     queued_inputs: HashMap<String, String>,
     consumed_inputs: HashSet<String>,
     sent_prompts: VecDeque<String>,
+    pending_controls: HashMap<String, PendingControl>,
 }
 // Gateways may return a provider-prefixed model while CLI accounting uses its
 // bare name plus a context suffix. Only match that same name, never any model.
@@ -334,6 +341,76 @@ impl Claude {
                 self.side_parent.is_some(),
             ));
         }
+    }
+    fn control_child_owner(&self, message: &Value, request: &Value) -> Option<String> {
+        if let Some(agent_id) = request["agent_id"].as_str().filter(|id| !id.is_empty())
+            && self.tasks.contains(agent_id)
+        {
+            return Some(agent_id.to_owned());
+        }
+        if let Some(parent) = message["parent_tool_use_id"]
+            .as_str()
+            .filter(|id| !id.is_empty())
+            && !self.foreground_agents.contains(parent)
+        {
+            let is_background = self.agent_tasks.iter().any(|(task_id, tool)| {
+                self.tasks.contains(task_id) && tool.as_deref() == Some(parent)
+            }) || self.background_tasks.iter().any(|(task_id, tool)| {
+                self.tasks.contains(task_id) && tool.as_deref() == Some(parent)
+            });
+            if is_background {
+                return Some(parent.to_owned());
+            }
+        }
+        None
+    }
+    fn record_pending_control(
+        &mut self,
+        id: &str,
+        tool_use_id: Option<String>,
+        child_owner: Option<String>,
+    ) {
+        if self.pending_controls.len() < 256 || self.pending_controls.contains_key(id) {
+            self.pending_controls.insert(
+                id.to_owned(),
+                PendingControl {
+                    tool_use_id,
+                    child_owner,
+                },
+            );
+        }
+    }
+    fn cancel_pending_controls_for_tool(&mut self, tool_id: &str) -> Vec<Action> {
+        let mut cancelled: Vec<String> = self
+            .pending_controls
+            .iter()
+            .filter(|(_, entry)| entry.tool_use_id.as_deref() == Some(tool_id))
+            .map(|(req_id, _)| req_id.clone())
+            .collect();
+        cancelled.sort();
+        cancelled
+            .into_iter()
+            .map(|id| {
+                self.pending_controls.remove(&id);
+                Action::InteractionCancelled { id }
+            })
+            .collect()
+    }
+    fn cancel_pending_controls_for_child(&mut self, child_id: &str) -> Vec<Action> {
+        let mut cancelled: Vec<String> = self
+            .pending_controls
+            .iter()
+            .filter(|(_, entry)| entry.child_owner.as_deref() == Some(child_id))
+            .map(|(req_id, _)| req_id.clone())
+            .collect();
+        cancelled.sort();
+        cancelled
+            .into_iter()
+            .map(|id| {
+                self.pending_controls.remove(&id);
+                Action::InteractionCancelled { id }
+            })
+            .collect()
     }
     fn reconcile_permission_mode(
         &mut self,
@@ -516,6 +593,11 @@ impl AgentAdapter for Claude {
         !self.tasks.is_empty()
             || !self.background_tasks.is_empty()
             || !self.foreground_agents.is_empty()
+    }
+    fn is_child_interaction(&self, id: &str) -> bool {
+        self.pending_controls
+            .get(id)
+            .is_some_and(|entry| entry.child_owner.is_some())
     }
     fn close_request(&self) -> Result<Option<Vec<u8>>> {
         let mut request = serde_json::to_vec(&json!({
@@ -919,6 +1001,7 @@ impl AgentAdapter for Claude {
                     }
                     input["answers"] = Value::Object(values);
                 }
+                self.pending_controls.remove(id);
                 let response = if allow {
                     self.approval(id, input, true)
                 } else {
@@ -930,6 +1013,7 @@ impl AgentAdapter for Claude {
                 if !matches!(self.phase, Phase::Running | Phase::BetweenTurns) {
                     bail!("Claude 当前不可处理审批");
                 }
+                self.pending_controls.remove(id);
                 Ok(vec![write_action(self.approval(id, input, allow))?])
             }
         }
@@ -1502,8 +1586,10 @@ impl Claude {
         if m["type"] == "control_response" && m["response"]["request_id"] == "latte-generate-title"
         {
             let Some(native_session_id) = self.generating_title_for.take() else {
+                self.pending_title_description = None;
                 return Ok(output);
             };
+            let pending_description = self.pending_title_description.take();
             if self.native_named || self.native_session_id.as_ref() != Some(&native_session_id) {
                 return Ok(output);
             }
@@ -1522,18 +1608,38 @@ impl Claude {
                         title: title.into(),
                     });
                 } else {
-                    output.push(Action::Event(EventKind::Notice {
-                        text: "会话自动命名未返回有效标题，保留原名称。".into(),
-                    }));
+                    let fallback_notice = "会话自动命名未返回有效标题，保留原名称。".to_owned();
+                    if let Some(description) = pending_description {
+                        output.push(Action::GenerateTitleFallback {
+                            native_session_id,
+                            description,
+                            model: self.accounting_model.clone(),
+                            fallback_notice: Some(fallback_notice),
+                        });
+                    } else {
+                        output.push(Action::Event(EventKind::Notice {
+                            text: fallback_notice,
+                        }));
+                    }
                 }
             } else {
-                output.push(Action::Event(EventKind::Notice {
-                    text: format!(
-                        "会话自动命名未完成，保留原名称：{}",
-                        bounded_field(&m["response"], "error", 300)
-                            .unwrap_or_else(|| "当前 Agent 不支持此操作".into())
-                    ),
-                }));
+                let fallback_notice = format!(
+                    "会话自动命名未完成，保留原名称：{}",
+                    bounded_field(&m["response"], "error", 300)
+                        .unwrap_or_else(|| "当前 Agent 不支持此操作".into())
+                );
+                if let Some(description) = pending_description {
+                    output.push(Action::GenerateTitleFallback {
+                        native_session_id,
+                        description,
+                        model: self.accounting_model.clone(),
+                        fallback_notice: Some(fallback_notice),
+                    });
+                } else {
+                    output.push(Action::Event(EventKind::Notice {
+                        text: fallback_notice,
+                    }));
+                }
             }
             return Ok(output);
         }
@@ -1902,18 +2008,33 @@ impl Claude {
                     if self.side_read_only {
                         return Ok(vec![write_action(self.approval(&id, Value::Null, false))?]);
                     }
+                    let tool_use_id = request["tool_use_id"].as_str().map(str::to_owned);
+                    let child_owner = self.control_child_owner(&m, request);
                     if request["tool_name"] == "AskUserQuestion" {
                         match parse_questions(&request["input"]) {
-                            Ok(questions) => output.push(Action::Question { id, tool_use_id: request["tool_use_id"].as_str().map(str::to_owned), input: request["input"].clone(), questions }),
+                            Ok(questions) => {
+                                self.record_pending_control(
+                                    &id,
+                                    tool_use_id.clone(),
+                                    child_owner,
+                                );
+                                output.push(Action::Question {
+                                    id,
+                                    tool_use_id,
+                                    input: request["input"].clone(),
+                                    questions,
+                                });
+                            }
                             Err(_) => output.push(write_action(json!({"type":"control_response","response":{"subtype":"success","request_id":id,"response":{"behavior":"deny","message":"Continue 无法读取问题参数；请重新提出有效的问题"}}}))?),
                         }
                     } else {
                         let reason = trimmed_field(request, "decision_reason")
                             .or_else(|| trimmed_field(request, "description"));
                         let blocked_path = trimmed_field(request, "blocked_path");
+                        self.record_pending_control(&id, tool_use_id.clone(), child_owner);
                         output.push(Action::Approval {
                             id,
-                            tool_use_id: request["tool_use_id"].as_str().map(str::to_owned),
+                            tool_use_id,
                             tool: request["tool_name"].as_str().unwrap_or("Tool").into(),
                             input: request["input"].clone(),
                             reason,
@@ -1926,6 +2047,7 @@ impl Claude {
             }
             "control_cancel_request" => {
                 if let Some(id) = m["request_id"].as_str().filter(|id| !id.is_empty()) {
+                    self.pending_controls.remove(id);
                     output.push(Action::InteractionCancelled { id: id.to_owned() });
                 }
             }
@@ -2107,34 +2229,42 @@ impl Claude {
                     output.extend(self.settle_user_task_notifications(&m));
                 }
                 if let Some(blocks) = m["message"]["content"].as_array() {
+                    let is_foreground = m["parent_tool_use_id"].as_str().is_none_or(str::is_empty);
                     for block in blocks {
-                        if block["type"] == "tool_result"
-                            && m["parent_tool_use_id"].as_str().is_none_or(str::is_empty)
-                        {
-                            if let Some(id) = block["tool_use_id"].as_str() {
-                                if self.foreground_agents.remove(id) {
-                                    let summary = match &block["content"] {
-                                        Value::String(text) => text.clone(),
-                                        value => value.to_string(),
-                                    };
-                                    output.push(subagent_action(
-                                        &format!("tool:{id}"),
-                                        Some(id.into()),
-                                        &json!({"summary":summary}),
-                                        Some(if block["is_error"] == true {
-                                            SubagentStatus::Failed
-                                        } else {
-                                            SubagentStatus::Completed
-                                        }),
-                                    ));
-                                }
-                                output.extend(self.observe_tool_result_background(&m, block, id)?);
+                        if block["type"] == "tool_result" {
+                            if block["is_error"] == true
+                                && let Some(tool_id) = block["tool_use_id"].as_str()
+                            {
+                                output.extend(self.cancel_pending_controls_for_tool(tool_id));
                             }
-                            output.push(Action::Event(EventKind::ToolResult {
-                                id: block["tool_use_id"].as_str().unwrap_or_default().into(),
-                                content: tool_content(block["content"].clone()),
-                                is_error: block["is_error"].as_bool().unwrap_or(false),
-                            }));
+                            if is_foreground {
+                                if let Some(id) = block["tool_use_id"].as_str() {
+                                    if self.foreground_agents.remove(id) {
+                                        let summary = match &block["content"] {
+                                            Value::String(text) => text.clone(),
+                                            value => value.to_string(),
+                                        };
+                                        output.push(subagent_action(
+                                            &format!("tool:{id}"),
+                                            Some(id.into()),
+                                            &json!({"summary":summary}),
+                                            Some(if block["is_error"] == true {
+                                                SubagentStatus::Failed
+                                            } else {
+                                                SubagentStatus::Completed
+                                            }),
+                                        ));
+                                    }
+                                    output.extend(
+                                        self.observe_tool_result_background(&m, block, id)?,
+                                    );
+                                }
+                                output.push(Action::Event(EventKind::ToolResult {
+                                    id: block["tool_use_id"].as_str().unwrap_or_default().into(),
+                                    content: tool_content(block["content"].clone()),
+                                    is_error: block["is_error"].as_bool().unwrap_or(false),
+                                }));
+                            }
                         }
                     }
                 }
@@ -2147,6 +2277,7 @@ impl Claude {
                 // Child completions must not finish (or restart) the parent turn.
                 if let Some(parent) = m["parent_tool_use_id"].as_str().filter(|id| !id.is_empty()) {
                     self.streamed_children.remove(parent);
+                    output.extend(self.cancel_pending_controls_for_child(parent));
                     let native = self
                         .agent_tasks
                         .iter()
@@ -2255,6 +2386,8 @@ impl Claude {
                 }
                 if failed {
                     self.title_description = None;
+                    self.pending_controls
+                        .retain(|_, entry| entry.child_owner.is_some());
                 }
                 if !failed
                     && !self.title_attempted
@@ -2276,6 +2409,7 @@ impl Claude {
                     // metadata to the forked transcript.
                     let persist = self.side_parent.is_none();
                     self.generating_title_for = Some(native_session_id);
+                    self.pending_title_description = Some(description.clone());
                     let Action::Write(bytes) = write_action(json!({
                         "type": "control_request", "request_id": "latte-generate-title",
                         "request": {"subtype": "generate_session_title", "description": description, "persist": persist}
@@ -6388,6 +6522,178 @@ mod tests {
             .unwrap()
             .is_empty()
         );
+    }
+
+    #[test]
+    fn error_tool_result_cancels_pending_control_and_background_child_is_marked() {
+        let mut adapter = Claude::default();
+        adapter.advance(Input::Start { prompt: "go" }).unwrap();
+        message(&mut adapter, initialized()).unwrap();
+
+        message(
+            &mut adapter,
+            json!({
+                "type": "control_request",
+                "request_id": "req-err",
+                "request": {
+                    "subtype": "can_use_tool",
+                    "tool_use_id": "tool-err",
+                    "tool_name": "Bash",
+                    "input": {"command": "echo 1"}
+                }
+            }),
+        )
+        .unwrap();
+        assert!(!adapter.is_child_interaction("req-err"));
+
+        let actions = message(
+            &mut adapter,
+            json!({
+                "type": "user",
+                "message": {
+                    "role": "user",
+                    "content": [{
+                        "type": "tool_result",
+                        "tool_use_id": "tool-err",
+                        "is_error": true,
+                        "content": "Permission cancelled"
+                    }]
+                }
+            }),
+        )
+        .unwrap();
+        assert!(matches!(
+            &actions[..],
+            [
+                Action::InteractionCancelled { id },
+                Action::Event(EventKind::ToolResult { is_error: true, .. })
+            ] if id == "req-err"
+        ));
+
+        // Non-error tool_result must NOT silently cancel an unanswered approval.
+        message(
+            &mut adapter,
+            json!({
+                "type": "control_request",
+                "request_id": "req-ok",
+                "request": {
+                    "subtype": "can_use_tool",
+                    "tool_use_id": "tool-ok",
+                    "tool_name": "Bash",
+                    "input": {"command": "echo 2"}
+                }
+            }),
+        )
+        .unwrap();
+        let non_error = message(
+            &mut adapter,
+            json!({
+                "type": "user",
+                "message": {
+                    "role": "user",
+                    "content": [{
+                        "type": "tool_result",
+                        "tool_use_id": "tool-ok",
+                        "is_error": false,
+                        "content": "ok"
+                    }]
+                }
+            }),
+        )
+        .unwrap();
+        assert!(
+            !non_error
+                .iter()
+                .any(|action| matches!(action, Action::InteractionCancelled { .. }))
+        );
+
+        // Background subagent control requests are tracked as child interactions.
+        message(
+            &mut adapter,
+            json!({
+                "type": "system",
+                "subtype": "task_started",
+                "task_id": "bg-agent-1",
+                "task_type": "local_agent",
+                "tool_use_id": "agent-tool-1",
+                "description": "background check"
+            }),
+        )
+        .unwrap();
+        message(
+            &mut adapter,
+            json!({
+                "type": "control_request",
+                "request_id": "req-bg",
+                "parent_tool_use_id": "agent-tool-1",
+                "request": {
+                    "subtype": "can_use_tool",
+                    "tool_use_id": "child-tool-1",
+                    "tool_name": "Bash",
+                    "input": {"command": "echo bg"}
+                }
+            }),
+        )
+        .unwrap();
+        assert!(adapter.is_child_interaction("req-bg"));
+    }
+
+    #[test]
+    fn generate_session_title_null_or_error_emits_http_fallback_when_description_recorded() {
+        let mut adapter = Claude::default();
+        adapter
+            .advance(Input::Start {
+                prompt: "Fix approval guard",
+            })
+            .unwrap();
+        message(
+            &mut adapter,
+            json!({
+                "type": "control_response",
+                "response": {
+                    "subtype": "success",
+                    "request_id": "latte-init",
+                    "response": {}
+                }
+            }),
+        )
+        .unwrap();
+        message(
+            &mut adapter,
+            json!({"type":"system","subtype":"init","session_id":"native-1","model":"relay-model"}),
+        )
+        .unwrap();
+        message(
+            &mut adapter,
+            json!({"type":"result","subtype":"success","result":"Fixed the guard."}),
+        )
+        .unwrap();
+
+        let fallback = message(
+            &mut adapter,
+            json!({
+                "type": "control_response",
+                "response": {
+                    "subtype": "success",
+                    "request_id": "latte-generate-title",
+                    "response": { "title": null }
+                }
+            }),
+        )
+        .unwrap();
+        assert!(matches!(
+            &fallback[..],
+            [Action::GenerateTitleFallback {
+                native_session_id,
+                description,
+                model,
+                fallback_notice: Some(notice),
+            }] if native_session_id == "native-1"
+                && description.contains("Fix approval guard")
+                && description.contains("Fixed the guard.")
+                && model.as_deref() == Some("relay-model")
+                && notice.contains("未返回有效标题")
+        ));
     }
 
     #[test]

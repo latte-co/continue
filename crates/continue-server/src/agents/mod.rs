@@ -10,6 +10,7 @@ pub(crate) mod codex_jobs;
 mod codex_skills;
 pub use codex_skills::{CommandSkillCache, NativeSkillEntry};
 pub(crate) mod codex_title;
+pub(crate) mod http_title;
 mod opencode;
 mod process_io;
 mod titles;

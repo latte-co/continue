@@ -1527,6 +1527,7 @@ impl TurnState {
                 Action::ApprovalReply { .. } => bail!("未处理的原生审批确认"),
                 Action::InteractionCancelled { .. } => bail!("未处理的原生交互取消"),
                 Action::GenerateTitle { .. } => bail!("未处理的标题生成请求"),
+                Action::GenerateTitleFallback { .. } => bail!("未处理的标题回退请求"),
                 Action::SourceUsed { id, name } => {
                     let sid = session_id.to_owned();
                     db_async(database, move |s| s.observe_tool(&sid, &id, &name)).await?
@@ -2337,10 +2338,33 @@ impl Process {
                     &description,
                     native_provider.as_ref(),
                 );
+                let http_fallback = if config.provider.is_some() {
+                    agents::http_title::resolve_target(
+                        &session.agent,
+                        &config,
+                        config.model.as_deref(),
+                    )
+                } else {
+                    None
+                };
                 self.title_job = Some(tokio::spawn(async move {
                     let result = match job {
                         Ok(job) => job.wait().await,
                         Err(error) => Err(error),
+                    };
+                    let result = match (result, http_fallback) {
+                        (Ok(title), _) => Ok(title),
+                        (Err(primary_err), Some(target)) => match agents::http_title::generate(
+                            target,
+                            description,
+                            config.environment.clone(),
+                        )
+                        .await
+                        {
+                            Ok(title) => Ok(title),
+                            Err(_) => Err(primary_err),
+                        },
+                        (Err(error), None) => Err(error),
                     };
                     let _ = db_async(&database, move |s| {
                         let session = s.session(&id)?;
@@ -2363,6 +2387,73 @@ impl Process {
                                         ),
                                     },
                                 )?;
+                            }
+                        }
+                        Ok(())
+                    })
+                    .await;
+                }));
+            } else if let Action::GenerateTitleFallback {
+                native_session_id,
+                description,
+                model,
+                fallback_notice,
+            } = action
+            {
+                let session = db(database, |s| s.session(id))?;
+                if self.title_job.is_some() || self.stopping || session.custom_title {
+                    continue;
+                }
+                let Some(target) = agents::http_title::resolve_target(
+                    &session.agent,
+                    &self.config,
+                    model.as_deref(),
+                ) else {
+                    if let Some(text) = fallback_notice {
+                        let text = self.config.redact(&text);
+                        db(database, |s| {
+                            s.event(id, EventKind::Notice { text })?;
+                            Ok(())
+                        })?;
+                    }
+                    continue;
+                };
+                let database = database.clone();
+                let id = id.to_owned();
+                let config = self.config.clone();
+                self.title_job = Some(tokio::spawn(async move {
+                    let result = agents::http_title::generate(
+                        target,
+                        description,
+                        config.environment.clone(),
+                    )
+                    .await;
+                    let _ = db_async(&database, move |s| {
+                        let session = s.session(&id)?;
+                        if session.custom_title
+                            || session.native_id.as_deref() != Some(&native_session_id)
+                        {
+                            return Ok(());
+                        }
+                        match result {
+                            Ok(title) => {
+                                s.sync_native_title(&id, &config.redact(&title), false)?;
+                            }
+                            Err(error) => {
+                                tracing::warn!(
+                                    target: "continue_server::runtime",
+                                    session_id = %id,
+                                    "HTTP title fallback failed: {}",
+                                    config.redact(&error.to_string())
+                                );
+                                if let Some(text) = fallback_notice {
+                                    s.event(
+                                        &id,
+                                        EventKind::Notice {
+                                            text: config.redact(&text),
+                                        },
+                                    )?;
+                                }
                             }
                         }
                         Ok(())
@@ -2550,13 +2641,34 @@ impl Process {
             write(stream.get_mut(), &bytes).await?;
         }
         if let Some((status, message)) = outcome {
-            if self
+            let mut orphaned: Vec<(String, String, bool)> = self
                 .state
                 .pending
-                .values()
-                .any(|interaction| !self.adapter.is_child_interaction(&interaction.native_id))
-            {
-                bail!("Agent 在审批完成前结束了本轮任务");
+                .iter()
+                .filter(|(_, interaction)| {
+                    !self.adapter.is_child_interaction(&interaction.native_id)
+                })
+                .map(|(request_id, interaction)| {
+                    (
+                        request_id.clone(),
+                        interaction.native_id.clone(),
+                        interaction.questions.is_some(),
+                    )
+                })
+                .collect();
+            orphaned.sort_by(|a, b| a.0.cmp(&b.0));
+            if !orphaned.is_empty() {
+                if status == Status::Failed {
+                    tracing::warn!(
+                        target: "continue_server::runtime",
+                        session_id = id,
+                        orphaned_count = orphaned.len(),
+                        "turn failed with pending foreground interactions; cancelling them to preserve the real error"
+                    );
+                    self.cancel_orphaned_interactions(database, id, orphaned)?;
+                } else {
+                    bail!("Agent 在审批完成前结束了本轮任务");
+                }
             }
             self.turn_active = false;
             self.active_request_id = None;
@@ -2775,6 +2887,41 @@ impl Process {
             Ok(())
         })?;
         self.state_after_interaction(database, id)
+    }
+    fn cancel_orphaned_interactions(
+        &mut self,
+        database: &Database,
+        id: &str,
+        orphaned: Vec<(String, String, bool)>,
+    ) -> Result<()> {
+        for (request_id, native_id, is_question) in orphaned {
+            if let Some(reply) = self
+                .approval_replies
+                .remove(&native_id)
+                .and_then(|pending| pending.reply)
+            {
+                let _ = reply.send(Err("本轮任务失败，原生交互已取消".into()));
+            }
+            self.state.pending.remove(&request_id);
+            let event = if is_question {
+                EventKind::QuestionResolved {
+                    request_id,
+                    answers: None,
+                    cancelled: Some(true),
+                }
+            } else {
+                EventKind::ApprovalResolved {
+                    request_id,
+                    allow: false,
+                    cancelled: Some(true),
+                }
+            };
+            db(database, |s| {
+                s.event(id, event)?;
+                Ok(())
+            })?;
+        }
+        Ok(())
     }
     fn clear_approval_replies(&mut self) {
         for pending in self.approval_replies.drain().map(|(_, pending)| pending) {
@@ -7482,6 +7629,261 @@ for raw in sys.stdin:
             Status::Stopped
         );
 
+        let _ = close(&database, &runs, &session.id, false).await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn failed_turn_with_pending_approval_cancels_card_preserves_real_error_and_reuses_process()
+     {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let cli_path = dir.path().join("mock-claude-approval-fail");
+        let pid_file = root.path().join("pids");
+        let script = format!(
+            r#"#!/usr/bin/env python3
+import json, os, sys
+
+with open({pid_file:?}, "a") as f:
+    f.write(f"{{os.getpid()}}\n")
+
+def emit(obj):
+    print(json.dumps(obj), flush=True)
+
+for raw in sys.stdin:
+    m = json.loads(raw)
+    if m.get("type") == "control_request":
+        subtype = m["request"]["subtype"]
+        rid = m["request_id"]
+        if subtype == "initialize":
+            emit({{"type": "control_response", "response": {{"subtype": "success", "request_id": rid, "response": {{}}}}}})
+        elif subtype == "end_session":
+            emit({{"type": "control_response", "response": {{"subtype": "success", "request_id": rid, "response": {{}}}}}})
+            sys.exit(0)
+        else:
+            emit({{"type": "control_response", "response": {{"subtype": "success", "request_id": rid, "response": {{}}}}}})
+    elif m.get("type") == "user":
+        content = m["message"]["content"]
+        emit({{"type": "system", "subtype": "init", "session_id": "native-fail-1"}})
+        if content == "fail-while-pending":
+            emit({{
+                "type": "control_request",
+                "request_id": "req-fail-1",
+                "request": {{
+                    "subtype": "can_use_tool",
+                    "tool_use_id": "tool-fail-1",
+                    "tool_name": "Bash",
+                    "input": {{"command": "echo hi"}}
+                }}
+            }})
+            emit({{"type": "result", "subtype": "error_during_execution", "is_error": True, "result": "upstream API timeout"}})
+        else:
+            emit({{"type": "assistant", "message": {{"content": [{{"type": "text", "text": "FOLLOWUP_OK"}}]}}}})
+            emit({{"type": "result", "subtype": "success", "is_error": False, "result": "FOLLOWUP_OK"}})
+"#
+        );
+        std::fs::write(&cli_path, script).unwrap();
+        let mut perms = std::fs::metadata(&cli_path).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&cli_path, perms).unwrap();
+
+        let store = Store::open(&dir.path().join("state.sqlite")).unwrap();
+        let project = store.add_project(root.path()).unwrap();
+        let mut session = store.create_session(project.id, "claude".into()).unwrap();
+        session.custom_title = true;
+        store.save(&session).unwrap();
+        let database = Arc::new(Mutex::new(store));
+        let runs: Runs = Arc::new(Mutex::new(HashMap::new()));
+        let launch_cfg = crate::providers::LaunchConfig {
+            environment: Default::default(),
+            traex_model: None,
+            provider: None,
+            model: None,
+            effort: None,
+            permission_mode: None,
+            settings_dir: dir.path().into(),
+        };
+
+        submit(
+            database.clone(),
+            runs.clone(),
+            cli_path.to_string_lossy().into_owned(),
+            session.clone(),
+            root.path().to_string_lossy().into_owned(),
+            SendTurn {
+                request_id: "r1".into(),
+                text: "fail-while-pending".into(),
+                model: None,
+                fingerprint: None,
+                config: launch_cfg.clone(),
+            },
+            true,
+        )
+        .await
+        .unwrap();
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let cur = db(&database, |s| s.session(&session.id)).unwrap();
+            if cur.status == Status::Failed {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "expected Failed status, got {:?}",
+                cur.status
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let (events, _) = db(&database, |s| s.events(&session.id, 0.0)).unwrap();
+        assert!(events.iter().any(|e| matches!(
+            &e.event,
+            EventKind::State {
+                status: Status::Failed,
+                message: Some(msg),
+            } if msg == "upstream API timeout"
+        )));
+        assert!(events.iter().any(|e| matches!(
+            &e.event,
+            EventKind::ApprovalResolved {
+                allow: false,
+                cancelled: Some(true),
+                ..
+            }
+        )));
+
+        // Follow-up turn must succeed on the exact same persistent process PID.
+        let cur = db(&database, |s| s.session(&session.id)).unwrap();
+        submit(
+            database.clone(),
+            runs.clone(),
+            cli_path.to_string_lossy().into_owned(),
+            cur,
+            root.path().to_string_lossy().into_owned(),
+            SendTurn {
+                request_id: "r2".into(),
+                text: "followup".into(),
+                model: None,
+                fingerprint: None,
+                config: launch_cfg,
+            },
+            true,
+        )
+        .await
+        .unwrap();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let cur = db(&database, |s| s.session(&session.id)).unwrap();
+            if cur.status == Status::Completed {
+                break;
+            }
+            assert!(tokio::time::Instant::now() < deadline);
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let pids: Vec<String> = std::fs::read_to_string(&pid_file)
+            .unwrap()
+            .lines()
+            .map(str::to_owned)
+            .collect();
+        assert_eq!(pids.len(), 1, "persistent agent process must be reused");
+
+        let _ = close(&database, &runs, &session.id, false).await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn completed_turn_with_unresolved_approval_still_fails_closed() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let cli_path = dir.path().join("mock-claude-approval-bypass");
+        let script = r#"#!/usr/bin/env python3
+import json, sys
+
+def emit(obj):
+    print(json.dumps(obj), flush=True)
+
+for raw in sys.stdin:
+    m = json.loads(raw)
+    if m.get("type") == "control_request":
+        rid = m["request_id"]
+        emit({"type": "control_response", "response": {"subtype": "success", "request_id": rid, "response": {}}})
+        if m["request"]["subtype"] == "end_session":
+            sys.exit(0)
+    elif m.get("type") == "user":
+        emit({"type": "system", "subtype": "init", "session_id": "native-bypass-1"})
+        emit({
+            "type": "control_request",
+            "request_id": "req-bypass-1",
+            "request": {
+                "subtype": "can_use_tool",
+                "tool_use_id": "tool-bypass-1",
+                "tool_name": "Bash",
+                "input": {"command": "echo bypass"}
+            }
+        })
+        emit({"type": "result", "subtype": "success", "is_error": False, "result": "done"})
+"#;
+        std::fs::write(&cli_path, script).unwrap();
+        let mut perms = std::fs::metadata(&cli_path).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&cli_path, perms).unwrap();
+
+        let store = Store::open(&dir.path().join("state.sqlite")).unwrap();
+        let project = store.add_project(root.path()).unwrap();
+        let mut session = store.create_session(project.id, "claude".into()).unwrap();
+        session.custom_title = true;
+        store.save(&session).unwrap();
+        let database = Arc::new(Mutex::new(store));
+        let runs: Runs = Arc::new(Mutex::new(HashMap::new()));
+        let launch_cfg = crate::providers::LaunchConfig {
+            environment: Default::default(),
+            traex_model: None,
+            provider: None,
+            model: None,
+            effort: None,
+            permission_mode: None,
+            settings_dir: dir.path().into(),
+        };
+
+        submit(
+            database.clone(),
+            runs.clone(),
+            cli_path.to_string_lossy().into_owned(),
+            session.clone(),
+            root.path().to_string_lossy().into_owned(),
+            SendTurn {
+                request_id: "r1".into(),
+                text: "bypass".into(),
+                model: None,
+                fingerprint: None,
+                config: launch_cfg,
+            },
+            true,
+        )
+        .await
+        .unwrap();
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let cur = db(&database, |s| s.session(&session.id)).unwrap();
+            if cur.status == Status::Failed {
+                break;
+            }
+            assert!(tokio::time::Instant::now() < deadline);
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let (events, _) = db(&database, |s| s.events(&session.id, 0.0)).unwrap();
+        assert!(events.iter().any(|e| matches!(
+            &e.event,
+            EventKind::State {
+                status: Status::Failed,
+                message: Some(msg),
+            } if msg.contains("审批完成前结束了本轮任务")
+        )));
         let _ = close(&database, &runs, &session.id, false).await;
     }
 }

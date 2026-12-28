@@ -605,3 +605,28 @@ fn slash_reference_gating_distinguishes_modern_commands_and_legacy_acp_skills() 
         [Action::Finished { failed: true, message: Some(msg) }] if msg.contains("请先移除项目引用")
     ));
 }
+
+#[test]
+fn failed_turn_clears_non_child_pending_interactions_while_retaining_child_interactions() {
+    let mut agent = adapter();
+    agent
+        .native_permissions
+        .insert("fg-perm".into(), "ses_1".into());
+    agent
+        .native_permissions
+        .insert("child-perm".into(), "ses_child".into());
+    agent.native_questions.insert("fg-q".into());
+    agent.native_questions.insert("child-q".into());
+    agent.child_interactions.insert("child-perm".into());
+    agent.child_interactions.insert("child-q".into());
+
+    let actions = agent.finish(true, Some("upstream failed".into()));
+    assert!(matches!(
+        actions.as_slice(),
+        [Action::Finished { failed: true, message: Some(msg) }] if msg == "upstream failed"
+    ));
+    assert!(!agent.native_permissions.contains_key("fg-perm"));
+    assert!(!agent.native_questions.contains("fg-q"));
+    assert!(agent.native_permissions.contains_key("child-perm"));
+    assert!(agent.native_questions.contains("child-q"));
+}
