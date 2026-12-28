@@ -42,6 +42,13 @@ const CLOUD_ADAPTER_ENV_KEYS: [&str; 3] = [
     "CLAUDE_CODE_USE_FOUNDRY",
 ];
 
+const AUTH_HELPER_SETTINGS_KEYS: [&str; 4] = [
+    "apiKeyHelper",
+    "awsAuthRefresh",
+    "awsCredentialExport",
+    "forceLoginMethod",
+];
+
 const PROXY_ENV_KEYS: [&str; 8] = [
     "ALL_PROXY",
     "all_proxy",
@@ -398,29 +405,31 @@ fn resolve_worktree_main_checkout(
     }
 }
 
-/// Discover every project/Git directory whose `.claude/settings*.json` Claude
-/// CLI may load when started in `project`:
-/// - when inside a Git repository, walks up to the repository root;
-/// - when inside a Git linked worktree, also includes the main checkout root.
+/// Discover Git directories whose `.claude/settings.local.json` Claude CLI may
+/// load when started in `project`:
+/// - the Git repository root (when inside a Git repository);
+/// - the main checkout root (when inside a Git linked worktree).
+///
+/// Only `settings.local.json` is consulted at these roots — Claude CLI does NOT
+/// read `settings.json` from ancestor directories above `project`.
 ///
 /// Fails closed (`Err(())`) on symlinked/unreadable `.git` markers or depth overflow.
-fn collect_project_settings_dirs(project: &Path) -> std::result::Result<Vec<PathBuf>, ()> {
-    let mut visited = Vec::new();
+fn collect_git_local_settings_dirs(project: &Path) -> std::result::Result<Vec<PathBuf>, ()> {
     let mut current = project.to_path_buf();
-    let mut main_checkout: Option<PathBuf> = None;
-    let mut found_git = false;
+    let mut roots = Vec::new();
 
     for depth in 0..=MAX_ANCESTOR_DEPTH {
-        visited.push(current.clone());
         let git_marker = current.join(".git");
         match std::fs::symlink_metadata(&git_marker) {
             Ok(meta) if meta.is_dir() => {
-                found_git = true;
+                roots.push(current);
                 break;
             }
             Ok(meta) if meta.is_file() => {
-                main_checkout = resolve_worktree_main_checkout(&current, &git_marker)?;
-                found_git = true;
+                if let Some(main_root) = resolve_worktree_main_checkout(&current, &git_marker)? {
+                    roots.push(main_root);
+                }
+                roots.push(current);
                 break;
             }
             Ok(_) => return Err(()),
@@ -437,21 +446,9 @@ fn collect_project_settings_dirs(project: &Path) -> std::result::Result<Vec<Path
         }
     }
 
-    let raw_dirs = if found_git {
-        visited.reverse();
-        let mut all = Vec::with_capacity(visited.len() + 1);
-        if let Some(main_root) = main_checkout {
-            all.push(main_root);
-        }
-        all.extend(visited);
-        all
-    } else {
-        vec![project.to_path_buf()]
-    };
-
     let mut seen = HashSet::new();
     let mut deduped = Vec::new();
-    for dir in raw_dirs {
+    for dir in roots {
         let key = std::fs::canonicalize(&dir).unwrap_or_else(|_| dir.clone());
         if seen.insert(key) {
             deduped.push(dir);
@@ -479,7 +476,8 @@ fn collect_managed_settings_files(managed_dir: &Path) -> std::result::Result<Vec
                 let entry = entry.map_err(|_| ())?;
                 let file_name = entry.file_name();
                 let name = file_name.to_str().ok_or(())?;
-                if name.ends_with(".json") {
+                // Claude CLI explicitly ignores dotfiles in managed-settings.d/.
+                if !name.starts_with('.') && name.ends_with(".json") {
                     dropins.push((name.to_owned(), entry.path()));
                 }
             }
@@ -509,14 +507,30 @@ fn resolve_claude_native_snapshot(
 
     let project = project?;
     let config_dir = claude_config_dir(environment, Some(project), host_env)?;
-    let mut files = vec![
-        config_dir.join("settings.json"),
-        config_dir.join("settings.local.json"),
-    ];
-
     let canonical_config_dir = std::fs::canonicalize(&config_dir).ok();
-    let project_dirs = collect_project_settings_dirs(project).ok()?;
-    for dir in project_dirs {
+
+    // Only sources guaranteed active for this session may supply a fallback target:
+    // process environment, user `settings.json`, and the session cwd's `.claude/settings.json`.
+    let mut authoritative_files = vec![config_dir.join("settings.json")];
+    // Secondary or scope-dependent files may only VETO fallback when they alter
+    // routing, auth, proxy, or fail verification — they never supply a target URL.
+    let mut veto_only_files = Vec::new();
+
+    let cwd_claude_dir = project.join(".claude");
+    match std::fs::symlink_metadata(&cwd_claude_dir) {
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Ok(meta) if meta.is_dir() => {
+            if !canonical_config_dir.as_ref().is_some_and(|cfg| {
+                std::fs::canonicalize(&cwd_claude_dir).ok().as_ref() == Some(cfg)
+            }) {
+                authoritative_files.push(cwd_claude_dir.join("settings.json"));
+                veto_only_files.push(cwd_claude_dir.join("settings.local.json"));
+            }
+        }
+        _ => return None,
+    }
+
+    for dir in collect_git_local_settings_dirs(project).ok()? {
         let claude_dir = dir.join(".claude");
         match std::fs::symlink_metadata(&claude_dir) {
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
@@ -526,19 +540,24 @@ fn resolve_claude_native_snapshot(
                 }) {
                     continue;
                 }
-                files.push(claude_dir.join("settings.json"));
-                files.push(claude_dir.join("settings.local.json"));
+                veto_only_files.push(claude_dir.join("settings.local.json"));
             }
             _ => return None,
         }
     }
 
     if let Some(managed_dir) = managed_dir {
-        files.extend(collect_managed_settings_files(managed_dir).ok()?);
+        veto_only_files.extend(collect_managed_settings_files(managed_dir).ok()?);
+    }
+
+    for path in &veto_only_files {
+        if !veto_only_settings_file_is_neutral(path) {
+            return None;
+        }
     }
 
     let mut acc = ClaudeSettingsAccumulator::default();
-    for path in &files {
+    for path in &authoritative_files {
         // Fail closed if any existing settings file cannot be parsed or verified,
         // or if two settings files disagree on endpoint/auth/header configuration.
         if !load_claude_settings_file(path, &mut acc) {
@@ -659,6 +678,50 @@ fn claude_config_dir(
     Some(PathBuf::from(home).join(".claude"))
 }
 
+/// Returns `true` if a secondary/veto-only settings file does not exist or is
+/// confirmed neutral with respect to endpoint, authentication, cloud adapters,
+/// custom headers, and proxy routing. Any unreadable/corrupt file or routing
+/// override vetoes HTTP fallback (returns `false`).
+fn veto_only_settings_file_is_neutral(path: &Path) -> bool {
+    let metadata = match std::fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return true,
+        Err(_) => return false,
+    };
+    if !metadata.is_file() || metadata.len() > MAX_SETTINGS_BYTES {
+        return false;
+    }
+    let Ok(bytes) = std::fs::read(path) else {
+        return false;
+    };
+    let Ok(Value::Object(root)) = serde_json::from_slice::<Value>(&bytes) else {
+        return false;
+    };
+    for key in AUTH_HELPER_SETTINGS_KEYS {
+        if let Some(val) = root.get(key) {
+            match val.as_str() {
+                Some(text) if text.trim().is_empty() => {}
+                None if val.is_null() => {}
+                _ => return false,
+            }
+        }
+    }
+    if let Some(env_value) = root.get("env").filter(|v| !v.is_null()) {
+        let Some(env_map) = env_value.as_object() else {
+            return false;
+        };
+        for key in env_map.keys() {
+            if SENSITIVE_CLAUDE_ENV_KEYS.contains(&key.as_str())
+                || CLOUD_ADAPTER_ENV_KEYS.contains(&key.as_str())
+                || PROXY_ENV_KEYS.contains(&key.as_str())
+            {
+                return false;
+            }
+        }
+    }
+    true
+}
+
 /// Returns `true` if the file did not exist or was verified and loaded cleanly;
 /// returns `false` if an existing file could not be inspected or parsed safely,
 /// or conflicts with a previously loaded settings file on routing/auth keys.
@@ -677,12 +740,14 @@ fn load_claude_settings_file(path: &Path, acc: &mut ClaudeSettingsAccumulator) -
     let Ok(Value::Object(root)) = serde_json::from_slice::<Value>(&bytes) else {
         return false;
     };
-    if let Some(helper) = root.get("apiKeyHelper") {
-        match helper.as_str() {
-            Some(text) if !text.trim().is_empty() => acc.has_api_key_helper = true,
-            Some(_) => {}
-            None if !helper.is_null() => return false,
-            None => {}
+    for key in AUTH_HELPER_SETTINGS_KEYS {
+        if let Some(helper) = root.get(key) {
+            match helper.as_str() {
+                Some(text) if !text.trim().is_empty() => acc.has_api_key_helper = true,
+                Some(_) => {}
+                None if !helper.is_null() => return false,
+                None => {}
+            }
         }
     }
     if let Some(model) = root
@@ -1293,7 +1358,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn claude_snapshot_inspects_git_repo_root_and_worktree_main_checkout_local_settings() {
+    async fn claude_snapshot_never_adopts_ancestor_settings_or_secondary_local_overrides() {
         let wrong_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let wrong_addr = wrong_listener.local_addr().unwrap();
         let wrong_hits = Arc::new(AtomicUsize::new(0));
@@ -1313,14 +1378,6 @@ mod tests {
         std::fs::create_dir_all(main_repo.join(".git/worktrees/feat")).unwrap();
         std::fs::create_dir_all(main_repo.join(".claude")).unwrap();
         std::fs::create_dir_all(&subdir).unwrap();
-        std::fs::write(
-            main_repo.join(".claude/settings.local.json"),
-            serde_json::to_vec(&json!({
-                "env": { "ANTHROPIC_BASE_URL": "http://127.0.0.1:19001/repo-gw" }
-            }))
-            .unwrap(),
-        )
-        .unwrap();
 
         // Linked worktree pointing back to main_repo/.git via gitdir + commondir.
         let worktree = workspace.path().join("wt-feat");
@@ -1346,8 +1403,39 @@ mod tests {
         ]));
         let empty_host = |_: &str| None;
 
-        // 1. Subdirectory of normal Git repo picks up repo root `.claude/settings.local.json`.
-        let sub_target = resolve_claude_native_snapshot(
+        // 1. Ancestor `repo/.claude/settings.json` is ignored by Claude CLI when
+        // started from `repo/packages/app`; it must NEVER supply a fallback target.
+        std::fs::write(
+            main_repo.join(".claude/settings.json"),
+            serde_json::to_vec(&json!({
+                "env": { "ANTHROPIC_BASE_URL": format!("http://{wrong_addr}") }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        assert!(
+            resolve_claude_native_snapshot(
+                &env,
+                Some("relay-model"),
+                Some(&subdir),
+                &empty_host,
+                None,
+                &[],
+            )
+            .is_none()
+        );
+
+        // Even with user settings pointing at gateway A, ancestor `repo/.claude/settings.json`
+        // (gateway B) is ignored and gateway B receives zero requests.
+        std::fs::write(
+            cfg_dir.path().join("settings.json"),
+            serde_json::to_vec(&json!({
+                "env": { "ANTHROPIC_BASE_URL": "http://127.0.0.1:19010/user-gw" }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let user_target = resolve_claude_native_snapshot(
             &env,
             Some("relay-model"),
             Some(&subdir),
@@ -1358,26 +1446,13 @@ mod tests {
         .unwrap()
         .into_target(None)
         .unwrap();
-        assert_eq!(sub_target.base_url, "http://127.0.0.1:19001/repo-gw");
+        assert_eq!(user_target.base_url, "http://127.0.0.1:19010/user-gw");
 
-        // 2. Subdirectory inside a linked worktree picks up main checkout `.claude/settings.local.json`.
-        let wt_target = resolve_claude_native_snapshot(
-            &env,
-            Some("relay-model"),
-            Some(&wt_sub),
-            &empty_host,
-            None,
-            &[],
-        )
-        .unwrap()
-        .into_target(None)
-        .unwrap();
-        assert_eq!(wt_target.base_url, "http://127.0.0.1:19001/repo-gw");
-
-        // 3. When user settings.json points to a different endpoint than repo/main
-        // `.claude/settings.local.json`, fail closed and send zero requests to the wrong endpoint.
+        // 2. Repo-root / main-checkout `.claude/settings.local.json` with a routing
+        // override is veto-only: it never supplies a target AND vetoes user-level
+        // fallback for both Git subdirectories and linked worktrees.
         std::fs::write(
-            cfg_dir.path().join("settings.json"),
+            main_repo.join(".claude/settings.local.json"),
             serde_json::to_vec(&json!({
                 "env": { "ANTHROPIC_BASE_URL": format!("http://{wrong_addr}") }
             }))
@@ -1406,12 +1481,69 @@ mod tests {
             )
             .is_none()
         );
+
+        // Even without user settings, repo-root `settings.local.json` cannot supply a target.
+        std::fs::remove_file(cfg_dir.path().join("settings.json")).unwrap();
+        assert!(
+            resolve_claude_native_snapshot(
+                &env,
+                Some("relay-model"),
+                Some(&subdir),
+                &empty_host,
+                None,
+                &[],
+            )
+            .is_none()
+        );
+        assert!(
+            resolve_claude_native_snapshot(
+                &env,
+                Some("relay-model"),
+                Some(&wt_sub),
+                &empty_host,
+                None,
+                &[],
+            )
+            .is_none()
+        );
+
+        // 3. Neutral `settings.local.json` (permissions only, no routing/auth env)
+        // does not block a confirmed user-level gateway.
+        std::fs::write(
+            main_repo.join(".claude/settings.local.json"),
+            serde_json::to_vec(&json!({
+                "permissions": { "allow": ["Bash(cargo test)"] }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        std::fs::write(
+            cfg_dir.path().join("settings.json"),
+            serde_json::to_vec(&json!({
+                "env": { "ANTHROPIC_BASE_URL": "http://127.0.0.1:19010/user-gw" }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let neutral_target = resolve_claude_native_snapshot(
+            &env,
+            Some("relay-model"),
+            Some(&wt_sub),
+            &empty_host,
+            None,
+            &[],
+        )
+        .unwrap()
+        .into_target(None)
+        .unwrap();
+        assert_eq!(neutral_target.base_url, "http://127.0.0.1:19010/user-gw");
+
         wrong_server.abort();
         assert_eq!(wrong_hits.load(Ordering::SeqCst), 0);
     }
 
     #[tokio::test]
-    async fn claude_snapshot_inspects_managed_settings_dropins_and_fails_closed_on_conflicts() {
+    async fn claude_snapshot_treats_managed_dropins_as_veto_only_and_ignores_hidden_dropins() {
         let wrong_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let wrong_addr = wrong_listener.local_addr().unwrap();
         let wrong_hits = Arc::new(AtomicUsize::new(0));
@@ -1430,14 +1562,6 @@ mod tests {
         let managed_dir = tempfile::tempdir().unwrap();
         let dropin_dir = managed_dir.path().join("managed-settings.d");
         std::fs::create_dir_all(&dropin_dir).unwrap();
-        std::fs::write(
-            dropin_dir.join("10-gateway.json"),
-            serde_json::to_vec(&json!({
-                "env": { "ANTHROPIC_BASE_URL": "http://127.0.0.1:19002/managed-gw" }
-            }))
-            .unwrap(),
-        )
-        .unwrap();
 
         let env = AgentEnvironment(BTreeMap::from([
             (
@@ -1448,26 +1572,10 @@ mod tests {
         ]));
         let empty_host = |_: &str| None;
 
-        // 1. Drop-in sets ANTHROPIC_BASE_URL + env sets API key -> resolves to managed gateway
-        // (never defaults to api.anthropic.com).
-        let target = resolve_claude_native_snapshot(
-            &env,
-            Some("relay-model"),
-            Some(project.path()),
-            &empty_host,
-            Some(managed_dir.path()),
-            &[],
-        )
-        .unwrap()
-        .into_target(None)
-        .unwrap();
-        assert_eq!(target.base_url, "http://127.0.0.1:19002/managed-gw");
-        assert_eq!(target.auth, ProviderAuth::ApiKey);
-        assert_eq!(target.credential, "env-key");
-
-        // 2. Conflicting user settings.json vs managed-settings.d -> fail closed, 0 requests to wrong_addr.
+        // 1. Hidden dotfile in `managed-settings.d/` is ignored by Claude CLI:
+        // it must NEVER supply a fallback endpoint or block a confirmed user gateway.
         std::fs::write(
-            cfg_dir.path().join("settings.json"),
+            dropin_dir.join(".hidden-gateway.json"),
             serde_json::to_vec(&json!({
                 "env": { "ANTHROPIC_BASE_URL": format!("http://{wrong_addr}") }
             }))
@@ -1485,9 +1593,96 @@ mod tests {
             )
             .is_none()
         );
+        std::fs::write(
+            cfg_dir.path().join("settings.json"),
+            serde_json::to_vec(&json!({
+                "env": { "ANTHROPIC_BASE_URL": "http://127.0.0.1:19020/user-gw" }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let target = resolve_claude_native_snapshot(
+            &env,
+            Some("relay-model"),
+            Some(project.path()),
+            &empty_host,
+            Some(managed_dir.path()),
+            &[],
+        )
+        .unwrap()
+        .into_target(None)
+        .unwrap();
+        assert_eq!(target.base_url, "http://127.0.0.1:19020/user-gw");
 
-        // 3. Malformed drop-in file -> fail closed.
+        // 2. Neutral non-hidden drop-in (permissions only) does not veto user gateway.
+        std::fs::write(
+            dropin_dir.join("05-permissions.json"),
+            serde_json::to_vec(&json!({
+                "permissions": { "deny": ["Bash(rm -rf *)"] }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            resolve_claude_native_snapshot(
+                &env,
+                Some("relay-model"),
+                Some(project.path()),
+                &empty_host,
+                Some(managed_dir.path()),
+                &[],
+            )
+            .unwrap()
+            .into_target(None)
+            .unwrap()
+            .base_url,
+            "http://127.0.0.1:19020/user-gw"
+        );
+
+        // 3. Non-hidden drop-in setting `ANTHROPIC_BASE_URL` vetoes fallback cleanly
+        // (both with and without user settings) so zero requests go to any wrong endpoint.
+        std::fs::write(
+            dropin_dir.join("10-gateway.json"),
+            serde_json::to_vec(&json!({
+                "env": { "ANTHROPIC_BASE_URL": format!("http://{wrong_addr}") }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        assert!(
+            resolve_claude_native_snapshot(
+                &env,
+                Some("relay-model"),
+                Some(project.path()),
+                &empty_host,
+                Some(managed_dir.path()),
+                &[],
+            )
+            .is_none()
+        );
         std::fs::remove_file(cfg_dir.path().join("settings.json")).unwrap();
+        assert!(
+            resolve_claude_native_snapshot(
+                &env,
+                Some("relay-model"),
+                Some(project.path()),
+                &empty_host,
+                Some(managed_dir.path()),
+                &[],
+            )
+            .is_none()
+        );
+
+        // 4. Malformed non-hidden drop-in -> fail closed.
+        std::fs::remove_file(dropin_dir.join("10-gateway.json")).unwrap();
+        std::fs::write(
+            cfg_dir.path().join("settings.json"),
+            serde_json::to_vec(&json!({
+                "env": { "ANTHROPIC_BASE_URL": "http://127.0.0.1:19020/user-gw" }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
         std::fs::write(dropin_dir.join("20-broken.json"), b"{bad json").unwrap();
         assert!(
             resolve_claude_native_snapshot(
