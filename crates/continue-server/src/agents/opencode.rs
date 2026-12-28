@@ -888,7 +888,8 @@ impl OpenCode {
             self.native_questions.len() < 32 && self.native_questions.insert(id.into()),
             "OpenCode 问题重复或数量超出限制"
         );
-        if child.is_some() {
+        let is_child = child.is_some();
+        if is_child {
             self.child_interactions.insert(id.into());
         }
         Ok(vec![Action::Question {
@@ -901,6 +902,7 @@ impl OpenCode {
             }),
             input: json!({}),
             questions,
+            is_child,
         }])
     }
 
@@ -959,6 +961,7 @@ impl OpenCode {
             input: Value::Object(input),
             reason: None,
             blocked_path: None,
+            is_child: child,
         }])
     }
 
@@ -1010,10 +1013,11 @@ impl OpenCode {
                 if !title.trim().is_empty() && title.chars().count() <= 200 =>
             {
                 let trimmed = title.trim();
-                if !trimmed.starts_with("New session - ") {
-                    self.native_title_seen = true;
-                    self.title_context = None;
+                if trimmed.starts_with("New session - ") {
+                    return vec![];
                 }
+                self.native_title_seen = true;
+                self.title_context = None;
                 vec![Action::GeneratedTitle {
                     native_session_id: session.clone(),
                     title: title.into(),
@@ -1799,7 +1803,8 @@ impl OpenCode {
                 reject,
             },
         );
-        if child.is_some() {
+        let is_child = child.is_some();
+        if is_child {
             self.child_interactions.insert(key.clone());
         }
         let tool_use_id = string(tool, "toolCallId").ok().map(str::to_owned);
@@ -1825,6 +1830,7 @@ impl OpenCode {
             input: Value::Object(input),
             reason: None,
             blocked_path: None,
+            is_child,
         }])
     }
 
@@ -1881,11 +1887,11 @@ impl OpenCode {
             "OpenCode 表单请求重复或数量超出限制"
         );
         self.questions.insert(key.clone(), form);
-        if params["toolCallId"]
+        let is_child = params["toolCallId"]
             .as_str()
             .and_then(|id| id.split_once(':'))
-            .is_some_and(|(id, _)| self.children.contains_key(id))
-        {
+            .is_some_and(|(id, _)| self.children.contains_key(id));
+        if is_child {
             self.child_interactions.insert(key.clone());
         }
         Ok(vec![Action::Question {
@@ -1893,6 +1899,7 @@ impl OpenCode {
             tool_use_id: string(params, "toolCallId").ok().map(str::to_owned),
             input: json!({}),
             questions,
+            is_child,
         }])
     }
 }
@@ -1987,10 +1994,6 @@ impl AgentAdapter for OpenCode {
             || (self.native_execution_open && self.autonomous_inbox_delivered)
             || self.possible_followup
             || self.children.values().any(|active| *active)
-    }
-
-    fn is_child_interaction(&self, id: &str) -> bool {
-        self.child_interactions.contains(id)
     }
 
     fn awaits_approval_reply(&self, id: &str) -> bool {

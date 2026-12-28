@@ -970,6 +970,7 @@ impl AppServer {
                     input,
                     reason,
                     blocked_path: None,
+                    is_child: false,
                 }])
             }
             "item/tool/requestUserInput" => {
@@ -983,6 +984,7 @@ impl AppServer {
                     tool_use_id,
                     input: original,
                     questions,
+                    is_child: false,
                 }])
             }
             _ => Ok(vec![write(
@@ -1020,9 +1022,7 @@ impl AppServer {
                 return Ok(vec![]);
             }
             let raw = params["name"].as_str().unwrap_or_default();
-            let extracted = super::titles::valid(raw)
-                .map(str::to_owned)
-                .or_else(|| super::titles::extract_title(raw));
+            let extracted = super::titles::extract_title(raw);
             return Ok(match extracted {
                 Some(title) => vec![Action::GeneratedTitle {
                     native_session_id: self.thread.clone().expect("checked thread"),
@@ -3231,6 +3231,48 @@ mod tests {
         );
         assert!(agent.approvals.is_empty());
         assert!(agent.questions.is_empty());
+    }
+    #[test]
+    fn thread_name_generated_unwraps_json_and_rejects_non_title_json_objects() {
+        let mut agent = opened();
+        agent.generating_title = true;
+        let unwrapped = message(
+            &mut agent,
+            json!({
+                "method": "thread/name/generated",
+                "params": {"threadId": "t", "turnId": "latte-generate-title", "name": r#"{"title":"Fix login"}"#}
+            }),
+        );
+        assert!(matches!(
+            &unwrapped[..],
+            [Action::GeneratedTitle { title, .. }] if title == "Fix login"
+        ));
+
+        agent.generating_title = true;
+        let quoted = message(
+            &mut agent,
+            json!({
+                "method": "thread/name/generated",
+                "params": {"threadId": "t", "turnId": "latte-generate-title", "name": r#""Fix quoted""#}
+            }),
+        );
+        assert!(matches!(
+            &quoted[..],
+            [Action::GeneratedTitle { title, .. }] if title == "Fix quoted"
+        ));
+
+        agent.generating_title = true;
+        let rejected = message(
+            &mut agent,
+            json!({
+                "method": "thread/name/generated",
+                "params": {"threadId": "t", "turnId": "latte-generate-title", "name": r#"{"error":"bad"}"#}
+            }),
+        );
+        assert!(matches!(
+            &rejected[..],
+            [Action::Event(EventKind::Notice { text })] if text.contains("未返回有效标题")
+        ));
     }
     #[test]
     fn interrupted_steers_are_not_reported_as_processed_and_startup_is_explicit() {

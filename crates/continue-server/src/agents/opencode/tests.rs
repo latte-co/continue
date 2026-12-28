@@ -630,3 +630,40 @@ fn failed_turn_clears_non_child_pending_interactions_while_retaining_child_inter
     assert!(agent.native_permissions.contains_key("child-perm"));
     assert!(agent.native_questions.contains("child-q"));
 }
+
+#[test]
+fn placeholder_session_title_is_ignored_so_reopen_never_overwrites_generated_title() {
+    let mut agent = adapter();
+    let reopen_placeholder = agent
+        .sideband(
+            &json!({
+                "type": "reply",
+                "id": "title",
+                "title": "New session - 2026-12-28T10:00:00.000Z"
+            })
+            .to_string(),
+        )
+        .unwrap();
+    assert!(reopen_placeholder.is_empty());
+    assert!(!agent.native_title_seen);
+
+    let event_placeholder = event(
+        &mut agent,
+        "session.renamed",
+        json!({"title": "New session - 2026-12-28T10:00:01.000Z"}),
+    );
+    assert!(event_placeholder.is_empty());
+    assert!(!agent.native_title_seen);
+
+    let real = event(
+        &mut agent,
+        "session.renamed",
+        json!({"title": "Fix OpenCode auto title"}),
+    );
+    assert!(matches!(
+        real.as_slice(),
+        [Action::GeneratedTitle { native_session_id, title }]
+            if native_session_id == "ses_test" && title == "Fix OpenCode auto title"
+    ));
+    assert!(agent.native_title_seen);
+}

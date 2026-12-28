@@ -1380,6 +1380,7 @@ struct PendingInteraction {
     original_input: Value,
     questions: Option<Vec<continue_protocol::UserQuestion>>,
     deny_only: bool,
+    is_child: bool,
 }
 #[derive(Default)]
 struct TurnState {
@@ -1725,6 +1726,7 @@ impl TurnState {
                     tool_use_id,
                     input,
                     questions,
+                    is_child,
                 } => {
                     self.flush_text(database, session_id, "").await?;
                     self.flush_main_events(database, session_id).await?;
@@ -1739,6 +1741,7 @@ impl TurnState {
                             original_input: input,
                             questions: Some(questions.clone()),
                             deny_only: false,
+                            is_child,
                         },
                     );
                     let redacted_event = config.redact_event(EventKind::Question {
@@ -1760,6 +1763,7 @@ impl TurnState {
                     input: original,
                     reason,
                     blocked_path,
+                    is_child,
                 } => {
                     self.flush_text(database, session_id, "").await?;
                     self.flush_main_events(database, session_id).await?;
@@ -1787,6 +1791,7 @@ impl TurnState {
                             original_input: original,
                             questions: None,
                             deny_only,
+                            is_child,
                         },
                     );
                     let sid = session_id.to_owned();
@@ -1840,6 +1845,11 @@ struct Process {
     adapter: Box<dyn agents::AgentAdapter>,
     binary: String,
     title_job: Option<tokio::task::JoinHandle<()>>,
+    /// Immutable endpoint/credential snapshot captured when this process was launched.
+    title_snapshot: Option<agents::http_title::HttpTitleSnapshot>,
+    /// Monotonic fence incremented whenever a native title or cancellation supersedes in-flight title jobs.
+    title_generation: Arc<std::sync::atomic::AtomicU64>,
+    native_title_received: bool,
     prediction_owner: String,
     prediction_turn: Option<crate::predictions::TurnContext>,
     prediction_job: Option<tokio::task::JoinHandle<()>>,
@@ -2138,6 +2148,11 @@ impl Process {
         request_id: Option<&str>,
         mut adapter: Box<dyn agents::AgentAdapter>,
     ) -> Result<Self> {
+        let title_snapshot = agents::http_title::snapshot_launch_target(
+            &session.agent,
+            &config,
+            Some(std::path::Path::new(agent_cwd)),
+        );
         let prepared = adapter.command(binary, agent_cwd, session.native_id.as_deref(), &config)?;
         let transport = if adapter.transport_lifetime() == agents::TransportLifetime::Persistent {
             Some(Self::spawn_transport(
@@ -2160,6 +2175,9 @@ impl Process {
             adapter,
             binary: binary.into(),
             title_job: None,
+            title_snapshot,
+            title_generation: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            native_title_received: false,
             prediction_owner: session.id.clone(),
             prediction_turn: None,
             prediction_job: None,
@@ -2320,7 +2338,11 @@ impl Process {
             } = action
             {
                 let session = db(database, |s| s.session(id))?;
-                if self.title_job.is_some() || self.stopping || session.custom_title {
+                if self.title_job.is_some()
+                    || self.stopping
+                    || session.custom_title
+                    || self.native_title_received
+                {
                     continue;
                 }
                 let database = database.clone();
@@ -2329,6 +2351,13 @@ impl Process {
                 let path = self.path.clone();
                 let mut config = self.config.clone();
                 config.model = model;
+                let http_fallback = if config.provider.is_some() {
+                    self.title_snapshot
+                        .clone()
+                        .and_then(|snap| snap.into_target(config.model.as_deref()))
+                } else {
+                    None
+                };
                 let job = agents::codex_title::start_generate(
                     &session.agent,
                     &id,
@@ -2337,36 +2366,19 @@ impl Process {
                     &config,
                     &description,
                     native_provider.as_ref(),
+                    http_fallback,
                 );
-                let http_fallback = if config.provider.is_some() {
-                    agents::http_title::resolve_target(
-                        &session.agent,
-                        &config,
-                        config.model.as_deref(),
-                    )
-                } else {
-                    None
-                };
+                let title_generation = self.title_generation.clone();
+                let expected_gen = title_generation.load(Ordering::SeqCst);
                 self.title_job = Some(tokio::spawn(async move {
                     let result = match job {
                         Ok(job) => job.wait().await,
                         Err(error) => Err(error),
                     };
-                    let result = match (result, http_fallback) {
-                        (Ok(title), _) => Ok(title),
-                        (Err(primary_err), Some(target)) => match agents::http_title::generate(
-                            target,
-                            description,
-                            config.environment.clone(),
-                        )
-                        .await
-                        {
-                            Ok(title) => Ok(title),
-                            Err(_) => Err(primary_err),
-                        },
-                        (Err(error), None) => Err(error),
-                    };
                     let _ = db_async(&database, move |s| {
+                        if title_generation.load(Ordering::SeqCst) != expected_gen {
+                            return Ok(());
+                        }
                         let session = s.session(&id)?;
                         if session.custom_title
                             || session.native_id.as_deref() != Some(&native_session_id)
@@ -2401,14 +2413,18 @@ impl Process {
             } = action
             {
                 let session = db(database, |s| s.session(id))?;
-                if self.title_job.is_some() || self.stopping || session.custom_title {
+                if self.title_job.is_some()
+                    || self.stopping
+                    || session.custom_title
+                    || self.native_title_received
+                {
                     continue;
                 }
-                let Some(target) = agents::http_title::resolve_target(
-                    &session.agent,
-                    &self.config,
-                    model.as_deref(),
-                ) else {
+                let Some(target) = self
+                    .title_snapshot
+                    .clone()
+                    .and_then(|snap| snap.into_target(model.as_deref()))
+                else {
                     if let Some(text) = fallback_notice {
                         let text = self.config.redact(&text);
                         db(database, |s| {
@@ -2421,14 +2437,14 @@ impl Process {
                 let database = database.clone();
                 let id = id.to_owned();
                 let config = self.config.clone();
+                let title_generation = self.title_generation.clone();
+                let expected_gen = title_generation.load(Ordering::SeqCst);
                 self.title_job = Some(tokio::spawn(async move {
-                    let result = agents::http_title::generate(
-                        target,
-                        description,
-                        config.environment.clone(),
-                    )
-                    .await;
+                    let result = agents::http_title::generate(target, description).await;
                     let _ = db_async(&database, move |s| {
+                        if title_generation.load(Ordering::SeqCst) != expected_gen {
+                            return Ok(());
+                        }
                         let session = s.session(&id)?;
                         if session.custom_title
                             || session.native_id.as_deref() != Some(&native_session_id)
@@ -2462,6 +2478,7 @@ impl Process {
                 }));
             } else if let Action::TitleRenamed(result) = action {
                 if result.is_ok() {
+                    self.native_title_received = true;
                     self.cancel_title().await;
                 }
                 let result = result.and_then(|title| {
@@ -2531,7 +2548,18 @@ impl Process {
                     self.cancel_interaction(database, id, request_id, is_question)?;
                 }
             } else {
-                if matches!(&action, Action::NativeName(_)) {
+                if let Action::NativeName(_) = &action {
+                    self.native_title_received = true;
+                    self.cancel_title().await;
+                } else if let Action::GeneratedTitle {
+                    native_session_id,
+                    title,
+                } = &action
+                    && !title.trim().is_empty()
+                    && db(database, |s| Ok(s.session(id)?.native_id))?.as_deref()
+                        == Some(native_session_id.as_str())
+                {
+                    self.native_title_received = true;
                     self.cancel_title().await;
                 }
                 remaining.push(action);
@@ -2645,9 +2673,7 @@ impl Process {
                 .state
                 .pending
                 .iter()
-                .filter(|(_, interaction)| {
-                    !self.adapter.is_child_interaction(&interaction.native_id)
-                })
+                .filter(|(_, interaction)| !interaction.is_child)
                 .map(|(request_id, interaction)| {
                     (
                         request_id.clone(),
@@ -2955,6 +2981,7 @@ impl Process {
         }
     }
     async fn cancel_title(&mut self) {
+        self.title_generation.fetch_add(1, Ordering::SeqCst);
         agents::codex_jobs::registry().cancel_titles(&self.prediction_owner);
         if let Some(job) = self.title_job.take() {
             job.abort();
@@ -7885,5 +7912,513 @@ for raw in sys.stdin:
             } if msg.contains("审批完成前结束了本轮任务")
         )));
         let _ = close(&database, &runs, &session.id, false).await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn same_batch_parent_completion_and_child_cancel_completes_cleanly_and_reuses_process() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let pid_file = dir.path().join("pids.txt");
+        let gate_file = dir.path().join("release-batch");
+        let cli_path = dir.path().join("mock-claude-same-batch-child-cancel");
+        let script = format!(
+            r#"#!/usr/bin/env python3
+import json, os, sys, time
+
+pid_file = {pid_file:?}
+gate_file = {gate_file:?}
+with open(pid_file, "a") as f:
+    f.write(f"{{os.getpid()}}\n")
+
+turn = 0
+for raw in sys.stdin:
+    m = json.loads(raw)
+    if m.get("type") == "control_request":
+        rid = m["request_id"]
+        print(json.dumps({{"type": "control_response", "response": {{"subtype": "success", "request_id": rid, "response": {{}}}}}}), flush=True)
+        if m["request"]["subtype"] == "end_session":
+            sys.exit(0)
+    elif m.get("type") == "user":
+        turn += 1
+        if turn == 1:
+            print(json.dumps({{"type": "system", "subtype": "init", "session_id": "native-same-batch"}}), flush=True)
+            print(json.dumps({{
+                "type": "system",
+                "subtype": "task_started",
+                "task_id": "bg-agent-1",
+                "task_type": "local_agent",
+                "tool_use_id": "agent-tool-1",
+                "description": "background audit"
+            }}), flush=True)
+            print(json.dumps({{
+                "type": "control_request",
+                "request_id": "req-bg-1",
+                "parent_tool_use_id": "agent-tool-1",
+                "request": {{
+                    "subtype": "can_use_tool",
+                    "agent_id": "bg-agent-1",
+                    "tool_use_id": "child-tool-1",
+                    "tool_name": "Bash",
+                    "input": {{"command": "echo bg"}}
+                }}
+            }}), flush=True)
+            while not os.path.exists(gate_file):
+                time.sleep(0.01)
+            # Emit parent foreground completion AND child result in one single write
+            # so runtime decodes both lines in the same stdout batch before apply().
+            payload = (
+                json.dumps({{"type": "result", "subtype": "success", "is_error": False, "result": "parent done"}}) + "\n" +
+                json.dumps({{"type": "result", "subtype": "success", "parent_tool_use_id": "agent-tool-1", "is_error": False, "result": "child done"}}) + "\n"
+            )
+            sys.stdout.write(payload)
+            sys.stdout.flush()
+        else:
+            print(json.dumps({{"type": "result", "subtype": "success", "is_error": False, "result": "turn 2 ok"}}), flush=True)
+"#,
+            pid_file = pid_file.to_string_lossy().as_ref(),
+            gate_file = gate_file.to_string_lossy().as_ref(),
+        );
+        std::fs::write(&cli_path, script).unwrap();
+        let mut perms = std::fs::metadata(&cli_path).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&cli_path, perms).unwrap();
+
+        let store = Store::open(&dir.path().join("state.sqlite")).unwrap();
+        let project = store.add_project(root.path()).unwrap();
+        let mut session = store.create_session(project.id, "claude".into()).unwrap();
+        session.custom_title = true;
+        store.save(&session).unwrap();
+        let database = Arc::new(Mutex::new(store));
+        let runs: Runs = Arc::new(Mutex::new(HashMap::new()));
+        let launch_cfg = crate::providers::LaunchConfig {
+            environment: Default::default(),
+            traex_model: None,
+            provider: None,
+            model: None,
+            effort: None,
+            permission_mode: None,
+            settings_dir: dir.path().into(),
+        };
+
+        submit(
+            database.clone(),
+            runs.clone(),
+            cli_path.to_string_lossy().into_owned(),
+            session.clone(),
+            root.path().to_string_lossy().into_owned(),
+            SendTurn {
+                request_id: "r1".into(),
+                text: "turn 1".into(),
+                model: None,
+                fingerprint: None,
+                config: launch_cfg.clone(),
+            },
+            true,
+        )
+        .await
+        .unwrap();
+
+        // Wait until the child approval is persisted in Waiting state.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let cur = db(&database, |s| s.session(&session.id)).unwrap();
+            if cur.status == Status::Waiting {
+                break;
+            }
+            assert!(tokio::time::Instant::now() < deadline);
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        std::fs::write(&gate_file, "go").unwrap();
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let cur = db(&database, |s| s.session(&session.id)).unwrap();
+            assert_ne!(cur.status, Status::Failed, "parent turn must not fail");
+            if cur.status == Status::Completed {
+                break;
+            }
+            assert!(tokio::time::Instant::now() < deadline);
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+
+        let (events, _) = db(&database, |s| s.events(&session.id, 0.0)).unwrap();
+        assert!(events.iter().any(|e| matches!(
+            &e.event,
+            EventKind::ApprovalResolved {
+                allow: false,
+                cancelled: Some(true),
+                ..
+            }
+        )));
+
+        // Turn 2 must reuse the same persistent process.
+        submit(
+            database.clone(),
+            runs.clone(),
+            cli_path.to_string_lossy().into_owned(),
+            db(&database, |s| s.session(&session.id)).unwrap(),
+            root.path().to_string_lossy().into_owned(),
+            SendTurn {
+                request_id: "r2".into(),
+                text: "turn 2".into(),
+                model: None,
+                fingerprint: None,
+                config: launch_cfg,
+            },
+            true,
+        )
+        .await
+        .unwrap();
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let cur = db(&database, |s| s.session(&session.id)).unwrap();
+            let (evs, _) = db(&database, |s| s.events(&session.id, 0.0)).unwrap();
+            let saw_t2 = evs.iter().any(
+                |e| matches!(&e.event, EventKind::Text { text } if text.contains("turn 2 ok")),
+            );
+            if cur.status == Status::Completed && saw_t2 {
+                break;
+            }
+            assert!(tokio::time::Instant::now() < deadline);
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let pids: Vec<String> = std::fs::read_to_string(&pid_file)
+            .unwrap()
+            .lines()
+            .map(str::to_owned)
+            .collect();
+        assert_eq!(pids.len(), 1, "parent Claude process must be reused");
+        let _ = close(&database, &runs, &session.id, false).await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn background_child_task_notification_after_parent_finish_clears_approval_and_reuses_process()
+     {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let pid_file = dir.path().join("pids.txt");
+        let gate_file = dir.path().join("release-notif");
+        let cli_path = dir.path().join("mock-claude-child-task-notif");
+        let script = format!(
+            r#"#!/usr/bin/env python3
+import json, os, sys, time
+
+pid_file = {pid_file:?}
+gate_file = {gate_file:?}
+with open(pid_file, "a") as f:
+    f.write(f"{{os.getpid()}}\n")
+
+turn = 0
+for raw in sys.stdin:
+    m = json.loads(raw)
+    if m.get("type") == "control_request":
+        rid = m["request_id"]
+        print(json.dumps({{"type": "control_response", "response": {{"subtype": "success", "request_id": rid, "response": {{}}}}}}), flush=True)
+        if m["request"]["subtype"] == "end_session":
+            sys.exit(0)
+    elif m.get("type") == "user":
+        turn += 1
+        if turn == 1:
+            print(json.dumps({{"type": "system", "subtype": "init", "session_id": "native-multi-batch"}}), flush=True)
+            print(json.dumps({{
+                "type": "system",
+                "subtype": "task_started",
+                "task_id": "bg-agent-2",
+                "task_type": "local_agent",
+                "tool_use_id": "agent-tool-2",
+                "description": "background audit 2"
+            }}), flush=True)
+            print(json.dumps({{
+                "type": "control_request",
+                "request_id": "req-bg-2",
+                "parent_tool_use_id": "agent-tool-2",
+                "request": {{
+                    "subtype": "can_use_tool",
+                    "agent_id": "bg-agent-2",
+                    "tool_use_id": "child-tool-2",
+                    "tool_name": "Bash",
+                    "input": {{"command": "echo bg2"}}
+                }}
+            }}), flush=True)
+            print(json.dumps({{"type": "result", "subtype": "success", "is_error": False, "result": "parent done"}}), flush=True)
+            while not os.path.exists(gate_file):
+                time.sleep(0.01)
+            print(json.dumps({{
+                "type": "system",
+                "subtype": "task_notification",
+                "task_id": "bg-agent-2",
+                "status": "completed",
+                "summary": "background finished"
+            }}), flush=True)
+        else:
+            print(json.dumps({{"type": "result", "subtype": "success", "is_error": False, "result": "turn 2 ok"}}), flush=True)
+"#,
+            pid_file = pid_file.to_string_lossy().as_ref(),
+            gate_file = gate_file.to_string_lossy().as_ref(),
+        );
+        std::fs::write(&cli_path, script).unwrap();
+        let mut perms = std::fs::metadata(&cli_path).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&cli_path, perms).unwrap();
+
+        let store = Store::open(&dir.path().join("state.sqlite")).unwrap();
+        let project = store.add_project(root.path()).unwrap();
+        let mut session = store.create_session(project.id, "claude".into()).unwrap();
+        session.custom_title = true;
+        store.save(&session).unwrap();
+        let database = Arc::new(Mutex::new(store));
+        let runs: Runs = Arc::new(Mutex::new(HashMap::new()));
+        let launch_cfg = crate::providers::LaunchConfig {
+            environment: Default::default(),
+            traex_model: None,
+            provider: None,
+            model: None,
+            effort: None,
+            permission_mode: None,
+            settings_dir: dir.path().into(),
+        };
+
+        submit(
+            database.clone(),
+            runs.clone(),
+            cli_path.to_string_lossy().into_owned(),
+            session.clone(),
+            root.path().to_string_lossy().into_owned(),
+            SendTurn {
+                request_id: "r1".into(),
+                text: "turn 1".into(),
+                model: None,
+                fingerprint: None,
+                config: launch_cfg.clone(),
+            },
+            true,
+        )
+        .await
+        .unwrap();
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let cur = db(&database, |s| s.session(&session.id)).unwrap();
+            let (evs, _) = db(&database, |s| s.events(&session.id, 0.0)).unwrap();
+            let saw_parent = evs.iter().any(
+                |e| matches!(&e.event, EventKind::Text { text } if text.contains("parent done")),
+            );
+            assert_ne!(cur.status, Status::Failed, "parent turn must not fail");
+            if cur.status == Status::Waiting && saw_parent {
+                break;
+            }
+            assert!(tokio::time::Instant::now() < deadline);
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        std::fs::write(&gate_file, "go").unwrap();
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let cur = db(&database, |s| s.session(&session.id)).unwrap();
+            if cur.status == Status::Completed {
+                break;
+            }
+            assert!(tokio::time::Instant::now() < deadline);
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let (events, _) = db(&database, |s| s.events(&session.id, 0.0)).unwrap();
+        assert!(events.iter().any(|e| matches!(
+            &e.event,
+            EventKind::ApprovalResolved {
+                allow: false,
+                cancelled: Some(true),
+                ..
+            }
+        )));
+
+        submit(
+            database.clone(),
+            runs.clone(),
+            cli_path.to_string_lossy().into_owned(),
+            db(&database, |s| s.session(&session.id)).unwrap(),
+            root.path().to_string_lossy().into_owned(),
+            SendTurn {
+                request_id: "r2".into(),
+                text: "turn 2".into(),
+                model: None,
+                fingerprint: None,
+                config: launch_cfg,
+            },
+            true,
+        )
+        .await
+        .unwrap();
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let cur = db(&database, |s| s.session(&session.id)).unwrap();
+            let (evs, _) = db(&database, |s| s.events(&session.id, 0.0)).unwrap();
+            let saw_t2 = evs.iter().any(
+                |e| matches!(&e.event, EventKind::Text { text } if text.contains("turn 2 ok")),
+            );
+            if cur.status == Status::Completed && saw_t2 {
+                break;
+            }
+            assert!(tokio::time::Instant::now() < deadline);
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let pids: Vec<String> = std::fs::read_to_string(&pid_file)
+            .unwrap()
+            .lines()
+            .map(str::to_owned)
+            .collect();
+        assert_eq!(pids.len(), 1, "parent Claude process must be reused");
+        let _ = close(&database, &runs, &session.id, false).await;
+    }
+
+    #[tokio::test]
+    async fn native_generated_title_cancels_inflight_http_fallback_and_is_not_overwritten() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (accepted_tx, accepted_rx) = oneshot::channel::<()>();
+        let (release_tx, release_rx) = oneshot::channel::<()>();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut buf = vec![0u8; 4096];
+            let _ = stream.read(&mut buf).await;
+            let _ = accepted_tx.send(());
+            let _ = release_rx.await;
+            let body = r#"{"choices":[{"message":{"content":"Late HTTP fallback title"}}]}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = stream.write_all(resp.as_bytes()).await;
+        });
+
+        struct StubAdapter;
+        impl agents::AgentAdapter for StubAdapter {
+            fn transport_lifetime(&self) -> agents::TransportLifetime {
+                agents::TransportLifetime::PerTurn
+            }
+            fn can_reconfigure(&self) -> bool {
+                true
+            }
+            fn has_background_work(&self) -> bool {
+                false
+            }
+            fn knows_subagent(&self, _native_id: &str) -> bool {
+                false
+            }
+            fn set_session_title(
+                &mut self,
+                _title: Option<String>,
+                _resuming: bool,
+                _title_requested: bool,
+            ) {
+            }
+            fn command(
+                &mut self,
+                _binary: &str,
+                _cwd: &str,
+                _resume: Option<&str>,
+                _config: &LaunchConfig,
+            ) -> Result<agents::AgentCommand> {
+                Ok(agents::AgentCommand {
+                    command: tokio::process::Command::new("true"),
+                    _settings: None,
+                    sideband: None,
+                })
+            }
+            fn advance(&mut self, _input: Input<'_>) -> Result<Vec<Action>> {
+                Ok(vec![])
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("state.sqlite")).unwrap();
+        let project = store.add_project(dir.path()).unwrap();
+        let mut session = store.create_session(project.id, "opencode".into()).unwrap();
+        session.native_id = Some("ses_race".into());
+        store.save(&session).unwrap();
+        let database = Arc::new(Mutex::new(store));
+
+        let config = LaunchConfig {
+            environment: Default::default(),
+            traex_model: None,
+            model: Some("test-model".into()),
+            effort: None,
+            permission_mode: None,
+            settings_dir: dir.path().into(),
+            provider: Some(crate::providers::ResolvedProvider {
+                metadata: serde_json::from_value(serde_json::json!({
+                    "id": "p",
+                    "name": "P",
+                    "protocol": "openai_chat",
+                    "base_url": format!("http://{addr}/v1"),
+                    "model": "test-model",
+                    "auth": "bearer",
+                    "has_credential": true
+                }))
+                .unwrap(),
+                credential: "tok".into(),
+            }),
+        };
+        let mut process = Process::prepare_adapter(
+            &database,
+            "true",
+            &session,
+            dir.path().to_str().unwrap(),
+            dir.path().to_str().unwrap(),
+            config,
+            Arc::new(AtomicBool::new(false)),
+            None,
+            Box::new(StubAdapter),
+        )
+        .unwrap();
+
+        process
+            .apply(
+                vec![Action::GenerateTitleFallback {
+                    native_session_id: "ses_race".into(),
+                    description: "Fix title race".into(),
+                    model: Some("test-model".into()),
+                    fallback_notice: None,
+                }],
+                &database,
+                &session.id,
+            )
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(3), accepted_rx)
+            .await
+            .unwrap()
+            .unwrap();
+
+        // Native title arrives while HTTP fallback is still in flight.
+        process
+            .apply(
+                vec![Action::GeneratedTitle {
+                    native_session_id: "ses_race".into(),
+                    title: "Authoritative native title".into(),
+                }],
+                &database,
+                &session.id,
+            )
+            .await
+            .unwrap();
+        assert!(process.title_job.is_none());
+
+        let _ = release_tx.send(());
+        let _ = server.await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        let cur = db(&database, |s| s.session(&session.id)).unwrap();
+        assert_eq!(cur.title, "Authoritative native title");
     }
 }

@@ -153,6 +153,7 @@ fn isolated_config(effective: &Value) -> Result<Value> {
     Ok(config)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn start_generate(
     agent: &str,
     session_id: &str,
@@ -161,6 +162,32 @@ pub(crate) fn start_generate(
     config: &LaunchConfig,
     description: &str,
     native_provider: Option<&NativeProvider>,
+    http_fallback: Option<super::http_title::HttpTitleTarget>,
+) -> Result<JobHandle<String>> {
+    start_generate_in(
+        codex_jobs::registry(),
+        agent,
+        session_id,
+        binary,
+        cwd,
+        config,
+        description,
+        native_provider,
+        http_fallback,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn start_generate_in(
+    registry: &std::sync::Arc<codex_jobs::Registry>,
+    agent: &str,
+    session_id: &str,
+    binary: &str,
+    cwd: &str,
+    config: &LaunchConfig,
+    description: &str,
+    native_provider: Option<&NativeProvider>,
+    http_fallback: Option<super::http_title::HttpTitleTarget>,
 ) -> Result<JobHandle<String>> {
     let (agent, binary, cwd, config, description, native_provider) = (
         agent.to_owned(),
@@ -170,8 +197,11 @@ pub(crate) fn start_generate(
         description.to_owned(),
         native_provider.cloned(),
     );
-    codex_jobs::registry().start(JobScope::session(session_id), JobKind::Title, move |owner| Box::pin(async move {
-        let result = structured(
+    // Run any App Provider HTTP fallback inside the auxiliary job so queue
+    // capacity, draining, wait timeouts, execution timeouts, and cancellation
+    // govern it atomically; scheduling rejections never trigger HTTP requests.
+    registry.start(JobScope::session(session_id), JobKind::Title, move |owner| Box::pin(async move {
+        let primary = match structured(
             owner,
             &agent,
             &binary,
@@ -183,12 +213,24 @@ pub(crate) fn start_generate(
             json!({"type":"object","properties":{"title":{"type":"string"}},"required":["title"],"additionalProperties":false}),
             true,
         )
-        .await?;
-        let raw = result["title"].as_str().unwrap_or_default();
-        super::titles::valid(raw)
-            .map(str::to_owned)
-            .or_else(|| super::titles::extract_title(raw))
-            .context("标题摘要无效")
+        .await
+        {
+            Ok(result) => result["title"]
+                .as_str()
+                .and_then(super::titles::extract_title)
+                .context("标题摘要无效"),
+            Err(error) => Err(error),
+        };
+        match (primary, http_fallback) {
+            (Ok(title), _) => Ok(title),
+            (Err(primary_err), Some(target)) => {
+                match super::http_title::generate(target, description).await {
+                    Ok(title) => Ok(title),
+                    Err(_) => Err(primary_err),
+                }
+            }
+            (Err(error), None) => Err(error),
+        }
     }))
 }
 
@@ -250,6 +292,12 @@ fn is_schema_unsupported_error(message: &str) -> bool {
 
 fn parse_structured_response(raw: &str, title_mode: bool) -> Result<Value> {
     let raw = raw.trim();
+    if title_mode {
+        if let Some(title) = super::titles::extract_title(raw) {
+            return Ok(json!({ "title": title }));
+        }
+        bail!("结构化摘要格式无效");
+    }
     let fenced = raw
         .strip_prefix("```")
         .and_then(|rest| rest.split_once('\n').map(|(_, body)| body))
@@ -261,9 +309,6 @@ fn parse_structured_response(raw: &str, title_mode: bool) -> Result<Value> {
         .or_else(|err| fenced.map_or(Err(err), serde_json::from_str))
     {
         return Ok(value);
-    }
-    if title_mode && let Some(title) = super::titles::extract_title(raw) {
-        return Ok(json!({ "title": title }));
     }
     bail!("结构化摘要格式无效")
 }
@@ -558,6 +603,176 @@ mod tests {
             parse_structured_response("修复审批门禁误拦截。", true).unwrap()["title"],
             "修复审批门禁误拦截"
         );
+        assert_eq!(
+            parse_structured_response(r#""Fix login""#, true).unwrap()["title"],
+            "Fix login"
+        );
+        assert_eq!(
+            parse_structured_response(r#"{"title":"Fix PR #42"}"#, true).unwrap()["title"],
+            "Fix PR #42"
+        );
+        assert!(parse_structured_response(r#"{"error":"bad"}"#, true).is_err());
+        assert!(parse_structured_response("null", true).is_err());
         assert!(parse_structured_response("plain text", false).is_err());
+    }
+
+    #[tokio::test]
+    async fn http_fallback_runs_only_on_execution_error_and_never_bypasses_queue_or_wait_limits() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_clone = hits.clone();
+        let server = tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                hits_clone.fetch_add(1, Ordering::SeqCst);
+                let mut buf = vec![0u8; 4096];
+                let _ = stream.read(&mut buf).await;
+                let body = r#"{"output_text":"Fallback title"}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let config = LaunchConfig {
+            environment: Default::default(),
+            traex_model: None,
+            model: Some("test-model".into()),
+            effort: None,
+            permission_mode: None,
+            settings_dir: dir.path().into(),
+            provider: Some(crate::providers::ResolvedProvider {
+                metadata: serde_json::from_value(json!({
+                    "id": "p",
+                    "name": "P",
+                    "protocol": "openai_responses",
+                    "base_url": format!("http://{addr}/v1"),
+                    "model": "test-model",
+                    "auth": "bearer",
+                    "has_credential": true
+                }))
+                .unwrap(),
+                credential: "tok".into(),
+            }),
+        };
+        let target = super::super::http_title::snapshot_launch_target("codex", &config, None)
+            .unwrap()
+            .into_target(None)
+            .unwrap();
+
+        // 1. Wait timeout: hold both execution slots past wait_timeout -> 0 HTTP requests.
+        let wait_reg = codex_jobs::Registry::new(
+            std::time::Duration::from_millis(60),
+            std::time::Duration::from_secs(5),
+        );
+        let (tx1, rx1) = tokio::sync::oneshot::channel::<()>();
+        let (tx2, rx2) = tokio::sync::oneshot::channel::<()>();
+        let _h1 = wait_reg
+            .start(JobScope::session("hold-1"), JobKind::Title, move |_| {
+                Box::pin(async move {
+                    let _ = rx1.await;
+                    Ok(())
+                })
+            })
+            .unwrap();
+        let _h2 = wait_reg
+            .start(JobScope::session("hold-2"), JobKind::Title, move |_| {
+                Box::pin(async move {
+                    let _ = rx2.await;
+                    Ok(())
+                })
+            })
+            .unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        let waiting_job = start_generate_in(
+            &wait_reg,
+            "codex",
+            "s-wait",
+            "/nonexistent-codex-binary",
+            dir.path().to_str().unwrap(),
+            &config,
+            "prompt",
+            None,
+            Some(target.clone()),
+        )
+        .unwrap();
+        let wait_err = waiting_job.wait().await.unwrap_err().to_string();
+        assert!(wait_err.contains("自动命名等待超时"), "got: {wait_err}");
+        assert_eq!(hits.load(Ordering::SeqCst), 0);
+
+        // 2. Queue full: occupy all 8 title slots -> start_generate_in rejects with 0 HTTP requests.
+        let mut hold_txs = Vec::new();
+        let mut hold_handles = Vec::new();
+        for i in 0..6 {
+            let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+            hold_txs.push(tx);
+            hold_handles.push(
+                wait_reg
+                    .start(
+                        JobScope::session(&format!("q-{i}")),
+                        JobKind::Title,
+                        move |_| {
+                            Box::pin(async move {
+                                let _ = rx.await;
+                                Ok(())
+                            })
+                        },
+                    )
+                    .unwrap(),
+            );
+        }
+        let full_err = start_generate_in(
+            &wait_reg,
+            "codex",
+            "s-full",
+            "/nonexistent-codex-binary",
+            dir.path().to_str().unwrap(),
+            &config,
+            "prompt",
+            None,
+            Some(target.clone()),
+        )
+        .err()
+        .expect("queue full should fail")
+        .to_string();
+        assert!(full_err.contains("自动命名队列已满"), "got: {full_err}");
+        assert_eq!(hits.load(Ordering::SeqCst), 0);
+        let _ = tx1.send(());
+        let _ = tx2.send(());
+        for tx in hold_txs {
+            let _ = tx.send(());
+        }
+
+        // 3. Execution failure inside an admitted job triggers HTTP fallback once.
+        let exec_reg = codex_jobs::Registry::new(
+            std::time::Duration::from_secs(2),
+            std::time::Duration::from_secs(5),
+        );
+        let exec_job = start_generate_in(
+            &exec_reg,
+            "codex",
+            "s-exec",
+            "/nonexistent-codex-binary",
+            dir.path().to_str().unwrap(),
+            &config,
+            "Fix login\n\nAssistant reply:\nDone.",
+            None,
+            Some(target),
+        )
+        .unwrap();
+        let title = exec_job.wait().await.unwrap();
+        assert_eq!(title, "Fallback title");
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+        server.abort();
     }
 }

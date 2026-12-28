@@ -84,11 +84,20 @@ pub(super) fn extract_title(raw: &str) -> Option<String> {
     {
         text = inner.trim();
     }
-    // Unwrap `{"title": "..."}` JSON if the model returned structured output.
-    if let Ok(serde_json::Value::Object(map)) = serde_json::from_str::<serde_json::Value>(text)
-        && let Some(title) = map.get("title").and_then(serde_json::Value::as_str)
-    {
-        return sanitize_title_line(title);
+    // Unwrap JSON responses strictly: `{"title": "..."}` or a JSON string literal.
+    // Never accept arbitrary JSON objects/arrays/null/booleans as raw title text.
+    if let Ok(value) = serde_json::from_str::<serde_json::Value>(text) {
+        return match value {
+            serde_json::Value::Object(map) => map
+                .get("title")
+                .and_then(serde_json::Value::as_str)
+                .and_then(sanitize_title_line),
+            serde_json::Value::String(s) => sanitize_title_line(&s),
+            serde_json::Value::Null | serde_json::Value::Bool(_) | serde_json::Value::Array(_) => {
+                None
+            }
+            serde_json::Value::Number(_) => sanitize_title_line(text),
+        };
     }
     let first_line = text.lines().map(str::trim).find(|line| !line.is_empty())?;
     sanitize_title_line(first_line)
@@ -96,7 +105,12 @@ pub(super) fn extract_title(raw: &str) -> Option<String> {
 
 fn sanitize_title_line(line: &str) -> Option<String> {
     let mut candidate = line.trim();
-    candidate = candidate.trim_start_matches('#').trim();
+    if let Some(after_hashes) = candidate.strip_prefix('#') {
+        let rest = after_hashes.trim_start_matches('#');
+        if rest.starts_with(char::is_whitespace) {
+            candidate = rest.trim();
+        }
+    }
     for prefix in ["Title:", "title:", "标题：", "标题:"] {
         if let Some(rest) = candidate.strip_prefix(prefix) {
             candidate = rest.trim();
@@ -167,8 +181,20 @@ mod tests {
             extract_title("标题：  排查   审批超时  \n第二行忽略").as_deref(),
             Some("排查 审批超时")
         );
+        assert_eq!(
+            extract_title(r#""Fix login""#).as_deref(),
+            Some("Fix login")
+        );
+        assert_eq!(
+            extract_title(r#""Fix \"quoted\" login""#).as_deref(),
+            Some(r#"Fix "quoted" login"#)
+        );
         assert_eq!(extract_title("   "), None);
         assert_eq!(extract_title(r#"{"title":""}"#), None);
+        assert_eq!(extract_title(r#"{"title":null}"#), None);
+        assert_eq!(extract_title(r#"{"error":"bad"}"#), None);
+        assert_eq!(extract_title(r#"["Fix login"]"#), None);
+        assert_eq!(extract_title("null"), None);
     }
 
     #[test]
