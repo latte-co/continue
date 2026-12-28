@@ -520,12 +520,15 @@ fn resolve_claude_native_snapshot(
     match std::fs::symlink_metadata(&cwd_claude_dir) {
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
         Ok(meta) if meta.is_dir() => {
+            // Only deduplicate `settings.json`; always include project-scoped
+            // `settings.local.json` in the veto check even when `CLAUDE_CONFIG_DIR`
+            // overlaps with `<project>/.claude`.
             if !canonical_config_dir.as_ref().is_some_and(|cfg| {
                 std::fs::canonicalize(&cwd_claude_dir).ok().as_ref() == Some(cfg)
             }) {
                 authoritative_files.push(cwd_claude_dir.join("settings.json"));
-                veto_only_files.push(cwd_claude_dir.join("settings.local.json"));
             }
+            veto_only_files.push(cwd_claude_dir.join("settings.local.json"));
         }
         _ => return None,
     }
@@ -535,11 +538,6 @@ fn resolve_claude_native_snapshot(
         match std::fs::symlink_metadata(&claude_dir) {
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
             Ok(meta) if meta.is_dir() => {
-                if canonical_config_dir.as_ref().is_some_and(|cfg| {
-                    std::fs::canonicalize(&claude_dir).ok().as_ref() == Some(cfg)
-                }) {
-                    continue;
-                }
                 veto_only_files.push(claude_dir.join("settings.local.json"));
             }
             _ => return None,
@@ -1540,6 +1538,92 @@ mod tests {
 
         wrong_server.abort();
         assert_eq!(wrong_hits.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn claude_snapshot_vetoes_local_override_even_when_config_dir_overlaps_project_claude_dir() {
+        let workspace = tempfile::tempdir().unwrap();
+        let repo = workspace.path().join("repo");
+        let subdir = repo.join("packages/app");
+        let repo_claude = repo.join(".claude");
+        std::fs::create_dir_all(repo.join(".git")).unwrap();
+        std::fs::create_dir_all(&repo_claude).unwrap();
+        std::fs::create_dir_all(&subdir).unwrap();
+
+        std::fs::write(
+            repo_claude.join("settings.json"),
+            serde_json::to_vec(&json!({
+                "env": { "ANTHROPIC_BASE_URL": "http://127.0.0.1:19030/gw-a" }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        std::fs::write(
+            repo_claude.join("settings.local.json"),
+            serde_json::to_vec(&json!({
+                "env": { "ANTHROPIC_BASE_URL": "http://127.0.0.1:19031/gw-b" }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let env = AgentEnvironment(BTreeMap::from([
+            (
+                "CLAUDE_CONFIG_DIR".into(),
+                repo_claude.to_string_lossy().into_owned(),
+            ),
+            ("ANTHROPIC_API_KEY".into(), "env-key".into()),
+        ]));
+        let empty_host = |_: &str| None;
+
+        // 1. Overlapping CLAUDE_CONFIG_DIR == <cwd>/.claude -> local override vetoes gw-a.
+        assert!(
+            resolve_claude_native_snapshot(
+                &env,
+                Some("relay-model"),
+                Some(&repo),
+                &empty_host,
+                None,
+                &[],
+            )
+            .is_none()
+        );
+
+        // 2. Overlapping CLAUDE_CONFIG_DIR == <repo_root>/.claude when started in subdir
+        // -> repo-root settings.local.json still vetoes gw-a.
+        assert!(
+            resolve_claude_native_snapshot(
+                &env,
+                Some("relay-model"),
+                Some(&subdir),
+                &empty_host,
+                None,
+                &[],
+            )
+            .is_none()
+        );
+
+        // 3. Neutral settings.local.json in the overlapping dir does not block gw-a.
+        std::fs::write(
+            repo_claude.join("settings.local.json"),
+            serde_json::to_vec(&json!({
+                "permissions": { "allow": ["Read"] }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let target = resolve_claude_native_snapshot(
+            &env,
+            Some("relay-model"),
+            Some(&repo),
+            &empty_host,
+            None,
+            &[],
+        )
+        .unwrap()
+        .into_target(None)
+        .unwrap();
+        assert_eq!(target.base_url, "http://127.0.0.1:19030/gw-a");
     }
 
     #[tokio::test]
