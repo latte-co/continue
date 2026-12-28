@@ -67,21 +67,33 @@ impl HttpTitleTarget {
     }
 }
 
+fn normalize_http_model_id(protocol: &ProviderProtocol, raw: &str) -> String {
+    let trimmed = raw.trim();
+    if *protocol == ProviderProtocol::AnthropicMessages
+        && let Some(stripped) = trimmed
+            .strip_suffix("[1m]")
+            .or_else(|| trimmed.strip_suffix("[1M]"))
+        && !stripped.trim().is_empty()
+    {
+        return stripped.trim().to_owned();
+    }
+    trimmed.to_owned()
+}
+
 pub(crate) fn resolve_target(
     agent: &str,
     config: &crate::providers::LaunchConfig,
     runtime_model: Option<&str>,
 ) -> Option<HttpTitleTarget> {
     if let Some(provider) = &config.provider {
-        let model = runtime_model
+        let raw_model = runtime_model
             .filter(|m| !m.trim().is_empty())
             .or_else(|| config.model.as_deref().filter(|m| !m.trim().is_empty()))
             .or_else(|| {
                 let default_model = provider.metadata.model.trim();
                 (!default_model.is_empty()).then_some(default_model)
-            })?
-            .trim()
-            .to_owned();
+            })?;
+        let model = normalize_http_model_id(&provider.metadata.protocol, raw_model);
         if provider.metadata.base_url.trim().is_empty() {
             return None;
         }
@@ -151,7 +163,7 @@ fn resolve_claude_native_target(
     };
 
     let base_url = explicit_base.unwrap_or_else(|| "https://api.anthropic.com".to_owned());
-    let model = runtime_model
+    let raw_model = runtime_model
         .map(str::trim)
         .filter(|m| !m.is_empty())
         .map(str::to_owned)
@@ -165,6 +177,8 @@ fn resolve_claude_native_target(
         .or(settings_model)
         .or_else(|| lookup("ANTHROPIC_DEFAULT_HAIKU_MODEL"))
         .or_else(|| lookup("ANTHROPIC_SMALL_FAST_MODEL"))?;
+
+    let model = normalize_http_model_id(&ProviderProtocol::AnthropicMessages, &raw_model);
 
     let custom_headers = lookup("ANTHROPIC_CUSTOM_HEADERS")
         .map(|raw| parse_custom_headers(&raw))
@@ -661,5 +675,27 @@ mod tests {
             captured.contains("x-trace: title-test") || captured.contains("X-Trace: title-test")
         );
         assert_eq!(title, "Fix [redacted] login");
+    }
+
+    #[test]
+    fn normalize_http_model_id_strips_claude_1m_suffix_for_anthropic_only() {
+        assert_eq!(
+            normalize_http_model_id(
+                &ProviderProtocol::AnthropicMessages,
+                "relay/claude-sonnet[1m]"
+            ),
+            "relay/claude-sonnet"
+        );
+        assert_eq!(
+            normalize_http_model_id(
+                &ProviderProtocol::AnthropicMessages,
+                "relay/claude-sonnet[1M]"
+            ),
+            "relay/claude-sonnet"
+        );
+        assert_eq!(
+            normalize_http_model_id(&ProviderProtocol::OpenaiResponses, "model[1m]"),
+            "model[1m]"
+        );
     }
 }

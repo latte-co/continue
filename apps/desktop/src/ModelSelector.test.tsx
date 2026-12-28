@@ -789,3 +789,85 @@ it("supports pure-keyboard Provider switching and 200K / 1M context window toggl
     screen.getByRole("menuitemradio", { name: "Claude Opus 4.6" }),
   ).toBeTruthy();
 });
+
+it("automatically selects the 1M variant when picking a 1M-capable model while preserving an explicit 200K override on the active model", () => {
+  const onChange = vi.fn();
+  const tierOptions: ModelOption[] = [
+    {
+      value: "relay/model-a",
+      label: "Model A",
+      contextWindow: 200_000,
+      variants: [
+        { value: "relay/model-a", label: "默认", contextWindow: 200_000 },
+        { value: "relay/model-a[1m]", label: "1M", contextWindow: 1_000_000 },
+      ],
+    },
+    {
+      value: "relay/model-b",
+      label: "Model B",
+      contextWindow: 200_000,
+      variants: [
+        { value: "relay/model-b", label: "默认", contextWindow: 200_000 },
+        { value: "relay/model-b[1m]", label: "1M", contextWindow: 1_000_000 },
+      ],
+    },
+    {
+      value: "relay/small",
+      label: "Small",
+      contextWindow: 200_000,
+    },
+  ];
+
+  // 1. Switching from a non-1M model to a 1M-capable model selects [1m] automatically.
+  const view = render(
+    <ModelSelector
+      value="relay/small"
+      options={tierOptions}
+      onChange={onChange}
+      effort={null}
+      levels={[]}
+      onEffortChange={vi.fn()}
+      disabled={false}
+    />,
+  );
+  fireEvent.click(screen.getByRole("button", { name: "Model" }));
+  fireEvent.click(screen.getByRole("menuitemradio", { name: "Model A" }));
+  expect(onChange).toHaveBeenLastCalledWith("relay/model-a[1m]");
+
+  // 2. Switching from a 200K model to another 1M-capable model still selects [1m] automatically.
+  view.rerender(
+    <ModelSelector
+      value="relay/model-a"
+      options={tierOptions}
+      onChange={onChange}
+      effort={null}
+      levels={[]}
+      onEffortChange={vi.fn()}
+      disabled={false}
+    />,
+  );
+  fireEvent.click(screen.getByRole("button", { name: "Model" }));
+  fireEvent.click(screen.getByRole("menuitemradio", { name: "Model B" }));
+  expect(onChange).toHaveBeenLastCalledWith("relay/model-b[1m]");
+
+  // 3. Clicking the already-checked model after explicitly selecting 200K keeps 200K.
+  fireEvent.click(screen.getByRole("button", { name: "Model" }));
+  fireEvent.click(screen.getByRole("menuitemradio", { name: "Model A" }));
+  expect(onChange).toHaveBeenLastCalledWith("relay/model-a");
+
+  // 4. Switching from a 1M model to a non-1M model picks its base value.
+  view.rerender(
+    <ModelSelector
+      value="relay/model-b[1m]"
+      options={tierOptions}
+      onChange={onChange}
+      effort={null}
+      levels={[]}
+      onEffortChange={vi.fn()}
+      disabled={false}
+    />,
+  );
+  fireEvent.click(screen.getByRole("button", { name: "Model" }));
+  fireEvent.click(screen.getByRole("menuitemradio", { name: "Small" }));
+  expect(onChange).toHaveBeenLastCalledWith("relay/small");
+});

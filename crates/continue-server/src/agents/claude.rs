@@ -3157,7 +3157,15 @@ fn provider_settings(
 ) -> Result<Value> {
     let settings = if let Some(provider) = &config.provider {
         let metadata = &provider.metadata;
-        let model = config.model.as_deref().unwrap_or(&metadata.model);
+        let default_model;
+        let model = match config.model.as_deref() {
+            Some(model) => model,
+            None if metadata.models_1m.iter().any(|id| id == &metadata.model) => {
+                default_model = format!("{}[1m]", metadata.model);
+                default_model.as_str()
+            }
+            None => metadata.model.as_str(),
+        };
         let mut env = json!({
             "ANTHROPIC_BASE_URL": metadata.base_url,
             "ANTHROPIC_MODEL": model,
@@ -5292,7 +5300,7 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         for base in ["gateway/model", "claude-opus-4-8"] {
             for (model, disabled, tokens) in [
-                (None, Some("1"), Some("200000")),
+                (None, Some("0"), Some("1000000")),
                 (Some(base.to_owned()), Some("1"), Some("200000")),
                 (Some(format!("{base}[1m]")), Some("0"), Some("1000000")),
                 (Some("small".into()), None, None),

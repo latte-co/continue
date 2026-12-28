@@ -1119,7 +1119,9 @@ export function ModelSelector({
                               showSubmenu(`model:${o.value}`, true);
                             } else {
                               const nextValue =
-                                currentIs1M && tier1M ? tier1M.value : o.value;
+                                tier1M && (!isChecked || currentIs1M)
+                                  ? tier1M.value
+                                  : o.value;
                               onChange(nextValue);
                               close();
                             }
