@@ -9,7 +9,8 @@ use continue_config::reqwest;
 use continue_protocol::{AgentEnvironment, ProviderAuth, ProviderProtocol};
 use serde_json::{Value, json};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashSet},
+    ffi::OsStr,
     path::{Path, PathBuf},
     sync::OnceLock,
     time::Duration,
@@ -17,12 +18,29 @@ use std::{
 use tokio::sync::Semaphore;
 
 const MAX_SETTINGS_BYTES: u64 = 256 * 1024;
+const MAX_GIT_POINTER_BYTES: u64 = 4096;
+const MAX_ANCESTOR_DEPTH: usize = 64;
+const MAX_MANAGED_DROPIN_ENTRIES: usize = 64;
 const MAX_RESPONSE_BYTES: usize = 128 * 1024;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const PERMIT_TIMEOUT: Duration = Duration::from_secs(5);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
 const MAX_CONCURRENT_REQUESTS: usize = 4;
 const MAX_CUSTOM_HEADERS: usize = 16;
+
+const SENSITIVE_CLAUDE_ENV_KEYS: [&str; 5] = [
+    "ANTHROPIC_BASE_URL",
+    "ANTHROPIC_AUTH_TOKEN",
+    "ANTHROPIC_API_KEY",
+    "CLAUDE_CODE_OAUTH_TOKEN",
+    "ANTHROPIC_CUSTOM_HEADERS",
+];
+
+const CLOUD_ADAPTER_ENV_KEYS: [&str; 3] = [
+    "CLAUDE_CODE_USE_BEDROCK",
+    "CLAUDE_CODE_USE_VERTEX",
+    "CLAUDE_CODE_USE_FOUNDRY",
+];
 
 const PROXY_ENV_KEYS: [&str; 8] = [
     "ALL_PROXY",
@@ -179,20 +197,54 @@ pub(crate) fn snapshot_launch_target(
     config: &crate::providers::LaunchConfig,
     project: Option<&Path>,
 ) -> Option<HttpTitleSnapshot> {
+    let mdm_plists = default_managed_mdm_plists(&host_env_value);
     snapshot_launch_target_with_host(
         agent,
         config,
         project,
         &host_env_value,
-        Some(default_managed_settings_path()),
+        Some(default_managed_settings_dir()),
+        &mdm_plists,
     )
 }
 
-fn default_managed_settings_path() -> PathBuf {
-    if cfg!(target_os = "macos") {
-        PathBuf::from("/Library/Application Support/ClaudeCode/managed-settings.json")
-    } else {
-        PathBuf::from("/etc/claude-code/managed-settings.json")
+fn default_managed_settings_dir() -> PathBuf {
+    #[cfg(target_os = "macos")]
+    {
+        PathBuf::from("/Library/Application Support/ClaudeCode")
+    }
+    #[cfg(target_os = "windows")]
+    {
+        PathBuf::from(r"C:\Program Files\ClaudeCode")
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        PathBuf::from("/etc/claude-code")
+    }
+}
+
+fn default_managed_mdm_plists(host_env: &dyn Fn(&str) -> Option<String>) -> Vec<PathBuf> {
+    #[cfg(target_os = "macos")]
+    {
+        let mut plists = vec![PathBuf::from(
+            "/Library/Managed Preferences/com.anthropic.claudecode.plist",
+        )];
+        if let Some(user) = host_env("USER")
+            .map(|u| u.trim().to_owned())
+            .filter(|u| !u.is_empty() && !u.contains('/') && u != "." && u != "..")
+        {
+            plists.push(
+                PathBuf::from("/Library/Managed Preferences")
+                    .join(user)
+                    .join("com.anthropic.claudecode.plist"),
+            );
+        }
+        plists
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = host_env;
+        Vec::new()
     }
 }
 
@@ -201,7 +253,8 @@ fn snapshot_launch_target_with_host(
     config: &crate::providers::LaunchConfig,
     project: Option<&Path>,
     host_env: &dyn Fn(&str) -> Option<String>,
-    managed_settings: Option<PathBuf>,
+    managed_dir: Option<PathBuf>,
+    mdm_plists: &[PathBuf],
 ) -> Option<HttpTitleSnapshot> {
     if let Some(provider) = &config.provider {
         if provider.metadata.base_url.trim().is_empty() {
@@ -234,7 +287,8 @@ fn snapshot_launch_target_with_host(
             config.model.as_deref(),
             project,
             host_env,
-            managed_settings.as_deref(),
+            managed_dir.as_deref(),
+            mdm_plists,
         );
     }
     None
@@ -250,7 +304,11 @@ fn is_truthy_flag(value: &str) -> bool {
 fn merge_non_conflicting(
     process_val: Option<String>,
     settings_val: Option<String>,
+    cleared_in_settings: bool,
 ) -> std::result::Result<Option<String>, ()> {
+    if cleared_in_settings && process_val.is_some() {
+        return Err(());
+    }
     match (process_val, settings_val) {
         (Some(p), Some(s)) if p != s => Err(()),
         (Some(p), _) => Ok(Some(p)),
@@ -259,65 +317,245 @@ fn merge_non_conflicting(
     }
 }
 
+#[derive(Default)]
+struct ClaudeSettingsAccumulator {
+    env: BTreeMap<String, String>,
+    /// Tracks every sensitive key seen across all settings files (including empty
+    /// overrides) so any disagreement between files fails closed instead of
+    /// guessing Claude CLI precedence.
+    sensitive_seen: BTreeMap<String, String>,
+    model: Option<String>,
+    has_api_key_helper: bool,
+    has_cloud_adapter: bool,
+}
+
+impl ClaudeSettingsAccumulator {
+    fn lookup(&self, key: &str) -> Option<String> {
+        self.env
+            .get(key)
+            .map(|value| value.trim().to_owned())
+            .filter(|value| !value.is_empty())
+    }
+
+    fn was_cleared(&self, key: &str) -> bool {
+        self.sensitive_seen
+            .get(key)
+            .is_some_and(|value| value.is_empty())
+    }
+}
+
+fn read_bounded_utf8(path: &Path, max_bytes: u64) -> std::result::Result<String, ()> {
+    let meta = std::fs::symlink_metadata(path).map_err(|_| ())?;
+    if !meta.is_file() || meta.len() > max_bytes {
+        return Err(());
+    }
+    let bytes = std::fs::read(path).map_err(|_| ())?;
+    String::from_utf8(bytes).map_err(|_| ())
+}
+
+fn resolve_worktree_main_checkout(
+    worktree_root: &Path,
+    git_file: &Path,
+) -> std::result::Result<Option<PathBuf>, ()> {
+    let content = read_bounded_utf8(git_file, MAX_GIT_POINTER_BYTES)?;
+    let raw_gitdir = content
+        .lines()
+        .find_map(|line| line.strip_prefix("gitdir:"))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or(())?;
+    let gitdir = if Path::new(raw_gitdir).is_absolute() {
+        PathBuf::from(raw_gitdir)
+    } else {
+        worktree_root.join(raw_gitdir)
+    };
+    let canonical_gitdir = std::fs::canonicalize(&gitdir).map_err(|_| ())?;
+    let commondir_path = canonical_gitdir.join("commondir");
+    match std::fs::symlink_metadata(&commondir_path) {
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(_) => Err(()),
+        Ok(meta) => {
+            if !meta.is_file() || meta.len() > MAX_GIT_POINTER_BYTES {
+                return Err(());
+            }
+            let raw_common = read_bounded_utf8(&commondir_path, MAX_GIT_POINTER_BYTES)?;
+            let raw_common = raw_common.trim();
+            if raw_common.is_empty() {
+                return Err(());
+            }
+            let common_git = if Path::new(raw_common).is_absolute() {
+                PathBuf::from(raw_common)
+            } else {
+                canonical_gitdir.join(raw_common)
+            };
+            let canonical_common = std::fs::canonicalize(&common_git).map_err(|_| ())?;
+            if canonical_common.file_name() == Some(OsStr::new(".git")) {
+                Ok(canonical_common.parent().map(Path::to_path_buf))
+            } else {
+                Ok(None)
+            }
+        }
+    }
+}
+
+/// Discover every project/Git directory whose `.claude/settings*.json` Claude
+/// CLI may load when started in `project`:
+/// - when inside a Git repository, walks up to the repository root;
+/// - when inside a Git linked worktree, also includes the main checkout root.
+///
+/// Fails closed (`Err(())`) on symlinked/unreadable `.git` markers or depth overflow.
+fn collect_project_settings_dirs(project: &Path) -> std::result::Result<Vec<PathBuf>, ()> {
+    let mut visited = Vec::new();
+    let mut current = project.to_path_buf();
+    let mut main_checkout: Option<PathBuf> = None;
+    let mut found_git = false;
+
+    for depth in 0..=MAX_ANCESTOR_DEPTH {
+        visited.push(current.clone());
+        let git_marker = current.join(".git");
+        match std::fs::symlink_metadata(&git_marker) {
+            Ok(meta) if meta.is_dir() => {
+                found_git = true;
+                break;
+            }
+            Ok(meta) if meta.is_file() => {
+                main_checkout = resolve_worktree_main_checkout(&current, &git_marker)?;
+                found_git = true;
+                break;
+            }
+            Ok(_) => return Err(()),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                let Some(parent) = current.parent().filter(|p| !p.as_os_str().is_empty()) else {
+                    break;
+                };
+                if depth == MAX_ANCESTOR_DEPTH {
+                    return Err(());
+                }
+                current = parent.to_path_buf();
+            }
+            Err(_) => return Err(()),
+        }
+    }
+
+    let raw_dirs = if found_git {
+        visited.reverse();
+        let mut all = Vec::with_capacity(visited.len() + 1);
+        if let Some(main_root) = main_checkout {
+            all.push(main_root);
+        }
+        all.extend(visited);
+        all
+    } else {
+        vec![project.to_path_buf()]
+    };
+
+    let mut seen = HashSet::new();
+    let mut deduped = Vec::new();
+    for dir in raw_dirs {
+        let key = std::fs::canonicalize(&dir).unwrap_or_else(|_| dir.clone());
+        if seen.insert(key) {
+            deduped.push(dir);
+        }
+    }
+    Ok(deduped)
+}
+
+fn collect_managed_settings_files(managed_dir: &Path) -> std::result::Result<Vec<PathBuf>, ()> {
+    let mut files = vec![managed_dir.join("managed-settings.json")];
+    let dropin_dir = managed_dir.join("managed-settings.d");
+    match std::fs::symlink_metadata(&dropin_dir) {
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(files),
+        Err(_) => Err(()),
+        Ok(meta) if !meta.is_dir() => Err(()),
+        Ok(_) => {
+            let entries = std::fs::read_dir(&dropin_dir).map_err(|_| ())?;
+            let mut dropins = Vec::new();
+            let mut count = 0usize;
+            for entry in entries {
+                count += 1;
+                if count > MAX_MANAGED_DROPIN_ENTRIES {
+                    return Err(());
+                }
+                let entry = entry.map_err(|_| ())?;
+                let file_name = entry.file_name();
+                let name = file_name.to_str().ok_or(())?;
+                if name.ends_with(".json") {
+                    dropins.push((name.to_owned(), entry.path()));
+                }
+            }
+            dropins.sort_by(|a, b| a.0.cmp(&b.0));
+            files.extend(dropins.into_iter().map(|(_, path)| path));
+            Ok(files)
+        }
+    }
+}
+
 fn resolve_claude_native_snapshot(
     environment: &AgentEnvironment,
     config_model: Option<&str>,
     project: Option<&Path>,
     host_env: &dyn Fn(&str) -> Option<String>,
-    managed_settings: Option<&Path>,
+    managed_dir: Option<&Path>,
+    mdm_plists: &[PathBuf],
 ) -> Option<HttpTitleSnapshot> {
-    let config_dir = claude_config_dir(environment, project, host_env)?;
-    let mut settings_env = BTreeMap::new();
-    let mut settings_model = None;
-    let mut has_api_key_helper = false;
+    // Fail closed if a platform MDM plist exists; we do not parse MDM profiles
+    // and cannot guarantee endpoint consistency against them.
+    for plist in mdm_plists {
+        match std::fs::symlink_metadata(plist) {
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            _ => return None,
+        }
+    }
 
+    let project = project?;
+    let config_dir = claude_config_dir(environment, Some(project), host_env)?;
     let mut files = vec![
         config_dir.join("settings.json"),
         config_dir.join("settings.local.json"),
     ];
-    if let Some(project) = project {
-        files.push(project.join(".claude/settings.json"));
-        files.push(project.join(".claude/settings.local.json"));
+
+    let canonical_config_dir = std::fs::canonicalize(&config_dir).ok();
+    let project_dirs = collect_project_settings_dirs(project).ok()?;
+    for dir in project_dirs {
+        let claude_dir = dir.join(".claude");
+        match std::fs::symlink_metadata(&claude_dir) {
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+            Ok(meta) if meta.is_dir() => {
+                if canonical_config_dir.as_ref().is_some_and(|cfg| {
+                    std::fs::canonicalize(&claude_dir).ok().as_ref() == Some(cfg)
+                }) {
+                    continue;
+                }
+                files.push(claude_dir.join("settings.json"));
+                files.push(claude_dir.join("settings.local.json"));
+            }
+            _ => return None,
+        }
     }
-    if let Some(managed) = managed_settings {
-        files.push(managed.to_path_buf());
+
+    if let Some(managed_dir) = managed_dir {
+        files.extend(collect_managed_settings_files(managed_dir).ok()?);
     }
+
+    let mut acc = ClaudeSettingsAccumulator::default();
     for path in &files {
-        // Fail closed if any existing settings file cannot be parsed or verified:
-        // we cannot confirm the fallback endpoint matches what Claude CLI uses.
-        if !load_claude_settings_file(
-            path,
-            &mut settings_env,
-            &mut settings_model,
-            &mut has_api_key_helper,
-        ) {
+        // Fail closed if any existing settings file cannot be parsed or verified,
+        // or if two settings files disagree on endpoint/auth/header configuration.
+        if !load_claude_settings_file(path, &mut acc) {
             return None;
         }
     }
-    if has_api_key_helper {
+    if acc.has_api_key_helper || acc.has_cloud_adapter {
         return None;
     }
 
-    let settings_lookup = |key: &str| -> Option<String> {
-        settings_env
-            .get(key)
-            .map(|value| value.trim().to_owned())
-            .filter(|value| !value.is_empty())
-    };
     let process_lookup = |key: &str| process_env_lookup(environment, host_env, key);
 
-    // Skip direct HTTP when Claude is routed through cloud SDK adapters or OAuth.
-    for cloud_flag in [
-        "CLAUDE_CODE_USE_BEDROCK",
-        "CLAUDE_CODE_USE_VERTEX",
-        "CLAUDE_CODE_USE_FOUNDRY",
-    ] {
+    // Skip direct HTTP when Claude is routed through cloud SDK adapters.
+    for cloud_flag in CLOUD_ADAPTER_ENV_KEYS {
         if process_lookup(cloud_flag)
             .as_deref()
             .is_some_and(is_truthy_flag)
-            || settings_lookup(cloud_flag)
-                .as_deref()
-                .is_some_and(is_truthy_flag)
         {
             return None;
         }
@@ -326,32 +564,42 @@ fn resolve_claude_native_snapshot(
     // Refuse fallback when process env and settings files disagree on endpoint or credentials.
     let explicit_base = merge_non_conflicting(
         process_lookup("ANTHROPIC_BASE_URL"),
-        settings_lookup("ANTHROPIC_BASE_URL"),
+        acc.lookup("ANTHROPIC_BASE_URL"),
+        acc.was_cleared("ANTHROPIC_BASE_URL"),
     )
     .ok()?;
     let auth_token = merge_non_conflicting(
         process_lookup("ANTHROPIC_AUTH_TOKEN"),
-        settings_lookup("ANTHROPIC_AUTH_TOKEN"),
+        acc.lookup("ANTHROPIC_AUTH_TOKEN"),
+        acc.was_cleared("ANTHROPIC_AUTH_TOKEN"),
     )
     .ok()?;
     let api_key = merge_non_conflicting(
         process_lookup("ANTHROPIC_API_KEY"),
-        settings_lookup("ANTHROPIC_API_KEY"),
+        acc.lookup("ANTHROPIC_API_KEY"),
+        acc.was_cleared("ANTHROPIC_API_KEY"),
     )
     .ok()?;
     let oauth_token = merge_non_conflicting(
         process_lookup("CLAUDE_CODE_OAUTH_TOKEN"),
-        settings_lookup("CLAUDE_CODE_OAUTH_TOKEN"),
+        acc.lookup("CLAUDE_CODE_OAUTH_TOKEN"),
+        acc.was_cleared("CLAUDE_CODE_OAUTH_TOKEN"),
     )
     .ok()?;
     // If both auth mechanisms appear from different sources, refuse to guess precedence.
     if (process_lookup("ANTHROPIC_AUTH_TOKEN").is_some()
-        && settings_lookup("ANTHROPIC_API_KEY").is_some())
+        && acc.lookup("ANTHROPIC_API_KEY").is_some())
         || (process_lookup("ANTHROPIC_API_KEY").is_some()
-            && settings_lookup("ANTHROPIC_AUTH_TOKEN").is_some())
+            && acc.lookup("ANTHROPIC_AUTH_TOKEN").is_some())
     {
         return None;
     }
+
+    // Never silently default to https://api.anthropic.com: official Anthropic API
+    // endpoints support native generate_session_title, whereas an unobserved
+    // endpoint source (e.g. remote managed settings or wrapper scripts) would
+    // otherwise leak conversation text and credentials to api.anthropic.com.
+    let base_url = explicit_base?;
 
     let (auth, credential) = if let Some(token) = auth_token {
         (ProviderAuth::Bearer, token)
@@ -359,26 +607,24 @@ fn resolve_claude_native_snapshot(
         (ProviderAuth::ApiKey, key)
     } else if oauth_token.is_some() {
         return None;
-    } else if explicit_base.is_some() {
-        (ProviderAuth::None, String::new())
     } else {
-        return None;
+        (ProviderAuth::None, String::new())
     };
 
-    let base_url = explicit_base.unwrap_or_else(|| "https://api.anthropic.com".to_owned());
-    let lookup_any = |key: &str| settings_lookup(key).or_else(|| process_lookup(key));
+    let lookup_any = |key: &str| acc.lookup(key).or_else(|| process_lookup(key));
     let default_model = config_model
         .map(str::trim)
         .filter(|m| !m.is_empty())
         .map(str::to_owned)
         .or_else(|| lookup_any("ANTHROPIC_MODEL"))
-        .or(settings_model)
+        .or_else(|| acc.model.clone())
         .or_else(|| lookup_any("ANTHROPIC_DEFAULT_HAIKU_MODEL"))
         .or_else(|| lookup_any("ANTHROPIC_SMALL_FAST_MODEL"));
 
     let custom_headers = merge_non_conflicting(
         process_lookup("ANTHROPIC_CUSTOM_HEADERS"),
-        settings_lookup("ANTHROPIC_CUSTOM_HEADERS"),
+        acc.lookup("ANTHROPIC_CUSTOM_HEADERS"),
+        acc.was_cleared("ANTHROPIC_CUSTOM_HEADERS"),
     )
     .ok()?
     .map(|raw| parse_custom_headers(&raw))
@@ -392,7 +638,7 @@ fn resolve_claude_native_snapshot(
         credential,
         default_model,
         custom_headers,
-        proxy_env: capture_proxy_env(environment, host_env, Some(&settings_env)),
+        proxy_env: capture_proxy_env(environment, host_env, Some(&acc.env)),
     })
 }
 
@@ -414,13 +660,9 @@ fn claude_config_dir(
 }
 
 /// Returns `true` if the file did not exist or was verified and loaded cleanly;
-/// returns `false` if an existing file could not be inspected or parsed safely.
-fn load_claude_settings_file(
-    path: &Path,
-    env_out: &mut BTreeMap<String, String>,
-    model_out: &mut Option<String>,
-    has_api_key_helper: &mut bool,
-) -> bool {
+/// returns `false` if an existing file could not be inspected or parsed safely,
+/// or conflicts with a previously loaded settings file on routing/auth keys.
+fn load_claude_settings_file(path: &Path, acc: &mut ClaudeSettingsAccumulator) -> bool {
     let metadata = match std::fs::symlink_metadata(path) {
         Ok(meta) => meta,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return true,
@@ -435,8 +677,13 @@ fn load_claude_settings_file(
     let Ok(Value::Object(root)) = serde_json::from_slice::<Value>(&bytes) else {
         return false;
     };
-    if let Some(helper) = root.get("apiKeyHelper").and_then(Value::as_str) {
-        *has_api_key_helper = !helper.trim().is_empty();
+    if let Some(helper) = root.get("apiKeyHelper") {
+        match helper.as_str() {
+            Some(text) if !text.trim().is_empty() => acc.has_api_key_helper = true,
+            Some(_) => {}
+            None if !helper.is_null() => return false,
+            None => {}
+        }
     }
     if let Some(model) = root
         .get("model")
@@ -444,12 +691,44 @@ fn load_claude_settings_file(
         .map(str::trim)
         .filter(|m| !m.is_empty())
     {
-        *model_out = Some(model.to_owned());
+        acc.model = Some(model.to_owned());
     }
-    if let Some(env_map) = root.get("env").and_then(Value::as_object) {
+    if let Some(env_value) = root.get("env").filter(|v| !v.is_null()) {
+        let Some(env_map) = env_value.as_object() else {
+            return false;
+        };
         for (key, value) in env_map {
+            if CLOUD_ADAPTER_ENV_KEYS.contains(&key.as_str()) {
+                let truthy = match value {
+                    Value::String(text) => is_truthy_flag(text),
+                    Value::Bool(flag) => *flag,
+                    Value::Number(num) => num.as_i64() != Some(0),
+                    Value::Null => false,
+                    _ => true,
+                };
+                if truthy {
+                    acc.has_cloud_adapter = true;
+                }
+                continue;
+            }
+            if SENSITIVE_CLAUDE_ENV_KEYS.contains(&key.as_str()) {
+                let Some(text) = value.as_str() else {
+                    return false;
+                };
+                let normalized = text.trim().to_owned();
+                if let Some(existing) = acc.sensitive_seen.get(key)
+                    && existing != &normalized
+                {
+                    return false;
+                }
+                acc.sensitive_seen.insert(key.clone(), normalized.clone());
+                if !normalized.is_empty() {
+                    acc.env.insert(key.clone(), normalized);
+                }
+                continue;
+            }
             if let Some(text) = value.as_str() {
-                env_out.insert(key.clone(), text.to_owned());
+                acc.env.insert(key.clone(), text.to_owned());
             }
         }
     }
@@ -843,6 +1122,7 @@ mod tests {
     #[test]
     fn claude_settings_respects_config_dir_isolation_and_shell_gateway() {
         let dir = tempfile::tempdir().unwrap();
+        let project = tempfile::tempdir().unwrap();
         std::fs::write(
             dir.path().join("settings.json"),
             serde_json::to_vec(&json!({
@@ -861,7 +1141,15 @@ mod tests {
             dir.path().to_string_lossy().into_owned(),
         )]));
         let empty_host = |_: &str| None;
-        let snapshot = resolve_claude_native_snapshot(&env, None, None, &empty_host, None).unwrap();
+        let snapshot = resolve_claude_native_snapshot(
+            &env,
+            None,
+            Some(project.path()),
+            &empty_host,
+            None,
+            &[],
+        )
+        .unwrap();
         let target = snapshot.into_target(Some("runtime-model")).unwrap();
         assert_eq!(target.base_url, "http://127.0.0.1:9999/gateway");
         assert_eq!(target.auth, ProviderAuth::Bearer);
@@ -886,18 +1174,38 @@ mod tests {
             "ANTHROPIC_BASE_URL" => Some("http://127.0.0.1:18080/shell-gw".to_owned()),
             _ => None,
         };
-        let shell_snap =
-            resolve_claude_native_snapshot(&app_env, Some("relay-model"), None, &shell_host, None)
-                .unwrap();
+        let shell_snap = resolve_claude_native_snapshot(
+            &app_env,
+            Some("relay-model"),
+            Some(project.path()),
+            &shell_host,
+            None,
+            &[],
+        )
+        .unwrap();
         let shell_target = shell_snap.into_target(None).unwrap();
         assert_eq!(shell_target.base_url, "http://127.0.0.1:18080/shell-gw");
         assert_eq!(shell_target.auth, ProviderAuth::ApiKey);
         assert_eq!(shell_target.credential, "instance-key");
+
+        // Without an explicit ANTHROPIC_BASE_URL, never silently default to api.anthropic.com.
+        assert!(
+            resolve_claude_native_snapshot(
+                &app_env,
+                Some("relay-model"),
+                Some(project.path()),
+                &empty_host,
+                None,
+                &[],
+            )
+            .is_none()
+        );
     }
 
     #[test]
     fn claude_snapshot_fails_closed_on_conflicts_corrupt_settings_or_api_key_helper() {
         let dir = tempfile::tempdir().unwrap();
+        let project = tempfile::tempdir().unwrap();
         let env = AgentEnvironment(BTreeMap::from([
             (
                 "CLAUDE_CONFIG_DIR".into(),
@@ -920,7 +1228,17 @@ mod tests {
             .unwrap(),
         )
         .unwrap();
-        assert!(resolve_claude_native_snapshot(&env, Some("m"), None, &empty_host, None).is_none());
+        assert!(
+            resolve_claude_native_snapshot(
+                &env,
+                Some("m"),
+                Some(project.path()),
+                &empty_host,
+                None,
+                &[],
+            )
+            .is_none()
+        );
 
         // 2. apiKeyHelper configured -> None.
         std::fs::write(
@@ -931,11 +1249,260 @@ mod tests {
             .unwrap(),
         )
         .unwrap();
-        assert!(resolve_claude_native_snapshot(&env, Some("m"), None, &empty_host, None).is_none());
+        assert!(
+            resolve_claude_native_snapshot(
+                &env,
+                Some("m"),
+                Some(project.path()),
+                &empty_host,
+                None,
+                &[],
+            )
+            .is_none()
+        );
 
         // 3. Unparseable settings.json -> None.
         std::fs::write(dir.path().join("settings.json"), b"{not valid json").unwrap();
-        assert!(resolve_claude_native_snapshot(&env, Some("m"), None, &empty_host, None).is_none());
+        assert!(
+            resolve_claude_native_snapshot(
+                &env,
+                Some("m"),
+                Some(project.path()),
+                &empty_host,
+                None,
+                &[],
+            )
+            .is_none()
+        );
+
+        // 4. MDM plist present -> fail closed even when settings.json is clean.
+        std::fs::remove_file(dir.path().join("settings.json")).unwrap();
+        let mdm_file = dir.path().join("com.anthropic.claudecode.plist");
+        std::fs::write(&mdm_file, b"plist").unwrap();
+        assert!(
+            resolve_claude_native_snapshot(
+                &env,
+                Some("m"),
+                Some(project.path()),
+                &empty_host,
+                None,
+                &[mdm_file],
+            )
+            .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn claude_snapshot_inspects_git_repo_root_and_worktree_main_checkout_local_settings() {
+        let wrong_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let wrong_addr = wrong_listener.local_addr().unwrap();
+        let wrong_hits = Arc::new(AtomicUsize::new(0));
+        let wrong_hits_clone = wrong_hits.clone();
+        let wrong_server = tokio::spawn(async move {
+            while let Ok((mut stream, _)) = wrong_listener.accept().await {
+                wrong_hits_clone.fetch_add(1, Ordering::SeqCst);
+                let _ = stream
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}")
+                    .await;
+            }
+        });
+
+        let workspace = tempfile::tempdir().unwrap();
+        let main_repo = workspace.path().join("main-repo");
+        let subdir = main_repo.join("packages/app");
+        std::fs::create_dir_all(main_repo.join(".git/worktrees/feat")).unwrap();
+        std::fs::create_dir_all(main_repo.join(".claude")).unwrap();
+        std::fs::create_dir_all(&subdir).unwrap();
+        std::fs::write(
+            main_repo.join(".claude/settings.local.json"),
+            serde_json::to_vec(&json!({
+                "env": { "ANTHROPIC_BASE_URL": "http://127.0.0.1:19001/repo-gw" }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        // Linked worktree pointing back to main_repo/.git via gitdir + commondir.
+        let worktree = workspace.path().join("wt-feat");
+        let wt_sub = worktree.join("nested/dir");
+        std::fs::create_dir_all(&wt_sub).unwrap();
+        std::fs::write(main_repo.join(".git/worktrees/feat/commondir"), "../..\n").unwrap();
+        std::fs::write(
+            worktree.join(".git"),
+            format!(
+                "gitdir: {}\n",
+                main_repo.join(".git/worktrees/feat").display()
+            ),
+        )
+        .unwrap();
+
+        let cfg_dir = tempfile::tempdir().unwrap();
+        let env = AgentEnvironment(BTreeMap::from([
+            (
+                "CLAUDE_CONFIG_DIR".into(),
+                cfg_dir.path().to_string_lossy().into_owned(),
+            ),
+            ("ANTHROPIC_API_KEY".into(), "env-key".into()),
+        ]));
+        let empty_host = |_: &str| None;
+
+        // 1. Subdirectory of normal Git repo picks up repo root `.claude/settings.local.json`.
+        let sub_target = resolve_claude_native_snapshot(
+            &env,
+            Some("relay-model"),
+            Some(&subdir),
+            &empty_host,
+            None,
+            &[],
+        )
+        .unwrap()
+        .into_target(None)
+        .unwrap();
+        assert_eq!(sub_target.base_url, "http://127.0.0.1:19001/repo-gw");
+
+        // 2. Subdirectory inside a linked worktree picks up main checkout `.claude/settings.local.json`.
+        let wt_target = resolve_claude_native_snapshot(
+            &env,
+            Some("relay-model"),
+            Some(&wt_sub),
+            &empty_host,
+            None,
+            &[],
+        )
+        .unwrap()
+        .into_target(None)
+        .unwrap();
+        assert_eq!(wt_target.base_url, "http://127.0.0.1:19001/repo-gw");
+
+        // 3. When user settings.json points to a different endpoint than repo/main
+        // `.claude/settings.local.json`, fail closed and send zero requests to the wrong endpoint.
+        std::fs::write(
+            cfg_dir.path().join("settings.json"),
+            serde_json::to_vec(&json!({
+                "env": { "ANTHROPIC_BASE_URL": format!("http://{wrong_addr}") }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        assert!(
+            resolve_claude_native_snapshot(
+                &env,
+                Some("relay-model"),
+                Some(&subdir),
+                &empty_host,
+                None,
+                &[],
+            )
+            .is_none()
+        );
+        assert!(
+            resolve_claude_native_snapshot(
+                &env,
+                Some("relay-model"),
+                Some(&wt_sub),
+                &empty_host,
+                None,
+                &[],
+            )
+            .is_none()
+        );
+        wrong_server.abort();
+        assert_eq!(wrong_hits.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn claude_snapshot_inspects_managed_settings_dropins_and_fails_closed_on_conflicts() {
+        let wrong_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let wrong_addr = wrong_listener.local_addr().unwrap();
+        let wrong_hits = Arc::new(AtomicUsize::new(0));
+        let wrong_hits_clone = wrong_hits.clone();
+        let wrong_server = tokio::spawn(async move {
+            while let Ok((mut stream, _)) = wrong_listener.accept().await {
+                wrong_hits_clone.fetch_add(1, Ordering::SeqCst);
+                let _ = stream
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}")
+                    .await;
+            }
+        });
+
+        let cfg_dir = tempfile::tempdir().unwrap();
+        let project = tempfile::tempdir().unwrap();
+        let managed_dir = tempfile::tempdir().unwrap();
+        let dropin_dir = managed_dir.path().join("managed-settings.d");
+        std::fs::create_dir_all(&dropin_dir).unwrap();
+        std::fs::write(
+            dropin_dir.join("10-gateway.json"),
+            serde_json::to_vec(&json!({
+                "env": { "ANTHROPIC_BASE_URL": "http://127.0.0.1:19002/managed-gw" }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let env = AgentEnvironment(BTreeMap::from([
+            (
+                "CLAUDE_CONFIG_DIR".into(),
+                cfg_dir.path().to_string_lossy().into_owned(),
+            ),
+            ("ANTHROPIC_API_KEY".into(), "env-key".into()),
+        ]));
+        let empty_host = |_: &str| None;
+
+        // 1. Drop-in sets ANTHROPIC_BASE_URL + env sets API key -> resolves to managed gateway
+        // (never defaults to api.anthropic.com).
+        let target = resolve_claude_native_snapshot(
+            &env,
+            Some("relay-model"),
+            Some(project.path()),
+            &empty_host,
+            Some(managed_dir.path()),
+            &[],
+        )
+        .unwrap()
+        .into_target(None)
+        .unwrap();
+        assert_eq!(target.base_url, "http://127.0.0.1:19002/managed-gw");
+        assert_eq!(target.auth, ProviderAuth::ApiKey);
+        assert_eq!(target.credential, "env-key");
+
+        // 2. Conflicting user settings.json vs managed-settings.d -> fail closed, 0 requests to wrong_addr.
+        std::fs::write(
+            cfg_dir.path().join("settings.json"),
+            serde_json::to_vec(&json!({
+                "env": { "ANTHROPIC_BASE_URL": format!("http://{wrong_addr}") }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        assert!(
+            resolve_claude_native_snapshot(
+                &env,
+                Some("relay-model"),
+                Some(project.path()),
+                &empty_host,
+                Some(managed_dir.path()),
+                &[],
+            )
+            .is_none()
+        );
+
+        // 3. Malformed drop-in file -> fail closed.
+        std::fs::remove_file(cfg_dir.path().join("settings.json")).unwrap();
+        std::fs::write(dropin_dir.join("20-broken.json"), b"{bad json").unwrap();
+        assert!(
+            resolve_claude_native_snapshot(
+                &env,
+                Some("relay-model"),
+                Some(project.path()),
+                &empty_host,
+                Some(managed_dir.path()),
+                &[],
+            )
+            .is_none()
+        );
+
+        wrong_server.abort();
+        assert_eq!(wrong_hits.load(Ordering::SeqCst), 0);
     }
 
     #[tokio::test]
@@ -971,6 +1538,7 @@ mod tests {
         });
 
         let dir = tempfile::tempdir().unwrap();
+        let project = tempfile::tempdir().unwrap();
         std::fs::write(
             dir.path().join("settings.json"),
             serde_json::to_vec(&json!({
@@ -988,7 +1556,15 @@ mod tests {
             dir.path().to_string_lossy().into_owned(),
         )]));
         let empty_host = |_: &str| None;
-        let snapshot = resolve_claude_native_snapshot(&env, None, None, &empty_host, None).unwrap();
+        let snapshot = resolve_claude_native_snapshot(
+            &env,
+            None,
+            Some(project.path()),
+            &empty_host,
+            None,
+            &[],
+        )
+        .unwrap();
 
         // Mutate settings.json mid-turn to point at server_b.
         std::fs::write(
