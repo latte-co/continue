@@ -295,6 +295,7 @@ fn cursor_all_machine_control_capabilities_fail_explicitly() {
             auth: continue_protocol::ProviderAuth::None,
             has_credential: false,
             revision: "fixture".into(),
+            environments: Default::default(),
         },
         credential: String::new(),
     });

@@ -812,7 +812,7 @@ export function ScheduleEditorForm({
               {form.providerName || form.providerSelection.provider_id}
             </strong>
             {isRemoteAppProvider
-              ? "（远程主机触发时将向当前桌面端按需获取凭证；若桌面端离线将自动跳过，绝不回退 CLI 默认配置。）"
+              ? "（该 Provider 在此 SSH 环境生效并完成同步后，桌面端离线也可继续执行；若未同步或已取消该环境，将自动跳过且绝不回退 CLI 默认配置。）"
               : "（触发时将使用该 App Provider 凭证，绝不回退 CLI 默认配置。）"}
           </NoticeBanner>
         )}

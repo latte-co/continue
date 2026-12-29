@@ -227,48 +227,86 @@ async fn execute_claimed_trigger_inner(
     };
 
     // Resolve TurnProvider without ever falling back from an App Provider to CLI defaults.
+    // When Desktop is online, prefer live resolution over the SSH bridge so Desktop remains
+    // authoritative (including revocations); when offline or bridge transport fails, resolve
+    // from the host's synced offline App Provider & Agent ENV cache.
     let resolved_provider = match &task.provider_selection {
-        None | Some(ProviderSelection::Cli) => TurnProvider::Cli,
+        None | Some(ProviderSelection::Cli) => service
+            .offline_providers
+            .lock()
+            .ok()
+            .and_then(|store| {
+                store
+                    .resolve_turn_provider(&task.agent, Some(&ProviderSelection::Cli))
+                    .ok()
+                    .flatten()
+            })
+            .unwrap_or(TurnProvider::Cli),
         Some(selection @ ProviderSelection::Provider { .. }) => {
-            let (self_host_id, _) = service.peer_hub.self_identity();
-            let res = service
-                .peer_hub
-                .query(peer::Query::ResolveLaunchConfig {
-                    host_id: self_host_id,
-                    agent: task.agent.clone(),
-                    provider_selection: selection.clone(),
-                    session_id: Some(planned_session_id.clone()),
-                    provider_name: task.provider_name.clone(),
-                    is_new_session,
-                })
-                .await;
-            match res {
-                Ok(peer::QueryResult::LaunchConfig { provider }) => provider,
-                Ok(peer::QueryResult::Error { message, .. }) => {
-                    let reason = format!(
-                        "无法获取 App Provider「{}」凭证（未回退 CLI 默认）：{message}",
+            let offline_fallback = |bridge_err: &str| -> Result<TurnProvider, String> {
+                let resolved = service
+                    .offline_providers
+                    .lock()
+                    .map_err(|_| "离线 Provider 缓存锁异常".to_owned())?
+                    .resolve_turn_provider(&task.agent, Some(selection))
+                    .map_err(|e| format!("读取离线 Provider 缓存失败：{e}"))?;
+                match resolved {
+                    Some(provider) => Ok(provider),
+                    None => Err(format!(
+                        "桌面端未连接，且当前主机未同步 App Provider「{}」的离线凭证（请在桌面端「设置 → 模型提供商」中为当前环境启用并重新连接一次；未回退 CLI 默认）：{bridge_err}",
                         task.provider_name.as_deref().unwrap_or("已选提供商")
-                    );
-                    return runtime::db(&service.database, |d| {
-                        d.settle_reserved_run_skipped(&run_id, &reason)
-                    });
+                    )),
                 }
-                Ok(_) => {
-                    return runtime::db(&service.database, |d| {
-                        d.settle_reserved_run_skipped(
-                            &run_id,
-                            "桌面端返回了未知的 Provider 快照响应，未回退 CLI 默认执行",
-                        )
-                    });
+            };
+            if service.peer_hub.has_bridge() {
+                let (self_host_id, _) = service.peer_hub.self_identity();
+                let res = service
+                    .peer_hub
+                    .query(peer::Query::ResolveLaunchConfig {
+                        host_id: self_host_id,
+                        agent: task.agent.clone(),
+                        provider_selection: selection.clone(),
+                        session_id: Some(planned_session_id.clone()),
+                        provider_name: task.provider_name.clone(),
+                        is_new_session,
+                    })
+                    .await;
+                match res {
+                    Ok(peer::QueryResult::LaunchConfig { provider }) => provider,
+                    Ok(peer::QueryResult::Error { message, .. }) => {
+                        let reason = format!(
+                            "无法获取 App Provider「{}」凭证（未回退 CLI 默认）：{message}",
+                            task.provider_name.as_deref().unwrap_or("已选提供商")
+                        );
+                        return runtime::db(&service.database, |d| {
+                            d.settle_reserved_run_skipped(&run_id, &reason)
+                        });
+                    }
+                    Ok(_) => {
+                        return runtime::db(&service.database, |d| {
+                            d.settle_reserved_run_skipped(
+                                &run_id,
+                                "桌面端返回了未知的 Provider 快照响应，未回退 CLI 默认执行",
+                            )
+                        });
+                    }
+                    Err(err) => match offline_fallback(&err.to_string()) {
+                        Ok(provider) => provider,
+                        Err(reason) => {
+                            return runtime::db(&service.database, |d| {
+                                d.settle_reserved_run_skipped(&run_id, &reason)
+                            });
+                        }
+                    },
                 }
-                Err(err) => {
-                    let reason = format!(
-                        "桌面端未连接，无法安全获取 App Provider「{}」凭证（未回退 CLI 默认）：{err}",
-                        task.provider_name.as_deref().unwrap_or("已选提供商")
-                    );
-                    return runtime::db(&service.database, |d| {
-                        d.settle_reserved_run_skipped(&run_id, &reason)
-                    });
+            } else {
+                match offline_fallback("当前无活跃的桌面端 SSH 桥接连接") {
+                    Ok(provider) => provider,
+                    Err(reason) => {
+                        return runtime::db(&service.database, |d| {
+                            d.settle_reserved_run_skipped(&run_id, &reason)
+                        });
+                    }
                 }
             }
         }

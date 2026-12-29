@@ -781,6 +781,18 @@ pub fn remember_ephemeral_config(config: &crate::providers::LaunchConfig) {
     }
 }
 
+pub fn remember_offline_bundle_secrets(provider_credentials: &[String], env_secrets: &[String]) {
+    let Ok(mut store) = secret_store().lock() else {
+        return;
+    };
+    for cred in provider_credentials {
+        EphemeralSecretStore::push_bounded(&mut store.historical_provider_credentials, cred, 256);
+    }
+    for raw in env_secrets {
+        EphemeralSecretStore::push_bounded(&mut store.historical_env_secrets, raw, 512);
+    }
+}
+
 #[cfg(test)]
 pub fn remember_ephemeral_secrets(values: &[String]) {
     let Ok(mut store) = secret_store().lock() else {
@@ -6949,6 +6961,7 @@ mod tests {
                     models_1m: vec![],
                     has_credential: true,
                     revision: "rev-short".into(),
+                    environments: Default::default(),
                 },
                 credential: "k9!".into(),
             }),

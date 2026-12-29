@@ -163,6 +163,7 @@ pub fn rpc_tier(request: &Request) -> RpcTier {
         | Request::ForgetHostProviders { .. }
         | Request::ExportHostAgentProvider { .. }
         | Request::SyncAgentProvider { .. }
+        | Request::SyncHostOfflineProviders { .. }
         | Request::CreateScheduledTask { .. }
         | Request::UpdateScheduledTask { .. }
         | Request::SetScheduledTaskEnabled { .. }

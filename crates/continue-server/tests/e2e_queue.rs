@@ -580,6 +580,7 @@ async fn message_queue_credentials_stay_volatile_and_resume_checks_configuration
             auth: ProviderAuth::ApiKey,
             has_credential: true,
             revision: "r1".into(),
+            environments: Default::default(),
         },
         credential: "fixture-private-key".into(),
     };

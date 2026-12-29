@@ -103,6 +103,7 @@ fn draft(name: &str) -> ProviderDraft {
         model_labels: Default::default(),
         auth: ProviderAuth::ApiKey,
         credential: Some("fixture-private-key".into()),
+        environments: Default::default(),
     }
 }
 fn save(store: &mut ProviderStore, draft: ProviderDraft) -> String {
@@ -503,8 +504,16 @@ fn provider_view_releases_os_lock_immediately_for_subsequent_opens_and_writes() 
 fn launch_for_host_selection_decouples_explicit_provider_and_cli_from_default_binding() {
     let directory = tempfile::tempdir().unwrap();
     let mut store = ProviderStore::open(directory.path(), None).unwrap();
-    let default_id = save(&mut store, draft("Default Relay"));
-    let alt_id = save(&mut store, draft("Alt Gateway"));
+    let mut default_draft = draft("Default Relay");
+    default_draft.environments = ProviderEnvironmentScope::Selected {
+        host_ids: vec!["local".into(), "devbox".into()],
+    };
+    let default_id = save(&mut store, default_draft);
+    let mut alt_draft = draft("Alt Gateway");
+    alt_draft.environments = ProviderEnvironmentScope::Selected {
+        host_ids: vec!["local".into()],
+    };
+    let alt_id = save(&mut store, alt_draft);
     store
         .bind("devbox", "claude", Some(default_id.clone()))
         .unwrap();
@@ -549,8 +558,7 @@ fn launch_for_host_selection_decouples_explicit_provider_and_cli_from_default_bi
         other => panic!("expected configured CLI with env, got {other:?}"),
     }
 
-    // Remote hosts cannot receive `alt_id`'s credentials until the user explicitly authorizes
-    // `alt_id` on that host (and per-session requests must also match the local session record).
+    // Remote hosts cannot receive `alt_id`'s credentials while `devbox` is outside its environment scope.
     let unauthorized_err = store
         .launch_for_host_selection(
             "devbox",
@@ -563,7 +571,15 @@ fn launch_for_host_selection_decouples_explicit_provider_and_cli_from_default_bi
         .unwrap_err()
         .to_string();
     assert!(unauthorized_err.contains("未获授权"));
+    assert!(store.authorize_host_provider("devbox", &alt_id).is_err());
 
+    // Enabling `devbox` in `alt_id`'s environment scope authorizes `devbox` while still isolating other SSH hosts.
+    let mut alt_enabled = draft("Alt Gateway");
+    alt_enabled.id = Some(alt_id.clone());
+    alt_enabled.environments = ProviderEnvironmentScope::Selected {
+        host_ids: vec!["local".into(), "devbox".into()],
+    };
+    store.save(alt_enabled).unwrap();
     store.authorize_host_provider("devbox", &alt_id).unwrap();
 
     // Explicit Provider selection chooses `alt_id` without mutating the Default Provider.
@@ -583,26 +599,31 @@ fn launch_for_host_selection_decouples_explicit_provider_and_cli_from_default_bi
             environment,
         } => {
             assert_eq!(s.provider.id, alt_id);
+            assert_eq!(s.provider.environments, ProviderEnvironmentScope::All);
             assert_eq!(environment.0["HTTP_PROXY"], "http://127.0.0.1:7890");
         }
         other => panic!("expected configured alt provider, got {other:?}"),
     }
 
-    // Session-scoped resolution rejects unrecorded or mismatched remote sessions even when the
-    // Provider was authorized for another session on the same SSH host.
-    let unrecorded_session_err = store
+    // Sessions created offline on an authorized host (no local `session_grants` entry yet) can
+    // still be resumed once Desktop reconnects, while unauthorized hosts stay fail-closed.
+    match store
         .launch_for_host_session(
             "devbox",
-            Some("s-unrecorded"),
+            Some("s-offline-scheduled"),
             "claude",
             Some(&ProviderSelection::Provider {
                 provider_id: alt_id.clone(),
             }),
             Some("Alt Gateway"),
         )
-        .unwrap_err()
-        .to_string();
-    assert!(unrecorded_session_err.contains("未在本地授权"));
+        .unwrap()
+    {
+        TurnProvider::Configured {
+            provider: Some(s), ..
+        } => assert_eq!(s.provider.id, alt_id),
+        other => panic!("expected offline-created session to launch, got {other:?}"),
+    }
 
     store
         .record_host_session_provider(
@@ -896,10 +917,19 @@ fn assistant_provider_grants_persist_per_host_fail_closed_when_ungranted_and_cle
     assert_eq!(brain_snap.credential, "sk-brain-secret");
     assert!(worker_turn.is_some());
     assert!(view.assistant_snapshots("ssh-other", "asst-1").is_err());
+    // Recording a CLI session on `ssh-dev` still blocks hijacking it to `provider_id`.
+    drop(view);
+    {
+        let mut lock_store = ProviderStore::open(directory.path(), None).unwrap();
+        lock_store
+            .record_host_session_provider("ssh-dev", "sess-cli-locked", ProviderSelection::Cli)
+            .unwrap();
+    }
+    let view = ProviderView::open(directory.path(), None).unwrap();
     assert!(
         view.launch_for_host_session(
             "ssh-dev",
-            Some("ungranted-remote-session"),
+            Some("sess-cli-locked"),
             "claude",
             Some(&ProviderSelection::Provider {
                 provider_id: provider_id.clone(),
@@ -907,7 +937,7 @@ fn assistant_provider_grants_persist_per_host_fail_closed_when_ungranted_and_cle
             None,
         )
         .is_err(),
-        "existing remote Session grant check must remain fail-closed"
+        "recorded remote Session lock must remain fail-closed"
     );
     drop(view);
 
@@ -916,4 +946,122 @@ fn assistant_provider_grants_persist_per_host_fail_closed_when_ungranted_and_cle
     reopened.forget_host("ssh-dev").unwrap();
     assert!(reopened.assistant_grant("ssh-dev", "asst-1").is_none());
     assert!(reopened.assistant_snapshots("ssh-dev", "asst-1").is_err());
+}
+
+#[test]
+fn provider_environment_scope_filters_hosts_auto_unbinds_on_narrow_and_builds_offline_bundles() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut store = ProviderStore::open(directory.path(), None).unwrap();
+
+    let all_id = save(&mut store, draft("All Envs"));
+    let mut selected_draft = draft("Scoped Relay");
+    selected_draft.environments = ProviderEnvironmentScope::Selected {
+        host_ids: vec!["local".into(), "ssh-a".into()],
+    };
+    let scoped_id = save(&mut store, selected_draft);
+
+    // `list_for_host` exposes only providers active on that environment.
+    let Response::Providers {
+        providers: ssh_a_providers,
+        ..
+    } = store.list_for_host("ssh-a").unwrap()
+    else {
+        panic!()
+    };
+    assert_eq!(ssh_a_providers.len(), 2);
+
+    let Response::Providers {
+        providers: ssh_b_providers,
+        ..
+    } = store.list_for_host("ssh-b").unwrap()
+    else {
+        panic!()
+    };
+    assert_eq!(ssh_b_providers.len(), 1);
+    assert_eq!(ssh_b_providers[0].id, all_id);
+
+    // Binding an out-of-scope provider is rejected.
+    assert!(
+        store
+            .bind("ssh-b", "claude", Some(scoped_id.clone()))
+            .is_err()
+    );
+    store
+        .bind("ssh-a", "claude", Some(scoped_id.clone()))
+        .unwrap();
+    store
+        .bind("local", "claude", Some(scoped_id.clone()))
+        .unwrap();
+
+    // Offline bundle for `ssh-a` includes both providers (with scope stripped) + host ENV.
+    store
+        .save_environment(
+            "ssh-a",
+            "claude",
+            AgentEnvironment(BTreeMap::from([(
+                "HTTPS_PROXY".into(),
+                "http://127.0.0.1:7890".into(),
+            )])),
+        )
+        .unwrap();
+    let bundle_a = store.offline_bundle_for_host("ssh-a").unwrap();
+    assert_eq!(bundle_a.providers.len(), 2);
+    assert!(
+        bundle_a
+            .providers
+            .iter()
+            .all(|s| s.provider.environments == ProviderEnvironmentScope::All)
+    );
+    assert_eq!(
+        bundle_a.agent_environments["claude"].0["HTTPS_PROXY"],
+        "http://127.0.0.1:7890"
+    );
+
+    // Narrowing `scoped_id` to `["local"]` automatically unbinds `ssh-a` while keeping `local`.
+    let mut narrowed = draft("Scoped Relay");
+    narrowed.id = Some(scoped_id.clone());
+    narrowed.environments = ProviderEnvironmentScope::Selected {
+        host_ids: vec!["local".into()],
+    };
+    store.save(narrowed).unwrap();
+
+    let Response::Providers {
+        providers: ssh_a_after,
+        bindings: ssh_a_bindings,
+    } = store.list_for_host("ssh-a").unwrap()
+    else {
+        panic!()
+    };
+    assert_eq!(ssh_a_after.len(), 1);
+    assert_eq!(ssh_a_after[0].id, all_id);
+    assert!(ssh_a_bindings.is_empty());
+
+    let Response::Providers {
+        bindings: local_bindings,
+        ..
+    } = store.list_for_host("local").unwrap()
+    else {
+        panic!()
+    };
+    assert_eq!(local_bindings.len(), 1);
+    assert_eq!(local_bindings[0].provider_id, scoped_id);
+
+    // Re-enabling `ssh-a` and then forgetting `ssh-a` prunes the deleted host ID from `Selected`.
+    let mut reenabled = draft("Scoped Relay");
+    reenabled.id = Some(scoped_id.clone());
+    reenabled.environments = ProviderEnvironmentScope::Selected {
+        host_ids: vec!["local".into(), "ssh-a".into()],
+    };
+    store.save(reenabled).unwrap();
+    store.forget_host("ssh-a").unwrap();
+    let Response::Providers { providers, .. } = store.list() else {
+        panic!()
+    };
+    let scoped = providers.iter().find(|p| p.id == scoped_id).unwrap();
+    assert_eq!(
+        scoped.environments,
+        ProviderEnvironmentScope::Selected {
+            host_ids: vec!["local".into()]
+        }
+    );
 }

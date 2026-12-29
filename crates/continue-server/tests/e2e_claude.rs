@@ -54,6 +54,7 @@ async fn provider_catalog_local_binding_and_remote_sync_use_host_protocol() {
         model_labels: Default::default(),
         auth: ProviderAuth::ApiKey,
         credential: Some("fixture-private-key".into()),
+        environments: Default::default(),
     };
     let saved = ask(
         &mut c,
@@ -163,6 +164,7 @@ async fn provider_catalog_local_binding_and_remote_sync_use_host_protocol() {
             model_labels: Default::default(),
             auth: ProviderAuth::Bearer,
             credential: Some("other-key".into()),
+            environments: Default::default(),
         };
         let pid = match ask(&mut c, Request::SaveProvider { provider }).await {
             Response::Providers { providers, .. } => providers.last().unwrap().id.clone(),
@@ -261,6 +263,7 @@ async fn models_select_per_turn_validate_and_persist_without_changing_provider()
                 model_labels: Default::default(),
                 auth: ProviderAuth::ApiKey,
                 credential: Some("fixture-private-key".into()),
+                environments: Default::default(),
             },
         },
     )
@@ -496,6 +499,7 @@ async fn native_model_names_are_host_project_scoped_and_do_not_override_provider
                 model_labels: Default::default(),
                 auth: ProviderAuth::ApiKey,
                 credential: Some("fixture-only".into()),
+                environments: Default::default(),
             },
         },
     )
@@ -713,6 +717,7 @@ async fn remote_turns_use_latest_local_provider_without_persisting_snapshots() {
         model_labels: Default::default(),
         auth: ProviderAuth::ApiKey,
         credential: Some("fixture-private-key".into()),
+        environments: Default::default(),
     };
     let saved = local
         .lock()
@@ -942,6 +947,7 @@ async fn remote_turns_use_latest_local_provider_without_persisting_snapshots() {
                 model_labels: Default::default(),
                 auth: ProviderAuth::ApiKey,
                 credential: Some("legacy-secret".into()),
+                environments: Default::default(),
             },
         })
         .await
@@ -2516,6 +2522,7 @@ async fn app_providers_and_native_defaults_only_contact_the_selected_host() {
         model_labels: Default::default(),
         auth: ProviderAuth::ApiKey,
         credential: Some("fixture-private-key".into()),
+        environments: Default::default(),
     };
     let id = {
         let mut store = ProviderStore::open(app.path(), None).unwrap();

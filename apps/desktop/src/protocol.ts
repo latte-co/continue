@@ -621,6 +621,8 @@ export type AgentSlashCommand = {
 export type ProviderProtocol =
   "anthropic_messages" | "openai_chat" | "openai_responses";
 export type ProviderAuth = "none" | "bearer" | "api_key";
+export type ProviderEnvironmentScope =
+  { mode: "all" } | { mode: "selected"; host_ids: Array<string> };
 export type Provider = {
   id: string;
   name: string;
@@ -636,6 +638,10 @@ export type Provider = {
   auth: ProviderAuth;
   has_credential: boolean;
   revision: string;
+  /**
+   * Execution environments where this Provider is active and synced for offline execution.
+   */
+  environments?: ProviderEnvironmentScope;
 };
 export type ProviderDraft = {
   id: string | null;
@@ -651,6 +657,7 @@ export type ProviderDraft = {
    * None preserves a saved credential; plaintext is write-only over the private host transport.
    */
   credential: string | null;
+  environments?: ProviderEnvironmentScope;
 };
 export type ProviderTarget = { ssh: string; server_path: string };
 export type AgentProviderBinding = {
@@ -661,6 +668,10 @@ export type AgentProviderBinding = {
 };
 export type ProviderSnapshot = { provider: Provider; credential: string };
 export type AgentEnvironment = { [key in string]?: string };
+export type HostOfflineProviderBundle = {
+  providers: Array<ProviderSnapshot>;
+  agent_environments?: { [key in string]?: AgentEnvironment };
+};
 export type TurnProvider =
   | { kind: "cli" }
   | { kind: "snapshot"; snapshot: ProviderSnapshot }
@@ -1336,6 +1347,7 @@ export type Request =
       agent: string;
       snapshot: ProviderSnapshot | null;
     }
+  | { method: "sync_host_offline_providers"; bundle: HostOfflineProviderBundle }
   | { method: "add_project"; path: string; name: string | null }
   | { method: "rename_project"; project_id: string; name: string }
   | { method: "update_project"; project_id: string; name: string; path: string }
@@ -2148,6 +2160,8 @@ export type Response =
       scheduled_tasks: boolean;
       duplex_context: boolean;
       assistant_agents: boolean;
+      offline_provider_sync: boolean;
+      offline_provider_digest?: string;
     }
   | { kind: "projects"; projects: Array<Project> }
   | { kind: "project"; project: Project }

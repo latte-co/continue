@@ -531,6 +531,7 @@ async fn cursor_models_and_unsupported_overrides_are_host_owned() {
                             auth: continue_protocol::ProviderAuth::ApiKey,
                             has_credential: true,
                             revision: "1".into(),
+                            environments: Default::default(),
                         },
                         credential: "secret".into(),
                     },

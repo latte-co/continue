@@ -28,12 +28,14 @@ pub fn is_protected_internal_path(
     canonical_project_root: Option<&Path>,
     state_dir: Option<&Path>,
 ) -> bool {
-    if canonical_target
-        .file_name()
-        .is_some_and(|name| name == "lease.json")
-        || canonical_target
-            .extension()
-            .is_some_and(|ext| ext.eq_ignore_ascii_case("sock"))
+    if canonical_target.file_name().is_some_and(|name| {
+        let name = name.to_string_lossy();
+        name == "lease.json"
+            || name == crate::offline_providers::OFFLINE_PROVIDERS_FILENAME
+            || name.starts_with(".offline_providers.json.tmp.")
+    }) || canonical_target
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("sock"))
     {
         return true;
     }
@@ -114,7 +116,9 @@ pub fn is_protected_internal_path(
                             | "snapshots"
                             | "workspaces"
                             | "server.json"
+                            | "offline_providers.json"
                     ) || name.starts_with("state.sqlite")
+                        || name.starts_with(".offline_providers.json.tmp.")
                     {
                         return true;
                     }

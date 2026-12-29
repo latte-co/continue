@@ -730,6 +730,28 @@ pub enum ProviderAuth {
     Bearer,
     ApiKey,
 }
+/// Declares which execution environments (local and/or remote SSH hosts)
+/// may use an App Provider and receive offline credential sync.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(tag = "mode", rename_all = "snake_case")]
+pub enum ProviderEnvironmentScope {
+    #[default]
+    All,
+    Selected {
+        host_ids: Vec<String>,
+    },
+}
+impl ProviderEnvironmentScope {
+    pub fn is_all(&self) -> bool {
+        matches!(self, Self::All)
+    }
+    pub fn includes(&self, host_id: &str) -> bool {
+        match self {
+            Self::All => true,
+            Self::Selected { host_ids } => host_ids.iter().any(|id| id == host_id),
+        }
+    }
+}
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
 pub struct Provider {
     pub id: String,
@@ -748,6 +770,9 @@ pub struct Provider {
     pub has_credential: bool,
     #[serde(default)]
     pub revision: String,
+    /// Execution environments where this Provider is active and synced for offline execution.
+    #[serde(default, skip_serializing_if = "ProviderEnvironmentScope::is_all")]
+    pub environments: ProviderEnvironmentScope,
 }
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
 pub struct ProviderTarget {
@@ -807,6 +832,72 @@ pub enum TurnProvider {
         digest: String,
     },
 }
+/// Desired offline execution snapshot pushed from Desktop to an execution host
+/// for all App Providers active on that host and its custom Agent ENV overrides.
+#[derive(Clone, Default, Serialize, Deserialize, TS)]
+pub struct HostOfflineProviderBundle {
+    #[serde(default)]
+    pub providers: Vec<ProviderSnapshot>,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub agent_environments: std::collections::BTreeMap<String, AgentEnvironment>,
+}
+impl HostOfflineProviderBundle {
+    pub fn is_empty(&self) -> bool {
+        self.providers.is_empty() && self.agent_environments.is_empty()
+    }
+    /// Returns a deterministic normalized copy: providers sorted by ID with
+    /// `environments` stripped to `All` (avoiding cross-host metadata leakage),
+    /// and empty agent environment entries pruned.
+    pub fn normalized(&self) -> Self {
+        let mut providers: Vec<ProviderSnapshot> = self
+            .providers
+            .iter()
+            .cloned()
+            .map(|mut snapshot| {
+                snapshot.provider.environments = ProviderEnvironmentScope::All;
+                snapshot
+            })
+            .collect();
+        providers.sort_by(|a, b| a.provider.id.cmp(&b.provider.id));
+        let agent_environments = self
+            .agent_environments
+            .iter()
+            .filter(|(_, env)| !env.is_empty())
+            .map(|(agent, env)| (agent.clone(), env.clone()))
+            .collect();
+        Self {
+            providers,
+            agent_environments,
+        }
+    }
+    /// Canonical JSON byte representation used by both Desktop and Server to compute
+    /// the bundle's SHA-256 reconciliation digest (`None` when the bundle is empty).
+    pub fn canonical_json_bytes(&self) -> Result<Option<Vec<u8>>, serde_json::Error> {
+        let normalized = self.normalized();
+        if normalized.is_empty() {
+            return Ok(None);
+        }
+        serde_json::to_vec(&normalized).map(Some)
+    }
+}
+impl std::fmt::Debug for HostOfflineProviderBundle {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HostOfflineProviderBundle")
+            .field(
+                "provider_ids",
+                &self
+                    .providers
+                    .iter()
+                    .map(|p| p.provider.id.as_str())
+                    .collect::<Vec<_>>(),
+            )
+            .field(
+                "agent_environments",
+                &self.agent_environments.keys().collect::<Vec<_>>(),
+            )
+            .finish()
+    }
+}
 #[derive(Clone, Serialize, Deserialize, TS)]
 pub struct ProviderDraft {
     pub id: Option<String>,
@@ -823,6 +914,8 @@ pub struct ProviderDraft {
     pub auth: ProviderAuth,
     /// None preserves a saved credential; plaintext is write-only over the private host transport.
     pub credential: Option<String>,
+    #[serde(default, skip_serializing_if = "ProviderEnvironmentScope::is_all")]
+    pub environments: ProviderEnvironmentScope,
 }
 impl std::fmt::Debug for ProviderDraft {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -1071,6 +1164,11 @@ pub enum Request {
     SyncAgentProvider {
         agent: String,
         snapshot: Option<ProviderSnapshot>,
+    },
+    /// Replace the host's offline App Provider & Agent ENV cache with the exact desired state.
+    /// Desktop-internal sync RPC; rejected if invoked directly from the WebView.
+    SyncHostOfflineProviders {
+        bundle: HostOfflineProviderBundle,
     },
     AddProject {
         path: String,
@@ -2505,6 +2603,11 @@ pub enum Response {
         duplex_context: bool,
         #[serde(default)]
         assistant_agents: bool,
+        #[serde(default)]
+        offline_provider_sync: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        offline_provider_digest: Option<String>,
     },
     Projects {
         projects: Vec<Project>,

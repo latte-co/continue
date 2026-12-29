@@ -229,6 +229,7 @@ impl MockAnthropicServer {
                 auth: ProviderAuth::ApiKey,
                 has_credential: true,
                 revision: "rev-1".into(),
+                environments: Default::default(),
             },
             credential: "sk-assistant-test-key".into(),
         })
@@ -1511,6 +1512,7 @@ impl ProgrammableBrainServer {
                 auth: ProviderAuth::ApiKey,
                 has_credential: true,
                 revision: "rev-1".into(),
+                environments: Default::default(),
             },
             credential: "sk-prog-test-key".into(),
         })
@@ -3597,6 +3599,7 @@ async fn paused_waking_blocks_launch_config_mismatch_stays_idle_and_unstarted_ta
             auth: ProviderAuth::ApiKey,
             has_credential: true,
             revision: "rev-1".into(),
+            environments: Default::default(),
         },
         credential: "sk-round2-test".into(),
     });

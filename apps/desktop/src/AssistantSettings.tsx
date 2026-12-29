@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { Bot, Pause, Play, Plus, RefreshCw, Trash2 } from "lucide-react";
 import { message, providerRequest, request, type Host } from "./api";
+import { isProviderEnabledForHost } from "./providerScope";
 import type { HostedProject } from "./projectCatalog";
 import type {
   AgentInfo,
@@ -60,7 +61,10 @@ export function createDefaultAssistantDraft(
   hostAgents: AgentInfo[],
   hostProjects: HostedProject[],
 ): AssistantDraftState {
-  const firstProvider = providers[0];
+  const scopedProviders = providers.filter((p) =>
+    isProviderEnabledForHost(p, hostId),
+  );
+  const firstProvider = scopedProviders[0];
   const firstModel =
     firstProvider?.model ||
     firstProvider?.models[0] ||
@@ -224,7 +228,13 @@ export function AssistantEditorForm({
   onOpenProviders?: () => void;
   onReauthorizeProject?: (projectId: string) => void;
 }) {
-  const selectedProvider = providers.find((p) => p.id === draft.providerId);
+  const scopedProviders = useMemo(
+    () => providers.filter((p) => isProviderEnabledForHost(p, draft.hostId)),
+    [providers, draft.hostId],
+  );
+  const selectedProvider = scopedProviders.find(
+    (p) => p.id === draft.providerId,
+  );
   const providerModels = useMemo(() => {
     if (!selectedProvider) return [];
     return Array.from(
@@ -283,7 +293,7 @@ export function AssistantEditorForm({
 
   return (
     <div className="assistant-form-grid">
-      {providers.length === 0 && (
+      {scopedProviders.length === 0 && (
         <NoticeBanner
           tone="warning"
           action={
@@ -294,9 +304,9 @@ export function AssistantEditorForm({
             ) : undefined
           }
         >
-          <strong>尚未配置模型提供商。</strong> 助理大脑通过直连 HTTP
-          API（Anthropic / OpenAI）运行，不会长驻占用 CLI
-          进程，请先添加一个提供商。
+          <strong>当前环境尚未启用可用的模型提供商。</strong> 助理大脑通过直连
+          HTTP API（Anthropic / OpenAI）运行，不会长驻占用 CLI
+          进程，请先添加或为该环境启用一个提供商。
         </NoticeBanner>
       )}
 
@@ -319,6 +329,13 @@ export function AssistantEditorForm({
                 (p) => p.hostId === nextHostId,
               );
               const nextAgents = hostAgents(nextHostId);
+              const nextScoped = providers.filter((p) =>
+                isProviderEnabledForHost(p, nextHostId),
+              );
+              const keepCurrent = nextScoped.some(
+                (p) => p.id === draft.providerId,
+              );
+              const fallbackProvider = keepCurrent ? undefined : nextScoped[0];
               onChange({
                 ...draft,
                 hostId: nextHostId,
@@ -327,6 +344,18 @@ export function AssistantEditorForm({
                   nextAgents.find((a) => a.available)?.id ??
                   nextAgents[0]?.id ??
                   draft.defaultWorkerAgent,
+                ...(keepCurrent
+                  ? {}
+                  : {
+                      providerId: fallbackProvider?.id ?? "",
+                      providerName: fallbackProvider?.name ?? "",
+                      providerProtocol:
+                        fallbackProvider?.protocol ?? draft.providerProtocol,
+                      interactiveModel:
+                        fallbackProvider?.model ||
+                        fallbackProvider?.models[0] ||
+                        draft.interactiveModel,
+                    }),
               });
             }}
           />
@@ -355,14 +384,16 @@ export function AssistantEditorForm({
         <Select
           label="大脑模型提供商"
           value={draft.providerId}
-          disabled={busy || providers.length === 0}
+          disabled={busy || scopedProviders.length === 0}
           placeholder="选择 HTTP API 提供商"
-          options={providers.map((p) => ({
+          options={scopedProviders.map((p) => ({
             value: p.id,
             label: `${p.name} (${p.protocol})`,
           }))}
           onChange={(nextProviderId) => {
-            const nextProvider = providers.find((p) => p.id === nextProviderId);
+            const nextProvider = scopedProviders.find(
+              (p) => p.id === nextProviderId,
+            );
             const nextModel =
               nextProvider?.model ||
               nextProvider?.models[0] ||

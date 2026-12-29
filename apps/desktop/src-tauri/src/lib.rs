@@ -288,6 +288,7 @@ async fn connect_host(
     let app = app.clone();
     tauri::async_runtime::spawn(async move {
         let state = app.state::<Connections>();
+        sync_host_offline_providers(&app, &state, &host.id, client.clone(), true).await;
         let sessions: Vec<_> = state
             .turns
             .lock()
@@ -564,8 +565,180 @@ async fn local_client(
             )
             .await;
         }
+        let app_sync = app.clone();
+        let client_sync = client.clone();
+        tauri::async_runtime::spawn(async move {
+            let state = app_sync.state::<Connections>();
+            sync_host_offline_providers(&app_sync, &state, "local", client_sync, true).await;
+        });
     }
     Ok(client)
+}
+
+pub(crate) async fn sync_host_offline_providers(
+    app: &tauri::AppHandle,
+    state: &Connections,
+    host_id: &str,
+    primary: Arc<Mutex<Client>>,
+    check_hello_digest: bool,
+) {
+    let (supports_sync, hello_digest) = {
+        let guard = primary.lock().await;
+        if guard.is_broken() {
+            return;
+        }
+        (
+            guard.supports_offline_provider_sync(),
+            guard.offline_provider_digest().map(str::to_owned),
+        )
+    };
+    if !supports_sync {
+        return;
+    }
+    let host_key = host_id.to_owned();
+    let bundle = match providers::with_readonly_store(app.clone(), move |store| {
+        store.offline_bundle_for_host(&host_key)
+    })
+    .await
+    {
+        Ok(bundle) => bundle,
+        Err(err) => {
+            tracing::warn!(
+                target: "continue_desktop::providers",
+                host_id = %host_id,
+                "failed building offline provider bundle for sync: {err}"
+            );
+            return;
+        }
+    };
+    if check_hello_digest {
+        let desired_digest = continue_client::offline_provider_bundle_digest(&bundle)
+            .ok()
+            .flatten();
+        if desired_digest == hello_digest {
+            return;
+        }
+    }
+    push_offline_provider_bundle(app, state, host_id, primary, bundle).await;
+}
+
+async fn push_offline_provider_bundle(
+    app: &tauri::AppHandle,
+    state: &Connections,
+    host_id: &str,
+    primary: Arc<Mutex<Client>>,
+    bundle: continue_protocol::HostOfflineProviderBundle,
+) {
+    let resolved = match request_client(
+        app,
+        state,
+        host_id,
+        primary,
+        request_channels::Lane::Control,
+    )
+    .await
+    {
+        Ok(resolved) => resolved,
+        Err(err) => {
+            tracing::warn!(
+                target: "continue_desktop::providers",
+                host_id = %host_id,
+                "failed acquiring control lane for offline provider sync: {err}"
+            );
+            return;
+        }
+    };
+    let rpc = tokio::time::timeout(std::time::Duration::from_secs(8), async {
+        let mut client = resolved.client.lock().await;
+        client
+            .request(Request::SyncHostOfflineProviders { bundle })
+            .await
+    })
+    .await;
+    match rpc {
+        Ok(Ok(Response::Ok)) => {}
+        Ok(Ok(Response::Error { message, .. })) => {
+            tracing::warn!(
+                target: "continue_desktop::providers",
+                host_id = %host_id,
+                "host rejected offline provider sync: {message}"
+            );
+        }
+        Ok(Ok(other)) => {
+            tracing::warn!(
+                target: "continue_desktop::providers",
+                host_id = %host_id,
+                "unexpected offline provider sync response: {other:?}"
+            );
+        }
+        Ok(Err(err)) => {
+            tracing::warn!(
+                target: "continue_desktop::providers",
+                host_id = %host_id,
+                "offline provider sync RPC failed: {err:#}"
+            );
+        }
+        Err(_) => {
+            tracing::warn!(
+                target: "continue_desktop::providers",
+                host_id = %host_id,
+                "offline provider sync RPC timed out"
+            );
+        }
+    }
+}
+
+pub(crate) async fn sync_all_connected_hosts_offline_providers(
+    app: &tauri::AppHandle,
+    state: &Connections,
+) {
+    let targets: Vec<(String, Arc<Mutex<Client>>)> = state
+        .clients
+        .lock()
+        .await
+        .iter()
+        .map(|(id, client)| (id.clone(), client.clone()))
+        .collect();
+    for (host_id, primary) in targets {
+        sync_host_offline_providers(app, state, &host_id, primary, false).await;
+    }
+}
+
+pub(crate) async fn sync_single_connected_host_offline_providers(
+    app: &tauri::AppHandle,
+    state: &Connections,
+    host_id: &str,
+) {
+    let primary = state.clients.lock().await.get(host_id).cloned();
+    if let Some(primary) = primary {
+        sync_host_offline_providers(app, state, host_id, primary, false).await;
+    }
+}
+
+async fn clear_connected_host_offline_providers(
+    app: &tauri::AppHandle,
+    state: &Connections,
+    host_id: &str,
+) {
+    let primary = state.clients.lock().await.get(host_id).cloned();
+    let Some(primary) = primary else {
+        return;
+    };
+    let supports_sync = {
+        let guard = primary.lock().await;
+        !guard.is_broken() && guard.supports_offline_provider_sync()
+    };
+    if !supports_sync {
+        return;
+    }
+    push_offline_provider_bundle(
+        app,
+        state,
+        host_id,
+        primary,
+        continue_protocol::HostOfflineProviderBundle::default(),
+    )
+    .await;
 }
 
 fn peer_query_selector(query: &continue_protocol::peer::Query) -> (Option<&str>, bool, bool) {
@@ -1300,6 +1473,7 @@ fn request_method_name(request: &Request) -> &'static str {
         | Request::ForgetHostProviders { .. }
         | Request::ExportHostAgentProvider { .. }
         | Request::SyncAgentProvider { .. }
+        | Request::SyncHostOfflineProviders { .. }
         | Request::ModelsForProvider { .. } => "provider",
     }
 }
@@ -1431,6 +1605,7 @@ async fn host_request(
             | Request::ForgetHostProviders { .. }
             | Request::ExportHostAgentProvider { .. }
             | Request::SyncAgentProvider { .. }
+            | Request::SyncHostOfflineProviders { .. }
             | Request::ModelsForProvider { .. }
     ) {
         return Err("Provider 配置由 App 管理，请使用 App 设置入口".into());
@@ -2372,7 +2547,11 @@ fn changed_host_ids(previous: &[Host], hosts: &[Host]) -> Vec<String> {
     changed.into_iter().collect()
 }
 #[tauri::command]
-async fn save_hosts(app: tauri::AppHandle, hosts: Vec<Host>) -> Result<Vec<String>, String> {
+async fn save_hosts(
+    app: tauri::AppHandle,
+    state: State<'_, Connections>,
+    hosts: Vec<Host>,
+) -> Result<Vec<String>, String> {
     let previous = load_hosts(app.clone())?;
     let changed = changed_host_ids(&previous, &hosts);
     let removed: Vec<_> = previous
@@ -2380,6 +2559,7 @@ async fn save_hosts(app: tauri::AppHandle, hosts: Vec<Host>) -> Result<Vec<Strin
         .filter(|old| !hosts.iter().any(|host| host.id == old.id))
         .collect();
     if !removed.is_empty() {
+        let removed_ids: Vec<String> = removed.iter().map(|h| h.id.clone()).collect();
         providers::with_store(app.clone(), move |store| {
             for host in removed {
                 store.forget_host(&host.id)?;
@@ -2387,6 +2567,9 @@ async fn save_hosts(app: tauri::AppHandle, hosts: Vec<Host>) -> Result<Vec<Strin
             Ok(())
         })
         .await?;
+        for host_id in &removed_ids {
+            clear_connected_host_offline_providers(&app, &state, host_id).await;
+        }
     }
     let path = host_file(&app)?;
     let temp = path.with_extension("tmp");

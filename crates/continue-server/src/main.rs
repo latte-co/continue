@@ -17,6 +17,7 @@ mod files;
 mod git_review;
 mod image_preview;
 mod message_queue;
+mod offline_providers;
 mod peer_sessions;
 mod predictions;
 mod providers;
@@ -220,6 +221,7 @@ pub(crate) struct Service {
     server_id: String,
     pub(crate) state_dir: PathBuf,
     pub(crate) providers: Arc<Mutex<providers::ProviderStore>>,
+    pub(crate) offline_providers: Arc<Mutex<offline_providers::OfflineProviderStore>>,
     pub(crate) peer_hub: peer_sessions::PeerHub,
     pub(crate) scheduler: scheduler::SchedulerHandle,
     pub(crate) context_store: Arc<context_store::ContextStore>,
@@ -652,6 +654,9 @@ async fn serve(dir: &Path) -> Result<()> {
         lifecycle: Arc::new(upgrade::Lifecycle::new()?),
         terminals: Arc::new(Mutex::new(terminal::Terminals::default())),
         providers: Arc::new(Mutex::new(providers::ProviderStore::open(dir)?)),
+        offline_providers: Arc::new(Mutex::new(offline_providers::OfflineProviderStore::open(
+            dir,
+        ))),
         database,
         read_pool,
         state_hub,
@@ -1723,6 +1728,11 @@ async fn execute_decoded_request(
                         *guard = resolved;
                     }
                     let discovered_agents = service.agents.refresh_if_unavailable(None, true).await;
+                    let offline_provider_digest = service
+                        .offline_providers
+                        .lock()
+                        .ok()
+                        .and_then(|store| store.digest().map(str::to_owned));
                     Response::Hello {
                         version: VERSION,
                         server_id: service.server_id.clone(),
@@ -1750,6 +1760,8 @@ async fn execute_decoded_request(
                         scheduled_tasks: true,
                         duplex_context: true,
                         assistant_agents: true,
+                        offline_provider_sync: true,
+                        offline_provider_digest,
                     }
                 } else {
                     tracing::error!(
@@ -2845,11 +2857,32 @@ pub(crate) async fn deliver_local_peer_message(
             )
         });
     }
-    let Some(explicit_provider) = provider else {
-        drop(admission);
-        bail!(
-            "桌面端桥接当前未连接，无法验证目标对话的 Provider 与账号配置；拒绝回退默认 CLI 执行"
-        );
+    let explicit_provider = match provider {
+        Some(explicit) => explicit,
+        None => match &target_session.provider_selection {
+            None => {
+                drop(admission);
+                bail!(
+                    "桌面端桥接当前未连接，无法验证目标对话的 Provider 与账号配置；拒绝回退默认 CLI 执行"
+                );
+            }
+            Some(selection) => {
+                let offline_res = s
+                    .offline_providers
+                    .lock()
+                    .map_err(|_| anyhow::anyhow!("离线 Provider 缓存锁异常"))?
+                    .resolve_turn_provider(&target_session.agent, Some(selection))?;
+                match offline_res {
+                    Some(resolved) => resolved,
+                    None => {
+                        drop(admission);
+                        bail!(
+                            "桌面端桥接当前未连接，且当前主机未同步目标对话所需的 App Provider 离线凭证；拒绝回退默认 CLI 执行"
+                        );
+                    }
+                }
+            }
+        },
     };
     let effective_provider = Some(explicit_provider);
     if caller_liveness.is_disconnected()
@@ -3575,6 +3608,13 @@ async fn dispatch_admitted(
             .lock()
             .map_err(|_| anyhow::anyhow!("Provider 配置锁异常"))?
             .sync(&agent, snapshot)?,
+        Request::SyncHostOfflineProviders { bundle } => {
+            s.offline_providers
+                .lock()
+                .map_err(|_| anyhow::anyhow!("离线 Provider 缓存锁异常"))?
+                .replace(bundle)?;
+            Response::Ok
+        }
         Request::WriteTerminal {
             terminal_id,
             data,
@@ -6430,6 +6470,9 @@ mod send_admission_tests {
             server_id: "fixture".into(),
             state_dir: dir.to_path_buf(),
             providers: Arc::new(Mutex::new(providers::ProviderStore::open(dir).unwrap())),
+            offline_providers: Arc::new(Mutex::new(offline_providers::OfflineProviderStore::open(
+                dir,
+            ))),
             peer_hub: peer_sessions::PeerHub::default(),
             scheduler: scheduler::SchedulerHandle::new(),
             context_store: context_service::open_service_context_store(dir).unwrap(),
@@ -7273,6 +7316,9 @@ mod skill_admission_tests {
             server_id: "fixture".into(),
             state_dir: dir.to_path_buf(),
             providers: Arc::new(Mutex::new(providers::ProviderStore::open(dir).unwrap())),
+            offline_providers: Arc::new(Mutex::new(offline_providers::OfflineProviderStore::open(
+                dir,
+            ))),
             peer_hub: peer_sessions::PeerHub::default(),
             scheduler: scheduler::SchedulerHandle::new(),
             context_store: context_service::open_service_context_store(dir).unwrap(),
@@ -7349,6 +7395,9 @@ mod skill_admission_tests {
             server_id: "fixture".into(),
             state_dir: dir.to_path_buf(),
             providers: Arc::new(Mutex::new(providers::ProviderStore::open(dir).unwrap())),
+            offline_providers: Arc::new(Mutex::new(offline_providers::OfflineProviderStore::open(
+                dir,
+            ))),
             peer_hub: peer_sessions::PeerHub::default(),
             scheduler: scheduler::SchedulerHandle::new(),
             context_store: context_service::open_service_context_store(dir).unwrap(),
@@ -7442,6 +7491,9 @@ mod skill_admission_tests {
             server_id: "fixture".into(),
             state_dir: dir.to_path_buf(),
             providers: Arc::new(Mutex::new(providers::ProviderStore::open(dir).unwrap())),
+            offline_providers: Arc::new(Mutex::new(offline_providers::OfflineProviderStore::open(
+                dir,
+            ))),
             peer_hub: peer_sessions::PeerHub::default(),
             scheduler: scheduler::SchedulerHandle::new(),
             context_store: context_service::open_service_context_store(dir).unwrap(),

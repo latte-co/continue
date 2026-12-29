@@ -1,15 +1,23 @@
 import { useEffect, useRef, useState } from "react";
 import { Plus, Server, Trash2 } from "lucide-react";
 import {
+  localHost,
   message,
   providerRequest,
   fetchProviderModels,
+  type Host,
   type ProviderRequest,
 } from "./api";
+import {
+  formatProviderScopeLabel,
+  isScopeEnabledForHost,
+  normalizeProviderScope,
+} from "./providerScope";
 import { SettingsPane } from "./SettingsPane";
 import type {
   Provider,
   ProviderDraft,
+  ProviderEnvironmentScope,
   ProviderProtocol,
   Response,
 } from "./protocol";
@@ -19,6 +27,7 @@ import {
   Card,
   CardList,
   Checkbox,
+  ChoiceGroup,
   DataTable,
   EmptyState,
   Field,
@@ -48,19 +57,29 @@ const empty = (): ProviderDraft => ({
   models_1m: [],
   auth: "none",
   credential: null,
+  environments: { mode: "all" },
 });
+
+function normalizeEnvironmentHosts(hosts?: Host[]): Host[] {
+  const list = hosts ?? [];
+  const hasLocal = list.some((host) => host.id === "local");
+  return hasLocal ? list : [localHost, ...list];
+}
 
 export function ProviderSettings({
   active,
+  hosts,
   onBusy,
   onClose,
   closeDisabled = false,
 }: {
   active: boolean;
+  hosts?: Host[];
   onBusy: (busy: boolean) => void;
   onClose?: () => void;
   closeDisabled?: boolean;
 }) {
+  const environmentHosts = normalizeEnvironmentHosts(hosts);
   const [catalog, setCatalog] = useState<Catalog>();
   const [draft, setDraft] = useState<ProviderDraft | null>(null);
   const [error, setError] = useState("");
@@ -176,6 +195,7 @@ export function ProviderSettings({
       models_1m: p.models_1m ?? [],
       auth: p.auth,
       credential: null,
+      environments: normalizeProviderScope(p.environments),
     };
     baseline.current = JSON.stringify(next);
     setDraft(next);
@@ -275,6 +295,7 @@ export function ProviderSettings({
                         ([id, label]) => models.includes(id) && label?.trim(),
                       ),
                     ),
+                    environments: normalizeProviderScope(draft.environments),
                   },
                 });
             }}
@@ -538,6 +559,144 @@ export function ProviderSettings({
                   </Button>
                 </div>
               </section>
+
+              {(() => {
+                const scope = normalizeProviderScope(draft.environments);
+                const selectedIds =
+                  scope.mode === "selected" ? scope.host_ids : [];
+                const remoteEnabled =
+                  scope.mode === "all" ||
+                  selectedIds.some((id) => id !== "local");
+                const removedBoundHosts = draft.id
+                  ? Array.from(
+                      new Set(
+                        (catalog?.bindings ?? [])
+                          .filter(
+                            (b) =>
+                              b.provider_id === draft.id &&
+                              !isScopeEnabledForHost(
+                                scope,
+                                b.host_id ?? "local",
+                              ),
+                          )
+                          .map((b) => {
+                            const hid = b.host_id ?? "local";
+                            if (hid === "local") return "本机";
+                            return (
+                              environmentHosts.find((h) => h.id === hid)
+                                ?.name ?? hid
+                            );
+                          }),
+                      ),
+                    )
+                  : [];
+                const extraSelectedIds = selectedIds.filter(
+                  (id) => !environmentHosts.some((h) => h.id === id),
+                );
+                const toggleHost = (hostId: string, checked: boolean) => {
+                  const nextIds = checked
+                    ? Array.from(new Set([...selectedIds, hostId])).sort()
+                    : selectedIds.filter((id) => id !== hostId);
+                  setDraft({
+                    ...draft,
+                    environments: { mode: "selected", host_ids: nextIds },
+                  });
+                };
+                return (
+                  <section
+                    className="provider-environments-field"
+                    aria-label="生效环境"
+                    style={{
+                      display: "flex",
+                      flexDirection: "column",
+                      gap: 10,
+                    }}
+                  >
+                    <Field label="生效环境">
+                      <ChoiceGroup<"all" | "selected">
+                        label="生效环境"
+                        layout="inline"
+                        value={scope.mode}
+                        disabled={busy}
+                        onChange={(nextMode) => {
+                          const nextScope: ProviderEnvironmentScope =
+                            nextMode === "all"
+                              ? { mode: "all" }
+                              : {
+                                  mode: "selected",
+                                  host_ids:
+                                    scope.mode === "selected"
+                                      ? scope.host_ids
+                                      : environmentHosts
+                                          .map((h) => h.id)
+                                          .sort(),
+                                };
+                          setDraft({ ...draft, environments: nextScope });
+                        }}
+                        options={[
+                          { value: "all", label: "全部环境" },
+                          { value: "selected", label: "指定环境" },
+                        ]}
+                      />
+                    </Field>
+                    {scope.mode === "selected" && (
+                      <div
+                        role="group"
+                        aria-label="选择生效环境"
+                        style={{
+                          display: "flex",
+                          flexWrap: "wrap",
+                          gap: "8px 16px",
+                          padding: "10px 12px",
+                          borderRadius: "var(--radius-control)",
+                          background: "var(--color-well)",
+                          border: "1px solid var(--color-border-subtle)",
+                        }}
+                      >
+                        {environmentHosts.map((host) => {
+                          const label =
+                            host.id === "local"
+                              ? "本机"
+                              : host.ssh
+                                ? `${host.name} (${host.ssh})`
+                                : host.name;
+                          return (
+                            <Checkbox
+                              key={host.id}
+                              label={label}
+                              checked={selectedIds.includes(host.id)}
+                              disabled={busy}
+                              onChange={(checked) =>
+                                toggleHost(host.id, checked)
+                              }
+                            />
+                          );
+                        })}
+                        {extraSelectedIds.map((id) => (
+                          <Checkbox
+                            key={id}
+                            label={id}
+                            checked
+                            disabled={busy}
+                            onChange={(checked) => toggleHost(id, checked)}
+                          />
+                        ))}
+                      </div>
+                    )}
+                    <p className="ui-field-hint" style={{ margin: 0 }}>
+                      {remoteEnabled
+                        ? "已生效的 SSH 主机连接时将自动同步此 Provider 凭据至该主机私有目录（0600），桌面端离线后定时任务与同主机对话仍可继续运行。"
+                        : "仅在本机生效（或未启用任何环境），不会向任何 SSH 主机同步此 Provider 凭据。"}
+                    </p>
+                    {removedBoundHosts.length > 0 && (
+                      <NoticeBanner tone="warning">
+                        保存后将自动解除以下环境的默认 Agent 绑定：
+                        {removedBoundHosts.join("、")}。
+                      </NoticeBanner>
+                    )}
+                  </section>
+                );
+              })()}
             </fieldset>
           </form>
         </Card>
@@ -583,11 +742,20 @@ export function ProviderSettings({
             {catalog.providers.map((p) => {
               const modelCount = new Set([p.model, ...p.models].filter(Boolean))
                 .size;
+              const scopeLabel = formatProviderScopeLabel(
+                p.environments,
+                environmentHosts,
+              );
               return (
                 <ItemRow
                   key={p.id}
                   title={p.name}
-                  badge={<Badge>{`${modelCount} 个模型`}</Badge>}
+                  badge={
+                    <>
+                      <Badge>{`${modelCount} 个模型`}</Badge>
+                      <Badge>{scopeLabel}</Badge>
+                    </>
+                  }
                   subtitle={
                     remove === p.id ? (
                       <span

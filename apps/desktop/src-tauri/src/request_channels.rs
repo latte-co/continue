@@ -68,7 +68,8 @@ pub fn lane(request: &Request) -> Lane {
         | Request::AdoptManagedSession { .. }
         | Request::SetSessionStewardship { .. }
         | Request::CompactAssistantSegment { .. }
-        | Request::WriteAssistantMemory { .. } => Lane::Control,
+        | Request::WriteAssistantMemory { .. }
+        | Request::SyncHostOfflineProviders { .. } => Lane::Control,
         Request::ReadAssistantMemory { .. }
         | Request::Skills { .. }
         | Request::SkillDetail { .. }

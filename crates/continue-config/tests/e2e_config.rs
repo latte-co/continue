@@ -17,6 +17,7 @@ fn sample_draft(id: Option<&str>, secret: Option<&str>) -> ProviderDraft {
         model_labels: BTreeMap::new(),
         auth: ProviderAuth::ApiKey,
         credential: secret.map(str::to_owned),
+        environments: Default::default(),
     }
 }
 

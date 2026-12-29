@@ -1278,6 +1278,335 @@ async fn legacy_client_without_schedule_subscription_never_receives_schedules_up
 }
 
 #[tokio::test]
+async fn offline_provider_sync_enables_disconnected_schedules_and_same_host_peer_sends_while_failing_closed_on_revoke()
+ {
+    use continue_protocol::{
+        AgentEnvironment, HostOfflineProviderBundle, Provider, ProviderAuth,
+        ProviderEnvironmentScope, ProviderProtocol, ProviderSelection, ProviderSnapshot,
+    };
+    use std::collections::BTreeMap;
+
+    let host = Host::start().await;
+    let mut client = host.client().await;
+
+    // 1. Fresh host advertises `offline_provider_sync: true` with no digest.
+    assert!(client.supports_offline_provider_sync());
+    assert_eq!(client.offline_provider_digest(), None);
+
+    // 2. Create a scheduled task locked to synthetic App Provider `offline-fixture-provider`.
+    //    With no Desktop bridge and no synced offline bundle, running it must fail closed (Skipped).
+    let mut task_input = base_task_input(
+        "echo-reply:offline-provider-ok",
+        ScheduleSpec::Interval { every_secs: 3600 },
+    );
+    task_input.name = "Offline Provider Task".into();
+    task_input.model = Some("fixture-model".into());
+    task_input.provider_selection = Some(ProviderSelection::Provider {
+        provider_id: "offline-fixture-provider".into(),
+    });
+    task_input.provider_name = Some("Offline Fixture Provider".into());
+    let task = match ask(
+        &mut client,
+        Request::CreateScheduledTask { input: task_input },
+    )
+    .await
+    {
+        Response::ScheduledTask { task } => *task,
+        other => panic!("expected ScheduledTask, got {other:?}"),
+    };
+
+    let skipped_run = match ask(
+        &mut client,
+        Request::RunScheduledTaskNow {
+            task_id: task.id.clone(),
+        },
+    )
+    .await
+    {
+        Response::ScheduledRunStarted { run } => *run,
+        other => panic!("expected ScheduledRunStarted(skipped), got {other:?}"),
+    };
+    assert_eq!(skipped_run.status, ScheduledRunStatus::Skipped);
+    assert!(
+        skipped_run
+            .error_message
+            .as_deref()
+            .unwrap_or("")
+            .contains("未同步 App Provider"),
+        "expected fail-closed offline skip reason, got {:?}",
+        skipped_run.error_message
+    );
+
+    // 3. Push `SyncHostOfflineProviders` with `offline-fixture-provider` and a custom Agent ENV override.
+    let bundle = HostOfflineProviderBundle {
+        providers: vec![ProviderSnapshot {
+            provider: Provider {
+                id: "offline-fixture-provider".into(),
+                name: "Offline Fixture Provider".into(),
+                protocol: ProviderProtocol::AnthropicMessages,
+                base_url: "https://provider.example.test".into(),
+                model: "fixture-model".into(),
+                models: vec!["fixture-model".into()],
+                model_labels: BTreeMap::new(),
+                models_1m: vec![],
+                auth: ProviderAuth::ApiKey,
+                has_credential: true,
+                revision: "rev-offline-1".into(),
+                environments: ProviderEnvironmentScope::Selected {
+                    host_ids: vec!["local".into(), "other-secret-host".into()],
+                },
+            },
+            credential: "fixture-offline-credential-999".into(),
+        }],
+        agent_environments: BTreeMap::from([(
+            "claude".into(),
+            AgentEnvironment(BTreeMap::from([(
+                "CUSTOM_OFFLINE_ENV".into(),
+                "synced-value".into(),
+            )])),
+        )]),
+    };
+    assert!(matches!(
+        ask(
+            &mut client,
+            Request::SyncHostOfflineProviders {
+                bundle: bundle.clone(),
+            }
+        )
+        .await,
+        Response::Ok
+    ));
+
+    let expected_digest = continue_client::offline_provider_bundle_digest(&bundle)
+        .unwrap()
+        .expect("non-empty digest");
+    let fresh = host.client().await;
+    assert_eq!(
+        fresh.offline_provider_digest(),
+        Some(expected_digest.as_str()),
+        "Hello must expose deterministic offline_provider_digest matching client calculation"
+    );
+
+    // 4. Verify `offline_providers.json` is hidden and unreadable through project file APIs.
+    let state_parent = host.directory.path().parent().expect("state dir parent");
+    let state_dir_name = host
+        .directory
+        .path()
+        .file_name()
+        .expect("state dir name")
+        .to_string_lossy()
+        .into_owned();
+    let parent_proj = add_project(&mut client, state_parent, "state-parent").await;
+    let rel_offline_path = format!("{state_dir_name}/offline_providers.json");
+    assert!(
+        matches!(
+            ask(
+                &mut client,
+                Request::ReadFile {
+                    project_id: parent_proj.id.clone(),
+                    path: rel_offline_path,
+                }
+            )
+            .await,
+            Response::Error { .. }
+        ),
+        "offline_providers.json must be blocked by is_protected_internal_path"
+    );
+
+    // 5. With NO Desktop bridge connected, running the App Provider scheduled task now SUCCEEDS!
+    let ok_run = match ask(
+        &mut client,
+        Request::RunScheduledTaskNow {
+            task_id: task.id.clone(),
+        },
+    )
+    .await
+    {
+        Response::ScheduledRunStarted { run } => *run,
+        other => panic!("expected ScheduledRunStarted(running), got {other:?}"),
+    };
+    assert_ne!(ok_run.status, ScheduledRunStatus::Skipped);
+    let ok_sid = ok_run.session_id.expect("scheduled run session id");
+    let evs = wait(&mut client, &ok_sid, Status::Completed).await;
+    assert!(
+        assistant_text(&evs).contains("offline-provider-ok"),
+        "expected offline scheduled run output, got: {}",
+        assistant_text(&evs)
+    );
+
+    // 6. With NO Desktop bridge connected, same-host `latte-continue send` to BOTH a Provider-locked
+    //    session AND a CLI-locked session succeeds using the synced offline bundle!
+    let peer_dir = tempfile::tempdir().unwrap();
+    let peer_proj = add_project(&mut client, peer_dir.path(), "peer-offline").await;
+    let caller_sess = match ask(
+        &mut client,
+        Request::CreateSession {
+            project_id: Some(peer_proj.id.clone()),
+            agent: "claude".into(),
+            provider_selection: Some(ProviderSelection::Cli),
+            provider_name: None,
+        },
+    )
+    .await
+    {
+        Response::Session { session } => session.id,
+        other => panic!("{other:?}"),
+    };
+    let provider_target_sess = match ask(
+        &mut client,
+        Request::CreateSession {
+            project_id: Some(peer_proj.id.clone()),
+            agent: "claude".into(),
+            provider_selection: Some(ProviderSelection::Provider {
+                provider_id: "offline-fixture-provider".into(),
+            }),
+            provider_name: Some("Offline Fixture Provider".into()),
+        },
+    )
+    .await
+    {
+        Response::Session { session } => session.id,
+        other => panic!("{other:?}"),
+    };
+    let cli_target_sess = match ask(
+        &mut client,
+        Request::CreateSession {
+            project_id: Some(peer_proj.id.clone()),
+            agent: "claude".into(),
+            provider_selection: Some(ProviderSelection::Cli),
+            provider_name: None,
+        },
+    )
+    .await
+    {
+        Response::Session { session } => session.id,
+        other => panic!("{other:?}"),
+    };
+
+    let mention_both = |prompt: &str| {
+        let manifest = serde_json::json!([
+            {
+                "path": format!("session://local/{provider_target_sess}?h=本机"),
+                "type": "file",
+                "name": "Provider Target",
+                "offset": 0
+            },
+            {
+                "path": format!("session://local/{cli_target_sess}?h=本机"),
+                "type": "file",
+                "name": "CLI Target",
+                "offset": 0
+            }
+        ]);
+        format!("{prompt}\n\n引用（相对项目；绝对路径在当前主机，按现有权限读取）：\n{manifest}")
+    };
+
+    assert!(matches!(
+        send(
+            &mut client,
+            &caller_sess,
+            "offline-peer-send-provider",
+            &mention_both(&format!(
+                "latte-continue:send local/{provider_target_sess} 'echo-reply:offline-peer-provider-ok'"
+            )),
+        )
+        .await,
+        Response::Accepted { duplicate: false }
+    ));
+    let caller_evs_1 = wait(&mut client, &caller_sess, Status::Completed).await;
+    assert!(
+        !assistant_text(&caller_evs_1).contains("ERR("),
+        "same-host send to synced Provider session must succeed offline, got: {}",
+        assistant_text(&caller_evs_1)
+    );
+    let provider_target_evs = wait(&mut client, &provider_target_sess, Status::Completed).await;
+    assert!(
+        assistant_text(&provider_target_evs).contains("offline-peer-provider-ok"),
+        "target Provider session must execute offline, got: {}",
+        assistant_text(&provider_target_evs)
+    );
+
+    assert!(matches!(
+        send(
+            &mut client,
+            &caller_sess,
+            "offline-peer-send-cli",
+            &mention_both(&format!(
+                "latte-continue:send local/{cli_target_sess} 'echo-reply:offline-peer-cli-ok'"
+            )),
+        )
+        .await,
+        Response::Accepted { duplicate: false }
+    ));
+    let caller_evs_2 = wait(&mut client, &caller_sess, Status::Completed).await;
+    assert!(
+        !assistant_text(&caller_evs_2).contains("ERR("),
+        "same-host send to locked CLI session must succeed offline, got: {}",
+        assistant_text(&caller_evs_2)
+    );
+    let cli_target_evs = wait(&mut client, &cli_target_sess, Status::Completed).await;
+    assert!(
+        assistant_text(&cli_target_evs).contains("offline-peer-cli-ok"),
+        "target CLI session must execute offline, got: {}",
+        assistant_text(&cli_target_evs)
+    );
+
+    // 7. Revoking `offline-fixture-provider` from this host via empty `SyncHostOfflineProviders` immediately
+    //    unlinks `offline_providers.json`, clears Hello digest, and restores fail-closed behavior.
+    assert!(matches!(
+        ask(
+            &mut client,
+            Request::SyncHostOfflineProviders {
+                bundle: HostOfflineProviderBundle::default(),
+            }
+        )
+        .await,
+        Response::Ok
+    ));
+    assert!(
+        !host
+            .directory
+            .path()
+            .join("offline_providers.json")
+            .exists()
+    );
+    let after_revoke = host.client().await;
+    assert_eq!(after_revoke.offline_provider_digest(), None);
+
+    let revoked_run = match ask(
+        &mut client,
+        Request::RunScheduledTaskNow {
+            task_id: task.id.clone(),
+        },
+    )
+    .await
+    {
+        Response::ScheduledRunStarted { run } => *run,
+        other => panic!("expected skipped run after revoke, got {other:?}"),
+    };
+    assert_eq!(revoked_run.status, ScheduledRunStatus::Skipped);
+
+    assert!(matches!(
+        send(
+            &mut client,
+            &caller_sess,
+            "offline-peer-send-provider-after-revoke",
+            &mention_both(&format!(
+                "latte-continue:send local/{provider_target_sess} 'echo-reply:must-not-run'"
+            )),
+        )
+        .await,
+        Response::Accepted { duplicate: false }
+    ));
+    let caller_evs_3 = wait(&mut client, &caller_sess, Status::Completed).await;
+    assert!(
+        assistant_text(&caller_evs_3).contains("桌面端桥接当前未连接"),
+        "same-host send to revoked Provider session must fail closed offline, got: {}",
+        assistant_text(&caller_evs_3)
+    );
+}
+
+#[tokio::test]
 async fn list_scales_with_large_prompts_and_rejects_new_session_queue() {
     // Regression test for Should-fix #12 & #13:
     // 32 legal tasks with ~60 KiB prompts must list without `response_too_large`,
