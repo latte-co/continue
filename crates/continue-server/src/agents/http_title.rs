@@ -21,10 +21,13 @@ const MAX_SETTINGS_BYTES: u64 = 256 * 1024;
 const MAX_GIT_POINTER_BYTES: u64 = 4096;
 const MAX_ANCESTOR_DEPTH: usize = 64;
 const MAX_MANAGED_DROPIN_ENTRIES: usize = 64;
-const MAX_RESPONSE_BYTES: usize = 128 * 1024;
+const MAX_RESPONSE_BYTES: usize = 512 * 1024;
+const MAX_TITLE_OUTPUT_TOKENS: u32 = 32_768;
+const FALLBACK_OUTPUT_TOKENS: u32 = 4_096;
+const TIGHT_BUDGET_OUTPUT_TOKENS: u32 = 1_024;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const PERMIT_TIMEOUT: Duration = Duration::from_secs(5);
-const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_CONCURRENT_REQUESTS: usize = 4;
 const MAX_CUSTOM_HEADERS: usize = 16;
 
@@ -942,29 +945,214 @@ fn build_client(environment: &AgentEnvironment) -> Result<reqwest::Client> {
     builder.build().context("无法初始化标题回退 HTTP 客户端")
 }
 
-fn build_request_body(protocol: &ProviderProtocol, model: &str, description: &str) -> Value {
+struct RequestCandidate {
+    body: Value,
+    on_param_error: bool,
+    on_budget_error: bool,
+}
+
+fn build_request_candidates(
+    protocol: &ProviderProtocol,
+    model: &str,
+    description: &str,
+) -> Vec<RequestCandidate> {
     match protocol {
-        ProviderProtocol::AnthropicMessages => json!({
-            "model": model,
-            "max_tokens": 128,
-            "system": TITLE_INSTRUCTIONS,
-            "messages": [{ "role": "user", "content": description }],
-        }),
-        ProviderProtocol::OpenaiResponses => json!({
-            "model": model,
-            "instructions": TITLE_INSTRUCTIONS,
-            "input": description,
-            "max_output_tokens": 128,
-        }),
-        ProviderProtocol::OpenaiChat => json!({
-            "model": model,
-            "max_tokens": 128,
-            "messages": [
-                { "role": "system", "content": TITLE_INSTRUCTIONS },
-                { "role": "user", "content": description },
-            ],
-        }),
+        ProviderProtocol::AnthropicMessages => vec![
+            // Anthropic requires `max_tokens`. Give reasoning-capable relays ample
+            // 32K headroom and ask to disable extended thinking for faster, cheaper
+            // title generation.
+            RequestCandidate {
+                body: json!({
+                    "model": model,
+                    "max_tokens": MAX_TITLE_OUTPUT_TOKENS,
+                    "thinking": { "type": "disabled" },
+                    "system": TITLE_INSTRUCTIONS,
+                    "messages": [{ "role": "user", "content": description }],
+                }),
+                on_param_error: false,
+                on_budget_error: false,
+            },
+            // Compatibility fallback when a gateway rejects the `thinking` field.
+            RequestCandidate {
+                body: json!({
+                    "model": model,
+                    "max_tokens": MAX_TITLE_OUTPUT_TOKENS,
+                    "system": TITLE_INSTRUCTIONS,
+                    "messages": [{ "role": "user", "content": description }],
+                }),
+                on_param_error: true,
+                on_budget_error: false,
+            },
+            // Compatibility fallback for older models whose max_tokens cap is below 32K,
+            // or credit-checked relays (HTTP 402) that reserve cost from `max_tokens`.
+            RequestCandidate {
+                body: json!({
+                    "model": model,
+                    "max_tokens": FALLBACK_OUTPUT_TOKENS,
+                    "system": TITLE_INSTRUCTIONS,
+                    "messages": [{ "role": "user", "content": description }],
+                }),
+                on_param_error: true,
+                on_budget_error: true,
+            },
+            // Tighter fallback for low-balance accounts returning HTTP 402 at 4K.
+            RequestCandidate {
+                body: json!({
+                    "model": model,
+                    "max_tokens": TIGHT_BUDGET_OUTPUT_TOKENS,
+                    "system": TITLE_INSTRUCTIONS,
+                    "messages": [{ "role": "user", "content": description }],
+                }),
+                on_param_error: false,
+                on_budget_error: true,
+            },
+        ],
+        ProviderProtocol::OpenaiResponses => vec![
+            RequestCandidate {
+                body: json!({
+                    "model": model,
+                    "instructions": TITLE_INSTRUCTIONS,
+                    "input": description,
+                    "reasoning": { "effort": "low" },
+                    "max_output_tokens": MAX_TITLE_OUTPUT_TOKENS,
+                }),
+                on_param_error: false,
+                on_budget_error: false,
+            },
+            // Step down explicit output budget when a metered relay rejects 32K with HTTP 402.
+            RequestCandidate {
+                body: json!({
+                    "model": model,
+                    "instructions": TITLE_INSTRUCTIONS,
+                    "input": description,
+                    "reasoning": { "effort": "low" },
+                    "max_output_tokens": FALLBACK_OUTPUT_TOKENS,
+                }),
+                on_param_error: false,
+                on_budget_error: true,
+            },
+            RequestCandidate {
+                body: json!({
+                    "model": model,
+                    "instructions": TITLE_INSTRUCTIONS,
+                    "input": description,
+                    "max_output_tokens": TIGHT_BUDGET_OUTPUT_TOKENS,
+                }),
+                on_param_error: false,
+                on_budget_error: true,
+            },
+            // Both `reasoning` and `max_output_tokens` are optional; omit them when a
+            // non-reasoning model or strict gateway rejects either parameter.
+            RequestCandidate {
+                body: json!({
+                    "model": model,
+                    "instructions": TITLE_INSTRUCTIONS,
+                    "input": description,
+                }),
+                on_param_error: true,
+                on_budget_error: false,
+            },
+        ],
+        ProviderProtocol::OpenaiChat => vec![
+            RequestCandidate {
+                body: json!({
+                    "model": model,
+                    "max_tokens": MAX_TITLE_OUTPUT_TOKENS,
+                    "messages": [
+                        { "role": "system", "content": TITLE_INSTRUCTIONS },
+                        { "role": "user", "content": description },
+                    ],
+                }),
+                on_param_error: false,
+                on_budget_error: false,
+            },
+            // Step down explicit output budget when a metered relay rejects 32K with HTTP 402.
+            RequestCandidate {
+                body: json!({
+                    "model": model,
+                    "max_tokens": FALLBACK_OUTPUT_TOKENS,
+                    "messages": [
+                        { "role": "system", "content": TITLE_INSTRUCTIONS },
+                        { "role": "user", "content": description },
+                    ],
+                }),
+                on_param_error: false,
+                on_budget_error: true,
+            },
+            RequestCandidate {
+                body: json!({
+                    "model": model,
+                    "max_tokens": TIGHT_BUDGET_OUTPUT_TOKENS,
+                    "messages": [
+                        { "role": "system", "content": TITLE_INSTRUCTIONS },
+                        { "role": "user", "content": description },
+                    ],
+                }),
+                on_param_error: false,
+                on_budget_error: true,
+            },
+            // Omit `max_tokens` when a reasoning model rejects `max_tokens` in favor
+            // of `max_completion_tokens`, or when a model's output cap is below 32K.
+            RequestCandidate {
+                body: json!({
+                    "model": model,
+                    "messages": [
+                        { "role": "system", "content": TITLE_INSTRUCTIONS },
+                        { "role": "user", "content": description },
+                    ],
+                }),
+                on_param_error: true,
+                on_budget_error: false,
+            },
+        ],
     }
+}
+
+/// Extract only a statically allowlisted structured error type/code so upstream
+/// error payloads (which may echo user conversation text in `detail`/`input` or
+/// `message` fields) can never leak into server logs.
+fn extract_whitelisted_error_type(raw: &[u8]) -> Option<&'static str> {
+    const ALLOWED_ERROR_TYPES: [&str; 16] = [
+        "invalid_request_error",
+        "authentication_error",
+        "permission_error",
+        "not_found_error",
+        "request_too_large",
+        "rate_limit_error",
+        "api_error",
+        "overloaded_error",
+        "insufficient_quota",
+        "billing_hard_limit_reached",
+        "context_length_exceeded",
+        "model_not_found",
+        "server_error",
+        "service_unavailable",
+        "timeout_error",
+        "validation_error",
+    ];
+    let parsed = serde_json::from_slice::<Value>(raw).ok()?;
+    let candidates = [
+        parsed
+            .get("error")
+            .and_then(|err| err.get("type"))
+            .and_then(Value::as_str),
+        parsed
+            .get("error")
+            .and_then(|err| err.get("code"))
+            .and_then(Value::as_str),
+        parsed.get("type").and_then(Value::as_str),
+        parsed.get("code").and_then(Value::as_str),
+    ];
+    for candidate in candidates.into_iter().flatten() {
+        let trimmed = candidate.trim();
+        if let Some(&allowed) = ALLOWED_ERROR_TYPES
+            .iter()
+            .find(|allowed| allowed.eq_ignore_ascii_case(trimmed))
+        {
+            return Some(allowed);
+        }
+    }
+    None
 }
 
 fn extract_response_text(protocol: &ProviderProtocol, body: &Value) -> Option<String> {
@@ -1033,47 +1221,71 @@ pub(crate) async fn generate(target: HttpTitleTarget, description: String) -> Re
         .context("标题回退请求信号量已关闭")?;
     let url = build_endpoint_url(&target.agent, &target.base_url, &target.protocol)?;
     let client = build_client(&target.proxy_env)?;
-    let body = build_request_body(&target.protocol, &target.model, &description);
+    let candidates = build_request_candidates(&target.protocol, &target.model, &description);
+    let deadline = tokio::time::Instant::now() + REQUEST_TIMEOUT;
 
-    let mut request = client
-        .post(&url)
-        .timeout(REQUEST_TIMEOUT)
-        .header("content-type", "application/json")
-        .body(serde_json::to_vec(&body)?);
-    request = match target.auth {
-        ProviderAuth::None => request,
-        ProviderAuth::Bearer => request.bearer_auth(&target.credential),
-        ProviderAuth::ApiKey => request.header("x-api-key", &target.credential),
-    };
-    if target.protocol == ProviderProtocol::AnthropicMessages {
-        request = request.header("anthropic-version", "2023-06-01");
-    }
-    for (name, value) in &target.custom_headers {
-        request = request.header(name.as_str(), value.as_str());
-    }
-
-    let mut response = request.send().await.map_err(|err| {
-        anyhow::anyhow!(
-            "标题回退请求失败：{}",
-            redactor.text(&continue_log::redact_secrets(&err.to_string()))
-        )
-    })?;
-    let status = response.status();
     let mut raw = Vec::new();
-    while let Some(chunk) = response.chunk().await.map_err(|err| {
-        anyhow::anyhow!(
-            "标题回退响应中断：{}",
-            redactor.text(&continue_log::redact_secrets(&err.to_string()))
-        )
-    })? {
-        if raw.len() + chunk.len() > MAX_RESPONSE_BYTES {
-            bail!("标题回退响应超过上限");
+    let mut index = 0usize;
+    while index < candidates.len() {
+        let candidate = &candidates[index];
+        let remaining = deadline
+            .checked_duration_since(tokio::time::Instant::now())
+            .filter(|duration| !duration.is_zero())
+            .context("标题回退请求超时")?;
+        let mut request = client
+            .post(&url)
+            .timeout(remaining)
+            .header("content-type", "application/json")
+            .body(serde_json::to_vec(&candidate.body)?);
+        request = match target.auth {
+            ProviderAuth::None => request,
+            ProviderAuth::Bearer => request.bearer_auth(&target.credential),
+            ProviderAuth::ApiKey => request.header("x-api-key", &target.credential),
+        };
+        if target.protocol == ProviderProtocol::AnthropicMessages {
+            request = request.header("anthropic-version", "2023-06-01");
         }
-        raw.extend_from_slice(&chunk);
+        for (name, value) in &target.custom_headers {
+            request = request.header(name.as_str(), value.as_str());
+        }
+
+        let mut response = request.send().await.map_err(|err| {
+            anyhow::anyhow!(
+                "标题回退请求失败：{}",
+                redactor.text(&continue_log::redact_secrets(&err.to_string()))
+            )
+        })?;
+        let status = response.status();
+        raw.clear();
+        while let Some(chunk) = response.chunk().await.map_err(|err| {
+            anyhow::anyhow!(
+                "标题回退响应中断：{}",
+                redactor.text(&continue_log::redact_secrets(&err.to_string()))
+            )
+        })? {
+            if raw.len() + chunk.len() > MAX_RESPONSE_BYTES {
+                bail!("标题回退响应超过上限");
+            }
+            raw.extend_from_slice(&chunk);
+        }
+        if status.is_success() {
+            break;
+        }
+        let next_index = match status.as_u16() {
+            400 | 422 => ((index + 1)..candidates.len()).find(|&i| candidates[i].on_param_error),
+            402 => ((index + 1)..candidates.len()).find(|&i| candidates[i].on_budget_error),
+            _ => None,
+        };
+        if let Some(next) = next_index {
+            index = next;
+            continue;
+        }
+        match extract_whitelisted_error_type(&raw) {
+            Some(error_type) => bail!("标题回退返回 HTTP {}（{}）", status.as_u16(), error_type),
+            None => bail!("标题回退返回 HTTP {}", status.as_u16()),
+        }
     }
-    if !status.is_success() {
-        bail!("标题回退返回 HTTP {}", status.as_u16());
-    }
+
     let parsed: Value = serde_json::from_slice(&raw).context("标题回退响应不是有效 JSON")?;
     let text = extract_response_text(&target.protocol, &parsed).context("标题回退未返回正文")?;
     let redacted = redactor.text(&text);
@@ -1958,5 +2170,294 @@ mod tests {
             normalize_http_model_id(&ProviderProtocol::OpenaiResponses, "model[1m]"),
             "model[1m]"
         );
+    }
+
+    #[tokio::test]
+    async fn anthropic_title_uses_32k_budget_and_falls_back_on_400_for_thinking_and_cap() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let mut bodies = Vec::new();
+            for step in 0..3 {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut buf = vec![0u8; 8192];
+                let n = stream.read(&mut buf).await.unwrap();
+                let req = String::from_utf8_lossy(&buf[..n]).into_owned();
+                let body_str = req.split("\r\n\r\n").nth(1).unwrap_or_default();
+                let parsed: Value = serde_json::from_str(body_str).unwrap();
+                bodies.push(parsed);
+                let (status, resp_body) = match step {
+                    0 => (
+                        "400 Bad Request",
+                        r#"{"error":{"message":"thinking parameter is not supported"}}"#,
+                    ),
+                    1 => (
+                        "422 Unprocessable Entity",
+                        r#"{"error":{"message":"max_tokens exceeds model limit 4096"}}"#,
+                    ),
+                    _ => (
+                        "200 OK",
+                        r#"{"content":[{"type":"text","text":"修复自动标题上限"}]}"#,
+                    ),
+                };
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    resp_body.len(),
+                    resp_body
+                );
+                stream.write_all(resp.as_bytes()).await.unwrap();
+            }
+            bodies
+        });
+
+        let target = HttpTitleTarget {
+            agent: "claude".into(),
+            protocol: ProviderProtocol::AnthropicMessages,
+            base_url: format!("http://{addr}"),
+            auth: ProviderAuth::ApiKey,
+            credential: "fixture-key-123".into(),
+            model: "legacy-claude".into(),
+            custom_headers: Vec::new(),
+            proxy_env: AgentEnvironment::default(),
+        };
+        let title = generate(target, "User: fix\nAssistant: done".into())
+            .await
+            .unwrap();
+        assert_eq!(title, "修复自动标题上限");
+
+        let bodies = server.await.unwrap();
+        assert_eq!(bodies.len(), 3);
+        assert_eq!(bodies[0]["max_tokens"], json!(32_768));
+        assert_eq!(bodies[0]["thinking"], json!({ "type": "disabled" }));
+        assert_eq!(bodies[1]["max_tokens"], json!(32_768));
+        assert!(bodies[1].get("thinking").is_none());
+        assert_eq!(bodies[2]["max_tokens"], json!(4_096));
+        assert!(bodies[2].get("thinking").is_none());
+    }
+
+    #[tokio::test]
+    async fn openai_protocols_use_32k_and_omit_optional_params_on_400() {
+        for (protocol, ok_body) in [
+            (
+                ProviderProtocol::OpenaiResponses,
+                r#"{"output_text":"Responses fallback title"}"#,
+            ),
+            (
+                ProviderProtocol::OpenaiChat,
+                r#"{"choices":[{"message":{"content":"Chat fallback title"}}]}"#,
+            ),
+        ] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let ok_body = ok_body.to_owned();
+            let server = tokio::spawn(async move {
+                let mut bodies = Vec::new();
+                for step in 0..2 {
+                    let (mut stream, _) = listener.accept().await.unwrap();
+                    let mut buf = vec![0u8; 8192];
+                    let n = stream.read(&mut buf).await.unwrap();
+                    let req = String::from_utf8_lossy(&buf[..n]).into_owned();
+                    let body_str = req.split("\r\n\r\n").nth(1).unwrap_or_default();
+                    bodies.push(serde_json::from_str::<Value>(body_str).unwrap());
+                    let (status, resp_body) = if step == 0 {
+                        (
+                            "400 Bad Request",
+                            r#"{"error":{"message":"unsupported param"}}"#,
+                        )
+                    } else {
+                        ("200 OK", ok_body.as_str())
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        resp_body.len(),
+                        resp_body
+                    );
+                    stream.write_all(resp.as_bytes()).await.unwrap();
+                }
+                bodies
+            });
+
+            let target = HttpTitleTarget {
+                agent: "codex".into(),
+                protocol: protocol.clone(),
+                base_url: format!("http://{addr}"),
+                auth: ProviderAuth::Bearer,
+                credential: "fixture-token-456".into(),
+                model: "reasoning-model".into(),
+                custom_headers: Vec::new(),
+                proxy_env: AgentEnvironment::default(),
+            };
+            let title = generate(target, "User: fix\nAssistant: done".into())
+                .await
+                .unwrap();
+            let bodies = server.await.unwrap();
+            assert_eq!(bodies.len(), 2);
+            match protocol {
+                ProviderProtocol::OpenaiResponses => {
+                    assert_eq!(title, "Responses fallback title");
+                    assert_eq!(bodies[0]["max_output_tokens"], json!(32_768));
+                    assert_eq!(bodies[0]["reasoning"], json!({ "effort": "low" }));
+                    assert!(bodies[1].get("max_output_tokens").is_none());
+                    assert!(bodies[1].get("reasoning").is_none());
+                }
+                ProviderProtocol::OpenaiChat => {
+                    assert_eq!(title, "Chat fallback title");
+                    assert_eq!(bodies[0]["max_tokens"], json!(32_768));
+                    assert!(bodies[1].get("max_tokens").is_none());
+                }
+                ProviderProtocol::AnthropicMessages => unreachable!(),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn http_402_steps_down_output_budget_across_all_protocols() {
+        for (protocol, ok_body) in [
+            (
+                ProviderProtocol::AnthropicMessages,
+                r#"{"content":[{"type":"text","text":"Anthropic 402 recovery"}]}"#,
+            ),
+            (
+                ProviderProtocol::OpenaiResponses,
+                r#"{"output_text":"Responses 402 recovery"}"#,
+            ),
+            (
+                ProviderProtocol::OpenaiChat,
+                r#"{"choices":[{"message":{"content":"Chat 402 recovery"}}]}"#,
+            ),
+        ] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let ok_body = ok_body.to_owned();
+            let server = tokio::spawn(async move {
+                let mut bodies = Vec::new();
+                for step in 0..3 {
+                    let (mut stream, _) = listener.accept().await.unwrap();
+                    let mut buf = vec![0u8; 8192];
+                    let n = stream.read(&mut buf).await.unwrap();
+                    let req = String::from_utf8_lossy(&buf[..n]).into_owned();
+                    let body_str = req.split("\r\n\r\n").nth(1).unwrap_or_default();
+                    bodies.push(serde_json::from_str::<Value>(body_str).unwrap());
+                    let (status, resp_body) = if step < 2 {
+                        (
+                            "402 Payment Required",
+                            r#"{"error":{"code":"insufficient_quota","message":"requested budget exceeds credits"}}"#,
+                        )
+                    } else {
+                        ("200 OK", ok_body.as_str())
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        resp_body.len(),
+                        resp_body
+                    );
+                    stream.write_all(resp.as_bytes()).await.unwrap();
+                }
+                bodies
+            });
+
+            let target = HttpTitleTarget {
+                agent: "claude".into(),
+                protocol: protocol.clone(),
+                base_url: format!("http://{addr}"),
+                auth: ProviderAuth::Bearer,
+                credential: "fixture-token-402".into(),
+                model: "metered-model".into(),
+                custom_headers: Vec::new(),
+                proxy_env: AgentEnvironment::default(),
+            };
+            let title = generate(target, "User: fix\nAssistant: done".into())
+                .await
+                .unwrap();
+            let bodies = server.await.unwrap();
+            assert_eq!(bodies.len(), 3);
+            let field = match protocol {
+                ProviderProtocol::OpenaiResponses => "max_output_tokens",
+                ProviderProtocol::AnthropicMessages | ProviderProtocol::OpenaiChat => "max_tokens",
+            };
+            assert_eq!(bodies[0][field], json!(32_768));
+            assert_eq!(bodies[1][field], json!(4_096));
+            assert_eq!(bodies[2][field], json!(1_024));
+            assert!(title.ends_with("402 recovery"));
+        }
+    }
+
+    #[tokio::test]
+    async fn non_retryable_and_echoed_error_bodies_never_leak_conversation_text_or_secrets() {
+        // 1. 502 with allowlisted `error.type` and sensitive message must not retry and must log only status + type.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_clone = hits.clone();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            hits_clone.fetch_add(1, Ordering::SeqCst);
+            let mut buf = vec![0u8; 8192];
+            let _ = stream.read(&mut buf).await.unwrap();
+            let body = r#"{"error":{"type":"api_error","message":"private conversation text and fixture-secret-789"}}"#;
+            let resp = format!(
+                "HTTP/1.1 502 Bad Gateway\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            stream.write_all(resp.as_bytes()).await.unwrap();
+        });
+
+        let target = HttpTitleTarget {
+            agent: "claude".into(),
+            protocol: ProviderProtocol::AnthropicMessages,
+            base_url: format!("http://{addr}"),
+            auth: ProviderAuth::ApiKey,
+            credential: "fixture-secret-789".into(),
+            model: "relay-model".into(),
+            custom_headers: Vec::new(),
+            proxy_env: AgentEnvironment::default(),
+        };
+        let err = generate(target, "private conversation text".into())
+            .await
+            .unwrap_err()
+            .to_string();
+        server.await.unwrap();
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+        assert_eq!(err, "标题回退返回 HTTP 502（api_error）");
+        assert!(!err.contains("private conversation text"));
+        assert!(!err.contains("fixture-secret-789"));
+
+        // 2. FastAPI-style 422 echoing raw user input in `detail[].input` must never leak into the error string.
+        let listener2 = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr2 = listener2.local_addr().unwrap();
+        let server2 = tokio::spawn(async move {
+            for _ in 0..2 {
+                let (mut stream, _) = listener2.accept().await.unwrap();
+                let mut buf = vec![0u8; 8192];
+                let _ = stream.read(&mut buf).await.unwrap();
+                let body = r#"{"detail":[{"type":"value_error","input":"TOP_SECRET_USER_CONVERSATION_CONTENT"}]}"#;
+                let resp = format!(
+                    "HTTP/1.1 422 Unprocessable Entity\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                stream.write_all(resp.as_bytes()).await.unwrap();
+            }
+        });
+
+        let target2 = HttpTitleTarget {
+            agent: "codex".into(),
+            protocol: ProviderProtocol::OpenaiChat,
+            base_url: format!("http://{addr2}"),
+            auth: ProviderAuth::Bearer,
+            credential: "fixture-secret-999".into(),
+            model: "relay-model".into(),
+            custom_headers: Vec::new(),
+            proxy_env: AgentEnvironment::default(),
+        };
+        let err2 = generate(target2, "TOP_SECRET_USER_CONVERSATION_CONTENT".into())
+            .await
+            .unwrap_err()
+            .to_string();
+        server2.await.unwrap();
+        assert_eq!(err2, "标题回退返回 HTTP 422");
+        assert!(!err2.contains("TOP_SECRET_USER_CONVERSATION_CONTENT"));
+        assert!(!err2.contains("detail"));
     }
 }
