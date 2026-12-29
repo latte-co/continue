@@ -17,6 +17,7 @@ fn app_provider_catalog(app: &Path, provider_id: Option<String>, models: Vec<Str
             model_labels: Default::default(),
             auth: ProviderAuth::Bearer,
             credential: Some("account-free-fixture-key".into()),
+            environments: Default::default(),
         })
         .unwrap();
     let Response::Providers { providers, .. } = response else {

@@ -317,6 +317,7 @@ impl ProviderStore {
             auth: draft.auth,
             has_credential: true,
             revision: uuid::Uuid::new_v4().to_string(),
+            environments: draft.environments,
         };
         validate(&metadata, &credential)?;
         let mut next = self.config.clone();
@@ -926,6 +927,7 @@ mod tests {
             model_labels: Default::default(),
             auth: ProviderAuth::ApiKey,
             credential: Some("fixture-private-key".into()),
+            environments: Default::default(),
         }
     }
     fn saved(store: &mut ProviderStore, draft: ProviderDraft) -> String {

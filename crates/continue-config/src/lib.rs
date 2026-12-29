@@ -5,7 +5,8 @@ mod validation;
 use anyhow::{Context, Result, bail};
 use continue_protocol::{
     AgentEnvironment, AgentProviderBinding, AssistantConfigInput, AssistantWorkerCredentialMode,
-    Provider, ProviderDraft, ProviderSelection, ProviderSnapshot, Response, TurnProvider,
+    HostOfflineProviderBundle, Provider, ProviderDraft, ProviderEnvironmentScope,
+    ProviderSelection, ProviderSnapshot, Response, TurnProvider,
 };
 pub use environment::validate_agent_environment;
 #[doc(hidden)]
@@ -66,6 +67,19 @@ struct Record {
     synced: bool,
     metadata: Provider,
     credential: String,
+}
+impl Record {
+    /// Produces a host-scoped snapshot with `environments` stripped to `All` so remote hosts
+    /// never learn other host IDs and per-turn request fingerprints stay invariant across
+    /// unrelated environment scope edits.
+    fn to_wire_snapshot(&self) -> ProviderSnapshot {
+        let mut provider = self.metadata.clone();
+        provider.environments = ProviderEnvironmentScope::All;
+        ProviderSnapshot {
+            provider,
+            credential: self.credential.clone(),
+        }
+    }
 }
 #[derive(Clone, Serialize, Deserialize)]
 struct Config {
@@ -306,13 +320,25 @@ impl Config {
             self.host_bindings.get(host)
         }
     }
-    fn catalog<'a>(
+    fn catalog_filtered<'a>(
         &self,
+        host_filter: Option<&str>,
         bindings: impl Iterator<Item = (&'a str, &'a String, &'a String)>,
     ) -> Response {
         Response::Providers {
-            providers: self.providers.iter().map(|r| r.metadata.clone()).collect(),
+            providers: self
+                .providers
+                .iter()
+                .filter(|r| host_filter.is_none_or(|host| r.metadata.environments.includes(host)))
+                .map(|r| r.metadata.clone())
+                .collect(),
             bindings: bindings
+                .filter(|(host, _, id)| {
+                    self.providers
+                        .iter()
+                        .find(|r| &r.metadata.id == *id)
+                        .is_some_and(|r| r.metadata.environments.includes(host))
+                })
                 .map(|(host, agent, id)| AgentProviderBinding {
                     host_id: Some(host.to_owned()),
                     agent: agent.clone(),
@@ -330,7 +356,8 @@ impl Config {
         }
     }
     fn list(&self) -> Response {
-        self.catalog(
+        self.catalog_filtered(
+            None,
             self.bindings
                 .iter()
                 .map(|(agent, id)| ("local", agent, id))
@@ -341,11 +368,42 @@ impl Config {
     }
     fn list_for_host(&self, host: &str) -> Result<Response> {
         validate_id(host)?;
-        Ok(self.catalog(
+        Ok(self.catalog_filtered(
+            Some(host),
             self.bindings(host)
                 .into_iter()
                 .flat_map(|b| b.iter().map(move |(agent, id)| (host, agent, id))),
         ))
+    }
+    fn is_provider_enabled_for_host(&self, host: &str, provider_id: &str) -> bool {
+        self.providers
+            .iter()
+            .any(|r| r.metadata.id == provider_id && r.metadata.environments.includes(host))
+    }
+    fn offline_bundle_for_host(&self, host: &str) -> Result<HostOfflineProviderBundle> {
+        validate_id(host)?;
+        let providers = self
+            .providers
+            .iter()
+            .filter(|r| r.metadata.environments.includes(host))
+            .map(Record::to_wire_snapshot)
+            .collect();
+        let agent_environments = self
+            .agent_environments
+            .get(host)
+            .map(|agents| {
+                agents
+                    .iter()
+                    .filter(|(_, env)| !env.is_empty() && validate_agent_environment(env).is_ok())
+                    .map(|(agent, env)| (agent.clone(), env.clone()))
+                    .collect()
+            })
+            .unwrap_or_default();
+        Ok(HostOfflineProviderBundle {
+            providers,
+            agent_environments,
+        }
+        .normalized())
     }
     fn snapshot_for_host(&self, host: &str, agent: &str) -> Result<Option<ProviderSnapshot>> {
         validate_id(host)?;
@@ -358,10 +416,13 @@ impl Config {
                     .iter()
                     .find(|r| &r.metadata.id == id)
                     .context("关联的 Provider 不存在")?;
-                Ok(ProviderSnapshot {
-                    provider: record.metadata.clone(),
-                    credential: record.credential.clone(),
-                })
+                if !record.metadata.environments.includes(host) {
+                    bail!(
+                        "Provider「{}」未在当前环境启用，已拒绝下发凭据",
+                        record.metadata.name
+                    );
+                }
+                Ok(record.to_wire_snapshot())
             })
             .transpose()
     }
@@ -380,31 +441,13 @@ impl Config {
     ) -> Option<&'a ProviderSelection> {
         session_grants.get(host)?.get(session_id)
     }
-    fn is_new_chat_provider_authorized(&self, host: &str, provider_id: &str) -> bool {
-        host == "local"
-            || self
-                .bindings(host)
-                .is_some_and(|bindings| bindings.values().any(|bound| bound == provider_id))
-            || self
-                .host_authorized_providers
-                .get(host)
-                .is_some_and(|authorized| authorized.contains(provider_id))
-    }
     fn is_host_provider_authorized(
         &self,
-        session_grants: &SessionGrantsMap,
+        _session_grants: &SessionGrantsMap,
         host: &str,
         provider_id: &str,
     ) -> bool {
-        self.is_new_chat_provider_authorized(host, provider_id)
-            || session_grants.get(host).is_some_and(|entries| {
-                entries.values().any(|selection| {
-                    matches!(
-                        selection,
-                        ProviderSelection::Provider { provider_id: id } if id == provider_id
-                    )
-                })
-            })
+        self.is_provider_enabled_for_host(host, provider_id)
     }
     fn resolve_new_session_selection(
         &self,
@@ -419,9 +462,6 @@ impl Config {
             Some(ProviderSelection::Cli) => Ok((ProviderSelection::Cli, None)),
             Some(ProviderSelection::Provider { provider_id }) => {
                 validate_id(provider_id)?;
-                if !self.is_new_chat_provider_authorized(host, provider_id) {
-                    bail!("当前主机未获授权使用所选 Provider 凭据");
-                }
                 let record = self
                     .providers
                     .iter()
@@ -432,6 +472,12 @@ impl Config {
                             None => "所选 Provider 不存在或已删除".into(),
                         }
                     })?;
+                if !record.metadata.environments.includes(host) {
+                    bail!(
+                        "当前主机未获授权使用所选 Provider 凭据（Provider「{}」未在当前环境启用）",
+                        record.metadata.name
+                    );
+                }
                 Ok((
                     ProviderSelection::Provider {
                         provider_id: provider_id.clone(),
@@ -494,18 +540,9 @@ impl Config {
                 }
                 Some(recorded)
             } else {
-                if host != "local" && matches!(selection, Some(ProviderSelection::Provider { .. }))
-                {
-                    bail!("主机「{host}」上的当前对话未在本地授权使用该 Provider，已拒绝下发凭据");
-                }
                 selection
             }
         } else {
-            if let Some(ProviderSelection::Provider { provider_id }) = selection
-                && !self.is_host_provider_authorized(session_grants, host, provider_id)
-            {
-                bail!("当前主机未获授权使用所选 Provider 凭据");
-            }
             selection
         };
         let provider = match authorized_selection {
@@ -524,10 +561,13 @@ impl Config {
                             None => "所选 Provider 不存在或已删除".into(),
                         }
                     })?;
-                Some(ProviderSnapshot {
-                    provider: record.metadata.clone(),
-                    credential: record.credential.clone(),
-                })
+                if !record.metadata.environments.includes(host) {
+                    bail!(
+                        "主机「{host}」未获授权使用 Provider「{}」（未在当前环境启用），已拒绝下发凭据",
+                        record.metadata.name
+                    );
+                }
+                Some(record.to_wire_snapshot())
             }
         };
         let environment = self
@@ -583,6 +623,9 @@ impl Config {
             .iter()
             .find(|r| r.metadata.id == input.provider_id)
             .context("所选模型提供商不存在或已删除")?;
+        if !record.metadata.environments.includes(host) {
+            bail!("所选模型提供商「{}」未在当前环境启用", record.metadata.name);
+        }
         let interactive = input.interactive_model.trim();
         if interactive.is_empty() {
             bail!("请选择助理的主对话与规划模型");
@@ -645,20 +688,26 @@ impl Config {
             .iter()
             .find(|r| r.metadata.id == grant.control_provider_id)
             .context("助理绑定的模型提供商已删除或不可用")?;
-        let control_snapshot = Box::new(ProviderSnapshot {
-            provider: control_record.metadata.clone(),
-            credential: control_record.credential.clone(),
-        });
+        if !control_record.metadata.environments.includes(host) {
+            bail!(
+                "助理绑定的模型提供商「{}」未在当前环境启用",
+                control_record.metadata.name
+            );
+        }
+        let control_snapshot = Box::new(control_record.to_wire_snapshot());
         let worker_provider = if let Some(wpid) = &grant.worker_provider_id {
             let worker_record = self
                 .providers
                 .iter()
                 .find(|r| &r.metadata.id == wpid)
                 .context("助理托管任务绑定的模型提供商已删除或不可用")?;
-            let snap = ProviderSnapshot {
-                provider: worker_record.metadata.clone(),
-                credential: worker_record.credential.clone(),
-            };
+            if !worker_record.metadata.environments.includes(host) {
+                bail!(
+                    "助理托管任务绑定的模型提供商「{}」未在当前环境启用",
+                    worker_record.metadata.name
+                );
+            }
+            let snap = worker_record.to_wire_snapshot();
             let environment = self
                 .agent_environments
                 .get(host)
@@ -706,6 +755,12 @@ impl ProviderView {
     }
     pub fn list_for_host(&self, host: &str) -> Result<Response> {
         self.config.list_for_host(host)
+    }
+    pub fn is_provider_enabled_for_host(&self, host: &str, provider_id: &str) -> bool {
+        self.config.is_provider_enabled_for_host(host, provider_id)
+    }
+    pub fn offline_bundle_for_host(&self, host: &str) -> Result<HostOfflineProviderBundle> {
+        self.config.offline_bundle_for_host(host)
     }
     pub fn snapshot_for_host(&self, host: &str, agent: &str) -> Result<Option<ProviderSnapshot>> {
         self.config.snapshot_for_host(host, agent)
@@ -883,6 +938,12 @@ impl ProviderStore {
     pub fn list_for_host(&self, host: &str) -> Result<Response> {
         self.config.list_for_host(host)
     }
+    pub fn is_provider_enabled_for_host(&self, host: &str, provider_id: &str) -> bool {
+        self.config.is_provider_enabled_for_host(host, provider_id)
+    }
+    pub fn offline_bundle_for_host(&self, host: &str) -> Result<HostOfflineProviderBundle> {
+        self.config.offline_bundle_for_host(host)
+    }
     pub fn snapshot_for_host(&self, host: &str, agent: &str) -> Result<Option<ProviderSnapshot>> {
         self.config.snapshot_for_host(host, agent)
     }
@@ -931,13 +992,14 @@ impl ProviderStore {
     pub fn authorize_host_provider(&mut self, host: &str, provider_id: &str) -> Result<()> {
         validate_id(host)?;
         validate_id(provider_id)?;
-        if !self
+        let record = self
             .config
             .providers
             .iter()
-            .any(|r| r.metadata.id == provider_id)
-        {
-            bail!("Provider 不存在");
+            .find(|r| r.metadata.id == provider_id)
+            .context("Provider 不存在")?;
+        if !record.metadata.environments.includes(host) {
+            bail!("所选 Provider 未在当前环境启用");
         }
         if host == "local" {
             return Ok(());
@@ -1114,6 +1176,17 @@ impl ProviderStore {
     pub fn bind(&mut self, host: &str, agent: &str, id: Option<String>) -> Result<Response> {
         validate_id(host)?;
         validate_id(agent)?;
+        if let Some(provider_id) = &id {
+            let record = self
+                .config
+                .providers
+                .iter()
+                .find(|r| &r.metadata.id == provider_id)
+                .context("关联的 Provider 不存在")?;
+            if !record.metadata.environments.includes(host) {
+                bail!("所选 Provider 未在当前环境启用");
+            }
+        }
         let mut next = self.config.clone();
         let bindings = if host == "local" {
             &mut next.bindings
@@ -1139,6 +1212,13 @@ impl ProviderStore {
         } else {
             next.host_bindings.remove(host);
             next.host_authorized_providers.remove(host);
+            for record in &mut next.providers {
+                if let ProviderEnvironmentScope::Selected { host_ids } =
+                    &mut record.metadata.environments
+                {
+                    host_ids.retain(|id| id != host);
+                }
+            }
             if next_sessions.remove(host).is_some() {
                 grants_changed = true;
             }
@@ -1218,6 +1298,21 @@ impl ProviderStore {
             .collect();
         draft.models_1m.sort();
         draft.models_1m.dedup();
+        draft.environments = match draft.environments {
+            ProviderEnvironmentScope::All => ProviderEnvironmentScope::All,
+            ProviderEnvironmentScope::Selected { host_ids } => {
+                let mut normalized: Vec<String> = host_ids
+                    .into_iter()
+                    .map(|id| id.trim().to_owned())
+                    .filter(|id| !id.is_empty())
+                    .collect();
+                normalized.sort();
+                normalized.dedup();
+                ProviderEnvironmentScope::Selected {
+                    host_ids: normalized,
+                }
+            }
+        };
         let existing = match &draft.id {
             Some(id) => Some(
                 self.config
@@ -1262,9 +1357,12 @@ impl ProviderStore {
             auth: draft.auth,
             has_credential: !credential.is_empty(),
             revision: uuid::Uuid::new_v4().to_string(),
+            environments: draft.environments,
         };
         validate_provider(&metadata, &credential)?;
         let mut next = self.config.clone();
+        let provider_id = metadata.id.clone();
+        let environments = metadata.environments.clone();
         let record = Record {
             synced: false,
             metadata,
@@ -1279,6 +1377,24 @@ impl ProviderStore {
         } else {
             next.providers.push(record);
         }
+        // Automatically unbind any environments that were removed from this Provider's scope.
+        if !environments.includes("local") {
+            next.bindings.retain(|_, id| id != &provider_id);
+        }
+        for (host, bindings) in &mut next.host_bindings {
+            if !environments.includes(host) {
+                bindings.retain(|_, id| id != &provider_id);
+            }
+        }
+        next.host_bindings
+            .retain(|_, bindings| !bindings.is_empty());
+        for (host, authorized) in &mut next.host_authorized_providers {
+            if !environments.includes(host) {
+                authorized.remove(&provider_id);
+            }
+        }
+        next.host_authorized_providers
+            .retain(|_, authorized| !authorized.is_empty());
         self.persist(next)
     }
 }

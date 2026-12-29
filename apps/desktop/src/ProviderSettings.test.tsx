@@ -434,3 +434,90 @@ it("shows deletion for a bound provider and requires confirmation", async () => 
     }),
   );
 });
+
+it("configures provider environment scope and warns when narrowing removes bound environments", async () => {
+  const hosts = [
+    { id: "local", name: "本机", ssh: null, server_path: null },
+    { id: "ssh-dev", name: "Devbox", ssh: "dev@box", server_path: null },
+    { id: "ssh-gpu", name: "GPU-1", ssh: "gpu@box", server_path: null },
+  ];
+  invoke.mockImplementation(async (command, { request }) => {
+    if (command !== "provider_request") throw new Error("unexpected");
+    if (request.method === "save_provider") {
+      return {
+        kind: "providers",
+        providers: [
+          {
+            ...request.provider,
+            id: request.provider.id ?? "p-scoped",
+            has_credential: true,
+            revision: "r2",
+            credential: undefined,
+          },
+        ],
+        bindings: [
+          { host_id: "local", agent: "claude", provider_id: "p-scoped" },
+        ],
+      };
+    }
+    return {
+      kind: "providers",
+      providers: [
+        {
+          id: "p-scoped",
+          name: "Team Provider",
+          protocol: "anthropic_messages",
+          base_url: "https://provider.example.test",
+          model: "claude-sonnet-4-5",
+          models: ["claude-sonnet-4-5"],
+          model_labels: {},
+          auth: "api_key",
+          has_credential: true,
+          revision: "r1",
+          environments: { mode: "all" },
+        },
+      ],
+      bindings: [
+        { host_id: "local", agent: "claude", provider_id: "p-scoped" },
+        { host_id: "ssh-dev", agent: "claude", provider_id: "p-scoped" },
+      ],
+    };
+  });
+
+  render(<ProviderSettings active hosts={hosts} onBusy={() => {}} />);
+  await screen.findByText("Team Provider");
+  expect(screen.getByText("全部环境")).toBeTruthy();
+
+  fireEvent.click(screen.getByRole("button", { name: "编辑" }));
+  fireEvent.click(screen.getByRole("radio", { name: "指定环境" }));
+  // All known hosts start checked when switching from All -> Selected.
+  const devboxCheck = screen.getByRole("checkbox", {
+    name: "Devbox (dev@box)",
+  }) as HTMLInputElement;
+  const gpuCheck = screen.getByRole("checkbox", {
+    name: "GPU-1 (gpu@box)",
+  }) as HTMLInputElement;
+  expect(devboxCheck.checked).toBe(true);
+  expect(gpuCheck.checked).toBe(true);
+
+  // Unchecking Devbox triggers the auto-unbind warning banner for Devbox.
+  fireEvent.click(devboxCheck);
+  fireEvent.click(gpuCheck);
+  expect(
+    screen.getByText(/保存后将自动解除以下环境的默认 Agent 绑定：Devbox/),
+  ).toBeTruthy();
+
+  fireEvent.click(screen.getByRole("button", { name: "保存 Provider" }));
+  await waitFor(() =>
+    expect(invoke).toHaveBeenCalledWith("provider_request", {
+      request: {
+        method: "save_provider",
+        provider: expect.objectContaining({
+          id: "p-scoped",
+          environments: { mode: "selected", host_ids: ["local"] },
+        }),
+      },
+    }),
+  );
+  expect(await screen.findByText("仅本机")).toBeTruthy();
+});

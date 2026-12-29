@@ -1,5 +1,5 @@
 use anyhow::{Result, bail};
-use continue_protocol::{Provider, ProviderAuth, ProviderProtocol};
+use continue_protocol::{Provider, ProviderAuth, ProviderEnvironmentScope, ProviderProtocol};
 
 pub fn validate_provider(provider: &Provider, credential: &str) -> Result<()> {
     if provider.id.is_empty()
@@ -59,6 +59,21 @@ pub fn validate_provider(provider: &Provider, credential: &str) -> Result<()> {
         })
     {
         bail!("1M 支持须关联 Anthropic 接口中已有的模型，且模型 ID 加后缀后不超过 256 字节");
+    }
+    if let ProviderEnvironmentScope::Selected { host_ids } = &provider.environments {
+        if host_ids.len() > 256 {
+            bail!("Provider 生效环境数量超出限制（最多 256 个）");
+        }
+        let mut seen_hosts = std::collections::HashSet::with_capacity(host_ids.len());
+        for host_id in host_ids {
+            if host_id.is_empty()
+                || host_id.len() > 255
+                || host_id.chars().any(char::is_control)
+                || !seen_hosts.insert(host_id)
+            {
+                bail!("Provider 生效环境 ID 无效或重复");
+            }
+        }
     }
     if provider.auth == ProviderAuth::None {
         if !credential.is_empty() {

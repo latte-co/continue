@@ -609,6 +609,7 @@ async fn cursor_commands_and_skills_scan_local_catalog_safely_without_prompts() 
             auth: continue_protocol::ProviderAuth::ApiKey,
             has_credential: true,
             revision: "1".into(),
+            environments: Default::default(),
         },
         credential: "secret".into(),
     });

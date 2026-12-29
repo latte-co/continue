@@ -5341,6 +5341,7 @@ mod tests {
                 auth: ProviderAuth::Bearer,
                 has_credential: true,
                 revision: "test".into(),
+                environments: Default::default(),
             },
             credential: "only-in-private-settings".into(),
         });
@@ -6458,6 +6459,7 @@ mod tests {
                 auth: ProviderAuth::Bearer,
                 has_credential: true,
                 revision: "test".into(),
+                environments: Default::default(),
             },
             credential: "secret".into(),
         };

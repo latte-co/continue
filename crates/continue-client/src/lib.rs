@@ -575,6 +575,8 @@ pub struct Client {
     incremental_sync: bool,
     binary_base64: bool,
     event_stream: bool,
+    offline_provider_sync: bool,
+    offline_provider_digest: Option<String>,
     server_id: String,
     connected_instant: tokio::time::Instant,
     connected_wall: std::time::SystemTime,
@@ -721,6 +723,8 @@ impl Client {
             incremental_sync: false,
             binary_base64: false,
             event_stream: false,
+            offline_provider_sync: false,
+            offline_provider_digest: None,
             server_id: String::new(),
             connected_instant: tokio::time::Instant::now(),
             connected_wall: std::time::SystemTime::now(),
@@ -764,6 +768,8 @@ impl Client {
                 binary_base64,
                 multiplexed_rpc,
                 event_stream,
+                offline_provider_sync,
+                offline_provider_digest,
                 server_id,
                 ..
             } => {
@@ -775,6 +781,8 @@ impl Client {
                 client.incremental_sync = *incremental_sync;
                 client.binary_base64 = *binary_base64;
                 client.event_stream = *event_stream;
+                client.offline_provider_sync = *offline_provider_sync;
+                client.offline_provider_digest = offline_provider_digest.clone();
                 client.connected_instant = tokio::time::Instant::now();
                 client.connected_wall = std::time::SystemTime::now();
                 if *multiplexed_rpc {
@@ -855,6 +863,8 @@ impl Client {
             incremental_sync: self.incremental_sync,
             binary_base64: self.binary_base64,
             event_stream: self.event_stream,
+            offline_provider_sync: self.offline_provider_sync,
+            offline_provider_digest: self.offline_provider_digest.clone(),
             server_id: self.server_id.clone(),
             connected_instant: self.connected_instant,
             connected_wall: self.connected_wall,
@@ -1029,10 +1039,21 @@ impl Client {
         {
             bail!("此 Server 不支持跨设备会话引用，请更新 Server 后重新连接");
         }
+        if matches!(request, Request::SyncHostOfflineProviders { .. })
+            && !self.offline_provider_sync
+        {
+            bail!("此 Server 不支持离线 Provider 同步，请更新 Server 后重新连接");
+        }
         Ok(())
     }
     pub fn supports_peer_sessions(&self) -> bool {
         self.peer_sessions
+    }
+    pub fn supports_offline_provider_sync(&self) -> bool {
+        self.offline_provider_sync
+    }
+    pub fn offline_provider_digest(&self) -> Option<&str> {
+        self.offline_provider_digest.as_deref()
     }
     pub fn elapsed_since_hello_ms(&self) -> u64 {
         u64::try_from(elapsed_since_anchor(self.connected_instant, self.connected_wall).as_millis())
@@ -1848,6 +1869,17 @@ async fn request_with_snapshot(
             .unwrap_or(continue_protocol::TurnProvider::Cli),
     )
     .await
+}
+
+/// Computes the deterministic SHA-256 reconciliation digest of a host's offline provider bundle
+/// (`None` when the normalized bundle is empty).
+pub fn offline_provider_bundle_digest(
+    bundle: &continue_protocol::HostOfflineProviderBundle,
+) -> Result<Option<String>> {
+    use sha2::{Digest, Sha256};
+    Ok(bundle
+        .canonical_json_bytes()?
+        .map(|bytes| format!("{:x}", Sha256::digest(bytes))))
 }
 
 fn turn_provider_digest(config: &continue_protocol::TurnProvider) -> Option<String> {

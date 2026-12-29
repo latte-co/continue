@@ -249,14 +249,18 @@ pub async fn agent_environments(
 #[tauri::command]
 pub async fn save_agent_environment(
     app: tauri::AppHandle,
+    state: State<'_, Connections>,
     host_id: String,
     agent: String,
     environment: continue_protocol::AgentEnvironment,
 ) -> Result<continue_protocol::AgentEnvironment, String> {
-    with_store(app, move |store| {
+    let sync_host = host_id.clone();
+    let saved = with_store(app.clone(), move |store| {
         store.save_environment(&host_id, &agent, environment)
     })
-    .await
+    .await?;
+    crate::sync_single_connected_host_offline_providers(&app, &state, &sync_host).await;
+    Ok(saved)
 }
 
 pub async fn with_store<T: Send + 'static>(
@@ -268,17 +272,23 @@ pub async fn with_store<T: Send + 'static>(
 }
 
 #[tauri::command]
-pub async fn provider_request(app: tauri::AppHandle, request: Request) -> Result<Response, String> {
+pub async fn provider_request(
+    app: tauri::AppHandle,
+    state: State<'_, Connections>,
+    request: Request,
+) -> Result<Response, String> {
     if matches!(request, Request::Providers) {
         return with_readonly_store(app, |store| Ok(store.list())).await;
     }
-    with_store(app, move |store| match request {
+    let response = with_store(app.clone(), move |store| match request {
         Request::Providers => Ok(store.list()),
         Request::SaveProvider { provider } => store.save(provider),
         Request::DeleteProvider { id } => store.delete(&id),
         _ => anyhow::bail!("此入口仅支持 App Provider 配置"),
     })
-    .await
+    .await?;
+    crate::sync_all_connected_hosts_offline_providers(&app, &state).await;
+    Ok(response)
 }
 
 #[tauri::command]
@@ -454,11 +464,21 @@ pub(crate) async fn verify_and_record_side_chat_in_dir(
     }
     let check_host = host_id.clone();
     let check_side = session.id.clone();
-    let (parent_recorded, side_recorded) =
+    let check_provider = match &session.provider_selection {
+        Some(continue_protocol::ProviderSelection::Provider { provider_id }) => {
+            Some(provider_id.clone())
+        }
+        _ => None,
+    };
+    let (parent_recorded, side_recorded, provider_enabled_on_host) =
         with_readonly_store_in_dir(directory.clone(), move |store| {
+            let enabled = check_provider
+                .as_deref()
+                .is_some_and(|pid| store.is_provider_enabled_for_host(&check_host, pid));
             Ok((
                 store.session_provider(&check_host, &parent_id).cloned(),
                 store.session_provider(&check_host, &check_side).cloned(),
+                enabled,
             ))
         })
         .await?;
@@ -470,8 +490,11 @@ pub(crate) async fn verify_and_record_side_chat_in_dir(
             (side_recorded.as_ref() != Some(&expected)).then_some(expected)
         }
         None => match &session.provider_selection {
-            Some(continue_protocol::ProviderSelection::Provider { .. }) => {
-                return Err("远端主机返回的侧边对话 Provider 未在本地授权".into());
+            Some(sel @ continue_protocol::ProviderSelection::Provider { .. }) => {
+                if !provider_enabled_on_host {
+                    return Err("远端主机返回的侧边对话 Provider 未在本地授权".into());
+                }
+                (side_recorded.as_ref() != Some(sel)).then(|| sel.clone())
             }
             Some(continue_protocol::ProviderSelection::Cli) => (side_recorded.as_ref()
                 != Some(&continue_protocol::ProviderSelection::Cli))
@@ -639,6 +662,7 @@ mod tests {
             model_labels: BTreeMap::new(),
             auth: ProviderAuth::ApiKey,
             credential: Some("sk-test-123456".into()),
+            environments: continue_protocol::ProviderEnvironmentScope::All,
         }
     }
 
@@ -821,8 +845,11 @@ mod tests {
                 unreachable!()
             };
             let id_a = p1[0].id.clone();
-            let Response::Providers { providers: p2, .. } = store.save(sample_draft("Secret B"))?
-            else {
+            let mut secret_b = sample_draft("Secret B");
+            secret_b.environments = continue_protocol::ProviderEnvironmentScope::Selected {
+                host_ids: vec!["local".into()],
+            };
+            let Response::Providers { providers: p2, .. } = store.save(secret_b)? else {
                 unreachable!()
             };
             let id_b = p2.iter().find(|p| p.id != id_a).unwrap().id.clone();
@@ -953,7 +980,8 @@ mod tests {
         .await
         .unwrap();
 
-        // Unbind default on `ssh-a`: existing recorded parent & side chat remain valid, while unrecorded sessions fail closed.
+        // Unbind default on `ssh-a`: existing recorded parent & side chat remain valid while Relay A is still in scope,
+        // whereas out-of-scope Secret B fails closed for any session on `ssh-a`.
         with_store_in_dir(dir.clone(), |store| store.bind("ssh-a", "claude", None))
             .await
             .unwrap();
@@ -972,17 +1000,50 @@ mod tests {
                 ),
             }
         }
-        let unrecorded_check = with_readonly_store_in_dir(dir.clone(), move |view| {
+        let out_of_scope_check = with_readonly_store_in_dir(dir.clone(), move |view| {
             view.launch_for_host_session(
                 "ssh-a",
                 Some("sess-forged"),
                 "claude",
-                Some(&ProviderSelection::Provider { provider_id: id_a }),
+                Some(&ProviderSelection::Provider {
+                    provider_id: id_b.clone(),
+                }),
                 None,
             )
         })
         .await;
-        assert!(unrecorded_check.is_err());
+        assert!(out_of_scope_check.is_err());
+
+        // Narrowing Relay A's environment scope to exclude `ssh-a` revokes both unrecorded and recorded sessions on `ssh-a`.
+        let id_a_narrow = id_a.clone();
+        with_store_in_dir(dir.clone(), move |store| {
+            let mut narrowed = sample_draft("Relay A");
+            narrowed.id = Some(id_a_narrow);
+            narrowed.credential = None;
+            narrowed.environments = continue_protocol::ProviderEnvironmentScope::Selected {
+                host_ids: vec!["local".into()],
+            };
+            store.save(narrowed)?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+        for sid in ["sess-forged", "sess-parent"] {
+            let id_a_check = id_a.clone();
+            let revoked_check = with_readonly_store_in_dir(dir.clone(), move |view| {
+                view.launch_for_host_session(
+                    "ssh-a",
+                    Some(sid),
+                    "claude",
+                    Some(&ProviderSelection::Provider {
+                        provider_id: id_a_check,
+                    }),
+                    None,
+                )
+            })
+            .await;
+            assert!(revoked_check.is_err());
+        }
 
         let _ = std::fs::remove_dir_all(&dir);
     }

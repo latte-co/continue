@@ -475,6 +475,7 @@ export function SettingsPage({
           >
             <ProviderSettings
               active={active && tab === "providers"}
+              hosts={state.hosts}
               onBusy={setProviderBusy}
               onClose={close}
               closeDisabled={busy}

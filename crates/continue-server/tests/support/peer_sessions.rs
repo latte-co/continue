@@ -402,6 +402,7 @@ async fn cross_host_peer_bridge_cli_redaction_and_offline_snapshot_fallback() {
                     models: vec!["claude-sonnet-4-5".into()],
                     model_labels: Default::default(),
                     models_1m: Vec::new(),
+                    environments: Default::default(),
                 },
             }
         )

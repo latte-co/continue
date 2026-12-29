@@ -1217,6 +1217,7 @@ export class MockWorkbenchHost {
         scheduled_tasks: true,
         duplex_context: true,
         assistant_agents: true,
+        offline_provider_sync: true,
       };
     }
     if (cmd === "provider_request" || cmd === "agent_providers") {
