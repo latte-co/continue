@@ -2125,3 +2125,59 @@ it("clears pending SSH Provider authorization when switching Agent and restores 
     expect.objectContaining({ ready: true }),
   );
 });
+
+it("prefers the 1M variant for provider fallback when the default model declares 1M support, without overriding explicit 200K choices", async () => {
+  const onChange = vi.fn();
+  const onProviderFallback = vi.fn();
+  const catalog = {
+    kind: "models",
+    models: ["custom", "small", "custom[1m]"],
+    provider: "Team",
+    default_model: "custom",
+    effort_levels: [],
+    model_labels: { custom: "Custom model" },
+    model_variants: {
+      custom: [
+        { model: "custom", label: "默认", context_window: 200000 },
+        { model: "custom[1m]", label: "1M", context_window: 1000000 },
+      ],
+    },
+  };
+  mocks.request.mockResolvedValue(catalog);
+
+  const view = render(
+    <ModelPicker
+      hostId="local"
+      agent="claude"
+      connected
+      settingsOpen={false}
+      value={null}
+      onChange={onChange}
+      onProviderFallback={onProviderFallback}
+      effort={null}
+      onEffortChange={vi.fn()}
+      disabled={false}
+    />,
+  );
+  await act(async () => {});
+  expect(onProviderFallback).toHaveBeenCalledWith("custom[1m]");
+
+  onProviderFallback.mockClear();
+  view.rerender(
+    <ModelPicker
+      hostId="local"
+      agent="claude"
+      connected
+      settingsOpen={false}
+      value="custom"
+      onChange={onChange}
+      onProviderFallback={onProviderFallback}
+      effort={null}
+      onEffortChange={vi.fn()}
+      disabled={false}
+    />,
+  );
+  await act(async () => {});
+  expect(onProviderFallback).not.toHaveBeenCalled();
+  expect(onChange).not.toHaveBeenCalled();
+});

@@ -520,8 +520,9 @@ export function ProviderSettings({
                 </DataTable>
                 {draft.protocol === "anthropic_messages" && (
                   <p className="ui-field-hint" style={{ margin: 0 }}>
-                    勾选声明模型支持 1M；使用 Claude Code 时，可在模型菜单选择
-                    1M 上下文。请以模型服务的实际能力为准。
+                    勾选声明模型支持 1M；使用 Claude Code
+                    时，选择该模型将自动使用 1M 上下文（可在模型菜单切回
+                    200K）。请以模型服务的实际能力为准。
                   </p>
                 )}
                 <div>

@@ -71,6 +71,24 @@ const CLI_PROVIDER_LABEL = "沿用 Agent CLI 配置";
 const effortContextChanged = "模型设置已变化，请重新打开思考强度菜单。";
 const MAX_SETTLED_SCOPES = 64;
 
+function resolvePreferred1MModel(
+  catalog: Catalog,
+  model: string | null,
+): string | null {
+  if (!model) return model;
+  const variants = catalog.model_variants?.[model];
+  if (!variants || variants.length < 2) return model;
+  const tier1M = variants
+    .slice(1)
+    .find(
+      (variant) =>
+        variant.model.endsWith("[1m]") ||
+        variant.label.trim().toUpperCase() === "1M" ||
+        variant.context_window === 1_000_000,
+    );
+  return tier1M && catalog.models.includes(tier1M.model) ? tier1M.model : model;
+}
+
 function sameProviderSelection(
   a: ProviderSelection | null | undefined,
   b: ProviderSelection | null | undefined,
@@ -668,7 +686,7 @@ export function ModelPicker({
       onEffortInvalid?.();
   }, [freshCatalog, effort, onEffortInvalid]);
 
-  const providerFallback =
+  const providerFallbackBase =
     freshCatalog?.provider != null &&
     (!value ||
       (!preserveUnavailableModel &&
@@ -677,6 +695,10 @@ export function ModelPicker({
       ? freshCatalog.models.includes(freshCatalog.default_model ?? "")
         ? freshCatalog.default_model
         : (freshCatalog.models[0] ?? null)
+      : undefined;
+  const providerFallback =
+    providerFallbackBase !== undefined && freshCatalog
+      ? resolvePreferred1MModel(freshCatalog, providerFallbackBase)
       : undefined;
 
   useEffect(() => {

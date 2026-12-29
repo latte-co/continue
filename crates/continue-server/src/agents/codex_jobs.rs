@@ -57,7 +57,7 @@ pub(crate) fn registry() -> &'static Arc<Registry> {
     REGISTRY.get_or_init(|| Registry::new(Duration::from_secs(150), Duration::from_secs(30)))
 }
 impl Registry {
-    fn new(wait_timeout: Duration, execution_timeout: Duration) -> Arc<Self> {
+    pub(crate) fn new(wait_timeout: Duration, execution_timeout: Duration) -> Arc<Self> {
         Arc::new(Self {
             execution: Arc::new(Semaphore::new(EXECUTION_CAPACITY)),
             titles: Arc::new(Semaphore::new(TITLE_CAPACITY)),

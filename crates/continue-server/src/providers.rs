@@ -474,10 +474,22 @@ impl ProviderStore {
                 &mut labels,
                 &p.models_1m,
             );
+            let default_model = variants
+                .get(&p.model)
+                .and_then(|list| {
+                    list.iter()
+                        .skip(1)
+                        .find(|variant| {
+                            variant.model.ends_with("[1m]")
+                                || variant.context_window == Some(1_000_000.0)
+                        })
+                        .map(|variant| variant.model.clone())
+                })
+                .unwrap_or(p.model);
             Ok(Response::Models {
                 models,
                 provider: Some(p.name),
-                default_model: Some(p.model),
+                default_model: Some(default_model),
                 effort_levels,
                 model_labels: labels,
                 model_variants: (!variants.is_empty()).then_some(variants),
@@ -761,7 +773,7 @@ mod tests {
             models.iter().filter(|m| *m == "gateway/model[1m]").count(),
             1
         );
-        assert_eq!(default_model.as_deref(), Some("gateway/model"));
+        assert_eq!(default_model.as_deref(), Some("gateway/model[1m]"));
         assert!(!variants.contains_key("other"));
         assert_eq!(variants["gateway/model"][0].label, "默认");
         assert_eq!(variants["gateway/model"][0].context_window, Some(200_000.0));
@@ -791,6 +803,7 @@ mod tests {
         );
         let Response::Models {
             models,
+            default_model: traex_default,
             model_variants,
             ..
         } = ProviderStore::models_for_provider("traex", None, Some(provider.clone())).unwrap()
@@ -798,6 +811,7 @@ mod tests {
             panic!()
         };
         assert_eq!(models, ["gateway/model", "other"]);
+        assert_eq!(traex_default.as_deref(), Some("gateway/model"));
         assert!(model_variants.is_none());
         assert!(
             store

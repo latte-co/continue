@@ -1269,3 +1269,149 @@ async fn side_chats_never_inherit_manual_parent_titles_and_support_manual_rename
         title(&mut client, &parent_id, "Parent manual title").await;
     }
 }
+
+#[tokio::test]
+async fn claude_empty_native_title_recovers_via_direct_http_without_auxiliary_cli_spawn() {
+    use continue_protocol::{ProviderSnapshot, TurnProvider};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    for use_settings_file in [false, true] {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut buf = vec![0u8; 8192];
+            let n = stream.read(&mut buf).await.unwrap();
+            let req = String::from_utf8_lossy(&buf[..n]).into_owned();
+            let body = r#"{"content":[{"type":"text","text":"修复审批门禁误拦截"}]}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            stream.write_all(resp.as_bytes()).await.unwrap();
+            req
+        });
+
+        let root = tempfile::tempdir().unwrap();
+        let host = Host::start_with_environment(&[(
+            "LATTE_FIXTURE_MANAGED_HOOK_ROOT",
+            root.path().as_os_str(),
+        )])
+        .await;
+        if use_settings_file {
+            let config_dir = host.directory.path().join("claude-config");
+            std::fs::create_dir_all(&config_dir).unwrap();
+            std::fs::write(
+                config_dir.join("settings.json"),
+                serde_json::to_vec(&serde_json::json!({
+                    "model": "relay-model",
+                    "env": {
+                        "ANTHROPIC_BASE_URL": format!("http://{addr}"),
+                        "ANTHROPIC_AUTH_TOKEN": "fixture-settings-token"
+                    }
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+        }
+        let mut client = host.client().await;
+        let id = create(&mut client, root.path(), "claude").await;
+        let provider = if use_settings_file {
+            None
+        } else {
+            let snapshot: ProviderSnapshot = serde_json::from_value(serde_json::json!({
+                "provider": {
+                    "id": "http-title-relay",
+                    "name": "Relay",
+                    "protocol": "anthropic_messages",
+                    "base_url": format!("http://{addr}"),
+                    "model": "relay-model",
+                    "auth": "bearer",
+                    "has_credential": true
+                },
+                "credential": "fixture-http-title-secret"
+            }))
+            .unwrap();
+            Some(TurnProvider::Snapshot(Box::new(snapshot)))
+        };
+        assert!(matches!(
+            ask(
+                &mut client,
+                Request::Send {
+                    session_id: id.clone(),
+                    request_id: "empty-native".into(),
+                    text: "native-auto-title-empty".into(),
+                    model: None,
+                    effort: None,
+                    permission_mode: None,
+                    provider,
+                }
+            )
+            .await,
+            Response::Accepted { duplicate: false }
+        ));
+        title(&mut client, &id, "修复审批门禁误拦截").await;
+
+        let captured = server.await.unwrap();
+        assert!(captured.starts_with("POST /v1/messages HTTP/1.1"));
+        assert!(!captured.contains("output_config"));
+
+        let hooks: Vec<serde_json::Value> =
+            std::fs::read_to_string(root.path().join("managed-hook-inputs"))
+                .unwrap()
+                .lines()
+                .map(|line| serde_json::from_str(line).unwrap())
+                .collect();
+        assert_eq!(
+            hooks,
+            vec![
+                serde_json::json!({"event": "UserPromptSubmit", "prompt": "native-auto-title-empty"})
+            ]
+        );
+        let invocations: Vec<serde_json::Value> =
+            std::fs::read_to_string(root.path().join("claude-invocations"))
+                .unwrap()
+                .lines()
+                .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+                .filter(|record| record["kind"] != "version")
+                .collect();
+        assert_eq!(invocations.len(), 1);
+        assert_eq!(invocations[0]["kind"], "main");
+    }
+}
+
+#[tokio::test]
+async fn codex_title_clamps_high_effort_to_low() {
+    use continue_protocol::{Effort, TurnProvider};
+    let host = Host::start().await;
+    let root = tempfile::tempdir().unwrap();
+    let mut client = host.client().await;
+    let id = create(&mut client, root.path(), "codex").await;
+    assert!(matches!(
+        ask(
+            &mut client,
+            Request::SendQueued {
+                session_id: id.clone(),
+                request_id: "high-effort".into(),
+                text: "native-auto-title".into(),
+                model: Some("codex-test".into()),
+                effort: Some(Effort::High),
+                permission_mode: None,
+                provider: Some(TurnProvider::Cli),
+            }
+        )
+        .await,
+        Response::Accepted { .. }
+    ));
+    title(&mut client, &id, "修复附件拖入失败").await;
+    let main: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(root.path().join("codex-inputs")).unwrap())
+            .unwrap();
+    assert_eq!(main["params"]["effort"], "high");
+    let title_input: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(root.path().join("codex-title-inputs")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(title_input["effort"], "low");
+}

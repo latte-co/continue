@@ -51,6 +51,7 @@ pub struct AppServer {
     native_named: bool,
     title_attempted: bool,
     title_context: Option<super::titles::Context>,
+    pending_title_description: Option<String>,
     generating_title: bool,
     pending_prompt: Option<String>,
     pending_skill_prompt: Option<String>,
@@ -65,6 +66,7 @@ pub struct AppServer {
     counter: u64,
     pending: HashMap<String, PendingRequest>,
     approvals: HashMap<String, &'static str>,
+    questions: HashSet<String>,
     streamed: HashSet<String>,
     tools: HashSet<String>,
     /// Commands started but not yet terminal in the current turn. Codex keeps
@@ -552,9 +554,24 @@ impl AppServer {
         if id == "latte-generate-title" {
             if self.generating_title && message.get("error").is_some() {
                 self.generating_title = false;
+                let fallback_notice =
+                    "会话自动命名未完成，当前 Agent 不支持或拒绝了标题请求；保留原名称。"
+                        .to_owned();
+                if let Some(description) = self.pending_title_description.take()
+                    && !self.native_named
+                    && self.rename.is_none()
+                    && self.config.as_ref().is_some_and(|c| c.provider.is_some())
+                    && let Some(native_session_id) = self.thread.clone()
+                {
+                    return Ok(vec![Action::GenerateTitleFallback {
+                        native_session_id,
+                        description,
+                        model: self.config.as_ref().and_then(|c| c.model.clone()),
+                        fallback_notice: Some(fallback_notice),
+                    }]);
+                }
                 return Ok(vec![Action::Event(EventKind::Notice {
-                    text: "会话自动命名未完成，当前 Agent 不支持或拒绝了标题请求；保留原名称。"
-                        .into(),
+                    text: fallback_notice,
                 })]);
             }
             return Ok(vec![]);
@@ -953,15 +970,21 @@ impl AppServer {
                     input,
                     reason,
                     blocked_path: None,
+                    is_child: false,
                 }])
             }
             "item/tool/requestUserInput" => {
+                if self.questions.len() >= 32 || self.questions.contains(&id) {
+                    bail!("Agent 问题数量超出限制或原生 ID 重复");
+                }
                 let questions = questions(params)?;
+                self.questions.insert(id.clone());
                 Ok(vec![Action::Question {
                     id,
                     tool_use_id,
                     input: original,
                     questions,
+                    is_child: false,
                 }])
             }
             _ => Ok(vec![write(
@@ -979,29 +1002,55 @@ impl AppServer {
         if params["threadId"].as_str() != self.thread.as_deref() {
             return Ok(vec![]);
         }
+        if method == "serverRequest/resolved" {
+            if params["requestId"].is_null() {
+                return Ok(vec![]);
+            }
+            let id = serde_json::to_string(&params["requestId"])?;
+            if self.approvals.remove(&id).is_some() || self.questions.remove(&id) {
+                return Ok(vec![Action::InteractionCancelled { id }]);
+            }
+            return Ok(vec![]);
+        }
         if method == "thread/name/generated" {
             if !self.generating_title || params["turnId"] != "latte-generate-title" {
                 return Ok(vec![]);
             }
             self.generating_title = false;
+            let pending_description = self.pending_title_description.take();
             if self.native_named || self.rename.is_some() {
                 return Ok(vec![]);
             }
-            return Ok(
-                match super::titles::valid(params["name"].as_str().unwrap_or_default()) {
-                    Some(title) => vec![Action::GeneratedTitle {
-                        native_session_id: self.thread.clone().expect("checked thread"),
-                        title: title.into(),
-                    }],
-                    None => vec![Action::Event(EventKind::Notice {
-                        text: "会话自动命名未返回有效标题，保留原名称。".into(),
-                    })],
-                },
-            );
+            let raw = params["name"].as_str().unwrap_or_default();
+            let extracted = super::titles::extract_title(raw);
+            return Ok(match extracted {
+                Some(title) => vec![Action::GeneratedTitle {
+                    native_session_id: self.thread.clone().expect("checked thread"),
+                    title,
+                }],
+                None => {
+                    let fallback_notice = "会话自动命名未返回有效标题，保留原名称。".to_owned();
+                    if let Some(description) = pending_description
+                        && self.config.as_ref().is_some_and(|c| c.provider.is_some())
+                    {
+                        vec![Action::GenerateTitleFallback {
+                            native_session_id: self.thread.clone().expect("checked thread"),
+                            description,
+                            model: self.config.as_ref().and_then(|c| c.model.clone()),
+                            fallback_notice: Some(fallback_notice),
+                        }]
+                    } else {
+                        vec![Action::Event(EventKind::Notice {
+                            text: fallback_notice,
+                        })]
+                    }
+                }
+            });
         }
         if method == "thread/name/updated" {
             self.native_named = true;
             self.title_context = None;
+            self.pending_title_description = None;
             return Ok(params["threadName"]
                 .as_str()
                 .filter(|s| !s.trim().is_empty())
@@ -1148,6 +1197,7 @@ impl AppServer {
                 }
                 self.phase = Phase::Ready;
                 self.approvals.clear();
+                self.questions.clear();
                 self.completed_turn = self.turn.take();
                 self.completed_success = !failed;
                 self.streamed.clear();
@@ -1197,6 +1247,7 @@ impl AppServer {
                         });
                     } else {
                         self.generating_title = true;
+                        self.pending_title_description = Some(context.description());
                         let Action::Write(bytes) = write(
                             json!({"id":"latte-generate-title","method":"thread/name/generate",
                             "params":{"threadId":self.thread,"requestId":"latte-generate-title"}}),
@@ -1682,11 +1733,12 @@ impl AgentAdapter for AppServer {
                 Ok(vec![write(json!({"id":native_id,"result":result}))?])
             }
             Input::QuestionAnswer {
+                id,
                 input,
                 questions,
                 answers,
-                ..
             } => {
+                self.questions.remove(id);
                 let mut mapped = serde_json::Map::new();
                 if let Some(answers) = answers {
                     for answer in answers {
@@ -3118,6 +3170,109 @@ mod tests {
                 ))
                 .is_err()
         );
+    }
+    #[test]
+    fn server_request_resolved_cancels_pending_approval_and_question() {
+        let mut agent = running();
+        let approval = message(
+            &mut agent,
+            json!({
+                "id": 7,
+                "method": "item/commandExecution/requestApproval",
+                "params": {"threadId": "t", "turnId": "turn", "itemId": "cmd-1", "command": "echo hi"}
+            }),
+        );
+        assert!(matches!(&approval[..], [Action::Approval { id, .. }] if id == "7"));
+        let question = message(
+            &mut agent,
+            json!({
+                "id": "q-1",
+                "method": "item/tool/requestUserInput",
+                "params": {
+                    "threadId": "t",
+                    "turnId": "turn",
+                    "itemId": "ask-1",
+                    "questions": [{
+                        "id": "choice",
+                        "header": "Mode",
+                        "question": "Pick one",
+                        "options": [
+                            {"label": "A", "description": "Option A"},
+                            {"label": "B", "description": "Option B"}
+                        ]
+                    }]
+                }
+            }),
+        );
+        assert!(matches!(&question[..], [Action::Question { id, .. }] if id == "\"q-1\""));
+
+        let resolved_approval = message(
+            &mut agent,
+            json!({"method": "serverRequest/resolved", "params": {"threadId": "t", "requestId": 7}}),
+        );
+        assert!(matches!(
+            &resolved_approval[..],
+            [Action::InteractionCancelled { id }] if id == "7"
+        ));
+        let resolved_question = message(
+            &mut agent,
+            json!({"method": "serverRequest/resolved", "params": {"threadId": "t", "requestId": "q-1"}}),
+        );
+        assert!(matches!(
+            &resolved_question[..],
+            [Action::InteractionCancelled { id }] if id == "\"q-1\""
+        ));
+        assert!(
+            message(
+                &mut agent,
+                json!({"method": "serverRequest/resolved", "params": {"threadId": "t", "requestId": 7}}),
+            )
+            .is_empty()
+        );
+        assert!(agent.approvals.is_empty());
+        assert!(agent.questions.is_empty());
+    }
+    #[test]
+    fn thread_name_generated_unwraps_json_and_rejects_non_title_json_objects() {
+        let mut agent = opened();
+        agent.generating_title = true;
+        let unwrapped = message(
+            &mut agent,
+            json!({
+                "method": "thread/name/generated",
+                "params": {"threadId": "t", "turnId": "latte-generate-title", "name": r#"{"title":"Fix login"}"#}
+            }),
+        );
+        assert!(matches!(
+            &unwrapped[..],
+            [Action::GeneratedTitle { title, .. }] if title == "Fix login"
+        ));
+
+        agent.generating_title = true;
+        let quoted = message(
+            &mut agent,
+            json!({
+                "method": "thread/name/generated",
+                "params": {"threadId": "t", "turnId": "latte-generate-title", "name": r#""Fix quoted""#}
+            }),
+        );
+        assert!(matches!(
+            &quoted[..],
+            [Action::GeneratedTitle { title, .. }] if title == "Fix quoted"
+        ));
+
+        agent.generating_title = true;
+        let rejected = message(
+            &mut agent,
+            json!({
+                "method": "thread/name/generated",
+                "params": {"threadId": "t", "turnId": "latte-generate-title", "name": r#"{"error":"bad"}"#}
+            }),
+        );
+        assert!(matches!(
+            &rejected[..],
+            [Action::Event(EventKind::Notice { text })] if text.contains("未返回有效标题")
+        ));
     }
     #[test]
     fn interrupted_steers_are_not_reported_as_processed_and_startup_is_explicit() {

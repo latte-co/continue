@@ -81,6 +81,15 @@ pub enum Action {
         model: Option<String>,
         native_provider: Option<super::codex_title::NativeProvider>,
     },
+    /// Direct HTTP fallback after a native title RPC failed or returned empty.
+    /// Never spawns an auxiliary CLI process; falls back to `fallback_notice`
+    /// if no HTTP endpoint is configured or the request fails.
+    GenerateTitleFallback {
+        native_session_id: String,
+        description: String,
+        model: Option<String>,
+        fallback_notice: Option<String>,
+    },
     /// The native title-generation request was sent for this session's lifetime.
     TitleRequested,
     TitleRenamed(Result<String, String>),
@@ -128,6 +137,10 @@ pub enum Action {
         input: Value,
         reason: Option<String>,
         blocked_path: Option<String>,
+        /// True only when this interaction belongs to a background child that
+        /// may outlive the foreground turn. Frozen at decode time so same-batch
+        /// cancellations cannot misclassify the interaction as foreground.
+        is_child: bool,
     },
     /// Authoritative native decision, or failure to submit a requested decision.
     ApprovalReply {
@@ -143,6 +156,10 @@ pub enum Action {
         tool_use_id: Option<String>,
         input: Value,
         questions: Vec<continue_protocol::UserQuestion>,
+        /// True only when this interaction belongs to a background child that
+        /// may outlive the foreground turn. Frozen at decode time so same-batch
+        /// cancellations cannot misclassify the interaction as foreground.
+        is_child: bool,
     },
     /// Must follow explicit native completion evidence, never EOF or a successful exit.
     Finished {
@@ -167,10 +184,6 @@ pub trait AgentAdapter: Send {
     }
     /// Actual native tasks that outlive the main turn; distinct from reconfiguration readiness.
     fn has_background_work(&self) -> bool;
-    /// A pending interaction can belong to a child that outlives the main turn.
-    fn is_child_interaction(&self, _id: &str) -> bool {
-        false
-    }
     fn awaits_approval_reply(&self, _id: &str) -> bool {
         false
     }

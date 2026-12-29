@@ -66,6 +66,85 @@ pub(super) fn valid(title: &str) -> Option<&str> {
         .then_some(title)
 }
 
+/// Extract a clean single-line title from raw JSON or plain-text model output.
+pub(super) fn extract_title(raw: &str) -> Option<String> {
+    let mut text = raw.trim();
+    if text.is_empty() {
+        return None;
+    }
+    // Strip leading inline reasoning blocks if a relay model emits them in text.
+    while let Some(rest) = text.strip_prefix("<think>") {
+        let (_, after) = rest.split_once("</think>")?;
+        text = after.trim();
+    }
+    // Unwrap a single outer markdown code fence if present.
+    if let Some(rest) = text.strip_prefix("```")
+        && let Some((_, body)) = rest.split_once('\n')
+        && let Some((inner, _)) = body.rsplit_once("```")
+    {
+        text = inner.trim();
+    }
+    // Unwrap JSON responses strictly: `{"title": "..."}` or a JSON string literal.
+    // Never accept arbitrary JSON objects/arrays/null/booleans as raw title text.
+    if let Ok(value) = serde_json::from_str::<serde_json::Value>(text) {
+        return match value {
+            serde_json::Value::Object(map) => map
+                .get("title")
+                .and_then(serde_json::Value::as_str)
+                .and_then(sanitize_title_line),
+            serde_json::Value::String(s) => sanitize_title_line(&s),
+            serde_json::Value::Null | serde_json::Value::Bool(_) | serde_json::Value::Array(_) => {
+                None
+            }
+            serde_json::Value::Number(_) => sanitize_title_line(text),
+        };
+    }
+    let first_line = text.lines().map(str::trim).find(|line| !line.is_empty())?;
+    sanitize_title_line(first_line)
+}
+
+fn sanitize_title_line(line: &str) -> Option<String> {
+    let mut candidate = line.trim();
+    if let Some(after_hashes) = candidate.strip_prefix('#') {
+        let rest = after_hashes.trim_start_matches('#');
+        if rest.starts_with(char::is_whitespace) {
+            candidate = rest.trim();
+        }
+    }
+    for prefix in ["Title:", "title:", "标题：", "标题:"] {
+        if let Some(rest) = candidate.strip_prefix(prefix) {
+            candidate = rest.trim();
+            break;
+        }
+    }
+    loop {
+        let next = strip_matching_pair(candidate);
+        if next.len() == candidate.len() {
+            break;
+        }
+        candidate = next.trim();
+    }
+    candidate = candidate.trim_end_matches(['.', '。']).trim();
+    let normalized = candidate.split_whitespace().collect::<Vec<_>>().join(" ");
+    valid(&normalized).map(str::to_owned)
+}
+
+fn strip_matching_pair(text: &str) -> &str {
+    const PAIRS: [(&str, &str); 5] = [
+        ("\"", "\""),
+        ("'", "'"),
+        ("`", "`"),
+        ("\u{201c}", "\u{201d}"),
+        ("\u{300c}", "\u{300d}"),
+    ];
+    for (open, close) in PAIRS {
+        if let Some(inner) = text.strip_prefix(open).and_then(|s| s.strip_suffix(close)) {
+            return inner;
+        }
+    }
+    text
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -82,6 +161,40 @@ mod tests {
         for invalid in ["", "a\nb", &"中".repeat(101)] {
             assert!(valid(invalid).is_none());
         }
+    }
+
+    #[test]
+    fn extract_title_handles_json_fences_quotes_and_plain_text() {
+        assert_eq!(
+            extract_title(r#"{"title":"修复审批门禁误拦截"}"#).as_deref(),
+            Some("修复审批门禁误拦截")
+        );
+        assert_eq!(
+            extract_title("```json\n{\"title\": \"Fix PR #42 retry\"}\n```").as_deref(),
+            Some("Fix PR #42 retry")
+        );
+        assert_eq!(
+            extract_title("<think>reasoning</think>\n「修复自动命名失败。」").as_deref(),
+            Some("修复自动命名失败")
+        );
+        assert_eq!(
+            extract_title("标题：  排查   审批超时  \n第二行忽略").as_deref(),
+            Some("排查 审批超时")
+        );
+        assert_eq!(
+            extract_title(r#""Fix login""#).as_deref(),
+            Some("Fix login")
+        );
+        assert_eq!(
+            extract_title(r#""Fix \"quoted\" login""#).as_deref(),
+            Some(r#"Fix "quoted" login"#)
+        );
+        assert_eq!(extract_title("   "), None);
+        assert_eq!(extract_title(r#"{"title":""}"#), None);
+        assert_eq!(extract_title(r#"{"title":null}"#), None);
+        assert_eq!(extract_title(r#"{"error":"bad"}"#), None);
+        assert_eq!(extract_title(r#"["Fix login"]"#), None);
+        assert_eq!(extract_title("null"), None);
     }
 
     #[test]
